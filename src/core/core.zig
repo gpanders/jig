@@ -2713,6 +2713,7 @@ pub const Core = struct {
                     .id = part.id,
                     .level = part.level,
                     .file = part.file,
+                    .actions = part.actions,
                     .bundle = part.bundle,
                 });
                 continue;
@@ -2741,6 +2742,7 @@ pub const Core = struct {
                 .id = part.id,
                 .level = part.level,
                 .file = part.file,
+                .actions = part.actions,
                 .bundle = .{ .entries = inline_entries.items },
                 .artifacts = artifacts.items,
             });

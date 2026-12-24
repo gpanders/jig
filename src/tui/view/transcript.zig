@@ -1224,7 +1224,7 @@ const Item = struct {
                     if (pic.hidden) continue;
                     pic_widgets.appendAssumeCapacity(try pic.widget(arena));
                 }
-                const body_widget: ?vxfw.Widget = if (disp.expanded.text.len > 0) blk: {
+                const body_widget: ?vxfw.Widget = if (disp.expanded.text.len > 0 or disp.sections.len > 0) blk: {
                     if (disp.sections.len > 0) break :blk try view_sections.widget(
                         arena,
                         disp.expanded,

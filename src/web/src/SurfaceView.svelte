@@ -1,7 +1,7 @@
 <script lang="ts">
   import Block from "./Block.svelte";
   import { usePane } from "./context.ts";
-  import type { Part, SurfaceView as SurfaceViewport } from "$protocol";
+  import type { Part, PartAction, SurfaceView as SurfaceViewport } from "$protocol";
   import Parts from "./Parts.svelte";
   import { partTree } from "./parts.svelte.ts";
   import { bundleView } from "./render.ts";
@@ -127,6 +127,10 @@
       );
     });
   }
+  function runPartAction(action: PartAction) {
+    const agent = surface?.agent || pane.connection.root;
+    return pane.runPartAction(action.name, action.args, agent);
+  }
 </script>
 
 <div class="surface-view" class:frame-fill={singleFrame} bind:this={container}>
@@ -163,7 +167,7 @@
           <pre class="surface-code">{view.text}</pre>
         {/if}
       {/snippet}
-      <Parts {nodes} folds={pane.connection.foldsOf(surface.id)} {content} hideTitle={surface.title} />
+      <Parts {nodes} folds={pane.connection.foldsOf(surface.id)} {content} hideTitle={surface.title} onAction={runPartAction} />
     {/key}
   {/if}
 </div>

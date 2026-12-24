@@ -288,6 +288,7 @@ pub const Transcript = struct {
     /// The prompt whose sender a click asked to show.
     opened: ?usize = null,
     tool_action_click: ?ToolActionClick = null,
+    part_action_click: ?PartActionClick = null,
     tool_action_hover: ?ToolActionHover = null,
     /// Monotonic counter incremented on every transcript mutation so views can
     /// reuse cached layout across unchanged frames.
@@ -301,6 +302,11 @@ pub const Transcript = struct {
     pub const ToolActionClick = struct {
         call_id: []const u8,
         action: []const u8,
+    };
+
+    pub const PartActionClick = struct {
+        name: []const u8,
+        args: []const u8,
     };
 
     pub const ToolActionHover = struct {
@@ -474,7 +480,7 @@ pub const Transcript = struct {
         const rendered = body_view.renderFolded(self.gpa, self.languages, parts, folded) catch return;
         disp.expanded.deinit(self.gpa);
         if (disp.tokens.len > 0) self.gpa.free(disp.tokens);
-        self.gpa.free(disp.sections);
+        body_view.Section.deinitSections(self.gpa, disp.sections);
         disp.expanded = rendered.block;
         disp.tokens = rendered.tokens;
         disp.markdown = rendered.markdown;
@@ -588,6 +594,7 @@ pub const Transcript = struct {
         self.tool_count = 0;
         _ = self.tool_pool.reset(self.gpa, .retain_capacity);
         self.tool_action_click = null;
+        self.part_action_click = null;
         self.tool_action_hover = null;
         for (self.held.items) |item| {
             if (mode == .keep_notices and item == .notice) {
@@ -747,7 +754,7 @@ pub const Transcript = struct {
                 ui_content.deinitBody(self.gpa, tool.source);
                 tool.source = self.keepBody(result.body);
                 tool.highlight_gen = null;
-                self.gpa.free(tool.sections);
+                body_view.Section.deinitSections(self.gpa, tool.sections);
                 tool.sections = &.{};
                 tool.folds.retain(self.gpa, tool.source, ToolResult.result_root);
                 tool.expanded = .{};
@@ -963,7 +970,7 @@ pub const Transcript = struct {
         if (call_rendered) |rendered| {
             tool.call_expanded.deinit(self.gpa);
             if (tool.call_tokens.len > 0) self.gpa.free(tool.call_tokens);
-            self.gpa.free(tool.call_sections);
+            body_view.Section.deinitSections(self.gpa, tool.call_sections);
             tool.call_sections = rendered.sections;
             if (!still_loading and !folding.anyFoldable(tool.call_source)) {
                 ui_content.deinitBody(self.gpa, tool.call_source);
@@ -978,7 +985,7 @@ pub const Transcript = struct {
         if (result_rendered) |rendered| {
             tool.expanded.deinit(self.gpa);
             if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
-            self.gpa.free(tool.sections);
+            body_view.Section.deinitSections(self.gpa, tool.sections);
             tool.sections = rendered.sections;
             self.hidePictures(&tool.pictures, tool.source, .{
                 .folds = &tool.folds,
@@ -1086,7 +1093,7 @@ pub const Transcript = struct {
         tool.call_markdown = false;
         ui_content.deinitBody(self.gpa, tool.call_source);
         tool.call_source = self.keepBody(call.body);
-        self.gpa.free(tool.call_sections);
+        body_view.Section.deinitSections(self.gpa, tool.call_sections);
         tool.call_sections = &.{};
         tool.call_folds.retain(self.gpa, tool.call_source, ToolResult.call_root);
         tool.highlight_gen = null;
@@ -1532,6 +1539,12 @@ pub const Transcript = struct {
         return click;
     }
 
+    pub fn takePartActionClick(self: *Transcript) ?PartActionClick {
+        const click = self.part_action_click orelse return null;
+        self.part_action_click = null;
+        return click;
+    }
+
     pub fn bumpToolRevision(self: *Transcript, index: usize) void {
         self.markChanged(index);
         if (index < self.items.items.len and self.items.items[index] == .tool) {
@@ -1608,7 +1621,7 @@ pub const Transcript = struct {
         if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
         ui_content.deinitBody(self.gpa, tool.source);
         tool.source = if (folding.anyFoldable(body)) ui_content.dupeBody(self.gpa, body) catch &.{} else &.{};
-        self.gpa.free(tool.sections);
+        body_view.Section.deinitSections(self.gpa, tool.sections);
         tool.sections = rendered.sections;
         tool.expanded = rendered.block;
         tool.tokens = rendered.tokens;
@@ -1621,7 +1634,7 @@ pub const Transcript = struct {
         if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
         ui_content.deinitBody(self.gpa, tool.source);
         tool.source = &.{};
-        self.gpa.free(tool.sections);
+        body_view.Section.deinitSections(self.gpa, tool.sections);
         tool.sections = &.{};
         tool.tokens = &.{};
         tool.expanded = block;
@@ -1864,7 +1877,7 @@ pub const Transcript = struct {
         open: bool = true,
 
         pub fn expandable(self: Display) bool {
-            return self.pictures.len > 0 or self.expanded.text.len > 0;
+            return self.pictures.len > 0 or self.expanded.text.len > 0 or self.sections.len > 0;
         }
     };
 
@@ -1898,9 +1911,9 @@ pub const Transcript = struct {
                     tool.call.deinit(gpa);
                     tool.call_expanded.deinit(gpa);
                     if (tool.call_tokens.len > 0) gpa.free(tool.call_tokens);
-                    gpa.free(tool.call_sections);
+                    body_view.Section.deinitSections(gpa, tool.call_sections);
                     tool.call_folds.deinit(gpa);
-                    gpa.free(tool.sections);
+                    body_view.Section.deinitSections(gpa, tool.sections);
                     tool.folds.deinit(gpa);
                     ui_content.deinitBody(gpa, tool.call_source);
                     ui_content.deinitBody(gpa, tool.source);
@@ -1923,7 +1936,7 @@ pub const Transcript = struct {
                 .display => |disp| {
                     disp.title.deinit(gpa);
                     disp.expanded.deinit(gpa);
-                    gpa.free(disp.sections);
+                    body_view.Section.deinitSections(gpa, disp.sections);
                     var folds = disp.folds;
                     folds.deinit(gpa);
                     ui_content.deinitBody(gpa, disp.source);

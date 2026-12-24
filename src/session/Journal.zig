@@ -838,6 +838,7 @@ pub const Display = struct {
         level: u8 = 0,
         caption: ?[]const u8 = null,
         file: ?content.File = null,
+        actions: []const content.Part.Action = &.{},
         bundle: content.Bundle = .{},
         artifacts: []const Artifact = &.{},
     };
@@ -4677,13 +4678,16 @@ pub fn hydrateDisplayParts(
                 try entries.append(arena, .{ .mime = content.mime_plain, .value = .{ .text = caption } });
             }
         }
-        if (entries.items.len == 0 and (part.title orelse content.Block{}).text.len == 0) continue;
+        if (entries.items.len == 0 and (part.title orelse content.Block{}).text.len == 0 and part.actions.len == 0) {
+            continue;
+        }
         try built_parts.append(arena, .{
             .title = part.title,
             .fold = part.fold,
             .id = part.id,
             .level = part.level,
             .file = part.file,
+            .actions = part.actions,
             .bundle = .{ .entries = entries.items },
         });
     }
@@ -6452,6 +6456,12 @@ test "display records stay out of model history, preserve tool pairing, and comp
         .title = .{ .text = "Architecture" },
         .caption = "Architecture diagram",
         .file = .{ .path = "/work/arch.html", .start = 3, .highlights = &.{.{ .start = 4, .note = "root" }} },
+        .actions = &.{.{
+            .name = "diagram.refresh",
+            .label = "Refresh",
+            .icon = "refresh",
+            .args = .{ .text = "{\"depth\":2}" },
+        }},
         .artifacts = &.{
             .{ .mime = content.mime_html, .file = "a1.html", .bytes = 16 },
             .{ .mime = "image/png", .file = "a1.png", .bytes = 12 },
@@ -6486,6 +6496,7 @@ test "display records stay out of model history, preserve tool pairing, and comp
     try testing.expectEqual(@as(usize, 1), hydrated.len);
     try testing.expectEqualStrings("Architecture", hydrated[0].title.?.text);
     try testing.expectEqualDeep(disp_parts[0].file, hydrated[0].file);
+    try testing.expectEqualDeep(disp_parts[0].actions, hydrated[0].actions);
     try testing.expectEqualStrings("<h1>Diagram</h1>", hydrated[0].bundle.get(content.mime_html).?.text);
     try testing.expect(hydrated[0].bundle.get("image/png") != null);
     try testing.expectEqualStrings("Architecture diagram", hydrated[0].bundle.plain().?);

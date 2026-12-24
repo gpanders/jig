@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import type { Part } from "$protocol";
+import { Connection } from "../src/connection.svelte.ts";
+import { Pane } from "../src/pane.svelte.ts";
 import { Folds, partTree } from "../src/parts.svelte.ts";
+import { toast } from "../src/toast.svelte.ts";
 
 const title = (text: string) => ({ text, runs: [{ start: 0, len: text.length }] });
 const plain = (text: string) => ({ "text/plain": text });
@@ -62,4 +65,52 @@ test("equal ids under different parents have separate folds", () => {
   const folds = new Folds();
   folds.set(tree[0].children[0], true);
   assert.equal(folds.isOpen(tree[1].children[0]), false);
+});
+
+test("partTree preserves part actions and Pane.runPartAction sends action_run and surfaces errors", async () => {
+  const parts: Part[] = [
+    {
+      title: title("Card"),
+      actions: [{ name: "card.open", label: "Open", icon: "eye", args: { id: 9 } }],
+      bundle: plain("body"),
+    },
+    {
+      actions: [{ name: "card.retry" }],
+      bundle: {},
+    },
+  ];
+  const tree = partTree(parts);
+  assert.equal(tree.length, 2);
+  assert.deepEqual(tree[0].part.actions, [{ name: "card.open", label: "Open", icon: "eye", args: { id: 9 } }]);
+  assert.deepEqual(tree[1].part.actions, [{ name: "card.retry" }]);
+
+  const sent: Array<{ method: string; params: unknown; onDone?: (result: unknown, error?: { code: string; message: string }) => unknown }> = [];
+  const conn = new Connection((method, params, onDone) => {
+    sent.push({ method, params, onDone: onDone as (result: unknown, error?: { code: string; message: string }) => unknown });
+    return 0;
+  }, { panes: () => [], focused: () => undefined });
+  conn.connecting = "s1";
+  const pane = new Pane(conn, "s1/2");
+
+  const p1 = pane.runPartAction("card.open", { id: 9 });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].method, "action_run");
+  assert.deepEqual(sent[0].params, { agent: "s1/2", name: "card.open", args: { id: 9 } });
+  sent[0].onDone?.(null);
+  await p1;
+
+  const p2 = pane.runPartAction("card.retry");
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1].params, { agent: "s1/2", name: "card.retry" });
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const handled = sent[1].onDone?.(undefined, { code: "action_failed", message: "boom" });
+    await p2;
+    assert.equal(handled, true);
+    assert.equal(toast.current?.kind, "err");
+    assert.equal(toast.current?.text, "boom");
+  } finally {
+    mock.timers.runAll();
+    mock.timers.reset();
+  }
 });

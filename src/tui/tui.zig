@@ -3699,6 +3699,14 @@ pub const Tui = struct {
             if (pane.feed.transcript.takeToolActionClick()) |action_click| {
                 try self.runCallAction(pane.feed, action_click.action, action_click.call_id);
             }
+            if (pane.feed.transcript.takePartActionClick()) |part_click| {
+                const owned_name = try self.gpa.dupe(u8, part_click.name);
+                defer self.gpa.free(owned_name);
+                const owned_args = try self.gpa.dupe(u8, part_click.args);
+                defer self.gpa.free(owned_args);
+                const target_agent = self.partActionAgent(pane.feed);
+                try self.runCoreActionForAgent(target_agent, owned_name, "", owned_args);
+            }
             if (pane.view.queued_hint_click) |action_name| {
                 pane.view.queued_hint_click = null;
                 const owned_name = try self.gpa.dupe(u8, action_name);
@@ -6253,6 +6261,16 @@ pub const Tui = struct {
         return self.runCoreActionFor(self.pane.feed, name, "", args_json);
     }
 
+    fn partActionAgent(self: *const Tui, feed: *const Feed) []const u8 {
+        if (feed.surface) |sid| {
+            if (self.findSurface(sid)) |surf| {
+                if (surf.agent.len > 0) return surf.agent;
+            }
+            return self.rootId();
+        }
+        return self.agentOf(feed);
+    }
+
     fn runCoreActionFor(
         self: *Tui,
         feed: *Feed,
@@ -6260,9 +6278,19 @@ pub const Tui = struct {
         call_id: []const u8,
         args_json: []const u8,
     ) !void {
+        return self.runCoreActionForAgent(self.agentOf(feed), name, call_id, args_json);
+    }
+
+    fn runCoreActionForAgent(
+        self: *Tui,
+        target_agent: []const u8,
+        name: []const u8,
+        call_id: []const u8,
+        args_json: []const u8,
+    ) !void {
         const sent = send: {
             if (!self.canRequest()) break :send false;
-            const agent = try self.gpa.dupe(u8, self.agentOf(feed));
+            const agent = try self.gpa.dupe(u8, target_agent);
             errdefer self.gpa.free(agent);
             const owned_name = try self.gpa.dupe(u8, name);
             errdefer self.gpa.free(owned_name);
@@ -16553,6 +16581,273 @@ test "a click on a part's title opens it and an update keeps it open" {
     try update(&harness, 2, "gamma");
     try tui.draw(screen.win);
     try testing.expect(try find(&screen, arena, "gamma") != null);
+}
+
+test "Part.actions chips render on titled and untitled parts and dispatch action_run without toggling folds" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    var screen: Fixture = undefined;
+    try screen.init(30, 100);
+    defer screen.deinit();
+    tui.width = 100;
+    tui.height = 30;
+
+    const gpa = testing.allocator;
+    try harness.apply(.{ .surface_updated = .{
+        .id = try gpa.dupe(u8, "board"),
+        .agent = try gpa.dupe(u8, "s1/2"),
+        .title = try gpa.dupe(u8, "Board"),
+        .parts = try content.dupeBody(gpa, &.{
+            .{
+                .title = .{ .text = "item.zig" },
+                .fold = .collapsed,
+                .id = "item",
+                .actions = &.{
+                    .{
+                        .name = "board.open",
+                        .label = "Open",
+                        .icon = "eye",
+                        .args = .{ .text = "{\"id\":42}" },
+                    },
+                    .{
+                        .name = "board.copy",
+                        .label = "Copy",
+                        .args = .{ .text = "{\"id\":99}" },
+                    },
+                },
+                .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "hidden-body" } }} },
+            },
+            .{
+                .actions = &.{
+                    .{ .name = "board.refresh" },
+                    .{ .name = "board.reset", .label = "Reset" },
+                },
+                .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "summary-line" } }} },
+            },
+        }),
+        .version = 1,
+        .updated_ms = 1000,
+        .open = true,
+    } });
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const find = struct {
+        fn find(fixture: *Fixture, scratch: std.mem.Allocator, needle: []const u8) !?struct { row: u16, col: u16 } {
+            for (0..fixture.win.height) |line| {
+                const text = try fixture.row(@intCast(line), scratch);
+                const at = std.mem.find(u8, text, needle) orelse continue;
+                return .{ .row = @intCast(line), .col = @intCast(try std.unicode.utf8CountCodepoints(text[0..at])) };
+            }
+            return null;
+        }
+    }.find;
+
+    try tui.draw(screen.win);
+    try testing.expectEqual(null, try find(&screen, arena, "hidden-body"));
+    const title_pos = (try find(&screen, arena, "item.zig")).?;
+    const open_chip = (try find(&screen, arena, "[Open]")).?;
+    const copy_chip = (try find(&screen, arena, "[Copy]")).?;
+    try testing.expectEqual(title_pos.row, open_chip.row);
+    try testing.expectEqual(title_pos.row, copy_chip.row);
+    try testing.expect(open_chip.col > title_pos.col);
+    try testing.expect(copy_chip.col > open_chip.col + 6);
+
+    const before_open = harness.sent.count(.action_run);
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(open_chip.col + 1),
+            .row = @intCast(open_chip.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expectEqual(before_open + 1, harness.sent.count(.action_run));
+    const req1 = lastMethod(&harness).action_run;
+    try testing.expectEqualStrings("s1/2", req1.agent);
+    try testing.expectEqualStrings("board.open", req1.name);
+    try testing.expectEqualStrings("{\"id\":42}", req1.args.text);
+    try testing.expectEqualStrings("", req1.surface);
+
+    const before_copy = harness.sent.count(.action_run);
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(copy_chip.col + 1),
+            .row = @intCast(copy_chip.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expectEqual(before_copy + 1, harness.sent.count(.action_run));
+    const req_copy = lastMethod(&harness).action_run;
+    try testing.expectEqualStrings("s1/2", req_copy.agent);
+    try testing.expectEqualStrings("board.copy", req_copy.name);
+    try testing.expectEqualStrings("{\"id\":99}", req_copy.args.text);
+
+    try tui.draw(screen.win);
+    try testing.expectEqual(null, try find(&screen, arena, "hidden-body"));
+
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(title_pos.col),
+            .row = @intCast(title_pos.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "hidden-body") != null);
+
+    const refresh_chip = (try find(&screen, arena, "[board.refresh]")).?;
+    const reset_chip = (try find(&screen, arena, "[Reset]")).?;
+    const summary_pos = (try find(&screen, arena, "summary-line")).?;
+    try testing.expectEqual(refresh_chip.row, reset_chip.row);
+    try testing.expect(reset_chip.col > refresh_chip.col + 15);
+    try testing.expect(refresh_chip.row < summary_pos.row);
+
+    const before_blank = harness.sent.count(.action_run);
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(reset_chip.col + 10),
+            .row = @intCast(reset_chip.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expectEqual(before_blank, harness.sent.count(.action_run));
+
+    const before_refresh = harness.sent.count(.action_run);
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(refresh_chip.col + 1),
+            .row = @intCast(refresh_chip.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expectEqual(before_refresh + 1, harness.sent.count(.action_run));
+    const req2 = lastMethod(&harness).action_run;
+    try testing.expectEqualStrings("s1/2", req2.agent);
+    try testing.expectEqualStrings("board.refresh", req2.name);
+    try testing.expectEqualStrings("", req2.args.text);
+
+    const before_reset = harness.sent.count(.action_run);
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(reset_chip.col + 1),
+            .row = @intCast(reset_chip.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expectEqual(before_reset + 1, harness.sent.count(.action_run));
+    const req3 = lastMethod(&harness).action_run;
+    try testing.expectEqualStrings("s1/2", req3.agent);
+    try testing.expectEqualStrings("board.reset", req3.name);
+    try testing.expectEqualStrings("", req3.args.text);
+}
+
+test "action-only rendercall and renderresult tool parts open, stay expandable, and dispatch actions" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    var screen: Fixture = undefined;
+    try screen.init(24, 90);
+    defer screen.deinit();
+    tui.width = 90;
+    tui.height = 24;
+
+    const gpa = testing.allocator;
+    try harness.apply(.{ .tool_call = .{
+        .id = try gpa.dupe(u8, "c1"),
+        .name = try gpa.dupe(u8, "custom"),
+        .summary = try .init(gpa, &.{.{ .text = "run" }}),
+        .body = try content.dupeBody(gpa, &.{.{
+            .actions = &.{.{ .name = "call.inspect", .label = "Inspect" }},
+        }}),
+    } });
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try gpa.dupe(u8, "c1"),
+        .is_error = false,
+        .summary = try .init(gpa, &.{.{ .text = "ok" }}),
+        .body = try content.dupeBody(gpa, &.{.{
+            .actions = &.{.{ .name = "result.apply", .label = "Apply", .args = .{ .text = "{\"n\":7}" } }},
+        }}),
+        .time = 1000,
+    } });
+
+    const tr = &tui.pane.feed.transcript;
+    const tool_idx: usize = blk: {
+        for (tr.items.items, 0..) |item, i| {
+            if (item == .tool) break :blk i;
+        }
+        return error.TestUnexpectedResult;
+    };
+    const tool = tr.items.items[tool_idx].tool;
+    try testing.expect(view_tool.expandable(tool));
+    tr.toggleItem(tool_idx);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const find = struct {
+        fn find(fixture: *Fixture, scratch: std.mem.Allocator, needle: []const u8) !?struct { row: u16, col: u16 } {
+            for (0..fixture.win.height) |line| {
+                const text = try fixture.row(@intCast(line), scratch);
+                const at = std.mem.find(u8, text, needle) orelse continue;
+                return .{ .row = @intCast(line), .col = @intCast(try std.unicode.utf8CountCodepoints(text[0..at])) };
+            }
+            return null;
+        }
+    }.find;
+
+    try tui.draw(screen.win);
+    try testing.expectEqual(@as(usize, 0), tool.call_source.len);
+    try testing.expectEqual(@as(usize, 0), tool.source.len);
+    try testing.expect(view_tool.expandable(tool));
+    const inspect_chip = (try find(&screen, arena, "[Inspect]")).?;
+    const apply_chip = (try find(&screen, arena, "[Apply]")).?;
+    try testing.expect(apply_chip.row > inspect_chip.row);
+
+    const before_inspect = harness.sent.count(.action_run);
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(inspect_chip.col + 1),
+            .row = @intCast(inspect_chip.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expectEqual(before_inspect + 1, harness.sent.count(.action_run));
+    try testing.expectEqualStrings("call.inspect", lastMethod(&harness).action_run.name);
+
+    const before_apply = harness.sent.count(.action_run);
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(apply_chip.col + 1),
+            .row = @intCast(apply_chip.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expectEqual(before_apply + 1, harness.sent.count(.action_run));
+    const req = lastMethod(&harness).action_run;
+    try testing.expectEqualStrings("result.apply", req.name);
+    try testing.expectEqualStrings("{\"n\":7}", req.args.text);
 }
 
 test "onSyntaxReady re-highlights open surface panes after grammars load" {

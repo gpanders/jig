@@ -441,7 +441,13 @@ test "every message is one line and reads back as the same message" {
             .call_id = "call-1",
             .is_error = true,
             .summary = .{ .text = "short" },
-            .body = &.{.{ .title = .{ .text = "out" }, .bundle = block_bundle }},
+            .body = &.{.{
+                .title = .{ .text = "out" },
+                .actions = &.{
+                    .{ .name = "rerun", .label = "Rerun", .icon = "refresh", .args = .{ .text = "{\"force\":true}" } },
+                },
+                .bundle = block_bundle,
+            }},
             .time = 1_794_000_000_456,
             .elapsed_ms = 340,
         } },

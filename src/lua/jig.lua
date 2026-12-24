@@ -142,12 +142,19 @@ jig = {}
 ---@field output fun(value: any) Adds `value` to the call's output, which the model reads and UIs show while the call runs. A string is added unchanged, without a newline. Any other JSON-encodable value is added as JSON. Yields when a caller watches output via a callback (cannot be called inside a coroutine in that case). Raises an error if called after the step returns.
 ---@field continue fun(state: any): table Returns a value for the step to return so that the tool's `continue` runs next with `state`. `state` must encode as JSON. Does not end the step. Raises an error when the tool has no `continue`.
 
----@class jig.Part One part of a body. It needs a `title` or a `bundle`.
+---@class jig.PartAction Declarative action button attached to a part, referencing a registered action by name.
+---@field name string Registered action name to invoke via `action_run`.
+---@field label? string Optional button label. Defaults to `name` when omitted.
+---@field icon? string Optional UI icon name.
+---@field args? table Optional JSON-encodable arguments passed to the action.
+
+---@class jig.Part One part of a body. It needs a `title`, a `bundle`, or `actions`.
 ---@field title? jig.Segment Heading shown above this part.
 ---@field fold? "collapsed"|"expanded" Lets the user open and close the part under its title, and sets how the part first shows. Requires `title`.
 ---@field id? string Identifies the part among its siblings when the body changes, so that a UI keeps the part open or closed. Unique among its siblings. Defaults to its position.
 ---@field parts? jig.Part[] Parts shown under this part, after its `bundle`. Parts nest at most 16 levels deep.
 ---@field file? jig.PartFile The file on disk that this part shows.
+---@field actions? jig.PartAction[] Declarative action buttons attached to this part (at most 16).
 ---@field bundle? table<string, any> Map from MIME type (such as `"text/plain"`, `"text/x-diff"`, `"text/x-lua"`, or `"image/png"`) to its payload.
 
 ---@class jig.PartFile A file on disk that a part shows.

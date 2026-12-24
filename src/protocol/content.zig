@@ -3,6 +3,8 @@
 const std = @import("std");
 
 const deep = @import("../base/owned.zig");
+const protocol = @import("protocol.zig");
+const Json = protocol.Json;
 
 /// Styled spans. A newline inside a span starts a new line.
 pub const Content = []const Span;
@@ -553,11 +555,45 @@ pub const Part = struct {
     audience: Audience = .both,
     /// Set when the part shows a file on disk.
     file: ?File = null,
+    /// Declarative action buttons attached to this part.
+    actions: []const Action = &.{},
     /// Content by MIME type.
     bundle: Bundle = .{},
 
     /// How a UI first shows a part that can fold.
     pub const Fold = enum { collapsed, expanded };
+
+    /// A declarative action button attached to a part, referencing a registered
+    /// action by name.
+    pub const Action = struct {
+        /// Registered action name to invoke via `action_run`.
+        name: []const u8,
+        /// Optional button label. UIs fall back to `name` when omitted.
+        label: ?[]const u8 = null,
+        /// Optional UI icon name.
+        icon: ?[]const u8 = null,
+        /// Optional JSON arguments passed to `action_run`.
+        args: Json = .{},
+
+        pub fn jsonStringify(self: Action, json: *std.json.Stringify) std.Io.Writer.Error!void {
+            try json.beginObject();
+            try json.objectField("name");
+            try json.write(self.name);
+            if (self.label) |label| {
+                try json.objectField("label");
+                try json.write(label);
+            }
+            if (self.icon) |icon| {
+                try json.objectField("icon");
+                try json.write(icon);
+            }
+            if (self.args.text.len > 0) {
+                try json.objectField("args");
+                try json.write(self.args);
+            }
+            try json.endObject();
+        }
+    };
 
     /// The title, or null when it is missing or empty.
     pub fn heading(self: *const Part) ?Block {
@@ -586,6 +622,10 @@ pub const Part = struct {
         if (self.file) |file| {
             try json.objectField("file");
             try json.write(file);
+        }
+        if (self.actions.len > 0) {
+            try json.objectField("actions");
+            try json.write(self.actions);
         }
         if (self.audience != .both) {
             try json.objectField("audience");
@@ -701,7 +741,7 @@ pub fn negotiateBody(
         gpa.free(parts);
     }
     for (body) |part| {
-        if (part.bundle.entries.len == 0 and part.heading() == null) continue;
+        if (part.bundle.entries.len == 0 and part.heading() == null and part.actions.len == 0) continue;
         if (!part.audience.ui()) continue;
         const bundle = try negotiateBundle(gpa, part.bundle, accept);
         errdefer bundle.deinit(gpa);
@@ -1488,4 +1528,56 @@ test "negotiateBundle picks markdown for rich UIs and plain text for plain clien
     defer plain_only.deinit(gpa);
     try testing.expectEqual(@as(usize, 1), plain_only.entries.len);
     try testing.expectEqualStrings("Login: https://example.com/auth", plain_only.plain().?);
+}
+
+test "Part.actions round-trips through JSON, omits defaults, and survives negotiateBody" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plain_part: Part = .{
+        .bundle = .{ .entries = &.{.{ .mime = mime_plain, .value = .{ .text = "ok" } }} },
+    };
+    const plain_json = try std.json.Stringify.valueAlloc(arena, plain_part, .{});
+    try testing.expect(std.mem.find(u8, plain_json, "\"actions\"") == null);
+
+    const body: Body = &.{
+        .{
+            .title = .{ .text = "Deploy" },
+            .actions = &.{
+                .{ .name = "deploy.run" },
+                .{
+                    .name = "deploy.rollback",
+                    .label = "Rollback",
+                    .icon = "undo",
+                    .args = .{ .text = "{\"rev\":42}" },
+                },
+            },
+            .bundle = .{ .entries = &.{.{ .mime = mime_plain, .value = .{ .text = "ready" } }} },
+        },
+        .{
+            .actions = &.{.{ .name = "retry", .label = "Retry" }},
+        },
+    };
+
+    const encoded = try std.json.Stringify.valueAlloc(arena, body, .{});
+    try testing.expect(std.mem.find(u8, encoded, "{\"name\":\"deploy.run\"}") != null);
+    try testing.expect(std.mem.find(u8, encoded, "\"args\":{\"rev\":42}") != null);
+
+    const parsed = try std.json.parseFromSliceLeaky(Body, arena, encoded, .{});
+    const duped = try dupeBody(gpa, parsed);
+    defer deinitBody(gpa, duped);
+    try testing.expect(eqlBody(body, duped));
+
+    const negotiated = try negotiateBody(gpa, duped, &.{});
+    defer deinitBody(gpa, negotiated);
+    try testing.expectEqual(@as(usize, 2), negotiated.len);
+    try testing.expectEqual(@as(usize, 2), negotiated[0].actions.len);
+    try testing.expectEqualStrings("deploy.rollback", negotiated[0].actions[1].name);
+    try testing.expectEqualStrings("Rollback", negotiated[0].actions[1].label.?);
+    try testing.expectEqualStrings("undo", negotiated[0].actions[1].icon.?);
+    try testing.expectEqualStrings("{\"rev\":42}", negotiated[0].actions[1].args.text);
+    try testing.expectEqual(@as(usize, 1), negotiated[1].actions.len);
+    try testing.expectEqualStrings("retry", negotiated[1].actions[0].name);
 }

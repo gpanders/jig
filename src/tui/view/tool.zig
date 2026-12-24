@@ -629,7 +629,7 @@ const Region = struct {
         if (width <= columns) return vxfw.Surface.empty(plain);
         const inner = width - columns;
         const tool = self.body.tool;
-        const shows_call = tool.call_expanded.runs.len > 0 or longCall(tool);
+        const shows_call = tool.call_expanded.runs.len > 0 or tool.call_sections.len > 0 or longCall(tool);
         const call = if (shows_call)
             try self.layoutPart(ctx, inner, .call, call_part, .{ tool.call_expanded.text, tool.call.text, "" })
         else
@@ -1011,9 +1011,9 @@ fn longCall(tool: *const transcripts.ToolResult) bool {
 
 /// Whether opening the call shows more than its row.
 pub fn expandable(tool: *const transcripts.ToolResult) bool {
-    return tool.call_expanded.runs.len > 0 or tool.call_source.len > 0 or
+    return tool.call_expanded.runs.len > 0 or tool.call_sections.len > 0 or tool.call_source.len > 0 or
         longCall(tool) or tool.streams() or
-        (tool.held != .running and (tool.expanded.runs.len > 0 or tool.source.len > 0));
+        (tool.held != .running and (tool.expanded.runs.len > 0 or tool.sections.len > 0 or tool.source.len > 0));
 }
 
 /// Single-line tool call header: name, truncated first line of arguments and

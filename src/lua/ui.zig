@@ -576,6 +576,12 @@ fn bodyBytes(body: content.Body) usize {
     var total: usize = 0;
     for (body) |part| {
         if (part.title) |title| total +|= title.text.len;
+        for (part.actions) |action| {
+            total +|= action.name.len;
+            if (action.label) |label| total +|= label.len;
+            if (action.icon) |icon| total +|= icon.len;
+            total +|= action.args.text.len;
+        }
         for (part.bundle.entries) |entry| {
             total +|= switch (entry.value) {
                 .text => |t| t.len,

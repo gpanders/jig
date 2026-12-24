@@ -1050,6 +1050,57 @@ test("live HTML surface updates JSON data without iframe reload and enforces all
   await until(`!document.querySelector(".surface-view")`);
 });
 
+test("clicking a Part.actions button in a foldable summary runs action_run without toggling details", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, ${JSON.stringify(
+    'lua jig.ui.surfaces.set("act-part", { title = "Part Actions", body = { { title = "Foldable Item", fold = "collapsed", id = "item", actions = { { name = "surface_echo", label = "Ping", args = { n = 11 } } }, bundle = { ["text/plain"] = "secret-inside" } } } }, { open = true })',
+  )})`);
+  await until(`document.querySelector(".surface-view details summary button.part-action")`);
+
+  const before = await evaluate(`(() => {
+    const details = document.querySelector(".surface-view details");
+    const btn = details.querySelector("summary button.part-action");
+    return {
+      open: details.open,
+      label: btn.textContent.trim(),
+      title: btn.getAttribute("title"),
+    };
+  })()`);
+  assert.equal(before.open, false);
+  assert.equal(before.label, "Ping");
+  assert.equal(before.title, "Ping (surface_echo)");
+
+  // Intercept action_run request and verify button click dispatches it without opening <details>.
+  await evaluate(`(() => {
+    window.__partActionCalls = [];
+    const origFetch = window.fetch;
+    window.fetch = async (input, init) => {
+      if (typeof init?.body === "string") {
+        try {
+          const msg = JSON.parse(init.body);
+          if (msg?.method === "action_run") window.__partActionCalls.push(msg.params);
+        } catch {}
+      }
+      return origFetch(input, init);
+    };
+    document.querySelector(".surface-view details summary button.part-action").click();
+  })()`);
+  await until(`window.__partActionCalls.length === 1`);
+
+  const afterClick = await evaluate(`({
+    open: document.querySelector(".surface-view details").open,
+    call: window.__partActionCalls[0],
+  })`);
+  assert.equal(afterClick.open, false);
+  assert.equal(afterClick.call.name, "surface_echo");
+  assert.deepEqual(afterClick.call.args, { n: 11 });
+  assert.equal(afterClick.call.surface, undefined);
+
+  // Clicking the summary title itself still toggles <details> open.
+  await evaluate(`document.querySelector(".surface-view details summary .block").click()`);
+  await until(`document.querySelector(".surface-view details").open === true`);
+});
+
 test("surface pane reports viewport pixels and monospace cols/rows via surface_view", { skip }, async () => {
   await load();
   await evaluate(

@@ -191,7 +191,9 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "---@alias jig.Span string|{{ [1]: string, [2]?: jig.Style }}\n" ++
             "---@alias jig.Segment jig.Span|jig.Span[]\n" ++
             "---@alias jig.Part {{ title?: string, " ++
-            "file?: {{ path: string, start?: integer, highlights?: table[] }}, bundle: table<string, any> }}\n" ++
+            "file?: {{ path: string, start?: integer, highlights?: table[] }}, " ++
+            "actions?: {{ name: string, label?: string, icon?: string, args?: table }}[], " ++
+            "bundle?: table<string, any> }}\n" ++
             "---@alias jig.Body string|jig.Segment|jig.Part[]\n" ++
             "---@alias jig.SurfaceSpec {{ title?: string, body: jig.Body, data?: any, actions?: string[] }}\n" ++
             "---@alias jig.SurfaceView {{ ui: string, cols?: integer, rows?: integer, " ++
@@ -5314,7 +5316,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         "- jig.tools.alpha (1 tool)\n- jig.tools[\"cf-portal\"] (1 tool)\n- jig.tools.portal (300 tools)",
     ) != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal.tool_0") == null);
-    try testing.expect(many_desc.len < 5050);
+    try testing.expect(many_desc.len < 5150);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -5375,7 +5377,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-one") == null);
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-two") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    try testing.expect(desc.len < 6850);
+    try testing.expect(desc.len < 6950);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {

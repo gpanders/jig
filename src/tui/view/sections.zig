@@ -47,9 +47,13 @@ pub fn widget(
 ) Allocator.Error!vxfw.Widget {
     var rows: std.ArrayList(vxfw.Widget) = try .initCapacity(arena, sections.len);
     for (sections) |section| {
-        const child = try sectionWidget(arena, block, tokens, section, options) orelse continue;
+        const child: ?vxfw.Widget = if (section.kind == .actions)
+            null
+        else
+            try sectionWidget(arena, block, tokens, section, options) orelse continue;
+        if (child == null and section.actions.len == 0) continue;
         const row = try arena.create(Row);
-        row.* = .{ .section = section, .child = child, .place = options.place };
+        row.* = .{ .section = section, .child = child, .theme = options.theme, .place = options.place };
         rows.appendAssumeCapacity(row.widget());
     }
     const column = try arena.create(view_text.Column);
@@ -102,19 +106,187 @@ fn sectionWidget(
     return prefixed.widget();
 }
 
-/// One section's rows. A click on a title that folds opens or closes the part.
+const ActionChip = struct {
+    action: content.Part.Action,
+    theme: *const Theme,
+    place: ?Place,
+
+    fn widget(self: *const ActionChip) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = draw };
+    }
+
+    fn measuredWidth(action: content.Part.Action, ctx: vxfw.DrawContext) u16 {
+        const label = action.label orelse action.name;
+        const text_w = ctx.stringWidth(label);
+        return @intCast(@min(std.math.maxInt(u16), text_w + 2));
+    }
+
+    fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+        const self: *ActionChip = @ptrCast(@alignCast(ptr));
+        const label = self.action.label orelse self.action.name;
+        const segs = try ctx.arena.dupe(vaxis.Segment, &.{
+            .{ .text = "[", .style = self.theme.decoration },
+            .{ .text = label, .style = self.theme.role(.accent) },
+            .{ .text = "]", .style = self.theme.decoration },
+        });
+        const rich = try ctx.arena.create(vxfw.RichText);
+        rich.* = .{
+            .text = segs,
+            .softwrap = false,
+            .overflow = .clip,
+            .width_basis = .longest_line,
+        };
+        const text_surf = try rich.widget().draw(ctx);
+        if (self.place == null) return text_surf;
+        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = 0 }, .surface = text_surf },
+            .{
+                .origin = .{ .row = 0, .col = 0 },
+                .surface = .{
+                    .size = text_surf.size,
+                    .widget = mouse_view.clickable(ActionChip, self, .{ .click = click }),
+                    .buffer = &.{},
+                    .children = &.{},
+                },
+            },
+        });
+        return .{
+            .size = text_surf.size,
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
+    }
+
+    fn click(self: *ActionChip, _: *vxfw.EventContext) !void {
+        const place = self.place orelse return;
+        place.transcript.part_action_click = .{
+            .name = self.action.name,
+            .args = self.action.args.text,
+        };
+    }
+};
+
+/// One section's rows. A click on a title that folds opens or closes the part;
+/// clicks on action chips dispatch `part_action_click` without toggling folds.
 const Row = struct {
     section: Section,
-    child: vxfw.Widget,
+    child: ?vxfw.Widget,
+    theme: *const Theme,
     place: ?Place,
 
     fn widget(self: *const Row) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = draw };
     }
 
+    fn chipsWidth(actions: []const content.Part.Action, ctx: vxfw.DrawContext) u16 {
+        var total: u32 = 0;
+        for (actions, 0..) |action, i| {
+            if (i > 0) total += 1;
+            total += ActionChip.measuredWidth(action, ctx);
+        }
+        return @intCast(@min(std.math.maxInt(u16), total));
+    }
+
+    fn appendChips(
+        self: *const Row,
+        ctx: vxfw.DrawContext,
+        children: *std.ArrayList(vxfw.SubSurface),
+        start_col: u16,
+        row: u16,
+        max_w: u16,
+    ) Allocator.Error!u16 {
+        var col: u16 = start_col;
+        for (self.section.actions, 0..) |action, i| {
+            if (i > 0) col +|= 1;
+            if (col >= max_w) break;
+            const remaining = max_w - col;
+            const chip = try ctx.arena.create(ActionChip);
+            chip.* = .{ .action = action, .theme = self.theme, .place = self.place };
+            var chip_ctx = ctx;
+            chip_ctx.min = .{ .width = 0, .height = 0 };
+            chip_ctx.max = .{ .width = remaining, .height = 1 };
+            const surf = try chip.widget().draw(chip_ctx);
+            if (surf.size.width == 0) break;
+            try children.append(ctx.arena, .{
+                .origin = .{ .row = @intCast(row), .col = @intCast(col) },
+                .surface = surf,
+            });
+            col +|= surf.size.width;
+        }
+        return col;
+    }
+
+    fn drawTitleWithActions(
+        self: *const Row,
+        child_widget: vxfw.Widget,
+        ctx: vxfw.DrawContext,
+        max_w: u16,
+    ) Allocator.Error!vxfw.Surface {
+        const total_chips = chipsWidth(self.section.actions, ctx);
+        const inline_chips = ctx.max.width != null and max_w > total_chips +| 6;
+        var title_ctx = ctx;
+        if (inline_chips) {
+            title_ctx.max.width = max_w - total_chips - 1;
+        }
+        const child = try child_widget.draw(title_ctx);
+        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(
+            ctx.arena,
+            2 + self.section.actions.len,
+        );
+        if (self.section.fold != .none and self.place != null) children.appendAssumeCapacity(.{
+            .origin = .{ .row = 0, .col = 0 },
+            .surface = .{
+                .size = child.size,
+                .widget = mouse_view.clickable(Row, @constCast(self), .{ .click = click }),
+                .buffer = &.{},
+                .children = &.{},
+            },
+        });
+        children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = child });
+        if (inline_chips) {
+            const start_col = max_w - total_chips;
+            const end_col = try self.appendChips(ctx, &children, start_col, 0, max_w);
+            return .{
+                .size = .{ .width = @max(child.size.width, end_col), .height = @max(child.size.height, 1) },
+                .widget = self.widget(),
+                .buffer = &.{},
+                .children = children.items,
+            };
+        }
+        const pad: u16 = @intCast(@min(max_w, indent.len * self.section.depth));
+        const before_chips = children.items.len;
+        const end_col = try self.appendChips(ctx, &children, pad, child.size.height, max_w);
+        const added_row: u16 = if (children.items.len > before_chips) 1 else 0;
+        return .{
+            .size = .{ .width = @max(child.size.width, end_col), .height = child.size.height + added_row },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children.items,
+        };
+    }
+
     fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
         const self: *Row = @ptrCast(@alignCast(ptr));
-        const child = try self.child.draw(ctx);
+        const max_w: u16 = ctx.max.width orelse std.math.maxInt(u16);
+        if (self.section.kind == .actions) {
+            var children: std.ArrayList(vxfw.SubSurface) = .empty;
+            const pad: u16 = @intCast(@min(max_w, indent.len * self.section.depth));
+            const end_col = try self.appendChips(ctx, &children, pad, 0, max_w);
+            return .{
+                .size = .{ .width = end_col, .height = if (children.items.len > 0) 1 else 0 },
+                .widget = self.widget(),
+                .buffer = &.{},
+                .children = children.items,
+            };
+        }
+
+        const child_widget = self.child orelse return vxfw.Surface.empty(self.widget());
+        if (self.section.kind == .title and self.section.actions.len > 0) {
+            return self.drawTitleWithActions(child_widget, ctx, max_w);
+        }
+
+        const child = try child_widget.draw(ctx);
         var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 2);
         if (self.section.fold != .none and self.place != null) children.appendAssumeCapacity(.{
             .origin = .{ .row = 0, .col = 0 },

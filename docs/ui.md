@@ -147,6 +147,7 @@ A tool's rendered body, a surface's `body`, and other rich content can be a list
 - `fold` lets the user open and close the part under its title. Its value, `"collapsed"` or `"expanded"`, sets how the part first shows. A part with `fold` requires a `title`.
 - `parts` lists the parts under this part. They show after its `bundle`. Closing a part hides its `bundle` and its `parts`. Each hidden part stays open or closed. Parts nest at most 16 levels deep.
 - `id` identifies a part among its siblings. It defaults to the part's position. Set it when the list can change order or length.
+- `actions` attaches up to 16 declarative action buttons to a part. Each entry is `{ name, label?, icon?, args? }` referencing a registered action by `name`. `label` defaults to `name`. `icon` is an optional UI icon name. `args` is an optional JSON-encodable table (up to 64 KB) passed to the action when clicked. UIs place actions on the part's title row when it has a visible title, or in a compact strip at the top of an untitled part.
 
 After the user opens or closes a part, an update to the body does not change that choice while the part stays in the body. Each UI keeps these choices. They are not sent to the core or saved in the session. Folding does not change the text that the model reads. A UI that does not support folding shows every part open.
 

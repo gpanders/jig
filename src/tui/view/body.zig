@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const owned = @import("../../base/owned.zig");
 const content = @import("../../protocol/content.zig");
 const Block = content.Block;
 const Role = content.Role;
@@ -26,7 +27,7 @@ pub const Rendered = struct {
 
     pub fn deinit(self: Rendered, gpa: Allocator) void {
         self.block.deinit(gpa);
-        gpa.free(self.sections);
+        Section.deinitSections(gpa, self.sections);
         if (self.tokens.len > 0) gpa.free(self.tokens);
     }
 };
@@ -41,10 +42,20 @@ pub const Section = struct {
     fold: Fold,
     first_run: u32,
     end_run: u32,
+    /// Declarative action buttons attached to this part's header or action strip.
+    actions: []const content.Part.Action = &.{},
 
-    pub const Kind = enum { title, content, markdown };
+    pub const Kind = enum { title, content, markdown, actions };
     /// Whether the part folds, and its state.
     pub const Fold = enum { none, collapsed, expanded };
+
+    /// Frees a slice of sections and any owned action payloads inside it.
+    pub fn deinitSections(gpa: Allocator, sections: []const Section) void {
+        for (sections) |section| {
+            if (section.actions.len > 0) owned.deinit(gpa, section.actions);
+        }
+        if (sections.len > 0) gpa.free(sections);
+    }
 
     /// The section's text and styles. Borrows from `block`.
     pub fn blockOf(self: Section, block: Block) Block {
@@ -86,7 +97,7 @@ const Out = struct {
 /// Reports whether `render` produces at least one displayable span for `body`.
 pub fn hasContent(body: content.Body) bool {
     for (body) |part| {
-        if (part.heading() != null) return true;
+        if (part.heading() != null or part.actions.len > 0) return true;
         const bundle = part.bundle;
         if (bundle.diff()) |diff_text| {
             if (diff_text.len > 0) return true;
@@ -125,7 +136,7 @@ pub fn renderFolded(
     folded: ?Folded,
 ) Allocator.Error!Rendered {
     if (body.len == 0) return .{};
-    if (body.len == 1 and body[0].file == null and body[0].heading() == null) {
+    if (body.len == 1 and body[0].file == null and body[0].heading() == null and body[0].actions.len == 0) {
         if (body[0].bundle.markdown()) |md| {
             if (md.len > 0) {
                 return .{
@@ -178,6 +189,17 @@ pub fn renderFolded(
                 .fold = if (!node.foldable) .none else if (node.open) .expanded else .collapsed,
                 .first_run = @intCast(after_sep),
                 .end_run = @intCast(out.spans.items.len),
+                .actions = part.actions,
+            });
+        } else if (part.actions.len > 0) {
+            try sections.append(arena, .{
+                .kind = .actions,
+                .key = node.key,
+                .depth = node.depth,
+                .fold = .none,
+                .first_run = 0,
+                .end_run = 0,
+                .actions = part.actions,
             });
         }
         if (node.open) {
@@ -210,7 +232,7 @@ pub fn renderFolded(
             if (part.bundle.segments() == null) typed_spans = out.spans.items.len;
         }
     }
-    if (out.spans.items.len == 0) return .{};
+    if (out.spans.items.len == 0 and sections.items.len == 0) return .{};
     const block: Block = try .init(gpa, out.spans.items);
     errdefer block.deinit(gpa);
     var typed_len: usize = 0;
@@ -218,8 +240,23 @@ pub fn renderFolded(
     if (typed_len == 0) typed_len = block.text.len;
     std.debug.assert(block.runs.len == out.tokens.items.len);
     const single = sections.items.len == 1 and sections.items[0].kind == .content;
-    const owned_sections = try gpa.dupe(Section, if (single) &.{} else sections.items);
-    errdefer gpa.free(owned_sections);
+    const owned_sections: []const Section = if (single) &.{} else blk: {
+        const copy = try gpa.alloc(Section, sections.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (copy[0..built]) |section| {
+                if (section.actions.len > 0) owned.deinit(gpa, section.actions);
+            }
+            gpa.free(copy);
+        }
+        for (sections.items, 0..) |section, i| {
+            copy[i] = section;
+            copy[i].actions = if (section.actions.len > 0) try owned.dupe(gpa, section.actions) else &.{};
+            built = i + 1;
+        }
+        break :blk copy;
+    };
+    errdefer Section.deinitSections(gpa, owned_sections);
     if (!out.has_tokens) return .{ .block = block, .typed_len = typed_len, .sections = owned_sections };
     const tokens = try gpa.dupe(?syntax.Kind, out.tokens.items);
     return .{ .block = block, .tokens = tokens, .typed_len = typed_len, .sections = owned_sections };

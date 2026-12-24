@@ -11,6 +11,14 @@ const lua_ui = @import("ui.zig");
 
 /// The most levels that parts can nest.
 pub const max_levels = 16;
+/// The most actions a single part can declare.
+pub const max_actions = 16;
+/// Maximum byte length of a part action's optional `label`.
+pub const max_action_label_bytes = 128;
+/// Maximum byte length of a part action's optional `icon`.
+pub const max_action_icon_bytes = 64;
+/// Maximum JSON byte size of a single part action's `args`.
+pub const max_action_args_bytes = 64 * 1024;
 
 const Part = content.Part;
 
@@ -20,7 +28,7 @@ pub fn isList(state: State, index: c_int) bool {
     defer c.lua_settop(state, top);
     if (c.lua_rawgeti(state, index, 1) != c.LUA_TTABLE) return false;
     const first = c.lua_gettop(state);
-    for ([_][:0]const u8{ "bundle", "title", "parts" }) |field| {
+    for ([_][:0]const u8{ "bundle", "title", "parts", "actions" }) |field| {
         if (c.lua_getfield(state, first, field) != c.LUA_TNIL) return true;
     }
     return false;
@@ -75,7 +83,7 @@ fn readSiblings(
     }
 }
 
-/// Reads the title, the fold and the id of the part at `table`.
+/// Reads the title, fold, id, and actions of the part at `table`.
 fn readHead(state: State, arena: Allocator, table: c_int, who: []const u8, part: *Part) void {
     defer c.lua_settop(state, table);
     if (c.lua_getfield(state, table, "title") != c.LUA_TNIL) {
@@ -83,8 +91,9 @@ fn readHead(state: State, arena: Allocator, table: c_int, who: []const u8, part:
         const title: content.Block = content.Block.init(arena, spans) catch lua.outOfMemory(state);
         if (title.text.len > 0) part.title = title;
     }
-    if (part.title == null and c.lua_getfield(state, table, "bundle") == c.LUA_TNIL) {
-        lua.raise(state, "{s}: a part needs a title or a bundle", .{who});
+    part.actions = readActions(state, arena, table, who);
+    if (part.title == null and part.actions.len == 0 and c.lua_getfield(state, table, "bundle") == c.LUA_TNIL) {
+        lua.raise(state, "{s}: a part needs a title, a bundle, or actions", .{who});
     }
     const fold_type = c.lua_getfield(state, table, "fold");
     if (fold_type != c.LUA_TNIL) {
@@ -101,6 +110,152 @@ fn readHead(state: State, arena: Allocator, table: c_int, who: []const u8, part:
         }
         part.id = arena.dupe(u8, id) catch lua.outOfMemory(state);
     }
+}
+
+fn hasControlChar(bytes: []const u8) bool {
+    for (bytes) |ch| {
+        if (ch < 0x20 or ch == 0x7f) return true;
+    }
+    return false;
+}
+
+fn readActionText(
+    state: State,
+    arena: Allocator,
+    table: c_int,
+    who: []const u8,
+    index: usize,
+    field: [:0]const u8,
+    max_bytes: ?usize,
+) ?[]const u8 {
+    defer c.lua_settop(state, table);
+    return switch (c.lua_getfield(state, table, field)) {
+        c.LUA_TNIL => null,
+        c.LUA_TSTRING => blk: {
+            const raw = lua.string(state, -1) orelse "";
+            if (!std.unicode.utf8ValidateSlice(raw) or hasControlChar(raw)) {
+                lua.raise(
+                    state,
+                    "{s}: part action {d} {s} must be valid UTF-8 without control characters",
+                    .{ who, index, field },
+                );
+            }
+            if (raw.len == 0) break :blk null;
+            if (max_bytes) |limit| {
+                if (raw.len > limit) {
+                    lua.raise(state, "{s}: part action {d} {s} exceeds {d} bytes", .{ who, index, field, limit });
+                }
+            }
+            break :blk arena.dupe(u8, raw) catch lua.outOfMemory(state);
+        },
+        else => lua.raise(state, "{s}: part action {d} {s} must be a string", .{ who, index, field }),
+    };
+}
+
+fn readActionItem(state: State, arena: Allocator, item: c_int, who: []const u8, index: usize) Part.Action {
+    defer c.lua_settop(state, item);
+    c.lua_pushnil(state);
+    while (c.lua_next(state, item) != 0) : (c.lua_settop(state, -2)) {
+        if (c.lua_type(state, -2) != c.LUA_TSTRING) {
+            lua.raise(state, "{s}: part action {d} field name must be a string", .{ who, index });
+        }
+        const key = lua.string(state, -2) orelse "";
+        if (!std.mem.eql(u8, key, "name") and
+            !std.mem.eql(u8, key, "label") and
+            !std.mem.eql(u8, key, "icon") and
+            !std.mem.eql(u8, key, "args"))
+        {
+            lua.raise(state, "{s}: part action {d} has unknown field {s}", .{ who, index, key });
+        }
+    }
+
+    const raw_name = readActionText(state, arena, item, who, index, "name", null) orelse
+        lua.raise(state, "{s}: part action {d} name must be a non-empty string", .{ who, index });
+    const trimmed_name = std.mem.trim(u8, raw_name, &std.ascii.whitespace);
+    if (trimmed_name.len == 0) {
+        lua.raise(state, "{s}: part action {d} name must be a non-empty string", .{ who, index });
+    }
+    if (trimmed_name.len > lua_ui.max_action_name_bytes) {
+        lua.raise(
+            state,
+            "{s}: part action {d} name exceeds {d} bytes",
+            .{ who, index, lua_ui.max_action_name_bytes },
+        );
+    }
+
+    const label = readActionText(state, arena, item, who, index, "label", max_action_label_bytes);
+    const icon = readActionText(state, arena, item, who, index, "icon", max_action_icon_bytes);
+
+    const args_json: []const u8 = blk: {
+        defer c.lua_settop(state, item);
+        switch (c.lua_getfield(state, item, "args")) {
+            c.LUA_TNIL => break :blk "",
+            c.LUA_TTABLE => {},
+            else => lua.raise(state, "{s}: part action {d} args must be a table", .{ who, index }),
+        }
+        var problem: []const u8 = "";
+        break :blk lua.toJsonLimited(
+            arena,
+            state,
+            c.lua_gettop(state),
+            max_action_args_bytes,
+            &problem,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => lua.outOfMemory(state),
+            error.LimitExceeded => lua.raise(
+                state,
+                "{s}: part action {d} args exceeds {d} KB",
+                .{ who, index, max_action_args_bytes / 1024 },
+            ),
+            error.Unsupported => lua.raise(state, "{s}: part action {d} args: {s}", .{ who, index, problem }),
+        };
+    };
+
+    return .{
+        .name = trimmed_name,
+        .label = label,
+        .icon = icon,
+        .args = .{ .text = args_json },
+    };
+}
+
+fn readActions(state: State, arena: Allocator, table: c_int, who: []const u8) []const Part.Action {
+    defer c.lua_settop(state, table);
+    switch (c.lua_getfield(state, table, "actions")) {
+        c.LUA_TNIL => return &.{},
+        c.LUA_TTABLE => {},
+        else => lua.raise(state, "{s}: actions must be a list of tables", .{who}),
+    }
+    const list = c.lua_gettop(state);
+    const count = c.lua_rawlen(state, list);
+    var entries: usize = 0;
+    c.lua_pushnil(state);
+    while (c.lua_next(state, list) != 0) : (c.lua_settop(state, -2)) {
+        if (c.lua_type(state, -2) != c.LUA_TNUMBER or c.lua_isinteger(state, -2) == 0) {
+            lua.raise(state, "{s}: actions must be a list of tables", .{who});
+        }
+        const idx = c.lua_tointegerx(state, -2, null);
+        if (idx < 1 or idx > @as(c.lua_Integer, @intCast(count))) {
+            lua.raise(state, "{s}: actions must be a list of tables", .{who});
+        }
+        entries += 1;
+    }
+    if (entries != count) {
+        lua.raise(state, "{s}: actions must be a list of tables", .{who});
+    }
+    if (count > max_actions) {
+        lua.raise(state, "{s}: a part may have at most {d} actions", .{ who, max_actions });
+    }
+    if (count == 0) return &.{};
+    const out = arena.alloc(Part.Action, count) catch lua.outOfMemory(state);
+    for (1..count + 1) |i| {
+        if (c.lua_rawgeti(state, list, @intCast(i)) != c.LUA_TTABLE) {
+            lua.raise(state, "{s}: part action {d} must be a table", .{ who, i });
+        }
+        out[i - 1] = readActionItem(state, arena, c.lua_gettop(state), who, i);
+        c.lua_settop(state, list);
+    }
+    return out;
 }
 
 /// Reads the bundle, the file and the audience of the part at `table`.

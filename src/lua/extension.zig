@@ -10260,6 +10260,50 @@ test "rendercall and renderresult customize collapsed, open, nil and default too
     }
 }
 
+test "renderresult preserves Part.actions and rejects invalid action specs" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+
+    try t.loadClean(
+        \\jig.tool {
+        \\  name = "action_tool",
+        \\  description = "tool returning part actions",
+        \\  execute = function(ctx) ctx.output("done") return { id = 7 } end,
+        \\  renderresult = function(_, result)
+        \\    return "ok", {
+        \\      {
+        \\        title = "Result",
+        \\        actions = {
+        \\          { name = "tool.open", label = "Open", icon = "external", args = { id = result.result.id } },
+        \\          { name = "tool.retry", label = "", icon = "" },
+        \\        },
+        \\        bundle = { ["text/plain"] = "output" },
+        \\      },
+        \\      {
+        \\        actions = { { name = "tool.more" } },
+        \\      },
+        \\    }
+        \\  end,
+        \\}
+    );
+
+    const res = t.call("action_tool", "{}");
+    try testing.expectEqual(@as(usize, 2), res.body.len);
+    try testing.expectEqual(@as(usize, 2), res.body[0].actions.len);
+    try testing.expectEqualStrings("tool.open", res.body[0].actions[0].name);
+    try testing.expectEqualStrings("Open", res.body[0].actions[0].label.?);
+    try testing.expectEqualStrings("external", res.body[0].actions[0].icon.?);
+    try testing.expectEqualStrings("{\"id\":7}", res.body[0].actions[0].args.text);
+    try testing.expectEqualStrings("tool.retry", res.body[0].actions[1].name);
+    try testing.expectEqual(@as(?[]const u8, null), res.body[0].actions[1].label);
+    try testing.expectEqual(@as(?[]const u8, null), res.body[0].actions[1].icon);
+    try testing.expectEqualStrings("", res.body[0].actions[1].args.text);
+    try testing.expectEqual(@as(usize, 1), res.body[1].actions.len);
+    try testing.expectEqualStrings("tool.more", res.body[1].actions[0].name);
+    try testing.expectEqual(@as(usize, 0), t.host.notices.items.len);
+}
+
 test "a render function that fails shows as a tool without one, with a notice" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
@@ -14384,6 +14428,23 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         \\assert(tree[1].parts[2].bundle["text/plain"] == "b")
         \\jig.ui.surfaces.set("copy", { body = tree })
         \\assert(jig.json.encode(jig.ui.surfaces.get("copy").body) == jig.json.encode(tree))
+        \\jig.ui.surfaces.set("act", { body = {
+        \\  {
+        \\    title = "Card",
+        \\    actions = {
+        \\      { name = "card.open", label = "Open", icon = "eye", args = { n = 3 } },
+        \\    },
+        \\    bundle = { ["text/plain"] = "hi" },
+        \\  },
+        \\  {
+        \\    actions = { { name = "card.refresh" } },
+        \\  },
+        \\} })
+        \\local act = jig.ui.surfaces.get("act").body
+        \\assert(#act == 2 and #act[1].actions == 1)
+        \\assert(act[1].actions[1].name == "card.open" and act[1].actions[1].label == "Open")
+        \\assert(act[1].actions[1].icon == "eye" and act[1].actions[1].args.n == 3)
+        \\assert(act[2].actions[1].name == "card.refresh" and act[2].actions[1].label == nil)
     );
     const wrong = [_]struct { []const u8, []const u8 }{
         .{ "jig.ui.surfaces.get(1)", "jig.ui.surfaces.get: id must be a string" },
@@ -14414,7 +14475,7 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { parts = { { title = 'y' } } } } })",
-            "jig.ui.surfaces.set: a part needs a title or a bundle",
+            "jig.ui.surfaces.set: a part needs a title, a bundle, or actions",
         },
         .{
             "local p = { title = 'x' } p.parts = { p } jig.ui.surfaces.set('a', { body = { p } })",
@@ -14449,10 +14510,68 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
             "jig.ui.surfaces.set('a', { body = 'x' }, { persist = 1 })",
             "jig.ui.surfaces.set: persist must be a boolean",
         },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = 'bad' } } })",
+            "jig.ui.surfaces.set: actions must be a list of tables",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { name = 'foo' } } } })",
+            "jig.ui.surfaces.set: actions must be a list of tables",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { 'bad' } } } })",
+            "jig.ui.surfaces.set: part action 1 must be a table",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { {} } } } })",
+            "jig.ui.surfaces.set: part action 1 name must be a non-empty string",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { " ++
+                "{ name = string.rep('a', 129) } } } } })",
+            "jig.ui.surfaces.set: part action 1 name exceeds 128 bytes",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { " ++
+                "{ name = 'ok', label = string.rep('b', 129) } } } } })",
+            "jig.ui.surfaces.set: part action 1 label exceeds 128 bytes",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { " ++
+                "{ name = 'ok', icon = string.rep('c', 65) } } } } })",
+            "jig.ui.surfaces.set: part action 1 icon exceeds 64 bytes",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { " ++
+                "{ name = 'ok', args = { big = string.rep('z', 65 * 1024) } } } } } })",
+            "jig.ui.surfaces.set: part action 1 args exceeds 64 KB",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { { name = 'a\\nb' } } } } })",
+            "jig.ui.surfaces.set: part action 1 name must be valid UTF-8 without control characters",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { { name = 'ok', extra = 1 } } } } })",
+            "jig.ui.surfaces.set: part action 1 has unknown field extra",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { { name = 'ok', args = 'str' } } } } })",
+            "jig.ui.surfaces.set: part action 1 args must be a table",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { " ++
+                "{ name = 'ok', args = { fn = function() end } } } } } })",
+            "jig.ui.surfaces.set: part action 1 args:",
+        },
+        .{
+            "local a = {} for i = 1, 17 do a[i] = { name = 'act' .. i } end " ++
+                "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = a } } })",
+            "jig.ui.surfaces.set: a part may have at most 16 actions",
+        },
     };
     for (wrong) |case| {
         try t.load(case[0]);
-        try testing.expectStringEndsWith(t.lastNotice(), case[1]);
+        try testing.expect(std.mem.find(u8, t.lastNotice(), case[1]) != null);
     }
     var drained = store.drainPending();
     defer {

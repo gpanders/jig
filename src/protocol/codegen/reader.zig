@@ -17,6 +17,7 @@ const omit_defaults = [_]type{
     content.File,
     content.File.Highlight,
     content.Part,
+    content.Part.Action,
 };
 
 const incoming = reachable(&.{ protocol.Message, protocol.Response.Result });
