@@ -6502,6 +6502,42 @@ test "display records stay out of model history, preserve tool pairing, and comp
     try testing.expectEqualStrings("Architecture diagram", hydrated[0].bundle.plain().?);
 }
 
+test "surface part with mime_input round-trips through journal and hydrateDisplayParts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    const payload =
+        "{\"action\":\"panel.ask\",\"placeholder\":\"Type here\",\"label\":\"Send\"," ++
+        "\"value\":\"draft\",\"field\":\"question\",\"args\":{\"surface_id\":\"panel\"}}";
+    const surface_parts = [_]Display.Part{.{
+        .id = "prompt",
+        .bundle = .{ .entries = &.{
+            .{ .mime = content.mime_input, .value = .{ .json = payload } },
+            .{ .mime = content.mime_plain, .value = .{ .text = "Fallback" } },
+        } },
+    }};
+
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    _ = try journal.surface("panel", test_id, "Panel", &surface_parts, "", "", &.{}, 10);
+    journal.close();
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    reopened.close();
+
+    try testing.expectEqual(@as(usize, 1), loaded.surfaces.len);
+    const hydrated = try hydrateDisplayParts(testing.allocator, io, tmp.dir, test_id, loaded.surfaces[0].parts);
+    defer content.deinitBody(testing.allocator, hydrated);
+
+    try testing.expectEqual(@as(usize, 1), hydrated.len);
+    const input_val = hydrated[0].bundle.get(content.mime_input).?;
+    try testing.expectEqualStrings(payload, input_val.json);
+    try testing.expectEqualStrings("Fallback", hydrated[0].bundle.plain().?);
+}
+
 test "trimSession trims state and prunes dead surface artifacts without compressing" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

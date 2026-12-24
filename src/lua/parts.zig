@@ -19,6 +19,14 @@ pub const max_action_label_bytes = 128;
 pub const max_action_icon_bytes = 64;
 /// Maximum JSON byte size of a single part action's `args`.
 pub const max_action_args_bytes = 64 * 1024;
+/// Maximum byte length of an input part's optional `placeholder`.
+pub const max_input_placeholder_bytes = 256;
+/// Maximum byte length of an input part's optional `label`.
+pub const max_input_label_bytes = 64;
+/// Maximum byte length of an input part's optional `value`.
+pub const max_input_value_bytes = 4096;
+/// Maximum byte length of an input part's optional `field`.
+pub const max_input_field_bytes = 64;
 
 const Part = content.Part;
 
@@ -258,6 +266,181 @@ fn readActions(state: State, arena: Allocator, table: c_int, who: []const u8) []
     return out;
 }
 
+fn checkInputKeys(state: State, item: c_int, who: []const u8) void {
+    defer c.lua_settop(state, item);
+    c.lua_pushnil(state);
+    while (c.lua_next(state, item) != 0) : (c.lua_settop(state, -2)) {
+        if (c.lua_type(state, -2) != c.LUA_TSTRING) {
+            lua.raise(state, "{s}: input part field name must be a string", .{who});
+        }
+        const key = lua.string(state, -2) orelse "";
+        if (!std.mem.eql(u8, key, "action") and
+            !std.mem.eql(u8, key, "placeholder") and
+            !std.mem.eql(u8, key, "label") and
+            !std.mem.eql(u8, key, "value") and
+            !std.mem.eql(u8, key, "field") and
+            !std.mem.eql(u8, key, "args"))
+        {
+            lua.raise(state, "{s}: input part has unknown field {s}", .{ who, key });
+        }
+    }
+}
+
+const InputTextOpts = struct {
+    max_bytes: usize,
+    reject_controls: bool = true,
+    keep_empty: bool = false,
+};
+
+fn readInputText(
+    state: State,
+    arena: Allocator,
+    item: c_int,
+    who: []const u8,
+    field: [:0]const u8,
+    opts: InputTextOpts,
+) ?[]const u8 {
+    defer c.lua_settop(state, item);
+    return switch (c.lua_getfield(state, item, field)) {
+        c.LUA_TNIL => null,
+        c.LUA_TSTRING => blk: {
+            const raw = lua.string(state, -1) orelse "";
+            if (!std.unicode.utf8ValidateSlice(raw)) {
+                if (opts.reject_controls) {
+                    lua.raise(state, "{s}: input {s} must be valid UTF-8 without control characters", .{ who, field });
+                }
+                lua.raise(state, "{s}: input {s} must be valid UTF-8", .{ who, field });
+            }
+            if (opts.reject_controls and hasControlChar(raw)) {
+                lua.raise(state, "{s}: input {s} must be valid UTF-8 without control characters", .{ who, field });
+            }
+            if (raw.len > opts.max_bytes) {
+                lua.raise(state, "{s}: input {s} exceeds {d} bytes", .{ who, field, opts.max_bytes });
+            }
+            if (raw.len == 0 and !opts.keep_empty) break :blk null;
+            break :blk arena.dupe(u8, raw) catch lua.outOfMemory(state);
+        },
+        else => lua.raise(state, "{s}: input {s} must be a string", .{ who, field }),
+    };
+}
+
+fn readInputArgs(state: State, arena: Allocator, item: c_int, who: []const u8) []const u8 {
+    defer c.lua_settop(state, item);
+    switch (c.lua_getfield(state, item, "args")) {
+        c.LUA_TNIL => return "",
+        c.LUA_TTABLE => {},
+        else => lua.raise(state, "{s}: input args must be a table", .{who}),
+    }
+    var problem: []const u8 = "";
+    const encoded = lua.toJsonLimited(
+        arena,
+        state,
+        c.lua_gettop(state),
+        max_action_args_bytes,
+        &problem,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => lua.outOfMemory(state),
+        error.LimitExceeded => lua.raise(
+            state,
+            "{s}: input args exceeds {d} KB",
+            .{ who, max_action_args_bytes / 1024 },
+        ),
+        error.Unsupported => lua.raise(state, "{s}: input args: {s}", .{ who, problem }),
+    };
+    if (encoded.len == 0 or encoded[0] != '{') {
+        lua.raise(state, "{s}: input args must be a JSON object", .{who});
+    }
+    return encoded;
+}
+
+fn readInputEntry(state: State, arena: Allocator, index: c_int, who: []const u8) []const u8 {
+    const item = c.lua_absindex(state, index);
+    if (c.lua_type(state, item) != c.LUA_TTABLE) {
+        lua.raise(state, "{s}: input part must be a table", .{who});
+    }
+    checkInputKeys(state, item, who);
+
+    const raw_action = readInputText(state, arena, item, who, "action", .{
+        .max_bytes = lua_ui.max_action_name_bytes,
+    }) orelse lua.raise(state, "{s}: input action must be a non-empty string", .{who});
+    const action = std.mem.trim(u8, raw_action, &std.ascii.whitespace);
+    if (action.len == 0) {
+        lua.raise(state, "{s}: input action must be a non-empty string", .{who});
+    }
+
+    const placeholder = readInputText(state, arena, item, who, "placeholder", .{
+        .max_bytes = max_input_placeholder_bytes,
+    });
+    const label = readInputText(state, arena, item, who, "label", .{
+        .max_bytes = max_input_label_bytes,
+    });
+    const value = readInputText(state, arena, item, who, "value", .{
+        .max_bytes = max_input_value_bytes,
+        .keep_empty = true,
+    });
+    const field_raw = readInputText(state, arena, item, who, "field", .{
+        .max_bytes = max_input_field_bytes,
+        .keep_empty = true,
+    });
+    const field: ?[]const u8 = if (field_raw) |f| blk: {
+        const trimmed = std.mem.trim(u8, f, &std.ascii.whitespace);
+        if (trimmed.len == 0) lua.raise(state, "{s}: input field must be a non-empty string", .{who});
+        break :blk trimmed;
+    } else null;
+    const args_json = readInputArgs(state, arena, item, who);
+
+    const spec: content.PartInput = .{
+        .action = action,
+        .placeholder = placeholder,
+        .label = label,
+        .value = value,
+        .field = field,
+        .args = .{ .text = args_json },
+    };
+    return std.json.Stringify.valueAlloc(arena, spec, .{}) catch lua.outOfMemory(state);
+}
+
+fn splitInputBundle(state: State, arena: Allocator, fields: c_int, who: []const u8) ?[]const u8 {
+    defer c.lua_settop(state, fields);
+    if (c.lua_getfield(state, fields, "bundle") != c.LUA_TTABLE) return null;
+    const bundle = c.lua_gettop(state);
+    const has_input = c.lua_getfield(state, bundle, content.mime_input) != c.LUA_TNIL;
+    if (!has_input) {
+        c.lua_settop(state, bundle);
+        c.lua_pushnil(state);
+        if (c.lua_next(state, bundle) == 0) {
+            c.lua_pushnil(state);
+            c.lua_setfield(state, fields, "bundle");
+        }
+        return null;
+    }
+    const encoded = readInputEntry(state, arena, c.lua_gettop(state), who);
+    c.lua_settop(state, bundle);
+    c.lua_createtable(state, 0, 2);
+    const rest = c.lua_gettop(state);
+    var kept: usize = 0;
+    c.lua_pushnil(state);
+    while (c.lua_next(state, bundle) != 0) {
+        const is_input = c.lua_type(state, -2) == c.LUA_TSTRING and
+            std.mem.eql(u8, lua.string(state, -2) orelse "", content.mime_input);
+        if (is_input) {
+            c.lua_settop(state, -2);
+            continue;
+        }
+        c.lua_pushvalue(state, -2);
+        c.lua_insert(state, -2);
+        c.lua_rawset(state, rest);
+        kept += 1;
+    }
+    if (kept > 0) {
+        c.lua_setfield(state, fields, "bundle");
+    } else {
+        c.lua_pushnil(state);
+        c.lua_setfield(state, fields, "bundle");
+    }
+    return encoded;
+}
+
 /// Reads the bundle, the file and the audience of the part at `table`.
 fn readContent(state: State, arena: Allocator, table: c_int, who: []const u8) Part {
     defer c.lua_settop(state, table);
@@ -267,27 +450,29 @@ fn readContent(state: State, arena: Allocator, table: c_int, who: []const u8) Pa
         _ = c.lua_getfield(state, table, field);
         c.lua_setfield(state, fields, field);
     }
-    if (c.lua_getfield(state, fields, "bundle") == c.LUA_TTABLE) {
-        c.lua_pushnil(state);
-        if (c.lua_next(state, -2) == 0) {
-            c.lua_pushnil(state);
-            c.lua_setfield(state, fields, "bundle");
-        }
-        c.lua_settop(state, fields);
-    }
+    const input_json = splitInputBundle(state, arena, fields, who);
     c.lua_settop(state, fields);
     c.lua_pushnil(state);
-    if (c.lua_next(state, fields) == 0) return .{};
-    c.lua_settop(state, fields);
-    var problem: []const u8 = "";
-    const encoded = lua.toJson(arena, state, fields, &problem) catch |err| switch (err) {
-        error.OutOfMemory => lua.outOfMemory(state),
-        error.Unsupported => lua.raise(state, "{s}: body: {s}", .{ who, problem }),
+    var part: Part = if (c.lua_next(state, fields) == 0) .{} else blk: {
+        c.lua_settop(state, fields);
+        var problem: []const u8 = "";
+        const encoded = lua.toJson(arena, state, fields, &problem) catch |err| switch (err) {
+            error.OutOfMemory => lua.outOfMemory(state),
+            error.Unsupported => lua.raise(state, "{s}: body: {s}", .{ who, problem }),
+        };
+        break :blk std.json.parseFromSliceLeaky(Part, arena, encoded, .{}) catch |err| switch (err) {
+            error.OutOfMemory => lua.outOfMemory(state),
+            else => lua.raise(state, "{s}: invalid body part", .{who}),
+        };
     };
-    return std.json.parseFromSliceLeaky(Part, arena, encoded, .{}) catch |err| switch (err) {
-        error.OutOfMemory => lua.outOfMemory(state),
-        else => lua.raise(state, "{s}: invalid body part", .{who}),
-    };
+    if (input_json) |raw| {
+        const old = part.bundle.entries;
+        const entries = arena.alloc(content.Bundle.Entry, old.len + 1) catch lua.outOfMemory(state);
+        @memcpy(entries[0..old.len], old);
+        entries[old.len] = .{ .mime = content.mime_input, .value = .{ .json = raw } };
+        part.bundle.entries = entries;
+    }
+    return part;
 }
 
 fn pushSiblings(state: State, arena: Allocator, body: content.Body, next: *usize, parent: ?u8) void {

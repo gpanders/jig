@@ -14445,6 +14445,36 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         \\assert(act[1].actions[1].name == "card.open" and act[1].actions[1].label == "Open")
         \\assert(act[1].actions[1].icon == "eye" and act[1].actions[1].args.n == 3)
         \\assert(act[2].actions[1].name == "card.refresh" and act[2].actions[1].label == nil)
+        \\jig.ui.surfaces.set("inp", { body = {
+        \\  {
+        \\    id = "ask",
+        \\    bundle = {
+        \\      ["application/vnd.jig.input+json"] = {
+        \\        action = "review.ask",
+        \\        placeholder = "Ask about this...",
+        \\        label = "Ask",
+        \\        value = "",
+        \\        field = "question",
+        \\        args = { surface_id = "inp", rev = 2 },
+        \\      },
+        \\      ["text/plain"] = "Ask fallback",
+        \\    },
+        \\  },
+        \\  {
+        \\    bundle = {
+        \\      ["application/vnd.jig.input+json"] = { action = "review.ping" },
+        \\    },
+        \\  },
+        \\} })
+        \\local inp = jig.ui.surfaces.get("inp").body
+        \\assert(#inp == 2)
+        \\local i1 = inp[1].bundle["application/vnd.jig.input+json"]
+        \\assert(i1.action == "review.ask" and i1.placeholder == "Ask about this...")
+        \\assert(i1.label == "Ask" and i1.value == "" and i1.field == "question")
+        \\assert(i1.args.surface_id == "inp" and i1.args.rev == 2)
+        \\assert(inp[1].bundle["text/plain"] == "Ask fallback")
+        \\local i2 = inp[2].bundle["application/vnd.jig.input+json"]
+        \\assert(i2.action == "review.ping" and i2.label == nil and i2.field == nil)
     );
     const wrong = [_]struct { []const u8, []const u8 }{
         .{ "jig.ui.surfaces.get(1)", "jig.ui.surfaces.get: id must be a string" },
@@ -14567,6 +14597,107 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
             "local a = {} for i = 1, 17 do a[i] = { name = 'act' .. i } end " ++
                 "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = a } } })",
             "jig.ui.surfaces.set: a part may have at most 16 actions",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = 'bad' } } } })",
+            "jig.ui.surfaces.set: input part must be a table",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = {} } } } })",
+            "jig.ui.surfaces.set: input action must be a non-empty string",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = '  ' } } } } })",
+            "jig.ui.surfaces.set: input action must be a non-empty string",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = string.rep('a', 129) } } } } })",
+            "jig.ui.surfaces.set: input action exceeds 128 bytes",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'a\\nb' } } } } })",
+            "jig.ui.surfaces.set: input action must be valid UTF-8 without control characters",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', extra = 1 } } } } })",
+            "jig.ui.surfaces.set: input part has unknown field extra",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', placeholder = string.rep('p', 257) } } } } })",
+            "jig.ui.surfaces.set: input placeholder exceeds 256 bytes",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', placeholder = 'a\\tb' } } } } })",
+            "jig.ui.surfaces.set: input placeholder must be valid UTF-8 without control characters",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', label = string.rep('l', 65) } } } } })",
+            "jig.ui.surfaces.set: input label exceeds 64 bytes",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', value = string.rep('v', 4097) } } } } })",
+            "jig.ui.surfaces.set: input value exceeds 4096 bytes",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', value = '\\255' } } } } })",
+            "jig.ui.surfaces.set: input value must be valid UTF-8",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', field = '' } } } } })",
+            "jig.ui.surfaces.set: input field must be a non-empty string",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', field = '   ' } } } } })",
+            "jig.ui.surfaces.set: input field must be a non-empty string",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', value = 'a\\nb' } } } } })",
+            "jig.ui.surfaces.set: input value must be valid UTF-8 without control characters",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', value = 'a\\0b' } } } } })",
+            "jig.ui.surfaces.set: input value must be valid UTF-8 without control characters",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', field = string.rep('f', 65) } } } } })",
+            "jig.ui.surfaces.set: input field exceeds 64 bytes",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', args = 'bad' } } } } })",
+            "jig.ui.surfaces.set: input args must be a table",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', args = { 1, 2 } } } } } })",
+            "jig.ui.surfaces.set: input args must be a JSON object",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', " ++
+                "args = { big = string.rep('z', 65 * 1024) } } } } } })",
+            "jig.ui.surfaces.set: input args exceeds 64 KB",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', args = { fn = function() end } } } } } })",
+            "jig.ui.surfaces.set: input args:",
         },
     };
     for (wrong) |case| {

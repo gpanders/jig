@@ -214,10 +214,62 @@ pub const Block = struct {
 
 pub const mime_plain = "text/plain";
 pub const mime_segments = "application/vnd.jig.segments+json";
+pub const mime_input = "application/vnd.jig.input+json";
 pub const mime_diff = "text/x-diff";
 pub const mime_markdown = "text/markdown";
 pub const mime_html = "text/html";
 pub const mime_svg = "image/svg+xml";
+
+/// Declarative single-line text input payload (`application/vnd.jig.input+json`).
+pub const PartInput = struct {
+    /// Registered action name to invoke via `action_run`.
+    action: []const u8,
+    /// Optional placeholder shown when the field is empty.
+    placeholder: ?[]const u8 = null,
+    /// Optional submit button label. UIs fall back to `"Submit"`.
+    label: ?[]const u8 = null,
+    /// Optional initial text value.
+    value: ?[]const u8 = null,
+    /// Optional key under which submitted text is merged into `args`. Defaults to `"text"`.
+    field: ?[]const u8 = null,
+    /// Optional JSON object of base arguments merged before `[field]`.
+    args: Json = .{},
+
+    pub fn jsonStringify(self: PartInput, json: *std.json.Stringify) std.Io.Writer.Error!void {
+        try json.beginObject();
+        try json.objectField("action");
+        try json.write(self.action);
+        if (self.placeholder) |placeholder| {
+            try json.objectField("placeholder");
+            try json.write(placeholder);
+        }
+        if (self.label) |label| {
+            try json.objectField("label");
+            try json.write(label);
+        }
+        if (self.value) |value| {
+            try json.objectField("value");
+            try json.write(value);
+        }
+        if (self.field) |field| {
+            try json.objectField("field");
+            try json.write(field);
+        }
+        if (self.args.text.len > 0) {
+            try json.objectField("args");
+            try json.write(self.args);
+        }
+        try json.endObject();
+    }
+
+    pub fn dupe(self: PartInput, gpa: std.mem.Allocator) std.mem.Allocator.Error!PartInput {
+        return deep.dupe(gpa, self);
+    }
+
+    pub fn deinit(self: PartInput, gpa: std.mem.Allocator) void {
+        deep.deinit(gpa, self);
+    }
+};
 
 /// Returns whether `pattern` (exact MIME type, `type/*`, or `*/*`) matches `mime`.
 pub fn mimeMatches(pattern: []const u8, mime: []const u8) bool {
@@ -427,6 +479,14 @@ pub const Bundle = struct {
         const value = self.get(mime_segments) orelse return null;
         return switch (value) {
             .segments => |b| b,
+            else => null,
+        };
+    }
+
+    pub fn input(self: Bundle) ?[]const u8 {
+        const value = self.get(mime_input) orelse return null;
+        return switch (value) {
+            .json => |raw| raw,
             else => null,
         };
     }
@@ -1580,4 +1640,42 @@ test "Part.actions round-trips through JSON, omits defaults, and survives negoti
     try testing.expectEqualStrings("{\"rev\":42}", negotiated[0].actions[1].args.text);
     try testing.expectEqual(@as(usize, 1), negotiated[1].actions.len);
     try testing.expectEqualStrings("retry", negotiated[1].actions[0].name);
+}
+
+test "mime_input round-trips through JSON and negotiates with fallback" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqualStrings("application/vnd.jig.input+json", mime_input);
+
+    const payload =
+        "{\"action\":\"review.ask\",\"placeholder\":\"Ask...\",\"label\":\"Ask\"," ++
+        "\"value\":\"\",\"field\":\"question\",\"args\":{\"id\":7}}";
+    const body: Body = &.{.{
+        .id = "ask",
+        .bundle = .{ .entries = &.{
+            .{ .mime = mime_input, .value = .{ .json = payload } },
+            .{ .mime = mime_plain, .value = .{ .text = "Ask about #7" } },
+        } },
+    }};
+
+    const encoded = try std.json.Stringify.valueAlloc(arena, body, .{});
+    const parsed = try std.json.parseFromSliceLeaky(Body, arena, encoded, .{});
+    const duped = try dupeBody(gpa, parsed);
+    defer deinitBody(gpa, duped);
+    try testing.expect(eqlBody(body, duped));
+
+    const accepted = try negotiateBody(gpa, duped, &.{ mime_segments, mime_input, "text/*" });
+    defer deinitBody(gpa, accepted);
+    try testing.expectEqual(@as(usize, 1), accepted[0].bundle.entries.len);
+    try testing.expectEqualStrings(mime_input, accepted[0].bundle.entries[0].mime);
+    try testing.expectEqualStrings(payload, accepted[0].bundle.entries[0].value.json);
+
+    const fallback = try negotiateBody(gpa, duped, &.{ mime_segments, "text/*" });
+    defer deinitBody(gpa, fallback);
+    try testing.expectEqual(@as(usize, 1), fallback[0].bundle.entries.len);
+    try testing.expectEqualStrings(mime_plain, fallback[0].bundle.entries[0].mime);
+    try testing.expectEqualStrings("Ask about #7", fallback[0].bundle.plain().?);
 }
