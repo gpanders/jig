@@ -72,6 +72,7 @@ The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Cha
 - `zig build bench -- --json` prints each result as a line of JSON. `--once` runs each benchmark once without timing, for Cachegrind. On Linux, `mise run bench-record` builds a `ReleaseSafe` `jig` executable, runs each benchmark and program benchmark under Cachegrind, and writes the counts and executable size as a JSON record to `zig-out/bench.json`. The site's benchmarks page plots these records. CI stores a record for each commit on master.
 - `zig build bench -- --write-session STATE CWD MB` writes a synthetic session of about MB megabytes for the project in CWD. Run jig on it with `XDG_STATE_HOME=STATE`.
 - `node bench/web.mjs JIG STATE CWD SESSION` times the web UI's replay of a session in headless Chromium.
+- `node bench/web-power.mjs JIG` measures the CPU time and the requests of the web UI while it is idle, while an agent works, and while a reply streams. Compare two builds with it.
 - Tests that bound memory use `CountingAllocator` (`src/base/CountingAllocator.zig`), as the tests named "holds at most" do.
 
 ## Concurrency
