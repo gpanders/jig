@@ -56,6 +56,8 @@ The fake model answers the last paragraph of the last user message:
 | `$ COMMAND` | runs COMMAND with the bash tool |
 | `tools` | calls write twice and bash twice in `cwd` |
 | `agent` | starts a child agent that runs `slow` |
+| `agents N PROMPT` | starts N child agents that each run PROMPT |
+| `stream N` | streams N text deltas at once |
 | `slow` | prints a dot each second for 60 seconds, unless it is interrupted |
 | `sleep` | runs `sleep 60` with the bash tool |
 | `image` | writes `fake.png` and reads it with the read tool |

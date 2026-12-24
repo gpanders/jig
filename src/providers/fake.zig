@@ -85,6 +85,14 @@ pub const Fake = struct {
         if (std.mem.eql(u8, prompt, "agent")) {
             return startAgent(out);
         }
+        if (std.mem.startsWith(u8, prompt, "agents ")) {
+            return startAgents(out, prompt["agents ".len..]);
+        }
+        if (std.mem.startsWith(u8, prompt, "stream ")) {
+            const count = std.fmt.parseInt(u32, prompt["stream ".len..], 10) catch return error.Provider;
+            for (0..count) |_| out.textDelta("word ");
+            return .stop;
+        }
         if (std.mem.startsWith(u8, prompt, "$ ")) {
             return self.command(out, prompt["$ ".len..]);
         }
@@ -184,6 +192,23 @@ pub const Fake = struct {
             .name = "agent__spawn",
             .args_json = "{\"title\":\"Count slowly\",\"prompt\":\"slow\"}",
         });
+        return .tool_calls;
+    }
+
+    /// Starts as many child agents as the first word of `script` specifies,
+    /// each with the rest as its prompt.
+    fn startAgents(out: provider.StreamSink, script: []const u8) provider.StreamError!provider.Finish {
+        const count_text, const prompt = std.mem.cutScalar(u8, script, ' ') orelse return error.Provider;
+        const count = std.fmt.parseInt(u8, count_text, 10) catch return error.Provider;
+        var args_buffer: [1024]u8 = undefined;
+        const args = std.mem.print(&args_buffer, "{f}", .{
+            std.json.fmt(.{ .title = "Child", .prompt = prompt }, .{}),
+        }) catch return error.Provider;
+        for (0..count) |index| {
+            var id_buffer: [32]u8 = undefined;
+            const id = std.mem.print(&id_buffer, "call-agent-{d}", .{index}) catch return error.Provider;
+            out.toolCall(.{ .id = id, .name = "agent__spawn", .args_json = args });
+        }
         return .tool_calls;
     }
 

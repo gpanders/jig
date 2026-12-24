@@ -37,11 +37,36 @@ pub const Step = struct {
     request: []const u8 = "",
     /// Prefix of the line to wait for.
     until: []const u8,
+    /// How many matching lines to wait for.
+    count: u32 = 1,
     /// Substring required to match the line. Lines without it are skipped.
     with: []const u8 = "",
     /// Substring required in the matching `until` line. Without it, the run fails.
     expect: []const u8 = "",
 };
+
+/// Runs eight child agents that each stream 20000 deltas, while one client
+/// subscribes with `params`.
+fn streamSteps(comptime params: []const u8) []const Step {
+    return &.{
+        .{
+            .request = "{\"id\":2,\"method\":\"subscribe\",\"params\":" ++ params ++ "}",
+            .until = "{\"id\":2,",
+            .expect = "\"result\":",
+        },
+        .{
+            .request = "{\"id\":3,\"method\":\"prompt_send\"," ++
+                "\"params\":{\"agent\":\"SESSION\",\"text\":\"agents 8 stream 20000\"}}",
+            .until = "{\"id\":3,",
+            .expect = "\"result\":",
+        },
+        .{
+            .until = "{\"method\":\"job_ended\"",
+            .count = 8,
+            .expect = "\"completed\"",
+        },
+    };
+}
 
 pub const programs = [_]Program{
     .{
@@ -69,6 +94,17 @@ pub const programs = [_]Program{
                 .expect = "\"reason\":\"completed\"",
             },
         },
+    },
+    .{
+        .name = "core.agents",
+        .description = "Starts a core and runs eight child agents that stream at once. " ++
+            "One client gets only the end of each job.",
+        .steps = streamSteps("{\"events\":[\"job_ended\"]}"),
+    },
+    .{
+        .name = "core.agents all events",
+        .description = "The same as core.agents, but the client gets every message of every agent.",
+        .steps = streamSteps("{}"),
     },
     .{
         .name = "core.resume 40 MB",
@@ -242,8 +278,10 @@ fn exchange(arena: Allocator, reader: *Io.Reader, writer: *Io.Writer, steps: []c
         if (step.request.len > 0) {
             try send(writer, try std.mem.replaceOwned(u8, arena, step.request, "SESSION", id));
         }
-        const line = try waitFor(reader, step.until, step.with);
-        if (std.mem.find(u8, line, step.expect) == null) return error.UnexpectedLine;
+        for (0..step.count) |_| {
+            const line = try waitFor(reader, step.until, step.with);
+            if (std.mem.find(u8, line, step.expect) == null) return error.UnexpectedLine;
+        }
     }
     try send(writer, "{\"id\":4,\"method\":\"stop\"}");
     while (true) {

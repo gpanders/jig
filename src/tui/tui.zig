@@ -8732,7 +8732,7 @@ test "messages for two agents go to their own panes" {
     const child = tui.pane;
     try testing.expect(child != root);
     const requests = harness.sent.requests.items;
-    try testing.expectEqualStrings("s/1", requests[requests.len - 2].method.subscribe.agent);
+    try testing.expectEqualStrings("s/1", requests[requests.len - 2].method.subscribe.agent.?);
     try testing.expectEqualStrings("s/1", requests[requests.len - 1].method.replay.agent);
 
     try harness.applyFor("s", .{ .user_message = .{ .text = try dupe("to the root"), .time = 0 } });
@@ -9386,7 +9386,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     try testing.expect(tui.pane != root);
     try testing.expectEqual(root.feed, tui.pane.feed);
     try testing.expectEqual(2, tui.workspace.panes.items.len);
-    try testing.expectEqualStrings("s/2", lastMethod(&harness).unsubscribe);
+    try testing.expectEqualStrings("s/2", lastMethod(&harness).unsubscribe.?);
 }
 
 test "two panes on one agent show the same messages and keep their own draft and scroll" {
@@ -9420,7 +9420,7 @@ test "two panes on one agent show the same messages and keep their own draft and
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "close pane");
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqualStrings("s/1", lastMethod(&harness).unsubscribe);
+    try testing.expectEqualStrings("s/1", lastMethod(&harness).unsubscribe.?);
 }
 
 test "Close pane unsubscribes from its agent and the last pane stays open" {
@@ -9441,7 +9441,7 @@ test "Close pane unsubscribes from its agent and the last pane stays open" {
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "close pane");
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqualStrings("s/1", lastMethod(&harness).unsubscribe);
+    try testing.expectEqualStrings("s/1", lastMethod(&harness).unsubscribe.?);
     try testing.expectEqual(root, tui.pane);
     try testing.expectEqual(1, tui.workspace.panes.items.len);
 
@@ -9868,7 +9868,7 @@ test "closing a tab's last pane closes the tab and the last pane of the last tab
     try testing.expectEqual(1, tui.workspace.tabs.items.len);
     try testing.expectEqual(0, tui.workspace.tab);
     try testing.expectEqual(root, tui.pane);
-    try testing.expectEqualStrings("s/1", lastMethod(&harness).unsubscribe);
+    try testing.expectEqualStrings("s/1", lastMethod(&harness).unsubscribe.?);
     try testing.expectEqual(layout.Rect{ .x = 0, .y = 0, .width = 80, .height = 24 }, try rectOf(tui, root));
 
     try prefixed(&harness, 'q');
@@ -9891,7 +9891,7 @@ test "ctrl+s x closes the tab and stops only the agents that no other pane shows
     try testing.expectEqual(1, tui.workspace.tabs.items.len);
     try testing.expectEqual(2, tui.workspace.panes.items.len);
     try testing.expectEqual(sent + 1, harness.sent.requests.items.len);
-    try testing.expectEqualStrings("s/2", lastMethod(&harness).unsubscribe);
+    try testing.expectEqualStrings("s/2", lastMethod(&harness).unsubscribe.?);
     try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
 }
 
@@ -12945,7 +12945,7 @@ fn reattach(harness: *Harness, id: []const u8) !void {
 fn subscribedSince(arena: std.mem.Allocator, harness: *const Harness, from: usize) ![]const []const u8 {
     var agents: std.ArrayList([]const u8) = .empty;
     for (harness.sent.requests.items[from..]) |request| switch (request.method) {
-        .subscribe => |sub| try agents.append(arena, sub.agent),
+        .subscribe => |sub| if (sub.agent) |id| try agents.append(arena, id),
         else => {},
     };
     return agents.items;

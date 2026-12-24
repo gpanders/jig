@@ -120,6 +120,16 @@ See [Custom MIME types](ui.md#custom-mime-types) for full field schemas, limits,
 
 A watch-only client can skip `attach`. Use the session ID from the socket directory or `status` result at `result.session.id`. Subscribe and replay as above. Leave dialogs and UI actions to attached UIs.
 
+To watch every agent, omit `agent`. The subscription includes agents that start later. To receive only some messages, list their names in `events`. For example, this client receives notices, dialogs, and agent changes from the whole session:
+
+```json
+{"id":2,"method":"subscribe","params":{"events":["notice","dialog_opened","dialog_closed","agent_updated"]}}
+```
+
+`events` filters live messages and the current state that follows `subscribe` and `messages_dropped`. It does not filter responses, `messages_dropped`, or the result of a `replay`. An unknown name is an error. Without `agent` and `events`, the client receives every message of every agent.
+
+A connection can combine one subscription for each agent with one for every agent. Each message arrives once if any of them selects it. For an agent with a subscription, that subscription's `stream` applies. Subscribing again to the same agent replaces `events` and `stream`. To end the subscription to every agent, send `unsubscribe` without `params`.
+
 To leave, send `{"id":7,"method":"detach"}` if attached. Close the connection after the response. On EOF, fail outstanding requests. Their effects may already have occurred. Reconnect and reload state before deciding whether to retry.
 
 A standalone core continues after clients disconnect. A core started with `--stdio`, such as one that the TUI or `jig web` starts, exits once the client on its standard input and every client that attached as a UI disconnected, even if watch-only clients are connected. Use `stop` only to shut down the core for everyone.

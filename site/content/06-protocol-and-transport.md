@@ -17,10 +17,10 @@ The figure below holds traffic recorded between a UI and a core that runs on a f
 A client can do three separate things:
 
 - **Attach** as a UI. An attached UI receives dialogs and UI options, and it can answer dialogs. A client that only watches does not attach.
-- **Subscribe** to an agent, to receive its transcript as it happens. A client can subscribe to several agents.
+- **Subscribe** to an agent, to receive its transcript as it happens. A client can subscribe to several agents or to all of them, and it can select the messages that it receives.
 - **Replay** an agent's past transcript, one page at a time.
 
-Keeping these apart lets a client take only what it needs. A status bar can follow one agent without attaching. A UI that opens an old transcript can page through it without loading all of it.
+Keeping these apart lets a client take only what it needs. A status bar can follow one agent without attaching. A notifier can receive the notices of every agent and nothing else. A UI that opens an old transcript can page through it without loading all of it.
 
 A UI subscribes before it replays. A message that arrives between the two is then in the subscription, and the UI misses nothing.
 

@@ -17472,6 +17472,199 @@ test "a connection subscribed to two agents gets both transcripts, each tagged w
     }
 }
 
+test "a subscription to every agent gets each agent's messages, tagged with the agent, once" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var all: EventLog = .{ .io = io };
+        defer all.deinit();
+        var both: EventLog = .{ .io = io };
+        defer both.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+            .{ .text = &.{"first"}, .prompt = "p" },
+            .{ .text = &.{"done"}, .prompt = "go" },
+            .{ .text = &.{"more"}, .prompt = "p" },
+            .{ .text = &.{"more"}, .prompt = "go" },
+            .{ .text = &.{"more"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+        const root = harness.core.id;
+        const child = try arena.print("{s}/1", .{root});
+
+        try testing.expectEqual(.ok, try harness.roundTripOn(&all, .{ .subscribe = .{} }));
+        try testing.expectEqual(.ok, try harness.roundTripOn(&both, .{ .subscribe = .{} }));
+        try testing.expectEqual(.ok, try harness.roundTripOn(&both, .{ .subscribe = .{
+            .agent = try testing.allocator.dupe(u8, root),
+            .stream = false,
+        } }));
+        const starts = both.count(.agent_started);
+
+        try harness.submit("go");
+        try harness.waitQuiescent(root);
+        for ([_]*EventLog{ &all, &both }) |log| {
+            try testing.expectEqual(.ok, try harness.roundTripOn(log, .{ .status = .{} }));
+        }
+
+        try testing.expectEqualStrings("first", all.events.items[deltaOf(&all, child).?].text_delta);
+        try testing.expect(deltaOf(&all, root) != null);
+        try testing.expectEqualStrings("first", both.events.items[deltaOf(&both, child).?].text_delta);
+        try testing.expectEqual(null, deltaOf(&both, root));
+        try testing.expectEqual(3, both.count(.reply));
+        try testing.expectEqual(starts + 1, both.count(.agent_started));
+
+        try testing.expectEqual(.ok, try harness.roundTripOn(&both, .{ .unsubscribe = null }));
+        for ([_][]const u8{ child, root }) |agent| {
+            try testing.expectEqual(.ok, try harness.roundTrip(.{ .prompt_send = .{
+                .agent = try testing.allocator.dupe(u8, agent),
+                .text = try testing.allocator.dupe(u8, "again"),
+            } }));
+            try harness.waitQuiescent(agent);
+        }
+        try harness.waitQuiescent(root);
+        for ([_]*EventLog{ &all, &both }) |log| {
+            try testing.expectEqual(.ok, try harness.roundTripOn(log, .{ .status = .{} }));
+        }
+        try testing.expect(hasPrompt(&all, child, "again") and hasPrompt(&all, root, "again"));
+        try testing.expect(!hasPrompt(&both, child, "again") and hasPrompt(&both, root, "again"));
+    }
+}
+
+fn hasPrompt(log: *const EventLog, agent: []const u8, text: []const u8) bool {
+    for (log.events.items, log.agents.items) |event, from| {
+        if (event != .queued_prompt or !std.mem.eql(u8, from orelse continue, agent)) continue;
+        if (std.mem.eql(u8, event.queued_prompt.text, text)) return true;
+    }
+    return false;
+}
+
+/// The index of the first `text_delta` of `agent` in `log`.
+fn deltaOf(log: *const EventLog, agent: []const u8) ?usize {
+    for (log.events.items, log.agents.items, 0..) |event, from, index| {
+        if (event == .text_delta and std.mem.eql(u8, from orelse continue, agent)) return index;
+    }
+    return null;
+}
+
+test "a subscription with events gets only those messages, live and in the current state" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var narrow: EventLog = .{ .io = io };
+        defer narrow.deinit();
+        var harness: Harness = undefined;
+        const journal = try testing.allocator.create(Journal);
+        try journal.createMemory(testing.allocator, io, "/work");
+        var options = testOptions(&.{});
+        options.journal = journal;
+        try harness.initOptions(io, &.{.{ .text = &.{"hello"} }}, options);
+        defer harness.deinit();
+
+        const events = [_]protocol.Event{ .notice, .agent_updated };
+        try testing.expectEqual(.ok, try harness.roundTripOn(&narrow, .{ .subscribe = .{
+            .events = try testing.allocator.dupe(protocol.Event, &events),
+        } }));
+        try harness.run("go");
+        harness.core.sendNotice(.info, "hi");
+        try narrow.waitFor(.notice, 1);
+        const conn = try harness.link(narrow.deliveries());
+        try harness.core.events.putUncancelable(io, .{ .stale = conn.serial });
+        try narrow.waitFor(.messages_dropped, 1);
+        try testing.expectEqual(.ok, try harness.roundTripOn(&narrow, .{ .status = .{} }));
+
+        try testing.expect(narrow.count(.agent_updated) > 0);
+        for (narrow.events.items) |event| switch (event) {
+            .response, .messages_dropped, .notice, .agent_updated => {},
+            else => return error.TestUnexpectedResult,
+        };
+
+        try harness.sendFrom(narrow.deliveries(), .{ .replay = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .stream = true,
+        } });
+        try narrow.waitFor(.replay_ended, 1);
+        try testing.expectEqual(1, narrow.count(.user_message));
+        try testing.expectEqual(1, narrow.count(.text_delta));
+    }
+}
+
+test "a subscriber to every agent that does not read delays no run and gets messages_dropped" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var options = testOptions(&.{});
+        options.outbox_bytes = 256;
+        const long: [150]u8 = @splat('a');
+        var stuck: EventLog = .{ .io = io };
+        defer stuck.deinit();
+        var valve: Valve = .{ .io = io, .log = &stuck };
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{&long} },
+            .{ .text = &.{&long} },
+            .{ .text = &.{&long} },
+        }, options);
+        defer harness.deinit();
+        defer valve.open.set(io);
+        valve.open.set(io);
+        try harness.sendFrom(valve.sink(), .{ .subscribe = .{} });
+        try stuck.waitFor(.response, 1);
+        valve.open.reset();
+
+        for (0..3) |_| try harness.run("go");
+        try testing.expectEqual(0, stuck.count(.messages_dropped));
+        valve.open.set(io);
+        try stuck.waitFor(.messages_dropped, 1);
+    }
+}
+
+test "a UI that does not select notices leaves them for the next one, and selecting them later gets them" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var ui: EventLog = .{ .io = io };
+        defer ui.deinit();
+        var harness: Harness = undefined;
+        try harness.init(io, &.{});
+        defer harness.deinit();
+        try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+        harness.core.sendNotice(.info, "kept");
+
+        try testing.expectEqual(.ok, try harness.roundTripOn(&ui, .{ .attach = .{ .version = protocol.version } }));
+        const events = [_]protocol.Event{.agent_updated};
+        try testing.expectEqual(.ok, try harness.roundTripOn(&ui, .{ .subscribe = .{
+            .events = try testing.allocator.dupe(protocol.Event, &events),
+        } }));
+        harness.core.sendNotice(.info, "live");
+        try testing.expectEqual(.ok, try harness.roundTripOn(&ui, .{ .status = .{} }));
+        try testing.expectEqual(0, ui.count(.notice));
+
+        for ([_]usize{ 2, 2 }) |count| {
+            try testing.expectEqual(.ok, try harness.roundTripOn(&ui, .{ .subscribe = .{} }));
+            try testing.expectEqual(.ok, try harness.roundTripOn(&ui, .{ .status = .{} }));
+            try testing.expectEqual(count, ui.count(.notice));
+        }
+        try testing.expectEqualStrings("kept", firstNotice(&ui).?);
+    }
+}
+
 test "a subscriber to a child agent gets the child agent's start, run state and selection, and no other agent's" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
@@ -28824,6 +29017,69 @@ test "unseen child notices stay out of root peers and flush to a late child subs
         } });
         try child_peer.waitFor(.notice, 1);
         try testing.expectEqualStrings("child heads-up", firstNotice(&child_peer).?);
+
+        try harness.log.waitForRunEnds(1);
+        harness.script.release();
+        try harness.log.waitForRunEnds(2);
+    }
+}
+
+test "a held notice stays held when no subscription to its agent selects notices" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var ui: EventLog = .{ .io = io };
+        defer ui.deinit();
+        var next: EventLog = .{ .io = io };
+        defer next.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"work\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+            .{ .text = &.{"done"}, .hold = true, .prompt = "work" },
+            .{ .text = &.{"thanks"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+
+        try harness.submit("go");
+        try harness.log.waitFor(.agent_started, 1);
+        harness.core.postNotice("s/1", .warning, "child heads-up");
+        _ = try harness.roundTrip(try runAction("none", ""));
+
+        const subscriptions = [_]protocol.Subscription{
+            .{ .agent = try testing.allocator.dupe(u8, "s/1"), .events = &.{.agent_updated} },
+            .{ .agent = try testing.allocator.dupe(u8, "s"), .events = &.{.notice} },
+            .{ .events = &.{.agent_updated} },
+        };
+        try harness.sendFrom(ui.deliveries(), .{ .attach = .{ .version = protocol.version } });
+        for (subscriptions, 2..) |subscription, responses| {
+            const method: Request.Method = .{ .subscribe = subscription };
+            try harness.sendFrom(ui.deliveries(), try wire.own(Request.Method, testing.allocator, method));
+            if (subscription.agent) |id| testing.allocator.free(id);
+            try ui.waitFor(.response, responses);
+        }
+        try harness.sendFrom(ui.deliveries(), .{ .status = .{} });
+        try ui.waitFor(.response, 5);
+        try testing.expectEqual(0, ui.count(.notice));
+
+        try harness.sendFrom(next.deliveries(), .{ .subscribe = .{
+            .agent = try testing.allocator.dupe(u8, "s/1"),
+        } });
+        try next.waitFor(.notice, 1);
+        try testing.expectEqualStrings("child heads-up", firstNotice(&next).?);
 
         try harness.log.waitForRunEnds(1);
         harness.script.release();

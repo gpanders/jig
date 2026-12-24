@@ -713,14 +713,81 @@ pub const ReplayRequest = struct {
     stream: bool = true,
 };
 
-/// Parameters for `subscribe`.
+/// The messages that `subscribe` can select in `events`. Each has the name of
+/// the message.
+pub const Event = enum {
+    user_message,
+    queued_prompt,
+    reply_started,
+    text_delta,
+    thinking_delta,
+    stream_discarded,
+    reply,
+    tool_call,
+    tool_started,
+    tool_output,
+    tool_progress,
+    tool_result,
+    notice,
+    compaction,
+    post,
+    display,
+    surface_updated,
+    surface_removed,
+    session_updated,
+    selection,
+    models,
+    usage,
+    actions,
+    dialog_opened,
+    dialog_closed,
+    agent_started,
+    agent_updated,
+    job_started,
+    job_ended,
+    job_removed,
+    vars,
+    agent_vars,
+    prompt_started,
+    prompts_returned,
+
+    /// The event of a message of kind `tag`. Null for a message that answers a
+    /// request of the client or concerns its connection.
+    pub fn of(tag: std.meta.Tag(Message)) ?Event {
+        return switch (tag) {
+            .response,
+            .replay_started,
+            .replay_ended,
+            .messages_dropped,
+            .ui_options,
+            .restart_pending,
+            .restarting,
+            .action_run,
+            .action_cancel,
+            => null,
+            inline else => |known| @field(Event, @tagName(known)),
+        };
+    }
+};
+
+/// Parameters for `subscribe`. Without `agent` and `events`, the client
+/// receives every message of every agent.
 pub const Subscription = struct {
-    /// Agent id (`<session id>/<n>`, or `<session id>` for the root).
-    agent: []const u8,
+    /// Agent id (`<session id>/<n>`, or `<session id>` for the root). Null
+    /// subscribes to every agent of the session, including agents that start
+    /// later.
+    agent: ?[]const u8 = null,
+    /// The messages to receive. Null receives all of them. Responses and
+    /// `messages_dropped` always arrive, and a `replay` always sends the whole
+    /// transcript. When several subscriptions of a connection cover a
+    /// message, one that selects it is enough, and it arrives once.
+    /// The core sends `reply` for a live reply only without `stream`.
+    events: ?[]const Event = null,
     /// Whether the agent's replies come as `reply_started` and deltas, with
     /// `tool_output` and `tool_progress`. Otherwise each reply comes as one
     /// `reply` once the session records it, followed by its calls, and
-    /// `tool_output` and `tool_progress` do not come.
+    /// `tool_output` and `tool_progress` do not come. For an agent with a
+    /// subscription, that subscription's `stream` applies.
     stream: bool = true,
 };
 
@@ -1289,17 +1356,19 @@ pub const Request = struct {
         /// When the sender is attached, the response is the last message
         /// the core sends to it.
         detach,
-        /// Subscribes the sender to live events for a live agent: its actions
-        /// and future transcript messages. Does not replay past history (use
-        /// `replay` for that). A client with a subscription is a subscriber
-        /// and receives session-wide messages once. A client that is not
-        /// attached first receives the agent's start and run state, and the
-        /// start of each agent below it. An agent's id is
+        /// Subscribes the sender to live events for one live agent or for
+        /// every agent: their actions and future transcript messages. Does not
+        /// replay past history (use `replay` for that). A client with a
+        /// subscription is a subscriber and receives session-wide messages
+        /// once. A client that is not attached first receives the agent's start
+        /// and run state, and the start of each agent below it. A connection
+        /// has one subscription for each agent and one for every agent.
+        /// Subscribing again replaces `events` and `stream`. An agent's id is
         /// `<session id>/<n>`, or `<session id>` alone for the root.
         subscribe: Subscription,
-        /// The core stops sending the transcript of the agent with this id.
-        /// The sender's other subscriptions stay.
-        unsubscribe: []const u8,
+        /// Ends the subscription to the agent with this id, or the one to
+        /// every agent when null. The sender's other subscriptions stay.
+        unsubscribe: ?[]const u8,
         /// Replays an agent's past transcript messages, framed by
         /// `replay_started` and `replay_ended`. When `before` is null, replays the
         /// latest history (all of it if `limit` is null) and any active run. Send

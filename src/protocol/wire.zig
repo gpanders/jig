@@ -735,7 +735,9 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 4, .method = .{ .interrupt = "call-1/b" } },
         .{ .id = 5, .method = .{ .agent_update = .{ .agent = "call-1", .model = "kimi-k2.6" } } },
         .{ .id = 5, .method = .{ .subscribe = .{ .agent = "20260102T030405-0123abcd" } } },
+        .{ .id = 5, .method = .{ .subscribe = .{ .events = &.{ .notice, .dialog_opened }, .stream = false } } },
         .{ .id = 5, .method = .{ .unsubscribe = "" } },
+        .{ .id = 5, .method = .{ .unsubscribe = null } },
         .{ .id = 6, .method = .{ .replay = .{ .agent = "20260102T030405-0123abcd" } } },
         .{ .id = 7, .method = .{ .replay = .{ .agent = "20260102T030405-0123abcd", .before = 120, .limit = 50 } } },
         .{ .id = 15, .method = .{ .agent_update = .{ .agent = "", .level = .high } } },
@@ -944,6 +946,21 @@ test "a line that is not a message is invalid and leaks nothing" {
 fn readAndFree(gpa: Allocator, line: []const u8) !void {
     const message = try readMessage(gpa, line, test_methods);
     message.deinit(gpa);
+}
+
+test "subscribe without params selects every agent and event, and an unknown event is invalid" {
+    const all = try readRequest(testing.allocator, "{\"id\":1,\"method\":\"subscribe\"}");
+    defer all.deinit(testing.allocator);
+    try testing.expectEqual(null, all.method.subscribe.agent);
+    try testing.expectEqual(null, all.method.subscribe.events);
+    for ([_][]const u8{ "notices", "response", "replay_started" }) |name| {
+        const line = try testing.allocator.print(
+            "{{\"id\":1,\"method\":\"subscribe\",\"params\":{{\"events\":[\"{s}\"]}}}}",
+            .{name},
+        );
+        defer testing.allocator.free(line);
+        try testing.expectError(error.Invalid, readRequest(testing.allocator, line));
+    }
 }
 
 test "a failed allocation while a message is read leaks nothing" {
