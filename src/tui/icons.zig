@@ -569,8 +569,14 @@ pub const Icons = struct {
         return self.rasterizeFrameSeries(names, rgb, px_w, px_h, .padded);
     }
 
-    fn rasterizeRotateFrames(self: *const Icons, rgb: [3]u8, px_w: u16, px_h: u16) Allocator.Error!?svg.PixelSeries {
-        return self.rasterizeFrameSeries(&dot_dashed_frame_names, rgb, px_w, px_h, .contain);
+    fn rasterizeRotateFrames(
+        self: *const Icons,
+        name: []const u8,
+        rgb: [3]u8,
+        px_w: u16,
+        px_h: u16,
+    ) Allocator.Error!?svg.PixelSeries {
+        return self.rasterizeFrameSeries(rotateFrameNames(name), rgb, px_w, px_h, .contain);
     }
 
     /// Resolves a 2-column rotating vector spinner tinted with `color`.
@@ -742,7 +748,8 @@ pub const Icons = struct {
         return .{ .id = animated.id, .cols = 1, .rows = rows, .px_w = px_w, .px_h = px_h };
     }
 
-    /// Resolves a 1-column rotating dashed-ring vector icon tinted with `color`.
+    /// Resolves a 1-column ring icon from `rotateIconName` that turns or fills
+    /// once in each `period_ms`, tinted with `color`.
     /// Uses one native kitty animated image when `native_animation` is true,
     /// and cycles cached static frames otherwise.
     pub fn resolveRotate(
@@ -754,10 +761,10 @@ pub const Icons = struct {
         palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
-        if (!self.enabled or !std.mem.eql(u8, name, "dot-dashed")) return null;
-        const gap_ms = rotateGapMs(period_ms);
+        if (!self.enabled) return null;
+        const gap_ms = rotateGapMs(name, period_ms);
         if (!self.native_animation) {
-            return self.resolveCols(rotateFrameName(gap_ms, now_ms), 1, color, palette, cell_size);
+            return self.resolveCols(rotateFrameName(name, gap_ms, now_ms), 1, color, palette, cell_size);
         }
         const cell = self.syncCell(cell_size);
         const px_w = @min(cell.width, max_canvas_px);
@@ -772,7 +779,7 @@ pub const Icons = struct {
         if (self.entries.items.len >= max_entries) {
             self.clearEntries();
         }
-        const series = (try self.rasterizeRotateFrames(rgb, px_w, px_h)) orelse return null;
+        const series = (try self.rasterizeRotateFrames(name, rgb, px_w, px_h)) orelse return null;
         errdefer {
             self.gpa.free(series.first);
             for (series.extras) |frame| self.gpa.free(frame);
@@ -780,7 +787,7 @@ pub const Icons = struct {
         }
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
-        const gaps: [dot_dashed_frame_count]u32 = @splat(gap_ms);
+        const gaps: [ring_steps]u32 = @splat(gap_ms);
         const animated = try self.animation(&gaps, null, px_w, px_h);
         try self.appendEntry(.{
             .id = animated.id,
@@ -954,6 +961,7 @@ pub const Icons = struct {
             },
             .rotate => {
                 const series = (try self.rasterizeRotateFrames(
+                    entry.key.name,
                     entry.key.rgb,
                     entry.key.width,
                     entry.key.height,
@@ -1164,20 +1172,28 @@ pub const dot_dashed_frame_count: usize = 12;
 /// Returns the built-in vector icon name for a rotatable glyph, or null.
 pub fn rotateIconName(text: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, text, "\u{25cc}")) return "dot-dashed";
+    if (std.mem.eql(u8, text, "\u{25d4}")) return "ring";
     return null;
 }
 
-/// Frame delay in milliseconds for one sub-step of a rotating `dot-dashed` ring
-/// whose full 360-degree revolution takes `period_ms`.
-pub fn rotateGapMs(period_ms: u16) u16 {
-    const steps: u32 = dot_dashed_dashes * dot_dashed_frame_count;
+fn rotateFrameNames(name: []const u8) *const [ring_steps][]const u8 {
+    comptime std.debug.assert(dot_dashed_frame_count == ring_steps);
+    if (std.mem.eql(u8, name, "ring")) return ring_names[1..];
+    std.debug.assert(std.mem.eql(u8, name, "dot-dashed"));
+    return &dot_dashed_frame_names;
+}
+
+/// Frame delay in milliseconds for one step of the `rotateIconName` icon `name`
+/// whose full turn takes `period_ms`.
+pub fn rotateGapMs(name: []const u8, period_ms: u16) u16 {
+    const steps: u32 = if (std.mem.eql(u8, name, "ring")) ring_steps else dot_dashed_dashes * dot_dashed_frame_count;
     return @intCast(@max(16, @divFloor(@as(u32, period_ms) + steps / 2, steps)));
 }
 
-fn rotateFrameName(gap_ms: u16, now_ms: i64) []const u8 {
+fn rotateFrameName(name: []const u8, gap_ms: u16, now_ms: i64) []const u8 {
     const step: i64 = @max(gap_ms, 1);
-    const index: usize = @intCast(@mod(@divFloor(now_ms, step), @as(i64, @intCast(dot_dashed_frame_count))));
-    return dot_dashed_frame_names[index];
+    const index: usize = @intCast(@mod(@divFloor(now_ms, step), @as(i64, ring_steps)));
+    return rotateFrameNames(name)[index];
 }
 
 /// Number of frames in a native kitty pulse animation cycle.
@@ -1448,6 +1464,7 @@ fn iconFit(name: []const u8, bleed: bool) svg.Fit {
         std.mem.eql(u8, name, "dot-hollow") or
         std.mem.eql(u8, name, "dot-ring") or
         std.mem.eql(u8, name, "dot-dashed") or
+        std.mem.eql(u8, name, "ring") or
         std.mem.startsWith(u8, name, "dot-dashed-"))
     {
         return .contain;
@@ -1950,7 +1967,7 @@ test "resolveRotate caches a native rotating dashed ring and cycles static frame
 
     try testing.expectEqualStrings("dot-dashed", rotateIconName("\u{25cc}") orelse "");
     try testing.expectEqual(@as(?[]const u8, null), rotateIconName("\u{25cf}"));
-    try testing.expectEqual(@as(u16, 33), rotateGapMs(2400));
+    try testing.expectEqual(@as(u16, 33), rotateGapMs("dot-dashed", 2400));
 
     const f0 = (try cache.resolveRotate("dot-dashed", 2400, 0, color, &palette, cell)).?;
     const f1 = (try cache.resolveRotate("dot-dashed", 2400, 33, color, &palette, cell)).?;
@@ -1974,6 +1991,33 @@ test "resolveRotate caches a native rotating dashed ring and cycles static frame
     try testing.expectEqual(dot_dashed_frame_count - 1, std.mem.count(u8, out.written(), "a=f,"));
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "z=33") != null);
+}
+
+test "the terminal animates a ring that fills once in each period" {
+    var fixture: images.TestTerminal = undefined;
+    try fixture.init(testing.io);
+    defer fixture.deinit();
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    cache.ids.vx = &fixture.vx;
+    cache.native_animation = true;
+    const palette: vaxis.Palette = .{};
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const color: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
+
+    const name = rotateIconName("\u{25d4}").?;
+    const first = (try cache.resolveRotate(name, 12_000, 0, color, &palette, cell)).?;
+    const later = (try cache.resolveRotate(name, 12_000, 5000, color, &palette, cell)).?;
+    try testing.expectEqual(first.id, later.id);
+    const dashed = (try cache.resolveRotate("dot-dashed", 12_000, 0, color, &palette, cell)).?;
+    try testing.expect(dashed.id != first.id);
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const cells = [_]u32{first.id};
+    try cache.send(&fixture.vx, &out.writer, try fixture.show(&cells));
+    try testing.expectEqual(ring_steps - 1, std.mem.count(u8, out.written(), "a=f,"));
+    try testing.expect(std.mem.find(u8, out.written(), "z=1000") != null);
 }
 
 test "resolveTransition uploads a one-shot variable-gap animation and replays on new trigger" {

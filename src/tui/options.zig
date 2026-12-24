@@ -608,12 +608,12 @@ pub const Marks = struct {
     assistant: Mark = .{ .span = .{ .text = " " } },
     /// A posted aside outside the user/assistant conversation.
     aside: Mark = .{ .span = .{ .text = "\u{25c6}" } },
-    /// A tool call waiting to start or streaming arguments. Defaults to a pulsing hollow ring.
-    pending: Mark = .{ .span = .{ .text = "\u{25cb}" }, .animation = .{ .pulse = 1400 } },
-    /// A tool call that runs. Defaults to a pulsing dot.
-    running: Mark = .{ .span = .{ .text = "\u{25cf}" }, .animation = .{ .pulse = 1400 } },
-    /// A running background job in the transcript or jobs strip. Defaults to a pulsing dot-in-ring.
-    background: Mark = .{ .span = .{ .text = "\u{25c9}" }, .animation = .{ .pulse = 1400 } },
+    /// A tool call waiting to start or streaming arguments. Defaults to a hollow ring.
+    pending: Mark = .{ .span = .{ .text = "\u{25cb}" } },
+    /// A tool call that runs. Defaults to a ring that fills.
+    running: Mark = .{ .span = .{ .text = "\u{25d4}" }, .animation = .{ .rotate = 12_000 } },
+    /// A running background job in the transcript or jobs strip. Defaults to a muted ring that fills.
+    background: Mark = .{ .span = .{ .text = "\u{25d4}" }, .animation = .{ .rotate = 12_000 } },
     done: Mark = .{ .span = .{ .text = "\u{2713}" } },
     failed: Mark = .{ .span = .{ .text = "\u{2717}" } },
     /// Focus indicator shown next to the focused transcript row.
@@ -1181,7 +1181,13 @@ pub const AnimMark = struct {
 
     pub fn resolve(self: AnimMark, now_ms: i64, palette: *const vaxis.Palette) gutters.Mark {
         return switch (self.animation) {
-            .none, .rotate => .{ .glyph = self.text, .style = self.style },
+            .none => .{
+                .glyph = self.text,
+                .style = self.style,
+                .icon = tui_icons.pulseIconName(self.text),
+                .icon_cols = 1,
+            },
+            .rotate => .{ .glyph = self.text, .style = self.style },
             .frames => |ms| .{
                 .glyph = ui_spinner.frameAt(self.text, ms, now_ms),
                 .style = self.style,
@@ -1258,7 +1264,7 @@ pub const Look = struct {
             .focus = mark(marks.focus, resolved.focus, &resolved),
             .pending = animMark(marks.pending, resolved.roles.get(.muted), &resolved),
             .running = animMark(marks.running, resolved.running, &resolved),
-            .background = animMark(marks.background, resolved.running, &resolved),
+            .background = animMark(marks.background, resolved.roles.get(.muted), &resolved),
             .cursor = options.cursor.shape(),
             .open_call_rows = options.open_call_rows,
             .tool_presentation = options.tool_presentation,
@@ -1414,15 +1420,14 @@ test "mark parses string or span while omitted options keep defaults" {
     try testing.expectEqualDeep(options, try read(arena, written, &problem));
 
     try testing.expectEqualStrings("\u{25cb}", Look.default.pending.text);
-    try testing.expect(Look.default.pending.animated());
-    try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, Look.default.pending.animation);
+    try testing.expect(!Look.default.pending.animated());
     try testing.expectEqual(themes.default.roles.get(.muted), Look.default.pending.style);
-    try testing.expectEqualStrings("\u{25c9}", Look.default.background.text);
-    try testing.expect(Look.default.background.animated());
-    try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, Look.default.background.animation);
-    try testing.expectEqual(themes.default.running, Look.default.background.style);
-    try testing.expectEqualStrings("\u{25cf}", Look.default.running.text);
-    try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, Look.default.running.animation);
+    for ([_]AnimMark{ Look.default.background, Look.default.running }) |mark| {
+        try testing.expectEqualStrings("\u{25d4}", mark.text);
+        try testing.expectEqual(ui_spinner.Animation{ .rotate = 12_000 }, mark.animation);
+    }
+    try testing.expectEqual(themes.default.running, Look.default.running.style);
+    try testing.expectEqual(themes.default.roles.get(.muted), Look.default.background.style);
 
     const look: Look = .of(options);
     try testing.expectEqualStrings("+", look.done.glyph);
@@ -1480,7 +1485,7 @@ test "the interval of a spinner reads back as the milliseconds it was written fr
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
     const back = try read(arena, written, &problem);
     try testing.expectEqual(ui_spinner.Animation{ .frames = 1001 }, back.marks.running.animation);
-    try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, back.marks.background.animation);
+    try testing.expectEqual(ui_spinner.Animation{ .rotate = 12_000 }, back.marks.background.animation);
 }
 
 test "an option of the wrong kind or a mark that is not one cell wide names the option" {

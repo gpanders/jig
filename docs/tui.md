@@ -109,9 +109,9 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `marks.user` | `┃` | Gutter mark for user prompts. Vertical bar glyphs span every row of the prompt. |
 | `marks.assistant` | `" "` | Gutter mark for assistant replies. |
 | `marks.aside` | `◆` | Gutter mark for posted asides. |
-| `marks.pending` | Pulsing `○` | Gutter mark for pending or argument-streaming tool calls. |
-| `marks.running` | Pulsing `●` | Gutter mark for running tool calls. |
-| `marks.background` | Pulsing `◉` | Mark for running background jobs in the transcript and jobs strip. |
+| `marks.pending` | `○` | Gutter mark for pending or argument-streaming tool calls. |
+| `marks.running` | `◔`, filling | Gutter mark for running tool calls. The ring fills once in 12 seconds. |
+| `marks.background` | `◔`, filling | Mark for running background jobs in the transcript and jobs strip. It uses the `muted` role. |
 | `marks.done`, `marks.failed` | `✓`, `✗` | Gutter mark for completed or failed tool calls. |
 | `marks.focus` | `▎` | Indicator mark for the focused transcript item. |
 | `cursor.style` | `"beam"` | Editor cursor shape: `"block"`, `"beam"`, or `"underline"`. |
@@ -136,7 +136,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 
 Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Static marks also accept `{ icon = "check", text = "✓", role? }` to render a named vector icon when the terminal supports the Kitty graphics protocol, falling back to `text` otherwise. `marks.pending`, `marks.running`, and `marks.background` animate when `spinner`, `pulse`, or `rotate` is set.
 
-A span in the TUI options can set `spinner` (seconds from `0.05` to `60`, showing each line of text as a frame), `pulse` (seconds from `0.2` to `60`, modulating the span's color across a breathing cycle), or `rotate` (seconds from `0.5` to `60`, rotating a supported vector icon such as `◌` through one full turn). Setting more than one animation on the same span is an error.
+A span in the TUI options can set `spinner` (seconds from `0.05` to `60`, showing each line of text as a frame), `pulse` (seconds from `0.2` to `60`, modulating the span's color across a breathing cycle), or `rotate` (seconds from `0.5` to `60`, turning the ring `◌` or filling the ring `◔` once in that time). Setting more than one animation on the same span is an error.
 
 ## Footer and editor borders
 

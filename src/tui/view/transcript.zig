@@ -981,7 +981,10 @@ const Item = struct {
             if (placed) |icon| {
                 var surface = try tui_icons.iconSurface(ctx.arena, self.widget(), icon, anim.style);
                 if (!cache.native_animation) surface.redraw_after_ms = switch (anim.animation) {
-                    .rotate => |period_ms| ui_spinner.untilStep(tui_icons.rotateGapMs(period_ms), self.now_ms),
+                    .rotate => |period_ms| ui_spinner.untilStep(
+                        tui_icons.rotateGapMs(tui_icons.rotateIconName(anim.text) orelse unreachable, period_ms),
+                        self.now_ms,
+                    ),
                     .frames => |interval_ms| ui_spinner.untilStep(
                         tui_icons.spinnerStepMs(interval_ms),
                         self.now_ms,
@@ -2104,7 +2107,7 @@ test "active and settled groups coalesce failed calls past the tail and count fa
     const ok_row = try surfaceOf(arena, &done, 0);
     try testing.expect(std.mem.find(u8, try rowOf(arena, ok_row, 0), "\u{2713} read") != null);
     const bg_row = try surfaceOf(arena, &done, 1);
-    try testing.expect(std.mem.find(u8, try rowOf(arena, bg_row, 0), "\u{25c9} read") != null);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, bg_row, 0), "\u{25d4} read") != null);
     try testing.expectEqual(Look.default.background.resolve(0, &.{}).style, cellAt(bg_row, 2, 0).?.style);
 
     done.setTools(.coalesced);
@@ -2694,8 +2697,17 @@ test "running call updates animated mark without re-laying out its body" {
     var palette: vaxis.Palette = .{};
     palette.record(.{ .kind = .bg, .value = .{ 0, 0, 0 } });
     palette.record(.{ .kind = .{ .index = 4 }, .value = .{ 100, 150, 200 } });
-    var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo, .palette = &palette };
-    const running = Look.default.running;
+    var look = Look.default;
+    look.running.animation = .{ .pulse = 1400 };
+    const running = look.running;
+    var item: Item = .{
+        .transcript = &owned,
+        .index = 0,
+        .separator = false,
+        .memo = &memo,
+        .palette = &palette,
+        .look = &look,
+    };
 
     const first = try item.widget().draw(context(arena, 30));
     try testing.expectEqualStrings(running.text, cellAt(first, 2, 0).?.char.grapheme);
@@ -2708,7 +2720,7 @@ test "running call updates animated mark without re-laying out its body" {
     try testing.expectEqual(first.children[0].surface.children.ptr, next.children[0].surface.children.ptr);
 }
 
-test "running tool pulse mark shares the native kitty animation with job rows and falls back to unicode" {
+test "the mark of a running tool shares the native kitty animation with job rows and falls back to unicode" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2747,11 +2759,13 @@ test "running tool pulse mark shares the native kitty animation with job rows an
         .cell_size = .{ .width = 10, .height = 20 },
     };
 
+    icons.enabled = false;
     const fallback = try item.widget().draw(ctx);
     const fallback_cell = cellAt(fallback, 2, 0) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(null, imageAt(fallback, 2, 0));
     try testing.expectEqualStrings(Look.default.running.text, fallback_cell.char.grapheme);
 
+    icons.enabled = true;
     icons.native_animation = true;
     const n0 = try item.widget().draw(ctx);
     item.now_ms = 700;

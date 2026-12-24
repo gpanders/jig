@@ -239,7 +239,7 @@ fn pieceOf(
                     )) |placed| {
                         if (!cache.native_animation) redraw_after_ms = ui_spinner.earliest(
                             redraw_after_ms,
-                            ui_spinner.untilStep(tui_icons.rotateGapMs(period_ms), frame.now_ms),
+                            ui_spinner.untilStep(tui_icons.rotateGapMs(dot_name, period_ms), frame.now_ms),
                         );
                         try key_spans.append(ctx.arena, .{
                             .col = @intCast(@min(width, std.math.maxInt(u16))),

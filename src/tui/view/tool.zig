@@ -1527,7 +1527,7 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
 
     const running: TestTool = try .init(arena, .running, "sleep 9", &.{}, "", false);
     const running_surface = try running.draw(arena, 30);
-    try testing.expectEqualStrings("  bash sleep 9", try rowText(arena, running_surface, 0));
+    try testing.expectEqualStrings("\u{25cb} bash sleep 9", try rowText(arena, running_surface, 0));
     try testing.expectEqual(default_theme.tool_running_name, cellAt(running_surface, 2, 0).?.style);
     try testing.expectEqual(default_theme.tool_running, cellAt(running_surface, 8, 0).?.style);
 
@@ -1541,7 +1541,7 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     bg.tool.elapsed_ms = 250;
     const bg_surface = try bg.draw(arena, 32);
     try testing.expectEqualStrings("  bash sleep 9  background", try rowText(arena, bg_surface, 0));
-    try testing.expectEqual(default_theme.running, cellAt(bg_surface, 0, 0).?.style);
+    try testing.expectEqual(default_theme.role(.muted), cellAt(bg_surface, 0, 0).?.style);
     try testing.expectEqual(default_theme.tool_running_name, cellAt(bg_surface, 2, 0).?.style);
     try testing.expectEqual(default_theme.tool_running, cellAt(bg_surface, 8, 0).?.style);
     try testing.expectEqual(default_theme.role(.muted), cellAt(bg_surface, 17, 0).?.style);
@@ -1634,7 +1634,7 @@ test "a running call shows how long it has run, in place of the summary" {
 
     var running: TestTool = try .init(arena, .running, "sleep 9", &.{}, "", false);
     // Not started yet: the model is still writing the call, or an earlier one runs.
-    try testing.expectEqualStrings("  bash sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
+    try testing.expectEqualStrings("\u{25cb} bash sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
 
     running.tool.started_ms = 10_000;
     running.now_ms = 10_999;

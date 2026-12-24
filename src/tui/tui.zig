@@ -10786,7 +10786,6 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try harness.setSession("s1", "/tmp");
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
-    const running_ms = harness.tui.pane.view.look.running.redrawInterval(&harness.tui.palette).?;
 
     try harness.startRun();
     try testing.expectEqual(null, try harness.redrawDelay());
@@ -10795,7 +10794,9 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     const before = std.Io.Clock.awake.now(io);
     try harness.applyUntilTick();
     try testing.expectEqual(50, before.untilNow(io, .awake).toMilliseconds());
-    try harness.setOptions("{\"editor\":{}}");
+    try harness.setOptions(
+        "{\"marks\":{\"pending\":[\"\\u25cb\",{\"pulse\":1.4}],\"background\":[\"\\u25c9\",{\"pulse\":1.4}]}}",
+    );
     try testing.expectEqual(null, try harness.redrawDelay());
 
     try harness.apply(
@@ -10809,7 +10810,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     );
     try testing.expectEqual(null, try harness.redrawDelay());
     try harness.showTools();
-    try testing.expectEqual(harness.untilStep(running_ms), try harness.redrawDelay());
+    try testing.expectEqual(harness.untilStep(350), try harness.redrawDelay());
     try harness.apply(
         .{
             .tool_result = .{
@@ -10835,7 +10836,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     harness.graphics = .stills;
     try harness.setOptions("{\"marks\":{\"background\":[\"\\u25cc\",{\"rotate\":2.4}]}}");
     harness.tui.pane.view.job_rows = &.{};
-    try testing.expectEqual(harness.untilStep(ui_icons.rotateGapMs(2400)), try harness.redrawDelay());
+    try testing.expectEqual(harness.untilStep(ui_icons.rotateGapMs("dot-dashed", 2400)), try harness.redrawDelay());
     harness.graphics = .animations;
     try testing.expectEqual(null, try harness.redrawDelay());
     harness.graphics = .none;
@@ -10898,6 +10899,7 @@ test "nothing redraws while the only running call is hidden behind the show dela
     try harness.setSession("s1", "/tmp");
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
+    try harness.setOptions("{\"marks\":{\"pending\":[\"\\u25cb\",{\"pulse\":1.4}]}}");
 
     try harness.startRun();
     try harness.apply(.{ .tool_call = .{
@@ -10956,6 +10958,7 @@ test "color reports enable smooth RGB pulsing" {
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
+    try harness.setOptions("{\"marks\":{\"running\":[\"\\u25cf\",{\"pulse\":1.4}]}}");
 
     const now = std.Io.Clock.real.now(io).toMilliseconds();
     try harness.runAgent(harness.tui.rootId(), now, "");
@@ -11040,9 +11043,10 @@ test "cap_kitty_graphics_features enables native animations and stops fast ticks
     try harness.setSession("s1", "/tmp");
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
+    try harness.setOptions("{\"marks\":{\"background\":[\"\\u25c9\",{\"pulse\":1.4}]}}");
 
     harness.tui.palette.record(.{ .kind = .bg, .value = .{ 20, 24, 30 } });
-    harness.tui.palette.record(.{ .kind = .{ .index = 4 }, .value = .{ 110, 175, 255 } });
+    harness.tui.palette.record(.{ .kind = .fg, .value = .{ 220, 220, 220 } });
 
     const now = std.Io.Clock.real.now(io).toMilliseconds();
     const job = try makeJob(gpa, "s1/1", "c1", "bash", "sleep 5", now);
@@ -15369,8 +15373,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     const default_job = tui_options.Look.default.background;
     try testing.expectEqualStrings(default_job.text, job_span.text);
     try testing.expectEqual(default_job.animation, job_span.animation);
-    const delay_ms = try harness.redrawDelay() orelse return error.TestUnexpectedResult;
-    try testing.expect(delay_ms <= default_job.redrawInterval(&tui.palette).?);
+    try testing.expectEqual(null, try harness.redrawDelay());
     const row0 = try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]);
     try testing.expect(std.mem.find(u8, row0, "#1") != null);
 
@@ -15388,7 +15391,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     try testing.expectEqualStrings(default_job.text, summary_span.text);
     try testing.expectEqual(default_job.animation, summary_span.animation);
     try testing.expectEqualStrings(
-        "\u{25c9} 4 background jobs running \u{25b8}",
+        "\u{25d4} 4 background jobs running \u{25b8}",
         try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
 
@@ -15410,7 +15413,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     try testing.expectEqual(@as(usize, 5), tui.pane.view.job_rows.len);
     try testing.expect(tui.pane.view.job_rows[0].kind == .toggle);
     try testing.expectEqualStrings(
-        "\u{25c9} 4 background jobs running \u{25be}",
+        "\u{25d4} 4 background jobs running \u{25be}",
         try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
     try testing.expectStringStartsWith(try row_view.plain(arena, tui.pane.view.job_rows[1].segments[0]), "  #1 ");
@@ -15428,7 +15431,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     _ = try tui.handle(.{ .mouse = .{ .col = 60, .row = expanded_y, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
     try testing.expectEqualStrings(
-        "\u{25c9} 4 background jobs running \u{25b8}",
+        "\u{25d4} 4 background jobs running \u{25b8}",
         try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
 
@@ -15452,7 +15455,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     try harness.apply(.{ .job_started = try makeJob(testing.allocator, "s1/5", "c5", "bash", "work", now_ms - 500) });
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
     try testing.expectEqualStrings(
-        "\u{25c9} 2 background jobs running \u{25b8}",
+        "\u{25d4} 2 background jobs running \u{25b8}",
         try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
 
