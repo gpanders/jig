@@ -267,7 +267,7 @@ test("surface_removed removes surface, closes panes, and returns last pane to ro
   assert.equal(soloPane.agent, "s1");
 });
 
-test("Connection.setSurfaceView aggregates panes, deduplicates, and replays on attach and resync", () => {
+test("Connection.setSurfaceView aggregates panes, deduplicates, and sends them again on attach and after messages_dropped", () => {
   const workspace = makeWorkspace();
   const sent: Array<{ method: string; params: unknown }> = [];
   const conn = workspace.connection("s1");
@@ -313,8 +313,7 @@ test("Connection.setSurfaceView aggregates panes, deduplicates, and replays on a
     ],
   });
 
-  // Resync re-sends current views.
-  conn.handle({ method: "resync" } as never);
+  conn.handle({ method: "messages_dropped" } as never);
   assert.equal(viewCalls().length, 3);
 
   // Closing both panes sends an empty list once.

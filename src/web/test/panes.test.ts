@@ -7,6 +7,7 @@ import type { AgentSnapshot } from "$protocol";
 import type { SessionEntry } from "$proxy";
 import { ATTACH_ID, Rpc } from "../src/rpc.ts";
 import { applyStatus, groupProgramState, markSeen, reconcileStatusUnread, sessionProject, sidebar } from "../src/sidebar/store.svelte.ts";
+import { REPLAY_PAGE } from "../src/transcript/model.svelte.ts";
 import { app, readOptions, shortPath } from "../src/state.svelte.ts";
 import { showToast, toast } from "../src/toast.svelte.ts";
 
@@ -516,8 +517,8 @@ test("linkifyParts and MIME-bundled notices handle markdown, segments, and plain
   assert.equal(notice.text, md);
 });
 
-test("resync clears session and agent vars, and updates merge deltas with agent precedence", () => {
-  const { connection, attach, open } = setup();
+test("messages_dropped clears session and agent vars and requests a replay for each feed, and updates merge deltas with agent precedence", () => {
+  const { connection, sent, attach, open } = setup();
   open("s");
   attach();
   connection.handle({ method: "vars", params: { branch: "main", phase: "session" } });
@@ -536,7 +537,11 @@ test("resync clears session and agent vars, and updates merge deltas with agent 
   connection.handle({ method: "vars", params: { branch: null, ticket: null, phase: null } });
   assert.equal(connection.session?.vars, null);
 
-  connection.handle({ method: "resync" });
+  const before = sent.length;
+  connection.handle({ method: "messages_dropped" });
+  assert.deepEqual(sent.slice(before).map(({ method, params }) => [method, params]), [
+    ["replay", { agent: "s", limit: REPLAY_PAGE }],
+  ]);
   assert.equal(connection.session?.vars, null);
   assert.equal(connection.feed("s")?.vars, null);
   assert.deepEqual(connection.varsFor("s"), {});

@@ -170,7 +170,7 @@ const Clients = struct {
     uis: std.ArrayList(Ui) = .empty,
     /// At most one for each client and agent.
     subscriptions: std.ArrayList(Subscription) = .empty,
-    /// The only connection that gets messages while one client resyncs,
+    /// The only connection that gets messages while one client recovers,
     /// attaches or gets a replay.
     only: ?Peer = null,
     /// The subscription that a replay to `only` belongs to. Borrowed.
@@ -1414,7 +1414,8 @@ const Streaming = struct {
     /// `tool_call` messages with optional live progress for streaming calls.
     calls: std.ArrayList(CallEntry) = .empty,
     /// Set when keeping part of the reply ran out of memory, so `sendReply`
-    /// resyncs non-streaming subscribers after the journal persists the reply.
+    /// reports it lost to non-streaming subscribers after the journal persists
+    /// the reply.
     lost: bool = false,
 
     const CallEntry = struct {
@@ -1865,7 +1866,7 @@ pub fn main(core: *Core, root: *Session) void {
                     if (!self.quiescent_workers.idle()) self.quiescent_abort.set(core.io);
                 }
             },
-            .stale => |serial| self.resync(serial),
+            .stale => |serial| self.recover(serial),
             .marked => |serial| if (self.removeRestartMark(serial) and self.restarting_marks.items.len == 0) {
                 self.restarting_requester = null;
                 self.restart();
@@ -2109,12 +2110,14 @@ fn removeRestartMark(self: *Loop, serial: u32) bool {
     return false;
 }
 
-fn resync(self: *Loop, serial: u32) void {
-    const index = self.clients.uiIndex(serial) orelse return self.resyncSubscriber(serial);
+/// Reports dropped messages to the client `serial`, then sends it the
+/// current state.
+fn recover(self: *Loop, serial: u32) void {
+    const index = self.clients.uiIndex(serial) orelse return self.recoverSubscriber(serial);
     const ui = self.clients.uis.items[index].peer;
     const before = self.clients.focus(ui, null);
     defer self.clients.unfocus(before);
-    self.send(.resync);
+    self.send(.messages_dropped);
     self.sendAgents();
     self.sendSurfaces();
     self.greet(ui);
@@ -2126,16 +2129,15 @@ fn resync(self: *Loop, serial: u32) void {
     } else |_| self.lose(self.rootAgent(), .vars);
 }
 
-fn resyncSubscriber(self: *Loop, serial: u32) void {
+fn recoverSubscriber(self: *Loop, serial: u32) void {
     var fresh = true;
     self.clients.subscriptions.lockPointers();
     defer self.clients.subscriptions.unlockPointers();
     for (self.clients.subscriptions.items) |subscription| {
         if (subscription.peer.serial != serial) continue;
-        if (fresh) subscription.peer.send(.resync, .exempt);
+        if (fresh) subscription.peer.send(.messages_dropped, .exempt);
         const agent = self.agentWith(subscription.agent).?;
         self.catchUp(subscription.peer, agent, fresh);
-        self.replayTo(subscription.peer, agent, null, null, subscription.stream);
         fresh = false;
     }
 }
@@ -2853,8 +2855,8 @@ pub const keep_tw = tripwire.Module(enum { text_delta }, error{OutOfMemory});
 pub const deliver_tw = tripwire.Module(enum { post }, error{OutOfMemory});
 
 /// Keeps a copy of `message` when it is part of `agent`'s reply. Out of memory
-/// marks `agent.streaming.lost` so `sendReply` resyncs non-streaming
-/// subscribers after the journal persists the reply.
+/// marks `agent.streaming.lost` so `sendReply` reports the reply lost to
+/// non-streaming subscribers after the journal persists it.
 fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
     const gpa = self.core.gpa;
     const streaming = &agent.streaming;
@@ -4973,7 +4975,7 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
     });
 }
 
-/// Sends the core's state to `ui`, which resyncs.
+/// Sends the core's state to `ui`, which missed messages.
 fn sendJobs(self: *Loop, peer: Peer) void {
     const gpa = self.core.gpa;
     if (self.describeJobs(self.clients.acceptOf(peer.serial))) |list| {
@@ -4991,7 +4993,6 @@ fn greet(self: *Loop, ui: Peer) void {
             if (subscription.peer.serial != ui.serial) continue;
             const agent = self.agentWith(subscription.agent).?;
             self.catchUp(ui, agent, false);
-            self.replayTo(ui, agent, null, null, subscription.stream);
         }
     }
     self.sendEvents(ui);

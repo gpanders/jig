@@ -16,7 +16,7 @@ const protocol = @import("../protocol/protocol.zig");
 const Message = protocol.Message;
 
 /// The messages that `put` can queue.
-const Kind = enum { text, thinking, tool_one, tool_two, activity, response, resync };
+const Kind = enum { text, thinking, tool_one, tool_two, activity, response, messages_dropped };
 
 const words = [_][]const u8{ "The ", "quick ", "brown ", "fox ", "jumps ", "over ", "the ", "lazy ", "dog. " };
 
@@ -51,7 +51,7 @@ export fn put(index: u32, times: u32) usize {
     clear();
     for (0..times) |_| {
         count += 1;
-        const budget: Outbox.Budget = if (kind == .response or kind == .resync) .exempt else .limited;
+        const budget: Outbox.Budget = if (kind == .response or kind == .messages_dropped) .exempt else .limited;
         outbox.?.put(null, message(kind), budget);
     }
     return show();
@@ -91,7 +91,7 @@ fn message(kind: Kind) Message {
             .state = .{ .started_ms = 0, .activity = .{ .text = dupe(word) } },
         } },
         .response => .{ .response = .{ .id = count, .outcome = .{ .result = .prompt_send } } },
-        .resync => .resync,
+        .messages_dropped => .messages_dropped,
     };
 }
 

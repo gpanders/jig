@@ -297,6 +297,14 @@ pub const Conn = struct {
         return self.callTracking(gpa, method, null, timeout_ms);
     }
 
+    /// Applies `delivery` to `tracker`. Requests a replay of the last turn
+    /// when the core dropped messages.
+    fn track(self: *Conn, tracker: *Tracker, delivery: protocol.Delivery) CallError!void {
+        try tracker.apply(delivery);
+        if (delivery.message != .messages_dropped) return;
+        _ = try self.sendRequest(.{ .replay = .{ .agent = tracker.target, .limit = 1, .stream = false } });
+    }
+
     /// Sends `method` and blocks until its matching response arrives, feeding
     /// interleaved notifications into `tracker` when non-null.
     pub fn callTracking(
@@ -333,9 +341,6 @@ pub const Conn = struct {
                     if (delivery.agent) |agent| gpa.free(agent);
                     switch (resp.outcome) {
                         .result => |res| {
-                            if (tracker) |t| if (method == .subscribe) {
-                                t.resyncing = false;
-                            };
                             return res;
                         },
                         .err => |rpc_err| {
@@ -349,7 +354,7 @@ pub const Conn = struct {
                 },
                 else => {
                     defer delivery.deinit(gpa);
-                    if (tracker) |t| try t.apply(delivery);
+                    if (tracker) |t| try self.track(t, delivery);
                 },
             }
         }
@@ -440,12 +445,13 @@ pub const Conn = struct {
         }
     }
 
+    /// Only a replay can be outstanding beside the active request.
     fn lookupMethod(ctx: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(protocol.Request.Method) {
         const self: *const Conn = @ptrCast(@alignCast(ctx.?));
         if (self.active_method) |m| {
             if (id == self.active_id) return m;
         }
-        return null;
+        return if (id < self.next_id) .replay else null;
     }
 };
 
@@ -618,7 +624,8 @@ pub fn replayTurns(
     owned.deinit(gpa, sub);
 
     conn.clearError();
-    const req_id = try conn.sendRequest(.{ .replay = .{ .agent = agent_id, .limit = limit, .stream = false } });
+    const replay: protocol.Request.Method = .{ .replay = .{ .agent = agent_id, .limit = limit, .stream = false } };
+    var req_id = try conn.sendRequest(replay);
     conn.active_id = req_id;
     conn.active_method = .replay;
     defer conn.active_method = null;
@@ -652,6 +659,13 @@ pub fn replayTurns(
                         return error.RpcError;
                     },
                 }
+            },
+            .messages_dropped => {
+                collector = .{ .arena = arena, .include_tools = include_tools };
+                in_replay = false;
+                got_response = false;
+                req_id = try conn.sendRequest(replay);
+                conn.active_id = req_id;
             },
             .replay_started => in_replay = true,
             .replay_ended => {
@@ -710,9 +724,9 @@ pub const Tracker = struct {
     open_dialogs: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
     reply_buf: std.ArrayList(u8) = .empty,
     saw_target_transition: bool = false,
-    /// Set by `resync` until the target's replay ends, since the
+    /// Set by `messages_dropped` until the target's replay ends, since the
     /// replay can hold the reply that the core dropped.
-    resyncing: bool = false,
+    replay_pending: bool = false,
 
     pub fn init(arena: Allocator, status: protocol.Status, target: []const u8) Allocator.Error!Tracker {
         var self: Tracker = .{
@@ -815,20 +829,20 @@ pub const Tracker = struct {
                     self.reply_buf.clearRetainingCapacity();
                 }
             },
-            .resync => {
-                self.resyncing = true;
+            .messages_dropped => {
+                self.replay_pending = true;
                 self.running_jobs.clearRetainingCapacity();
                 self.reply_buf.clearRetainingCapacity();
             },
             .replay_ended => {
-                if (self.isTarget(delivery_agent)) self.resyncing = false;
+                if (self.isTarget(delivery_agent)) self.replay_pending = false;
             },
             else => {},
         }
     }
 
     pub fn check(self: *const Tracker, condition: WaitCondition, require_transition: bool) ?WaitOutcome {
-        if (self.resyncing) return null;
+        if (self.replay_pending) return null;
         const running_subtree = self.runningInSubtree();
         const jobs = self.jobsInSubtree();
         const dialogs = self.dialogsInSubtree();
@@ -939,7 +953,7 @@ pub fn waitUntil(
     while (true) {
         const delivery = (try conn.readDelivery(gpa, &line, &timed_out)) orelse return error.Disconnected;
         defer delivery.deinit(gpa);
-        try tracker.apply(delivery);
+        try conn.track(tracker, delivery);
         if (tracker.check(condition, require_transition)) |outcome| return outcome;
     }
 }
@@ -1403,7 +1417,7 @@ test "Tracker counts only open dialogs owned by the target agent or an agent bel
     try testing.expectEqual(@as(usize, 0), root.check(.idle, false).?.open_dialogs);
 }
 
-test "after a resync, Tracker matches only once the target's replay ends, with the replayed reply" {
+test "after messages_dropped, Tracker matches only once the target's replay ends, with the replayed reply" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1423,7 +1437,7 @@ test "after a resync, Tracker matches only once the target's replay ends, with t
     var tracker: Tracker = try .init(arena, status, "s1");
     try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 101, .thinking = "", .text = "early" } } });
 
-    try tracker.apply(.{ .message = .resync });
+    try tracker.apply(.{ .message = .messages_dropped });
     try tracker.apply(.{ .message = .{ .agent_updated = .{
         .agent = root_agent,
         .state = .{ .ended = .{ .reason = .completed, .time = 110 } },
@@ -1442,7 +1456,7 @@ test "after a resync, Tracker matches only once the target's replay ends, with t
     try testing.expectEqualStrings("final", outcome.reply_text);
 }
 
-test "a resync keeps running jobs ahead of replay_ended so quiescent waits stay blocked" {
+test "messages_dropped keeps running jobs ahead of replay_ended so quiescent waits stay blocked" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1462,7 +1476,7 @@ test "a resync keeps running jobs ahead of replay_ended so quiescent waits stay 
     };
     var tracker: Tracker = try .init(arena, status, "s1");
 
-    try tracker.apply(.{ .message = .resync });
+    try tracker.apply(.{ .message = .messages_dropped });
     try tracker.apply(.{ .message = .{ .job_started = .{
         .id = "s1/1",
         .agent = "s1",
@@ -1478,7 +1492,7 @@ test "a resync keeps running jobs ahead of replay_ended so quiescent waits stay 
     try testing.expectEqual(WaitReason.quiescent, tracker.check(.quiescent, false).?.reason);
 }
 
-test "Tracker clears reply on user_message and counts new ended time across resync" {
+test "Tracker clears reply on user_message and counts new ended time across messages_dropped" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1506,7 +1520,7 @@ test "Tracker clears reply on user_message and counts new ended time across resy
         .started_ms = 10,
     } } });
     try testing.expectEqual(@as(usize, 1), tracker.running_jobs.count());
-    try tracker.apply(.{ .message = .resync });
+    try tracker.apply(.{ .message = .messages_dropped });
     try testing.expectEqual(@as(usize, 0), tracker.running_jobs.count());
     try tracker.apply(.{ .message = .{ .agent_updated = .{
         .agent = root_agent,
@@ -1522,7 +1536,7 @@ test "Tracker clears reply on user_message and counts new ended time across resy
     try testing.expectEqualStrings("", outcome.reply_text);
 }
 
-test "callTracking clears pre-subscribe resync when subscribe succeeds" {
+test "callTracking requests a replay after each messages_dropped and settles once it ends" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1547,7 +1561,37 @@ test "callTracking clears pre-subscribe resync when subscribe succeeds" {
             defer req.deinit(testing.allocator);
             var out_buf: [512]u8 = undefined;
             var writer = stream.writer(s_io, &out_buf);
-            try wire.writeDelivery(&writer.interface, .{ .message = .resync });
+            try wire.writeDelivery(&writer.interface, .{ .message = .messages_dropped });
+            try writer.interface.flush();
+            line.clearRetainingCapacity();
+            _ = try reader.interface.discardDelimiterInclusive('\n');
+            _ = try reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(4096));
+            const replay = try wire.readRequest(testing.allocator, line.written());
+            defer replay.deinit(testing.allocator);
+            try testing.expectEqualStrings("s1", replay.method.replay.agent);
+            try testing.expectEqual(1, replay.method.replay.limit);
+            try wire.writeDelivery(&writer.interface, .{ .message = .messages_dropped });
+            try writer.interface.flush();
+            line.clearRetainingCapacity();
+            _ = try reader.interface.discardDelimiterInclusive('\n');
+            _ = try reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(4096));
+            const second = try wire.readRequest(testing.allocator, line.written());
+            defer second.deinit(testing.allocator);
+            try wire.writeDelivery(&writer.interface, .{ .message = .{ .response = .{
+                .id = second.id,
+                .outcome = .{ .result = .replay },
+            } } });
+            try wire.writeDelivery(&writer.interface, .{ .message = .{ .response = .{
+                .id = replay.id,
+                .outcome = .{ .result = .replay },
+            } } });
+            try wire.writeDelivery(&writer.interface, .{ .agent = "s1", .message = .{ .replay_started = .{} } });
+            try wire.writeDelivery(&writer.interface, .{ .agent = "s1", .message = .{ .reply = .{
+                .time = 1,
+                .thinking = "",
+                .text = "final",
+            } } });
+            try wire.writeDelivery(&writer.interface, .{ .agent = "s1", .message = .{ .replay_ended = .{} } });
             try wire.writeDelivery(&writer.interface, .{ .message = .{ .response = .{
                 .id = req.id,
                 .outcome = .{ .result = .subscribe },
@@ -1582,8 +1626,7 @@ test "callTracking clears pre-subscribe resync when subscribe succeeds" {
     owned.deinit(testing.allocator, res);
     try srv_future.await(io);
 
-    try testing.expect(!tracker.resyncing);
-    try testing.expect(tracker.check(.idle, false) != null);
+    try testing.expectEqualStrings("final", tracker.check(.idle, false).?.reply_text);
 }
 
 fn serveMockStatus(io: Io, server: *Io.net.Server, answer: bool) !void {

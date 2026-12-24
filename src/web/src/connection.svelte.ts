@@ -141,6 +141,10 @@ export class Connection {
       this.#subscribed.add(feed.agent);
       this.request("subscribe", { agent: feed.agent });
     }
+    this.#replay(feed);
+  }
+
+  #replay(feed: Feed) {
     this.request("replay", { agent: feed.agent, limit: REPLAY_PAGE });
   }
 
@@ -343,13 +347,14 @@ export class Connection {
       return;
     }
     switch (message.method) {
-      case "resync":
+      case "messages_dropped":
         this.jobs.clear();
         this.runs.clear();
         if (this.session) this.session = { ...this.session, vars: null };
         for (const feed of this.feeds.values()) feed.vars = null;
         this.#reportedViews.clear();
         for (const surfaceId of this.#surfaceViews.keys()) this.#syncSurfaceViews(surfaceId);
+        for (const feed of this.feeds.values()) this.#replay(feed);
         break;
       case "session_updated":
         if (this.session) this.session = { ...this.session, cwd: message.params.cwd };

@@ -6,7 +6,7 @@ export type Kind =
   | "tool_two"
   | "activity"
   | "response"
-  | "resync";
+  | "messages_dropped";
 
 const kinds: Kind[] = [
   "text",
@@ -15,14 +15,14 @@ const kinds: Kind[] = [
   "tool_two",
   "activity",
   "response",
-  "resync",
+  "messages_dropped",
 ];
 
 /** A queued message. */
 export type Queued = {
   tag: string;
   text: string;
-  /** Whether the message is outside the byte limit, as resync state is. */
+  /** Whether the message is outside the byte limit, as `messages_dropped` is. */
   exempt: boolean;
   /** The bytes that count toward the limit. */
   bytes: number;
@@ -38,7 +38,7 @@ export type View = {
   queued: number;
   /** The queued bytes at which the outbox gives up on the client. */
   hard: number;
-  /** Whether the client missed messages and needs a resync. */
+  /** Whether the client missed messages and needs the current state. */
   stale: boolean;
   gave_up: boolean;
   queue: Queued[];

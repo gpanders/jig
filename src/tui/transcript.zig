@@ -984,7 +984,7 @@ pub const Transcript = struct {
             .job_removed,
             .replay_started,
             .replay_ended,
-            .resync,
+            .messages_dropped,
             .user_message,
             .queued_prompt,
             .prompt_started,

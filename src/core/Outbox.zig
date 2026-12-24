@@ -1,14 +1,14 @@
 //! Per-connection non-blocking message outbox with delta coalescing and
-//! overflow resync.
+//! overflow recovery.
 //!
 //! The core queues messages with `put` without waiting while a dedicated
 //! writer task drains them to the client's sink. Adjacent text, thinking, and
 //! same-call tool output deltas coalesce in place. When queued bytes exceed
 //! `limit_bytes`, the outbox discards droppable messages until the writer
-//! catches up and requests a full state resync. Responses, returned prompts,
+//! catches up and reports the client stale. Responses, returned prompts,
 //! dialog messages, surface removals, agent starts, UI options, restarts,
 //! and UI actions are kept.
-//! A `resync` message marks the client current again.
+//! A `messages_dropped` message marks the client current again.
 //! When everything queued exceeds `hard_factor` times `limit_bytes`, the outbox
 //! frees it all and sets `gave_up`, so a client that never reads stays bounded.
 //! A message that cannot be queued, or that `lose` reports lost, makes the
@@ -51,12 +51,12 @@ const State = struct {
 /// Whether a message counts toward `limit_bytes`.
 pub const Budget = enum {
     limited,
-    /// Attach/resync state snapshots, already bounded by the session.
+    /// State snapshots after an attach or dropped messages, already bounded by the session.
     exempt,
 };
 
 pub const News = enum {
-    /// Messages were dropped and the client has drained again. The client needs a resync.
+    /// Messages were dropped and the client has drained again. The client needs the current state.
     stale,
     /// The client's sink refused a message. Later messages are dropped.
     gone,
@@ -180,7 +180,7 @@ fn queue(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget) Qu
         message.deinit(self.gpa);
         return .gave_up;
     }
-    if (message == .resync) state.sync = .current;
+    if (message == .messages_dropped) state.sync = .current;
     return self.enqueue(guard, agent, message, budget, full);
 }
 
@@ -398,7 +398,7 @@ fn textOf(message: *Message) ?*[]const u8 {
     };
 }
 
-/// Resync can replace only some messages.
+/// The current state can replace only some messages.
 fn canDrop(tag: std.meta.Tag(Message)) bool {
     return switch (tag) {
         .response,
@@ -575,7 +575,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     };
     try reports.waitNews(.fromSeconds(10));
 
-    outbox.put(null, .resync, .exempt);
+    outbox.put(null, .messages_dropped, .exempt);
     outbox.put(null, .{ .text_delta = dupe(&@as([128]u8, @splat('c'))) }, .exempt);
     outbox.close();
     writer.await(testing.io);
@@ -589,7 +589,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     try testing.expectEqual(3, events[2].dialog_closed);
     try testing.expectEqualStrings("gone", events[3].surface_removed);
     try testing.expectEqualStrings("busy", events[4].restart_pending.waiting);
-    try testing.expect(events[5] == .resync);
+    try testing.expect(events[5] == .messages_dropped);
     try testing.expectEqual(128, events[6].text_delta.len);
     try testing.expectEqualSlices(News, &.{.stale}, reports.items());
 }
@@ -600,7 +600,7 @@ test "an outbox over its limit keeps the client's state and reports stale only w
     var reports: Reports = .{ .io = testing.io };
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 16, reports.report());
-    outbox.put(null, .resync, .exempt);
+    outbox.put(null, .messages_dropped, .exempt);
     outbox.put(null, .{ .user_message = .{ .text = dupe("state"), .time = 0 } }, .exempt);
     const failure: protocol.Response.Error = .{ .code = .detached, .message = dupe(&@as([32]u8, @splat('e'))) };
     outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .err = failure } } }, .limited);
@@ -611,7 +611,7 @@ test "an outbox over its limit keeps the client's state and reports stale only w
     log.collect();
     const events = log.events.items;
     try testing.expectEqual(3, events.len);
-    try testing.expect(events[0] == .resync);
+    try testing.expect(events[0] == .messages_dropped);
     try testing.expectEqualStrings("state", events[1].user_message.text);
     try testing.expect(events[2] == .response);
     try testing.expectEqual(0, reports.items().len);
@@ -852,8 +852,8 @@ fn checkBatch(box: *Outbox, pending: []const u8, dialogs: usize) !void {
     defer reset.deinit(testing.allocator);
     defer for (reset.items) |*entry| entry.deinit(testing.allocator);
     try testing.expectEqual(.stale, box.next(&reset));
-    box.put(null, .resync, .exempt);
+    box.put(null, .messages_dropped, .exempt);
     try testing.expectEqual(Next{ .batch = false }, box.next(&reset));
     try testing.expectEqual(1, reset.items.len);
-    try testing.expect(reset.items[0].message == .resync);
+    try testing.expect(reset.items[0].message == .messages_dropped);
 }

@@ -51,9 +51,9 @@
       stop();
       what = `The queue passed ${view.hard} bytes, 32 times the limit. The outbox freed every message, and the core closes the connection.`;
     } else if (view.stale && !before.stale) {
-      what = `The queue passed its limit of ${limit} bytes. The outbox dropped every message that a resync can restore and marked the client stale. A response cannot be restored, so it stays.`;
+      what = `The queue passed its limit of ${limit} bytes. The outbox dropped every message that the client can recover and marked the client stale. A response cannot be recovered, so it stays.`;
     } else if (before.stale && delta(kind)) {
-      if (!streaming) what = "The client is stale, so the outbox drops the message at once. The resync will cover it.";
+      if (!streaming) what = "The client is stale, so the outbox drops the message at once. The client recovers it later.";
     } else if (streaming) {
       return;
     } else if (view.queue.length === before.queue.length && delta(kind)) {
@@ -68,9 +68,9 @@
     view = outbox.read();
     received = [...received, ...view.sent].slice(-8);
     if (view.news.includes("stale")) {
-      view = outbox.put("resync");
+      view = outbox.put("messages_dropped");
       what =
-        "The client caught up after it missed messages. The writer reported it stale, so the Loop queued resync, followed by the full state and a replay.";
+        "The client caught up after it missed messages. The writer reported it stale, so the Loop queued messages_dropped, followed by the current state. The client then requests a replay.";
     } else if (view.sent.length > 0) {
       what = `The writer sent ${view.sent.length === 1 ? "1 message" : `${view.sent.length} messages`} to the client.`;
     } else {

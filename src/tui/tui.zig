@@ -1642,7 +1642,7 @@ pub const Tui = struct {
                     .prompts_returned => |returned| {
                         defer self.gpa.free(returned.text);
                         defer owned.deinit(self.gpa, returned.images);
-                        // The prompts can outnumber the queue after a resync.
+                        // The prompts can outnumber the queue after `messages_dropped`.
                         const count = @min(returned.count, feed.queued.items.len);
                         for (feed.queued.items[0..count]) |prompt| Feed.freeQueued(self.gpa, prompt);
                         feed.queued.replaceRangeAssumeCapacity(0, count, &.{});
@@ -1802,9 +1802,9 @@ pub const Tui = struct {
                         self.closeActionFlowIf(.pick_thinking);
                     } else update.deinit(self.gpa),
                     .notice => |notice| try self.showNotice(if (delivery.agent != null) feed else null, notice),
-                    // The replay that follows fills the transcript again.
-                    .resync => {
+                    .messages_dropped => {
                         self.clearTranscript();
+                        for (self.workspace.feeds.items) |each| try self.requestReplay(each);
                         self.clearJobs();
                         self.clearVars();
                         self.clearReportedSurfaceViews();
@@ -1889,7 +1889,7 @@ pub const Tui = struct {
                     .job_started,
                     .job_ended,
                     .job_removed,
-                    .resync,
+                    .messages_dropped,
                     => if (!self.pane.feed.replaying) try self.showChrome(),
                     else => {},
                 }
@@ -2118,7 +2118,7 @@ pub const Tui = struct {
         self.attached = true;
     }
 
-    /// Clears transcript, usage, and queue state before a fresh attach or resync.
+    /// Clears transcript, usage, and queue state before a fresh attach or after `messages_dropped`.
     fn clearTranscript(self: *Tui) void {
         for (self.workspace.feeds.items) |feed| {
             self.resetTranscript(feed, .all);
@@ -2217,6 +2217,12 @@ pub const Tui = struct {
         feed.loading_replay_id = null;
         feed.clearPendingOpenCall(self.gpa);
         try self.enqueue(.{ .subscribe = .{ .agent = try self.gpa.dupe(u8, self.agentOf(feed)) } });
+        try self.requestReplay(feed);
+    }
+
+    /// Requests the last page of the feed's transcript.
+    fn requestReplay(self: *Tui, feed: *Feed) !void {
+        if (self.session == null) return;
         try self.enqueue(.{ .replay = .{
             .agent = try self.gpa.dupe(u8, self.agentOf(feed)),
             .limit = replay_page_limit,
@@ -12024,7 +12030,7 @@ test "the footer shows the values that the core published last" {
     try harness.tui.draw(screen.win);
     try testing.expectEqualStrings("one", std.mem.trimEnd(u8, try screen.row(5, arena), " "));
 
-    try harness.apply(.resync);
+    try harness.apply(.messages_dropped);
     try testing.expectEqual(0, harness.tui.vars.count());
     try harness.apply(.{ .vars = .{ .text = try dupe("{\"b\":3}") } });
     try testing.expect(!harness.tui.vars.contains("a"));
@@ -12058,7 +12064,7 @@ test "each pane shows its own agent's values before the session's" {
     try harness.applyFor("s/1", .{ .agent_vars = .{ .text = try dupe("{\"phase\":null}") } });
     try testing.expectEqualStrings("session", try Shown.phase(arena, tui, "s/1"));
 
-    try harness.apply(.resync);
+    try harness.apply(.messages_dropped);
     try testing.expectEqual(0, tui.feedOf("s").?.vars.count());
 }
 
@@ -12525,7 +12531,7 @@ test "a replay updates running tools' action hints only on replay_ended" {
     try testing.expectEqualStrings("tool.stop", tool.action_hints[0].name);
 }
 
-test "resync mid-replay clears replaying and restores chrome updates" {
+test "messages_dropped mid-replay clears replaying and restores chrome updates" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -12533,7 +12539,7 @@ test "resync mid-replay clears replaying and restores chrome updates" {
     try harness.apply(.{ .replay_started = .{} });
     try testing.expect(harness.tui.pane.feed.replaying);
 
-    try harness.apply(.{ .resync = {} });
+    try harness.apply(.messages_dropped);
     try testing.expect(!harness.tui.pane.feed.replaying);
     try testing.expect(harness.tui.needsFrame());
 }
@@ -12767,14 +12773,16 @@ test "streaming deltas pace to 60fps while interactive and non-delta events draw
     try testing.expectEqual(@as(?u32, 12), tui.frameDeferMs(t0 + 4 * std.time.ns_per_ms));
 }
 
-test "a resync replay takes the place of the transcript and shows each prompt" {
+test "after messages_dropped, the TUI requests a replay that replaces the transcript" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .text_delta = try dupe("old") });
 
-    try harness.apply(.resync);
+    const before = harness.sent.count(.replay);
+    try harness.apply(.messages_dropped);
+    try testing.expectEqual(before + 1, harness.sent.count(.replay));
     try harness.apply(.{ .replay_started = .{} });
     try testing.expectEqual(0, tui.pane.feed.transcript.items.items.len);
     try harness.apply(.{ .user_message = .{ .text = try dupe("go"), .time = 10 } });
@@ -12795,7 +12803,7 @@ test "a resync replay takes the place of the transcript and shows each prompt" {
     try testing.expectEqual(20, items[2].user.prompt.time);
 }
 
-test "a resync clears stale usage from the footer while later usage restores it" {
+test "messages_dropped clears stale usage from the footer while later usage restores it" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -12814,7 +12822,7 @@ test "a resync clears stale usage from the footer while later usage restores it"
     } });
     try testing.expect(tui.screen.footer_rows[0][0].len > 0);
 
-    try harness.apply(.resync);
+    try harness.apply(.messages_dropped);
     try harness.apply(.{ .replay_started = .{} });
     try harness.apply(.{ .replay_ended = .{} });
     try testing.expectEqual(@as(usize, 0), tui.screen.footer_rows[0][0].len);
@@ -12841,7 +12849,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try harness.respond(.ok);
     try tui.pane.editor.insert("draft");
 
-    try harness.apply(.resync);
+    try harness.apply(.messages_dropped);
     try harness.apply(.{ .replay_started = .{} });
     try harness.apply(.{ .user_message = .{ .text = try dupe("go"), .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("par") });
@@ -14825,7 +14833,7 @@ test "key sequences match, drop unmatched keys, cancel on esc and obey newest-av
     try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
 }
 
-test "opening a dialog, resync, or session switch cancels a pending key sequence" {
+test "opening a dialog, messages_dropped, or session switch cancels a pending key sequence" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -17881,7 +17889,7 @@ test "surface_removed drops surface, closes panes across tabs, and falls back to
     }
 }
 
-test "TUI reports surface_view sizes on open, resize, close, and resync" {
+test "TUI reports surface_view sizes on open, resize, close, and messages_dropped" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -17945,7 +17953,7 @@ test "TUI reports surface_view sizes on open, resize, close, and resync" {
     try testing.expectEqual(@as(?u32, null), resized.views[0].width);
     try testing.expectEqual(@as(?u32, null), resized.views[0].height);
 
-    try harness.apply(.resync);
+    try harness.apply(.messages_dropped);
     try tui.render(tui.vx.window());
     try testing.expectEqual(before_render + 3, harness.sent.count(.surface_view));
 

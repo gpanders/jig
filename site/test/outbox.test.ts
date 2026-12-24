@@ -44,11 +44,11 @@ test("a queue past the limit drops droppable messages and keeps responses", () =
   );
 });
 
-test("resync makes a stale client current again", () => {
+test("messages_dropped makes a stale client current again", () => {
   const outbox = new Outbox(module, 64);
   outbox.put("text", 20);
   outbox.read();
-  assert.equal(outbox.put("resync").stale, false);
+  assert.equal(outbox.put("messages_dropped").stale, false);
   assert.equal(outbox.put("text").queue.length, 2);
 });
 

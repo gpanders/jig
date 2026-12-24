@@ -414,7 +414,7 @@ test "every message is one line and reads back as the same message" {
         .{ .reply_started = .{ .time = 1_794_000_000_001 } },
         .{ .replay_ended = .{} },
         .{ .replay_ended = .{ .cursor = 42 } },
-        .resync,
+        .messages_dropped,
         .{ .response = .{ .id = std.math.maxInt(protocol.RequestId), .outcome = .{ .result = .interrupt } } },
         .{ .text_delta = tricky },
         .{ .text_delta = "" },
@@ -861,10 +861,10 @@ test "a message reads back with the agent it is for" {
     try testing.expectEqualStrings("s/3", reordered.agent.?);
     try testing.expectEqualStrings("x", reordered.message.queued_prompt.text);
 
-    const plain = try readDelivery(testing.allocator, "{\"method\":\"resync\"}", test_methods);
+    const plain = try readDelivery(testing.allocator, "{\"method\":\"messages_dropped\"}", test_methods);
     defer plain.deinit(testing.allocator);
     try testing.expectEqual(null, plain.agent);
-    try testing.expectEqual(.resync, std.meta.activeTag(plain.message));
+    try testing.expectEqual(.messages_dropped, std.meta.activeTag(plain.message));
 }
 
 test "a field that the reader does not know is ignored" {

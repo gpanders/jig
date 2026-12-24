@@ -34,9 +34,9 @@ These messages go to every attached UI and to every client subscribed to the age
 
 The core must not wait for a client. A browser on a slow network, or a UI that stopped reading, would otherwise stop every agent in the session.
 
-Each connection has an outbox. The core puts a message into it and continues at once. A separate writer task sends the outbox to the client. When the outbox grows past its limit, it drops messages that it can restore later, such as text deltas and tool output. When the client catches up, the outbox sends `resync` and the current state. Messages that a resync cannot restore, such as responses and dialogs, are never dropped. A client that falls very far behind is disconnected.
+Each connection has an outbox. The core puts a message into it and continues at once. A separate writer task sends the outbox to the client. When the outbox grows past its limit, it drops messages that it can restore later, such as text deltas and tool output. When the client catches up, the core sends `messages_dropped` and the current state. The client requests a replay of each transcript that it shows. Messages that a client cannot recover this way, such as responses and dialogs, are never dropped. A client that falls very far behind is disconnected.
 
-The figure below runs the real outbox, compiled to WebAssembly. Its limit is 128 bytes instead of 8 MiB. Press play to stream a reply. Slow the client down to see the outbox drop messages and resync the client.
+The figure below runs the real outbox, compiled to WebAssembly. Its limit is 128 bytes instead of 8 MiB. Press play to stream a reply. Slow the client down to see the outbox drop messages and the client recover.
 
 <!-- figure outbox -->
 

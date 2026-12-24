@@ -6113,7 +6113,7 @@ test "agent variables reach the agent's subscribers, stay per agent, and persist
 
             const ui_conn = try harness.link(harness.log.deliveries());
             try core.events.putUncancelable(io, .{ .stale = ui_conn.serial });
-            try harness.log.waitFor(.resync, 1);
+            try harness.log.waitFor(.messages_dropped, 1);
             try harness.log.waitFor(.agent_vars, 3);
             try testing.expectEqualStrings("{\"phase\":\"root\",\"ticket\":\"T-0\"}", lastAgentVars(&harness.log));
         }
@@ -7656,7 +7656,7 @@ test "a UI that stops reading does not slow a run, and gets the reply in fewer d
     }
 }
 
-test "a UI whose outbox overflows gets resync and then a replay of the session" {
+test "a UI whose outbox overflows gets messages_dropped, the current state, and a replay on request" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -7687,23 +7687,31 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
         try harness.sendFrom(valve.sink(), try harness.rootPrompt("go"));
         try ended.wait();
         valve.open.set(io);
+        try shut.waitFor(.messages_dropped, 1);
+        try testing.expectEqual(.ok, try harness.roundTripOn(&shut, .{ .status = .{} }));
+        try testing.expectEqual(1, shut.count(.replay_ended));
+        try harness.sendFrom(shut.deliveries(), .{ .replay = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+        } });
         try shut.waitFor(.replay_ended, 2);
 
         const events = shut.events.items;
         const at = for (events, 0..) |event, index| {
-            if (event == .resync) break index;
+            if (event == .messages_dropped) break index;
         } else return error.TestUnexpectedResult;
-        try testing.expectEqual(1, shut.count(.resync));
+        try testing.expectEqual(1, shut.count(.messages_dropped));
         try testing.expect(events[at + 1] == .agent_updated);
-        try testing.expect(events[at + 2] == .replay_started);
-        try testing.expectEqualStrings("go", events[at + 3].user_message.text);
+        const start = for (events[at..], at..) |event, index| {
+            if (event == .replay_started) break index;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("go", events[start + 1].user_message.text);
         const expected: [many_deltas.len]u8 = @splat('a');
-        try testing.expectEqualStrings(&expected, events[at + 5].text_delta);
-        try testing.expect(events[at + 6] == .replay_ended);
+        try testing.expectEqualStrings(&expected, events[start + 3].text_delta);
+        try testing.expect(events[start + 4] == .replay_ended);
     }
 }
 
-test "a live UI receives a resync when a single oversized message overflows its empty outbox" {
+test "a live UI receives messages_dropped when a single oversized message overflows its empty outbox" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -7726,12 +7734,15 @@ test "a live UI receives a resync when a single oversized message overflows its 
         try harness.log.waitFor(.prompt_started, 1);
         try io.sleep(.fromMilliseconds(10), .awake);
         gate.set(io);
+        try harness.log.waitFor(.messages_dropped, 1);
+        try harness.waitIdle(harness.core.id);
+        try harness.send(.{ .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id) } });
         try harness.log.waitFor(.replay_ended, 1);
 
-        try testing.expectEqual(1, harness.log.count(.resync));
+        try testing.expectEqual(1, harness.log.count(.messages_dropped));
         const events = harness.log.events.items;
         const at = for (events, 0..) |event, index| {
-            if (event == .resync) break index;
+            if (event == .messages_dropped) break index;
         } else return error.TestUnexpectedResult;
         var found = false;
         for (events[at + 1 ..]) |event| {
@@ -7741,7 +7752,7 @@ test "a live UI receives a resync when a single oversized message overflows its 
     }
 }
 
-test "an unattached subscriber receives current jobs on subscribe and after resync" {
+test "an unattached subscriber receives current jobs on subscribe and after messages_dropped" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -7786,18 +7797,18 @@ test "an unattached subscriber receives current jobs on subscribe and after resy
         try sub.waitFor(.job_started, 1);
 
         try harness.send(try harness.rootPrompt("overflow"));
-        try sub.waitFor(.resync, 1);
-        try sub.waitFor(.replay_ended, 1);
+        try sub.waitFor(.messages_dropped, 1);
+        try sub.waitFor(.job_started, 2);
 
         const events = sub.events.items;
         const at = for (events, 0..) |event, index| {
-            if (event == .resync) break index;
+            if (event == .messages_dropped) break index;
         } else return error.TestUnexpectedResult;
-        var saw_job_after_resync = false;
+        var saw_job_after = false;
         for (events[at + 1 ..]) |event| {
-            if (event == .job_started) saw_job_after_resync = true;
+            if (event == .job_started) saw_job_after = true;
         }
-        try testing.expect(saw_job_after_resync);
+        try testing.expect(saw_job_after);
     }
 }
 
@@ -8913,7 +8924,7 @@ test "a replay without stream sends each reply whole" {
     }
 }
 
-test "OOM while keeping a reply resyncs non-streaming subscribers after the journal persists it" {
+test "OOM while keeping a reply sends messages_dropped to non-streaming subscribers after the journal persists it" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -8945,7 +8956,11 @@ test "OOM while keeping a reply resyncs non-streaming subscribers after the jour
         } }));
 
         try harness.run("go");
-        try sub.waitFor(.resync, 1);
+        try sub.waitFor(.messages_dropped, 1);
+        try harness.sendFrom(sub.deliveries(), .{ .replay = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .stream = false,
+        } });
         try sub.waitFor(.replay_ended, 1);
 
         try expectNoStream(&sub);
@@ -9566,7 +9581,7 @@ const Shown = struct {
         var shown: Shown = .{};
         errdefer shown.deinit();
         for (events) |event| switch (event) {
-            .replay_started, .resync => shown.clear(),
+            .replay_started, .messages_dropped => shown.clear(),
             .user_message => |prompt| try shown.add(.user, prompt.text, false),
             .queued_prompt => |prompt| try shown.queued.append(testing.allocator, prompt),
             .prompt_started => |started| for (shown.queued.items, 0..) |prompt, index| {

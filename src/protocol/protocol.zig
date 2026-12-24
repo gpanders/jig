@@ -948,16 +948,17 @@ pub const Message = union(enum) {
     /// A request result or error with the original request id. Uses the response envelope.
     response: Response,
     /// Begins replaying an agent's transcript: earlier conversation and, when
-    /// `prepend` is false, any active run. Sent after the response to `replay`
-    /// and after a resync. When `prepend` is false, the replay replaces any
-    /// earlier transcript items.
+    /// `prepend` is false, any active run. Sent after the response to `replay`.
+    /// When `prepend` is false, the replay replaces any earlier transcript
+    /// items.
     replay_started: ReplayStart,
     /// Ends the replay for this agent. The cursor identifies the preceding page.
     replay_ended: ReplayEnd,
-    /// The core dropped messages for this client. The core replays each
-    /// subscribed agent's transcript and sends state updates. Attached UIs
-    /// must clear published variables before applying new values.
-    resync,
+    /// The core dropped messages for this client. The current state follows,
+    /// as after `subscribe`. An attached UI also gets the session, its agents,
+    /// surfaces, models, and variables, and must clear its published variables
+    /// first. Transcripts are not sent: request a `replay` of each one shown.
+    messages_dropped,
     /// User prompt replayed from the session, or a prompt that a hook
     /// added. `time` is when the session recorded it, in Unix
     /// milliseconds.
@@ -1118,10 +1119,10 @@ pub const Message = union(enum) {
     models: []const Session.Choice,
     /// The subscribed agent's usage. Sent after each request of the agent
     /// or an agent below it (including failed or interrupted requests),
-    /// when a price changes, and on `subscribe` and `resync`.
+    /// when a price changes, and on `subscribe` and after `messages_dropped`.
     usage: UsageReport,
     /// Actions the subscribed agent can run now, replacing earlier ones.
-    /// Sent on `subscribe`, on `resync`, and when they change. The
+    /// Sent on `subscribe`, after `messages_dropped`, and when they change. The
     /// actions of running calls are in `tool_started`.
     actions: []const Available,
     /// A semantic dialog opens and requests one reply from the user. Sent
@@ -1161,7 +1162,7 @@ pub const Message = union(enum) {
     /// Values that extensions published for the subscribed agent, by name,
     /// encoded like `vars`. The agent's value takes precedence over the
     /// session's value with the same name. All of them are sent on
-    /// `subscribe` and `resync` when the agent has any, and each change
+    /// `subscribe` and after `messages_dropped` when the agent has any, and each change
     /// after that.
     agent_vars: Json,
     /// The queued prompt `id` left the subscribed agent's queue and entered
