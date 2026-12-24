@@ -371,7 +371,7 @@
 </header>
 
 <style>
-  header { position: relative; display: flex; align-items: center; gap: 10px; padding: 8px 16px; font-size: var(--small); }
+  header { position: sticky; top: 0; z-index: 5; background: var(--bg); display: flex; align-items: center; gap: 10px; padding: 8px 16px; font-size: var(--small); }
   header > * { white-space: nowrap; }
   .sidebar-toggle { position: relative; flex-shrink: 0; }
   .blocked-badge {

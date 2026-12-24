@@ -1770,3 +1770,32 @@ test("the page links an app icon and a manifest that keeps the page's URL as the
   assert.equal(app.manifest.start_url, undefined);
   assert.deepEqual(app.sizes, [180, 512]);
 });
+
+test("the header is an opaque bar that sticks to the top edge, below the open sidebar on a phone", { skip }, async () => {
+  await load();
+  await devtools.send("Emulation.setDeviceMetricsOverride", {
+    width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
+  }, session);
+  try {
+    await until(`document.querySelector('header button[aria-label="More actions"]')`);
+    const bar = await evaluate(`(() => {
+      const header = document.querySelector("header");
+      const { position, top, backgroundColor } = getComputedStyle(header);
+      const rect = header.getBoundingClientRect();
+      const page = getComputedStyle(document.body).backgroundColor;
+      return { position, top, opaque: backgroundColor === page, y: rect.top, width: rect.width };
+    })()`);
+    assert.deepEqual(bar, { position: "sticky", top: "0px", opaque: true, y: 0, width: 390 });
+    await evaluate(`document.querySelector('header button[aria-label="More actions"]').click()`);
+    assert.ok(await until(`(() => {
+      const item = document.querySelector(".more-menu .menu-item:last-child");
+      if (!item) return false;
+      const r = item.getBoundingClientRect();
+      return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === item;
+    })()`));
+    await evaluate(`document.querySelector('header button[aria-label="Show sessions"]').click()`);
+    await until(`document.querySelector("aside")?.contains(document.elementFromPoint(60, 20))`);
+  } finally {
+    await devtools.send("Emulation.clearDeviceMetricsOverride", {}, session);
+  }
+});
