@@ -145,6 +145,10 @@ const helpers = `
       this.#inner.close();
       this.#attach(new NativeEventSource(this.url, this.#init));
     }
+    fail() {
+      this.#inner.close();
+      this.onerror?.(new Event("error"));
+    }
     close() {
       streams.delete(this);
       this.#inner.close();
@@ -1798,4 +1802,23 @@ test("the header is an opaque bar that sticks to the top edge, below the open si
   } finally {
     await devtools.send("Emulation.clearDeviceMetricsOverride", {}, session);
   }
+});
+
+test("a pane whose event stream closed reconnects when the page becomes visible or online", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "$ echo kept")`);
+  await until(`paneText(0).includes("done") && paneAll(0).includes("Ready")`);
+  for (const wake of [
+    `document.dispatchEvent(new Event("visibilitychange"))`,
+    `window.dispatchEvent(new Event("online"))`,
+  ]) {
+    await evaluate(`[...streams][0].fail()`);
+    await until(`paneAll(0).includes("Cannot connect to the session")`);
+    await evaluate(wake);
+    assert.ok(await evaluate(`paneText(0).includes("$ echo kept")`), "the transcript stays while the pane reconnects");
+    await until(`paneAll(0).includes("Ready")`);
+    assert.equal(await evaluate(`streams.size`), 1);
+  }
+  await evaluate(`send(0, "$ echo after")`);
+  await until(`paneText(0).split("done").length === 3`);
 });

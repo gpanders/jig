@@ -61,7 +61,7 @@ The settings menu (the gear icon) sets the theme, the reply font, light or dark,
 - Hover over the text of a tool call to see the tool's full name.
 - Inline `display` items render `text/html` and `image/svg+xml` in sandboxed iframes (`sandbox="allow-scripts"` without `allow-same-origin`) with synced theme variables, auto-sizing height (`Expand` / `Fit`), and `Open` in a sandboxed browser tab. Tool call and result boxes continue highlighting HTML as source code.
 - Each browser tab is a separate UI client, so several tabs can be open at once on the same or different sessions.
-- When the core restarts, each browser tab reconnects and attaches to the new core.
+- When the core restarts, each browser tab reconnects and attaches to the new core. A page that lost its connection also reconnects when it becomes visible or the network returns.
 - `Reload` in Settings or `Restart` in the command palette reloads configuration and extensions in place when the binary is unchanged, or restarts the active core and `jig web` at the next safe point (use `Cancel restart` or `Force restart` while pending; see [Sessions and restarts](getting-started.md#sessions-and-restarts)).
 
 ### Install as an app

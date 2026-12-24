@@ -309,6 +309,10 @@ class Stream {
   #source: EventSource | null = null;
   #opening = false;
   #closed = false;
+  /** Whether the core has answered on any event stream. */
+  #opened = false;
+  /** Whether the event stream failed and no request to replace it is in progress. */
+  #lost = false;
 
   constructor(readonly id: string, host: PaneHost) {
     this.rpc = new Rpc((method, error) => this.connection.fail(method, error));
@@ -324,7 +328,19 @@ class Stream {
     this.rpc.clear();
   }
 
+  /** Connects again if the event stream failed. Keeps the transcript. */
+  resume() {
+    if (!this.#lost || this.#closed || reloading) return;
+    this.#source?.close();
+    this.#opening = false;
+    this.rpc.failPending(null);
+    this.connection.line = { text: "Reconnecting", kind: "" };
+    this.#connect();
+  }
+
   #connect() {
+    this.#lost = false;
+    const preserve = this.#opened;
     const { connection, rpc, id } = this;
     const applyAttach = (result: Attached | undefined, error?: RpcError) => {
       if (result) connection.attached(result);
@@ -339,21 +355,25 @@ class Stream {
     let opened = false;
     const params = new URLSearchParams({ token, session: id, attach: JSON.stringify(ATTACH), limit: String(REPLAY_PAGE) });
     rpc.clear();
-    connection.reset();
+    connection.reset(preserve);
     rpc.expectAttach(applyAttach);
     const source = new EventSource(`/events?${params}`);
     this.#source = source;
     source.addEventListener("hello", (event) => {
       const reconnected = opened;
       opened = true;
+      this.#opened = true;
+      this.#lost = false;
+      this.#opening = false;
       rpc.client = JSON.parse(event.data).client;
       rpc.failPending(reconnected ? null : ATTACH_ID);
-      connection.reset(reconnected);
+      connection.reset(reconnected || preserve);
       if (reconnected) rpc.expectAttach(applyAttach);
     });
     source.addEventListener("reload", () => waitForReload());
     source.addEventListener("end", () => {
       source.close();
+      this.#lost = false;
       rpc.failPending(null);
       connection.disconnect();
       connection.line = { text: "The core ended", kind: "" };
@@ -374,6 +394,7 @@ class Stream {
         this.#open();
         return;
       }
+      this.#lost = true;
       connection.line = { text: source.readyState === EventSource.CLOSED ? "Cannot connect to the session" : "Reconnecting", kind: "" };
     };
   }
@@ -381,6 +402,7 @@ class Stream {
   // The session has no live core, so `/open` starts one, once.
   async #open() {
     if (this.#opening) {
+      this.#lost = true;
       this.connection.line = { text: "Cannot connect to the session", kind: "" };
       return;
     }
@@ -394,9 +416,11 @@ class Stream {
       this.#connect();
       return;
     }
+    this.#lost = true;
+    this.connection.line = { text: "Cannot connect to the session", kind: "" };
+    if (this.#opened) return;
     const reason = response ? (await response.text()).trim() : "the proxy is not reachable";
     this.connection.note("err", `cannot open session: ${reason}`);
-    this.connection.line = { text: "Cannot connect to the session", kind: "" };
     if (workspace.connections.size === 1) openSession("");
   }
 }
@@ -409,6 +433,12 @@ export function showInHash(agent: string) {
 }
 
 export function start() {
+  const resume = () => {
+    if (document.hidden) return;
+    for (const stream of streams.values()) stream.resume();
+  };
+  document.addEventListener("visibilitychange", resume);
+  addEventListener("online", resume);
   addEventListener("hashchange", () => {
     const id = agentInHash();
     if (id === "new") openSession("new");
