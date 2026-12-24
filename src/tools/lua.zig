@@ -190,7 +190,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "bold?: boolean, italic?: boolean, prefix?: boolean }}\n" ++
             "---@alias jig.Span string|{{ [1]: string, [2]?: jig.Style }}\n" ++
             "---@alias jig.Segment jig.Span|jig.Span[]\n" ++
-            "---@alias jig.Part {{ title?: string, " ++
+            "---@alias jig.Part {{ title?: string, id?: string, fold?: 'collapsed'|'expanded', " ++
+            "layout?: 'stack'|'tabs', parts?: jig.Part[], " ++
             "file?: {{ path: string, start?: integer, highlights?: table[] }}, " ++
             "actions?: {{ name: string, label?: string, icon?: string, args?: table }}[], " ++
             "bundle?: table<string, any> }}\n" ++
@@ -5377,7 +5378,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-one") == null);
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-two") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    try testing.expect(desc.len < 6950);
+    try testing.expect(desc.len < 7050);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {

@@ -37,7 +37,7 @@ pub fn isList(state: State, index: c_int) bool {
     defer c.lua_settop(state, top);
     if (c.lua_rawgeti(state, index, 1) != c.LUA_TTABLE) return false;
     const first = c.lua_gettop(state);
-    for ([_][:0]const u8{ "bundle", "title", "parts", "actions" }) |field| {
+    for ([_][:0]const u8{ "bundle", "title", "parts", "actions", "layout" }) |field| {
         if (c.lua_getfield(state, first, field) != c.LUA_TNIL) return true;
     }
     return false;
@@ -82,23 +82,47 @@ fn readSiblings(
             c.LUA_TTABLE => part.parts = readSiblings(state, arena, c.lua_gettop(state), who, depth + 1),
             else => lua.raise(state, "{s}: parts must be a list of parts", .{who}),
         }
+        if (part.layout == .tabs) {
+            if (part.parts.len == 0) {
+                lua.raise(state, "{s}: a part with layout \"tabs\" needs at least one child part", .{who});
+            }
+            for (part.parts) |child| {
+                if (child.heading() == null) {
+                    lua.raise(state, "{s}: each child of a tabs part needs a title", .{who});
+                }
+                if (child.fold != null) {
+                    lua.raise(state, "{s}: a direct child of a tabs part cannot have fold", .{who});
+                }
+            }
+        }
         out.append(arena, part) catch lua.outOfMemory(state);
         c.lua_settop(state, table - 1);
     }
     return out.items;
 }
 
-/// Reads the title, fold, id, and actions of the part at `table`.
+/// Reads the title, layout, fold, id, and actions of the part at `table`.
 fn readHead(state: State, arena: Allocator, table: c_int, who: []const u8, part: *Part) void {
     defer c.lua_settop(state, table);
+    const layout_type = c.lua_getfield(state, table, "layout");
+    if (layout_type != c.LUA_TNIL) {
+        const name = if (layout_type == c.LUA_TSTRING) lua.string(state, -1) orelse "" else "";
+        part.layout = std.meta.stringToEnum(Part.Layout, name) orelse
+            lua.raise(state, "{s}: layout must be \"stack\" or \"tabs\"", .{who});
+    }
+    c.lua_settop(state, table);
     if (c.lua_getfield(state, table, "title") != c.LUA_TNIL) {
         const spans = lua_ui.readTextSegment(state, arena, c.lua_gettop(state), who);
         const title: content.Block = content.Block.init(arena, spans) catch lua.outOfMemory(state);
         if (title.text.len > 0) part.title = title;
     }
     part.actions = readActions(state, arena, table, who);
-    if (part.title == null and part.actions.len == 0 and c.lua_getfield(state, table, "bundle") == c.LUA_TNIL) {
-        lua.raise(state, "{s}: a part needs a title, a bundle, or actions", .{who});
+    if (part.layout != .tabs and
+        part.title == null and
+        part.actions.len == 0 and
+        c.lua_getfield(state, table, "bundle") == c.LUA_TNIL)
+    {
+        lua.raise(state, "{s}: a part needs a title, a bundle, actions, or layout = \"tabs\"", .{who});
     }
     const fold_type = c.lua_getfield(state, table, "fold");
     if (fold_type != c.LUA_TNIL) {

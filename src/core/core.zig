@@ -2951,6 +2951,7 @@ pub const Core = struct {
                     .title = part.title,
                     .fold = part.fold,
                     .id = part.id,
+                    .layout = part.layout,
                     .file = part.file,
                     .actions = part.actions,
                     .bundle = part.bundle,
@@ -2980,6 +2981,7 @@ pub const Core = struct {
                 .title = part.title,
                 .fold = part.fold,
                 .id = part.id,
+                .layout = part.layout,
                 .file = part.file,
                 .actions = part.actions,
                 .bundle = .{ .entries = inline_entries.items },
@@ -30644,8 +30646,10 @@ test "surface converter converts nested image/svg+xml child part asynchronously 
         try tui_log.waitFor(.response, 2);
 
         const parts = [_]tools.content.Part{.{
-            .title = .{ .text = "Design" },
+            .id = "views",
+            .layout = .tabs,
             .parts = &.{.{
+                .id = "diagram",
                 .title = .{ .text = "Diagram" },
                 .bundle = .{ .entries = &.{
                     .{ .mime = tools.content.mime_svg, .value = .{ .text = svg_child } },
@@ -30663,6 +30667,7 @@ test "surface converter converts nested image/svg+xml child part asynchronously 
 
         const last = tui_log.events.items[tui_log.events.items.len - 1].surface_updated;
         try testing.expectEqual(@as(usize, 1), last.parts.len);
+        try testing.expectEqual(tools.content.Part.Layout.tabs, last.parts[0].layout);
         try testing.expectEqual(@as(usize, 1), last.parts[0].parts.len);
         try testing.expectEqualStrings(want_b64, last.parts[0].parts[0].bundle.get("image/png").?.text);
     }
@@ -30681,6 +30686,7 @@ test "surface converter converts nested image/svg+xml child part asynchronously 
     );
     defer tools.content.deinitBody(testing.allocator, hydrated);
     try testing.expectEqual(@as(usize, 1), hydrated.len);
+    try testing.expectEqual(tools.content.Part.Layout.tabs, hydrated[0].layout);
     try testing.expectEqual(@as(usize, 1), hydrated[0].parts.len);
     try testing.expectEqualStrings(svg_child, hydrated[0].parts[0].bundle.get(tools.content.mime_svg).?.text);
     try testing.expectEqualStrings(want_b64, hydrated[0].parts[0].bundle.get("image/png").?.text);

@@ -14475,6 +14475,27 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         \\assert(inp[1].bundle["text/plain"] == "Ask fallback")
         \\local i2 = inp[2].bundle["application/vnd.jig.input+json"]
         \\assert(i2.action == "review.ping" and i2.label == nil and i2.field == nil)
+        \\jig.ui.surfaces.set("tabs", { body = {
+        \\  {
+        \\    layout = "tabs",
+        \\    parts = {
+        \\      {
+        \\        id = "arch",
+        \\        title = { "Arch ", { "v2", { role = "accent" } } },
+        \\        bundle = { ["text/plain"] = "diagram" },
+        \\        parts = {
+        \\          { id = "notes", title = "Notes", fold = "collapsed", bundle = { ["text/plain"] = "inner" } },
+        \\        },
+        \\      },
+        \\      { id = "code", title = "Code", layout = "stack", bundle = { ["text/plain"] = "fn main()" } },
+        \\    },
+        \\  },
+        \\} })
+        \\local tabs = jig.ui.surfaces.get("tabs").body
+        \\assert(#tabs == 1 and tabs[1].layout == "tabs" and #tabs[1].parts == 2)
+        \\assert(tabs[1].parts[1].id == "arch" and tabs[1].parts[1].layout == nil)
+        \\assert(tabs[1].parts[1].parts[1].fold == "collapsed")
+        \\assert(tabs[1].parts[2].id == "code" and tabs[1].parts[2].layout == nil)
     );
     const wrong = [_]struct { []const u8, []const u8 }{
         .{ "jig.ui.surfaces.get(1)", "jig.ui.surfaces.get: id must be a string" },
@@ -14495,6 +14516,28 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
             "jig.ui.surfaces.set: fold must be \"collapsed\" or \"expanded\"",
         },
         .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', layout = 'grid' } } })",
+            "jig.ui.surfaces.set: layout must be \"stack\" or \"tabs\"",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { layout = 'tabs' } } })",
+            "jig.ui.surfaces.set: a part with layout \"tabs\" needs at least one child part",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { layout = 'tabs', parts = {} } } })",
+            "jig.ui.surfaces.set: a part with layout \"tabs\" needs at least one child part",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { layout = 'tabs'," ++
+                " parts = { { bundle = { ['text/plain'] = 'x' } } } } } })",
+            "jig.ui.surfaces.set: each child of a tabs part needs a title",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { layout = 'tabs'," ++
+                " parts = { { title = 'A', fold = 'collapsed', bundle = { ['text/plain'] = 'x' } } } } } })",
+            "jig.ui.surfaces.set: a direct child of a tabs part cannot have fold",
+        },
+        .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', parts = { { id = 'p', title = 'y' }," ++
                 " { id = 'p', title = 'z' } } } } })",
             "jig.ui.surfaces.set: part id p is repeated",
@@ -14505,7 +14548,7 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { parts = { { title = 'y' } } } } })",
-            "jig.ui.surfaces.set: a part needs a title, a bundle, or actions",
+            "jig.ui.surfaces.set: a part needs a title, a bundle, actions, or layout = \"tabs\"",
         },
         .{
             "local p = { title = 'x' } p.parts = { p } jig.ui.surfaces.set('a', { body = { p } })",

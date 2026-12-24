@@ -610,6 +610,8 @@ pub const Part = struct {
     /// Identifies the part among its siblings across updates of the body.
     /// Defaults to its position among them.
     id: ?[]const u8 = null,
+    /// Arrangement of nested child `parts`. Defaults to `stack`.
+    layout: Layout = .stack,
     /// Recipients. Defaults to both the model and the UI.
     audience: Audience = .both,
     /// Set when the part shows a file on disk.
@@ -623,6 +625,9 @@ pub const Part = struct {
 
     /// How a UI first shows a part that can fold.
     pub const Fold = enum { collapsed, expanded };
+
+    /// How a UI arranges a part's direct child `parts`.
+    pub const Layout = enum { stack, tabs };
 
     /// A declarative action button attached to a part, referencing a registered
     /// action by name.
@@ -680,6 +685,10 @@ pub const Part = struct {
             try json.objectField("id");
             try json.write(id);
         }
+        if (self.layout != .stack) {
+            try json.objectField("layout");
+            try json.write(self.layout);
+        }
         if (self.file) |file| {
             try json.objectField("file");
             try json.write(file);
@@ -734,6 +743,8 @@ pub const Part = struct {
                 out.fold = try std.json.innerParse(?Fold, arena, source, options);
             } else if (std.mem.eql(u8, key, "id")) {
                 out.id = try std.json.innerParse(?[]const u8, arena, source, options);
+            } else if (std.mem.eql(u8, key, "layout")) {
+                out.layout = try std.json.innerParse(Layout, arena, source, options);
             } else if (std.mem.eql(u8, key, "audience")) {
                 out.audience = try std.json.innerParse(Audience, arena, source, options);
             } else if (std.mem.eql(u8, key, "file")) {
@@ -786,6 +797,8 @@ pub const Part = struct {
                 out.fold = try std.json.innerParseFromValue(?Fold, arena, val, options);
             } else if (std.mem.eql(u8, key, "id")) {
                 out.id = try std.json.innerParseFromValue(?[]const u8, arena, val, options);
+            } else if (std.mem.eql(u8, key, "layout")) {
+                out.layout = try std.json.innerParseFromValue(Layout, arena, val, options);
             } else if (std.mem.eql(u8, key, "audience")) {
                 out.audience = try std.json.innerParseFromValue(Audience, arena, val, options);
             } else if (std.mem.eql(u8, key, "file")) {
@@ -1916,7 +1929,6 @@ test "mime_input round-trips through JSON and negotiates with fallback" {
     try testing.expectEqualStrings(mime_plain, fallback[0].bundle.entries[0].mime);
     try testing.expectEqualStrings("Ask about #7", fallback[0].bundle.plain().?);
 }
-
 test "Part JSON decode rejects parts nested deeper than max_depth" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -1955,4 +1967,49 @@ test "Part JSON decode rejects parts nested deeper than max_depth" {
         error.UnexpectedToken,
         std.json.parseFromValueLeaky(Part, arena, val_deep, .{}),
     );
+}
+
+test "Part.layout omits default stack, round-trips tabs through JSON, and survives negotiateBody" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plain_part: Part = .{
+        .bundle = .{ .entries = &.{.{ .mime = mime_plain, .value = .{ .text = "ok" } }} },
+    };
+    const plain_json = try std.json.Stringify.valueAlloc(arena, plain_part, .{});
+    try testing.expect(std.mem.find(u8, plain_json, "\"layout\"") == null);
+
+    const tabs_body: Body = &.{.{
+        .id = "tabs",
+        .layout = .tabs,
+        .parts = &.{
+            .{
+                .id = "overview",
+                .title = .{ .text = "Overview" },
+                .bundle = .{ .entries = &.{.{ .mime = mime_markdown, .value = .{ .text = "# Hello" } }} },
+            },
+            .{
+                .id = "hidden",
+                .title = .{ .text = "Model only" },
+                .audience = .model_only,
+                .bundle = .{ .entries = &.{.{ .mime = mime_plain, .value = .{ .text = "secret" } }} },
+            },
+        },
+    }};
+
+    const encoded = try std.json.Stringify.valueAlloc(arena, tabs_body, .{});
+    try testing.expect(std.mem.find(u8, encoded, "\"layout\":\"tabs\"") != null);
+    const parsed = try std.json.parseFromSliceLeaky(Body, arena, encoded, .{});
+    const duped = try dupeBody(gpa, parsed);
+    defer deinitBody(gpa, duped);
+    try testing.expect(eqlBody(tabs_body, duped));
+
+    const negotiated = try negotiateBody(gpa, duped, &.{"text/*"});
+    defer deinitBody(gpa, negotiated);
+    try testing.expectEqual(@as(usize, 1), negotiated.len);
+    try testing.expectEqual(Part.Layout.tabs, negotiated[0].layout);
+    try testing.expectEqual(@as(usize, 1), negotiated[0].parts.len);
+    try testing.expectEqualStrings("Overview", negotiated[0].parts[0].title.?.text);
 }

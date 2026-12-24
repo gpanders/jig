@@ -835,6 +835,7 @@ pub const Display = struct {
         title: ?content.Block = null,
         fold: ?content.Part.Fold = null,
         id: ?[]const u8 = null,
+        layout: content.Part.Layout = .stack,
         caption: ?[]const u8 = null,
         file: ?content.File = null,
         actions: []const content.Part.Action = &.{},
@@ -859,6 +860,10 @@ pub const Display = struct {
             if (self.id) |id| {
                 try json.objectField("id");
                 try json.write(id);
+            }
+            if (self.layout != .stack) {
+                try json.objectField("layout");
+                try json.write(self.layout);
             }
             if (self.caption) |caption| {
                 try json.objectField("caption");
@@ -920,6 +925,8 @@ pub const Display = struct {
                     out.fold = try std.json.innerParse(?content.Part.Fold, arena, source, options);
                 } else if (std.mem.eql(u8, key, "id")) {
                     out.id = try std.json.innerParse(?[]const u8, arena, source, options);
+                } else if (std.mem.eql(u8, key, "layout")) {
+                    out.layout = try std.json.innerParse(content.Part.Layout, arena, source, options);
                 } else if (std.mem.eql(u8, key, "caption")) {
                     out.caption = try std.json.innerParse(?[]const u8, arena, source, options);
                 } else if (std.mem.eql(u8, key, "file")) {
@@ -974,6 +981,8 @@ pub const Display = struct {
                     out.fold = try std.json.innerParseFromValue(?content.Part.Fold, arena, val, options);
                 } else if (std.mem.eql(u8, key, "id")) {
                     out.id = try std.json.innerParseFromValue(?[]const u8, arena, val, options);
+                } else if (std.mem.eql(u8, key, "layout")) {
+                    out.layout = try std.json.innerParseFromValue(content.Part.Layout, arena, val, options);
                 } else if (std.mem.eql(u8, key, "caption")) {
                     out.caption = try std.json.innerParseFromValue(?[]const u8, arena, val, options);
                 } else if (std.mem.eql(u8, key, "file")) {
@@ -4875,6 +4884,7 @@ fn hydrateDisplayPartsDepth(
             .title = part.title,
             .fold = part.fold,
             .id = part.id,
+            .layout = part.layout,
             .file = part.file,
             .actions = part.actions,
             .bundle = .{ .entries = entries.items },
@@ -6793,6 +6803,50 @@ test "surface part with mime_input round-trips through journal and hydrateDispla
     const input_val = hydrated[0].bundle.get(content.mime_input).?;
     try testing.expectEqualStrings(payload, input_val.json);
     try testing.expectEqualStrings("Fallback", hydrated[0].bundle.plain().?);
+}
+
+test "surface part with layout tabs round-trips through journal and hydrateDisplayParts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    const surface_parts = [_]Display.Part{.{
+        .id = "tabs",
+        .layout = .tabs,
+        .parts = &.{
+            .{
+                .id = "summary",
+                .title = .{ .text = "Summary" },
+                .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "Overview" } }} },
+            },
+            .{
+                .id = "details",
+                .title = .{ .text = "Details" },
+                .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "Deep dive" } }} },
+            },
+        },
+    }};
+
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    _ = try journal.surface("tabbed", test_id, "Tabbed", &surface_parts, "", "", &.{}, 10);
+    journal.close();
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    reopened.close();
+
+    try testing.expectEqual(@as(usize, 1), loaded.surfaces.len);
+    const hydrated = try hydrateDisplayParts(testing.allocator, io, tmp.dir, test_id, loaded.surfaces[0].parts);
+    defer content.deinitBody(testing.allocator, hydrated);
+
+    try testing.expectEqual(@as(usize, 1), hydrated.len);
+    try testing.expectEqual(content.Part.Layout.tabs, hydrated[0].layout);
+    try testing.expectEqual(@as(usize, 2), hydrated[0].parts.len);
+    try testing.expectEqual(content.Part.Layout.stack, hydrated[0].parts[0].layout);
+    try testing.expectEqualStrings("Summary", hydrated[0].parts[0].title.?.text);
+    try testing.expectEqualStrings("Deep dive", hydrated[0].parts[1].bundle.plain().?);
 }
 
 test "trimSession trims state and prunes dead surface artifacts without compressing" {

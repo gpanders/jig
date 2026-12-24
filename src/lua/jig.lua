@@ -156,11 +156,12 @@ jig = {}
 ---@field field? string Optional key merged with the submitted text. Defaults to `"text"` (at most 64 bytes).
 ---@field args? table Optional JSON object of base arguments merged before `[field]` (at most 64 KB).
 
----@class jig.Part One part of a body. It needs a `title`, a `bundle`, or `actions`.
+---@class jig.Part One part of a body. It needs a `title`, a `bundle`, `actions`, or `layout = "tabs"` with `parts`.
 ---@field title? jig.Segment Heading shown above this part.
----@field fold? "collapsed"|"expanded" Lets the user open and close the part under its title, and sets how the part first shows. Requires `title`.
----@field id? string Identifies the part among its siblings when the body changes, so that a UI keeps the part open or closed. Unique among its siblings. Defaults to its position.
----@field parts? jig.Part[] Parts shown under this part, after its `bundle`. Parts nest at most 16 levels deep.
+---@field fold? "collapsed"|"expanded" Lets the user open and close the part under its title, and sets how the part first shows. Requires `title`. Not allowed on direct children of a `layout = "tabs"` part.
+---@field id? string Identifies the part among its siblings when the body changes, so that a UI keeps fold and tab state. Unique among its siblings. Defaults to its position.
+---@field layout? "stack"|"tabs" Arrangement of direct child `parts`. Defaults to `"stack"`. `"tabs"` requires at least one child part, each with a `title` and no `fold`.
+---@field parts? jig.Part[] Nested child parts shown under this part, after its `bundle`. Parts nest at most 16 levels deep.
 ---@field file? jig.PartFile The file on disk that this part shows.
 ---@field actions? jig.PartAction[] Declarative action buttons attached to this part (at most 16).
 ---@field bundle? table<string, any> Map from MIME type (such as `"text/plain"`, `"text/x-diff"`, `"text/x-lua"`, `"image/png"`, `"application/vnd.jig.segments+json"`, or `"application/vnd.jig.input+json"`) to its payload.
