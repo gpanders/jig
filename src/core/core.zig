@@ -484,6 +484,7 @@ pub const Core = struct {
         model_name: []const u8,
         level: protocol.Level,
         system: []const u8,
+        system_static_len: usize,
         tools: provider.ToolSet,
         messages: []const Message,
         session_id: []const u8,
@@ -494,6 +495,7 @@ pub const Core = struct {
             generation: u64,
             ready: ReadyModel,
             system: []const u8,
+            system_static_len: usize,
             tool_set: provider.ToolSet,
             history: []const Message,
             sid: []const u8,
@@ -510,6 +512,7 @@ pub const Core = struct {
             self.model_name = try arena.dupe(u8, ready.name);
             self.level = ready.selection.level;
             self.system = try arena.dupe(u8, system);
+            self.system_static_len = system_static_len;
             self.tools = try dupeToolSet(arena, tool_set);
             self.messages = try dupeWarmMessages(arena, history);
             self.session_id = try arena.dupe(u8, sid);
@@ -3629,6 +3632,7 @@ pub const Core = struct {
         };
         const req: provider.Request = .{
             .system = task.system,
+            .system_static_len = task.system_static_len,
             .messages = task.messages,
             .tools = task.tools,
             .model = &task.model,
@@ -12721,9 +12725,15 @@ test "the first request holds the system prompt, the prompt and every tool" {
         const request = harness.request(0);
         try testing.expectStringStartsWith(
             request.system,
-            "<section name=\"jig\">\nsystem\n\n# tools\n\n" ++
+            "<section name=\"jig\">\n# tools\n\n" ++
                 "All tool calls in one reply run at the same time. Put only independent calls in one reply.\n\n" ++
                 "Tools with a `background` argument",
+        );
+        try testing.expectStringEndsWith(request.system, "\n\n<section name=\"jig\">\nsystem\n</section>");
+        try testing.expect(request.system_static_len > 0);
+        try testing.expectEqualStrings(
+            "<section name=\"jig\">\nsystem\n</section>",
+            request.system[request.system_static_len + 2 ..],
         );
         try testing.expect(std.mem.find(u8, request.system, "\n## bash\n\n- Use bash") != null);
         try expectMessages(&.{.{ .user = .{ .text = "ping" } }}, request.messages);
@@ -15596,7 +15606,7 @@ test "run hooks mutate requests without changing session prompt, block calls and
         try harness.run("go");
 
         const changed = "<section name=\"changed\">\nChanged.\n</section>";
-        try testing.expectStringEndsWith(harness.request(0).system, changed);
+        try testing.expect(std.mem.find(u8, harness.request(0).system, changed) != null);
         try testing.expectEqual(1, std.mem.count(u8, harness.request(1).system, changed));
 
         const events = harness.log.events.items;
@@ -16168,7 +16178,7 @@ test "a child agent at the depth limit runs in a fresh context without agent__sp
 
         const task = tools.agent.preamble ++ "\n\nfind x";
         const sub = harness.script.answered(2).?;
-        try testing.expectStringStartsWith(sub.system, "<section name=\"jig\">\nsub system\n");
+        try testing.expectStringEndsWith(sub.system, "\n\n<section name=\"jig\">\nsub system\n</section>");
         try expectMessages(&.{.{ .post = .{ .text = task, .from = "s" } }}, sub.messages);
         try testing.expect(!hasTool(sub.tools, "agent__spawn"));
         try testing.expect(hasTool(sub.tools, "agent__message"));
@@ -16216,7 +16226,7 @@ test "the root agent has the prompt and tools of the default agent" {
         try harness.run("go");
 
         const request = harness.request(0);
-        try testing.expectStringStartsWith(request.system, "<section name=\"jig\">\nroot system\n");
+        try testing.expectStringEndsWith(request.system, "\n\n<section name=\"jig\">\nroot system\n</section>");
         try testing.expectEqual(1, request.tools.len);
         try testing.expectEqualStrings("echo", request.tools[0]);
     }
@@ -17007,6 +17017,8 @@ test "a child agent with agent__spawn starts a child agent above the depth limit
             .context_cache = &context_cache,
             .skill_cache = &skill_cache,
             .agents = "The agents.",
+            .docs = "The docs.",
+            .sandbox = "A sandbox.",
         };
         var options = testOptions(&.{});
         options.registry = &registry;
@@ -17036,9 +17048,16 @@ test "a child agent with agent__spawn starts a child agent above the depth limit
         harness.script.release();
         try harness.log.waitForRunEnds(2);
         try testing.expectEqual(7, harness.script.count());
+        const root = harness.script.answered(0).?;
         const outer = harness.script.answered(2).?;
         try testing.expect(hasTool(outer.tools, "agent__spawn"));
         try testing.expect(std.mem.find(u8, outer.system, "# agents") != null);
+        try testing.expect(root.system_static_len > 0);
+        try testing.expectEqual(root.system_static_len, outer.system_static_len);
+        try testing.expectEqualStrings(
+            root.system[0..root.system_static_len],
+            outer.system[0..outer.system_static_len],
+        );
         const inner = harness.script.answered(4).?;
         try expectMessages(
             &.{.{ .post = .{ .text = tools.agent.preamble ++ "\n\ninner", .from = "s/1" } }},
@@ -17046,6 +17065,8 @@ test "a child agent with agent__spawn starts a child agent above the depth limit
         );
         try testing.expect(!hasTool(inner.tools, "agent__spawn"));
         try testing.expect(std.mem.find(u8, inner.system, "# agents") == null);
+        const tools_pos = std.mem.find(u8, root.system, "\n# tools\n").?;
+        try testing.expectEqualStrings(root.system[0..tools_pos], inner.system[0..tools_pos]);
         const middle = harness.script.answered(5).?.messages;
         try testing.expect(jobEventEndsWith(middle[middle.len - 1], "agent 2 finished\n\ndeep"));
         const back = harness.script.answered(6).?.messages;
@@ -28936,6 +28957,7 @@ test "idle cache warming pings at interval until break-even or max_idle_s withou
         try testing.expect(r2.warm);
         try testing.expectEqual(@as(?u32, 1), r1.max_output);
         try testing.expectEqualStrings(r0.system, r1.system);
+        try testing.expectEqual(r0.system_static_len, r1.system_static_len);
         try testing.expectEqual(@as(usize, 3), r1.messages.len);
         try testing.expectEqualStrings(".", r1.messages[2].user.text);
         try testing.expect(r1.at_ns - r0.at_ns >= 270 * std.time.ns_per_s);

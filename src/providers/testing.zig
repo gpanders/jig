@@ -55,6 +55,7 @@ pub const Scripted = struct {
 
     pub const Request = struct {
         system: []const u8,
+        system_static_len: usize = 0,
         messages: []const provider.Message,
         tools: []const []const u8,
         tool_descriptions: []const []const u8 = &.{},
@@ -225,6 +226,7 @@ pub const Scripted = struct {
         }
         try self.requests.append(arena, .{
             .system = try arena.dupe(u8, request.system),
+            .system_static_len = request.system_static_len,
             .messages = messages,
             .tools = names,
             .tool_descriptions = descs,

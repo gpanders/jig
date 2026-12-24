@@ -22,7 +22,7 @@
         .{ .path = "net/tls.zig", .lines = 3 },
         .{ .path = "prompt/agents.zig", .lines = 1 },
         .{ .path = "prompt/context.zig", .lines = 2 },
-        .{ .path = "prompt/prompt.zig", .lines = 3 },
+        .{ .path = "prompt/prompt.zig", .lines = 2 },
         .{ .path = "prompt/skills.zig", .lines = 2 },
         .{ .path = "protocol/status.zig", .lines = 2 },
         .{ .path = "protocol/wire.zig", .lines = 1 },

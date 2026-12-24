@@ -185,33 +185,84 @@ fn truncateNamespaceText(arena: Allocator, text: []const u8) Allocator.Error![]c
     return arena.print("{s}\n...[truncated]", .{kept});
 }
 
-/// Renders `sections` into a system prompt: `jig` first, then the rest sorted
-/// by name. Built-in `jig` subsections render from most static to most dynamic
-/// (`docs`, `agents`, `skills`, `sandbox`, `tools`, `context`, `directory`),
-/// followed by custom subsections sorted by name. Top-level sections render as
-/// `<section>` tags and nested sections as Markdown headings. Empty sections
-/// are omitted.
+/// Rendered system prompt text and its shared static prefix boundary.
+pub const Rendered = struct {
+    /// Complete rendered system prompt.
+    text: []const u8,
+    /// Byte length of the shared static prefix before the per-agent tail.
+    /// Zero when the prompt has no separate shared prefix and per-agent tail.
+    static_len: usize = 0,
+};
+
+/// Renders `sections` into a system prompt: shared `jig` subsections first
+/// (`docs`, `sandbox`, `skills`, `context`, `tools`, `agents`, then custom
+/// subsections sorted by name), followed by other top-level sections sorted by
+/// name, then per-agent `jig` content (its lines and `directory`). Top-level
+/// sections render as `<section>` tags and nested sections as Markdown
+/// headings. Empty sections are omitted.
 pub fn render(arena: Allocator, sections: []const Section) Allocator.Error![]const u8 {
+    return (try renderSplit(arena, sections)).text;
+}
+
+/// Renders `sections` like `render`, also returning the byte offset between
+/// the shared static prefix and the trailing per-agent `jig` section.
+pub fn renderSplit(arena: Allocator, sections: []const Section) Allocator.Error!Rendered {
     var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacity(arena, estimateList(sections, 0));
+    try out.ensureTotalCapacity(arena, estimateList(sections, 0) + 32);
     const ordered = try sorted(arena, sections, .top_level);
+    var tails: std.ArrayList(Section) = .empty;
     var wrote = false;
     for (ordered) |section| {
-        if (try write(arena, &out, section, 0, wrote)) wrote = true;
+        if (std.mem.eql(u8, section.name, "jig")) {
+            const parts = try splitJig(arena, section);
+            if (try write(arena, &out, parts.shared, 0, wrote)) wrote = true;
+            if (hasContent(parts.tail, 0)) try tails.append(arena, parts.tail);
+        } else {
+            if (try write(arena, &out, section, 0, wrote)) wrote = true;
+        }
     }
-    return out.items;
+    const shared_end = out.items.len;
+    for (tails.items) |tail| {
+        if (try write(arena, &out, tail, 0, wrote)) wrote = true;
+    }
+    const static_len = if (shared_end > 0 and out.items.len > shared_end) shared_end else 0;
+    if (static_len > 0) {
+        std.debug.assert(static_len + 2 < out.items.len);
+        std.debug.assert(std.mem.eql(u8, out.items[static_len..][0..2], "\n\n"));
+    }
+    return .{ .text = out.items, .static_len = static_len };
+}
+
+const JigParts = struct {
+    shared: Section,
+    tail: Section,
+};
+
+fn splitJig(arena: Allocator, section: Section) Allocator.Error!JigParts {
+    var shared: std.ArrayList(Section) = .empty;
+    var tail: std.ArrayList(Section) = .empty;
+    for (section.sections) |inner| {
+        if (std.mem.eql(u8, inner.name, "directory")) {
+            try tail.append(arena, inner);
+        } else {
+            try shared.append(arena, inner);
+        }
+    }
+    return .{
+        .shared = .{ .name = section.name, .sections = shared.items },
+        .tail = .{ .name = section.name, .lines = section.lines, .sections = tail.items },
+    };
 }
 
 const SortOrder = enum { top_level, jig_subsections, alphabetical };
 
 const jig_subsection_order = [_][]const u8{
     "docs",
-    "agents",
-    "skills",
     "sandbox",
-    "tools",
+    "skills",
     "context",
-    "directory",
+    "tools",
+    "agents",
 };
 
 fn jigRank(name: []const u8) usize {
@@ -377,7 +428,7 @@ fn write(
 
 const testing = std.testing;
 
-test "render orders jig first, sorts sections and subsections as headings, drops empty" {
+test "render orders shared jig subsections first, other sections alphabetically, per-agent jig last, drops empty" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -393,10 +444,6 @@ test "render orders jig first, sorts sections and subsections as headings, drops
         .{ .name = "alpha", .lines = &.{ "one", "", "  two" } },
     });
     try testing.expectEqualStrings(
-        \\<section name="jig">
-        \\You help.
-        \\</section>
-        \\
         \\<section name="alpha">
         \\one
         \\
@@ -418,12 +465,15 @@ test "render orders jig first, sorts sections and subsections as headings, drops
         \\
         \\- p
         \\</section>
+        \\
+        \\<section name="jig">
+        \\You help.
+        \\</section>
     , text);
     try testing.expectEqualStrings(
         "<section name=\"a&quot;&lt;b&amp;\">\nx\n</section>",
         try render(arena, &.{.{ .name = "a\"<b&", .lines = &.{"x"} }}),
     );
-    // Markdown caps headings at level 6.
     var deep: Section = .{ .name = "8", .lines = &.{"deep"} };
     var level: u8 = 7;
     while (level > 0) : (level -= 1) {
@@ -453,8 +503,6 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
     };
     try testing.expectEqualStrings(
         \\<section name="jig">
-        \\You help.
-        \\
         \\# tools
         \\
         \\All tool calls in one reply run at the same time. Put only independent calls in one reply.
@@ -467,6 +515,10 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
         \\
         \\- one
         \\- two
+        \\</section>
+        \\
+        \\<section name="jig">
+        \\You help.
         \\</section>
     , try render(arena, try withTools(arena, &.{jig}, offered)));
     var only_first: provider.ToolSet = .empty;
@@ -556,8 +608,9 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
     const without = try render(arena, try source.sections(arena, "You help.", .{ .agents = false, .skills = false }));
     try testing.expectStringStartsWith(
         without,
-        "<section name=\"jig\">\nYou help.\n\n# docs\n\nThe docs.\n\n" ++
-            "# sandbox\n\nA sandbox.\n\n# directory\n\nWorking directory: ",
+        "<section name=\"jig\">\n# docs\n\nThe docs.\n\n" ++
+            "# sandbox\n\nA sandbox.\n</section>\n\n" ++
+            "<section name=\"jig\">\nYou help.\n\n# directory\n\nWorking directory: ",
     );
     for ([_][]const u8{ "agents", "context", "skills" }) |name| {
         try testing.expect(std.mem.find(u8, without, try arena.print("\n# {s}\n", .{name})) == null);
@@ -573,14 +626,14 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
     const with = try render(arena, try withTools(arena, try source.sections(arena, "You help.", .{}), offered));
     const order = [_][]const u8{
         "\n# docs\n",
-        "\n# agents\n\nThe agents.",
+        "\n# sandbox\n",
         "\n# skills\n",
         "## project\n\n- pdf: PDF files.",
-        "\n# sandbox\n",
-        "\n# tools\n",
         "\n# context\n",
         "Rules of the project.",
-        "\n# directory\n",
+        "\n# tools\n",
+        "\n# agents\n\nThe agents.",
+        "\n</section>\n\n<section name=\"jig\">\nYou help.\n\n# directory\n",
     };
     var at: usize = 0;
     for (order) |part| {
@@ -701,4 +754,94 @@ test "base prompt names no tools while every built-in tool defines guidelines or
         errdefer std.debug.print("{s} has no guidelines\n", .{tool.name});
         try testing.expect(tool.prompt.len > 0 or tool.namespace_description != null);
     }
+}
+
+test "root and custom child agents share a byte-identical static prefix" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "work/sub");
+    try tmp.dir.createDirPath(testing.io, "skills/pdf");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "work/jig-prefix-notes.md", .data = "Shared project rules.\n" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "skills/pdf/SKILL.md", .data = "---\nname: pdf\ndescription: PDF files.\n---\n" },
+    );
+
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_dir = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(testing.io, &buffer)]);
+    const work_dir = try Io.Dir.path.join(arena, &.{ root_dir, "work" });
+    const sub_dir = try Io.Dir.path.join(arena, &.{ work_dir, "sub" });
+    const skill_dir = try Io.Dir.path.join(arena, &.{ root_dir, "skills" });
+
+    var context_cache: FileCache = .{ .gpa = testing.allocator };
+    defer context_cache.deinit();
+    var skill_cache: FileCache = .{ .gpa = testing.allocator };
+    defer skill_cache.deinit();
+
+    const root_source: Source = .{
+        .io = testing.io,
+        .cwd = work_dir,
+        .context = &.{"jig-prefix-notes.md"},
+        .context_cache = &context_cache,
+        .skills = &.{skill_dir},
+        .skill_cache = &skill_cache,
+        .agents = "The agents.",
+        .docs = "The docs.",
+        .sandbox = "A sandbox.",
+    };
+    var child_source = root_source;
+    child_source.cwd = sub_dir;
+
+    const full_tools = try tools.definitionsOf(arena, &tools.builtin);
+    var restricted_tools: provider.ToolSet = .empty;
+    try restricted_tools.put(arena, "read", full_tools.get("read").?);
+
+    const memory: Section = .{ .name = "memory", .lines = &.{"Remember shared facts."} };
+    const root_sections = try std.mem.concat(arena, Section, &.{
+        try withTools(arena, try root_source.sections(arena, base, .{}), full_tools),
+        &.{memory},
+    });
+    const peer_child_sections = try std.mem.concat(arena, Section, &.{
+        try withTools(arena, try child_source.sections(arena, "You are an implementer.", .{}), full_tools),
+        &.{memory},
+    });
+    const restricted_child_sections = try std.mem.concat(arena, Section, &.{
+        try withTools(
+            arena,
+            try child_source.sections(arena, "You are a researcher.", .{ .agents = false }),
+            restricted_tools,
+        ),
+        &.{memory},
+    });
+
+    const root_rendered = try renderSplit(arena, root_sections);
+    const peer_rendered = try renderSplit(arena, peer_child_sections);
+    const restricted_rendered = try renderSplit(arena, restricted_child_sections);
+    const root_prompt = root_rendered.text;
+    const peer_prompt = peer_rendered.text;
+    const restricted_prompt = restricted_rendered.text;
+
+    const tools_pos = std.mem.find(u8, root_prompt, "\n# tools\n").?;
+    try testing.expectEqualStrings(root_prompt[0..tools_pos], restricted_prompt[0..tools_pos]);
+    for ([_][]const u8{ "# docs\n", "# sandbox\n", "# skills\n", "# context\n" }) |heading| {
+        try testing.expect(std.mem.find(u8, root_prompt[0..tools_pos], heading) != null);
+    }
+
+    try testing.expect(root_rendered.static_len > 0);
+    try testing.expectEqual(root_rendered.static_len, peer_rendered.static_len);
+    try testing.expectEqualStrings(
+        root_prompt[0..root_rendered.static_len],
+        peer_prompt[0..peer_rendered.static_len],
+    );
+    try testing.expect(std.mem.find(u8, root_prompt[0..root_rendered.static_len], "<section name=\"memory\">") != null);
+    try testing.expect(std.mem.find(u8, root_prompt[root_rendered.static_len..], base) != null);
+    try testing.expect(std.mem.find(u8, peer_prompt[peer_rendered.static_len..], "You are an implementer.") != null);
+
+    const only_tail = try renderSplit(arena, &.{.{ .name = "jig", .lines = &.{"You help."} }});
+    try testing.expectEqual(@as(usize, 0), only_tail.static_len);
+    const only_shared = try renderSplit(arena, &.{.{ .name = "memory", .lines = &.{"Shared."} }});
+    try testing.expectEqual(@as(usize, 0), only_shared.static_len);
 }

@@ -259,6 +259,10 @@ pub fn summaryParts(text: []const u8) [4][]const u8 {
 
 pub const Request = struct {
     system: []const u8,
+    /// Byte length of the shared static prefix in `system` before a per-agent
+    /// tail. Providers with explicit cache breakpoints split `system` at this
+    /// boundary when `0 < system_static_len < system.len`.
+    system_static_len: usize = 0,
     messages: []const Message,
     tools: ToolSet,
     model: *const models.Entry,

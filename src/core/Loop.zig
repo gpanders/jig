@@ -7180,6 +7180,7 @@ fn dispatchWarmPing(self: *Loop, generation: u64, ready: Core.ReadyModel, sessio
         generation,
         ready,
         session.last_prompt.system,
+        session.last_prompt.system_static_len,
         session.last_prompt.tools,
         session.history.items(.message),
         core.id,

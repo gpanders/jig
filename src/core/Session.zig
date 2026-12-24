@@ -50,14 +50,26 @@ pub const tools_wait: std.Io.Duration = .fromSeconds(30);
 pub const LastPrompt = struct {
     arena: ?std.heap.ArenaAllocator = null,
     system: []const u8 = "",
+    system_static_len: usize = 0,
     tools: tools.Set = .empty,
 
-    pub fn save(self: *LastPrompt, gpa: std.mem.Allocator, system: []const u8, tool_set: tools.Set) void {
+    pub fn save(
+        self: *LastPrompt,
+        gpa: std.mem.Allocator,
+        system: []const u8,
+        system_static_len: usize,
+        tool_set: tools.Set,
+    ) void {
         self.clear();
-        self.* = clone(gpa, system, tool_set) catch return;
+        self.* = clone(gpa, system, system_static_len, tool_set) catch return;
     }
 
-    fn clone(gpa: std.mem.Allocator, system: []const u8, tool_set: tools.Set) std.mem.Allocator.Error!LastPrompt {
+    fn clone(
+        gpa: std.mem.Allocator,
+        system: []const u8,
+        system_static_len: usize,
+        tool_set: tools.Set,
+    ) std.mem.Allocator.Error!LastPrompt {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -66,6 +78,7 @@ pub const LastPrompt = struct {
         return .{
             .arena = arena_state,
             .system = system_copy,
+            .system_static_len = system_static_len,
             .tools = tools_copy,
         };
     }
@@ -1100,8 +1113,14 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
             prompted.putAssumeCapacity(name, entry);
         }
     }
-    const system = try system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, prompted));
-    return .{ .system = system, .tools = direct, .offered = shown.tools, .messages = shown.messages };
+    const rendered = try system_prompt.renderSplit(arena, try system_prompt.withTools(arena, shown.sections, prompted));
+    return .{
+        .system = rendered.text,
+        .system_static_len = rendered.static_len,
+        .tools = direct,
+        .offered = shown.tools,
+        .messages = shown.messages,
+    };
 }
 
 /// One run's model check, prompt, reply and compaction. `execute` reads and
@@ -1130,6 +1149,7 @@ pub const RunContext = struct {
 /// The system prompt, tools, and ephemeral events of a request.
 pub const Prompt = struct {
     system: []const u8 = "",
+    system_static_len: usize = 0,
     /// Direct tools sent to the model provider (`visibility.inDirect()`).
     tools: tools.Set = .empty,
     /// All tools surviving `turn_start` hooks, including `lua`-only tools.
@@ -1161,7 +1181,7 @@ pub fn release(self: *Session) void {
     const ctx = &self.run_context.?;
     endStream(ctx);
     if (self.isRoot() and ctx.prompt.system.len > 0) {
-        self.last_prompt.save(gpa, ctx.prompt.system, ctx.prompt.tools);
+        self.last_prompt.save(gpa, ctx.prompt.system, ctx.prompt.system_static_len, ctx.prompt.tools);
     }
     ctx.prompt_arena.deinit();
     gpa.free(ctx.instructions);
@@ -1342,6 +1362,7 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
     const reply = now.provider.stream(
         .{
             .system = ctx.prompt.system,
+            .system_static_len = ctx.prompt.system_static_len,
             .messages = messages,
             .tools = ctx.prompt.tools,
             .model = now.entry,
@@ -2626,6 +2647,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
         reply = writer.provider.stream(
             .{
                 .system = prompt.system,
+                .system_static_len = prompt.system_static_len,
                 .messages = messages,
                 .tools = prompt.tools,
                 .model = writer.entry,

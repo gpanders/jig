@@ -10137,7 +10137,8 @@ test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, 
         const arena = t.dir.arena();
 
         try testing.expectEqualStrings(
-            "<section name=\"jig\">\nYou help.\nBe kind.\nTwice.\n\n# context\n\nNotes.\n</section>",
+            "<section name=\"jig\">\n# context\n\nNotes.\n</section>\n\n" ++
+                "<section name=\"jig\">\nYou help.\nBe kind.\nTwice.\n</section>",
             try renderRequest(made, arena, null),
         );
 
@@ -10325,11 +10326,6 @@ test "turn_start hooks edit event.prompt and jig.prompt adds sections per reques
         );
         const made = t.builder.registry();
         try testing.expectEqualStrings(
-            \\<section name="jig">
-            \\You help.
-            \\Be kind.
-            \\</section>
-            \\
             \\<section name="memory">
             \\Remember.
             \\
@@ -10340,6 +10336,11 @@ test "turn_start hooks edit event.prompt and jig.prompt adds sections per reques
             \\# project
             \\
             \\- p�
+            \\</section>
+            \\
+            \\<section name="jig">
+            \\You help.
+            \\Be kind.
             \\</section>
         , try renderRequest(made, t.dir.arena(), null));
 
@@ -10563,7 +10564,8 @@ test "invalid prompt section fails turn_start hook without mutating prompt" {
             try t.loadClean(case[0]);
             const text = try renderRequest(t.builder.registry(), t.dir.arena(), notices.sink());
             try testing.expectEqualStrings(
-                "<section name=\"jig\">\nYou help.\n\n# context\n\nNotes.\n</section>",
+                "<section name=\"jig\">\n# context\n\nNotes.\n</section>\n\n" ++
+                    "<section name=\"jig\">\nYou help.\n</section>",
                 text,
             );
             try testing.expectEqual(1, notices.lines.items.len);
@@ -16260,7 +16262,8 @@ test "Lua tool and hook participate in an agent run" {
         try log.waitForRunEnds(1);
 
         const first = script.requests.items[0];
-        try testing.expectStringStartsWith(first.system, "<section name=\"jig\">\nsystem\n(lua)\n\n# tools\n\n");
+        try testing.expectStringStartsWith(first.system, "<section name=\"jig\">\n# tools\n\n");
+        try testing.expectStringEndsWith(first.system, "\n\n<section name=\"jig\">\nsystem\n(lua)\n</section>");
         try testing.expectEqual(tools.builtin.len + 1, first.tools.len);
         try testing.expectEqualStrings("add", first.tools[tools.builtin.len]);
         const second = script.requests.items[1];

@@ -157,8 +157,14 @@ fn writeRequest(
     }
     const continues = thread.previous.len > 0;
     if (request.system.len > 0 and !continues) {
+        const sys = systemBlocks(request);
         try json.objectField("system");
-        try json.write(.{.{ .type = "text", .text = request.system, .cache_control = ephemeral }});
+        try json.beginArray();
+        try json.write(.{ .type = "text", .text = sys.static, .cache_control = ephemeral });
+        if (sys.dynamic.len > 0) {
+            try json.write(.{ .type = "text", .text = sys.dynamic });
+        }
+        try json.endArray();
     }
 
     const messages = request.messages[thread.start..];
@@ -250,10 +256,26 @@ fn thinkingOf(request: provider.Request) Thinking {
     return .{ .adaptive = value };
 }
 
+const SystemBlocks = struct {
+    static: []const u8,
+    dynamic: []const u8 = "",
+};
+
+fn systemBlocks(request: provider.Request) SystemBlocks {
+    const split = request.system_static_len;
+    if (split > 0 and split < request.system.len) {
+        const tail = std.mem.trimStart(u8, request.system[split..], "\n");
+        if (tail.len > 0) return .{ .static = request.system[0..split], .dynamic = tail };
+    }
+    return .{ .static = request.system };
+}
+
 /// A hash of the fields that a thread keeps from the request that created it.
 fn fixedDigest(request: provider.Request) [2 * Sha256.digest_length]u8 {
     var hash: Sha256 = .init(.{});
-    chaining.hashPart(&hash, request.system);
+    const sys = systemBlocks(request);
+    chaining.hashPart(&hash, sys.static);
+    if (sys.dynamic.len > 0) chaining.hashPart(&hash, sys.dynamic);
     switch (thinkingOf(request)) {
         .none => {
             chaining.hashPart(&hash, "");
@@ -447,7 +469,9 @@ fn basePrefix(
     prepared_tools: PreparedTools,
 ) std.Io.Writer.Error!Sha256 {
     var seed: Sha256 = .init(.{});
-    chaining.hashPart(&seed, request.system);
+    const sys = systemBlocks(request);
+    chaining.hashPart(&seed, sys.static);
+    if (sys.dynamic.len > 0) chaining.hashPart(&seed, sys.dynamic);
     var buffer: [1024]u8 = undefined;
     var hashing: std.Io.Writer.Hashing(Sha256) = .initHasher(seed, &buffer);
     var json: std.json.Stringify = .{ .writer = &hashing.writer };
@@ -2294,4 +2318,81 @@ test "rejectsThinking matches binding errors and extracts message index" {
             rejectsThinking(case[0], try std.json.parseFromSliceLeaky(std.json.Value, arena, case[1], .{})),
         );
     }
+}
+
+test "system_static_len splits system into a cached shared block and uncached tail within breakpoint limits" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const shared = "<section name=\"jig\">\n# docs\n\nThe docs.\n</section>";
+    const root_tail = "<section name=\"jig\">\nYou are root.\n</section>";
+    const child_tail = "<section name=\"jig\">\nYou are a child.\n</section>";
+    const root_system = shared ++ "\n\n" ++ root_tail;
+    const child_system = shared ++ "\n\n" ++ child_tail;
+    const messages = [_]provider.Message{
+        .{ .user = .{ .text = "start" } },
+        .{ .assistant = .{ .text = "working", .tool_calls = &.{} } },
+        .{ .user = .{ .text = "next" } },
+    };
+
+    const root_body = try http.bodyOf(@This(), arena, .{
+        .system = root_system,
+        .system_static_len = shared.len,
+        .messages = &messages,
+        .tools = .empty,
+        .model = &test_model,
+    });
+    const child_body = try http.bodyOf(@This(), arena, .{
+        .system = child_system,
+        .system_static_len = shared.len,
+        .messages = &messages,
+        .tools = .empty,
+        .model = &test_model,
+    });
+
+    const root_sys = root_body.get("system").?.array.items;
+    const child_sys = child_body.get("system").?.array.items;
+    try testing.expectEqual(@as(usize, 2), root_sys.len);
+    try testing.expectEqual(@as(usize, 2), child_sys.len);
+    try expectJson(
+        "{\"type\":\"text\",\"text\":\"<section name=\\\"jig\\\">\\n# docs\\n\\nThe docs.\\n</section>\"," ++
+            "\"cache_control\":{\"type\":\"ephemeral\"}}",
+        root_sys[0],
+    );
+    try expectJson(
+        "{\"type\":\"text\",\"text\":\"<section name=\\\"jig\\\">\\n# docs\\n\\nThe docs.\\n</section>\"," ++
+            "\"cache_control\":{\"type\":\"ephemeral\"}}",
+        child_sys[0],
+    );
+    try expectJson(
+        "{\"type\":\"text\",\"text\":\"<section name=\\\"jig\\\">\\nYou are root.\\n</section>\"}",
+        root_sys[1],
+    );
+    try expectJson(
+        "{\"type\":\"text\",\"text\":\"<section name=\\\"jig\\\">\\nYou are a child.\\n</section>\"}",
+        child_sys[1],
+    );
+    try testing.expectEqual(@as(?std.json.Value, null), root_sys[1].object.get("cache_control"));
+
+    var breakpoints: usize = 0;
+    for (root_sys) |block| {
+        if (block.object.get("cache_control") != null) breakpoints += 1;
+    }
+    for (root_body.get("messages").?.array.items) |msg| {
+        for (msg.object.get("content").?.array.items) |block| {
+            if (block.object.get("cache_control") != null) breakpoints += 1;
+        }
+    }
+    try testing.expect(breakpoints <= 4);
+    try testing.expectEqual(@as(usize, 3), breakpoints);
+
+    const whole_body = try http.bodyOf(@This(), arena, .{
+        .system = root_system,
+        .system_static_len = root_system.len,
+        .messages = &messages,
+        .tools = .empty,
+        .model = &test_model,
+    });
+    try testing.expectEqual(@as(usize, 1), whole_body.get("system").?.array.items.len);
 }
