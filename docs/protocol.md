@@ -107,7 +107,7 @@ Each view entry carries positive paired dimensions: `cols`/`rows` (character cel
 
 ## Custom MIME types
 
-Content parts carry a `bundle` map of MIME types to payloads. Declare supported MIME types in `attach.accept` so the core delivers matching entries and falls back to `text/plain` for unsupported types.
+Content parts form a recursive tree via `parts` (nested up to 16 levels deep) and carry a `bundle` map of MIME types to payloads plus an optional `layout` (`"stack"` by default, omitted on the wire when `"stack"`, or `"tabs"` for interactive tab bars). Declare supported MIME types in `attach.accept` so the core delivers matching entries and falls back to `text/plain` for unsupported types.
 
 Jig defines two vendor MIME types:
 

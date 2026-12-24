@@ -42,7 +42,7 @@ The figure below runs the real outbox, compiled to WebAssembly. Its limit is 128
 
 ## Custom MIME types
 
-Rich tool output, notices, and surfaces travel as lists of parts. Each part holds a `bundle` of representations keyed by MIME type. A UI declares the types it renders in `attach.accept`, and the core filters each bundle to entries that match (falling back to `text/plain` when none match).
+Rich tool output, notices, and surfaces travel as recursive trees of parts (`parts`, nested up to 16 levels deep). Each part can set `layout` (`"stack"` by default, or `"tabs"` for interactive tab bars) and holds a `bundle` of representations keyed by MIME type. A UI declares the types it renders in `attach.accept`, and the core filters each bundle to entries that match (falling back to `text/plain` when none match).
 
 Jig defines two custom MIME types under `application/vnd.jig.*`:
 

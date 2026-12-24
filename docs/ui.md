@@ -124,7 +124,7 @@ A `tool_call` hook may return a dialog handle. The tool call waits for the respo
 
 ## Parts
 
-A tool's rendered body, a surface's `body`, and other rich content can be a list of parts. Each part has a `title`, a `bundle` of content by MIME type, or both.
+A tool's rendered body, a surface's `body`, and other rich content can be a list of parts. Each part requires a `title`, a `bundle` of content by MIME type, `actions`, or `layout = "tabs"` with `parts`.
 
 ```lua
 {
@@ -144,12 +144,32 @@ A tool's rendered body, a surface's `body`, and other rich content can be a list
 ```
 
 - `title` accepts [styled text](#styled-text). Text without a role uses the `normal` role in a part that folds and the `muted` role in other parts.
-- `fold` lets the user open and close the part under its title. Its value, `"collapsed"` or `"expanded"`, sets how the part first shows. A part with `fold` requires a `title`.
-- `parts` lists the parts under this part. They show after its `bundle`. Closing a part hides its `bundle` and its `parts`. Each hidden part stays open or closed. Parts nest at most 16 levels deep.
-- `id` identifies a part among its siblings. It defaults to the part's position. Set it when the list can change order or length.
+- `fold` lets the user open and close the part under its title. Its value, `"collapsed"` or `"expanded"`, sets how the part first shows. A part with `fold` requires a `title`. Direct children of a `layout = "tabs"` part cannot set `fold`.
+- `layout` sets how direct child `parts` are arranged: `"stack"` (default) stacks them vertically, and `"tabs"` renders them as an interactive tab bar showing one active child panel at a time. `"tabs"` requires at least one child in `parts`, and each direct child must have a non-empty `title` and no `fold`.
+- `parts` lists the child parts under this part. They render after its `bundle`. Closing a folded part hides its `bundle` and its `parts`. Each hidden part keeps its open or closed state. Parts nest at most 16 levels deep.
+- `id` identifies a part among its siblings. It defaults to the part's position. Set it when the list can change order or length so UIs keep fold and tab state across updates.
 - `actions` attaches up to 16 declarative action buttons to a part. Each entry is `{ name, label?, icon?, args? }` referencing a registered action by `name`. `label` defaults to `name`. `icon` is an optional UI icon name. `args` is an optional JSON-encodable table (up to 64 KB) passed to the action when clicked. UIs place actions on the part's title row when it has a visible title, or in a compact strip at the top of an untitled part.
 
-After the user opens or closes a part, an update to the body does not change that choice while the part stays in the body. Each UI keeps these choices. They are not sent to the core or saved in the session. Folding does not change the text that the model reads. A UI that does not support folding shows every part open.
+```lua
+jig.ui.surfaces.set("review", {
+  title = "Review",
+  body = {
+    {
+      id = "views",
+      layout = "tabs",
+      parts = {
+        { id = "summary", title = "Summary", bundle = { ["text/markdown"] = summary_md } },
+        { id = "diagram", title = "Diagram", bundle = { ["image/svg+xml"] = diagram_svg } },
+      },
+    },
+  },
+}, { open = true })
+```
+
+After the user opens or closes a fold or selects a tab, an update to the body preserves that selection while the part stays in the body. If the active tab is removed, the UI falls back to the first child. Each UI keeps these choices locally. They are not sent to the core or saved in the session. Folding and tab selection do not change the text that the model reads. A UI that does not support folding or tabs renders every part open and stacked.
+
+- **Web UI:** Renders `layout = "tabs"` as an ARIA tab bar (`role="tablist"` / `role="tab"` / `role="tabpanel"`). Click a tab or use `ArrowLeft`, `ArrowRight`, `Home`, and `End` while focused on a tab button to switch panels. Visited panels stay mounted so nested fold state and scroll position survive tab switches.
+- **TUI:** Renders `layout = "tabs"` as a horizontal tab strip with an accented underline under the active tab. Click a tab, or focus the surface pane and press `[` or `]` to cycle tabs or `1` through `9` to jump to a tab directly (while an inline input is focused, those keys type into the input instead). Switching tabs preserves per-tab scroll position, hides images on inactive tabs, and blurs any focused inline input on the outgoing tab.
 
 ### Custom MIME types
 
