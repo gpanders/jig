@@ -3,11 +3,14 @@ import { test } from "node:test";
 import { Connection } from "../src/connection.svelte.ts";
 import { Pane } from "../src/pane.svelte.ts";
 import {
+  downsamplePcm,
   encodeAudio,
+  encodeWav,
   formatDuration,
   insertTranscript,
   MAX_AUDIO_BYTES,
   pickAudioMimeType,
+  rmsAmplitude,
 } from "../src/footer/voice.ts";
 
 test("pickAudioMimeType selects the first supported audio type", () => {
@@ -88,4 +91,35 @@ test("Pane.transcribe calls action_run and returns transcribed text or throws on
   const failing = pane.transcribe({ data: "AAEC", media_type: "audio/webm" });
   dones[1]?.(undefined, { code: "failed", message: "auth expired" });
   await assert.rejects(() => failing, /auth expired/);
+
+  const interim = pane.transcribe({ data: "AAEC", media_type: "audio/wav", interim: true });
+  assert.deepEqual(sent[2].params, {
+    agent: "s",
+    name: "transcribe",
+    args: { data: "AAEC", media_type: "audio/wav", interim: true },
+  });
+  dones[2]?.({ text: "partial" });
+  assert.equal(await interim, "partial");
+});
+
+test("downsamplePcm and encodeWav produce a valid 16-bit mono RIFF WAVE buffer", () => {
+  const input = new Float32Array(480);
+  for (let i = 0; i < input.length; i++) input[i] = Math.sin((2 * Math.PI * 440 * i) / 48_000) * 0.5;
+  const down = downsamplePcm(input, 48_000, 16_000);
+  assert.equal(down.length, 160);
+  assert.ok(rmsAmplitude(down) > 0.2);
+  assert.equal(rmsAmplitude(new Float32Array(160)), 0);
+
+  const encoded = encodeWav(down, 16_000);
+  assert.equal(encoded.media_type, "audio/wav");
+  const raw = Buffer.from(encoded.data, "base64");
+  assert.equal(raw.subarray(0, 4).toString("ascii"), "RIFF");
+  assert.equal(raw.subarray(8, 12).toString("ascii"), "WAVE");
+  assert.equal(raw.subarray(12, 16).toString("ascii"), "fmt ");
+  assert.equal(raw.subarray(36, 40).toString("ascii"), "data");
+  assert.equal(raw.readUInt32LE(24), 16_000);
+  assert.equal(raw.readUInt16LE(22), 1);
+  assert.equal(raw.readUInt16LE(34), 16);
+  assert.equal(raw.readUInt32LE(40), down.length * 2);
+  assert.equal(raw.length, 44 + down.length * 2);
 });

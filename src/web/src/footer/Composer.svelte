@@ -33,9 +33,17 @@
   let voiceSeconds = $state(0);
   let recorder: VoiceRecorder | null = null;
   let voiceTick: ReturnType<typeof setInterval> | null = null;
+  let voiceGen = 0;
+  let voiceBaseBefore = "";
+  let voiceBaseAfter = "";
+  let committedSegments: string[] = [];
+  let livePreview = "";
+  let interimInFlight = false;
+  let segmentQueue: Promise<void> = Promise.resolve();
 
   const voiceAvailable = voiceSupported();
   const canVoice = $derived(voiceAvailable && feed.available.has("transcribe"));
+  const promptEmpty = $derived(!pane.prompt.trim() && pane.attachments.length === 0);
 
   let measureCtx: CanvasRenderingContext2D | null = null;
   function textWidth(text: string, font: string): number {
@@ -48,7 +56,8 @@
   // An on-screen keyboard has no Shift+Enter, so Enter adds a line and the button sends.
   const touch = matchMedia("(pointer: coarse)");
 
-  const stop = $derived(feed.running && !pane.prompt.trim() && pane.attachments.length === 0);
+  const stop = $derived(feed.running && promptEmpty);
+  const voicePrimary = $derived(canVoice && !stop && promptEmpty && voiceState === "idle");
   const stopTitle = $derived(shiftHeld ? "Stop and end all jobs" : "Stop");
   const placeholder = "Message jig";
 
@@ -106,17 +115,43 @@
     }
   }
 
-  function cancelVoice() {
+  function applyVoicePrompt(focusCursor = false) {
+    const combined = [...committedSegments, livePreview]
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .join(" ");
+    const base = voiceBaseBefore + voiceBaseAfter;
+    const inserted = insertTranscript(base, combined, voiceBaseBefore.length, voiceBaseBefore.length);
+    pane.prompt = inserted.value;
+    if (focusCursor) {
+      requestAnimationFrame(() => {
+        if (!prompt) return;
+        prompt.focus();
+        prompt.setSelectionRange(inserted.cursor, inserted.cursor);
+      });
+    }
+  }
+
+  function cancelVoice(restorePrompt = true) {
+    voiceGen += 1;
     clearVoiceTimer();
     const active = recorder;
     recorder = null;
     if (active) active.cancel();
+    if (restorePrompt && voiceState === "recording") {
+      pane.prompt = voiceBaseBefore + voiceBaseAfter;
+    }
+    committedSegments = [];
+    livePreview = "";
+    interimInFlight = false;
+    segmentQueue = Promise.resolve();
     if (voiceState === "recording") voiceState = "idle";
     voiceSeconds = 0;
   }
 
   async function stopAndTranscribe() {
     clearVoiceTimer();
+    const gen = voiceGen;
     const active = recorder;
     recorder = null;
     if (!active) {
@@ -124,25 +159,28 @@
       return;
     }
     voiceState = "transcribing";
-    const startPos = prompt?.selectionStart ?? pane.prompt.length;
-    const endPos = prompt?.selectionEnd ?? pane.prompt.length;
     try {
-      const audio = await active.stop();
-      if (!audio) return;
-      const text = await pane.transcribe(audio);
-      const inserted = insertTranscript(pane.prompt, text, startPos, endPos);
-      pane.prompt = inserted.value;
-      requestAnimationFrame(() => {
-        if (!prompt) return;
-        prompt.focus();
-        prompt.setSelectionRange(inserted.cursor, inserted.cursor);
-      });
+      const tail = await active.stop();
+      if (gen !== voiceGen) return;
+      await segmentQueue;
+      if (gen !== voiceGen) return;
+      if (tail) {
+        const text = await pane.transcribe({ ...tail, interim: false });
+        if (gen !== voiceGen) return;
+        if (text.trim()) committedSegments.push(text.trim());
+      }
+      livePreview = "";
+      applyVoicePrompt(true);
     } catch (err) {
+      if (gen !== voiceGen) return;
       const message = err instanceof Error ? err.message : String(err);
       showToast("err", `Voice failed: ${message}`);
     } finally {
-      voiceState = "idle";
-      voiceSeconds = 0;
+      if (gen === voiceGen) {
+        voiceState = "idle";
+        voiceSeconds = 0;
+        interimInFlight = false;
+      }
     }
   }
 
@@ -153,9 +191,61 @@
       return;
     }
     if (!canVoice) return;
+    const startPos = prompt?.selectionStart ?? pane.prompt.length;
+    const endPos = prompt?.selectionEnd ?? pane.prompt.length;
+    const gen = ++voiceGen;
+    voiceBaseBefore = pane.prompt.slice(0, startPos);
+    voiceBaseAfter = pane.prompt.slice(endPos);
+    committedSegments = [];
+    livePreview = "";
+    interimInFlight = false;
+    segmentQueue = Promise.resolve();
     try {
       voiceSeconds = 0;
-      const active = await startRecording({ onLimit: () => void stopAndTranscribe() });
+      const active = await startRecording({
+        onLimit: () => void stopAndTranscribe(),
+        onInterim: (audio) => {
+          if (gen !== voiceGen || voiceState !== "recording" || interimInFlight) return;
+          interimInFlight = true;
+          const segmentCount = committedSegments.length;
+          void pane.transcribe({ ...audio, interim: true }).then(
+            (text) => {
+              if (gen !== voiceGen || voiceState !== "recording") return;
+              if (committedSegments.length !== segmentCount) return;
+              if (text.trim()) {
+                livePreview = text.trim();
+                applyVoicePrompt(false);
+              }
+            },
+            () => {
+              // Ignore transient interim errors; final transcription will surface any persistent failure.
+            },
+          ).finally(() => {
+            if (gen === voiceGen) interimInFlight = false;
+          });
+        },
+        onSegment: (audio) => {
+          if (gen !== voiceGen || voiceState !== "recording") return;
+          const slot = committedSegments.length;
+          committedSegments.push(livePreview);
+          livePreview = "";
+          segmentQueue = segmentQueue.then(async () => {
+            if (gen !== voiceGen) return;
+            try {
+              const text = await pane.transcribe({ ...audio, interim: false });
+              if (gen !== voiceGen) return;
+              committedSegments[slot] = text.trim();
+              applyVoicePrompt(false);
+            } catch {
+              // Keep the interim preview for this segment if finalization fails transiently.
+            }
+          });
+        },
+      });
+      if (gen !== voiceGen) {
+        active.cancel();
+        return;
+      }
       recorder = active;
       voiceState = "recording";
       voiceTick = setInterval(() => {
@@ -175,7 +265,7 @@
     current.toggleVoice = canVoice ? () => void toggleVoice() : null;
     return () => {
       if (current.toggleVoice) current.toggleVoice = null;
-      cancelVoice();
+      cancelVoice(false);
     };
   });
 
@@ -257,7 +347,7 @@
     {/each}
   </div>
 {/if}
-<div class="box" class:has-voice={canVoice}>
+<div class="box" class:voice-active={voiceState !== "idle"}>
 <div
   class="composer"
   class:drop={dropping}
@@ -292,7 +382,7 @@
     </button>
   {/if}
   <textarea rows="1" {placeholder} bind:this={prompt} bind:value={pane.prompt} onkeydown={keydown} onpaste={paste}></textarea>
-  {#if canVoice}
+  {#if voiceState !== "idle"}
     <div class="voice-controls" class:recording={voiceState === "recording"}>
       {#if voiceState === "recording"}
         <button
@@ -300,7 +390,7 @@
           type="button"
           title="Cancel recording (Esc)"
           aria-label="Cancel recording"
-          onclick={cancelVoice}
+          onclick={() => cancelVoice(true)}
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
         </button>
@@ -311,36 +401,49 @@
         class:transcribing={voiceState === "transcribing"}
         type="button"
         disabled={voiceState === "transcribing"}
-        title={voiceState === "recording" ? "Stop and transcribe" : voiceState === "transcribing" ? "Transcribing…" : "Dictate"}
-        aria-label={voiceState === "recording" ? "Stop and transcribe" : voiceState === "transcribing" ? "Transcribing" : "Dictate"}
+        title={voiceState === "recording" ? "Stop and transcribe" : "Transcribing…"}
+        aria-label={voiceState === "recording" ? "Stop and transcribe" : "Transcribing"}
         onclick={() => void toggleVoice()}
       >
         {#if voiceState === "recording"}
           <span class="rec-dot" aria-hidden="true"></span>
           <span class="rec-time">{formatDuration(voiceSeconds)}</span>
-        {:else if voiceState === "transcribing"}
-          <svg class="spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.22-8.56" /></svg>
         {:else}
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8" /></svg>
+          <svg class="spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.22-8.56" /></svg>
         {/if}
       </button>
     </div>
-  {/if}
-  <button
-    class="icon-button send"
-    type="button"
-    title={stop ? stopTitle : feed.running ? "Queue (Enter) or interrupt (Alt+Enter)" : "Send (Enter)"}
-    aria-label={stop ? stopTitle : "Send"}
-    onclick={sendOrStop}
-  >
-    {#if stop}
-      <svg viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="15" height="15" rx="2.5" fill="currentColor" /></svg>
-    {:else}
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
-        ><path d="M12 19V5M6 11l6-6 6 6" /></svg
+  {:else}
+    {#if canVoice && !voicePrimary}
+      <button
+        class="icon-button voice voice-secondary"
+        type="button"
+        title="Dictate"
+        aria-label="Dictate"
+        onclick={() => void toggleVoice()}
       >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8" /></svg>
+      </button>
     {/if}
-  </button>
+    <button
+      class="icon-button send"
+      class:voice-primary={voicePrimary}
+      type="button"
+      title={voicePrimary ? "Dictate" : stop ? stopTitle : feed.running ? "Queue (Enter) or interrupt (Alt+Enter)" : "Send (Enter)"}
+      aria-label={voicePrimary ? "Dictate" : stop ? stopTitle : "Send"}
+      onclick={(event) => (voicePrimary ? void toggleVoice() : sendOrStop(event))}
+    >
+      {#if voicePrimary}
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8" /></svg>
+      {:else if stop}
+        <svg viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="15" height="15" rx="2.5" fill="currentColor" /></svg>
+      {:else}
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+          ><path d="M12 19V5M6 11l6-6 6 6" /></svg
+        >
+      {/if}
+    </button>
+  {/if}
 </div>
 <div class="meta">
   {#if cwd}
@@ -471,20 +574,20 @@
       display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; align-items: center;
       padding: 8px; border: 1px solid var(--line); border-radius: 22px;
     }
-    .box.has-voice { grid-template-columns: auto auto minmax(0, 1fr) auto auto; }
     .box:focus-within { border-color: var(--faint); }
     .composer, .meta { display: contents; }
     textarea { grid-column: 1 / -1; padding: 4px 8px 8px; }
     .attach, .commands, .meta-right, .voice-controls, .send { grid-row: 2; }
     .attach, .commands, .send, .voice, .voice-cancel { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; }
+    .voice-secondary { display: none; }
     .voice.recording { width: auto; height: 40px; padding: 0 12px; }
+    .voice.transcribing { border-radius: 50%; background: var(--soft); }
     .commands svg { width: 20px; height: 20px; }
     .attach { grid-column: 1; }
     .commands { grid-column: 2; }
     .meta-right { grid-column: 3; margin: 0; padding: 0 4px; min-width: 0; font-size: var(--smaller); color: var(--muted); }
     .voice-controls { grid-column: 4; justify-self: end; }
     .send { grid-column: 4; border-radius: 50%; background: var(--fg); color: var(--bg); }
-    .box.has-voice .send { grid-column: 5; }
     .cwd { display: none; }
   }
 </style>

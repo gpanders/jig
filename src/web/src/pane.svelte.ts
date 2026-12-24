@@ -208,7 +208,7 @@ export class Pane {
   }
 
   /** Runs the `transcribe` extension action with base64 audio and returns the transcript text. */
-  transcribe(audio: { data: string; media_type: string }): Promise<string> {
+  transcribe(audio: { data: string; media_type: string; interim?: boolean }): Promise<string> {
     const agent = this.agent;
     return new Promise((resolve, reject) => {
       this.connection.request(

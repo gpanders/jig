@@ -293,7 +293,8 @@ before(async () => {
       '  ui = { "web" },',
       "  execute = function(_, args)",
       '    if type(args) ~= "table" or type(args.data) ~= "string" or args.data == "" then error("missing audio") end',
-      '    return { text = "voice:" .. tostring(args.media_type or "") .. ":" .. tostring(#args.data) }',
+      '    local tag = args.interim and "live" or "final"',
+      '    return { text = tag .. ":" .. tostring(args.media_type or "") }',
       "  end,",
       "}",
       "",
@@ -2036,33 +2037,45 @@ test("on a phone a question opens as a sheet that can be put away and opened aga
   });
 });
 
-test("composer voice button records audio, invokes transcribe action, and inserts returned text", { skip }, async () => {
+test("composer voice button replaces send when empty, streams live interim text, and switches to send on stop", { skip }, async () => {
   await load();
   await evaluate(`(() => {
     navigator.mediaDevices.getUserMedia = async () => ({
       getTracks: () => [{ stop() {} }],
     });
-    window.MediaRecorder = class FakeRecorder {
-      static isTypeSupported(mime) { return mime === "audio/webm"; }
-      constructor(_stream, opts) {
-        this.mimeType = opts?.mimeType || "audio/webm";
-        this.state = "inactive";
-      }
-      start() { this.state = "recording"; }
-      stop() {
-        this.state = "inactive";
-        const blob = new Blob([new Uint8Array([1, 2, 3, 4])], { type: this.mimeType });
-        this.ondataavailable?.({ data: blob });
-        this.onstop?.();
+    window.AudioContext = class FakeAudioContext {
+      sampleRate = 16000;
+      state = "running";
+      destination = {};
+      async resume() {}
+      async close() {}
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
+      createScriptProcessor() {
+        const proc = {
+          onaudioprocess: null,
+          connect() {
+            const pcm = new Float32Array(8000).fill(0.25);
+            setTimeout(() => {
+              proc.onaudioprocess?.({ inputBuffer: { getChannelData: () => pcm } });
+            }, 50);
+          },
+          disconnect() {},
+        };
+        return proc;
       }
     };
   })()`);
-  const mic = `document.querySelector('footer button[aria-label="Dictate"]')`;
+  const mic = `document.querySelector('footer button.send[aria-label="Dictate"]')`;
   await until(mic);
+  assert.equal(await evaluate(`Boolean(document.querySelector('footer button[aria-label="Send"]'))`), false);
+
   await evaluate(`${mic}.click()`);
   const stopBtn = `document.querySelector('footer button[aria-label="Stop and transcribe"]')`;
   await until(stopBtn);
+  await until(`document.querySelector("footer textarea")?.value === "live:audio/wav"`);
+
   await evaluate(`${stopBtn}.click()`);
-  await until(`document.querySelector("footer textarea")?.value === "voice:audio/webm:8"`);
-  await until(mic);
+  await until(`document.querySelector("footer textarea")?.value === "final:audio/wav"`);
+  await until(`document.querySelector('footer button.send[aria-label="Send"]')`);
 });
