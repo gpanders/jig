@@ -288,16 +288,6 @@ before(async () => {
       '    error("input rejected")',
       "  end,",
       "}",
-      "jig.action {",
-      '  name = "transcribe",',
-      '  label = "Raw transcribe",',
-      "  hidden = true,",
-      "  execute = function(_, args)",
-      '    if type(args) ~= "table" or type(args.data) ~= "string" or args.data == "" then error("missing audio") end',
-      '    local tag = args.interim and "live" or "final"',
-      '    return { text = tag .. ":" .. tostring(args.media_type or "") }',
-      "  end,",
-      "}",
       "",
     ].join("\n"),
   );
@@ -2122,17 +2112,21 @@ test("composer voice button replaces send when empty, streams live interim text,
   await until(`document.querySelector("dialog[open] [role=listbox]")`);
   const paletteLabels = await evaluate(`[...document.querySelectorAll("dialog[open] [role=option]")].map((el) => el.textContent)`);
   assert.ok(paletteLabels.some((label) => label.includes("Dictate")));
-  assert.ok(!paletteLabels.some((label) => label.includes("Raw transcribe")));
+  assert.ok(!paletteLabels.some((label) => label.trim() === "Transcribe"));
+  assert.ok(!paletteLabels.some((label) => label.includes("Switch model")), "transcription model does not appear in chat model switcher");
   await evaluate(`document.querySelector("dialog[open]")?.close()`);
 
   await evaluate(`${mic}.click()`);
   const stopBtn = `document.querySelector('footer button[aria-label="Stop and transcribe"]')`;
   await until(stopBtn);
-  await until(`document.querySelector("footer textarea")?.value === "live:audio/wav"`);
+  await until(`document.querySelector("footer textarea")?.value?.startsWith("transcribed audio/wav (")`);
 
   await evaluate(`${stopBtn}.click()`);
-  await until(`document.querySelector("footer textarea")?.value === "final:audio/wav"`);
   await until(`document.querySelector('footer button.send[aria-label="Send"]')`);
+  const transcribed = await evaluate(`document.querySelector("footer textarea")?.value`);
+  assert.ok(transcribed.startsWith("transcribed audio/wav ("), transcribed);
+  await evaluate(`document.querySelector('footer button.send[aria-label="Send"]').click()`);
+  await until(`paneText(0).includes(${JSON.stringify(transcribed)})`);
 });
 
 /** Starts a proxy to `jig web` on `port`, or on a free port. It answers with `state.status` when that is set. */

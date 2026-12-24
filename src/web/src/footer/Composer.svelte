@@ -1,6 +1,6 @@
 <script lang="ts">
   import { usePane } from "../context.ts";
-  import type { Level } from "$protocol";
+  import type { Level, PromptMedium } from "$protocol";
   import { fitPath, shortPath } from "../path.ts";
   import { app, levels, small } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
@@ -36,6 +36,7 @@
   let voiceGen = 0;
   let voiceBaseBefore = "";
   let voiceBaseAfter = "";
+  let voiceBaseMedium: PromptMedium = "text";
   let interimSeq = 0;
   let latestAppliedSeq = 0;
   let interimInFlight = false;
@@ -114,10 +115,15 @@
     }
   }
 
+  $effect(() => {
+    if (!pane.prompt.trim()) pane.promptMedium = "text";
+  });
+
   function applyVoicePrompt(text: string, focusCursor = false) {
     const base = voiceBaseBefore + voiceBaseAfter;
     const inserted = insertTranscript(base, text, voiceBaseBefore.length, voiceBaseBefore.length);
     pane.prompt = inserted.value;
+    if (text.trim()) pane.promptMedium = "voice";
     if (focusCursor) {
       requestAnimationFrame(() => {
         if (!prompt) return;
@@ -135,6 +141,7 @@
     if (active) active.cancel();
     if (restorePrompt && voiceState === "recording") {
       pane.prompt = voiceBaseBefore + voiceBaseAfter;
+      pane.promptMedium = voiceBaseMedium;
     }
     interimInFlight = false;
     if (voiceState === "recording") voiceState = "idle";
@@ -155,7 +162,7 @@
       const audio = await active.stop();
       if (gen !== voiceGen) return;
       if (audio) {
-        const text = await pane.transcribe({ ...audio, interim: false });
+        const { text } = await pane.transcribe({ ...audio, interim: false });
         if (gen !== voiceGen) return;
         applyVoicePrompt(text, true);
       }
@@ -184,6 +191,7 @@
     const gen = ++voiceGen;
     voiceBaseBefore = pane.prompt.slice(0, startPos);
     voiceBaseAfter = pane.prompt.slice(endPos);
+    voiceBaseMedium = pane.promptMedium;
     interimSeq = 0;
     latestAppliedSeq = 0;
     interimInFlight = false;
@@ -196,7 +204,7 @@
           interimInFlight = true;
           const seq = ++interimSeq;
           void pane.transcribe({ ...audio, interim: true }).then(
-            (text) => {
+            ({ text }) => {
               if (gen !== voiceGen || voiceState !== "recording" || seq < latestAppliedSeq) return;
               if (text.trim()) {
                 latestAppliedSeq = seq;
@@ -238,6 +246,10 @@
     };
   });
 
+  function submitPrompt(interrupt: boolean) {
+    void pane.submit(interrupt);
+  }
+
   function keydown(event: KeyboardEvent) {
     if (event.key === "Escape" && voiceState === "recording") {
       event.preventDefault();
@@ -247,7 +259,7 @@
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
     if (touch.matches && !event.altKey) return;
     event.preventDefault();
-    pane.submit(event.altKey);
+    submitPrompt(event.altKey);
   }
 
   function paste(event: ClipboardEvent) {
@@ -283,7 +295,7 @@
       if (event.shiftKey) pane.run("stop");
       else request("interrupt", pane.agent);
     } else {
-      pane.submit(false);
+      submitPrompt(false);
     }
     prompt?.focus();
   }
@@ -423,7 +435,7 @@
       <Picker
         title="Model"
         label={feed.selection.model.split("/").pop() ?? ""}
-        values={connection.models.map((choice) => choice.name)}
+        values={connection.chatModels.map((choice) => choice.name)}
         value={feed.selection.model}
         choose={(model) => request("agent_update", { agent: pane.agent, model })}
       />

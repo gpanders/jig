@@ -90,7 +90,7 @@ Only `url` is required. Define `models`, `catalog`, or both to expose models.
 | Field | Description |
 | --- | --- |
 | `url` | HTTP or HTTPS endpoint URL. |
-| `shape` | Request API: `chat_completions` (default), `anthropic_messages`, `openai_responses`, or `gemini` (the `streamGenerateContent?alt=sse` endpoint). |
+| `shape` | Request API: `chat_completions` (default), `anthropic_messages`, `openai_responses`, `gemini` (the `streamGenerateContent?alt=sse` endpoint), or `openai_transcriptions` (the multipart audio transcriptions endpoint). |
 | `headers` | Table of HTTP header names and string values. |
 | `credential_header` | `{ name = "...", scheme = "..." }`. Omit `scheme` to send the credential without a prefix. |
 | `session_header` | Header name that carries the session ID. |
@@ -202,6 +202,18 @@ Jig reads the models.dev form: providers by name, each with models by id, each w
 The global catalog fills only missing fields: `cost`, `context_window`, `max_output`, `images`, `cache_ttl`, and `levels`. A value from a built-in provider, the provider's own catalog, or `init.lua` always wins. A model that the metadata marks as reasoning takes the default levels of its API shape. Jig leaves out a remote model whose metadata lists no text output, such as an embedding or speech model. A model that the metadata does not list stays available.
 
 Jig keeps a copy in `$XDG_CACHE_HOME/jig/catalogs/models-dev.json` with its ETag and refreshes it in the background. A fetch, timeout, or HTTP failure keeps the copy that Jig has and reports nothing. Jig asks for the global catalog only when at least one provider is usable, so a session without a credential makes no request. Jig reports an error only when a `parse` function of yours fails.
+
+### Transcription model
+
+`jig.models.transcription` configures the default audio transcription model used by the built-in `transcribe` action, `prompt_send` audio payloads, and `jig.models.transcribe` when no explicit `model` is passed:
+
+```lua
+jig.models.transcription = nil -- automatic (default)
+jig.models.transcription = "openai/gpt-4o-transcribe" -- pin a specific model
+jig.models.transcription = false -- disable built-in transcription
+```
+
+When `jig.models.transcription` is `nil` (default), Jig chooses the first usable transcription model (models with `shape = "openai_transcriptions"`), preferring `gpt-4o-transcribe` when available. Built-in `openai` includes `gpt-4o-transcribe` and `gpt-4o-mini-transcribe` automatically when OpenAI credentials are configured. During interim preview requests (`interim = true` without an explicit `model`), Jig uses same-provider `gpt-4o-mini-transcribe` when the default is `gpt-4o-transcribe`. Setting `jig.models.transcription = false` hides the built-in `transcribe` action and rejects audio prompts until re-enabled.
 
 ## Provider credentials
 

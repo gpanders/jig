@@ -56,6 +56,16 @@ export class Connection {
 
   constructor(readonly request: Request, readonly host: PaneHost) {}
 
+  /** Chat models selectable for an agent. */
+  get chatModels(): SessionChoice[] {
+    return this.models.filter((choice) => choice.kind !== "transcription");
+  }
+
+  /** Speech-to-text models available for transcription. */
+  get transcriptionModels(): SessionChoice[] {
+    return this.models.filter((choice) => choice.kind === "transcription");
+  }
+
   /** Whether the core is currently attached and accepting live requests. */
   get live() {
     return this.#live;
@@ -242,6 +252,8 @@ export class Connection {
     if (!app.optionsLoaded) {
       app.options = options;
       app.optionsLoaded = true;
+    } else {
+      app.options.icons = options.icons;
     }
     this.line = null;
     this.session = snapshot.session;

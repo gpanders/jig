@@ -1,7 +1,7 @@
 import type { Connection } from "./connection.svelte.ts";
 import type { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
-import type { Image } from "$protocol";
+import type { CoreActionArgs, CoreActionResult, Image, PromptMedium } from "$protocol";
 import { showToast } from "./toast.svelte.ts";
 
 export interface Attachment {
@@ -33,6 +33,7 @@ export class Pane {
   surface = $state<string | null>(null);
   feed = $state.raw<Feed>(null!);
   prompt = $state("");
+  promptMedium = $state<PromptMedium>("text");
   attachments = $state<Attachment[]>([]);
   /** Whether the view follows the end of the transcript. */
   pinned = $state(true);
@@ -128,7 +129,7 @@ export class Pane {
   }
 
   /** Sends the prompt and the images to the agent, interrupting its run when `interrupt` holds. */
-  async submit(interrupt: boolean) {
+  async submit(interrupt: boolean, medium: PromptMedium = this.promptMedium) {
     if (this.#submitting) return;
     this.#submitting = true;
     const agent = this.agent;
@@ -155,14 +156,22 @@ export class Pane {
       const text = rawText.trim() ? rawText : "";
       const sentAttachments = this.attachments;
       this.prompt = "";
+      this.promptMedium = "text";
       this.attachments = [];
       request(
         "prompt_send",
-        { agent, text, ...(images.length > 0 && { images }), ...(interrupt && { interrupt }) },
+        {
+          agent,
+          text,
+          ...(images.length > 0 && { images }),
+          ...(medium !== "text" && { medium }),
+          ...(interrupt && { interrupt }),
+        },
         (_result, error) => {
           if (error) {
             if (this.agent === agent && this.connection === connection) {
               if (rawText) this.prompt = rawText + (this.prompt ? `\n\n${this.prompt}` : "");
+              if (medium === "voice") this.promptMedium = "voice";
               this.attachments = [...sentAttachments, ...this.attachments];
             } else {
               for (const item of sentAttachments) revokePreview(item.previewUrl);
@@ -207,26 +216,26 @@ export class Pane {
     this.connection.request("action_run", { agent: this.agent, name, call_id: callId });
   }
 
-  /** Runs the `transcribe` extension action with base64 audio and returns the transcript text. */
-  transcribe(audio: { data: string; media_type: string; interim?: boolean }): Promise<string> {
+  /** Runs the `transcribe` core or extension action with base64 audio and returns the transcript result. */
+  transcribe(args: CoreActionArgs["transcribe"]): Promise<CoreActionResult["transcribe"]> {
     const agent = this.agent;
     return new Promise((resolve, reject) => {
       this.connection.request(
         "action_run",
-        { agent, name: "transcribe", args: audio },
+        { agent, name: "transcribe", args },
         (result, error) => {
           if (error) {
             reject(new Error(error.message || error.code || "transcription failed"));
             return true;
           }
-          const text = typeof result === "object" && result !== null && "text" in result
-            ? (result as { text?: unknown }).text
-            : undefined;
+          const obj = typeof result === "object" && result !== null ? (result as Record<string, unknown>) : null;
+          const text = obj?.text;
           if (typeof text !== "string") {
             reject(new Error("transcription returned no text"));
             return true;
           }
-          resolve(text);
+          const model = typeof obj?.model === "string" ? obj.model : "";
+          resolve({ text, model });
           return true;
         },
       );

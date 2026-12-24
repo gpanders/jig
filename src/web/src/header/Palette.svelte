@@ -255,8 +255,8 @@
       pick("Open session", "Open a session", sessions(false));
       if (!small.current) pick("Open session in a split", "Open a session beside this pane", sessions(true));
     }
-    if (known && feed && connection.models.length > 1) {
-      pick("Switch model", "Choose a model", () => connection.models.map((choice) => ({
+    if (known && feed && connection.chatModels.length > 1) {
+      pick("Switch model", "Choose a model", () => connection.chatModels.map((choice) => ({
         label: choice.name,
         hint: choice.name === feed.selection.model ? "current" : "",
         run: () => request("agent_update", { agent, model: choice.name }),

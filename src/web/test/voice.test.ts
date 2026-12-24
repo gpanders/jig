@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { Connection } from "../src/connection.svelte.ts";
 import { base64 } from "../src/base64.ts";
 import { Pane } from "../src/pane.svelte.ts";
@@ -67,7 +67,62 @@ test("encodeAudio base64-encodes non-empty audio blobs and rejects empty or over
   await assert.rejects(() => encodeAudio(oversized), /too large/i);
 });
 
-test("Pane.transcribe calls action_run and returns transcribed text or throws on error", async () => {
+test("Pane.submit preserves voice promptMedium on early returns and failed sends", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const sent: { method: string; params: unknown }[] = [];
+    const dones: (((result: unknown, error?: { code: string; message?: string }) => void) | undefined)[] = [];
+    const panes: Pane[] = [];
+    const connection = new Connection((method, params, done) => {
+      sent.push({ method, params });
+      dones.push(done);
+      return 0;
+    }, { panes: () => panes, focused: () => panes[0] });
+    const pane = new Pane(connection, "s");
+    panes.push(pane);
+
+    pane.prompt = "dictated draft";
+    pane.promptMedium = "voice";
+    pane.attachments.push({
+      id: 1,
+      name: "bad.png",
+      previewUrl: "",
+      image: null,
+      error: "decode failed",
+      encoding: false,
+      done: Promise.resolve(),
+    });
+
+    await pane.submit(false);
+    assert.equal(sent.length, 0);
+    assert.equal(pane.prompt, "dictated draft");
+    assert.equal(pane.promptMedium, "voice");
+
+    pane.attachments = [];
+    await pane.submit(false);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].method, "prompt_send");
+    assert.deepEqual(sent[0].params, { agent: "s", text: "dictated draft", medium: "voice" });
+    assert.equal(pane.prompt, "");
+    assert.equal(pane.promptMedium, "text");
+
+    dones[0]?.(undefined, { code: "busy", message: "try again" });
+    assert.equal(pane.prompt, "dictated draft");
+    assert.equal(pane.promptMedium, "voice");
+
+    await pane.submit(false);
+    assert.equal(sent.length, 2);
+    assert.deepEqual(sent[1].params, { agent: "s", text: "dictated draft", medium: "voice" });
+    dones[1]?.({});
+    assert.equal(pane.prompt, "");
+    assert.equal(pane.promptMedium, "text");
+    mock.timers.tick(5000);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("Pane.transcribe calls action_run with typed args and returns text and model", async () => {
   const sent: { method: string; params: unknown }[] = [];
   const dones: (((result: unknown, error?: { code: string; message?: string }) => void) | undefined)[] = [];
   const panes: Pane[] = [];
@@ -87,21 +142,39 @@ test("Pane.transcribe calls action_run and returns transcribed text or throws on
     name: "transcribe",
     args: { data: "AAEC", media_type: "audio/mp4" },
   });
-  dones[0]?.({ text: "hello from voice" });
-  assert.equal(await pending, "hello from voice");
+  dones[0]?.({ text: "hello from voice", model: "openai/gpt-4o-transcribe" });
+  assert.deepEqual(await pending, { text: "hello from voice", model: "openai/gpt-4o-transcribe" });
 
   const failing = pane.transcribe({ data: "AAEC", media_type: "audio/webm" });
-  dones[1]?.(undefined, { code: "failed", message: "auth expired" });
+  dones[1]?.(undefined, { code: "action_failed", message: "auth expired" });
   await assert.rejects(() => failing, /auth expired/);
 
-  const interim = pane.transcribe({ data: "AAEC", media_type: "audio/wav", interim: true });
+  const interim = pane.transcribe({
+    data: "AAEC",
+    media_type: "audio/wav",
+    interim: true,
+  });
   assert.deepEqual(sent[2].params, {
     agent: "s",
     name: "transcribe",
-    args: { data: "AAEC", media_type: "audio/wav", interim: true },
+    args: {
+      data: "AAEC",
+      media_type: "audio/wav",
+      interim: true,
+    },
   });
   dones[2]?.({ text: "partial" });
-  assert.equal(await interim, "partial");
+  assert.deepEqual(await interim, { text: "partial", model: "" });
+
+  pane.prompt = "spoken prompt";
+  await pane.submit(false, "voice");
+  assert.equal(sent[3].method, "prompt_send");
+  assert.deepEqual(sent[3].params, { agent: "s", text: "spoken prompt", medium: "voice" });
+
+  pane.prompt = "typed prompt";
+  await pane.submit(false);
+  assert.equal(sent[4].method, "prompt_send");
+  assert.deepEqual(sent[4].params, { agent: "s", text: "typed prompt" });
 });
 
 test("downsamplePcm and encodeWav produce a valid 16-bit mono RIFF WAVE buffer", () => {

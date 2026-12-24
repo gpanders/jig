@@ -613,3 +613,56 @@ test("a run that finishes in view stays read when its status arrives later", (t)
   applyStatus({});
   sidebar.unread.clear();
 });
+
+test("second attached() preserves user-toggled options while updating icons and splits chat vs transcription models", () => {
+  const { connection } = setup();
+  const prevOptions = { ...app.options };
+  const prevLoaded = app.optionsLoaded;
+  try {
+    app.optionsLoaded = false;
+    connection.attached({
+      options: { timestamps: false, cost: true, icons: { bash: "<svg/>" } },
+      snapshot: {
+        session: {
+          id: "s",
+          model: "openai/gpt-5",
+          level: null,
+          cwd: "/",
+          models: [
+            { name: "openai/gpt-5", kind: "chat", levels: [], cost: null },
+            { name: "openai/gpt-4o-transcribe", kind: "transcription", levels: [], cost: null },
+          ],
+          vars: null,
+        },
+        dialogs: [],
+        agents: [],
+        jobs: [],
+        usage: null,
+      },
+    });
+    assert.deepEqual(connection.chatModels.map((m) => m.name), ["openai/gpt-5"]);
+    assert.deepEqual(connection.transcriptionModels.map((m) => m.name), ["openai/gpt-4o-transcribe"]);
+    assert.equal(app.options.timestamps, false);
+    assert.deepEqual(app.options.icons, { bash: "<svg/>" });
+
+    app.options.timestamps = true;
+    app.options.cost = false;
+
+    connection.attached({
+      options: { timestamps: false, cost: true, icons: { read: "<svg id='r'/>" } },
+      snapshot: {
+        session: { id: "s", model: "openai/gpt-5", level: null, cwd: "/", models: [], vars: null },
+        dialogs: [],
+        agents: [],
+        jobs: [],
+        usage: null,
+      },
+    });
+    assert.equal(app.options.timestamps, true);
+    assert.equal(app.options.cost, false);
+    assert.deepEqual(app.options.icons, { read: "<svg id='r'/>" });
+  } finally {
+    app.options = prevOptions;
+    app.optionsLoaded = prevLoaded;
+  }
+});
