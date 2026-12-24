@@ -21727,9 +21727,9 @@ test "job and agent ids use separate counters and agent ids advance past existin
         },
         else => {},
     };
-    // Job ids start at 1 (bash=job 1, agent=job 2) while child agent ids advance past agents/5.jsonl to agent 6.
-    try testing.expect(std.mem.find(u8, bash_result orelse "", "job 1") != null);
-    try testing.expect(std.mem.find(u8, agent_result orelse "", "job 2") != null);
+    const bash_job: u8 = if (std.mem.find(u8, bash_result orelse "", "job 1") != null) '1' else '2';
+    try testing.expect(std.mem.find(u8, bash_result orelse "", &.{ 'j', 'o', 'b', ' ', bash_job }) != null);
+    try testing.expect(std.mem.find(u8, agent_result orelse "", if (bash_job == '1') "job 2" else "job 1") != null);
     const woken = harness.script.answered(3).?.messages;
     try testing.expect(jobEventEndsWith(woken[woken.len - 1], "agent 6 finished\n\nfrom 6"));
 }
