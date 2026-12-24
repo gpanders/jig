@@ -563,8 +563,10 @@ fn paintPath(
     var did = false;
     const fill_alpha = alphaByte(style.opacity * style.fill_opacity);
     if (style.fill and fill_alpha > 0) {
+        const fill_nodes = try closedNodesForFill(gpa, path);
+        defer if (fill_nodes.ptr != path.nodes.items.ptr) gpa.free(fill_nodes);
         const solid: z2d.Pattern = .{ .opaque_pattern = .{ .pixel = .{ .alpha8 = .{ .a = fill_alpha } } } };
-        z2d.painter.fill(gpa, surface, &solid, path.nodes.items, .{
+        z2d.painter.fill(gpa, surface, &solid, fill_nodes, .{
             .fill_rule = style.fill_rule,
             .anti_aliasing_mode = .supersample_4x,
         }) catch |err| switch (err) {
@@ -588,6 +590,49 @@ fn paintPath(
         did = true;
     }
     return did;
+}
+
+const PathNode = std.meta.Elem(@FieldType(@FieldType(z2d.Path, "nodes"), "items"));
+
+fn closedNodesForFill(
+    gpa: Allocator,
+    path: *const z2d.Path,
+) Allocator.Error![]const PathNode {
+    const nodes = path.nodes.items;
+    if (path.isClosed()) return nodes;
+    var out: std.ArrayList(PathNode) = try .initCapacity(gpa, nodes.len + 4);
+    var start: ?@FieldType(@FieldType(PathNode, "move_to"), "point") = null;
+    var closed = true;
+    var has_draw = false;
+    for (nodes) |node| {
+        switch (node) {
+            .move_to => |m| {
+                if (!closed and has_draw) {
+                    try out.append(gpa, .{ .close_path = .{} });
+                    if (start) |pt| try out.append(gpa, .{ .move_to = .{ .point = pt } });
+                }
+                try out.append(gpa, node);
+                start = m.point;
+                closed = true;
+                has_draw = false;
+            },
+            .close_path => {
+                if (has_draw) try out.append(gpa, node);
+                closed = true;
+                has_draw = false;
+            },
+            else => {
+                try out.append(gpa, node);
+                closed = false;
+                has_draw = true;
+            },
+        }
+    }
+    if (!closed and has_draw) {
+        try out.append(gpa, .{ .close_path = .{} });
+        if (start) |pt| try out.append(gpa, .{ .move_to = .{ .point = pt } });
+    }
+    return out.toOwnedSlice(gpa);
 }
 
 fn parseSvgViewBox(attrs: []const u8) ?ViewBox {
@@ -1449,4 +1494,24 @@ test "rasterizeTransitionRgba blends two icons across transition weights" {
     try testing.expect(!std.mem.eql(u8, series.extras[0], series.extras[1]));
     try testing.expect(countCoverage(series.first) > 20);
     try testing.expect(countCoverage(series.extras[1]) > 10);
+}
+
+test "rasterizeRgba fills open and multi-subpath SVG paths without trailing close" {
+    const open_multi =
+        "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\" stroke=\"none\">" ++
+        "<path d=\"M3 16c0-4 3-7 7-7 3 0 6 2 7 5l-1 2z" ++
+        "m16-4c-1 0-2 1-2 2l2 2h4a4 4 0 0 0 0-4c0-2-2-4-4-4\"/></svg>";
+    const sizes = [_][2]u16{ .{ 20, 20 }, .{ 32, 36 }, .{ 40, 42 } };
+    for (sizes) |sz| {
+        const out = (try rasterizeRgba(testing.allocator, open_multi, .{ 0xff, 0xaa, 0x33 }, sz[0], sz[1])).?;
+        defer testing.allocator.free(out.pixels);
+        try testing.expect(countCoverage(out.pixels) > 30);
+    }
+
+    const open_both =
+        "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\" stroke=\"currentColor\" stroke-width=\"2\">" ++
+        "<path d=\"M4 4h16v10M4 18h10v4\"/></svg>";
+    const both = (try rasterizeRgba(testing.allocator, open_both, .{ 0x88, 0xc0, 0xd0 }, 24, 24)).?;
+    defer testing.allocator.free(both.pixels);
+    try testing.expect(countCoverage(both.pixels) > 40);
 }
