@@ -42,7 +42,7 @@ The page shows one pane at first. A pane shows one agent: its transcript, its qu
 - Closing a tab's last pane closes the tab. The last pane of the last tab does not close.
 - Each tab has its own panes and focused pane. A tab bar shows while there is more than one tab: each tab's number, its focused pane's agent, a program-status dot (pulsing orange when waiting for you, pulsing blue while working, red after a failed run, or green for an unread reply), and a `+` button to open another tab. Drag tabs to reorder them.
 - The command palette (`ctrl+k` / `cmd+k`) lists available core actions (such as `Stop` while an agent runs or has jobs) and extension actions. It also splits right or down or opens a new tab on the focused pane's agent, switches the focused pane's agent (showing each agent's state and current activity), and moves focus, closes, zooms, and switches panes and tabs.
-- The layout stays after a reload of the browser tab.
+- The layout and unsent prompt text stay after a reload of the browser tab.
 - The page keeps one event stream for each session that a pane shows. It closes the stream when the last pane on that session closes.
 - While the panes show more than one session, each question dialog names its session.
 - On a narrow screen, a tab shows only its focused pane, with no pane header and no split or zoom commands.
@@ -66,7 +66,7 @@ The settings menu (the gear icon) sets the theme, the reply font, light or dark,
 
 ### Install as an app
 
-Add the page to a phone's home screen, or use the browser's install command. Install it from the URL that `jig web` prints, because the app opens the URL that it was installed from. Use `--token-file` so that the token in that URL stays valid after `jig web` restarts.
+Add the page to a phone's home screen, or use the browser's install command. Install it from the URL that `jig web` prints, because the app opens the URL that it was installed from. Use `--token-file` so that the token in that URL stays valid after `jig web` restarts. The app reopens its last layout and unsent prompt text.
 
 `jig web` listens only on `127.0.0.1`. To open it from another device, put a proxy in front of it that sets the `Host` header to `127.0.0.1:PORT` or `localhost:PORT`. Anyone who has the URL can control Jig, so restrict who can reach the proxy.
 

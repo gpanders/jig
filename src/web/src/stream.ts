@@ -47,7 +47,7 @@ export const workspace = new Workspace({
     if (!isRoot && !workspace.hasOpenAgent(agent)) return;
     if (document.hidden || !workspace.visibleAgents().has(agent)) markUnread(agent);
   },
-});
+}, matchMedia("(display-mode: standalone)").matches ? localStorage : null);
 
 /** The connection of the focused pane. */
 export function focusedConnection(): Connection | undefined {

@@ -4,7 +4,7 @@ import { Connection } from "../src/connection.svelte.ts";
 import type { PaneHost } from "../src/connection.svelte.ts";
 import { Workspace } from "../src/workspace.svelte.ts";
 
-function setup() {
+function setup(kept?: Pick<Storage, "getItem" | "setItem">) {
   const opened: string[] = [];
   const closed: string[] = [];
   const workspace = new Workspace({
@@ -17,7 +17,7 @@ function setup() {
     close(connection: Connection) {
       closed.push(connection.root);
     },
-  });
+  }, kept);
   return { workspace, opened, closed };
 }
 
@@ -79,6 +79,34 @@ test("a restored layout reopens the sessions of its panes", () => {
   assert.equal(second.workspace.start(""), true);
   assert.deepEqual(second.opened, ["a", "b"]);
   assert.deepEqual(second.workspace.panesOf().map((pane) => pane.agent), ["a", "b/1"]);
+});
+
+test("a reload restores the draft of each pane", () => {
+  const first = setup();
+  first.workspace.start("a");
+  first.workspace.split("row", "b");
+  first.workspace.panesOf()[0].prompt = "draft for a";
+  first.workspace.panesOf()[1].prompt = "draft for b";
+  first.workspace.save();
+  const second = setup();
+  second.workspace.start("");
+  assert.deepEqual(second.workspace.panesOf().map((pane) => pane.prompt), ["draft for a", "draft for b"]);
+});
+
+test("an installed app reopens its last layout in a new window, whatever agent its URL names", () => {
+  const values = new Map<string, string>();
+  const kept = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => void values.set(key, value),
+  };
+  const first = setup(kept);
+  first.workspace.start("a");
+  first.workspace.split("row", "b");
+  first.workspace.save();
+  sessionStorage.removeItem("jig.web.layout");
+  const second = setup(kept);
+  assert.equal(second.workspace.start("c"), true);
+  assert.deepEqual(second.workspace.panesOf().map((pane) => pane.agent), ["a", "b"]);
 });
 
 test("restore skips saved layouts with empty agents and split targets an explicit pane", () => {

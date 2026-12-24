@@ -27,7 +27,8 @@ export class Workspace {
   /** The connections by session ID. */
   readonly connections = new SvelteMap<string, Connection>();
 
-  constructor(readonly link: Link) {}
+  /** `kept` holds the layout after the window closes, for an installed app. */
+  constructor(readonly link: Link, readonly kept: Pick<Storage, "getItem" | "setItem"> | null = null) {}
 
   get tab() {
     return this.layout.tabs[this.layout.current];
@@ -37,12 +38,16 @@ export class Workspace {
     return this.tab ? this.panes.get(this.tab.focused) ?? null : null;
   }
 
-  /** Shows the layout of the last visit to this browser tab, or one pane on `agent`. Returns true if restored. */
+  /**
+   * Shows the layout of the last visit to this browser tab, else the layout in `kept`,
+   * else one pane on `agent`. Returns true if restored.
+   */
   start(agent: string): boolean {
-    if (this.#restore()) {
+    if (this.#restore(sessionStorage)) {
       if (agent && this.focused && this.focused.surface == null) this.show(this.focused, agent);
       return true;
     }
+    if (this.kept && this.#restore(this.kept)) return true;
     this.layout = model.single(this.#open(agent).id);
     return false;
   }
@@ -307,22 +312,32 @@ export class Workspace {
     return tab ? model.panesOf(tab.root).map((id) => this.panes.get(id)!) : [];
   }
 
-  /** Keeps the layout for a reload of this browser tab. */
+  /** Keeps the layout and the drafts for a reload of this browser tab, and in `kept`. */
   save() {
     if (this.layout.tabs.length === 0) return;
     const agents = Object.fromEntries([...this.panes].map(([id, pane]) => [id, pane.agent]));
     const surfaces = Object.fromEntries(
       [...this.panes].filter(([, pane]) => pane.surface != null).map(([id, pane]) => [id, pane.surface]),
     );
+    const prompts = Object.fromEntries(
+      [...this.panes].filter(([, pane]) => pane.prompt).map(([id, pane]) => [id, pane.prompt]),
+    );
+    const saved = JSON.stringify({ layout: $state.snapshot(this.layout), agents, surfaces, prompts });
     try {
-      sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ layout: $state.snapshot(this.layout), agents, surfaces }));
+      sessionStorage.setItem(STORAGE_KEY, saved);
+      this.kept?.setItem(STORAGE_KEY, saved);
     } catch {}
   }
 
-  #restore() {
-    let saved: { layout: unknown; agents: Record<string, unknown>; surfaces?: Record<string, unknown> };
+  #restore(storage: Pick<Storage, "getItem">) {
+    let saved: {
+      layout: unknown;
+      agents: Record<string, unknown>;
+      surfaces?: Record<string, unknown>;
+      prompts?: Record<string, unknown>;
+    };
     try {
-      saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY) ?? "null");
+      saved = JSON.parse(storage.getItem(STORAGE_KEY) ?? "null");
     } catch {
       return false;
     }
@@ -333,7 +348,10 @@ export class Workspace {
     const renamed = new Map(ids.map((id) => {
       const rawSurface = saved.surfaces?.[id];
       const surface = typeof rawSurface === "string" && rawSurface.trim() ? rawSurface : null;
-      return [id, this.#open(rootId(saved.agents[id] as string), surface).id];
+      const pane = this.#open(rootId(saved.agents[id] as string), surface);
+      const prompt = saved.prompts?.[id];
+      if (typeof prompt === "string") pane.prompt = prompt;
+      return [id, pane.id];
     }));
     model.renamePanes(layout, (id) => renamed.get(id)!);
     this.layout = layout;
