@@ -27,6 +27,7 @@ The web UI is a Svelte and TypeScript app in `src/web`. The build installs the p
 - `src/web/src/layout.ts` holds the tabs and each tab's split tree by pane number. `src/web/src/workspace.svelte.ts` holds the panes, layout, and one connection per displayed session, persisting the layout in `sessionStorage`.
 - `src/web/src/transcript/model.svelte.ts` turns an agent's transcript messages into reactive items. Svelte components show them (with `src/web/src/transcript/ArtifactFrame.svelte` sandboxing interactive `display` HTML and SVG artifacts). A replay shows the latest messages first. Older items build when you scroll up.
 - The build generates `protocol.ts` for the core and `proxy.ts` for the HTTP API in `src/web/generated/`. Import their types from `$protocol` and `$proxy`. The site reads `protocol.json` from `site/generated/`.
+- `src/web/icon.svg` is the source of the app icon. Render it to `apple-touch-icon.png` (180 px) and `icon-512.png` in `src/web/public/` after a change. It fills the whole square because the system rounds the corners.
 
 ## Vendored libraries
 

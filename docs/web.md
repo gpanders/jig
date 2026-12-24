@@ -64,6 +64,12 @@ The settings menu (the gear icon) sets the theme, the reply font, light or dark,
 - When the core restarts, each browser tab reconnects and attaches to the new core.
 - `Reload` in Settings or `Restart` in the command palette reloads configuration and extensions in place when the binary is unchanged, or restarts the active core and `jig web` at the next safe point (use `Cancel restart` or `Force restart` while pending; see [Sessions and restarts](getting-started.md#sessions-and-restarts)).
 
+### Install as an app
+
+Add the page to a phone's home screen, or use the browser's install command. Install it from the URL that `jig web` prints, because the app opens the URL that it was installed from. Use `--token-file` so that the token in that URL stays valid after `jig web` restarts.
+
+`jig web` listens only on `127.0.0.1`. To open it from another device, put a proxy in front of it that sets the `Host` header to `127.0.0.1:PORT` or `localhost:PORT`. Anyone who has the URL can control Jig, so restrict who can reach the proxy.
+
 ## Serve another web UI
 
 Put the UI's files in a directory and start `jig web --assets-dir DIR`. A request for a path serves the file at that path in `DIR`. A path that ends in `/` serves the `index.html` file in that directory. The file extension sets the content type.

@@ -79,6 +79,7 @@ const content_types: std.StaticStringMapWithEql([]const u8, std.static_string_ma
     .{ "css", "text/css; charset=utf-8" },
     .{ "json", "application/json" },
     .{ "map", "application/json" },
+    .{ "webmanifest", "application/manifest+json" },
     .{ "txt", "text/plain; charset=utf-8" },
     .{ "svg", "image/svg+xml" },
     .{ "png", "image/png" },
@@ -2267,6 +2268,7 @@ test "web: contentType maps file extensions to media types" {
     try testing.expectEqualStrings("text/html; charset=utf-8", contentType("index.html"));
     try testing.expectEqualStrings("text/javascript; charset=utf-8", contentType("assets/app.mjs"));
     try testing.expectEqualStrings("image/svg+xml", contentType("icon.SVG"));
+    try testing.expectEqualStrings("application/manifest+json", contentType("app.webmanifest"));
     try testing.expectEqualStrings("application/octet-stream", contentType("LICENSE"));
 }
 

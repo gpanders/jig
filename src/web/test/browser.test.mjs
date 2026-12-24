@@ -1749,3 +1749,24 @@ test("tabbed surface switches panels by click and keyboard and preserves nested 
   assert.ok(restored.text.includes("Hidden detail v2"));
   assert.equal(restored.scrollTop, beforeScroll);
 });
+
+test("the page links an app icon and a manifest that keeps the page's URL as the start URL", { skip }, async () => {
+  await load();
+  const app = await evaluate(`(async () => {
+    const link = document.querySelector('link[rel="manifest"]');
+    const response = await fetch(link.href);
+    const manifest = await response.json();
+    const sizes = [];
+    for (const icon of [document.querySelector('link[rel="apple-touch-icon"]').href, ...manifest.icons.map(({ src }) => new URL(src, link.href).href)]) {
+      const image = new Image();
+      image.src = icon;
+      await image.decode();
+      sizes.push(image.naturalWidth);
+    }
+    return { type: response.headers.get("content-type"), manifest, sizes };
+  })()`);
+  assert.equal(app.type, "application/manifest+json");
+  assert.equal(app.manifest.display, "standalone");
+  assert.equal(app.manifest.start_url, undefined);
+  assert.deepEqual(app.sizes, [180, 512]);
+});

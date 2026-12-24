@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<defs>
+<linearGradient id="back" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#3a3a3d"/><stop offset="1" stop-color="#151517"/></linearGradient>
+<linearGradient id="piece" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#ffc04d"/><stop offset="1" stop-color="#f28f14"/></linearGradient>
+<filter id="shadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="1.6" stdDeviation="1.8" flood-opacity=".28"/></filter>
+</defs>
+<rect width="100" height="100" fill="url(#back)"/>
+<g filter="url(#shadow)"><path d="M22 22H42A8.5 8.5 0 1 1 54 22H74V42A8.5 8.5 0 1 1 74 54V74H54A8.5 8.5 0 1 0 42 74H22V54A8.5 8.5 0 1 0 22 42Z" fill="url(#piece)" stroke="url(#piece)" stroke-width="2.5" stroke-linejoin="round" transform="translate(50.9 47.6) rotate(-12) scale(.9) translate(-54 -42)"/></g>
+</svg>
