@@ -85,16 +85,23 @@ If the page cannot load because `jig web` is unreachable, a screen with a `Try a
 
 ### Push notifications
 
-`jig web` can notify you when no page is open. It sends a notification when a session waits for your answer, when a run fails, and when a run of 30 seconds or more finishes. This includes sessions that run in a terminal.
+`jig web` can notify you when no page is open. It sends a notification when:
+
+- a session waits for your answer
+- a run fails
+- a run of 30 seconds or more finishes
+- a Lua script calls `jig.notify` with an `alert`
+
+This includes sessions that run in a terminal.
 
 Turn on `Notifications` in the settings menu. This needs:
 
 - a browser with Declarative Web Push, such as Safari. On an iPhone or iPad, first [install the page as an app](#install-as-an-app).
 - a page with an `https` URL. Use a proxy with a certificate.
 
-A notification shows the session's title and its activity or error. Set `Session details in notifications` to `Hidden` to show only the kind of event. Tap a notification to open its session. The badge on the app's icon is the number of sessions that wait for you.
+A notification shows the session's title and the question or error. An alert shows its own title and text. Set `Session details in notifications` to `Hidden` to show only the kind of event. Tap a notification to open its session. The badge on the app's icon is the number of sessions that wait for you.
 
-The notifications go through the browser vendor's push service, encrypted for your device. Jig keeps the subscriptions in `~/.local/state/jig/web-push.json`, or under `$XDG_STATE_HOME/jig`. `jig.notify` alerts show only while a page is open.
+The notifications go through the browser vendor's push service, encrypted for your device. Jig keeps the subscriptions in `~/.local/state/jig/web-push.json`, or under `$XDG_STATE_HOME/jig`. Alerts from before `jig web` started are not sent.
 
 ### Open from another device
 
@@ -167,7 +174,7 @@ The client must attach before the core sends it messages. To skip a round trip, 
 - `endpoint`: the subscription's `https` URL
 - `p256dh` and `auth`: the subscription's keys as unpadded base64url
 - `page`: the `https` URL of the UI, without a fragment. A notification opens this URL with the session ID as its fragment.
-- `details`: whether notifications show the session's title and activity. The default is `true`.
+- `details`: whether notifications show titles, questions, errors, and alerts. The default is `true`.
 
 `POST /push/remove?token=TOKEN` with the body `{"endpoint":"URL"}` removes a subscription.
 
