@@ -7,6 +7,14 @@
   import { contextMeter } from "../usage.ts";
   import Picker from "./Picker.svelte";
   import { encode, imageFiles } from "./image.ts";
+  import {
+    formatDuration,
+    insertTranscript,
+    startRecording,
+    voiceSupported,
+    type VoiceRecorder,
+  } from "./voice.ts";
+  import { showToast } from "../toast.svelte.ts";
 
   const pane = usePane();
   const feed = $derived(pane.feed);
@@ -21,6 +29,13 @@
   let cwdWidth = $state(0);
   let dropping = $state(false);
   let shiftHeld = $state(false);
+  let voiceState = $state<"idle" | "recording" | "transcribing">("idle");
+  let voiceSeconds = $state(0);
+  let recorder: VoiceRecorder | null = null;
+  let voiceTick: ReturnType<typeof setInterval> | null = null;
+
+  const voiceAvailable = voiceSupported();
+  const canVoice = $derived(voiceAvailable && feed.available.has("transcribe"));
 
   let measureCtx: CanvasRenderingContext2D | null = null;
   function textWidth(text: string, font: string): number {
@@ -84,7 +99,92 @@
     for (const file of given) pane.attach(file, encode);
   }
 
+  function clearVoiceTimer() {
+    if (voiceTick) {
+      clearInterval(voiceTick);
+      voiceTick = null;
+    }
+  }
+
+  function cancelVoice() {
+    clearVoiceTimer();
+    const active = recorder;
+    recorder = null;
+    if (active) active.cancel();
+    if (voiceState === "recording") voiceState = "idle";
+    voiceSeconds = 0;
+  }
+
+  async function stopAndTranscribe() {
+    clearVoiceTimer();
+    const active = recorder;
+    recorder = null;
+    if (!active) {
+      voiceState = "idle";
+      return;
+    }
+    voiceState = "transcribing";
+    const startPos = prompt?.selectionStart ?? pane.prompt.length;
+    const endPos = prompt?.selectionEnd ?? pane.prompt.length;
+    try {
+      const audio = await active.stop();
+      if (!audio) return;
+      const text = await pane.transcribe(audio);
+      const inserted = insertTranscript(pane.prompt, text, startPos, endPos);
+      pane.prompt = inserted.value;
+      requestAnimationFrame(() => {
+        if (!prompt) return;
+        prompt.focus();
+        prompt.setSelectionRange(inserted.cursor, inserted.cursor);
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      showToast("err", `Voice failed: ${message}`);
+    } finally {
+      voiceState = "idle";
+      voiceSeconds = 0;
+    }
+  }
+
+  async function toggleVoice() {
+    if (voiceState === "transcribing") return;
+    if (voiceState === "recording") {
+      await stopAndTranscribe();
+      return;
+    }
+    if (!canVoice) return;
+    try {
+      voiceSeconds = 0;
+      const active = await startRecording({ onLimit: () => void stopAndTranscribe() });
+      recorder = active;
+      voiceState = "recording";
+      voiceTick = setInterval(() => {
+        voiceSeconds += 1;
+      }, 1000);
+    } catch (err) {
+      clearVoiceTimer();
+      recorder = null;
+      voiceState = "idle";
+      const message = err instanceof Error ? err.message : String(err);
+      showToast("err", `Microphone unavailable: ${message}`);
+    }
+  }
+
+  $effect(() => {
+    const current = pane;
+    current.toggleVoice = canVoice ? () => void toggleVoice() : null;
+    return () => {
+      if (current.toggleVoice) current.toggleVoice = null;
+      cancelVoice();
+    };
+  });
+
   function keydown(event: KeyboardEvent) {
+    if (event.key === "Escape" && voiceState === "recording") {
+      event.preventDefault();
+      cancelVoice();
+      return;
+    }
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
     if (touch.matches && !event.altKey) return;
     event.preventDefault();
@@ -157,7 +257,7 @@
     {/each}
   </div>
 {/if}
-<div class="box">
+<div class="box" class:has-voice={canVoice}>
 <div
   class="composer"
   class:drop={dropping}
@@ -192,6 +292,40 @@
     </button>
   {/if}
   <textarea rows="1" {placeholder} bind:this={prompt} bind:value={pane.prompt} onkeydown={keydown} onpaste={paste}></textarea>
+  {#if canVoice}
+    <div class="voice-controls" class:recording={voiceState === "recording"}>
+      {#if voiceState === "recording"}
+        <button
+          class="icon-button voice-cancel"
+          type="button"
+          title="Cancel recording (Esc)"
+          aria-label="Cancel recording"
+          onclick={cancelVoice}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+        </button>
+      {/if}
+      <button
+        class="icon-button voice"
+        class:recording={voiceState === "recording"}
+        class:transcribing={voiceState === "transcribing"}
+        type="button"
+        disabled={voiceState === "transcribing"}
+        title={voiceState === "recording" ? "Stop and transcribe" : voiceState === "transcribing" ? "Transcribing…" : "Dictate"}
+        aria-label={voiceState === "recording" ? "Stop and transcribe" : voiceState === "transcribing" ? "Transcribing" : "Dictate"}
+        onclick={() => void toggleVoice()}
+      >
+        {#if voiceState === "recording"}
+          <span class="rec-dot" aria-hidden="true"></span>
+          <span class="rec-time">{formatDuration(voiceSeconds)}</span>
+        {:else if voiceState === "transcribing"}
+          <svg class="spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.22-8.56" /></svg>
+        {:else}
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8" /></svg>
+        {/if}
+      </button>
+    </div>
+  {/if}
   <button
     class="icon-button send"
     type="button"
@@ -281,15 +415,34 @@
   .composer:focus-within { border-color: var(--faint); }
   .composer.drop { border-color: var(--accent); background: var(--soft); }
   :global([data-theme="warm"]) .composer { border-radius: 10px; box-shadow: 0 2px 10px rgb(0 0 0 / 5%); }
-  .attach, .send { width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
-  .attach svg, .send svg { width: 20px; height: 20px; }
+  .attach, .send, .voice, .voice-cancel { width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .attach svg, .send svg, .voice svg, .voice-cancel svg { width: 20px; height: 20px; }
+  .voice-controls { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .voice { color: var(--muted); padding: 0; }
+  .voice:hover { color: var(--fg); }
+  .voice-cancel { color: var(--muted); padding: 0; }
+  .voice-cancel:hover { color: var(--fg); }
+  .voice.recording {
+    width: auto; padding: 0 10px; gap: 6px; border-radius: 999px;
+    background: color-mix(in srgb, var(--error) 14%, transparent);
+    color: var(--error); font-size: var(--smaller); font-variant-numeric: tabular-nums;
+  }
+  .voice.transcribing { color: var(--accent); opacity: .85; cursor: progress; }
+  .rec-dot {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--error);
+    animation: voice-pulse 1.1s ease-in-out infinite;
+  }
+  .spin { animation: voice-spin .9s linear infinite; }
+  @keyframes voice-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  @keyframes voice-spin { to { transform: rotate(360deg); } }
   textarea {
     flex: 1; border: 0; outline: 0; resize: none; background: transparent; padding: 4px 0;
     min-height: 1.6em; max-height: 40vh; line-height: 1.5;
   }
   .send { color: var(--fg); padding: 0; }
   @media (pointer: coarse) {
-    .attach, .send { width: 36px; height: 36px; }
+    .attach, .send, .voice, .voice-cancel { width: 36px; height: 36px; }
+    .voice.recording { width: auto; height: 36px; }
   }
   .meta {
     display: flex; align-items: center; gap: 10px;
@@ -318,16 +471,20 @@
       display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; align-items: center;
       padding: 8px; border: 1px solid var(--line); border-radius: 22px;
     }
+    .box.has-voice { grid-template-columns: auto auto minmax(0, 1fr) auto auto; }
     .box:focus-within { border-color: var(--faint); }
     .composer, .meta { display: contents; }
     textarea { grid-column: 1 / -1; padding: 4px 8px 8px; }
-    .attach, .commands, .meta-right, .send { grid-row: 2; }
-    .attach, .commands, .send { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; }
+    .attach, .commands, .meta-right, .voice-controls, .send { grid-row: 2; }
+    .attach, .commands, .send, .voice, .voice-cancel { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; }
+    .voice.recording { width: auto; height: 40px; padding: 0 12px; }
     .commands svg { width: 20px; height: 20px; }
     .attach { grid-column: 1; }
     .commands { grid-column: 2; }
     .meta-right { grid-column: 3; margin: 0; padding: 0 4px; min-width: 0; font-size: var(--smaller); color: var(--muted); }
+    .voice-controls { grid-column: 4; justify-self: end; }
     .send { grid-column: 4; border-radius: 50%; background: var(--fg); color: var(--bg); }
+    .box.has-voice .send { grid-column: 5; }
     .cwd { display: none; }
   }
 </style>

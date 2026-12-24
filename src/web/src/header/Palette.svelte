@@ -181,7 +181,9 @@
     const choices = feed ? levels(connection.models, feed.selection.model) : [];
     if (feed) {
       for (const action of feed.available.values()) {
-        if (needsParamPrompt(action.params, true)) {
+        if (action.name === "transcribe") {
+          if (pane.toggleVoice) add(action.label, () => pane.toggleVoice?.(), action.description);
+        } else if (needsParamPrompt(action.params, true)) {
           result.push({
             label: `${action.label}…`,
             hint: action.description,

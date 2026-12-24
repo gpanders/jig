@@ -287,6 +287,15 @@ before(async () => {
       '    error("input rejected")',
       "  end,",
       "}",
+      "jig.action {",
+      '  name = "transcribe",',
+      '  label = "Dictate",',
+      '  ui = { "web" },',
+      "  execute = function(_, args)",
+      '    if type(args) ~= "table" or type(args.data) ~= "string" or args.data == "" then error("missing audio") end',
+      '    return { text = "voice:" .. tostring(args.media_type or "") .. ":" .. tostring(#args.data) }',
+      "  end,",
+      "}",
       "",
     ].join("\n"),
   );
@@ -2025,4 +2034,35 @@ test("on a phone a question opens as a sheet that can be put away and opened aga
     await evaluate(`[...document.querySelectorAll("dialog.sheet[open] .items button")].find((button) => button.textContent.trim() === "Left").click()`);
     await until(`!document.querySelector("dialog.sheet[open]")`);
   });
+});
+
+test("composer voice button records audio, invokes transcribe action, and inserts returned text", { skip }, async () => {
+  await load();
+  await evaluate(`(() => {
+    navigator.mediaDevices.getUserMedia = async () => ({
+      getTracks: () => [{ stop() {} }],
+    });
+    window.MediaRecorder = class FakeRecorder {
+      static isTypeSupported(mime) { return mime === "audio/webm"; }
+      constructor(_stream, opts) {
+        this.mimeType = opts?.mimeType || "audio/webm";
+        this.state = "inactive";
+      }
+      start() { this.state = "recording"; }
+      stop() {
+        this.state = "inactive";
+        const blob = new Blob([new Uint8Array([1, 2, 3, 4])], { type: this.mimeType });
+        this.ondataavailable?.({ data: blob });
+        this.onstop?.();
+      }
+    };
+  })()`);
+  const mic = `document.querySelector('footer button[aria-label="Dictate"]')`;
+  await until(mic);
+  await evaluate(`${mic}.click()`);
+  const stopBtn = `document.querySelector('footer button[aria-label="Stop and transcribe"]')`;
+  await until(stopBtn);
+  await evaluate(`${stopBtn}.click()`);
+  await until(`document.querySelector("footer textarea")?.value === "voice:audio/webm:8"`);
+  await until(mic);
 });

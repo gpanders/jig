@@ -40,6 +40,8 @@ export class Pane {
   unseen = $state(false);
   /** The pane's element, which holds its transcript or surface body. */
   element: HTMLElement | null = null;
+  /** Bound by the mounted composer so the command palette can toggle voice dictation. */
+  toggleVoice: (() => void) | null = null;
   #submitting = false;
 
   constructor(connection: Connection, agent: string, surface: string | null = null) {
@@ -203,6 +205,32 @@ export class Pane {
   /** Runs an action of the agent's running call `callId`. */
   runOnCall(name: string, callId: string) {
     this.connection.request("action_run", { agent: this.agent, name, call_id: callId });
+  }
+
+  /** Runs the `transcribe` extension action with base64 audio and returns the transcript text. */
+  transcribe(audio: { data: string; media_type: string }): Promise<string> {
+    const agent = this.agent;
+    return new Promise((resolve, reject) => {
+      this.connection.request(
+        "action_run",
+        { agent, name: "transcribe", args: audio },
+        (result, error) => {
+          if (error) {
+            reject(new Error(error.message || error.code || "transcription failed"));
+            return true;
+          }
+          const text = typeof result === "object" && result !== null && "text" in result
+            ? (result as { text?: unknown }).text
+            : undefined;
+          if (typeof text !== "string") {
+            reject(new Error("transcription returned no text"));
+            return true;
+          }
+          resolve(text);
+          return true;
+        },
+      );
+    });
   }
 
   /** Runs a declarative part action with optional JSON arguments. Returns whether it succeeded. */
