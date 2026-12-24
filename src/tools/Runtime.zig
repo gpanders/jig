@@ -29,6 +29,7 @@ pub const SurfaceSpec = struct {
     data: []const u8 = "",
     actions: []const []const u8 = &.{},
     persist: bool = false,
+    open: bool = false,
 };
 
 /// One active UI view of a surface, tagged with the attached UI name.

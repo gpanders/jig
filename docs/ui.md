@@ -156,7 +156,7 @@ Named surfaces are side views displayed alongside agent transcripts in attached 
 
 - `jig.ui.surfaces.set(id, surface?, opts?)`: creates or updates surface `id`, or removes it when `surface` is `nil`.
   - `surface` is `{ title?, body, data?, actions? }`. `body` accepts plain text, styled spans, or a list of [parts](#parts). `data` is an optional JSON-encodable payload delivered incrementally to interactive HTML/SVG views via `window.jig.onUpdate` without reloading the iframe. `actions` is an allowlist of session action names callable via `window.jig.action` (actions registered with `visibility = "user"` are rejected).
-  - `opts` accepts `{ persist = true }` to save the surface in the session journal across restarts. Without `persist = true`, the surface stays in memory for live UIs and does not write journal records or artifacts.
+  - `opts` accepts `{ persist?: boolean, open?: boolean }`. Set `persist = true` to save the surface in the session journal across restarts. Otherwise the surface stays in memory for live UIs and does not write journal records or artifacts. Set `open = true` to request that attached UIs open or display the surface pane. The default is `false` so background updates do not open or switch panes. The `display` tool requests `open = true` when targeting a surface.
 - `jig.ui.surfaces.get(id)`: returns `{ id, agent, title, body, data?, actions, version, views }` or `nil`. Each entry in `views` is `{ ui, cols?, rows?, width?, height? }` for an active UI pane displaying the surface.
 - `jig.ui.surfaces.list()`: returns all live surfaces in creation order.
 

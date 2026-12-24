@@ -1919,6 +1919,7 @@ fn emitDisplayImpl(
             .parts = &wire_parts,
             .time = time,
             .persist = true,
+            .open = true,
             .journal_parts = &jparts,
         });
     }

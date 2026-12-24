@@ -5069,7 +5069,7 @@ pub const Tui = struct {
             return;
         }
 
-        if (replaced or stored_ptr.version > 1) {
+        if (!stored_ptr.open) {
             try self.showChrome();
             return;
         }
@@ -16414,7 +16414,7 @@ test "info box blocks paste, wheel, and docked core dialog keys, and closes on d
     try testing.expect(!tui.info.isOpen());
 }
 
-test "surface_updated opens a companion split, reuses it, and respects manual close" {
+test "surface_updated opens a companion split only when open is true, reuses it, and re-opens when requested" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -16424,7 +16424,7 @@ test "surface_updated opens a companion split, reuses it, and respects manual cl
     const agent_pane = tui.pane;
 
     const makeSurface = struct {
-        fn build(id: []const u8, title: []const u8, body_text: []const u8, version: u64) !protocol.Surface {
+        fn build(id: []const u8, title: []const u8, body_text: []const u8, version: u64, open: bool) !protocol.Surface {
             const parts = try content.dupeBody(testing.allocator, &.{.{
                 .title = .{ .text = title },
                 .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = body_text } }} },
@@ -16437,38 +16437,50 @@ test "surface_updated opens a companion split, reuses it, and respects manual cl
                 .parts = parts,
                 .version = version,
                 .updated_ms = 1000,
+                .open = open,
             };
         }
     }.build;
 
-    try harness.apply(.{ .surface_updated = try makeSurface("walkthrough", "Loop.zig", "step 1", 1) });
+    try harness.apply(.{ .surface_updated = try makeSurface("quiet", "Quiet", "bg", 1, false) });
+    try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
+    try testing.expectEqualStrings("Quiet", tui.findSurface("quiet").?.title);
+
+    try harness.apply(.{ .surface_updated = try makeSurface("walkthrough", "Loop.zig", "step 1", 1, true) });
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
     try testing.expectEqual(agent_pane, tui.pane);
     const surf_pane = tui.workspace.firstPaneOnSurface("walkthrough") orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("walkthrough", surf_pane.feed.surface.?);
     try testing.expectEqual(@as(usize, 1), surf_pane.feed.transcript.items.items.len);
 
-    try harness.apply(.{ .surface_updated = try makeSurface("walkthrough", "core.zig", "step 2", 2) });
+    try harness.apply(.{ .surface_updated = try makeSurface("walkthrough", "core.zig", "step 2", 2, false) });
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
     try testing.expectEqualStrings("core.zig", tui.findSurface("walkthrough").?.title);
 
-    try harness.apply(.{ .surface_updated = try makeSurface("diagram", "Arch", "boxes", 1) });
+    try harness.apply(.{ .surface_updated = try makeSurface("diagram", "Arch", "boxes", 1, true) });
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
     try testing.expectEqualStrings("diagram", surf_pane.feed.surface.?);
 
-    try harness.apply(.{ .surface_updated = try makeSurface("walkthrough", "core.zig v3", "step 3", 3) });
+    try harness.apply(.{ .surface_updated = try makeSurface("walkthrough", "core.zig v3", "step 3", 3, false) });
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
     try testing.expectEqualStrings("diagram", surf_pane.feed.surface.?);
     try testing.expectEqualStrings("core.zig v3", tui.findSurface("walkthrough").?.title);
 
     try tui.closePane(surf_pane);
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
-    try harness.apply(.{ .surface_updated = try makeSurface("diagram", "Arch v2", "boxes 2", 2) });
+    try harness.apply(.{ .surface_updated = try makeSurface("diagram", "Arch v2", "boxes 2", 2, false) });
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
-    try harness.apply(.{ .surface_updated = try makeSurface("walkthrough", "core.zig v4", "step 4", 4) });
+    try harness.apply(.{ .surface_updated = try makeSurface("walkthrough", "core.zig v4", "step 4", 4, false) });
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
 
-    try harness.apply(.{ .surface_updated = try makeSurface("existing-board", "Board", "rows", 5) });
+    try harness.apply(.{ .surface_updated = try makeSurface("diagram", "Arch v3", "boxes 3", 3, true) });
+    try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
+    try testing.expectEqual(agent_pane, tui.pane);
+    const reopened_pane = tui.workspace.firstPaneOnSurface("diagram") orelse return error.TestUnexpectedResult;
+    try tui.closePane(reopened_pane);
+    try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
+
+    try harness.apply(.{ .surface_updated = try makeSurface("existing-board", "Board", "rows", 5, false) });
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
     try testing.expectEqualStrings("Board", tui.findSurface("existing-board").?.title);
 
@@ -16503,6 +16515,7 @@ test "a click on a part's title opens it and an update keeps it open" {
                 }}),
                 .version = version,
                 .updated_ms = 1000,
+                .open = version == 1,
             } });
         }
     }.apply;
@@ -16563,6 +16576,7 @@ test "onSyntaxReady re-highlights open surface panes after grammars load" {
         .parts = parts,
         .version = 1,
         .updated_ms = 1000,
+        .open = true,
     } });
     const surf_pane = tui.workspace.firstPaneOnSurface("walkthrough") orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(usize, 0), surf_pane.feed.transcript.items.items[0].display.tokens.len);
@@ -16599,6 +16613,7 @@ test "tui.pick_surface opens surface picker and switches surface pane in place" 
                 .parts = parts,
                 .version = version,
                 .updated_ms = updated_ms,
+                .open = true,
             };
         }
     }.build;
@@ -16803,6 +16818,7 @@ fn testSurface(id: []const u8, title: []const u8) !protocol.Surface {
         .parts = parts,
         .version = 1,
         .updated_ms = 1000,
+        .open = true,
     };
 }
 
@@ -16847,6 +16863,7 @@ test "surface panes do not show background jobs strip" {
         .parts = parts,
         .version = 1,
         .updated_ms = 1000,
+        .open = true,
     } });
     const surf_pane = tui.workspace.currentTabSurfacePane() orelse return error.TestUnexpectedResult;
     const transcript_pane = tui.pane;
@@ -16891,6 +16908,7 @@ test "surface_removed drops surface, closes panes across tabs, and falls back to
                 .parts = parts,
                 .version = 1,
                 .updated_ms = 1000,
+                .open = true,
             };
         }
     }.call;
@@ -16950,6 +16968,7 @@ test "TUI reports surface_view sizes on open, resize, close, and resync" {
         .title = try testing.allocator.dupe(u8, "Neovim"),
         .parts = parts,
         .version = 1,
+        .open = true,
     } });
 
     const before_render = harness.sent.count(.surface_view);

@@ -200,7 +200,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "data?: any, actions: string[], version: integer, views: jig.SurfaceView[] }}\n" ++
             "---@param id string\n" ++
             "---@param surface jig.SurfaceSpec?\n" ++
-            "---@param opts? {{ persist?: boolean }}\n" ++
+            "---@param opts? {{ persist?: boolean, open?: boolean }}\n" ++
             "function jig.ui.surfaces.set(id, surface, opts) end\n" ++
             "---@param id string\n" ++
             "---@return jig.Surface?\n" ++
@@ -2140,13 +2140,13 @@ const Runner = struct {
         const state = raw.?;
         const self = fromUpvalue(state);
         const id = lua_ui.checkSurfaceId(state, 1, "jig.ui.surfaces.set");
-        const persist = lua.parseVarOptions(state, 3, "jig.ui.surfaces.set");
+        const opts = lua_ui.parseSurfaceOptions(state, 3, "jig.ui.surfaces.set");
         _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const arena = self.scratch.allocator();
         const spec: ?tools.Runtime.SurfaceSpec = if (lua.c.lua_isnoneornil(state, 2))
             null
         else
-            lua_ui.readSurfaceSpec(state, arena, 2, persist);
+            lua_ui.readSurfaceSpec(state, arena, 2, opts);
         const rt = self.ctx.runtime orelse lua.raise(state, "jig.ui.surfaces.set: unavailable", .{});
         rt.surfacesSet(id, spec) catch |err| switch (err) {
             error.OutOfMemory => lua.outOfMemory(state),
@@ -7443,6 +7443,7 @@ test "lua script manages surfaces via jig.ui.surfaces and opens dialogs via jig.
         gpa: Allocator,
         list: std.ArrayList(protocol.Surface) = .empty,
         persisted: std.ArrayList(bool) = .empty,
+        open_hints: std.ArrayList(bool) = .empty,
         opened: u32 = 0,
         closed: u32 = 0,
         last_activity: []const u8 = "",
@@ -7451,6 +7452,7 @@ test "lua script manages surfaces via jig.ui.surfaces and opens dialogs via jig.
             for (self.list.items) |surf| surf.deinit(self.gpa);
             self.list.deinit(self.gpa);
             self.persisted.deinit(self.gpa);
+            self.open_hints.deinit(self.gpa);
             if (self.last_activity.len > 0) self.gpa.free(self.last_activity);
             self.* = undefined;
         }
@@ -7479,10 +7481,12 @@ test "lua script manages surfaces via jig.ui.surfaces and opens dialogs via jig.
                     existing.deinit(self.gpa);
                     existing.* = copy;
                     self.persisted.items[idx] = s.persist;
+                    self.open_hints.items[idx] = s.open;
                 } else {
                     existing.deinit(self.gpa);
                     _ = self.list.orderedRemove(idx);
                     _ = self.persisted.orderedRemove(idx);
+                    _ = self.open_hints.orderedRemove(idx);
                 }
                 return;
             }
@@ -7499,6 +7503,7 @@ test "lua script manages surfaces via jig.ui.surfaces and opens dialogs via jig.
             }).dupe(self.gpa);
             try self.list.append(self.gpa, copy);
             try self.persisted.append(self.gpa, s.persist);
+            try self.open_hints.append(self.gpa, s.open);
         }
 
         fn getSurface(ptr: *anyopaque, alloc: Allocator, id: []const u8) Allocator.Error!?tools.Runtime.Surface {
@@ -7577,7 +7582,7 @@ test "lua script manages surfaces via jig.ui.surfaces and opens dialogs via jig.
         \\  body = { { bundle = { ["text/html"] = "<div/>", ["text/plain"] = "dash" } } },
         \\  data = { count = 1 },
         \\  actions = { "dash.refresh" },
-        \\}, { persist = true })
+        \\}, { persist = true, open = true })
         \\jig.ui.surfaces.set("rows", {
         \\  body = { "ok ", { "now", { role = "accent", bold = true } } },
         \\})
@@ -7612,6 +7617,7 @@ test "lua script manages surfaces via jig.ui.surfaces and opens dialogs via jig.
     try testing.expectEqualStrings("ok", out.text);
     try testing.expectEqual(@as(usize, 1), fake.list.items.len);
     try testing.expect(fake.persisted.items[0]);
+    try testing.expect(fake.open_hints.items[0]);
     try testing.expectEqualStrings("Approve deploy", fake.last_activity);
     try testing.expectEqual(@as(u32, 1), fake.closed);
 }

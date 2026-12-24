@@ -17,7 +17,7 @@ export interface PaneHost {
   panes(): Pane[];
   focused(): Pane | undefined;
   focusPane?(pane: Pane): void;
-  onSurfaceUpdate?(surface: Surface, isNew: boolean): void;
+  onSurfaceUpdate?(surface: Surface): void;
   onSurfaceRemove?(id: string): void;
   onRunStarted?(agent: string): void;
   onRunCompleted?(agent: string): void;
@@ -348,10 +348,9 @@ export class Connection {
       case "dialog_opened": this.#openDialog(message.params); break;
       case "dialog_closed": this.dialogs = this.dialogs.filter((dialog) => dialog.id !== message.params); break;
       case "surface_updated": {
-        const isNew = !this.surfaces.has(message.params.id);
         this.surfaces.set(message.params.id, message.params);
         this.#folds.get(message.params.id)?.retain(message.params.parts);
-        this.host.onSurfaceUpdate?.(message.params, isNew);
+        this.host.onSurfaceUpdate?.(message.params);
         break;
       }
       case "surface_removed": {

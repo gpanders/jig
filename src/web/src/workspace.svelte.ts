@@ -61,8 +61,8 @@ export class Workspace {
           this.focus(pane.id);
         }
       },
-      onSurfaceUpdate: (surface, isNew) => {
-        this.#handleSurfaceUpdate(connection, surface, isNew);
+      onSurfaceUpdate: (surface) => {
+        this.#handleSurfaceUpdate(connection, surface);
       },
       onSurfaceRemove: (id) => {
         this.#handleSurfaceRemove(connection, id);
@@ -91,9 +91,9 @@ export class Workspace {
     return pane;
   }
 
-  #handleSurfaceUpdate(connection: Connection, surface: import("$protocol").Surface, isNew: boolean) {
+  #handleSurfaceUpdate(connection: Connection, surface: import("$protocol").Surface) {
     const sid = connection.root;
-    if (!sid || !isNew || surface.version > 1) return;
+    if (!sid || !surface.open) return;
     for (const pane of this.panes.values()) {
       if (pane.connection === connection && pane.surface === surface.id) return;
     }

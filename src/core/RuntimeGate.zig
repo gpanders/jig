@@ -309,6 +309,7 @@ fn surfacesSetFn(
             .data = s.data,
             .actions = s.actions,
             .persist = s.persist,
+            .open = s.open,
         });
     } else {
         _ = try core.removeSurface(id);

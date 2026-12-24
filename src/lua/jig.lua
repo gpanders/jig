@@ -714,6 +714,7 @@ jig.ui.surfaces = {}
 
 ---@class jig.SurfaceOptions Options for `jig.ui.surfaces.set`.
 ---@field persist? boolean Keep the surface across session resume. Defaults to false.
+---@field open? boolean Request attached UIs to open or show the surface pane. Defaults to false.
 
 ---@class jig.SurfaceView One active UI view displaying a surface.
 ---@field ui string Name of the attached UI (such as `"tui"` or `"web"`).

@@ -42,6 +42,7 @@ function surfaceMsg(overrides: Partial<Surface> & { id: string }): { method: "su
       actions: overrides.actions ?? [],
       version: overrides.version ?? 1,
       updated_ms: overrides.updated_ms ?? 1000,
+      open: overrides.open ?? false,
     },
   };
 }
@@ -136,13 +137,17 @@ test("bundleView renders text/markdown as formatted markdown unless backed by a 
   assert.match(mdFile.html, /# README/);
 });
 
-test("surface_updated auto-opens one companion split, preserves focus, reuses surface pane, and respects close", () => {
+test("surface_updated updates quietly unless open is true, preserves focus, reuses surface pane, and re-opens when requested", () => {
   const workspace = makeWorkspace();
   workspace.start("s1");
   const agentPane = workspace.focused!;
   const conn = workspace.connection("s1");
 
-  conn.handle(surfaceMsg({ id: "walkthrough", title: "Loop.zig", version: 1 }));
+  conn.handle(surfaceMsg({ id: "quiet", title: "Quiet", version: 1 }));
+  assert.equal(workspace.panesOf().length, 1);
+  assert.equal(conn.surfaces.get("quiet")?.title, "Quiet");
+
+  conn.handle(surfaceMsg({ id: "walkthrough", title: "Loop.zig", version: 1, open: true }));
   assert.equal(workspace.panesOf().length, 2);
   assert.equal(workspace.focused, agentPane);
   const surfacePane = workspace.panesOf().find((pane) => pane.surface === "walkthrough");
@@ -153,7 +158,7 @@ test("surface_updated auto-opens one companion split, preserves focus, reuses su
   assert.equal(workspace.panesOf().length, 2);
   assert.equal(conn.surfaces.get("walkthrough")?.version, 2);
 
-  conn.handle(surfaceMsg({ id: "diagram", title: "Architecture", version: 1 }));
+  conn.handle(surfaceMsg({ id: "diagram", title: "Architecture", version: 1, open: true }));
   assert.equal(workspace.panesOf().length, 2);
   assert.equal(surfacePane.surface, "diagram");
 
@@ -173,6 +178,15 @@ test("surface_updated auto-opens one companion split, preserves focus, reuses su
   conn.handle(surfaceMsg({ id: "walkthrough", title: "core.zig v4", version: 4 }));
   assert.equal(workspace.panesOf().length, 1);
 
+  conn.handle(surfaceMsg({ id: "diagram", title: "Architecture v3", version: 3, open: true }));
+  assert.equal(workspace.panesOf().length, 2);
+  assert.equal(workspace.focused, agentPane);
+  const reopenedPane = workspace.panesOf().find((pane) => pane.surface === "diagram");
+  assert.ok(reopenedPane);
+
+  workspace.close(reopenedPane.id);
+  assert.equal(workspace.panesOf().length, 1);
+
   conn.handle(surfaceMsg({ id: "existing-board", title: "Board", version: 5 }));
   assert.equal(workspace.panesOf().length, 1);
   assert.equal(conn.surfaces.get("existing-board")?.version, 5);
@@ -180,12 +194,12 @@ test("surface_updated auto-opens one companion split, preserves focus, reuses su
   workspace.openSurface("s1", "diagram");
   assert.equal(workspace.panesOf().length, 2);
   assert.equal(workspace.focused?.surface, "diagram");
-  const reopened = workspace.focused!;
-  workspace.show(reopened, "s1");
-  assert.equal(reopened.surface, null);
-  conn.handle(surfaceMsg({ id: "diagram", title: "Architecture v3", version: 3 }));
+  const manualPane = workspace.focused!;
+  workspace.show(manualPane, "s1");
+  assert.equal(manualPane.surface, null);
+  conn.handle(surfaceMsg({ id: "diagram", title: "Architecture v4", version: 4 }));
   assert.equal(workspace.panesOf().length, 2);
-  assert.equal(reopened.surface, null);
+  assert.equal(manualPane.surface, null);
 });
 
 test("workspace save and restore preserves open surface panes", () => {
@@ -207,8 +221,8 @@ test("workspace showSurface switches current-tab surface pane in place or splits
   workspace.start("s1");
   const conn = workspace.connection("s1");
 
-  conn.handle(surfaceMsg({ id: "walkthrough", title: "Loop.zig", version: 1, updated_ms: 1000 }));
-  conn.handle(surfaceMsg({ id: "diff-demo", title: "Diff", version: 1, updated_ms: 2000 }));
+  conn.handle(surfaceMsg({ id: "walkthrough", title: "Loop.zig", version: 1, updated_ms: 1000, open: true }));
+  conn.handle(surfaceMsg({ id: "diff-demo", title: "Diff", version: 1, updated_ms: 2000, open: true }));
   assert.equal(workspace.panesOf().length, 2);
   const surfPane = workspace.panesOf().find((pane) => pane.surface != null)!;
   assert.equal(surfPane.surface, "diff-demo");
@@ -231,7 +245,7 @@ test("surface_removed removes surface, closes panes, and returns last pane to ro
   const agentPane = workspace.focused!;
   const conn = workspace.connection("s1");
 
-  conn.handle(surfaceMsg({ id: "dash", title: "Dashboard", version: 1 }));
+  conn.handle(surfaceMsg({ id: "dash", title: "Dashboard", version: 1, open: true }));
   assert.equal(conn.surfaces.size, 1);
   assert.equal(workspace.panesOf().length, 2);
 
@@ -240,7 +254,7 @@ test("surface_removed removes surface, closes panes, and returns last pane to ro
   assert.equal(workspace.panesOf().length, 1);
   assert.equal(workspace.focused, agentPane);
 
-  conn.handle(surfaceMsg({ id: "solo", title: "Solo", version: 1 }));
+  conn.handle(surfaceMsg({ id: "solo", title: "Solo", version: 1, open: true }));
   const soloPane = workspace.panesOf().find((pane) => pane.surface === "solo")!;
   workspace.close(agentPane.id);
   assert.equal(workspace.panes.size, 1);

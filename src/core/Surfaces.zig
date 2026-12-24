@@ -49,6 +49,7 @@ pub const CommitInput = struct {
     actions: []const []const u8 = &.{},
     time: i64,
     persist: bool,
+    open: bool = false,
     reuse_body: bool = false,
     reuse_data: bool = false,
     journal_parts: []const Journal.Display.Part = &.{},
@@ -255,7 +256,9 @@ pub fn loadInitial(self: *Surfaces, initial: []const Initial) Allocator.Error!vo
     defer guard.unlock(self.io);
     const state = guard.value;
     for (initial) |item| {
-        const surf = try item.surface.dupe(self.gpa);
+        assert(!item.surface.open);
+        var surf = try item.surface.dupe(self.gpa);
+        surf.open = false;
         errdefer surf.deinit(self.gpa);
         const jparts = try Journal.dupeDisplayParts(self.gpa, item.journal_parts);
         errdefer Journal.freeDisplayParts(self.gpa, jparts);
@@ -325,7 +328,7 @@ fn commitSetLocked(self: *Surfaces, state: *State, input: CommitInput) CommitErr
     var new_entry = try buildEntry(self.gpa, input, version, jparts_src, dfile_src);
     errdefer new_entry.deinit(self.gpa);
 
-    const upd_change = try buildUpdateChange(self.gpa, new_entry, was_persisted);
+    const upd_change = try buildUpdateChange(self.gpa, new_entry, was_persisted, input.open);
     errdefer (Change{ .update = upd_change }).deinit(self.gpa);
 
     const victim_idx = state.findEvictionVictim(existing_idx, was_persisted, input.persist);
@@ -650,9 +653,11 @@ fn buildUpdateChange(
     gpa: Allocator,
     entry: Entry,
     was_persisted: bool,
+    open: bool,
 ) Allocator.Error!Change.Update {
-    const surf = try entry.surface.dupe(gpa);
+    var surf = try entry.surface.dupe(gpa);
     errdefer surf.deinit(gpa);
+    surf.open = open;
     const journal_op: Change.JournalOp = if (entry.persist) blk: {
         const jparts = try Journal.dupeDisplayParts(gpa, entry.journal_parts);
         errdefer Journal.freeDisplayParts(gpa, jparts);
@@ -829,4 +834,43 @@ test "surface views track clients, deduplicate updates, and prune on remove and 
     const recreated = (try store.viewsOf(testing.allocator, "nvim")).?;
     defer Runtime.SurfaceViewer.deinitSlice(testing.allocator, recreated);
     try testing.expectEqual(@as(usize, 0), recreated.len);
+}
+
+test "commitSet emits open hint only on live change and keeps stored surface open false" {
+    const testing = std.testing;
+    var store: Surfaces = .init(testing.allocator, testing.io);
+    defer store.deinit();
+
+    try store.commitSet(.{ .id = "quiet", .title = "Quiet", .time = 100, .persist = false });
+    try store.commitSet(.{ .id = "shown", .title = "Shown", .time = 200, .persist = true, .open = true });
+
+    var drained = store.drainPending();
+    defer {
+        for (drained.items) |ch| ch.deinit(testing.allocator);
+        drained.deinit(testing.allocator);
+    }
+    try testing.expectEqual(@as(usize, 2), drained.items.len);
+    try testing.expect(!drained.items[0].update.surface.open);
+    try testing.expect(drained.items[1].update.surface.open);
+
+    const stored = (try store.get(testing.allocator, "shown")).?;
+    defer stored.deinit(testing.allocator);
+    try testing.expect(!stored.open);
+
+    const listed = try store.list(testing.allocator);
+    defer {
+        for (listed) |item| item.deinit(testing.allocator);
+        testing.allocator.free(listed);
+    }
+    try testing.expectEqual(@as(usize, 2), listed.len);
+    try testing.expect(!listed[0].open);
+    try testing.expect(!listed[1].open);
+
+    const described = try store.describeAll(testing.allocator, &.{});
+    defer {
+        for (described) |item| item.deinit(testing.allocator);
+        testing.allocator.free(described);
+    }
+    try testing.expectEqual(@as(usize, 2), described.len);
+    try testing.expect(!described[1].open);
 }

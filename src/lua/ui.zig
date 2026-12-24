@@ -26,12 +26,43 @@ pub const DialogInput = struct {
     items_index: c_int,
 };
 
+/// Options parsed from the optional third argument of `jig.ui.surfaces.set`.
+pub const SurfaceOptions = struct {
+    persist: bool = false,
+    open: bool = false,
+};
+
+/// Parses the optional `opts` table of `jig.ui.surfaces.set(id, surface, opts?)`.
+pub fn parseSurfaceOptions(state: State, index: c_int, who: []const u8) SurfaceOptions {
+    const kind = c.lua_type(state, index);
+    if (kind == c.LUA_TNONE or kind == c.LUA_TNIL) return .{};
+    if (kind != c.LUA_TTABLE) lua.raise(state, "{s}: options must be a table", .{who});
+    const abs = c.lua_absindex(state, index);
+    var opts: SurfaceOptions = .{};
+    c.lua_pushnil(state);
+    while (c.lua_next(state, abs) != 0) {
+        if (c.lua_type(state, -2) != c.LUA_TSTRING) lua.raise(state, "{s}: option key must be a string", .{who});
+        const key = lua.string(state, -2) orelse lua.raise(state, "{s}: option key must be a string", .{who});
+        if (std.mem.eql(u8, key, "persist")) {
+            if (c.lua_type(state, -1) != c.LUA_TBOOLEAN) lua.raise(state, "{s}: persist must be a boolean", .{who});
+            opts.persist = c.lua_toboolean(state, -1) != 0;
+        } else if (std.mem.eql(u8, key, "open")) {
+            if (c.lua_type(state, -1) != c.LUA_TBOOLEAN) lua.raise(state, "{s}: open must be a boolean", .{who});
+            opts.open = c.lua_toboolean(state, -1) != 0;
+        } else {
+            lua.raise(state, "{s}: unknown option {s}", .{ who, key });
+        }
+        c.lua_settop(state, -2);
+    }
+    return opts;
+}
+
 /// Reads and validates a `jig.SurfaceSpec` table at `index` into `arena`.
 pub fn readSurfaceSpec(
     state: State,
     arena: Allocator,
     index: c_int,
-    persist: bool,
+    opts: SurfaceOptions,
 ) tools.Runtime.SurfaceSpec {
     const abs = c.lua_absindex(state, index);
     if (c.lua_type(state, abs) != c.LUA_TTABLE) {
@@ -82,7 +113,8 @@ pub fn readSurfaceSpec(
         .parts = parts,
         .data = data,
         .actions = actions,
-        .persist = persist,
+        .persist = opts.persist,
+        .open = opts.open,
     };
 }
 

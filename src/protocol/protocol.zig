@@ -149,6 +149,9 @@ pub const Surface = struct {
     version: u64 = 1,
     /// Unix milliseconds when this surface was last updated.
     updated_ms: i64 = 0,
+    /// Requests that attached UIs open or display this surface. One-shot hint on
+    /// live `surface_updated` notifications; stored surfaces keep `false`.
+    open: bool = false,
 
     pub fn dupe(self: Surface, gpa: std.mem.Allocator) std.mem.Allocator.Error!Surface {
         return owned.dupe(gpa, self);

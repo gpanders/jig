@@ -774,6 +774,7 @@ pub const Host = struct {
                     .data = s.data,
                     .actions = s.actions,
                     .persist = s.persist,
+                    .open = s.open,
                 });
             } else {
                 _ = try coreOf(ctx).removeSurface(id);
@@ -6648,11 +6649,11 @@ fn uiSurfacesSet(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const arena = host.jobArena();
     const id = lua_ui.checkSurfaceId(state, 1, "jig.ui.surfaces.set");
-    const persist = lua.parseVarOptions(state, 3, "jig.ui.surfaces.set");
+    const opts = lua_ui.parseSurfaceOptions(state, 3, "jig.ui.surfaces.set");
     const spec: ?tools.Runtime.SurfaceSpec = if (c.lua_isnoneornil(state, 2))
         null
     else
-        lua_ui.readSurfaceSpec(state, arena, 2, persist);
+        lua_ui.readSurfaceSpec(state, arena, 2, opts);
     const set = host.core.surfaces_set orelse lua.raise(state, "jig.ui.surfaces.set: unavailable", .{});
     set(host.core.ctx, id, spec) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
@@ -14321,6 +14322,7 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
                     .actions = given.actions,
                     .time = 1000,
                     .persist = given.persist,
+                    .open = given.open,
                 }) catch |err| switch (err) {
                     error.Retry => unreachable,
                     error.OutOfMemory => return error.OutOfMemory,
@@ -14357,7 +14359,7 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         \\assert(#s1.views == 0)
         \\assert(s1.data.cursor[2] == 2 and s1.actions[1] == "nvim.key")
         \\assert(s1.body[1].bundle["application/vnd.jig.segments+json"].text == "row1\naccent")
-        \\jig.ui.surfaces.set("notes", { body = "plain" }, { persist = true })
+        \\jig.ui.surfaces.set("notes", { body = "plain" }, { persist = true, open = true })
         \\local all = jig.ui.surfaces.list()
         \\assert(#all == 2 and all[1].id == "nvim" and all[2].id == "notes")
         \\jig.ui.surfaces.set("nvim", nil)
@@ -14439,11 +14441,26 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
             "jig.ui.surfaces.set: data exceeds the 5 MB limit",
         },
         .{ "jig.ui.surfaces.set('a', { body = 'x' }, { extra = true })", "jig.ui.surfaces.set: unknown option extra" },
+        .{
+            "jig.ui.surfaces.set('a', { body = 'x' }, { open = 'yes' })",
+            "jig.ui.surfaces.set: open must be a boolean",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = 'x' }, { persist = 1 })",
+            "jig.ui.surfaces.set: persist must be a boolean",
+        },
     };
     for (wrong) |case| {
         try t.load(case[0]);
         try testing.expectStringEndsWith(t.lastNotice(), case[1]);
     }
+    var drained = store.drainPending();
+    defer {
+        for (drained.items) |ch| ch.deinit(testing.allocator);
+        drained.deinit(testing.allocator);
+    }
+    try testing.expect(!drained.items[0].update.surface.open);
+    try testing.expect(drained.items[1].update.surface.open);
 }
 
 test "a surface_view hook gets surface id and active UI views" {

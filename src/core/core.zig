@@ -2611,6 +2611,7 @@ pub const Core = struct {
         data: []const u8 = "",
         actions: []const []const u8 = &.{},
         persist: bool = false,
+        open: bool = false,
     };
 
     /// Creates or replaces a session surface, writing artifact files only when `persist` is true
@@ -2626,6 +2627,7 @@ pub const Core = struct {
             .actions = spec.actions,
             .time = time,
             .persist = spec.persist,
+            .open = spec.open,
         };
         if (!spec.persist) return self.setSurfacePrebuilt(input);
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
@@ -26588,6 +26590,7 @@ test "display with surface broadcasts surface_updated, snapshots on attach, and 
                 updates += 1;
                 try testing.expectEqualStrings("walkthrough", ev.surface_updated.id);
                 try testing.expectEqual(@as(u64, updates), ev.surface_updated.version);
+                try testing.expect(ev.surface_updated.open);
                 if (updates == 1) {
                     const file = ev.surface_updated.parts[0].file.?;
                     try testing.expectStringEndsWith(file.path, "/demo.zig");
@@ -26623,6 +26626,7 @@ test "display with surface broadcasts surface_updated, snapshots on attach, and 
         const snap = attached.snapshot.surfaces[0];
         try testing.expectEqualStrings("walkthrough", snap.id);
         try testing.expectEqual(@as(u64, 2), snap.version);
+        try testing.expect(!snap.open);
         try testing.expectEqualStrings("Notes", snap.title);
         try testing.expectEqualStrings("# Updated", snap.parts[0].bundle.get(tools.content.mime_markdown).?.text);
     }
@@ -26661,6 +26665,7 @@ test "display with surface broadcasts surface_updated, snapshots on attach, and 
     const surf = attach2.snapshot.surfaces[0];
     try testing.expectEqualStrings("walkthrough", surf.id);
     try testing.expectEqual(@as(u64, 2), surf.version);
+    try testing.expect(!surf.open);
     try testing.expectEqualStrings("Notes", surf.title);
     try testing.expectEqualStrings("# Updated", surf.parts[0].bundle.get(tools.content.mime_markdown).?.text);
 }
@@ -26799,8 +26804,10 @@ test "jig.ui.surfaces.set with data and actions persists, negotiates json, and e
             try testing.expectEqual(@as(usize, 2), s.actions.len);
             try testing.expectEqualStrings("dash.refresh", s.actions[0]);
             if (seen == 1) {
+                try testing.expect(!s.open);
                 try testing.expectEqualStrings("{\"count\":1}", s.data.text);
             } else {
+                try testing.expect(!s.open);
                 try testing.expectEqualStrings("{\"count\":2,\"items\":[\"x\"]}", s.data.text);
             }
         }

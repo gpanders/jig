@@ -497,6 +497,7 @@ test "every message is one line and reads back as the same message" {
             .actions = &.{"refresh"},
             .version = 3,
             .updated_ms = 1_794_000_001_000,
+            .open = true,
         } },
         .{ .surface_removed = "walkthrough" },
         .{ .session_updated = .{ .cwd = "/work dir" } },

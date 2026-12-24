@@ -983,7 +983,7 @@ test("live HTML surface updates JSON data without iframe reload and enforces all
   ].join("");
 
   const luaSurface = (dataLua) =>
-    `lua jig.ui.surfaces.set("live-dash", { title = "Live Dash", body = { { bundle = { ["text/html"] = ${JSON.stringify(html)}, ["text/markdown"] = "# Live Dash", ["application/vnd.jig.segments+json"] = { text = "Live Dash", runs = jig.json.array() }, ["text/plain"] = "Live Dash" } } }, data = ${dataLua}, actions = { "surface_echo", "surface_secret_check" } }, { persist = true })`;
+    `lua jig.ui.surfaces.set("live-dash", { title = "Live Dash", body = { { bundle = { ["text/html"] = ${JSON.stringify(html)}, ["text/markdown"] = "# Live Dash", ["application/vnd.jig.segments+json"] = { text = "Live Dash", runs = jig.json.array() }, ["text/plain"] = "Live Dash" } } }, data = ${dataLua}, actions = { "surface_echo", "surface_secret_check" } }, { persist = true, open = true })`;
 
   await evaluate(`send(0, ${JSON.stringify(luaSurface('{ step = 1, label = "init" }'))})`);
   await until(`document.querySelector(".surface-view iframe.artifact-frame")`);
@@ -1053,7 +1053,7 @@ test("live HTML surface updates JSON data without iframe reload and enforces all
 test("surface pane reports viewport pixels and monospace cols/rows via surface_view", { skip }, async () => {
   await load();
   await evaluate(
-    `send(0, ${JSON.stringify('lua jig.ui.surfaces.set("grid-view", { title = "Grid", body = "line 1\\nline 2" })')})`,
+    `send(0, ${JSON.stringify('lua jig.ui.surfaces.set("grid-view", { title = "Grid", body = "line 1\\nline 2" }, { open = true })')})`,
   );
   await until(`document.querySelector(".surface-view .surface-code") && paneText(0).includes("done")`);
 
@@ -1223,7 +1223,7 @@ test("mobile header keeps title readable, surfaces menu in viewport, and pane he
 
 test("surfaces menu and pane header trash buttons confirm before deleting a surface and close its pane", { skip }, async () => {
   await load();
-  await evaluate(`send(0, ${JSON.stringify('lua jig.ui.surfaces.set("trash-a", { title = "Alpha Surface", body = "alpha" }, { persist = true }); jig.ui.surfaces.set("trash-b", { title = "Beta Surface", body = "beta" }, { persist = true })')})`);
+  await evaluate(`send(0, ${JSON.stringify('lua jig.ui.surfaces.set("trash-a", { title = "Alpha Surface", body = "alpha" }, { persist = true, open = true }); jig.ui.surfaces.set("trash-b", { title = "Beta Surface", body = "beta" }, { persist = true, open = true })')})`);
   await until(`document.querySelector("header .surface-pill")?.textContent?.includes("(2)")`);
   await until(`document.querySelector(".surface-view")`);
 
