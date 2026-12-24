@@ -37,7 +37,7 @@
   {@const icon = (mode === "compact" || mode === "both") && !!resolveIcon(job.icon, app.options.icons)}
   {@const name = toolLabel(mode, job.tool, icon)}
   <div class="job">
-    {#if showMark}<StatusMark state="background" elapsed={clock.now - job.started_ms} />{/if}
+    {#if showMark}<StatusMark state="background" />{/if}
     <span class="muted job-id" style:min-width={showMark ? undefined : `${maxIdWidth}ch`}>#{short(job.id)}</span>
     {#if icon || name}
       <span class="job-tool" title={job.tool}>{#if icon}<Icon name={job.icon} class="tool-icon" />{/if}{#if name}<span class="bold">{name}</span>{/if}</span>

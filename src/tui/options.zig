@@ -610,10 +610,10 @@ pub const Marks = struct {
     aside: Mark = .{ .span = .{ .text = "\u{25c6}" } },
     /// A tool call waiting to start or streaming arguments. Defaults to a hollow ring.
     pending: Mark = .{ .span = .{ .text = "\u{25cb}" } },
-    /// A tool call that runs. Defaults to a ring that fills.
-    running: Mark = .{ .span = .{ .text = "\u{25d4}" }, .animation = .{ .rotate = 12_000 } },
-    /// A running background job in the transcript or jobs strip. Defaults to a muted ring that fills.
-    background: Mark = .{ .span = .{ .text = "\u{25d4}" }, .animation = .{ .rotate = 12_000 } },
+    /// A tool call that runs. Defaults to a ring that fills and empties.
+    running: Mark = .{ .span = .{ .text = "\u{25d4}" }, .animation = .{ .rotate = 2000 } },
+    /// A running background job in the transcript or jobs strip. Defaults to a muted ring that fills and empties.
+    background: Mark = .{ .span = .{ .text = "\u{25d4}" }, .animation = .{ .rotate = 2000 } },
     done: Mark = .{ .span = .{ .text = "\u{2713}" } },
     failed: Mark = .{ .span = .{ .text = "\u{2717}" } },
     /// Focus indicator shown next to the focused transcript row.
@@ -1424,7 +1424,7 @@ test "mark parses string or span while omitted options keep defaults" {
     try testing.expectEqual(themes.default.roles.get(.muted), Look.default.pending.style);
     for ([_]AnimMark{ Look.default.background, Look.default.running }) |mark| {
         try testing.expectEqualStrings("\u{25d4}", mark.text);
-        try testing.expectEqual(ui_spinner.Animation{ .rotate = 12_000 }, mark.animation);
+        try testing.expectEqual(ui_spinner.Animation{ .rotate = 2000 }, mark.animation);
     }
     try testing.expectEqual(themes.default.running, Look.default.running.style);
     try testing.expectEqual(themes.default.roles.get(.muted), Look.default.background.style);
@@ -1485,7 +1485,7 @@ test "the interval of a spinner reads back as the milliseconds it was written fr
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
     const back = try read(arena, written, &problem);
     try testing.expectEqual(ui_spinner.Animation{ .frames = 1001 }, back.marks.running.animation);
-    try testing.expectEqual(ui_spinner.Animation{ .rotate = 12_000 }, back.marks.background.animation);
+    try testing.expectEqual(ui_spinner.Animation{ .rotate = 2000 }, back.marks.background.animation);
 }
 
 test "an option of the wrong kind or a mark that is not one cell wide names the option" {

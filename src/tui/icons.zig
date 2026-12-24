@@ -787,8 +787,11 @@ pub const Icons = struct {
         }
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
-        const gaps: [ring_steps]u32 = @splat(gap_ms);
-        const animated = try self.animation(&gaps, null, px_w, px_h);
+        const frames = rotateFrameNames(name);
+        var gap_buf: [ring_anim_frame_count]u32 = undefined;
+        const gaps = gap_buf[0..frames.len];
+        @memset(gaps, gap_ms);
+        const animated = try self.animation(gaps, null, px_w, px_h);
         try self.appendEntry(.{
             .id = animated.id,
             .playback = animated.playback,
@@ -1176,24 +1179,27 @@ pub fn rotateIconName(text: []const u8) ?[]const u8 {
     return null;
 }
 
-fn rotateFrameNames(name: []const u8) *const [ring_steps][]const u8 {
-    comptime std.debug.assert(dot_dashed_frame_count == ring_steps);
-    if (std.mem.eql(u8, name, "ring")) return ring_names[1..];
+fn rotateFrameNames(name: []const u8) []const []const u8 {
+    if (std.mem.eql(u8, name, "ring")) return &ring_anim_frame_names;
     std.debug.assert(std.mem.eql(u8, name, "dot-dashed"));
     return &dot_dashed_frame_names;
 }
 
 /// Frame delay in milliseconds for one step of the `rotateIconName` icon `name`
-/// whose full turn takes `period_ms`.
+/// whose full cycle takes `period_ms`.
 pub fn rotateGapMs(name: []const u8, period_ms: u16) u16 {
-    const steps: u32 = if (std.mem.eql(u8, name, "ring")) ring_steps else dot_dashed_dashes * dot_dashed_frame_count;
+    const steps: u32 = if (std.mem.eql(u8, name, "ring"))
+        ring_anim_frame_count
+    else
+        dot_dashed_dashes * dot_dashed_frame_count;
     return @intCast(@max(16, @divFloor(@as(u32, period_ms) + steps / 2, steps)));
 }
 
 fn rotateFrameName(name: []const u8, gap_ms: u16, now_ms: i64) []const u8 {
+    const frames = rotateFrameNames(name);
     const step: i64 = @max(gap_ms, 1);
-    const index: usize = @intCast(@mod(@divFloor(now_ms, step), @as(i64, ring_steps)));
-    return rotateFrameNames(name)[index];
+    const index: usize = @intCast(@mod(@divFloor(now_ms, step), @as(i64, @intCast(frames.len))));
+    return frames[index];
 }
 
 /// Number of frames in a native kitty pulse animation cycle.
@@ -1426,6 +1432,64 @@ const ring_svgs: [ring_steps + 1][]const u8 = blk: {
     break :blk svgs;
 };
 
+/// Number of half-cycle steps in the animated filling/emptying ring.
+pub const ring_anim_half_steps: usize = 24;
+
+/// Total frames in one fill-and-drain cycle of the animated ring.
+pub const ring_anim_frame_count: usize = ring_anim_half_steps * 2;
+
+const ring_anim_frame_names: [ring_anim_frame_count][]const u8 = blk: {
+    var names: [ring_anim_frame_count][]const u8 = undefined;
+    for (0..ring_anim_frame_count) |i| {
+        names[i] = std.fmt.comptimePrint("ring-anim-{d}", .{i});
+    }
+    break :blk names;
+};
+
+const ring_anim_svgs: [ring_anim_frame_count][]const u8 = blk: {
+    @setEvalBranchQuota(120_000);
+    var svgs: [ring_anim_frame_count][]const u8 = undefined;
+    svgs[0] = "<svg viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.6\">" ++
+        "<circle cx=\"10\" cy=\"10\" r=\"7\" stroke-opacity=\"0.28\"/></svg>";
+    const cx: f64 = 10.0;
+    const cy: f64 = 10.0;
+    const r: f64 = 7.0;
+    const steps: f64 = @floatFromInt(ring_anim_half_steps);
+    for (1..ring_anim_half_steps) |i| {
+        const t = @as(f64, @floatFromInt(i)) / steps;
+        const frac = 0.5 * (1.0 - @cos(std.math.pi * t));
+        const angle = -std.math.pi / 2.0 + std.math.tau * frac;
+        const ex = cx + r * @cos(angle);
+        const ey = cy + r * @sin(angle);
+        const large: u8 = if (frac > 0.5) 1 else 0;
+        svgs[i] = std.fmt.comptimePrint(
+            "<svg viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" " ++
+                "stroke-width=\"2.6\" stroke-linecap=\"round\">" ++
+                "<circle cx=\"10\" cy=\"10\" r=\"7\" stroke-opacity=\"0.28\"/>" ++
+                "<path d=\"M10 3A7 7 0 {d} 1 {d:.3} {d:.3}\"/></svg>",
+            .{ large, ex, ey },
+        );
+    }
+    svgs[ring_anim_half_steps] = "<svg viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" " ++
+        "stroke-width=\"2.6\"><circle cx=\"10\" cy=\"10\" r=\"7\"/></svg>";
+    for (1..ring_anim_half_steps) |i| {
+        const t = @as(f64, @floatFromInt(i)) / steps;
+        const frac = 0.5 * (1.0 - @cos(std.math.pi * t));
+        const angle = -std.math.pi / 2.0 + std.math.tau * frac;
+        const sx = cx + r * @cos(angle);
+        const sy = cy + r * @sin(angle);
+        const large: u8 = if (frac < 0.5) 1 else 0;
+        svgs[ring_anim_half_steps + i] = std.fmt.comptimePrint(
+            "<svg viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" " ++
+                "stroke-width=\"2.6\" stroke-linecap=\"round\">" ++
+                "<circle cx=\"10\" cy=\"10\" r=\"7\" stroke-opacity=\"0.28\"/>" ++
+                "<path d=\"M{d:.3} {d:.3}A7 7 0 {d} 1 10 3\"/></svg>",
+            .{ sx, sy, large },
+        );
+    }
+    break :blk svgs;
+};
+
 /// Returns the built-in monochrome SVG source for `name`, or `null` when unknown.
 pub fn builtinSource(name: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, name, "spinner-compact-")) {
@@ -1436,6 +1500,11 @@ pub fn builtinSource(name: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, name, "spinner-")) {
         const idx = std.fmt.parseInt(usize, name["spinner-".len..], 10) catch return null;
         if (idx < spinner_frame_count) return spinner_frame_svgs[idx];
+        return null;
+    }
+    if (std.mem.startsWith(u8, name, "ring-anim-")) {
+        const idx = std.fmt.parseInt(usize, name["ring-anim-".len..], 10) catch return null;
+        if (idx < ring_anim_frame_count) return ring_anim_svgs[idx];
         return null;
     }
     if (std.mem.startsWith(u8, name, "ring-")) {
@@ -1465,6 +1534,7 @@ fn iconFit(name: []const u8, bleed: bool) svg.Fit {
         std.mem.eql(u8, name, "dot-ring") or
         std.mem.eql(u8, name, "dot-dashed") or
         std.mem.eql(u8, name, "ring") or
+        std.mem.startsWith(u8, name, "ring-anim-") or
         std.mem.startsWith(u8, name, "dot-dashed-"))
     {
         return .contain;
@@ -1993,7 +2063,7 @@ test "resolveRotate caches a native rotating dashed ring and cycles static frame
     try testing.expect(std.mem.find(u8, out.written(), "z=33") != null);
 }
 
-test "the terminal animates a ring that fills once in each period" {
+test "the terminal animates a ring that fills and empties once in each period" {
     var fixture: images.TestTerminal = undefined;
     try fixture.init(testing.io);
     defer fixture.deinit();
@@ -2006,18 +2076,18 @@ test "the terminal animates a ring that fills once in each period" {
     const color: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
 
     const name = rotateIconName("\u{25d4}").?;
-    const first = (try cache.resolveRotate(name, 12_000, 0, color, &palette, cell)).?;
-    const later = (try cache.resolveRotate(name, 12_000, 5000, color, &palette, cell)).?;
+    const first = (try cache.resolveRotate(name, 2000, 0, color, &palette, cell)).?;
+    const later = (try cache.resolveRotate(name, 2000, 1000, color, &palette, cell)).?;
     try testing.expectEqual(first.id, later.id);
-    const dashed = (try cache.resolveRotate("dot-dashed", 12_000, 0, color, &palette, cell)).?;
+    const dashed = (try cache.resolveRotate("dot-dashed", 2000, 0, color, &palette, cell)).?;
     try testing.expect(dashed.id != first.id);
 
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     const cells = [_]u32{first.id};
     try cache.send(&fixture.vx, &out.writer, try fixture.show(&cells));
-    try testing.expectEqual(ring_steps - 1, std.mem.count(u8, out.written(), "a=f,"));
-    try testing.expect(std.mem.find(u8, out.written(), "z=1000") != null);
+    try testing.expectEqual(ring_anim_frame_count - 1, std.mem.count(u8, out.written(), "a=f,"));
+    try testing.expect(std.mem.find(u8, out.written(), "z=42") != null);
 }
 
 test "resolveTransition uploads a one-shot variable-gap animation and replays on new trigger" {

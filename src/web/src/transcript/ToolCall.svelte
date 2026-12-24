@@ -108,7 +108,7 @@
       aria-expanded={tool.open}
       onclick={() => (tool.open = !tool.open)}
     >
-      <StatusMark state={markState} elapsed={elapsedMs ?? 0} />
+      <StatusMark state={markState} />
       {#if icon}<Icon name={tool.call.icon} class="tool-icon" />{/if}
       {#if name}<span class="name">{name}</span>{/if}
       {#if tool.call.summary.text}<span class="call"><Block block={tool.call.summary} /></span>{/if}

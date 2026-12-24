@@ -110,7 +110,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `marks.assistant` | `" "` | Gutter mark for assistant replies. |
 | `marks.aside` | `◆` | Gutter mark for posted asides. |
 | `marks.pending` | `○` | Gutter mark for pending or argument-streaming tool calls. |
-| `marks.running` | `◔`, filling | Gutter mark for running tool calls. The ring fills once in 12 seconds. |
+| `marks.running` | `◔`, filling | Gutter mark for running tool calls. The ring fills and empties once in 2 seconds. |
 | `marks.background` | `◔`, filling | Mark for running background jobs in the transcript and jobs strip. It uses the `muted` role. |
 | `marks.done`, `marks.failed` | `✓`, `✗` | Gutter mark for completed or failed tool calls. |
 | `marks.focus` | `▎` | Indicator mark for the focused transcript item. |
