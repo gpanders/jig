@@ -6,7 +6,7 @@ import { Pane } from "../src/pane.svelte.ts";
 import type { AgentSnapshot } from "$protocol";
 import type { SessionEntry } from "$proxy";
 import { ATTACH_ID, Rpc } from "../src/rpc.ts";
-import { groupProgramState, reconcileStatusUnread, sessionProject } from "../src/sidebar/store.svelte.ts";
+import { applyStatus, groupProgramState, markSeen, reconcileStatusUnread, sessionProject, sidebar } from "../src/sidebar/store.svelte.ts";
 import { app, readOptions, shortPath } from "../src/state.svelte.ts";
 import { showToast, toast } from "../src/toast.svelte.ts";
 
@@ -594,4 +594,22 @@ test("groupProgramState and reconcileStatusUnread track unread replies without s
     () => false,
   );
   assert.deepEqual([...unread], []);
+});
+
+test("a run that finishes in view stays read when its status arrives later", (t) => {
+  Object.assign(globalThis, { document: { hidden: false } });
+  t.after(() => Reflect.deleteProperty(globalThis, "document"));
+  const working = { s9: { state: "working" as const, activity: "Run" } };
+  const idle = { s9: { state: "idle" as const, activity: null } };
+
+  applyStatus(working);
+  markSeen("s9");
+  applyStatus(idle);
+  assert.equal(sidebar.unread.has("s9"), false);
+
+  applyStatus(working);
+  applyStatus(idle);
+  assert.equal(sidebar.unread.has("s9"), true);
+  applyStatus({});
+  sidebar.unread.clear();
 });

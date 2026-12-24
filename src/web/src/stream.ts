@@ -5,7 +5,7 @@ import type { Attached, Requests } from "$protocol";
 import { ATTACH_ID, Rpc } from "./rpc.ts";
 import type { Notification, Response, RpcError } from "./rpc.ts";
 import { followHistory, listShown, showInUrl, showList, startScreens } from "./screens.ts";
-import { applyStatus, listSessions, markRead, markUnread, setStatusStreamed, sidebar, unloadSessionApi } from "./sidebar/store.svelte.ts";
+import { applyStatus, listSessions, markRead, markSeen, markUnread, setStatusStreamed, sidebar, unloadSessionApi } from "./sidebar/store.svelte.ts";
 import { app, defaults, small, token } from "./state.svelte.ts";
 import { showToast } from "./toast.svelte.ts";
 import { REPLAY_PAGE } from "./transcript/model.svelte.ts";
@@ -49,6 +49,7 @@ export const workspace = new Workspace({
     const isRoot = agent === sessionOf(agent);
     if (!isRoot && !workspace.hasOpenAgent(agent)) return;
     if (document.hidden || listShown() || !workspace.visibleAgents().has(agent)) markUnread(agent);
+    else markSeen(agent);
   },
 }, matchMedia("(display-mode: standalone)").matches ? localStorage : null);
 

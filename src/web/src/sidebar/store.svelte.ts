@@ -99,6 +99,13 @@ export function markRead(id: string) {
   if (id) sidebar.unread.delete(id);
 }
 
+const seen = new Set<string>();
+
+/** Keeps a session read when the status of its finished run arrives. */
+export function markSeen(id: string) {
+  if (id) seen.add(id);
+}
+
 export function clearSessionUnread(sessionId: string) {
   if (!sessionId) return;
   const prefix = `${sessionId}/`;
@@ -290,8 +297,12 @@ export function applyStatus(next: Record<string, LiveStatus>) {
     prev,
     next,
     sidebar.unread,
-    (id) => !document.hidden && (actions?.isVisible?.(id) ?? id === sidebar.current),
+    (id) => seen.has(id) || (!document.hidden && (actions?.isVisible?.(id) ?? id === sidebar.current)),
   );
+  for (const id of seen) {
+    if (prev[id]?.state !== "working" || next[id]?.state !== "working") seen.delete(id);
+  }
+
   sidebar.live = next;
   if (sidebar.open && sidebar.list.some((entry) => !entry.live !== !(entry.id in next))) listSessions();
 }
