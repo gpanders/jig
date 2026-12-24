@@ -1,7 +1,8 @@
 <script lang="ts">
   import { usePane } from "../context.ts";
   import type { Level } from "$protocol";
-  import { app, levels, shortPath } from "../state.svelte.ts";
+  import { fitPath, shortPath } from "../path.ts";
+  import { app, levels } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
   import { contextMeter } from "../usage.ts";
   import Picker from "./Picker.svelte";
@@ -16,8 +17,18 @@
   let prompt = $state<HTMLTextAreaElement>();
   let composer = $state<HTMLElement>();
   let files = $state<HTMLInputElement>();
+  let cwdEl = $state<HTMLElement>();
+  let cwdWidth = $state(0);
   let dropping = $state(false);
   let shiftHeld = $state(false);
+
+  let measureCtx: CanvasRenderingContext2D | null = null;
+  function textWidth(text: string, font: string): number {
+    measureCtx ??= document.createElement("canvas").getContext("2d");
+    if (!measureCtx) return 0;
+    measureCtx.font = font;
+    return measureCtx.measureText(text).width;
+  }
 
   // An on-screen keyboard has no Shift+Enter, so Enter adds a line and the button sends.
   const touch = matchMedia("(pointer: coarse)");
@@ -27,7 +38,32 @@
   const placeholder = "Message jig";
 
   const cwd = $derived(connection.agents.get(pane.agent)?.cwd || connection.session?.cwd || "");
-  const displayCwd = $derived(cwd ? shortPath(cwd) : "");
+  const displayCwd = $derived.by(() => {
+    if (!cwd) return "";
+    void app.look.font;
+    void app.look.theme;
+    const el = cwdEl;
+    const width = cwdWidth;
+    if (!el || width <= 0) return shortPath(cwd);
+    const style = getComputedStyle(el);
+    const font = style.font || `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    return fitPath(cwd, width, (candidate) => textWidth(candidate, font));
+  });
+
+  $effect(() => {
+    const el = cwdEl;
+    if (!el) {
+      cwdWidth = 0;
+      return;
+    }
+    cwdWidth = el.clientWidth;
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      cwdWidth = entries[0]?.contentRect.width ?? el.clientWidth;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  });
 
   const cost = $derived.by(() => {
     if (!feed.usage) return "";
@@ -168,7 +204,7 @@
 </div>
 <div class="meta">
   {#if cwd}
-    <span class="cwd" title={cwd}>{displayCwd}</span>
+    <span class="cwd" bind:this={cwdEl} title={cwd}>{displayCwd}</span>
   {/if}
   <div class="meta-right">
     {#if connection.known(pane.agent)}

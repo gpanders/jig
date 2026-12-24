@@ -134,7 +134,4 @@ export function startsOpen() {
   return app.look.sidebar && !narrow.matches;
 }
 
-/** Replaces a leading `/Users/<name>` or `/home/<name>` segment with `~`. */
-export function shortPath(path: string): string {
-  return path.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
-}
+export { shortPath } from "./path.ts";

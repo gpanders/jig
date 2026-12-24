@@ -1147,6 +1147,19 @@ test("mobile header keeps title readable, surfaces menu in viewport, and pane he
     })()`);
     assert.ok(titleRect.width >= 180, `expected readable mobile title width >= 180px, got ${titleRect.width}`);
 
+    await until(`document.querySelector("footer .cwd")`);
+    const mobileCwd = await evaluate(`(() => {
+      const el = document.querySelector("footer .cwd");
+      return {
+        text: el.textContent,
+        title: el.getAttribute("title"),
+        overflows: el.scrollWidth > el.clientWidth + 1,
+      };
+    })()`);
+    const base = mobileCwd.title.replace(/\/+$/, "").split("/").pop();
+    assert.ok(mobileCwd.text.endsWith(base), `expected compressed mobile cwd to end with ${base}, got ${mobileCwd.text}`);
+    assert.ok(!mobileCwd.overflows, `expected compressed mobile cwd not to overflow, got ${JSON.stringify(mobileCwd)}`);
+
     await evaluate(`document.querySelector("header .surface-pill").click()`);
     await until(`document.querySelector("header .surface-menu")`);
     const menuRect = await evaluate(`(() => {
