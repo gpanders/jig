@@ -182,9 +182,9 @@ const Clients = struct {
     /// The UIs whose ui_attach hooks run.
     pending: std.ArrayList(PendingAttach) = .empty,
     attach_seq: u32 = 0,
-    /// The notices that came while no UI was attached, for the next one.
+    /// The notices that no attached UI got, oldest first, for the next one.
     unseen: std.ArrayList(Notice) = .empty,
-    /// Prompts that an interrupt returned while no UI was attached, for the next one.
+    /// Returned prompts that no attached UI got, for the next one.
     returned: ?ReturnedPrompts = null,
     /// Borrowed from `Loop.custom_actions`, used to filter `.actions` per UI.
     custom_actions: []const actions.Scoped = &.{},
@@ -425,7 +425,7 @@ const Clients = struct {
 
     /// Whether `ui` is attached or attaches now.
     fn isAttached(self: *const Clients, ui: Peer) bool {
-        return self.uiIndex(ui.serial) != null or self.isPending(ui);
+        return self.isUi(ui.serial);
     }
 
     /// Whether `ui` is a UI whose attach is in progress.
@@ -491,8 +491,8 @@ const Clients = struct {
 
     /// Sends a message of the agent `agent`. Its transcript goes to the
     /// subscriptions to it, and any other message once to each subscribed
-    /// connection. Without a subscriber, keeps recent notices and returned
-    /// prompts for the next one and drops other messages.
+    /// connection. Keeps recent notices and returned prompts that no attached
+    /// UI gets for the next one.
     fn send(self: *Clients, gpa: Allocator, agent: []const u8, message: protocol.Message) void {
         if (self.only) |peer| {
             return self.sendOnly(gpa, peer, if (forAgent(message)) self.only_agent else null, message);
@@ -537,7 +537,7 @@ const Clients = struct {
                 .prompts_returned = .{ .count = count, .text = text, .images = images },
             });
         };
-        if (self.only != null or !self.hasPeer(agent, serial)) {
+        if (self.only != null or !self.hasPeer(agent, serial) or !self.isUi(serial)) {
             return self.sendToAgent(gpa, agent, .{
                 .prompts_returned = .{ .count = count, .text = text, .images = images },
             });
@@ -579,12 +579,44 @@ const Clients = struct {
     }
 
     fn sendOrKeep(self: *Clients, gpa: Allocator, audience: Audience, message: protocol.Message) void {
-        if (self.sendAll(gpa, audience, message)) return;
+        const keeps = (message == .notice or message == .prompts_returned) and !self.reachesUi(audience);
+        if (!keeps) {
+            if (!self.sendAll(gpa, audience, message)) message.deinit(gpa);
+            return;
+        }
+        if (wire.own(protocol.Message, gpa, message)) |copy| {
+            if (!self.sendAll(gpa, audience, copy)) copy.deinit(gpa);
+        } else |_| for (self.subscriptions.items, 0..) |subscription, index| {
+            if (self.inAudience(audience, subscription, index)) subscription.peer.lose(message);
+        }
         switch (message) {
             .notice => |notice| self.keepUnseen(gpa, notice),
             .prompts_returned => |ret| self.keepReturned(gpa, .{ .text = ret.text, .images = ret.images }),
-            else => message.deinit(gpa),
+            else => unreachable,
         }
+    }
+
+    /// Whether the connection `serial` is an attached UI, or attaches now.
+    fn isUi(self: *const Clients, serial: u32) bool {
+        return self.uiIndex(serial) != null or self.pendingIndex(serial) != null;
+    }
+
+    fn reachesUi(self: *const Clients, audience: Audience) bool {
+        for (self.subscriptions.items, 0..) |subscription, index| {
+            if (self.isUi(subscription.peer.serial) and self.inAudience(audience, subscription, index)) return true;
+        }
+        return false;
+    }
+
+    /// Whether the subscription at `index` is the one through which its
+    /// connection gets a message to `audience`.
+    fn inAudience(self: *const Clients, audience: Audience, subscription: Subscription, index: usize) bool {
+        return switch (audience) {
+            .transcript => |agent| std.mem.eql(u8, subscription.agent, agent),
+            .session => !self.subscribedBefore(subscription.peer.serial, index),
+            .agents => |list| listed(list, subscription.agent) and
+                !self.listedBefore(subscription.peer.serial, index, list),
+        };
     }
 
     /// Sends `message` to each client of `audience` once. Returns false,
@@ -598,13 +630,8 @@ const Clients = struct {
             self.subscriptions.lockPointers();
             defer self.subscriptions.unlockPointers();
             for (self.subscriptions.items, 0..) |subscription, index| {
-                const wanted = switch (audience) {
-                    .transcript => |agent| std.mem.eql(u8, subscription.agent, agent) and
-                        self.receives(subscription, message),
-                    .session => !self.subscribedBefore(subscription.peer.serial, index),
-                    .agents => |list| listed(list, subscription.agent) and
-                        !self.listedBefore(subscription.peer.serial, index, list),
-                };
+                const wanted = self.inAudience(audience, subscription, index) and
+                    (audience != .transcript or self.receives(subscription, message));
                 const agent = if (audience == .transcript) subscription.agent else null;
                 if (wanted) self.sendBefore(gpa, &last, .{ .peer = subscription.peer, .agent = agent }, message);
             }
@@ -867,7 +894,7 @@ const Clients = struct {
         };
     }
 
-    /// Keeps returned prompts, which it owns, for the next subscriber.
+    /// Keeps returned prompts, which it owns, for the next UI.
     fn keepReturned(self: *Clients, gpa: Allocator, next: ReturnedPrompts) void {
         const old = self.returned orelse {
             self.returned = next;
@@ -905,12 +932,13 @@ const Clients = struct {
         self.returned = .{ .text = joined_text, .images = combined_images };
     }
 
-    /// Keeps a notice, which it owns, for the next subscriber, or frees it.
+    /// Keeps a notice, which it owns, for the next UI, in place of the
+    /// oldest one when it keeps `max_unseen`.
     fn keepUnseen(self: *Clients, gpa: Allocator, notice: Notice) void {
-        if (self.unseen.items.len < max_unseen) {
-            if (self.unseen.append(gpa, notice)) return else |_| {}
+        if (self.unseen.items.len == max_unseen) {
+            (protocol.Message{ .notice = self.unseen.orderedRemove(0) }).deinit(gpa);
         }
-        (protocol.Message{ .notice = notice }).deinit(gpa);
+        self.unseen.append(gpa, notice) catch (protocol.Message{ .notice = notice }).deinit(gpa);
     }
 };
 
@@ -4972,8 +5000,15 @@ fn greet(self: *Loop, ui: Peer) void {
 /// Sends queued notices and returned prompts matching `peer`'s subscriptions.
 fn sendEvents(self: *Loop, peer: Peer) void {
     if (self.clients.returned) |ret| {
-        self.clients.returned = null;
-        self.send(.{ .prompts_returned = .{ .count = 0, .text = ret.text, .images = ret.images } });
+        const returned: @FieldType(protocol.Message, "prompts_returned") = .{
+            .count = 0,
+            .text = ret.text,
+            .images = ret.images,
+        };
+        if (self.clients.isAttached(peer)) {
+            self.clients.returned = null;
+            self.send(.{ .prompts_returned = returned });
+        } else self.sendCopy(self.rootAgent(), .prompts_returned, returned);
     }
     for (self.core.problems) |problem| {
         var notice = Notice.initPlain(self.core.gpa, problem.kind, problem.text) catch {
@@ -4986,8 +5021,11 @@ fn sendEvents(self: *Loop, peer: Peer) void {
     self.sendUnseenTo(peer, null);
 }
 
+/// Sends `peer` the kept notices about `agent`, or about the session and
+/// its subscribed agents when `agent` is null. Removes them if `peer` is a UI.
 fn sendUnseenTo(self: *Loop, peer: Peer, agent: ?[]const u8) void {
     const gpa = self.core.gpa;
+    const clears = self.clients.isAttached(peer);
     var unseen = self.clients.unseen;
     self.clients.unseen = .empty;
     defer unseen.deinit(gpa);
@@ -4998,11 +5036,12 @@ fn sendUnseenTo(self: *Loop, peer: Peer, agent: ?[]const u8) void {
             Clients.listed(notice.agents, id)
         else
             self.clients.peerSubscribesAny(peer.serial, notice.agents);
-        if (matches) {
+        if (matches and clears) {
             self.send(.{ .notice = notice });
-        } else {
-            self.clients.keepUnseen(gpa, notice);
+            continue;
         }
+        if (matches) self.sendCopy(self.rootAgent(), .notice, notice);
+        self.clients.keepUnseen(gpa, notice);
     }
 }
 

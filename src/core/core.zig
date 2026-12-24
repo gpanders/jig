@@ -8091,7 +8091,7 @@ test "each client that subscribes gets the current problems" {
     }
 }
 
-test "only the first client that subscribes gets the startup events" {
+test "only the first UI that subscribes gets the startup events" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -8113,11 +8113,14 @@ test "only the first client that subscribes gets the startup events" {
             const link = try core.connect(log.deliveries(), null);
             defer link.close();
             const root = try testing.allocator.dupe(u8, core.id);
-            try testing.expect(link.requests().send(.{ .id = round * 2, .method = .{ .subscribe = .{
+            try testing.expect(link.requests().send(.{ .id = round * 3, .method = .{ .attach = .{
+                .version = protocol.version,
+            } } }));
+            try testing.expect(link.requests().send(.{ .id = round * 3 + 1, .method = .{ .subscribe = .{
                 .agent = root,
             } } }));
-            try testing.expect(link.requests().send(.{ .id = round * 2 + 1, .method = .detach }));
-            try log.waitFor(.response, 2);
+            try testing.expect(link.requests().send(.{ .id = round * 3 + 2, .method = .detach }));
+            try log.waitFor(.response, 3);
             try testing.expectEqual(1 - count, log.count(.notice));
         }
     }
@@ -23662,7 +23665,7 @@ test "stop ends a child agent that waits for a pending model along with its idle
     }
 }
 
-test "subscribing after a detached interrupt delivers the notice once and returns queued prompts" {
+test "a UI that attaches after an interrupt gets the queued prompts, even if another client got them" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23682,6 +23685,12 @@ test "subscribing after a detached interrupt delivers the notice once and return
         try harness.log.waitFor(.response, 3);
         try harness.interrupt();
         try harness.waitIdle(harness.core.id);
+
+        var watcher: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer watcher.deinit();
+        try harness.subscribeFrom(watcher.deliveries());
+        try watcher.waitFor(.replay_ended, 1);
+        try testing.expectEqual(1, watcher.count(.prompts_returned));
 
         try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
@@ -23887,6 +23896,48 @@ test "notices that come while no client subscribes reach the next subscriber wit
         };
         try testing.expectEqualStrings("the catalog could not be fetched", texts.items[0]);
         try testing.expectEqualStrings("the model fake/late is not known any more; using fake/a", texts.items[1]);
+    }
+}
+
+test "each client gets the held notices until a UI gets them, and the oldest is dropped when they are full" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var harness: Harness = undefined;
+        try harness.init(io, &.{});
+        defer harness.deinit();
+        try harness.send(.detach);
+        try harness.log.waitFor(.response, 1);
+
+        const max_held = 16;
+        for (0..max_held + 1) |index| {
+            var buffer: [8]u8 = undefined;
+            harness.core.sendNotice(.info, try std.mem.print(&buffer, "{d}", .{index}));
+        }
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .status = .{} }));
+
+        var watchers: [2]EventLog = @splat(.{ .io = io, .skip = protocol_testing.isState });
+        defer for (&watchers) |*watcher| watcher.deinit();
+        for (&watchers) |*watcher| {
+            try harness.subscribeFrom(watcher.deliveries());
+            try watcher.waitFor(.replay_ended, 1);
+            try testing.expectEqual(max_held, watcher.count(.notice));
+            try testing.expectEqualStrings("1", firstNotice(watcher).?);
+        }
+
+        harness.core.sendNotice(.info, "live");
+        for (&watchers) |*watcher| try watcher.waitFor(.notice, max_held + 1);
+
+        var uis: [2]EventLog = @splat(.{ .io = io, .skip = protocol_testing.isState });
+        defer for (&uis) |*ui| ui.deinit();
+        for (&uis, [_]usize{ max_held, 0 }) |*ui, count| {
+            try harness.sendFrom(ui.deliveries(), .{ .attach = .{ .version = protocol.version } });
+            try harness.subscribeFrom(ui.deliveries());
+            try ui.waitFor(.replay_ended, 1);
+            try testing.expectEqual(count, ui.count(.notice));
+        }
+        try testing.expectEqualStrings("2", firstNotice(&uis[0]).?);
     }
 }
 

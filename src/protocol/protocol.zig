@@ -1071,8 +1071,9 @@ pub const Message = union(enum) {
     },
     /// A line for the user. A notice that lists agents goes to each
     /// connection subscribed to one of them. A notice that lists none goes
-    /// to each subscriber. A notice that comes while no connection can get
-    /// it waits for the next subscriber.
+    /// to each subscriber. The core keeps the 16 latest notices that no
+    /// attached UI received. Each client that subscribes receives them, until
+    /// an attached UI does.
     notice: Notice,
     /// Conversation history was compacted.
     compaction: Compaction,
@@ -1175,8 +1176,9 @@ pub const Message = union(enum) {
     /// An interrupt took the first `count` prompts off the subscribed
     /// agent's queue. `text` joins the user's prompts among them in queue
     /// order with blank lines, and `images` holds their attached images.
-    /// A `count` of 0 after an attach returns prompts interrupted while no
-    /// UI was attached.
+    /// A `count` of 0 returns prompts from interrupts that no attached UI
+    /// received. Each client that subscribes receives them, until an attached
+    /// UI does.
     prompts_returned: struct {
         /// Number of prompts removed from the queue.
         count: u32,
