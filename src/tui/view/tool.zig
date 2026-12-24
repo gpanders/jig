@@ -314,33 +314,37 @@ const Body = struct {
                 )) |expanded| try out.append(arena, expanded);
             } else if (tool.held != .running) {
                 if (tool.sections.len > 0) {
+                    var section_opts = self.sectionOptions();
+                    section_opts.pictures = tool.pictures;
                     try out.append(arena, try view_sections.widget(
                         arena,
                         tool.expanded,
                         tool.tokens,
                         tool.sections,
-                        self.sectionOptions(),
+                        section_opts,
                     ));
-                } else if (tool.markdown and tool.expanded.text.len > 0) {
-                    try out.append(arena, try view_markdown.widget(
+                } else {
+                    if (tool.markdown and tool.expanded.text.len > 0) {
+                        try out.append(arena, try view_markdown.widget(
+                            arena,
+                            tool.expanded.text,
+                            theme,
+                            self.languages,
+                            .{},
+                            .join,
+                            self.sources,
+                        ));
+                    } else if (try view_text.layoutStyledWithDiffBg(
                         arena,
-                        tool.expanded.text,
+                        tool.expanded,
+                        tool.tokens,
                         theme,
-                        self.languages,
-                        .{},
-                        .join,
-                        self.sources,
-                    ));
-                } else if (try view_text.layoutStyledWithDiffBg(
-                    arena,
-                    tool.expanded,
-                    tool.tokens,
-                    theme,
-                    diffBg(theme, self.palette),
-                )) |expanded| try out.append(arena, expanded);
-                for (tool.pictures) |picture| {
-                    if (picture.hidden) continue;
-                    try out.append(arena, try picture.widget(arena));
+                        diffBg(theme, self.palette),
+                    )) |expanded| try out.append(arena, expanded);
+                    for (tool.pictures) |picture| {
+                        if (picture.hidden) continue;
+                        try out.append(arena, try picture.widget(arena));
+                    }
                 }
             }
         }

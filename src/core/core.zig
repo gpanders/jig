@@ -51,6 +51,7 @@ const Place = @import("Place.zig");
 const Run = @import("Run.zig");
 const RuntimeGate = @import("RuntimeGate.zig");
 const Session = @import("Session.zig");
+const SurfaceConverter = @import("SurfaceConverter.zig");
 const Vars = @import("Vars.zig");
 
 pub const cache = @import("cache.zig");
@@ -88,6 +89,8 @@ pub const Core = struct {
     startup_events: []const Notice,
     /// Active surfaces owned by this session (persisted and non-persisted).
     surfaces: Surfaces,
+    /// Content-hash cached asynchronous MIME converter for surface parts.
+    surface_converters: SurfaceConverter,
     /// The root's jobs that the loop resumes when it starts.
     restart_jobs: []const Journal.Restart.Job = &.{},
     /// The loop changes it, `full_names` and the selections of `sessions`
@@ -1062,11 +1065,13 @@ pub const Core = struct {
             .vars = .init(options.vars),
             .owned_vars = .init(gpa, io),
             .surfaces = .init(gpa, io),
+            .surface_converters = .init(gpa, io),
             .caller = options.caller,
             .runtime_gate = runtime_gate,
         };
         errdefer self.owned_vars.deinit();
         errdefer self.surfaces.deinit();
+        errdefer self.surface_converters.deinit();
         if (self.vars.load(io) == null) _ = self.vars.swap(io, &self.owned_vars);
         if (options.initial_vars.len > 0) try self.vars.load(io).?.seedFromJson(options.initial_vars);
         const initial_surfaces = try hydrateInitialSurfaces(
@@ -2495,6 +2500,7 @@ pub const Core = struct {
 
     pub fn stop(self: *Core) void {
         self.stopping.set(self.io);
+        self.surface_converters.beginStop();
         if (self.runtime_gate) |gate| gate.beginClose();
         self.jobs.stopAll();
         if (self.loop_task != null) self.jobs.listen(null);
@@ -2507,6 +2513,7 @@ pub const Core = struct {
         }
         self.events.close(self.io);
         self.drainEvents();
+        self.surface_converters.cancelAndJoin();
         self.jobs.shutdown();
         if (self.runtime_gate) |gate| {
             gate.waitIdle();
@@ -2579,6 +2586,7 @@ pub const Core = struct {
         self.surfaces.setChanged(null);
         self.owned_vars.deinit();
         owned_mem.deinit(self.gpa, self.attached_uis);
+        self.surface_converters.deinit();
         self.surfaces.deinit();
         owned_mem.deinit(self.gpa, self.restart_jobs);
         self.root.deinit();
@@ -2617,41 +2625,173 @@ pub const Core = struct {
     /// Creates or replaces a session surface, writing artifact files only when `persist` is true
     /// and reusing existing body/data artifacts when unchanged.
     pub fn setSurface(self: *Core, spec: SurfaceSpec) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const prepared = try self.surface_converters.prepare(arena, self.currentRegistry(), spec.parts);
         const time = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
         var input: Surfaces.CommitInput = .{
             .id = spec.id,
             .agent = spec.agent,
             .title = spec.title,
-            .parts = spec.parts,
+            .parts = prepared.parts,
             .data = spec.data,
             .actions = spec.actions,
             .time = time,
             .persist = spec.persist,
             .open = spec.open,
         };
-        if (!spec.persist) return self.setSurfacePrebuilt(input);
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const match = self.surfaces.matchPersisted(spec.id, spec.parts, spec.data);
+        if (!spec.persist) {
+            try self.setSurfacePrebuilt(input);
+        } else {
+            try self.commitPersistedSurface(arena, &input);
+        }
+        if (prepared.missing.len > 0) {
+            try self.surface_converters.schedule(self, spec.id, spec.agent, prepared.missing);
+        }
+    }
+
+    fn commitPersistedSurface(self: *Core, arena: std.mem.Allocator, input: *Surfaces.CommitInput) !void {
+        const match = self.surfaces.matchPersisted(input.id, input.parts, input.data);
         input.reuse_body = match.reuse_body;
         input.reuse_data = match.reuse_data;
-        if (!match.reuse_body) input.journal_parts = try self.buildSurfaceJournalParts(arena, spec.parts);
-        if (!match.reuse_data and spec.data.len > 0) {
-            input.data_file = try self.writeSurfaceDataFile(arena, spec.data);
+        if (!match.reuse_body) input.journal_parts = try self.buildSurfaceJournalParts(arena, input.parts);
+        if (!match.reuse_data and input.data.len > 0) {
+            input.data_file = try self.writeSurfaceDataFile(arena, input.data);
         }
-        self.surfaces.commitSet(input) catch |err| switch (err) {
+        self.surfaces.commitSet(input.*) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Retry => {
-                if (match.reuse_body) input.journal_parts = try self.buildSurfaceJournalParts(arena, spec.parts);
-                if (match.reuse_data and spec.data.len > 0) {
-                    input.data_file = try self.writeSurfaceDataFile(arena, spec.data);
+                if (match.reuse_body) input.journal_parts = try self.buildSurfaceJournalParts(arena, input.parts);
+                if (match.reuse_data and input.data.len > 0) {
+                    input.data_file = try self.writeSurfaceDataFile(arena, input.data);
                 }
                 input.reuse_body = false;
                 input.reuse_data = false;
-                return self.setSurfacePrebuilt(input);
+                return self.setSurfacePrebuilt(input.*);
             },
         };
+    }
+
+    /// Patches a converted MIME entry onto stored surface `surface_id` if a part still matches
+    /// `(source_mime, digest)` and lacks a target sibling, emitting a quiet `surface_updated`.
+    pub fn patchSurfaceConverted(
+        self: *Core,
+        surface_id: []const u8,
+        source_mime: []const u8,
+        digest: SurfaceConverter.Digest,
+        target_mime: []const u8,
+        wire_value: []const u8,
+    ) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        var written_artifact: ?Journal.Display.Artifact = null;
+        var written_name_buf: [64]u8 = undefined;
+
+        for (0..SurfaceConverter.max_in_flight + 4) |_| {
+            _ = arena_state.reset(.retain_capacity);
+            const arena = arena_state.allocator();
+            const snap = (try self.surfaces.snapshot(arena, surface_id)) orelse return;
+            const patched = (try SurfaceConverter.patchBody(
+                arena,
+                snap.surface.parts,
+                source_mime,
+                digest,
+                target_mime,
+                wire_value,
+            )) orelse return;
+            const jparts: []const Journal.Display.Part = if (snap.persist)
+                try self.patchSurfaceJournalParts(
+                    arena,
+                    snap.journal_parts,
+                    patched,
+                    target_mime,
+                    wire_value,
+                    &written_artifact,
+                    &written_name_buf,
+                )
+            else
+                &.{};
+            const time = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            self.surfaces.commitSet(.{
+                .id = snap.surface.id,
+                .agent = snap.surface.agent,
+                .title = snap.surface.title,
+                .parts = patched.parts,
+                .data = snap.surface.data.text,
+                .actions = snap.surface.actions,
+                .time = time,
+                .persist = snap.persist,
+                .open = false,
+                .reuse_data = snap.persist,
+                .expected_version = snap.surface.version,
+                .journal_parts = jparts,
+            }) catch |err| switch (err) {
+                error.Retry => continue,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            return;
+        }
+        std.log.scoped(.core).warn(
+            "surface {s} conversion patch exhausted retries for {s}",
+            .{ surface_id, target_mime },
+        );
+    }
+
+    fn patchSurfaceJournalParts(
+        self: *Core,
+        arena: std.mem.Allocator,
+        existing: []const Journal.Display.Part,
+        patched: SurfaceConverter.PatchedBody,
+        target_mime: []const u8,
+        wire_value: []const u8,
+        written_artifact: *?Journal.Display.Artifact,
+        name_buf: *[64]u8,
+    ) ![]const Journal.Display.Part {
+        if (existing.len != patched.parts.len) {
+            return self.buildSurfaceJournalParts(arena, patched.parts);
+        }
+        const out = try arena.dupe(Journal.Display.Part, existing);
+        if (self.session_dir) |dir| {
+            const raw = try decodeArtifactPayload(arena, target_mime, wire_value);
+            if (raw) |bytes| {
+                const artifact = written_artifact.* orelse blk: {
+                    const num = self.next_artifact.fetchAdd(1, .monotonic);
+                    const ext = Journal.artifactExt(target_mime);
+                    const name = try std.mem.print(name_buf, "a{d}{s}", .{ num, ext });
+                    try Journal.writeArtifact(self.io, dir, self.id, name, bytes);
+                    const created: Journal.Display.Artifact = .{
+                        .mime = target_mime,
+                        .file = name,
+                        .bytes = bytes.len,
+                    };
+                    written_artifact.* = created;
+                    break :blk created;
+                };
+                for (out, patched.patched) |*jpart, was_patched| {
+                    if (!was_patched) continue;
+                    const arts = try arena.alloc(Journal.Display.Artifact, jpart.artifacts.len + 1);
+                    @memcpy(arts[0..jpart.artifacts.len], jpart.artifacts);
+                    arts[jpart.artifacts.len] = artifact;
+                    jpart.artifacts = arts;
+                }
+                return out;
+            }
+        }
+        for (out, patched.patched) |*jpart, was_patched| {
+            if (!was_patched) continue;
+            const entries = try arena.alloc(ui_content.Bundle.Entry, jpart.bundle.entries.len + 1);
+            @memcpy(entries[0..jpart.bundle.entries.len], jpart.bundle.entries);
+            entries[jpart.bundle.entries.len] = .{ .mime = target_mime, .value = .{ .text = wire_value } };
+            jpart.bundle = .{ .entries = entries };
+        }
+        return out;
+    }
+
+    /// Wakes the loop to process pending surface changes or reload reclamation.
+    pub fn notifySurfacesChanged(self: *Core) void {
+        _ = self.postEvent(.surfaces_changed);
     }
 
     /// Commits a surface update whose journal parts and data file were already prepared.
@@ -3540,7 +3680,7 @@ pub const Core = struct {
 
     fn post(ctx: *anyopaque, message: protocol.Message) bool {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        self.events.putUncancelable(self.io, .{ .message = message }) catch unreachable;
+        self.events.putUncancelable(self.io, .{ .message = message }) catch return false;
         return true;
     }
 
@@ -29975,5 +30115,340 @@ fn expectResponseIds(log: *EventLog, ids: []const protocol.RequestId) !void {
             count += 1;
         }
         try testing.expectEqual(1, count);
+    }
+}
+
+test "surface converter converts image/svg+xml asynchronously, updates journal, and caches by content hash" {
+    const io = testing.io;
+    const fake_png = "\x89PNG\r\n\x1a\nfake-surface-png";
+    const svg_a = "<svg><rect width=\"10\" height=\"10\"/></svg>";
+    const webp_raw = "RIFF\x00\x00\x00\x00WEBPfake";
+    var webp_b64_buf: [64]u8 = undefined;
+    const webp_b64 = std.base64.standard.Encoder.encode(&webp_b64_buf, webp_raw);
+
+    const ConvertState = struct {
+        const Self = @This();
+        io: std.Io,
+        calls: std.atomic.Value(u32) = .init(0),
+        webp_calls: std.atomic.Value(u32) = .init(0),
+        gate: std.Io.Event = .unset,
+        entered: std.Io.Event = .unset,
+
+        fn convert(
+            ctx: ?*anyopaque,
+            arena: std.mem.Allocator,
+            _: tools.Context.Metadata,
+            input: Converter.Input,
+            _: ?*const Latch,
+            _: *Diagnostics,
+        ) anyerror!?Converter.Output {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, input.mime, tools.content.mime_svg)) {
+                _ = self.calls.fetchAdd(1, .monotonic);
+                self.entered.set(self.io);
+                self.gate.waitUncancelable(self.io);
+                return .{
+                    .mime = input.to,
+                    .data = try arena.dupe(u8, fake_png),
+                };
+            }
+            if (std.mem.eql(u8, input.mime, "image/webp")) {
+                if (!std.mem.eql(u8, input.data, webp_raw)) return error.UnexpectedPayload;
+                _ = self.webp_calls.fetchAdd(1, .monotonic);
+                return .{
+                    .mime = input.to,
+                    .data = try arena.dupe(u8, fake_png),
+                };
+            }
+            return null;
+        }
+    };
+
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+
+    var want_b64_buf: [64]u8 = undefined;
+    const want_b64 = std.base64.standard.Encoder.encode(&want_b64_buf, fake_png);
+
+    {
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, "/work");
+
+        var state: ConvertState = .{ .io = io };
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try builder.converter(.{
+            .name = "svg-and-webp-to-png",
+            .ctx = &state,
+            .from = &.{ tools.content.mime_svg, "image/webp" },
+            .to = "image/png",
+            .execute = ConvertState.convert,
+        });
+        const reg = builder.registry();
+
+        var options = testOptions(&.{});
+        options.session_id = session_id;
+        options.journal = journal;
+        options.session_dir = tmp.dir;
+        options.registry = &reg;
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+        const core = harness.core;
+
+        var tui_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer tui_log.deinit();
+        const tui_link = try core.connect(tui_log.deliveries(), null);
+        defer tui_link.close();
+        const tui_accept = try testing.allocator.alloc([]const u8, 2);
+        tui_accept[0] = try testing.allocator.dupe(u8, "text/*");
+        tui_accept[1] = try testing.allocator.dupe(u8, "image/png");
+        try testing.expect(tui_link.requests().send(.{ .id = 0, .method = .{ .attach = .{
+            .version = protocol.version,
+            .accept = tui_accept,
+        } } }));
+        try testing.expect(tui_link.requests().send(.{
+            .id = 1,
+            .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+        }));
+        try tui_log.waitFor(.response, 2);
+
+        const svg_parts = [_]tools.content.Part{.{
+            .bundle = .{ .entries = &.{
+                .{ .mime = tools.content.mime_svg, .value = .{ .text = svg_a } },
+                .{ .mime = tools.content.mime_plain, .value = .{ .text = "Arch diagram" } },
+            } },
+        }};
+        try core.setSurface(.{
+            .id = "diagram",
+            .title = "Arch",
+            .parts = &svg_parts,
+            .persist = true,
+            .open = true,
+        });
+
+        try tui_log.waitFor(.surface_updated, 1);
+        state.entered.waitUncancelable(io);
+
+        try core.setSurface(.{
+            .id = "diagram",
+            .title = "Arch v2",
+            .parts = &svg_parts,
+            .persist = true,
+            .open = false,
+        });
+        try tui_log.waitFor(.surface_updated, 2);
+
+        state.gate.set(io);
+        try tui_log.waitFor(.surface_updated, 3);
+        tui_log.collect();
+
+        var updates: [3]protocol.Surface = undefined;
+        var count: usize = 0;
+        for (tui_log.events.items) |ev| {
+            if (ev != .surface_updated) continue;
+            if (count < updates.len) updates[count] = ev.surface_updated;
+            count += 1;
+        }
+        try testing.expectEqual(@as(usize, 3), count);
+        try testing.expect(updates[0].open);
+        try testing.expectEqual(@as(?tools.content.Bundle.Value, null), updates[0].parts[0].bundle.get("image/png"));
+        try testing.expect(!updates[2].open);
+        try testing.expectEqualStrings("Arch v2", updates[2].title);
+        const png_entry = updates[2].parts[0].bundle.get("image/png") orelse return error.TestExpectedEqual;
+        try testing.expectEqualStrings(want_b64, png_entry.text);
+        try testing.expectEqualStrings("Arch diagram", updates[2].parts[0].bundle.plain().?);
+        try testing.expectEqual(@as(u32, 1), state.calls.load(.monotonic));
+
+        try core.setSurface(.{
+            .id = "diagram-cached",
+            .title = "Cached",
+            .parts = &svg_parts,
+            .persist = false,
+            .open = true,
+        });
+        try tui_log.waitFor(.surface_updated, 4);
+        tui_log.collect();
+        var cached_surf: ?protocol.Surface = null;
+        for (tui_log.events.items) |ev| {
+            if (ev == .surface_updated and std.mem.eql(u8, ev.surface_updated.id, "diagram-cached")) {
+                cached_surf = ev.surface_updated;
+            }
+        }
+        const hit = cached_surf orelse return error.TestExpectedEqual;
+        try testing.expect(hit.open);
+        try testing.expectEqualStrings(want_b64, hit.parts[0].bundle.get("image/png").?.text);
+        try testing.expectEqual(@as(u32, 1), state.calls.load(.monotonic));
+
+        const webp_parts = [_]tools.content.Part{.{
+            .bundle = .{ .entries = &.{
+                .{ .mime = "image/webp", .value = .{ .text = webp_b64 } },
+            } },
+        }};
+        try core.setSurface(.{
+            .id = "photo",
+            .title = "Photo",
+            .parts = &webp_parts,
+            .persist = false,
+        });
+        try tui_log.waitFor(.surface_updated, 6);
+        try testing.expectEqual(@as(u32, 1), state.webp_calls.load(.monotonic));
+    }
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, session_id, null);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+    try testing.expectEqual(@as(usize, 1), loaded.surfaces.len);
+    try testing.expectEqual(@as(usize, 1), loaded.surfaces[0].parts.len);
+    try testing.expectEqual(@as(usize, 3), loaded.surfaces[0].parts[0].artifacts.len);
+    try testing.expectEqualStrings("a1.svg", loaded.surfaces[0].parts[0].artifacts[0].file);
+    try testing.expectEqualStrings("a2.txt", loaded.surfaces[0].parts[0].artifacts[1].file);
+    try testing.expectEqualStrings("a3.png", loaded.surfaces[0].parts[0].artifacts[2].file);
+    const hydrated = try Journal.hydrateDisplayParts(
+        testing.allocator,
+        io,
+        tmp.dir,
+        session_id,
+        loaded.surfaces[0].parts,
+    );
+    defer tools.content.deinitBody(testing.allocator, hydrated);
+    try testing.expectEqual(@as(usize, 1), hydrated.len);
+    try testing.expectEqualStrings(svg_a, hydrated[0].bundle.get(tools.content.mime_svg).?.text);
+    try testing.expectEqualStrings(want_b64, hydrated[0].bundle.get("image/png").?.text);
+}
+
+test "surface converter schedule cleans up without leaking or double-freeing on OOM" {
+    const io = testing.io;
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, testOptions(&.{}));
+    defer harness.deinit();
+
+    const svg = "<svg id=\"oom\"/>";
+    const missing = [_]SurfaceConverter.Pending{.{
+        .source_mime = tools.content.mime_svg,
+        .digest = SurfaceConverter.sha256(svg),
+        .raw_bytes = svg,
+    }};
+
+    for (0..16) |fail_index| {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
+        var converter: SurfaceConverter = .init(failing.allocator(), io);
+        defer converter.deinit();
+
+        const res = converter.schedule(harness.core, "surf-oom", "agent-0", &missing);
+        if (res) |_| {
+            converter.cancelAndJoin();
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(@as(usize, 0), converter.state.inner.in_flight.items.len);
+            try testing.expectEqual(@as(u32, 0), converter.state.inner.active);
+        }
+    }
+}
+
+test "surface converter cancels and drains cleanly on surface removal and core stop" {
+    const io = testing.io;
+    const fake_png = "\x89PNG\r\n\x1a\nfake-cancel";
+
+    const ConvertBlocker = struct {
+        const Self = @This();
+        io: std.Io,
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        wait_abort: bool = false,
+
+        fn convert(
+            ctx: ?*anyopaque,
+            arena: std.mem.Allocator,
+            _: tools.Context.Metadata,
+            input: Converter.Input,
+            abort: ?*const Latch,
+            _: *Diagnostics,
+        ) anyerror!?Converter.Output {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.entered.set(self.io);
+            if (self.wait_abort) {
+                if (abort) |latch| {
+                    var wake: std.Io.Event = .unset;
+                    var listener: Latch.Listener = .{ .event = &wake };
+                    latch.listen(self.io, &listener);
+                    defer latch.unlisten(self.io, &listener);
+                    wake.waitUncancelable(self.io);
+                }
+                return null;
+            }
+            self.release.waitUncancelable(self.io);
+            return .{
+                .mime = input.to,
+                .data = try arena.dupe(u8, fake_png),
+            };
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    {
+        var blocker: ConvertBlocker = .{ .io = io };
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try builder.converter(.{
+            .name = "slow-svg",
+            .ctx = &blocker,
+            .from = &.{tools.content.mime_svg},
+            .to = "image/png",
+            .execute = ConvertBlocker.convert,
+        });
+        const reg = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &reg;
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        const parts = [_]tools.content.Part{.{
+            .bundle = .{ .entries = &.{
+                .{ .mime = tools.content.mime_svg, .value = .{ .text = "<svg id=\"gone\"/>" } },
+            } },
+        }};
+        try harness.core.setSurface(.{ .id = "ephemeral", .title = "Gone", .parts = &parts });
+        blocker.entered.waitUncancelable(io);
+        try testing.expect(try harness.core.removeSurface("ephemeral"));
+        blocker.release.set(io);
+        harness.core.stop();
+        const after = try harness.core.getSurface(testing.allocator, "ephemeral");
+        try testing.expectEqual(@as(?tools.Runtime.Surface, null), after);
+    }
+
+    {
+        var blocker: ConvertBlocker = .{ .io = io, .wait_abort = true };
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try builder.converter(.{
+            .name = "abort-svg",
+            .ctx = &blocker,
+            .from = &.{tools.content.mime_svg},
+            .to = "image/png",
+            .execute = ConvertBlocker.convert,
+        });
+        const reg = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &reg;
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        const parts = [_]tools.content.Part{.{
+            .bundle = .{ .entries = &.{
+                .{ .mime = tools.content.mime_svg, .value = .{ .text = "<svg id=\"stop\"/>" } },
+            } },
+        }};
+        try harness.core.setSurface(.{ .id = "stopping", .title = "Stop", .parts = &parts });
+        blocker.entered.waitUncancelable(io);
+        harness.core.stop();
     }
 }

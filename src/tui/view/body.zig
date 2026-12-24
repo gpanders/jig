@@ -37,6 +37,8 @@ pub const Section = struct {
     kind: Kind,
     /// Identifies the part in its body.
     key: folding.Key,
+    /// Index of the part in its body.
+    part: u32 = 0,
     /// The number of parts that contain the part.
     depth: u16,
     fold: Fold,
@@ -45,7 +47,7 @@ pub const Section = struct {
     /// Declarative action buttons attached to this part's header or action strip.
     actions: []const content.Part.Action = &.{},
 
-    pub const Kind = enum { title, content, markdown, actions };
+    pub const Kind = enum { title, content, markdown, actions, image };
     /// Whether the part folds, and its state.
     pub const Fold = enum { none, collapsed, expanded };
 
@@ -185,6 +187,7 @@ pub fn renderFolded(
             try sections.append(arena, .{
                 .kind = .title,
                 .key = node.key,
+                .part = @intCast(node.index),
                 .depth = node.depth,
                 .fold = if (!node.foldable) .none else if (node.open) .expanded else .collapsed,
                 .first_run = @intCast(after_sep),
@@ -195,6 +198,7 @@ pub fn renderFolded(
             try sections.append(arena, .{
                 .kind = .actions,
                 .key = node.key,
+                .part = @intCast(node.index),
                 .depth = node.depth,
                 .fold = .none,
                 .first_run = 0,
@@ -214,10 +218,22 @@ pub fn renderFolded(
             }
             if (out.spans.items.len == content_start) {
                 out.shrink(before);
+                if (part.bundle.get("image/png") != null) {
+                    try sections.append(arena, .{
+                        .kind = .image,
+                        .key = node.key,
+                        .part = @intCast(node.index),
+                        .depth = node.depth + @intFromBool(node.foldable),
+                        .fold = .none,
+                        .first_run = 0,
+                        .end_run = 0,
+                    });
+                }
             } else {
                 try sections.append(arena, .{
                     .kind = if (markdown != null) .markdown else .content,
                     .key = node.key,
+                    .part = @intCast(node.index),
                     .depth = node.depth + @intFromBool(node.foldable),
                     .fold = .none,
                     .first_run = @intCast(content_start),
@@ -239,7 +255,8 @@ pub fn renderFolded(
     for (out.spans.items[0..typed_spans]) |span| typed_len += span.text.len;
     if (typed_len == 0) typed_len = block.text.len;
     std.debug.assert(block.runs.len == out.tokens.items.len);
-    const single = sections.items.len == 1 and sections.items[0].kind == .content;
+    const single = sections.items.len == 1 and
+        (sections.items[0].kind == .content or sections.items[0].kind == .image);
     const owned_sections: []const Section = if (single) &.{} else blk: {
         const copy = try gpa.alloc(Section, sections.items.len);
         var built: usize = 0;
@@ -316,6 +333,7 @@ fn renderPart(
         if (plain_text.len > 0) try out.append(arena, .{ .text = plain_text }, null);
         return;
     }
+    if (bundle.get("image/png") != null) return;
     if (bundle.entries.len == 0) return;
     const text = try content.toPlain(arena, bundle.entries[0]);
     if (text.len > 0) try out.append(arena, .{ .text = text }, null);

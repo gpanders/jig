@@ -52,8 +52,21 @@ pub const CommitInput = struct {
     open: bool = false,
     reuse_body: bool = false,
     reuse_data: bool = false,
+    expected_version: ?u64 = null,
     journal_parts: []const Journal.Display.Part = &.{},
     data_file: []const u8 = "",
+};
+
+/// Owned snapshot of a stored surface, its persistence flag, and its journal parts.
+pub const Snapshot = struct {
+    surface: protocol.Surface,
+    persist: bool,
+    journal_parts: []const Journal.Display.Part = &.{},
+
+    pub fn deinit(self: Snapshot, gpa: Allocator) void {
+        self.surface.deinit(gpa);
+        Journal.freeDisplayParts(gpa, self.journal_parts);
+    }
 };
 
 pub const CommitError = Allocator.Error || error{Retry};
@@ -302,6 +315,10 @@ pub fn commitSet(self: *Surfaces, input: CommitInput) CommitError!void {
 
 fn commitSetLocked(self: *Surfaces, state: *State, input: CommitInput) CommitError!?Changed {
     var existing_idx = state.findIndex(input.id);
+    if (input.expected_version) |expected| {
+        const idx = existing_idx orelse return error.Retry;
+        if (state.entries.items[idx].surface.version != expected) return error.Retry;
+    }
     if (input.persist and (input.reuse_body or input.reuse_data)) {
         const idx = existing_idx orelse return error.Retry;
         const entry = state.entries.items[idx];
@@ -398,6 +415,23 @@ fn removeInternal(self: *Surfaces, id: []const u8, time: i64, notify: bool) Allo
     };
     if (result) |cb| cb.notify(cb.ctx);
     return true;
+}
+
+/// Returns an owned copy of surface `id`, its persistence flag, and its journal parts, or null when absent.
+pub fn snapshot(self: *Surfaces, gpa: Allocator, id: []const u8) Allocator.Error!?Snapshot {
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+    const idx = state.findIndex(id) orelse return null;
+    const entry = state.entries.items[idx];
+    const surface = try entry.surface.dupe(gpa);
+    errdefer surface.deinit(gpa);
+    const jparts = try Journal.dupeDisplayParts(gpa, entry.journal_parts);
+    return .{
+        .surface = surface,
+        .persist = entry.persist,
+        .journal_parts = jparts,
+    };
 }
 
 /// Returns an owned copy of surface `id`, or null when absent.

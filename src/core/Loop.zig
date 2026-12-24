@@ -3863,6 +3863,7 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     if (old_vars) |vars| vars.setChanged(null);
 
     core.setRegistry(ready.registry);
+    core.surface_converters.clearCache();
     const next_vars = ready.vars orelse &core.owned_vars;
     if (old_vars) |prev| if (prev != next_vars) {
         // ziglint-ignore: Z026
@@ -3924,7 +3925,7 @@ fn ensureFreshPlace(agent: *Node) bool {
 }
 
 fn maybeReclaimReload(self: *Loop) void {
-    if (!self.atSafePointWith(true) or !self.quiescent_workers.idle()) return;
+    if (!self.atSafePointWith(true) or !self.quiescent_workers.idle() or !self.core.surface_converters.idle()) return;
     const caller_idle = if (self.core.caller) |caller|
         if (caller.idle) |is_idle| is_idle(caller.ctx) else true
     else

@@ -2073,9 +2073,12 @@ pub const Tui = struct {
     pub fn attach(self: *Tui, core: protocol.Sink(protocol.Request, .blocking)) !void {
         self.core = core;
         self.core_answered = false;
-        const tui_accept = [_][]const u8{
+        const tui_accept_rich = [_][]const u8{
             protocol.ui_content.mime_diff,
             protocol.ui_content.mime_segments,
+            protocol.ui_content.mime_markdown,
+        };
+        const tui_accept_fallback = [_][]const u8{
             "text/*",
             "application/json",
             "application/javascript",
@@ -2101,9 +2104,9 @@ pub const Tui = struct {
             .options = .{ .text = options },
             .actions = &own_actions,
             .accept = if (self.opened and self.vx.caps.kitty_graphics)
-                &(tui_accept ++ [_][]const u8{images.mime_png})
+                &(tui_accept_rich ++ [_][]const u8{images.mime_png} ++ tui_accept_fallback)
             else
-                &tui_accept,
+                &(tui_accept_rich ++ tui_accept_fallback),
             .option_maps = &.{"modes"},
         } });
         if (!self.request(method, null)) {

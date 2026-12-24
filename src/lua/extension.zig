@@ -21514,3 +21514,213 @@ test "extension jig.async canceled child dialog wait cleans host waits and Host 
         }
     }
 }
+
+test "surface converter runs Lua jig.converter from Lua jig.action without deadlocking" {
+    const io = testing.io;
+    var t: TestHost = undefined;
+    try t.init(io, .{});
+    defer t.deinit();
+
+    try t.load(
+        \\convert_calls = 0
+        \\jig.converter({
+        \\  from = "image/svg+xml",
+        \\  to = "image/png",
+        \\  execute = function(_, input)
+        \\    assert(input.mime == "image/svg+xml")
+        \\    assert(input.data:find("<svg>", 1, true) ~= nil)
+        \\    convert_calls = convert_calls + 1
+        \\    return { mime = "image/png", data = "\137PNG\r\n\26\nfrom-lua" }
+        \\  end,
+        \\})
+        \\jig.action({
+        \\  name = "show_diagram",
+        \\  label = "Show diagram",
+        \\  execute = function()
+        \\    jig.ui.surfaces.set("diag", {
+        \\      title = "Diagram",
+        \\      body = { {
+        \\        bundle = {
+        \\          ["image/svg+xml"] = "<svg><circle r=\"4\"/></svg>",
+        \\          ["text/plain"] = "Circle diagram",
+        \\        },
+        \\      } },
+        \\    }, { open = true })
+        \\    return "shown"
+        \\  end,
+        \\})
+        \\jig.tool({
+        \\  name = "convert_count",
+        \\  execute = function() return tostring(convert_calls) end,
+        \\})
+    );
+
+    var jobs: tools.Jobs = .init(testing.allocator, io);
+    defer jobs.deinit();
+    const made = t.builder.registry();
+    var script: provider_testing.Scripted = .init(io, &.{});
+    defer script.deinit();
+
+    var log: protocol_testing.EventLog(protocol.Message) = .{ .io = io, .skip = protocol_testing.isActionState };
+    defer log.deinit();
+    const model: models.Entry = .{
+        .name = "model",
+        .id = "provider/model",
+        .provider = "fake",
+        .context_window = 100_000,
+        .max_output = 0,
+    };
+    const core = try Core.init(testing.allocator, io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+        .base_prompt = "system",
+        .registry = &made,
+        .jobs = &jobs,
+        .caller = t.host.caller(),
+        .models = (&model)[0..1],
+        .model = 0,
+        .cwd = t.dir.root,
+        .session_id = "s",
+    });
+    defer core.deinit();
+    defer {
+        t.host.sink = null;
+        t.host.core = .{};
+    }
+    t.host.sink = core.notifier();
+    t.host.core = .from(core);
+    try core.start();
+    defer core.stop();
+
+    const link = try core.connect(log.deliveries(), null);
+    defer link.close();
+    const tui_accept = try testing.allocator.alloc([]const u8, 2);
+    tui_accept[0] = try testing.allocator.dupe(u8, "text/*");
+    tui_accept[1] = try testing.allocator.dupe(u8, "image/png");
+    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{
+        .version = protocol.version,
+        .accept = tui_accept,
+    } } }));
+    try testing.expect(link.requests().send(.{
+        .id = 1,
+        .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, "s") } },
+    }));
+    try log.waitFor(.response, 2);
+
+    try testing.expect(link.requests().send(.{
+        .id = 2,
+        .method = .{ .action_run = .{
+            .agent = try testing.allocator.dupe(u8, "s"),
+            .name = try testing.allocator.dupe(u8, "show_diagram"),
+        } },
+    }));
+    try log.waitFor(.response, 3);
+    try log.waitFor(.surface_updated, 2);
+    log.collect();
+
+    var saw_open = false;
+    var saw_png = false;
+    for (log.events.items) |ev| {
+        if (ev != .surface_updated) continue;
+        const surf = ev.surface_updated;
+        if (surf.open) saw_open = true;
+        if (surf.parts[0].bundle.get("image/png")) |val| {
+            try testing.expect(!surf.open);
+            var want_buf: [64]u8 = undefined;
+            const want = std.base64.standard.Encoder.encode(&want_buf, "\x89PNG\r\n\x1a\nfrom-lua");
+            try testing.expectEqualStrings(want, val.text);
+            saw_png = true;
+        }
+    }
+    try testing.expect(saw_open);
+    try testing.expect(saw_png);
+
+    try testing.expect(link.requests().send(.{
+        .id = 3,
+        .method = .{ .action_run = .{
+            .agent = try testing.allocator.dupe(u8, "s"),
+            .name = try testing.allocator.dupe(u8, "show_diagram"),
+        } },
+    }));
+    try log.waitFor(.response, 4);
+    try log.waitFor(.surface_updated, 3);
+    const count_res = t.call("convert_count", "{}");
+    try testing.expectEqualStrings("1", count_res.text);
+}
+
+test "surface converter interrupts blocking Lua jig.converter on core stop without panicking" {
+    const io = testing.io;
+    var t: TestHost = undefined;
+    try t.init(io, .{});
+    defer t.deinit();
+
+    try t.load(
+        \\jig.converter({
+        \\  from = "image/svg+xml",
+        \\  to = "image/png",
+        \\  execute = function()
+        \\    jig.notify("converter-entered")
+        \\    jig.time.sleep(60)
+        \\    return { mime = "image/png", data = "\137PNG\r\n\26\nlate" }
+        \\  end,
+        \\})
+    );
+
+    var jobs: tools.Jobs = .init(testing.allocator, io);
+    defer jobs.deinit();
+    const made = t.builder.registry();
+    var script: provider_testing.Scripted = .init(io, &.{});
+    defer script.deinit();
+
+    var log: protocol_testing.EventLog(protocol.Message) = .{ .io = io, .skip = protocol_testing.isActionState };
+    defer log.deinit();
+    const model: models.Entry = .{
+        .name = "model",
+        .id = "provider/model",
+        .provider = "fake",
+        .context_window = 100_000,
+        .max_output = 0,
+    };
+    const core = try Core.init(testing.allocator, io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+        .base_prompt = "system",
+        .registry = &made,
+        .jobs = &jobs,
+        .caller = t.host.caller(),
+        .models = (&model)[0..1],
+        .model = 0,
+        .cwd = t.dir.root,
+        .session_id = "s",
+    });
+    defer core.deinit();
+    defer {
+        t.host.sink = null;
+        t.host.core = .{};
+    }
+    t.host.sink = core.notifier();
+    t.host.core = .from(core);
+    try core.start();
+    defer core.stop();
+
+    const link = try core.connect(log.deliveries(), null);
+    defer link.close();
+    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{
+        .version = protocol.version,
+    } } }));
+    try testing.expect(link.requests().send(.{
+        .id = 1,
+        .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, "s") } },
+    }));
+    try log.waitFor(.response, 2);
+
+    const parts = [_]tools.content.Part{.{
+        .bundle = .{ .entries = &.{
+            .{ .mime = tools.content.mime_svg, .value = .{ .text = "<svg id=\"interrupt\"/>" } },
+        } },
+    }};
+    try core.setSurface(.{ .id = "blocking", .title = "Blocking", .parts = &parts });
+    try log.waitFor(.notice, 1);
+
+    core.stop();
+}

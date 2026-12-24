@@ -1947,7 +1947,7 @@ fn emitDisplayImpl(
     }
 }
 
-fn readRenderOutput(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, raw_path: []const u8) ?[]const u8 {
+pub fn readRenderOutput(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, raw_path: []const u8) ?[]const u8 {
     const resolved = if (std.Io.Dir.path.isAbsolute(raw_path))
         raw_path
     else

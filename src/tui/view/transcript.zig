@@ -222,6 +222,8 @@ fn keyOf(
                 std.hash.autoHash(&hasher, pic.id);
                 std.hash.autoHash(&hasher, pic.width);
                 std.hash.autoHash(&hasher, pic.height);
+                std.hash.autoHash(&hasher, pic.part);
+                std.hash.autoHash(&hasher, pic.hidden);
             }
             key.revision = @truncate(hasher.final());
         },
@@ -1219,10 +1221,13 @@ const Item = struct {
                 if (!disp.open or !expandable) {
                     return try gutters.gutter(arena, null, header);
                 }
-                var pic_widgets: std.ArrayList(vxfw.Widget) = try .initCapacity(arena, disp.pictures.len);
-                for (disp.pictures) |pic| {
-                    if (pic.hidden) continue;
-                    pic_widgets.appendAssumeCapacity(try pic.widget(arena));
+                var pic_widgets: std.ArrayList(vxfw.Widget) = .empty;
+                if (disp.sections.len == 0) {
+                    try pic_widgets.ensureTotalCapacity(arena, disp.pictures.len);
+                    for (disp.pictures) |pic| {
+                        if (pic.hidden) continue;
+                        pic_widgets.appendAssumeCapacity(try pic.widget(arena));
+                    }
                 }
                 const body_widget: ?vxfw.Widget = if (disp.expanded.text.len > 0 or disp.sections.len > 0) blk: {
                     if (disp.sections.len > 0) break :blk try view_sections.widget(
@@ -1236,6 +1241,7 @@ const Item = struct {
                             .sources = self.sources,
                             .diff_bg = view_tool.diffBg(self.theme, self.palette),
                             .place = place,
+                            .pictures = disp.pictures,
                         },
                     );
                     if (pic_widgets.items.len > 0) {
@@ -3488,4 +3494,138 @@ test "a group renders only the chevron icon" {
         if (imageAt(surface, @intCast(col), 0) != null) image_cols += 1;
     }
     try testing.expectEqual(@as(usize, 1), image_cols);
+}
+
+test "surface with nested level 1 foldable image/png part renders Picture inline under its section" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned: transcripts.Transcript = .init(testing.allocator);
+    defer owned.deinit();
+
+    var nested_img = try ui_content.imagePart(arena, tui_images.mime_png, tui_images.test_png, "Nested diagram");
+    nested_img.level = 1;
+    const parts = [_]ui_content.Part{
+        .{
+            .title = .{ .text = "Overview" },
+            .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = "Intro paragraph" } }} },
+        },
+        .{
+            .title = .{ .text = "Architecture" },
+            .fold = .expanded,
+            .id = "arch",
+        },
+        nested_img,
+    };
+    owned.setSurface("Design", &parts);
+    try testing.expectEqual(@as(usize, 1), owned.items.items.len);
+    const disp = &owned.items.items[0].display;
+    try testing.expectEqual(@as(usize, 1), disp.pictures.len);
+    try testing.expect(!disp.pictures[0].hidden);
+
+    const item = try arena.create(Item);
+    item.* = .{ .transcript = &owned, .index = 0, .separator = false };
+    const expanded = try item.widget().draw(context(arena, 50));
+
+    var overview_row: ?u16 = null;
+    var arch_row: ?u16 = null;
+    var caption_row: ?u16 = null;
+    for (0..expanded.size.height) |row| {
+        const line = try rowOf(arena, expanded, @intCast(row));
+        if (std.mem.find(u8, line, "Overview") != null) overview_row = @intCast(row);
+        if (std.mem.find(u8, line, "Architecture") != null) arch_row = @intCast(row);
+        if (std.mem.find(u8, line, "Nested diagram") != null) caption_row = @intCast(row);
+    }
+    var pic_row: ?u16 = null;
+    var pic_col: ?u16 = null;
+    var stack: std.ArrayList(struct { surf: vxfw.Surface, row: u16, col: u16 }) = .empty;
+    try stack.append(arena, .{ .surf = expanded, .row = 0, .col = 0 });
+    while (stack.pop()) |node| {
+        for (node.surf.images.items) |image| {
+            pic_row = node.row + @as(u16, @intCast(image.row));
+            pic_col = node.col + @as(u16, @intCast(image.col));
+        }
+        for (node.surf.children) |child| {
+            try stack.append(arena, .{
+                .surf = child.surface,
+                .row = node.row + @as(u16, @intCast(child.origin.row)),
+                .col = node.col + @as(u16, @intCast(child.origin.col)),
+            });
+        }
+    }
+    try testing.expect(overview_row != null);
+    try testing.expect(arch_row != null);
+    try testing.expect(pic_row != null);
+    try testing.expect(caption_row != null);
+    try testing.expect(overview_row.? < arch_row.?);
+    try testing.expect(arch_row.? < pic_row.?);
+    try testing.expect(pic_row.? < caption_row.?);
+    try testing.expect(pic_col.? >= 2);
+
+    const arch_key = disp.sections[2].key;
+    owned.toggleFold(0, arch_key);
+    try testing.expect(disp.pictures[0].hidden);
+
+    const collapsed = try item.widget().draw(context(arena, 50));
+    var collapsed_pics: usize = 0;
+    stack.clearRetainingCapacity();
+    try stack.append(arena, .{ .surf = collapsed, .row = 0, .col = 0 });
+    while (stack.pop()) |node| {
+        collapsed_pics += node.surf.images.items.len;
+        for (node.surf.children) |child| {
+            try stack.append(arena, .{
+                .surf = child.surface,
+                .row = node.row + @as(u16, @intCast(child.origin.row)),
+                .col = node.col + @as(u16, @intCast(child.origin.col)),
+            });
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), collapsed_pics);
+
+    owned.toggleFold(0, arch_key);
+    try testing.expect(!disp.pictures[0].hidden);
+    const reopened = try item.widget().draw(context(arena, 50));
+    var reopened_pics: usize = 0;
+    stack.clearRetainingCapacity();
+    try stack.append(arena, .{ .surf = reopened, .row = 0, .col = 0 });
+    while (stack.pop()) |node| {
+        reopened_pics += node.surf.images.items.len;
+        for (node.surf.children) |child| {
+            try stack.append(arena, .{
+                .surf = child.surface,
+                .row = node.row + @as(u16, @intCast(child.origin.row)),
+                .col = node.col + @as(u16, @intCast(child.origin.col)),
+            });
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), reopened_pics);
+
+    var captionless = try ui_content.imagePart(arena, tui_images.mime_png, tui_images.test_png, null);
+    captionless.title = .{ .text = "Only PNG" };
+    const top_part: ui_content.Part = .{
+        .title = .{ .text = "Top" },
+        .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = "Hi" } }} },
+    };
+    owned.setSurface("Design", &.{ top_part, captionless });
+    const captionless_surf = try item.widget().draw(context(arena, 50));
+    var png_pics: usize = 0;
+    stack.clearRetainingCapacity();
+    try stack.append(arena, .{ .surf = captionless_surf, .row = 0, .col = 0 });
+    while (stack.pop()) |node| {
+        png_pics += node.surf.images.items.len;
+        for (node.surf.children) |child| {
+            try stack.append(arena, .{
+                .surf = child.surface,
+                .row = node.row + @as(u16, @intCast(child.origin.row)),
+                .col = node.col + @as(u16, @intCast(child.origin.col)),
+            });
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), png_pics);
+    for (0..captionless_surf.size.height) |row| {
+        const line = try rowOf(arena, captionless_surf, @intCast(row));
+        try testing.expect(std.mem.find(u8, line, "[image: png]") == null);
+    }
 }

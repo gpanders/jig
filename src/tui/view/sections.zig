@@ -9,6 +9,7 @@ const vxfw = vaxis.vxfw;
 
 const content = @import("../../protocol/content.zig");
 const folding = @import("../folds.zig");
+const images = @import("../images.zig");
 const syntax = @import("../text/syntax.zig");
 const transcripts = @import("../transcript.zig");
 const body_view = @import("body.zig");
@@ -35,6 +36,8 @@ pub const Options = struct {
     diff_bg: view_text.DiffBg = .{},
     /// The item whose parts a click on a title folds.
     place: ?Place = null,
+    /// Decoded PNG pictures owned by the enclosing display or tool item.
+    pictures: []const images.Picture = &.{},
 };
 
 /// Builds one row group for each section of `block`.
@@ -70,7 +73,9 @@ fn sectionWidget(
 ) Allocator.Error!?vxfw.Widget {
     const theme = options.theme;
     const part = section.blockOf(block);
-    var child = if (section.kind == .markdown and part.runs.len == 1)
+    const text_widget: ?vxfw.Widget = if (section.kind == .image)
+        null
+    else if (section.kind == .markdown and part.runs.len == 1)
         try view_markdown.widget(
             arena,
             part.slice(part.runs[0]),
@@ -87,7 +92,9 @@ fn sectionWidget(
             section.tokensOf(tokens),
             theme,
             options.diff_bg,
-        ) orelse return null;
+        );
+
+    var child = try attachSectionPictures(arena, section, text_widget, options.pictures) orelse return null;
 
     if (section.fold != .none) {
         const arrow = if (section.fold == .expanded) "\u{25be} " else "\u{25b8} ";
@@ -104,6 +111,26 @@ fn sectionWidget(
     const prefixed = try arena.create(view_text.Prefixed);
     prefixed.* = .{ .prefix = spaces, .child = child };
     return prefixed.widget();
+}
+
+fn attachSectionPictures(
+    arena: Allocator,
+    section: Section,
+    text_widget: ?vxfw.Widget,
+    pictures: []const images.Picture,
+) Allocator.Error!?vxfw.Widget {
+    if (section.kind == .title or section.kind == .actions or pictures.len == 0) return text_widget;
+    var items: std.ArrayList(vxfw.Widget) = .empty;
+    for (pictures) |pic| {
+        if (pic.hidden or pic.part != section.part) continue;
+        try items.append(arena, try pic.widget(arena));
+    }
+    if (items.items.len == 0) return text_widget;
+    if (text_widget) |text| try items.append(arena, text);
+    if (items.items.len == 1) return items.items[0];
+    const column = try arena.create(view_text.Column);
+    column.* = .{ .children = items.items };
+    return column.widget();
 }
 
 const ActionChip = struct {

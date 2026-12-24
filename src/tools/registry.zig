@@ -927,6 +927,8 @@ pub const Registry = struct {
                 .to = entry.to,
             };
             const output = entry.execute(entry.ctx, arena, about, input, abort, &diagnostics) catch |err| {
+                const aborted = if (abort) |latch| latch.isSet() else false;
+                if (err == error.Interrupted and aborted) break;
                 converterFailed(notify, entry.*, err, &diagnostics);
                 continue;
             };

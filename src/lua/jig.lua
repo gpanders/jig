@@ -276,7 +276,7 @@ jig.tool.namespaces = {}
 ---@class jig.ConverterInput Input passed to a registered converter's `execute` callback.
 ---@field mime string Source MIME type (for example `"text/html"` or `"image/svg+xml"`).
 ---@field data string Raw source bytes.
----@field path? string Path to the source artifact on disk, or `nil` in memory-only (`--no-session`) sessions.
+---@field path? string Path to the source artifact on disk, or `nil` for surface conversions and memory-only (`--no-session`) sessions.
 ---@field to string Target MIME type the converter declared in `to`.
 
 ---@class jig.ConverterResult Converted representation returned by a converter.

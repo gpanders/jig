@@ -531,7 +531,7 @@ end)
 
 ### Converters (`jig.converter`)
 
-Register MIME-to-MIME converters during `init.lua` with `jig.converter`. Jig runs matching converters in registration order when the `display` tool emits an artifact whose MIME type is not already `image/png`, `text/markdown`, or `text/plain` and a converter targets `image/png` or `text/markdown`.
+Register MIME-to-MIME converters during `init.lua` with `jig.converter`. Jig runs matching converters in registration order for `display` tool artifacts and `jig.ui.surfaces.set` parts whose MIME type is not already `image/png`, `text/markdown`, `text/plain`, `text/x-diff`, or `application/vnd.jig.*` when no `image/png` or `text/markdown` sibling is present and a converter targets `image/png` or `text/markdown`. Surface conversions run asynchronously with a content-hash cache and patch the stored surface with a quiet `surface_updated` once ready.
 
 ```lua
 jig.converter {
