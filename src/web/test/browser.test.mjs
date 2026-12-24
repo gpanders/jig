@@ -1924,6 +1924,47 @@ test("a swipe on a session in the phone list shows its actions", { skip }, async
   });
 });
 
+test("dragging a sheet moves it, and releasing it closes or restores it", { skip }, async () => {
+  await onPhone(async () => {
+    await load();
+    const sheet = `document.querySelector('dialog.sheet[aria-label="More actions"]')`;
+    const settled = `${sheet}.open && ${sheet}.getAnimations().length === 0`;
+    const top = () => evaluate(`${sheet}.getBoundingClientRect().top`);
+    const touch = (type, y) =>
+      devtools.send("Input.dispatchTouchEvent", { type, touchPoints: y == null ? [] : [{ x: 195, y }] }, session);
+    const open = async () => {
+      await evaluate(`document.querySelector('.pane header button[aria-label="More actions"], header button[aria-label="More actions"]').click()`);
+      await until(settled);
+      return top();
+    };
+    const drag = async (from, by) => {
+      await touch("touchStart", from);
+      for (let step = 1; step <= 6; step++) await touch("touchMove", from + (by * step) / 6);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    };
+
+    const rest = await open();
+    await drag(rest + 12, 40);
+    assert.ok((await top()) > rest + 20, "the sheet follows the handle down");
+    await touch("touchEnd");
+    await until(`${settled} && Math.abs(${sheet}.getBoundingClientRect().top - ${rest}) < 1`);
+
+    await drag(rest + 12, -120);
+    const raised = await top();
+    assert.ok(raised < rest && raised > rest - 60, `the sheet resists a drag up: ${rest} to ${raised}`);
+    await touch("touchEnd");
+    await until(`${settled} && Math.abs(${sheet}.getBoundingClientRect().top - ${rest}) < 1`);
+
+    for (const from of [12, 90]) {
+      if (!(await evaluate(`${sheet}.open`))) await open();
+      await drag(rest + from, 130);
+      await touch("touchEnd");
+      await until(`!${sheet}.open`);
+      assert.equal(await evaluate(`Boolean(document.querySelector("dialog[open]"))`), false, "a drag does not press a menu item");
+    }
+  });
+});
+
 test("on a phone a question opens as a sheet that can be put away and opened again", { skip }, async () => {
   await onPhone(async () => {
     await load();

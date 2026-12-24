@@ -9,10 +9,13 @@
   } = $props();
 
   const DISMISS_PX = 80;
+  const FLICK_PX_PER_MS = 0.5;
+  const START_PX = 6;
 
   let dialog: HTMLDialogElement;
   let offset = $state(0);
-  let dragged = false;
+  let dragging = $state(false);
+  let start: { x: number; y: number; time: number; handle: boolean } | null = null;
 
   $effect(() => {
     if (open && !dialog.open) {
@@ -24,20 +27,46 @@
     }
   });
 
-  function drag(event: PointerEvent) {
-    const handle = event.currentTarget as HTMLElement;
-    const start = event.clientY;
-    dragged = false;
-    handle.setPointerCapture(event.pointerId);
-    handle.onpointermove = (move) => {
-      offset = Math.max(0, move.clientY - start);
-      if (offset > 5) dragged = true;
-    };
-    handle.onpointerup = handle.onpointercancel = () => {
-      handle.onpointermove = handle.onpointerup = handle.onpointercancel = null;
-      if (offset > DISMISS_PX) close();
+  $effect(() => {
+    // Svelte adds touch listeners as passive, which cannot stop the scroll.
+    dialog.addEventListener("touchmove", move, { passive: false });
+    return () => dialog.removeEventListener("touchmove", move);
+  });
+
+  function touchstart(event: TouchEvent) {
+    const touch = event.touches[0];
+    const target = event.target as Element;
+    start = event.touches.length > 1
+      ? null
+      : { x: touch.clientX, y: touch.clientY, time: event.timeStamp, handle: target.closest(".handle") != null };
+  }
+
+  function move(event: TouchEvent) {
+    if (!start) return;
+    const { clientX, clientY } = event.touches[0];
+    const y = clientY - start.y;
+    if (!dragging) {
+      if (Math.abs(y) < START_PX) return;
+      const scrolls = dialog.scrollHeight > dialog.clientHeight;
+      const allowed = start.handle || !scrolls || (y > 0 && dialog.scrollTop <= 0);
+      if (!allowed || Math.abs(clientX - start.x) > Math.abs(y)) {
+        start = null;
+        return;
+      }
+      dragging = true;
+    }
+    event.preventDefault();
+    offset = y > 0 ? y : -4 * Math.sqrt(-y);
+  }
+
+  function touchend(event: TouchEvent) {
+    if (dragging && start) {
+      const flicked = offset > START_PX && offset / (event.timeStamp - start.time) > FLICK_PX_PER_MS;
+      if (event.type === "touchend" && (offset > DISMISS_PX || flicked)) close();
       else offset = 0;
-    };
+    }
+    dragging = false;
+    start = null;
   }
 </script>
 
@@ -47,12 +76,16 @@
   tabindex="-1"
   aria-label={label}
   bind:this={dialog}
-  style:transform={offset > 0 ? `translateY(${offset}px)` : undefined}
+  class:dragging
+  style:transform={offset === 0 ? undefined : `translateY(${offset}px)`}
+  ontouchstart={touchstart}
+  ontouchend={touchend}
+  ontouchcancel={touchend}
   onclose={() => !dialog.open && open && close()}
   onclick={(event) => event.target === dialog && close()}
 >
   <div class="body">
-    <button type="button" class="handle" aria-label="Close" onpointerdown={drag} onclick={() => !dragged && close()}></button>
+    <button type="button" class="handle" aria-label="Close" onclick={close}></button>
     {@render children()}
   </div>
 </dialog>
@@ -62,8 +95,9 @@
     position: fixed; inset: auto 0 0; margin: 0; padding: 0; border: 0;
     width: 100%; max-width: none; max-height: 85dvh; overflow-y: auto; overscroll-behavior: contain;
     background: var(--bg); color: var(--fg); border-radius: 20px 20px 0 0;
-    font-size: var(--font); white-space: normal;
+    font-size: var(--font); white-space: normal; box-shadow: 0 80px 0 var(--bg); transition: transform .2s ease-out;
   }
+  dialog.dragging { transition: none; }
   dialog[open] { animation: rise .25s cubic-bezier(.2, .8, .2, 1); }
   dialog:focus { outline: 0; }
   dialog::backdrop { background: rgb(0 0 0 / 35%); }
@@ -85,5 +119,6 @@
   @keyframes rise { from { transform: translateY(100%); } }
   @media (prefers-reduced-motion: reduce) {
     dialog[open] { animation: none; }
+    dialog { transition: none; }
   }
 </style>
