@@ -115,6 +115,8 @@ catalog: Core.CatalogState = .idle,
 warmer: CacheWarmer = .{},
 idle_timer: IdleTimer = .{},
 quiescent_grace: GraceTimer = .{},
+/// When the loop started, in Unix milliseconds.
+started_ms: i64 = 0,
 
 /// Grace period given to running `agent_quiescent` hooks before core shutdown
 /// aborts them.
@@ -1568,6 +1570,7 @@ pub fn main(core: *Core, root: *Session) void {
     self.tree = .init(&root_agent, core.retry.max_retries);
     defer self.tree.deinit(core.gpa);
     self.restoreAll();
+    self.started_ms = self.clock();
     for (core.startup_events) |event| {
         const copy = wire.own(Notice, core.gpa, event) catch {
             self.lose(self.rootAgent(), .notice);
@@ -2796,7 +2799,7 @@ fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
                 return (protocol.Message{ .notice = notice }).deinit(self.core.gpa);
             };
         }
-        return self.clients.send(self.core.gpa, agent.id, .{ .notice = notice });
+        return self.sendTo(agent, .{ .notice = notice });
     }
     if (message == .usage) {
         self.clients.sendToAgent(self.core.gpa, agent.id, message);
@@ -4226,7 +4229,7 @@ fn finishUiReload(self: *Loop, reloaded: Core.UiReloaded) void {
         }
         for (reloaded.notices) |notice| {
             if (tools.content.negotiateBundle(gpa, notice.content, ui.accept)) |bundle| {
-                ui.peer.send(.{ .notice = .{ .kind = notice.kind, .content = bundle } }, .exempt);
+                ui.peer.send(.{ .notice = self.stamped(.{ .kind = notice.kind, .content = bundle }) }, .exempt);
             } else |_| ui.peer.lose(.notice);
         }
         return;
@@ -4972,7 +4975,14 @@ fn sendEvents(self: *Loop, peer: Peer) void {
         self.clients.returned = null;
         self.send(.{ .prompts_returned = .{ .count = 0, .text = ret.text, .images = ret.images } });
     }
-    for (self.core.problems) |problem| self.sendNotice(problem.kind, problem.text);
+    for (self.core.problems) |problem| {
+        var notice = Notice.initPlain(self.core.gpa, problem.kind, problem.text) catch {
+            self.lose(self.rootAgent(), .notice);
+            continue;
+        };
+        notice.time = self.started_ms;
+        self.send(.{ .notice = notice });
+    }
     self.sendUnseenTo(peer, null);
 }
 
@@ -5012,7 +5022,7 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
     };
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = reply } };
     pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = outcome } }, .exempt);
-    const notes = copyNotes(gpa, attached.notes) catch &.{};
+    const notes = copyNotes(gpa, attached.notes, self.clock()) catch &.{};
     self.clients.uis.appendAssumeCapacity(.{
         .peer = pending.peer,
         .name = pending.name,
@@ -5046,7 +5056,7 @@ fn resendActionsTo(self: *Loop, peer: Peer) void {
     }
 }
 
-fn copyNotes(gpa: Allocator, notes: @FieldType(Core.Attached, "notes")) Allocator.Error![]const Notice {
+fn copyNotes(gpa: Allocator, notes: @FieldType(Core.Attached, "notes"), time: i64) Allocator.Error![]const Notice {
     const copies = try gpa.alloc(Notice, notes.len);
     var done: usize = 0;
     errdefer {
@@ -5054,7 +5064,7 @@ fn copyNotes(gpa: Allocator, notes: @FieldType(Core.Attached, "notes")) Allocato
         gpa.free(copies);
     }
     for (notes, copies) |note, *copy| {
-        copy.* = .{ .kind = note.kind, .content = try note.content.dupe(gpa) };
+        copy.* = .{ .kind = note.kind, .content = try note.content.dupe(gpa), .time = time };
         done += 1;
     }
     return copies;
@@ -5092,7 +5102,7 @@ fn sendUiNotes(self: *Loop, peer: Peer) void {
             self.lose(self.rootAgent(), .notice);
             continue;
         };
-        self.send(.{ .notice = .{ .kind = note.kind, .content = copy } });
+        self.send(.{ .notice = .{ .kind = note.kind, .content = copy, .time = note.time } });
     }
 }
 
@@ -7100,7 +7110,15 @@ fn send(self: *Loop, message: protocol.Message) void {
 /// Sends `message` as for `agent`: a message of its transcript or its
 /// queue reaches its subscribers only.
 fn sendTo(self: *Loop, agent: *const Node, message: protocol.Message) void {
-    self.clients.send(self.core.gpa, agent.id, message);
+    const sent: protocol.Message = if (message == .notice) .{ .notice = self.stamped(message.notice) } else message;
+    self.clients.send(self.core.gpa, agent.id, sent);
+}
+
+/// `notice` with the current time, unless it already has a time.
+fn stamped(self: *const Loop, notice: Notice) Notice {
+    var copy = notice;
+    if (copy.time == 0) copy.time = self.clock();
+    return copy;
 }
 
 /// Sends a copy of `value` as a message of kind `tag` for `agent`.

@@ -23845,7 +23845,7 @@ test "stop cancels open dialogs and waits for the functions of actions" {
     }
 }
 
-test "notices that come while no client subscribes reach the next client that subscribes" {
+test "notices that come while no client subscribes reach the next subscriber with their original time" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23865,6 +23865,8 @@ test "notices that come while no client subscribes reach the next client that su
         try harness.send(.detach);
         try harness.log.waitFor(.response, 1);
         const notify = harness.core.notifier();
+        try io.sleep(.fromSeconds(60), .awake);
+        const before = std.Io.Clock.real.now(io).toMilliseconds();
         notify.send(notify.ctx, .err, "the catalog could not be fetched");
         try replaceWith(arena, harness.core, catalog_models[0..1], "fake/a");
         const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(5));
@@ -23872,11 +23874,17 @@ test "notices that come while no client subscribes reach the next client that su
             if (!std.Io.Clock.awake.now(io).compare(.lt, deadline)) return error.Timeout;
             try io.sleep(.fromMilliseconds(1), .awake);
         }
+        const after = std.Io.Clock.real.now(io).toMilliseconds();
+        try io.sleep(.fromSeconds(60), .awake);
 
         try harness.subscribeFrom(next.deliveries());
         try next.waitFor(.notice, 2);
         var texts: std.ArrayList([]const u8) = .empty;
-        for (next.events.items) |event| if (event == .notice) try texts.append(arena, event.notice.text());
+        for (next.events.items) |event| if (event == .notice) {
+            try texts.append(arena, event.notice.text());
+            try testing.expect(event.notice.time >= before);
+            try testing.expect(event.notice.time <= after);
+        };
         try testing.expectEqualStrings("the catalog could not be fetched", texts.items[0]);
         try testing.expectEqualStrings("the model fake/late is not known any more; using fake/a", texts.items[1]);
     }

@@ -64,6 +64,9 @@ pub const Notice = struct {
     agents: []const []const u8 = &.{},
     /// Optional plain-text OS/terminal notification payload.
     alert: ?Alert = null,
+    /// When the core created the notice, in Unix milliseconds. A notice that
+    /// waited for a client keeps its original time.
+    time: i64 = 0,
 
     /// Notice severity.
     pub const Kind = enum { err, warning, info };
