@@ -1243,3 +1243,43 @@ function jig.models.text(req) end
 ---Returns read-only metadata for all available models.
 ---@return jig.ModelInfo[]
 function jig.models.list() end
+
+---@class jig.Task Handle to a concurrent task started with `jig.async.start`.
+---Implements `__close`: cancels the task and joins it when yieldable.
+---@field wait fun(self: jig.Task): boolean, ... Yields until the task completes and returns `true, ...` or `false, err`.
+---@field cancel fun(self: jig.Task) Cancels the task and its descendants without yielding.
+---@field done fun(self: jig.Task): boolean Returns whether the task has reached its terminal state.
+
+---Structured concurrency primitives scoped to the active request or script.
+jig.async = {}
+
+---Starts `fn` as a child task owned by the current request or script.
+---Unfinished tasks are canceled and joined automatically when the enclosing
+---request or script exits.
+---@param fn fun(): ...
+---@return jig.Task
+function jig.async.start(fn) end
+
+---Yields until any of the given tasks finishes and returns that task.
+---@param ... jig.Task
+---@return jig.Task
+function jig.async.waitany(...) end
+
+---Runs all functions concurrently and returns `results, errors` tables indexed
+---by argument position.
+---@param ... fun(): any
+---@return table, table
+function jig.async.all(...) end
+
+---Runs all functions concurrently, cancels and joins all losers once the first
+---finishes, and returns `winner_index, ok, ...`.
+---@param ... fun(): ...
+---@return integer, boolean, ...
+function jig.async.race(...) end
+
+---Races `fn` against a `seconds` timer. Returns `ok, ...` if `fn` finishes
+---first, or `false, "timeout"` after canceling and joining `fn`.
+---@param seconds number
+---@param fn fun(): ...
+---@return boolean, ...
+function jig.async.timeout(seconds, fn) end

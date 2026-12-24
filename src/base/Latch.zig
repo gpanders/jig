@@ -40,7 +40,13 @@ pub const Listener = struct {
 
     event: ?*std.Io.Event = null,
     latch: ?*Latch = null,
+    callback: ?Callback = null,
     node: std.DoublyLinkedList.Node = .{},
+
+    pub const Callback = struct {
+        ctx: *anyopaque,
+        call: *const fn (ctx: *anyopaque, io: std.Io) void,
+    };
 };
 
 /// Sets `listener`'s target when the signal is set, or immediately if already
@@ -56,6 +62,7 @@ pub fn listen(self: *const Latch, io: std.Io, listener: *Listener) void {
     if (latch.event.isSet()) {
         if (listener.event) |ev| ev.set(io);
         if (listener.latch) |child| child.set(io);
+        if (listener.callback) |cb| cb.call(cb.ctx, io);
     }
 }
 
@@ -79,6 +86,7 @@ pub fn set(self: *Latch, io: std.Io) void {
         const listener: *Listener = @fieldParentPtr("node", node);
         if (listener.event) |ev| ev.set(io);
         if (listener.latch) |child| child.set(io);
+        if (listener.callback) |cb| cb.call(cb.ctx, io);
     }
 }
 

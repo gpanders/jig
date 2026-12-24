@@ -827,8 +827,8 @@ const Streaming = struct {
         self.stream.chunks = .init(&self.stream.buffer);
         command.stream = &self.stream;
         self.task = host.io.concurrent(run, .{ self, host.io }) catch |err| return fail(state, command.argv[0], err);
-        if (host.job()) |job| {
-            job.own(&self.owned);
+        if (host.job() != null) {
+            host.own(&self.owned);
             if (host.lua_actor.canWait(state)) return self.waitNext(state);
         }
         return self.runHere(state);
@@ -875,6 +875,12 @@ const Streaming = struct {
     fn received(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
         const state = state_or_null orelse return 0;
         const self: *Streaming = @ptrFromInt(@as(usize, @intCast(context)));
+        if (self.host.lua_actor.running) |req| {
+            if (req.parent != null and req.isCanceled()) {
+                self.host.vm.raiseIfStopped(state);
+                lua.raise(state, "canceled", .{});
+            }
+        }
         if (!self.pushCall(state)) return self.push(state);
         const status = c.lua_pcallk(state, 1, 0, 0, context, passed);
         return passed(state, status, context);
@@ -966,6 +972,8 @@ const CommandRun = struct {
     }
 
     fn execute(self: *const CommandRun, io: std.Io) Outcome {
+        if (self.abort) |latch| if (latch.isSet()) return .aborted;
+        if (self.cancel) |latch| if (latch.isSet()) return .aborted;
         var child = std.process.spawn(io, .{
             .argv = self.argv,
             .cwd = if (self.cwd.len > 0) .{ .path = self.cwd } else .inherit,
@@ -1220,6 +1228,154 @@ const CommandRun = struct {
         }
     }
 };
+
+/// Cancels every task in table arg 1 (skipping optional integer index arg 2)
+/// and then invokes `close_fn` on each one in C via `lua_callk`, so the VM
+/// instruction count hook cannot interrupt teardown mid-loop.
+/// Upvalues: 1 = cancel_fn, 2 = close_fn.
+fn luaCloseAllTasks(raw: ?State) callconv(.c) c_int {
+    const state = raw orelse return 0;
+    const n = c.luaL_len(state, 1);
+    const skip: c.lua_Integer = if (c.lua_type(state, 2) == c.LUA_TNUMBER) c.lua_tointegerx(state, 2, null) else 0;
+    var i: c.lua_Integer = 1;
+    while (i <= n) : (i += 1) {
+        if (i == skip) continue;
+        c.luaL_checkstack(state, 2, "not enough stack space");
+        c.lua_pushvalue(state, c.lua_upvalueindex(1));
+        _ = c.lua_rawgeti(state, 1, i);
+        c.lua_callk(state, 1, 0, 0, null);
+    }
+    return closeAllNext(state, c.LUA_OK, 1);
+}
+
+fn closeAllNext(raw: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
+    const state = raw orelse return 0;
+    const n = c.luaL_len(state, 1);
+    const skip: c.lua_Integer = if (c.lua_type(state, 2) == c.LUA_TNUMBER) c.lua_tointegerx(state, 2, null) else 0;
+    var i: c.lua_Integer = @intCast(context);
+    while (i <= n) : (i += 1) {
+        if (i == skip) continue;
+        c.luaL_checkstack(state, 2, "not enough stack space");
+        c.lua_pushvalue(state, c.lua_upvalueindex(2));
+        _ = c.lua_rawgeti(state, 1, i);
+        c.lua_callk(state, 1, 0, @intCast(i + 1), closeAllNext);
+    }
+    return 0;
+}
+
+/// Installs `all`, `race`, and `timeout` onto the `jig.async` table.
+/// Expects stack `[..., async_tbl, sleep_fn, cancel_fn, close_fn]` with `start`
+/// and `waitany` already present on `async_tbl`. Pops `sleep_fn`, `cancel_fn`,
+/// and `close_fn`, leaving `async_tbl` on top of the stack.
+pub fn installAsyncCombinators(state: State) void {
+    const combinators_src =
+        \\local async_tbl, start, waitany, sleep, close_task, close_all = ...
+        \\local select, type, error, setmetatable = select, type, error, setmetatable
+        \\local unpack = table.unpack
+        \\local math_huge = math.huge
+        \\local max_timeout = 1e9
+        \\
+        \\function async_tbl.all(...)
+        \\  local n = select("#", ...)
+        \\  local fns = {}
+        \\  for i = 1, n do
+        \\    local fn = select(i, ...)
+        \\    if type(fn) ~= "function" then
+        \\      error("jig.async.all expects function arguments", 2)
+        \\    end
+        \\    fns[i] = fn
+        \\  end
+        \\  if n == 0 then return {}, {} end
+        \\  local tasks = {}
+        \\  local guard <close> = setmetatable({}, {
+        \\    __close = function() close_all(tasks) end,
+        \\  })
+        \\  for i = 1, n do
+        \\    tasks[i] = start(fns[i])
+        \\  end
+        \\  local results, errors = {}, {}
+        \\  for i = 1, n do
+        \\    local ok, val = tasks[i]:wait()
+        \\    if ok then
+        \\      results[i] = val
+        \\    else
+        \\      errors[i] = val
+        \\    end
+        \\  end
+        \\  return results, errors
+        \\end
+        \\
+        \\function async_tbl.race(...)
+        \\  local n = select("#", ...)
+        \\  if n == 0 then
+        \\    error("jig.async.race expects at least one function", 2)
+        \\  end
+        \\  local fns = {}
+        \\  for i = 1, n do
+        \\    local fn = select(i, ...)
+        \\    if type(fn) ~= "function" then
+        \\      error("jig.async.race expects function arguments", 2)
+        \\    end
+        \\    fns[i] = fn
+        \\  end
+        \\  local tasks = {}
+        \\  local guard <close> = setmetatable({}, {
+        \\    __close = function() close_all(tasks) end,
+        \\  })
+        \\  for i = 1, n do
+        \\    tasks[i] = start(fns[i])
+        \\  end
+        \\  local winner = waitany(unpack(tasks, 1, n))
+        \\  local winner_idx
+        \\  for i = 1, n do
+        \\    if tasks[i] == winner then
+        \\      winner_idx = i
+        \\      break
+        \\    end
+        \\  end
+        \\  close_all(tasks, winner_idx)
+        \\  return winner_idx, winner:wait()
+        \\end
+        \\
+        \\function async_tbl.timeout(seconds, fn)
+        \\  local invalid = type(seconds) ~= "number" or seconds ~= seconds or
+        \\    seconds < 0 or seconds == math_huge or seconds > max_timeout
+        \\  if invalid then
+        \\    error("jig.async.timeout: seconds must be a finite non-negative number", 2)
+        \\  end
+        \\  if type(fn) ~= "function" then
+        \\    error("jig.async.timeout expects a function", 2)
+        \\  end
+        \\  local work <close> = start(fn)
+        \\  local timer <close> = start(function()
+        \\    sleep(seconds)
+        \\  end)
+        \\  local winner = waitany(work, timer)
+        \\  if winner == work then
+        \\    timer:cancel()
+        \\    close_task(timer)
+        \\    return work:wait()
+        \\  end
+        \\  work:cancel()
+        \\  close_task(work)
+        \\  return false, "timeout"
+        \\end
+    ;
+    const base = c.lua_gettop(state) - 3;
+    if (c.luaL_loadbufferx(state, combinators_src, combinators_src.len, "=jig", "t") != c.LUA_OK) {
+        _ = c.lua_error(state);
+    }
+    c.lua_pushvalue(state, base);
+    _ = c.lua_getfield(state, base, "start");
+    _ = c.lua_getfield(state, base, "waitany");
+    c.lua_pushvalue(state, base + 1);
+    c.lua_pushvalue(state, base + 3);
+    c.lua_pushvalue(state, base + 2);
+    c.lua_pushvalue(state, base + 3);
+    c.lua_pushcclosure(state, luaCloseAllTasks, 2);
+    c.lua_callk(state, 6, 0, 0, null);
+    c.lua_settop(state, base);
+}
 
 /// Pushes `{ os = ..., arch = ... }` onto the Lua stack.
 pub fn pushPlatformTable(state: State) void {
