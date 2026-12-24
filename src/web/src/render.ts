@@ -496,21 +496,79 @@ const markdownBreaks = createMarkdown(true);
 
 /** The HTML of each top-level block of a Markdown text. */
 export function renderMarkdownBlocks(text: string, breaks = false): string[] {
+  return renderBlocks(text, breaks).blocks;
+}
+
+function renderBlocks(text: string, breaks: boolean) {
   const engine = breaks ? markdownBreaks : markdown;
-  const env = {};
+  const env: { references?: object } = {};
   const tokens = engine.parse(text, env);
   const blocks: string[] = [];
+  const lines: number[] = [];
   let depth = 0;
   let start = 0;
   for (let i = 0; i < tokens.length; i++) {
     depth += tokens[i].nesting;
     if (depth === 0) {
       blocks.push(engine.renderer.render(tokens.slice(start, i + 1), engine.options, env));
+      lines.push(tokens[start].map?.[0] ?? 0);
       start = i + 1;
     }
   }
   if (start < tokens.length) {
     blocks.push(engine.renderer.render(tokens.slice(start), engine.options, env));
   }
-  return blocks;
+  const references = Object.keys(env.references ?? {}).length > 0;
+  return { blocks, references, settled: references ? null : findSettled(text, lines) };
+}
+
+/**
+ * Finds the last block that starts after a blank line and whose first line is
+ * complete. Text added at the end cannot change the blocks before it.
+ */
+function findSettled(text: string, lines: number[]): Settled | null {
+  if (lines.length < 2 || text.includes("\r")) return null;
+  const starts = [0];
+  for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1)) starts.push(at + 1);
+  for (let index = lines.length - 1; index > 0; index--) {
+    const line = lines[index];
+    if (line === 0 || line + 1 >= starts.length) continue;
+    if (text.slice(starts[line - 1], starts[line]).trim() === "") return { offset: starts[line], blocks: index };
+  }
+  return null;
+}
+
+/** The blocks before `offset`, which appended text cannot change. */
+interface Settled {
+  offset: number;
+  blocks: number;
+}
+
+/**
+ * A `renderMarkdownBlocks` for text that grows. A call whose text extends the
+ * text of the previous call renders only the end of the text.
+ */
+export function createBlockRenderer(): typeof renderMarkdownBlocks {
+  let prefix = "";
+  let settled: string[] = [];
+  let settledBreaks = false;
+  return (text, breaks = false) => {
+    if (breaks !== settledBreaks || !text.startsWith(prefix)) {
+      prefix = "";
+      settled = [];
+      settledBreaks = breaks;
+    }
+    let rendered = renderBlocks(text.slice(prefix.length), breaks);
+    if (rendered.references && prefix) {
+      prefix = "";
+      settled = [];
+      rendered = renderBlocks(text, breaks);
+    }
+    const blocks = settled.concat(rendered.blocks);
+    if (rendered.settled) {
+      settled = blocks.slice(0, settled.length + rendered.settled.blocks);
+      prefix = text.slice(0, prefix.length + rendered.settled.offset);
+    }
+    return blocks;
+  };
 }

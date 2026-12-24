@@ -7,6 +7,8 @@ declare const hljs: {
 
 interface MarkdownToken {
   nesting: number;
+  /** The first line of a block and the line after its last. */
+  map?: [number, number] | null;
   content: string;
   attrGet(name: string): string | null;
   attrSet(name: string, value: string): void;

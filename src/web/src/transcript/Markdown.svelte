@@ -1,11 +1,10 @@
 <script lang="ts">
-  import { renderMarkdownBlocks } from "../render.ts";
+  import { createBlockRenderer } from "../render.ts";
 
   let { text = "", breaks = false, html }: { text?: string; breaks?: boolean; html?: string } = $props();
 
-  // Each top-level block renders on its own, so streaming text only replaces
-  // the blocks that changed. `html` is a page that is already rendered.
-  const blocks = $derived(html === undefined ? renderMarkdownBlocks(text, breaks) : [html]);
+  const render = createBlockRenderer();
+  const blocks = $derived(html === undefined ? render(text, breaks) : [html]);
 </script>
 
 <div class="md">
