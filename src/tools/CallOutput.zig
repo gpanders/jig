@@ -411,6 +411,32 @@ pub const Shaped = struct {
     omitted: u64,
 };
 
+pub fn render(arena: Allocator, data: anytype) Allocator.Error!tools.content.Body {
+    var spans: std.ArrayList(tools.content.Span) = .empty;
+    if (data.omitted) |bytes| {
+        const text = try arena.print("{d} earlier bytes omitted\n", .{bytes});
+        try spans.append(arena, .{ .text = text, .style = .{ .role = .muted } });
+    }
+    if (data.file) |path| {
+        const text = if (data.file_total != null)
+            try arena.print("first {s}: {s}\n", .{
+                try tools.sizeText(arena, data.file_bytes orelse 0),
+                path,
+            })
+        else
+            try arena.print("all output: {s}\n", .{path});
+        try spans.append(arena, .{ .text = text, .style = .{ .role = .muted } });
+    }
+    const output = data.output orelse "";
+    if (output.len > 0) try spans.append(arena, .{ .text = output });
+    for (data.denied orelse &.{}, 0..) |line, index| {
+        const gap = index == 0 and output.len > 0 and output[output.len - 1] != '\n';
+        const text = try std.mem.concat(arena, u8, &.{ if (gap) "\n" else "", line, "\n" });
+        try spans.append(arena, .{ .text = text, .style = .{ .role = .warning } });
+    }
+    return tools.content.segmentsBody(arena, spans.items);
+}
+
 /// Formats `available` (the tail of `total` bytes) with terminal cleaning, an
 /// omission header referencing `spilled` when cut, `denied` lines, and `status`.
 pub fn shape(

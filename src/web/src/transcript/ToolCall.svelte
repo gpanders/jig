@@ -33,8 +33,6 @@
   const label = $derived.by(() => {
     if (!job) return "";
     if (!job.status) return "background";
-    if (job.status === "exited") return job.code === 0 ? "completed" : job.code != null ? `exit ${job.code}` : "exited";
-    if (job.status === "signal") return job.code != null ? `signal ${job.code}` : "killed";
     return job.status;
   });
 

@@ -71,6 +71,9 @@ depends = ["site-data"]
 dir = "site"
 run = ["pnpm run build", "pnpm exec wrangler dev"]
 
+[tasks.protocol]
+run = "zig build protocol"
+
 [tasks.protocol-traces]
 dir = "site"
 run = "node protocol/record.ts"

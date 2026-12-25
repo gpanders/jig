@@ -9,6 +9,7 @@ const denials = @import("../sandbox/denials.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const helpers = @import("../testing.zig");
 const CallOutput = @import("CallOutput.zig");
+const explain = @import("denied.zig").explain;
 const Jobs = @import("job.zig").Jobs;
 const OutputFile = @import("OutputFile.zig");
 const Registry = @import("registry.zig").Registry;
@@ -51,18 +52,12 @@ pub const Args = struct {
 pub const Details = struct {
     /// Null unless the process exited on its own.
     exit_code: ?i32,
+    signal: ?u32 = null,
     elapsed_ms: u64,
     killed: Killed,
 };
 
-pub const Completion = struct {
-    label: []const u8,
-    status: Jobs.Status,
-    incomplete: bool,
-};
-
 pub const Output = struct {
-    command: ?Completion = null,
     /// The text for the model.
     text: []const u8,
     /// The part of `text` that was not shown while the command ran. Null when
@@ -75,7 +70,7 @@ pub const Output = struct {
     is_error: bool = false,
     details: Details = .{ .exit_code = null, .elapsed_ms = 0, .killed = .none },
     /// The job that the call started, read or stopped.
-    job: ?JobView = null,
+    job: ?u32 = null,
     /// The output of the command as the text holds it, without notes.
     output: ?[]const u8 = null,
     /// How many bytes of output came before `output` and are left out.
@@ -86,8 +81,6 @@ pub const Output = struct {
     file: ?[]const u8 = null,
     file_bytes: u64 = 0,
     file_total: u64 = 0,
-    /// Optional MIME-bundled body forwarded from an underlying background tool.
-    body: tools.content.Body = &.{},
 };
 
 /// Result data returned by `resultData`. Fields that do not apply are null.
@@ -96,13 +89,11 @@ pub const Data = struct {
 
     output: ?[]const u8 = null,
     code: ?i32 = null,
-    /// The signal that killed a job.
     signal: ?u32 = null,
     killed: ?KillReason = null,
     /// Seconds that the command ran.
     elapsed: ?f64 = null,
     job: ?u32 = null,
-    running: ?bool = null,
     /// How many bytes of output came before `output` and are left out.
     omitted: ?u64 = null,
     /// Sandbox denial lines recorded for this command.
@@ -111,8 +102,6 @@ pub const Data = struct {
     file: ?[]const u8 = null,
     file_bytes: ?u64 = null,
     file_total: ?u64 = null,
-    /// Optional MIME-bundled body forwarded from an underlying background tool.
-    body: ?tools.content.Body = null,
 };
 
 /// Structured details for a bash/job result: output, exit/kill status,
@@ -125,9 +114,19 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
         output.file_total
     else
         null;
-    const job = output.job orelse return .{
+    if (output.job) |id| return .{
+        .output = output.output,
+        .job = id,
+        .omitted = omitted,
+        .denied = denied,
+        .file = output.file,
+        .file_bytes = file_bytes,
+        .file_total = file_total,
+    };
+    return .{
         .output = output.output,
         .code = output.details.exit_code,
+        .signal = output.details.signal,
         .killed = killReason(output.details.killed),
         .elapsed = @as(f64, @floatFromInt(output.details.elapsed_ms)) / std.time.ms_per_s,
         .omitted = omitted,
@@ -136,44 +135,7 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
         .file_bytes = file_bytes,
         .file_total = file_total,
     };
-    var result: Data = .{
-        .output = output.output,
-        .job = job.id,
-        .omitted = omitted,
-        .denied = denied,
-        .file = output.file,
-        .file_bytes = file_bytes,
-        .file_total = file_total,
-        .body = if (output.body.len > 0) output.body else null,
-    };
-    switch (job.state) {
-        .started => {},
-        .running => result.running = true,
-        .ended => |status| {
-            result.running = false;
-            switch (status) {
-                .exited => |code| result.code = @intCast(code),
-                .signal => |signal| {
-                    result.code = @intCast(128 + signal);
-                    result.signal = signal;
-                },
-                .stopped => result.killed = .stopped,
-                .completed => result.code = 0,
-                .failed => result.code = 1,
-            }
-        },
-    }
-    return result;
 }
-
-pub const JobView = struct {
-    id: u32,
-    state: union(enum) {
-        started,
-        running,
-        ended: Jobs.Status,
-    },
-};
 
 pub const Killed = enum(u8) { none, timed_out, aborted, stopped };
 
@@ -302,90 +264,6 @@ fn timeoutSeconds(call: tools.Call, args: Args) ?i64 {
     return if (args.timeout) |given| given.value else default_timeout;
 }
 
-/// At most this many denials show, so that a command that is denied in a
-/// loop does not fill the result.
-const max_explained = 8;
-
-/// A line for each thing that the sandbox denied.
-pub fn explain(
-    env: tools.Env,
-    arena: std.mem.Allocator,
-    denied: []const denials.Denial,
-) std.mem.Allocator.Error![]const []const u8 {
-    var lines: std.ArrayList([]const u8) = .empty;
-    const render: tools.RenderContext = .{ .cwd = if (env.sandbox) |limits| limits.cwd else "" };
-    for (denied[0..@min(denied.len, max_explained)]) |denial| {
-        const access: ?sandbox.Access = if (std.mem.startsWith(u8, denial.operation, "file-write"))
-            .write
-        else if (std.mem.startsWith(u8, denial.operation, "file-read"))
-            .read
-        else
-            null;
-        const what = if (access) |given| switch (given) {
-            .write => "a write to",
-            .read => "a read of",
-        } else if (std.mem.startsWith(u8, denial.operation, "network"))
-            "a connection to"
-        else if (std.mem.startsWith(u8, denial.operation, "process-exec"))
-            "running"
-        else if (std.mem.eql(u8, denial.operation, "signal"))
-            "a signal to"
-        else
-            denial.operation;
-        const target = if (std.mem.eql(u8, denial.operation, "signal"))
-            signalled(denial.target)
-        else
-            render.path(denial.target);
-        var out: std.ArrayList(u8) = .empty;
-        try out.print(
-            arena,
-            "sandbox denied {s}{s}{s} by {s}",
-            .{ what, if (target.len == 0) "" else " ", target, denial.process },
-        );
-        const hints = if (env.sandbox) |limits| limits.hints else null;
-        if (access != null and hints != null and denial.target.len > 0) {
-            const names = try hints.?.may(hints.?.ctx, arena, env.sandbox.?.places, access.?, denial.target);
-            if (names.len > 0) {
-                try out.print(
-                    arena,
-                    "; {s} may {s} there",
-                    .{ try std.mem.join(arena, ", ", names), if (access.? == .write) "write" else "read" },
-                );
-            }
-        }
-        try lines.append(arena, out.items);
-    }
-    if (denied.len > max_explained) {
-        try lines.append(arena, try arena.print("sandbox denied {d} more", .{denied.len - max_explained}));
-    }
-    return lines.items;
-}
-
-/// The process in the target of a signal denial, such as `others [sleep(12)] signum:15`.
-fn signalled(target: []const u8) []const u8 {
-    const start = std.mem.findScalar(u8, target, '[') orelse return target;
-    const end = std.mem.findScalarPos(u8, target, start, ']') orelse return target;
-    return target[start + 1 .. end];
-}
-
-pub fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []const u8 {
-    return switch (status) {
-        .exited => |code| std.mem.print(
-            buffer,
-            "job {d} ended with exit code {d}, elapsed {d:.2}s",
-            .{ id, code, seconds },
-        ),
-        .signal => |signal| std.mem.print(
-            buffer,
-            "job {d} was killed by signal {d}, elapsed {d:.2}s",
-            .{ id, signal, seconds },
-        ),
-        .stopped => std.mem.print(buffer, "job {d} was stopped after {d:.2}s", .{ id, seconds }),
-        .completed => std.mem.print(buffer, "job {d} completed after {d:.2}s", .{ id, seconds }),
-        .failed => std.mem.print(buffer, "job {d} failed after {d:.2}s", .{ id, seconds }),
-    } catch buffer[0..0];
-}
-
 fn killGroup(signals: Signals, pid: std.posix.pid_t) void {
     // ziglint-ignore: Z026 -- the group may already be gone
     signals.send(.{ .group = pid }, .kill) catch {};
@@ -442,6 +320,7 @@ const DetachedProcess = struct {
     output: std.Io.File,
     call: sandbox.Call,
     signals: Signals,
+    details: []const u8 = "",
     drained: std.Io.Event = .unset,
     spill: Locked(SpillState) = .init(.{}),
 
@@ -569,7 +448,7 @@ const DetachedProcess = struct {
         killGroup(self.signals, self.pid);
         self.output.close(io);
         self.call.end(io);
-        return .{ .status = .{ .exited = 1 }, .incomplete = true, .command_event = true };
+        return .{ .status = .failed, .incomplete = true };
     }
 
     fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
@@ -611,23 +490,36 @@ const DetachedProcess = struct {
             if (guard.value.file) |*file| file.close(io);
         }
         self.call.end(io);
-        const status: Jobs.Status = if (handle.abort().isSet())
-            .stopped
-        else if (term) |got| if (got) |value| switch (value) {
-            .exited => |code| .{ .exited = code },
-            .signal => |signal| .{ .signal = @intCast(@backingInt(signal)) },
-            else => .{ .exited = 1 },
-        } else |_| .{ .exited = 1 } else .{ .exited = 1 };
-        return .{ .status = status, .incomplete = incomplete, .command_event = true };
+        if (handle.abort().isSet()) return .{ .status = .stopped };
+        const ended = term orelse return .{ .status = .failed };
+        const result = ended catch return .{ .status = .failed };
+        self.details = std.json.Stringify.valueAlloc(handle.gpa(), .{
+            .code = exitCode(result),
+            .signal = terminationSignal(result),
+        }, .{ .emit_null_optional_fields = false }) catch return .{ .status = .failed };
+        return .{ .status = .completed, .incomplete = incomplete, .details_json = self.details };
     }
 
     fn deinit(gpa: std.mem.Allocator, io: std.Io, raw: *anyopaque) void {
         const self: *DetachedProcess = @ptrCast(@alignCast(raw));
         if (self.spill.inner.file) |*file| file.deinit(gpa, io);
+        gpa.free(self.details);
         self.spill.inner.prefix.deinit(gpa);
         gpa.destroy(self);
     }
 };
+
+fn terminationSignal(term: std.process.Child.Term) ?u32 {
+    return if (term == .signal) @intCast(@backingInt(term.signal)) else null;
+}
+
+fn exitCode(term: std.process.Child.Term) u32 {
+    return switch (term) {
+        .exited => |value| value,
+        .signal => |signal| 128 + @as(u32, @intCast(@backingInt(signal))),
+        else => 1,
+    };
+}
 
 fn runCommand(
     ctx: tools.Context,
@@ -791,39 +683,18 @@ fn runCommand(
             .output = shaped.output,
             .omitted = shaped.omitted,
             .spilled = spilled,
-            .job = .{ .id = id, .state = .started },
+            .job = id,
             .file = if (spilled) |file| if (file.failure == null) file.path else null else null,
             .file_bytes = if (spilled) |file| file.bytes else 0,
             .file_total = if (spilled) |file| file.total else 0,
         };
     }
     const term = try exited.?;
-    if (ctx.call.background and ctx.call.callback == null and ctx.call.written == null) {
-        try out.flush();
-        return .{
-            .text = "",
-            .rest = "",
-            .command = .{
-                .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else command,
-                .status = switch (term) {
-                    .exited => |value| .{ .exited = value },
-                    .signal => |signal| .{ .signal = @intCast(@backingInt(signal)) },
-                    else => .{ .exited = 1 },
-                },
-                .incomplete = if (read) |result| if (result) |_| false else |_| true else true,
-            },
-            .spilled = if (out.file) |*file| try file.spilled(arena, out.total) else null,
-        };
-    }
     if (read) |result| {
         try result;
     }
 
-    const code: u32 = switch (term) {
-        .exited => |value| value,
-        .signal => |signal| 128 + @as(u32, @intCast(@backingInt(signal))),
-        else => 1,
-    };
+    const code = exitCode(term);
     const ended = switch (killed) {
         .aborted => try arena.print("[aborted by user, elapsed {d:.2}s]", .{seconds}),
         .stopped => try arena.print("[stopped by user, elapsed {d:.2}s]", .{seconds}),
@@ -853,13 +724,18 @@ fn runCommand(
         shaped = try shape(arena, shown, out.total, lines, ended, spilled);
     }
 
+    const direct = ctx.call.background and ctx.call.callback == null and ctx.call.written == null;
+    if (direct) try out.flush();
     if (ctx.call.written != null and killed == .none) {
         try out.setNote(shaped.notes);
     }
 
     return .{
         .text = shaped.text,
-        .rest = if (ctx.call.output != null) try out.unshownWithNotes(arena, shaped.notes) else null,
+        .rest = if (direct) "" else if (ctx.call.output != null)
+            try out.unshownWithNotes(arena, shaped.notes)
+        else
+            null,
         .problem = if (killed != .none) shaped.notes else null,
         .spilled = spilled,
         .is_error = killed != .none,
@@ -870,6 +746,7 @@ fn runCommand(
         .file_bytes = if (spilled) |file| file.bytes else 0,
         .file_total = if (spilled) |file| file.total else 0,
         .details = .{
+            .signal = if (killed == .none) terminationSignal(term) else null,
             .exit_code = if (killed == .none) @intCast(code) else null,
             .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
             .killed = killed,
@@ -1231,7 +1108,13 @@ test "bash reports a command killed by a signal as 128 plus the signal" {
     _ = dir.call("bash", .{ .command = "kill -TERM $$", .cwd = dir.root, .background = true });
     var abort: Latch = .{};
     const waited = (try jobs.wait(dir.arena(), "", 1, 5000, &abort, null)).?;
-    try testing.expectEqual(Jobs.Status{ .signal = 15 }, waited.report.status.?);
+    try testing.expectEqual(Jobs.Status.completed, waited.report.status.?);
+    const report = dir.call("job__wait", .{ .id = 1, .timeout = 5 });
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, dir.arena(), report.details_json, .{});
+    const result_data = value.object.get("result").?.object;
+    try testing.expectEqual(143, result_data.get("code").?.integer);
+    try testing.expectEqual(15, result_data.get("signal").?.integer);
+    try testing.expect(!value.object.contains("signal"));
 }
 
 test "bash runs in the requested cwd" {
@@ -1432,38 +1315,11 @@ pub fn renderResult(
     _: []const u8,
     data: Data,
 ) std.mem.Allocator.Error!tools.RenderedResult {
-    const body = if (data.body) |rich| rich else blk: {
-        const spans = try outputOf(arena, data);
-        break :blk try tools.content.segmentsBody(arena, spans);
+    const body = try CallOutput.render(arena, data);
+    if (data.job) |id| return .{
+        .summary = try tools.content.role(arena, try arena.print("job {d}", .{id}), .muted),
+        .body = body,
     };
-    if (data.job) |id| {
-        const active = data.running orelse
-            return .{
-                .summary = try tools.content.role(
-                    arena,
-                    try arena.print("job {d}", .{id}),
-                    .muted,
-                ),
-                .body = body,
-            };
-        const summary = if (active)
-            try tools.content.role(arena, "running", .muted)
-        else if (data.signal) |signal|
-            try tools.content.role(
-                arena,
-                try arena.print("signal {d}", .{signal}),
-                .warning,
-            )
-        else if (data.killed == .stopped)
-            try tools.content.role(arena, "stopped", .warning)
-        else
-            try tools.content.role(
-                arena,
-                try arena.print("exit {d}", .{data.code orelse 0}),
-                if (data.code orelse 0 == 0) .muted else .err,
-            );
-        return .{ .summary = summary, .body = body };
-    }
     const summary: tools.content.Content = if (data.killed) |killed| switch (killed) {
         .aborted => try tools.content.role(arena, "aborted", .warning),
         .stopped => try tools.content.role(arena, "stopped", .warning),
@@ -1473,32 +1329,6 @@ pub fn renderResult(
     else
         try tools.content.role(arena, try arena.print("exit {d}", .{data.code orelse 1}), .err);
     return .{ .summary = summary, .body = body };
-}
-
-fn outputOf(arena: std.mem.Allocator, data: Data) std.mem.Allocator.Error!tools.content.Content {
-    var spans: std.ArrayList(tools.content.Span) = .empty;
-    if (data.omitted) |bytes| {
-        const text = try arena.print("{d} earlier bytes omitted\n", .{bytes});
-        try spans.append(arena, .{ .text = text, .style = .{ .role = .muted } });
-    }
-    if (data.file) |path| {
-        const text = if (data.file_total != null)
-            try arena.print("first {s}: {s}\n", .{
-                try tools.sizeText(arena, data.file_bytes orelse 0),
-                path,
-            })
-        else
-            try arena.print("all output: {s}\n", .{path});
-        try spans.append(arena, .{ .text = text, .style = .{ .role = .muted } });
-    }
-    const output = data.output orelse "";
-    if (output.len > 0) try spans.append(arena, .{ .text = output });
-    for (data.denied orelse &.{}, 0..) |line, index| {
-        const gap = index == 0 and output.len > 0 and output[output.len - 1] != '\n';
-        const text = try std.mem.concat(arena, u8, &.{ if (gap) "\n" else "", line, "\n" });
-        try spans.append(arena, .{ .text = text, .style = .{ .role = .warning } });
-    }
-    return spans.items;
 }
 
 test "bash runs its command inside the sandbox" {
@@ -1720,6 +1550,24 @@ fn sleepMs(io: std.Io, ms: u64) void {
     std.Io.sleep(io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
 }
 
+test "job__wait keeps bash exit code 7 in the completed result" {
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    dir.jobs = &jobs;
+    const started = dir.call("bash", .{ .command = "exit 7", .cwd = dir.root, .background = true });
+    try testing.expectEqualStrings("{\"job\":1}", started.details_json);
+    const waited = dir.call("job__wait", .{ .id = 1, .timeout = 5 });
+    try testing.expect(!waited.is_error);
+    const data = try std.json.parseFromSliceLeaky(std.json.Value, dir.arena(), waited.details_json, .{});
+    try testing.expectEqualStrings("completed", (data.object.get("status") orelse return error.MissingStatus).string);
+    try testing.expectEqual(7, data.object.get("result").?.object.get("code").?.integer);
+    try testing.expect(!data.object.contains("code"));
+    try testing.expect(!data.object.contains("signal"));
+    try testing.expect(!data.object.contains("running"));
+}
+
 test "background bash returns job immediately and streams incremental output" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
@@ -1751,14 +1599,15 @@ test "background bash returns job immediately and streams incremental output" {
     const first = dir.call("job__output", .{ .id = 1 });
     try testing.expect(!first.is_error);
     try testing.expectStringStartsWith(first.text, "one\ntwo\n");
-    try testing.expect(std.mem.find(u8, first.text, "[job 1 ended with exit code 0") != null);
+    try testing.expect(std.mem.find(u8, first.text, "[job 1 completed") != null);
     try testing.expect(std.mem.find(u8, first.text, "output may be incomplete") == null);
-    try testing.expectEqualStrings(
-        "{\"output\":\"one\\ntwo\\n\",\"code\":0,\"job\":1,\"running\":false}",
-        first.details_json,
-    );
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, dir.arena(), first.details_json, .{});
+    try testing.expectEqualStrings("one\ntwo\n", report.object.get("output").?.string);
+    try testing.expectEqual(1, report.object.get("job").?.integer);
+    try testing.expectEqualStrings("completed", report.object.get("status").?.string);
+    try testing.expectEqual(0, report.object.get("result").?.object.get("code").?.integer);
     const again = dir.call("job__output", .{ .id = 1 });
-    try testing.expectStringStartsWith(again.text, "[job 1 ended with exit code 0");
+    try testing.expectStringStartsWith(again.text, "[job 1 completed");
     const shown = (try dir.registry.renderCall(dir.arena(), .{}, "job__output", "{\"id\":1}")).?;
     try testing.expectEqualStrings("job 1", try tools.content.plain(dir.arena(), shown.summary));
 }
@@ -1873,7 +1722,7 @@ test "job stop terminates job and marks output as stopped" {
     const stopped = dir.call("job__stop", .{ .id = 1 });
     try testing.expect(!stopped.is_error);
     try testing.expectEqualStrings("stopped job 1", stopped.text);
-    try testing.expectEqualStrings("{\"killed\":\"stopped\",\"job\":1,\"running\":false}", stopped.details_json);
+    try testing.expectEqualStrings("{\"job\":1,\"status\":\"stopped\"}", stopped.details_json);
     // The job ends once its command is gone, which a busy machine can take a while for.
     var out = dir.call("job__output", .{ .id = 1 });
     for (0..1000) |_| {
@@ -1942,7 +1791,7 @@ test "the background action moves a running command into a job, with the output 
         sleepMs(testing.io, 10);
     }
     const out = dir.call("job__output", .{ .id = 1 });
-    try testing.expectStringStartsWith(out.text, "\u{20AC}b\n[job 1 ended with exit code 0");
+    try testing.expectStringStartsWith(out.text, "\u{20AC}b\n[job 1 completed");
 }
 
 test "a command in the background keeps all of its long output in a file" {
@@ -1979,6 +1828,11 @@ test "a command in the background keeps all of its long output in a file" {
     dir.output = null;
     try testing.expect(std.mem.find(u8, moved.text, "[moved to the background as job 1") != null);
     try testing.expect(std.mem.find(u8, moved.text, "; all output is in ") != null);
+    const moved_data = try std.json.parseFromSliceLeaky(Data, arena, moved.details_json, .{});
+    try testing.expectEqual(1, moved_data.job);
+    try testing.expect(moved_data.omitted.? > 0);
+    try testing.expectStringEndsWith(moved_data.file.?, "call_1.txt");
+    try testing.expect(moved_data.file_bytes.? > tools.max_output_bytes);
     _ = try dir.write("go", "");
     for (0..500) |_| {
         if (jobs.running() == 0) break;
@@ -2221,7 +2075,7 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
     jobs.deinit();
     jobs_deinited = true;
     try testing.expectEqual(2, ends.lines.items.len);
-    try testing.expectStringStartsWith(ends.lines.items[0], "job 1 (`true`) ended with exit code 0");
+    try testing.expectStringStartsWith(ends.lines.items[0], "job 1 (bash) completed");
     const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, try dir.read("pid"), "\n"), 10);
     try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
 }
@@ -2297,7 +2151,7 @@ test "background bash end events include short output inline and truncate long o
     var saw_short = false;
     var saw_long = false;
     for (cap.lines.items) |line| {
-        if (std.mem.find(u8, line, "job 1 (`echo short-bash-output`) ended with exit code 0") != null) {
+        if (std.mem.find(u8, line, "job 1 (bash) completed") != null) {
             saw_short = true;
             try testing.expectStringEndsWith(line, "\n\nshort-bash-output");
             try testing.expect(std.mem.find(u8, line, "omitted") == null);

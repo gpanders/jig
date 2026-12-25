@@ -313,6 +313,10 @@ fn writeJson(jw: *Stringify, comptime T: type) WriterError!void {
 }
 
 fn writeJsonOptions(jw: *Stringify, comptime T: type, comptime add_background: bool) WriterError!void {
+    if (T == std.json.Value) {
+        try jw.beginObject();
+        return jw.endObject();
+    }
     switch (@typeInfo(T)) {
         .optional => |info| try writeJson(jw, info.child),
         .@"struct" => |info| {

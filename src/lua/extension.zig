@@ -13564,7 +13564,7 @@ test "Lua tools declare a background flag, run in background as coroutines, and 
         try testing.expectEqual(@as(i64, 1), one.get("id").?.integer);
         try testing.expectEqualStrings("always_bg", one.get("tool").?.string);
         try testing.expectEqualStrings("completed", one.get("status").?.string);
-        try testing.expect(!one.get("running").?.bool);
+        try testing.expect(!one.contains("running"));
         try testing.expect(std.mem.find(u8, one.get("output").?.string, "read:1│ world") != null);
 
         var other = ctx;
@@ -13695,6 +13695,13 @@ test "Lua job retains structured results across waits" {
             try testing.expectEqual(tools.Jobs.Status.completed, waited.report.status.?);
             details.* = waited.report.details_json;
         }
+        const reply = made.call(ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
+        try testing.expect(!reply.is_error);
+        const data = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), reply.details_json, .{});
+        try testing.expectEqualStrings("completed", data.object.get("status").?.string);
+        const final = data.object.get("result").?.object;
+        try testing.expectEqualStrings("inner", final.get("job").?.string);
+        try testing.expect(!final.get("items").?.array.items[1].object.get("ok").?.bool);
         jobs.shutdown();
         for (results) |details| {
             const value = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), details, .{});

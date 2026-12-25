@@ -650,7 +650,6 @@ pub const Nested = struct {
 };
 
 pub const Result = struct {
-    command: ?bash.Completion = null,
     text: []const u8,
     /// The part of `text` that the call did not show while it ran. Null when
     /// it showed nothing.
@@ -1261,7 +1260,6 @@ fn executeTool(
     const images = if (@hasField(@TypeOf(output), "images")) output.images else &.{};
     const body = withImages(arena, shown.body, images, output.text) catch shown.body;
     return .{
-        .command = if (module == bash) output.command else null,
         .text = output.text,
         .rest = rest,
         .problem = problem,

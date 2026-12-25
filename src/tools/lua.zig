@@ -153,14 +153,12 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
 
     try out.print(
         arena,
-        "Run Lua 5.5 in a fresh sandboxed VM. `print` streams live. Only printed output and non-nil " ++
-            "returns are kept. Stdlib: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, " ++
+        "Lua 5.5 sandbox. `print` streams live. Keeps printed text and non-nil " ++
+            "returns. Stdlib: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, " ++
             "text-only `load`, `jig` (no `io`, `os`, `require`, `debug`).\n" ++
-            "Tools: `local result, err = jig.tools.<name>(args, callback?)`. `result` holds the tool's " ++
-            "fields, or its text when it has none. `callback(value)` receives the tool's output, such as the " ++
-            "text formatted for the model or an event, as it arrives (non-nil stops). " ++
-            "`background = true` runs a call as a job; tools whose `background` defaults to `true` run as a job " ++
-            "unless `background = false` is passed. " ++
+            "`local result, err = jig.tools.<name>(args, callback?)`: fields or text. " ++
+            "`callback(value)` streams text or events until it returns non-nil. " ++
+            "`background = true` starts a job. `background = false` always waits. " ++
             "`jig.async` runs up to 16 concurrent ops (`jig.tools.*`, `jig.time.sleep`, `jig.models.text`, " ++
             "`jig.models.transcribe`, `jig.models.classify`). " ++
             "Tasks cancel and join on exit. `jig.post` posts to agents (default: self; no self-interrupt).\n" ++
@@ -403,7 +401,8 @@ fn resultTypeName(
     const seen = result_types orelse return full;
     if ((seen.counts.get(full) orelse 0) < 2) return full;
     if (seen.aliases.get(full)) |existing| return existing;
-    if (!isLuaIdentifier(name)) return full;
+    var parts = std.mem.splitScalar(u8, name, '.');
+    while (parts.next()) |part| if (!isLuaIdentifier(part)) return full;
     const alias = try arena.print("jig.result.{s}", .{name});
     try seen.aliases.put(arena, full, alias);
     try out.print(arena, "---@alias {s} {s}\n", .{ alias, full });
@@ -644,7 +643,7 @@ fn formatSchemaType(arena: Allocator, value: std.json.Value, depth: usize) Alloc
             if (try formatEnum(arena, enum_val.array.items)) |formatted| return formatted;
         }
     }
-    const kind_val = obj.get("type") orelse return "table";
+    const kind_val = obj.get("type") orelse return if (obj.count() == 0) "any" else "table";
     switch (kind_val) {
         .string => |kind| return formatKind(arena, obj, kind, depth),
         .array => |kinds| {
@@ -5655,20 +5654,19 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     }
     try testing.expect(std.mem.find(u8, desc, "jig.tools.lua") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.cd") == null);
-    const alias_pos = std.mem.find(u8, desc, "---@alias jig.result.bash ") orelse return error.TestUnexpectedResult;
-    const bash_return = std.mem.find(
-        u8,
-        desc,
-        "---@return jig.result.bash? result, string? err\nfunction jig.tools.bash(args) end",
-    ) orelse return error.TestUnexpectedResult;
-    const bash_param = std.mem.findLast(u8, desc[0..bash_return], "---@param args") orelse
+    const alias_pos = std.mem.find(u8, desc, "---@alias jig.result.job.") orelse return error.TestUnexpectedResult;
+    const alias_end = std.mem.findScalarPos(u8, desc, alias_pos, '\n') orelse return error.TestUnexpectedResult;
+    const report = desc[alias_pos..alias_end];
+    try testing.expect(std.mem.find(u8, report, "status") != null);
+    try testing.expect(std.mem.find(u8, report, "result") != null);
+    try testing.expect(std.mem.find(u8, report, "running:") == null);
+    const wait_pos = std.mem.find(u8, desc, "function jig.tools.job.wait(args) end") orelse
         return error.TestUnexpectedResult;
-    try testing.expect(alias_pos < bash_param);
-    try testing.expect(std.mem.find(
-        u8,
-        desc,
-        "---@return jig.result.bash? result, string? err\nfunction jig.tools.job.wait(args) end",
-    ) != null);
+    try testing.expect(alias_pos < wait_pos);
+    const signature = std.mem.findLast(u8, desc[0..wait_pos], "---@return ") orelse
+        return error.TestUnexpectedResult;
+    try testing.expectStringStartsWith(desc[signature..], "---@return jig.result.job.");
+    try testing.expect(std.mem.find(u8, desc, "---@alias jig.result.bash ") == null);
     try testing.expect(std.mem.find(u8, desc, "---@alias jig.result.read ") == null);
 
     const long_schema =

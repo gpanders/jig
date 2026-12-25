@@ -476,15 +476,13 @@ pub const Job = struct {
     started_ms: i64,
     /// Terminal state, or null while running.
     status: ?Job.Status = null,
-    /// Exit code or signal number when `status` is `exited` or `signal`.
-    code: ?u32 = null,
     /// Rendered final result body once ended.
     result: Body = &.{},
     /// Unix milliseconds when the job ended, or null while running.
     ended_ms: ?i64 = null,
 
     /// Final job state.
-    pub const Status = enum { completed, failed, stopped, exited, signal };
+    pub const Status = enum { completed, failed, stopped };
 
     pub fn deinit(self: Job, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
@@ -1224,8 +1222,6 @@ pub const Message = union(enum) {
         id: []const u8,
         /// Final job state.
         status: Job.Status,
-        /// Exit code or signal number when applicable.
-        code: ?u32 = null,
         /// Result parts.
         result: Body = &.{},
         /// End time in Unix milliseconds.

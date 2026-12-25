@@ -3918,7 +3918,6 @@ pub const Tui = struct {
             feed.transcript.startJob(
                 job.call_id,
                 job.status,
-                job.code,
                 job.result,
                 job.started_ms,
                 jobElapsedMs(job.started_ms, job.ended_ms),
@@ -3948,7 +3947,6 @@ pub const Tui = struct {
             if (!std.mem.eql(u8, job.id, ended.id)) continue;
             content.deinitBody(self.gpa, job.result);
             job.status = ended.status;
-            job.code = ended.code;
             if (job.progress.len > 0) {
                 self.gpa.free(job.progress);
                 job.progress = "";
@@ -3961,7 +3959,6 @@ pub const Tui = struct {
             feed.transcript.endJob(
                 job.call_id,
                 ended.status,
-                ended.code,
                 job.result,
                 jobElapsedMs(job.started_ms, ended.ended_ms),
             );
@@ -4076,7 +4073,6 @@ pub const Tui = struct {
             feed.transcript.startJob(
                 job.call_id,
                 job.status,
-                job.code,
                 job.result,
                 job.started_ms,
                 jobElapsedMs(job.started_ms, job.ended_ms),
@@ -4346,7 +4342,7 @@ pub const Tui = struct {
                 });
             }
         } else {
-            const glyph, const mark_style = jobStatusGlyph(job.status.?, job.code, theme);
+            const glyph, const mark_style = jobStatusGlyph(job.status.?, theme);
             try left.append(arena, .{ .text = glyph, .resolved = mark_style });
         }
         const short_id = shortJobSuffix(job.id);
@@ -4369,7 +4365,7 @@ pub const Tui = struct {
             .{ theme.selected, theme.selected, theme.selected }
         else if (job.status == null)
             .{ theme.tool_running, theme.tool_running_name, theme.tool_running_icon }
-        else if (jobStatusIsError(job.status.?, job.code))
+        else if (jobStatusIsError(job.status.?))
             .{ theme.tool_failed, theme.tool_failed_name, theme.tool_failed_icon }
         else
             .{ theme.tool_done, theme.tool_done_name, theme.tool_done_icon };
@@ -4434,11 +4430,11 @@ pub const Tui = struct {
             changes_at.* = if (changes_at.*) |prev| @min(prev, next_tick) else next_tick;
         }
         const right_text = if (job.status) |status|
-            try arena.print("{s} \u{b7} {s}", .{ try jobStatusText(arena, status, job.code), elapsed })
+            try arena.print("{s} \u{b7} {s}", .{ jobStatusText(status), elapsed })
         else
             elapsed;
         const right_role: content.Role = if (job.status) |status|
-            if (jobStatusIsError(status, job.code)) .err else .muted
+            if (jobStatusIsError(status)) .err else .muted
         else
             .muted;
         var right_spans: std.ArrayList(row_view.Span) = .empty;
@@ -4455,8 +4451,8 @@ pub const Tui = struct {
         return id;
     }
 
-    fn jobStatusIsError(status: protocol.Job.Status, code: ?u32) bool {
-        return status == .failed or status == .signal or (status == .exited and (code orelse 0) != 0);
+    fn jobStatusIsError(status: protocol.Job.Status) bool {
+        return status == .failed;
     }
 
     fn appendBlockSpans(
@@ -4491,28 +4487,20 @@ pub const Tui = struct {
 
     fn jobStatusGlyph(
         status: protocol.Job.Status,
-        code: ?u32,
         theme: *const view_theme.Theme,
     ) struct { []const u8, vaxis.Style } {
         return switch (status) {
             .completed => .{ "\u{2713}", theme.done },
             .stopped => .{ "\u{25a0}", theme.role(.muted) },
-            .failed, .signal => .{ "\u{2717}", theme.failed },
-            .exited => if ((code orelse 0) == 0) .{ "\u{2713}", theme.done } else .{ "\u{2717}", theme.failed },
+            .failed => .{ "\u{2717}", theme.failed },
         };
     }
 
-    fn jobStatusText(
-        arena: std.mem.Allocator,
-        status: protocol.Job.Status,
-        code: ?u32,
-    ) std.mem.Allocator.Error![]const u8 {
+    fn jobStatusText(status: protocol.Job.Status) []const u8 {
         return switch (status) {
             .completed => "done",
             .failed => "failed",
             .stopped => "stopped",
-            .exited => if (code) |c| if (c == 0) "done" else try arena.print("exit {d}", .{c}) else "exited",
-            .signal => if (code) |s| try arena.print("signal {d}", .{s}) else "killed",
         };
     }
 
@@ -15416,12 +15404,11 @@ test "a job marks its call row in the transcript of its agent, whichever pane ha
     try testing.expect(root.feed.transcript.items.items[0].tool.job_running);
     try harness.apply(.{ .job_ended = .{
         .id = try dupe("s/7"),
-        .status = .exited,
-        .code = 0,
+        .status = .completed,
         .ended_ms = now_ms,
     } });
     try testing.expect(!root.feed.transcript.items.items[0].tool.job_running);
-    try testing.expectEqual(protocol.Job.Status.exited, root.feed.transcript.items.items[0].tool.job_status.?);
+    try testing.expectEqual(protocol.Job.Status.completed, root.feed.transcript.items.items[0].tool.job_status.?);
 }
 
 test "background jobs strip debounces reveal, collapses with click-to-expand, and honors max_rows" {
@@ -15521,8 +15508,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     for ([_][]const u8{ "s1/4", "s1/3", "s1/2" }) |id| {
         try harness.apply(.{ .job_ended = .{
             .id = try testing.allocator.dupe(u8, id),
-            .status = .exited,
-            .code = 0,
+            .status = .completed,
             .ended_ms = now_ms,
         } });
     }
@@ -15746,8 +15732,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try harness.apply(.{ .job_started = try makeJob(testing.allocator, "s1/2", "c2", "bash", "quick check", now_ms) });
     try harness.apply(.{ .job_ended = .{
         .id = try testing.allocator.dupe(u8, "s1/2"),
-        .status = .exited,
-        .code = 1,
+        .status = .failed,
         .ended_ms = now_ms,
     } });
 
@@ -15761,7 +15746,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     const second_right = try row_view.plain(arena, tui.pane.view.job_rows[1].segments[1]);
     try testing.expect(std.mem.find(u8, first_left, "#1") != null);
     try testing.expectStringStartsWith(first_right, "enter Open \u{b7} x Stop \u{b7} ");
-    try testing.expect(std.mem.find(u8, second_right, "exit 1") != null);
+    try testing.expect(std.mem.find(u8, second_right, "failed") != null);
     try testing.expect(std.mem.find(u8, second_right, "Stop") == null);
 
     // Pressing x on running job 1 sends job_stop.

@@ -598,7 +598,7 @@ export function toolElapsedMs(
 }
 
 export function jobFailed(job: Job) {
-  return job.status === "failed" || job.status === "signal" || (job.status === "exited" && (job.code ?? 0) !== 0);
+  return job.status === "failed";
 }
 
 export interface TranscriptHost {

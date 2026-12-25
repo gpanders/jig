@@ -2279,17 +2279,12 @@ pub fn pushJobInfo(
     output: ?[]const u8,
 ) void {
     const status_name: []const u8 = if (summary.status) |ended| @tagName(ended) else "running";
-    const code: ?u32 = if (summary.status) |ended| (if (ended == .exited) ended.exited else null) else null;
-    const signal: ?u32 = if (summary.status) |ended| (if (ended == .signal) ended.signal else null) else null;
     lua.push(state, .{
         .id = summary.id,
         .tool = protocol.dottedToolName(arena, summary.tool) catch outOfMemory(state),
         .label = summary.label,
         .progress = summary.progress,
-        .running = summary.status == null,
         .status = status_name,
-        .code = code,
-        .signal = signal,
         .elapsed = @as(f64, @floatFromInt(summary.elapsed_ms)) / std.time.ms_per_s,
         .output = output,
     });

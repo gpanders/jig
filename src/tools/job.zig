@@ -1,6 +1,4 @@
-//! Background jobs and the `job__*` tools that manage them. One table holds
-//! both bash process jobs and generic background tool calls, scoped per
-//! starting agent.
+//! Background tools and their results.
 
 const std = @import("std");
 const Io = std.Io;
@@ -12,7 +10,8 @@ const owned = @import("../base/owned.zig");
 const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
-const bash = @import("bash.zig");
+const explain = @import("denied.zig").explain;
+const Spilled = @import("OutputFile.zig").Spilled;
 const schema = @import("schema.zig");
 const tools = @import("tools.zig");
 
@@ -23,6 +22,89 @@ const JobId = schema.Integer(.{
     .min = 1,
     .max = std.math.maxInt(u32),
 });
+
+const Lifecycle = enum { running, completed, failed, stopped };
+
+fn lifecycle(status: ?Jobs.Status) Lifecycle {
+    return if (status) |ended| switch (ended) {
+        .completed => .completed,
+        .failed => .failed,
+        .stopped => .stopped,
+    } else .running;
+}
+
+const JobData = struct {
+    job: ?u32 = null,
+    status: ?Lifecycle = null,
+    result: ?std.json.Value = null,
+    @"error": ?[]const u8 = null,
+    output: ?[]const u8 = null,
+    omitted: ?u64 = null,
+    denied: ?[]const []const u8 = null,
+    file: ?[]const u8 = null,
+    file_bytes: ?u64 = null,
+    file_total: ?u64 = null,
+    body: ?tools.content.Body = null,
+};
+
+pub const JobOutput = struct {
+    text: []const u8,
+    job: ?u32 = null,
+    status: ?Lifecycle = null,
+    details_json: []const u8 = "",
+    failure: ?[]const u8 = null,
+    output: ?[]const u8 = null,
+    omitted: u64 = 0,
+    denied: []const []const u8 = &.{},
+    file: ?[]const u8 = null,
+    file_bytes: u64 = 0,
+    file_total: u64 = 0,
+    body: tools.content.Body = &.{},
+};
+
+fn jobData(arena: Allocator, output: JobOutput) Allocator.Error!JobData {
+    const result: ?std.json.Value = if (output.status != .completed)
+        null
+    else if (output.details_json.len == 0)
+        null
+    else
+        std.json.parseFromSliceLeaky(std.json.Value, arena, output.details_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => .{ .string = output.details_json },
+        };
+    return .{
+        .job = output.job,
+        .status = output.status,
+        .result = result,
+        .@"error" = output.failure,
+        .output = if (output.job == null) output.text else output.output,
+        .omitted = if (output.omitted > 0) output.omitted else null,
+        .denied = if (output.denied.len > 0) output.denied else null,
+        .file = output.file,
+        .file_bytes = if (output.file != null) output.file_bytes else null,
+        .file_total = if (output.file_total > output.file_bytes) output.file_total else null,
+        .body = if (output.body.len > 0) output.body else null,
+    };
+}
+
+fn renderReport(arena: Allocator, _: []const u8, data: JobData) Allocator.Error!tools.RenderedResult {
+    const status = data.status orelse .running;
+    const body = data.body orelse try tools.CallOutput.render(arena, data);
+    return .{
+        .summary = try tools.content.role(arena, @tagName(status), if (status == .failed) .err else .muted),
+        .body = body,
+    };
+}
+
+fn invalid(detail: tools.Detail, message: []const u8) error{InvalidArguments} {
+    detail.set(message);
+    return error.InvalidArguments;
+}
+
+fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []const u8 {
+    const verb = if (status == .stopped) "was stopped" else @tagName(status);
+    return std.mem.print(buffer, "job {d} {s} after {d:.2}s", .{ id, verb, seconds }) catch "";
+}
 
 pub const status_tool = struct {
     pub const definition = .{
@@ -43,15 +125,11 @@ pub const status_tool = struct {
         }) = null,
     };
 
-    pub const Data = bash.Data;
-
-    pub fn resultData(arena: Allocator, output: bash.Output) Allocator.Error!Data {
-        if (output.job == null) return .{ .output = output.text };
-        return bash.resultData(arena, output);
-    }
+    pub const Data = JobData;
+    pub const resultData = jobData;
 
     pub fn renderResult(arena: Allocator, text: []const u8, data: Data) Allocator.Error!tools.RenderedResult {
-        if (data.job != null) return bash.renderResult(arena, text, data);
+        if (data.job != null) return renderReport(arena, text, data);
         const listed = data.output orelse text;
         const summary = if (std.mem.eql(u8, listed, "no background jobs"))
             "no jobs"
@@ -71,7 +149,7 @@ pub const status_tool = struct {
         detail: tools.Detail,
         arena: Allocator,
         args: Args,
-    ) !bash.Output {
+    ) !JobOutput {
         const lease = try acquireJobs(rt, detail);
         defer lease.release();
         const agent_id = env.metadata.agent_id orelse "";
@@ -102,9 +180,9 @@ pub const output_tool = struct {
         id: JobId,
     };
 
-    pub const Data = bash.Data;
-    pub const resultData = bash.resultData;
-    pub const renderResult = bash.renderResult;
+    pub const Data = JobData;
+    pub const resultData = jobData;
+    pub const renderResult = renderReport;
 
     pub fn execute(
         env: tools.Env,
@@ -112,7 +190,7 @@ pub const output_tool = struct {
         detail: tools.Detail,
         arena: Allocator,
         args: Args,
-    ) !bash.Output {
+    ) !JobOutput {
         const lease = try acquireJobs(rt, detail);
         defer lease.release();
         const id: u32 = @intCast(args.id.value);
@@ -148,9 +226,9 @@ pub const wait_tool = struct {
 
     const default_seconds: i64 = 30;
 
-    pub const Data = bash.Data;
-    pub const resultData = bash.resultData;
-    pub const renderResult = bash.renderResult;
+    pub const Data = JobData;
+    pub const resultData = jobData;
+    pub const renderResult = renderReport;
 
     pub fn execute(
         env: tools.Env,
@@ -159,7 +237,7 @@ pub const wait_tool = struct {
         detail: tools.Detail,
         arena: Allocator,
         args: Args,
-    ) !bash.Output {
+    ) !JobOutput {
         const lease = try acquireJobs(rt, detail);
         defer lease.release();
         const id: u32 = @intCast(args.id.value);
@@ -197,9 +275,9 @@ pub const stop_tool = struct {
         id: JobId,
     };
 
-    pub const Data = bash.Data;
-    pub const resultData = bash.resultData;
-    pub const renderResult = bash.renderResult;
+    pub const Data = JobData;
+    pub const resultData = jobData;
+    pub const renderResult = renderReport;
 
     pub fn execute(
         env: tools.Env,
@@ -207,17 +285,18 @@ pub const stop_tool = struct {
         detail: tools.Detail,
         arena: Allocator,
         args: Args,
-    ) !bash.Output {
+    ) !JobOutput {
         const lease = try acquireJobs(rt, detail);
         defer lease.release();
         const id: u32 = @intCast(args.id.value);
         return switch (lease.jobs.stop(env.metadata.agent_id orelse "", id)) {
             .stopped => .{
                 .text = try arena.print("stopped job {d}", .{id}),
-                .job = .{ .id = id, .state = .{ .ended = .stopped } },
+                .job = id,
+                .status = .stopped,
             },
             .not_found => missing(detail, arena, id),
-            .not_running => bash.invalid(detail, try arena.print("job {d} is not running", .{id})),
+            .not_running => invalid(detail, try arena.print("job {d} is not running", .{id})),
         };
     }
 
@@ -227,34 +306,32 @@ pub const stop_tool = struct {
 };
 
 fn acquireJobs(rt: tools.Runtime, detail: tools.Detail) !tools.Runtime.JobsLease {
-    return rt.acquireJobs() orelse return bash.invalid(detail, "background jobs are not available here");
+    return rt.acquireJobs() orelse return invalid(detail, "background jobs are not available here");
 }
 
-fn missing(detail: tools.Detail, arena: Allocator, id: u32) !bash.Output {
-    return bash.invalid(detail, try arena.print("there is no job {d}", .{id}));
+fn missing(detail: tools.Detail, arena: Allocator, id: u32) !JobOutput {
+    return invalid(detail, try arena.print("there is no job {d}", .{id}));
 }
 
 fn summarize(arena: Allocator, id: i64) Allocator.Error!tools.RenderedCall {
     return .{ .summary = try tools.content.text(arena, try arena.print("job {d}", .{id})) };
 }
 
-fn formatStatus(arena: Allocator, info: Jobs.Summary) !bash.Output {
+fn formatStatus(arena: Allocator, info: Jobs.Summary) !JobOutput {
     const seconds = @as(f64, @floatFromInt(info.elapsed_ms)) / std.time.ms_per_s;
     var line_buffer: [256]u8 = undefined;
     const text = if (info.status) |ended|
-        try arena.print("[{s}]", .{bash.statusLine(&line_buffer, info.id, ended, seconds)})
+        try arena.print("[{s}]", .{statusLine(&line_buffer, info.id, ended, seconds)})
     else
         try arena.print("[job {d} ({s}) is running, elapsed {d:.2}s]", .{ info.id, info.tool, seconds });
     return .{
         .text = text,
-        .job = .{
-            .id = info.id,
-            .state = if (info.status) |ended| .{ .ended = ended } else .running,
-        },
+        .job = info.id,
+        .status = lifecycle(info.status),
     };
 }
 
-fn formatList(arena: Allocator, listed: []const Jobs.Summary) !bash.Output {
+fn formatList(arena: Allocator, listed: []const Jobs.Summary) !JobOutput {
     if (listed.len == 0) {
         return .{ .text = "no background jobs" };
     }
@@ -267,7 +344,7 @@ fn formatList(arena: Allocator, listed: []const Jobs.Summary) !bash.Output {
             try out.print(
                 arena,
                 "{s} ({s})",
-                .{ bash.statusLine(&line_buffer, info.id, ended, seconds), info.tool },
+                .{ statusLine(&line_buffer, info.id, ended, seconds), info.tool },
             );
         } else {
             try out.print(arena, "job {d} ({s}): running ({d:.2}s)", .{ info.id, info.tool, seconds });
@@ -282,23 +359,26 @@ fn formatReport(
     id: u32,
     report: Jobs.Report,
     override_line: ?[]const u8,
-) !bash.Output {
+) !JobOutput {
     const seconds = @as(f64, @floatFromInt(report.elapsed_ms)) / std.time.ms_per_s;
     var line_buffer: [256]u8 = undefined;
     const line = override_line orelse if (report.status) |ended|
         try arena.print("[{s}{s}]", .{
-            bash.statusLine(&line_buffer, id, ended, seconds),
+            statusLine(&line_buffer, id, ended, seconds),
             if (report.incomplete) Jobs.incomplete_note else "",
         })
     else
         try arena.print("[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
     const watch = if (report.call != 0) if (env.sandbox) |limits| limits.watch else null else null;
     const denied = if (watch) |found| try found.record.take(arena, report.call) else &.{};
-    const lines = try bash.explain(env, arena, denied);
-    const shaped = try bash.shape(arena, report.text, report.text.len + report.omitted, lines, line, report.file);
-    const file = report.file orelse bash.Spilled{};
+    const lines = try explain(env, arena, denied);
+    const total = report.text.len + report.omitted;
+    const shaped = try tools.CallOutput.shape(arena, report.text, total, lines, line, report.file);
+    const file = report.file orelse Spilled{};
     return .{
         .text = shaped.text,
+        .details_json = report.details_json,
+        .failure = if (report.status == .failed) report.details_json else null,
         .output = shaped.output,
         .omitted = shaped.omitted,
         .denied = lines,
@@ -309,10 +389,8 @@ fn formatReport(
             report.body
         else
             &.{},
-        .job = .{
-            .id = id,
-            .state = if (report.status) |ended| .{ .ended = ended } else .running,
-        },
+        .job = id,
+        .status = lifecycle(report.status),
     };
 }
 
@@ -448,7 +526,7 @@ pub const Jobs = struct {
             arena: Allocator,
             io: Io,
             total: u64,
-        ) Allocator.Error!?bash.Spilled = null,
+        ) Allocator.Error!?Spilled = null,
         state: *anyopaque,
         run: *const fn (handle: Handle, state: *anyopaque) Outcome,
         deinit: *const fn (gpa: Allocator, io: Io, state: *anyopaque) void,
@@ -537,11 +615,10 @@ pub const Jobs = struct {
         /// True when output may be incomplete (for example, pipe left open).
         incomplete: bool = false,
         /// True to format the end event using the command/label style (`describe`).
-        command_event: bool = false,
         /// Optional custom header line for the end event (text still capped at `max_event_result`).
         event_header: ?[]const u8 = null,
         /// The file that holds all of a long output.
-        spilled: ?bash.Spilled = null,
+        spilled: ?Spilled = null,
     };
 
     /// Generic background task specification registered with `Jobs.startTask`.
@@ -568,20 +645,14 @@ pub const Jobs = struct {
             arena: Allocator,
             io: Io,
             total: u64,
-        ) Allocator.Error!?bash.Spilled = null,
+        ) Allocator.Error!?Spilled = null,
         /// Opaque state owned by the job until `deinit` runs when the job is freed.
         state: *anyopaque,
         run: *const fn (handle: Handle, state: *anyopaque) Outcome,
         deinit: *const fn (gpa: Allocator, io: Io, state: *anyopaque) void,
     };
 
-    pub const Status = union(enum) {
-        exited: u32,
-        signal: u32,
-        completed,
-        failed,
-        stopped,
-    };
+    pub const Status = protocol.Job.Status;
 
     pub const Summary = struct {
         id: u32,
@@ -611,7 +682,7 @@ pub const Jobs = struct {
         elapsed_ms: u64,
         call: u64,
         /// The file that keeps all of the output, or why it failed.
-        file: ?bash.Spilled = null,
+        file: ?Spilled = null,
         /// Optional MIME-bundled body returned by the underlying tool when finished.
         body: tools.content.Body = &.{},
     };
@@ -1631,21 +1702,6 @@ const CallState = struct {
         restart_point: *tools.Context.RestartPoint,
         result: tools.Result,
     ) Jobs.Outcome {
-        if (result.command) |command| {
-            const label = handle.gpa().dupe(u8, command.label) catch return .{ .status = .failed };
-            {
-                const guard = handle.job.jobs.mutex.lock(handle.io());
-                defer guard.unlock(handle.io());
-                handle.gpa().free(handle.job.label);
-                handle.job.label = label;
-            }
-            return .{
-                .status = if (handle.abort().isSet()) .stopped else command.status,
-                .incomplete = command.incomplete,
-                .command_event = true,
-                .spilled = result.spilled,
-            };
-        }
         const shown = result.rest != null or handle.job.hasOutput();
         if (result.rest) |rest| {
             handle.job.append(rest);
@@ -1672,7 +1728,12 @@ const CallState = struct {
         return .{
             .status = status,
             .text = text,
-            .details_json = result.details_json,
+            .details_json = if (result.is_error)
+                result.failure()
+            else if (result.details_json.len > 0 or result.text.len == 0)
+                result.details_json
+            else
+                std.json.Stringify.valueAlloc(arena, result.text, .{}) catch return .{ .status = .failed },
             .body = result.body,
             .spilled = result.spilled,
         };
@@ -2064,7 +2125,7 @@ const Job = struct {
         arena: Allocator,
         io: Io,
         total: u64,
-    ) Allocator.Error!?bash.Spilled = null,
+    ) Allocator.Error!?Spilled = null,
     /// Spill file metadata returned by the call, owned by the jobs allocator.
     spilled: ?tools.CallOutput.Spilled = null,
     state: *anyopaque = undefined,
@@ -2194,7 +2255,10 @@ const Job = struct {
             try read_spill(self.state, arena, io, self.total)
         else
             null;
-        const details = try arena.dupe(u8, self.details_json);
+        const details = if (self.status == .failed and self.details_json.len == 0)
+            "job failed"
+        else
+            try arena.dupe(u8, self.details_json);
         self.read_to = next_read_to;
         if (mark_result_read) self.result_returned = true;
         if (self.status != null and lost + skip == 0) self.result_read = true;
@@ -2472,12 +2536,10 @@ const Job = struct {
             event_arena.allocator(),
             self.id,
             self.tool,
-            self.label,
             final_status,
             seconds,
             preview,
             outcome.incomplete,
-            outcome.command_event,
             outcome.event_header,
         );
         if (!quiet) ended.send(ended.ctx, self.agent_id, self.tool, self.id, text, self.end_body);
@@ -2543,29 +2605,23 @@ fn formatEvent(
     arena: Allocator,
     id: u32,
     tool: []const u8,
-    label: []const u8,
     status: Jobs.Status,
     seconds: f64,
     preview: EventText,
     incomplete: bool,
-    command_event: bool,
     event_header: ?[]const u8,
 ) []const u8 {
     var header_buf: [256]u8 = undefined;
-    const header = if (command_event) hdr: {
-        const line = describe(&header_buf, id, label, status, seconds);
-        break :hdr if (incomplete) arena.print("{s}{s}", .{ line, Jobs.incomplete_note }) catch line else line;
-    } else event_header orelse blk: {
+    const header = event_header orelse blk: {
         const verb = switch (status) {
             .completed => "completed",
             .failed => "failed",
             .stopped => "was stopped",
-            .exited, .signal => "ended",
         };
         break :blk std.mem.print(
             &header_buf,
-            "job {d} ({s}) {s} after {d:.1}s",
-            .{ id, tool, verb, seconds },
+            "job {d} ({s}) {s} after {d:.1}s{s}",
+            .{ id, tool, verb, seconds, if (incomplete) Jobs.incomplete_note else "" },
         ) catch "job ended";
     };
     if (preview.cut == .head) {
@@ -2592,16 +2648,6 @@ pub fn describe(buffer: []u8, id: u32, command: []const u8, status: Jobs.Status,
     const shown = command[0..content.cut(command, 80)];
     const ellipsis = if (shown.len < command.len) "\u{2026}" else "";
     return switch (status) {
-        .exited => |code| std.mem.print(
-            buffer,
-            "job {d} (`{s}{s}`) ended with exit code {d} after {d:.1}s",
-            .{ id, shown, ellipsis, code, seconds },
-        ),
-        .signal => |signal| std.mem.print(
-            buffer,
-            "job {d} (`{s}{s}`) was killed by signal {d} after {d:.1}s",
-            .{ id, shown, ellipsis, signal, seconds },
-        ),
         .stopped => std.mem.print(
             buffer,
             "job {d} (`{s}{s}`) was stopped after {d:.1}s",
@@ -2697,8 +2743,8 @@ test "job output compacts without losing readable bytes or changing the omitted 
 test "a job line cuts a long command between characters" {
     var buffer: [256]u8 = undefined;
     const xs: [79]u8 = @splat('x');
-    const line = describe(&buffer, 1, xs ++ "\u{20AC}", .{ .exited = 0 }, 1);
-    try std.testing.expectEqualStrings("job 1 (`" ++ xs ++ "\u{2026}`) ended with exit code 0 after 1.0s", line);
+    const line = describe(&buffer, 1, xs ++ "\u{20AC}", .completed, 1);
+    try std.testing.expectEqualStrings("job 1 (" ++ xs ++ "\u{2026}) completed after 1.0s", line);
 }
 
 test "the background flag and its default decide whether a call runs as a job" {
@@ -2810,6 +2856,9 @@ test "the background flag and its default decide whether a call runs as a job" {
     try testing.expect(std.mem.find(u8, waited.text, "streamed") != null);
     try testing.expect(std.mem.find(u8, waited.text, "args={\"x\":\"bg\"}") != null);
     try testing.expect(std.mem.find(u8, waited.text, "completed") != null);
+
+    const final = try std.json.parseFromSliceLeaky(std.json.Value, arena, waited.details_json, .{});
+    try testing.expectEqualStrings("args={\"x\":\"bg\"}", final.object.get("result").?.string);
 
     const listed = reg.call(ctx, arena, "job__status", "{}");
     try testing.expect(!listed.is_error);
@@ -2925,6 +2974,12 @@ test "a wait on a running job times out and job__stop ends it" {
         }
     };
 
+    const Failure = struct {
+        fn run(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            return tools.plainResult(arena, "invalid region", true);
+        }
+    };
+
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2934,6 +2989,12 @@ test "a wait on a running job times out and job__stop ends it" {
         .description = "Hold.",
         .parameters_json = "{}",
         .execute = Hold.run,
+    });
+    try builder.register(.{
+        .name = "fail",
+        .description = "Fail.",
+        .parameters_json = "{}",
+        .execute = Failure.run,
     });
     const reg = builder.registry();
 
@@ -2952,6 +3013,8 @@ test "a wait on a running job times out and job__stop ends it" {
     };
 
     try testing.expect(!reg.call(ctx, arena, "hold", "{\"background\":true}").is_error);
+    const pending = reg.call(ctx, arena, "job__status", "{\"id\":1}");
+    try testing.expectEqualStrings("{\"job\":1,\"status\":\"running\"}", pending.details_json);
     const timed = (try jobs.wait(arena, "s", 1, 20, &abort, null)).?;
     try testing.expect(timed.timed_out);
     try testing.expect(timed.report.status == null);
@@ -2961,6 +3024,17 @@ test "a wait on a running job times out and job__stop ends it" {
     try testing.expect(!stopped.is_error);
     try testing.expect(std.mem.find(u8, stopped.text, "was stopped") != null);
     try testing.expectEqualStrings("job 1 is not running", reg.call(ctx, arena, "job__stop", "{\"id\":1}").text);
+    const stopped_data = try std.json.parseFromSliceLeaky(std.json.Value, arena, stopped.details_json, .{});
+    try testing.expectEqualStrings("stopped", stopped_data.object.get("status").?.string);
+    try testing.expect(!stopped_data.object.contains("result"));
+    try testing.expect(!reg.call(ctx, arena, "fail", "{\"background\":true}").is_error);
+    for (0..2) |_| {
+        const rejected = reg.call(ctx, arena, "job__wait", "{\"id\":2,\"timeout\":5}");
+        const failure = try std.json.parseFromSliceLeaky(std.json.Value, arena, rejected.details_json, .{});
+        try testing.expectEqualStrings("failed", failure.object.get("status").?.string);
+        try testing.expectEqualStrings("invalid region", failure.object.get("error").?.string);
+        try testing.expect(!failure.object.contains("result"));
+    }
 }
 
 test "an agent keeps at most max_ended_jobs ended jobs and removes read ones first" {
@@ -3075,7 +3149,7 @@ test "Jobs.Handle.handoff transfers a running call to a replacement task without
         const Self = @This();
         fn run(handle: Jobs.Handle, _: *anyopaque) Jobs.Outcome {
             handle.append("from handoff\n");
-            return .{ .status = .{ .exited = 7 }, .command_event = true };
+            return .{ .status = .completed, .details_json = "{\"code\":7}" };
         }
         fn deinit(gpa: Allocator, _: Io, raw: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(raw));
@@ -3140,7 +3214,7 @@ test "Jobs.Handle.handoff transfers a running call to a replacement task without
     try testing.expect(std.mem.find(u8, started.text, "job 1") != null);
 
     const waited = (try jobs.wait(arena, "s", 1, 5000, &abort, null)).?;
-    try testing.expectEqual(Jobs.Status{ .exited = 7 }, waited.report.status.?);
+    try testing.expectEqual(Jobs.Status.completed, waited.report.status.?);
     try testing.expectEqualStrings("from handoff\n", waited.report.text);
     const list = try jobs.list(arena, "s");
     try testing.expectEqual(@as(usize, 1), list.len);

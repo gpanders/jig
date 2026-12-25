@@ -352,7 +352,7 @@ test("toolElapsedMs uses background job duration once the job ends", async () =>
   };
   assert.equal(toolElapsedMs(tool, runningJob, "running", 4500), 3500);
   assert.equal(
-    toolElapsedMs(tool, { ...runningJob, status: "exited", code: 0, ended_ms: 3400 }, "done", 5000),
+    toolElapsedMs(tool, { ...runningJob, status: "completed", ended_ms: 3400 }, "done", 5000),
     2400,
   );
   assert.equal(toolElapsedMs({ startedMs: null, elapsedMs: 650 } as Parameters<typeof toolElapsedMs>[0], undefined, "done", 5000), 650);

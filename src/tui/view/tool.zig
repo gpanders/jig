@@ -1225,14 +1225,8 @@ const Header = struct {
                 .completed => "completed",
                 .failed => "failed",
                 .stopped => "stopped",
-                .exited => if (tool.job_code) |c|
-                    if (c == 0) "exit 0" else try arena.print("exit {d}", .{c})
-                else
-                    "exited",
-                .signal => if (tool.job_code) |s| try arena.print("signal {d}", .{s}) else "killed",
             };
-            const is_err = status == .failed or status == .signal or
-                (status == .exited and (tool.job_code orelse 0) != 0);
+            const is_err = status == .failed;
             try summary_segments.append(arena, .{
                 .text = label,
                 .style = theme.role(if (is_err) .err else .muted),
@@ -1557,11 +1551,10 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     );
 
     var bg_failed: TestTool = try .init(arena, .ok, "false", &.{}, "", false);
-    bg_failed.tool.job_status = .exited;
-    bg_failed.tool.job_code = 1;
+    bg_failed.tool.job_status = .failed;
     bg_failed.tool.elapsed_ms = 2100;
     const bg_failed_surface = try bg_failed.draw(arena, 36);
-    try testing.expectEqualStrings("\u{2717} bash false  2.1s \u{b7} exit 1", try rowText(arena, bg_failed_surface, 0));
+    try testing.expectEqualStrings("\u{2717} bash false  2.1s \u{b7} failed", try rowText(arena, bg_failed_surface, 0));
     try testing.expectEqual(default_theme.failed, cellAt(bg_failed_surface, 0, 0).?.style);
     try testing.expectEqual(default_theme.tool_failed_name, cellAt(bg_failed_surface, 2, 0).?.style);
     try testing.expectEqual(default_theme.tool_failed, cellAt(bg_failed_surface, 8, 0).?.style);

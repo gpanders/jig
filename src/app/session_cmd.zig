@@ -651,7 +651,6 @@ const CompactJob = struct {
     progress: []const u8,
     started_ms: i64,
     status: ?protocol.Job.Status,
-    code: ?u32,
     ended_ms: ?i64,
 };
 
@@ -770,7 +769,6 @@ fn writeInspectJson(
             .progress = job.progress,
             .started_ms = job.started_ms,
             .status = job.status,
-            .code = job.code,
             .ended_ms = job.ended_ms,
         };
     }

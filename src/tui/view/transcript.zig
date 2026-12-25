@@ -2112,8 +2112,7 @@ test "active and settled groups coalesce failed calls past the tail and count fa
 
     done.setTools(.coalesced);
     done.items.items[1].tool.job_running = false;
-    done.items.items[1].tool.job_status = .exited;
-    done.items.items[1].tool.job_code = 0;
+    done.items.items[1].tool.job_status = .completed;
     try testing.expectEqualSlices(u16, &.{ 1, 0 }, try heightsOf(arena, &done));
     const rejoined = try surfaceOf(arena, &done, 0);
     try testing.expectEqualStrings("  2 tool calls \u{25b8}", try rowOf(arena, rejoined, 0));

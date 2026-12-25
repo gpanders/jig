@@ -85,17 +85,14 @@ jig = {}
 ---@field set fun(name: string, value: any, opts?: jig.VarOptions) Sets `name` to a JSON-encodable `value`, or removes it when `value` is nil. Pass `{ persist = true }` in `opts` to save the value in the agent's journal.
 ---@field list fun(): table<string, any> Returns all of the agent's variables keyed by name.
 
----@alias jig.JobStatus "running"|"exited"|"signal"|"completed"|"failed"|"stopped"
+---@alias jig.JobStatus "running"|"completed"|"failed"|"stopped"
 
 ---@class jig.JobInfo Snapshot of a background job belonging to the calling agent.
 ---@field id integer Job number.
 ---@field tool string Tool name that started the job.
 ---@field label string Short label for the job (the command for `bash`, or the tool name).
 ---@field progress string Live one-line progress text while running, or `""` when unset or ended.
----@field running boolean True while the job is still running.
 ---@field status jig.JobStatus Current or terminal state of the job.
----@field code? integer Process exit code when `status` is `"exited"`.
----@field signal? integer Signal number when `status` is `"signal"`.
 ---@field elapsed number Elapsed time in seconds.
 ---@field output? string Buffered output or result text (present on `ctx.jobs.get(id)`).
 

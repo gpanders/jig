@@ -1716,7 +1716,7 @@ test "Tracker.apply removes a running job when job_started replaces it with a fi
             .agent = "s",
             .tool = "bash",
             .started_ms = 1,
-            .status = .exited,
+            .status = .completed,
         } },
     });
     try testing.expectEqual(@as(usize, 0), tracker.running_jobs.count());

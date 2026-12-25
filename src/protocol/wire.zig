@@ -587,8 +587,7 @@ test "every message is one line and reads back as the same message" {
         } },
         .{ .job_ended = .{
             .id = "s/1",
-            .status = .exited,
-            .code = 0,
+            .status = .completed,
             .result = &.{.{
                 .bundle = .{ .entries = &.{
                     .{ .mime = "text/plain", .value = .{ .text = "ok" } },

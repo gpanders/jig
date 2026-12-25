@@ -2515,7 +2515,6 @@ pub const Core = struct {
         errdefer display.deinit(gpa);
         const result = try tools.content.dupeBody(gpa, entry.result);
         errdefer tools.content.deinitBody(gpa, result);
-        const mapped: MappedJobStatus = if (entry.status) |st| mapJobStatus(st) else .{};
         return .{
             .id = id,
             .agent = agent,
@@ -2526,25 +2525,9 @@ pub const Core = struct {
             .progress = progress,
             .display = display,
             .started_ms = entry.started_ms,
-            .status = mapped.status,
-            .code = mapped.code,
+            .status = entry.status,
             .result = result,
             .ended_ms = entry.ended_ms,
-        };
-    }
-
-    const MappedJobStatus = struct {
-        status: ?protocol.Job.Status = null,
-        code: ?u32 = null,
-    };
-
-    fn mapJobStatus(status: Jobs.Status) MappedJobStatus {
-        return switch (status) {
-            .completed => .{ .status = .completed, .code = null },
-            .failed => .{ .status = .failed, .code = null },
-            .stopped => .{ .status = .stopped, .code = null },
-            .exited => |code| .{ .status = .exited, .code = code },
-            .signal => |sig| .{ .status = .signal, .code = sig },
         };
     }
 
@@ -2621,11 +2604,9 @@ pub const Core = struct {
         errdefer self.gpa.free(wire_id);
         try job_finished_tw.check(.dupe_body);
         const body = try tools.content.dupeBody(self.gpa, result);
-        const mapped = mapJobStatus(status);
         self.events.putUncancelable(self.io, .{ .message = .{ .job_ended = .{
             .id = wire_id,
-            .status = mapped.status.?,
-            .code = mapped.code,
+            .status = status,
             .result = body,
             .ended_ms = ended_ms,
         } } }) catch unreachable;
@@ -20060,7 +20041,7 @@ test "a child agent waits for its background job and gets its end event" {
     const last_sub = sub_wake[sub_wake.len - 1];
     try testing.expect(last_sub == .post);
     try testing.expectEqualStrings("job_end", last_sub.post.name);
-    try testing.expect(std.mem.find(u8, last_sub.post.text, "ended with exit code 0") != null);
+    try testing.expect(std.mem.find(u8, last_sub.post.text, "completed") != null);
 
     const root_wake = harness.script.answered(5).?.messages;
     try testing.expect(jobEventEndsWith(root_wake[root_wake.len - 1], "agent 1 finished\n\njob finished"));
@@ -23243,8 +23224,7 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     for (harness.log.events.items) |ev| switch (ev) {
         .job_ended => |ended| if (std.mem.eql(u8, ended.id, "s/1")) {
             saw_end1 = true;
-            try testing.expectEqual(protocol.Job.Status.exited, ended.status);
-            try testing.expectEqual(@as(?u32, 0), ended.code);
+            try testing.expectEqual(protocol.Job.Status.completed, ended.status);
             try testing.expect(std.mem.find(u8, ended.result[0].bundle.plain().?, "hello-stream") != null);
         },
         .job_removed => |removed| if (std.mem.eql(u8, removed, "s/1")) {
