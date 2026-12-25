@@ -1480,6 +1480,7 @@ test("tabs reorder by drag, sessions open in new tabs, and unread replies show d
   await evaluate(`send(0, "ping")`);
   await until(`paneText(0).includes("pong") && location.hash.length > 1`);
   const firstId = await evaluate(`decodeURIComponent(location.hash.slice(1))`);
+  await until(`document.querySelector('.session[data-session=${JSON.stringify(firstId)}]')?.closest(".session-row")?.querySelector(".live.none")`);
 
   // Create a second session in the focused pane so the first session is in the sidebar.
   await evaluate(`location.hash = "new"`);
