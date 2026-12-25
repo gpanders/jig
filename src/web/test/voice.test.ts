@@ -1,23 +1,28 @@
 import assert from "node:assert/strict";
-import { mock, test } from "node:test";
+import { test } from "node:test";
 import { Connection } from "../src/connection.svelte.ts";
 import { base64 } from "../src/base64.ts";
 import { Pane } from "../src/pane.svelte.ts";
-import {
-  downsamplePcm,
-  encodeAudio,
-  encodeWav,
-  formatDuration,
-  insertTranscript,
-  joinTranscript,
-  MAX_AUDIO_BYTES,
-  openTranscribeStream,
-  pickAudioMimeType,
-  rmsAmplitude,
-  toPcm16,
-  TranscribeStreamError,
-  transcribeWsUrl,
-} from "../src/footer/voice.ts";
+import { encodeAudio, formatDuration, MAX_AUDIO_BYTES, pickAudioMimeType } from "../src/footer/voice.ts";
+
+const audio = { media_type: "audio/webm", data: "AAEC" };
+const recording = (data = audio.data) => ({ audio: { ...audio, data }, url: "", seconds: 7, problem: "" });
+
+function setup() {
+  const sent: { method: string; params: unknown }[] = [];
+  const dones: (((result: unknown, error?: { code: string; message?: string }) => void) | undefined)[] = [];
+  const panes: Pane[] = [];
+  const connection = new Connection((method, params, done) => {
+    sent.push({ method, params });
+    dones.push(done as (typeof dones)[number]);
+    return 0;
+  }, { panes: () => panes, focused: () => panes[0] });
+  const pane = new Pane(connection, "s");
+  panes.push(pane);
+  /** The prompts sent so far, each with its response callback. */
+  const prompts = () => sent.flatMap(({ method, params }, i) => (method === "prompt_send" ? [{ params, done: dones[i]! }] : []));
+  return { pane, prompts };
+}
 
 test("pickAudioMimeType selects the first supported audio type", () => {
   assert.equal(pickAudioMimeType((mime) => mime === "audio/mp4"), "audio/mp4");
@@ -30,29 +35,6 @@ test("formatDuration renders minutes and zero-padded seconds", () => {
   assert.equal(formatDuration(7), "0:07");
   assert.equal(formatDuration(65), "1:05");
   assert.equal(formatDuration(-3), "0:00");
-});
-
-test("insertTranscript trims and inserts with clean spacing", () => {
-  assert.deepEqual(insertTranscript("", "  hello world \n", 0, 0), {
-    value: "hello world",
-    cursor: 11,
-  });
-  assert.deepEqual(insertTranscript("fix the bug", "now", 11, 11), {
-    value: "fix the bug now",
-    cursor: 15,
-  });
-  assert.deepEqual(insertTranscript("fix the bug", "really ", 4, 4), {
-    value: "fix really the bug",
-    cursor: 10,
-  });
-  assert.deepEqual(insertTranscript("hello world", "there", 6, 11), {
-    value: "hello there",
-    cursor: 11,
-  });
-  assert.deepEqual(insertTranscript("keep this", "   ", 4, 4), {
-    value: "keep this",
-    cursor: 4,
-  });
 });
 
 test("encodeAudio base64-encodes non-empty audio blobs and rejects empty or oversized input", async () => {
@@ -71,146 +53,6 @@ test("encodeAudio base64-encodes non-empty audio blobs and rejects empty or over
   await assert.rejects(() => encodeAudio(oversized), /too large/i);
 });
 
-test("Pane.submit preserves voice promptMedium on early returns and failed sends", async () => {
-  mock.timers.enable({ apis: ["setTimeout"] });
-  try {
-    const sent: { method: string; params: unknown }[] = [];
-    const dones: (((result: unknown, error?: { code: string; message?: string }) => void) | undefined)[] = [];
-    const panes: Pane[] = [];
-    const connection = new Connection((method, params, done) => {
-      sent.push({ method, params });
-      dones.push(done);
-      return 0;
-    }, { panes: () => panes, focused: () => panes[0] });
-    const pane = new Pane(connection, "s");
-    panes.push(pane);
-
-    pane.prompt = "dictated draft";
-    pane.promptMedium = "voice";
-    pane.attachments.push({
-      id: 1,
-      name: "bad.png",
-      previewUrl: "",
-      image: null,
-      error: "decode failed",
-      encoding: false,
-      done: Promise.resolve(),
-    });
-
-    await pane.submit(false);
-    assert.equal(sent.length, 0);
-    assert.equal(pane.prompt, "dictated draft");
-    assert.equal(pane.promptMedium, "voice");
-
-    pane.attachments = [];
-    await pane.submit(false);
-    assert.equal(sent.length, 1);
-    assert.equal(sent[0].method, "prompt_send");
-    assert.deepEqual(sent[0].params, { agent: "s", text: "dictated draft", medium: "voice" });
-    assert.equal(pane.prompt, "");
-    assert.equal(pane.promptMedium, "text");
-
-    dones[0]?.(undefined, { code: "busy", message: "try again" });
-    assert.equal(pane.prompt, "dictated draft");
-    assert.equal(pane.promptMedium, "voice");
-
-    await pane.submit(false);
-    assert.equal(sent.length, 2);
-    assert.deepEqual(sent[1].params, { agent: "s", text: "dictated draft", medium: "voice" });
-    dones[1]?.({});
-    assert.equal(pane.prompt, "");
-    assert.equal(pane.promptMedium, "text");
-    mock.timers.tick(5000);
-  } finally {
-    mock.timers.reset();
-  }
-});
-
-test("Pane.transcribe calls action_run with typed args and returns text and model", async () => {
-  const sent: { method: string; params: unknown }[] = [];
-  const dones: (((result: unknown, error?: { code: string; message?: string }) => void) | undefined)[] = [];
-  const panes: Pane[] = [];
-  const connection = new Connection((method, params, done) => {
-    sent.push({ method, params });
-    dones.push(done);
-    return 0;
-  }, { panes: () => panes, focused: () => panes[0] });
-  const pane = new Pane(connection, "s");
-  panes.push(pane);
-
-  const pending = pane.transcribe({ data: "AAEC", media_type: "audio/mp4" });
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].method, "action_run");
-  assert.deepEqual(sent[0].params, {
-    agent: "s",
-    name: "transcribe",
-    args: { data: "AAEC", media_type: "audio/mp4" },
-  });
-  dones[0]?.({ text: "hello from voice", model: "openai/gpt-4o-transcribe" });
-  assert.deepEqual(await pending, { text: "hello from voice", model: "openai/gpt-4o-transcribe" });
-
-  const failing = pane.transcribe({ data: "AAEC", media_type: "audio/webm" });
-  dones[1]?.(undefined, { code: "action_failed", message: "auth expired" });
-  await assert.rejects(() => failing, /auth expired/);
-
-  const interim = pane.transcribe({
-    data: "AAEC",
-    media_type: "audio/wav",
-    interim: true,
-  });
-  assert.deepEqual(sent[2].params, {
-    agent: "s",
-    name: "transcribe",
-    args: {
-      data: "AAEC",
-      media_type: "audio/wav",
-      interim: true,
-    },
-  });
-  dones[2]?.({ text: "partial" });
-  assert.deepEqual(await interim, { text: "partial", model: "" });
-
-  pane.prompt = "spoken prompt";
-  await pane.submit(false, "voice");
-  assert.equal(sent[3].method, "prompt_send");
-  assert.deepEqual(sent[3].params, { agent: "s", text: "spoken prompt", medium: "voice" });
-
-  pane.prompt = "typed prompt";
-  await pane.submit(false);
-  assert.equal(sent[4].method, "prompt_send");
-  assert.deepEqual(sent[4].params, { agent: "s", text: "typed prompt" });
-});
-
-test("downsamplePcm and encodeWav produce a valid 16-bit mono RIFF WAVE buffer", () => {
-  const input = new Float32Array(480);
-  for (let i = 0; i < input.length; i++) input[i] = Math.sin((2 * Math.PI * 440 * i) / 48_000) * 0.5;
-  const down = downsamplePcm(input, 48_000, 16_000);
-  assert.equal(down.length, 160);
-  assert.ok(rmsAmplitude(down) > 0.2);
-  assert.equal(rmsAmplitude(new Float32Array(160)), 0);
-
-  const pcm = toPcm16(down);
-  const encoded = encodeWav([pcm.subarray(0, 50), pcm.subarray(50)], 16_000);
-  assert.equal(encoded.media_type, "audio/wav");
-  const raw = Buffer.from(encoded.data, "base64");
-  assert.equal(raw.subarray(0, 4).toString("ascii"), "RIFF");
-  assert.equal(raw.subarray(8, 12).toString("ascii"), "WAVE");
-  assert.equal(raw.subarray(12, 16).toString("ascii"), "fmt ");
-  assert.equal(raw.subarray(36, 40).toString("ascii"), "data");
-  assert.equal(raw.readUInt32LE(24), 16_000);
-  assert.equal(raw.readUInt16LE(22), 1);
-  assert.equal(raw.readUInt16LE(34), 16);
-  assert.equal(raw.readUInt32LE(40), down.length * 2);
-  assert.equal(raw.length, 44 + down.length * 2);
-  for (let i = 0; i < pcm.length; i++) assert.equal(raw.readInt16LE(44 + i * 2), pcm[i]);
-});
-
-test("toPcm16 scales samples to 16 bits and clamps those out of range", () => {
-  assert.deepEqual([...toPcm16(new Float32Array([0, 0.5, 1, 2, -0.5, -1, -2]))], [
-    0, 16384, 32767, 32767, -16384, -32768, -32768,
-  ]);
-});
-
 test("base64 encodes binary data of any length with or without a built-in encoder", (t) => {
   const builtIn = Object.getOwnPropertyDescriptor(Uint8Array.prototype, "toBase64");
   t.after(() => {
@@ -222,139 +64,74 @@ test("base64 encodes binary data of any length with or without a built-in encode
   for (const input of inputs) assert.equal(base64(input), Buffer.from(input).toString("base64"));
 });
 
-test("joinTranscript and transcribeWsUrl format streaming transcripts and WS endpoints", () => {
-  assert.equal(joinTranscript("", "hello"), "hello");
-  assert.equal(joinTranscript("first", ""), "first");
-  assert.equal(joinTranscript("first sentence", "  second "), "first sentence second");
+test("a recording is sent with the typed text and images, and the prompt box is empty at once", async () => {
+  const { pane, prompts } = setup();
+  const image = { media_type: "image/png", data: "iVBO" };
+  pane.prompt = "In ws.zig:";
+  pane.restore("", [image]);
+  pane.recording = recording();
+  await pane.submit(false);
+  assert.deepEqual(prompts()[0].params, { agent: "s", text: "In ws.zig:", images: [image], audio });
+  assert.equal(pane.prompt, "");
+  assert.equal(pane.recording, null);
+  assert.deepEqual(pane.attachments, []);
+  assert.deepEqual(pane.transcribing.map((prompt) => prompt.text), ["In ws.zig:"]);
 
-  const httpUrl = transcribeWsUrl("sess-1", "tok", {
-    sampleRate: 16_000,
-    model: "deepgram/nova-3",
-    language: "en",
-    base: { protocol: "http:", host: "127.0.0.1:7419" },
-  });
-  assert.equal(
-    httpUrl,
-    "ws://127.0.0.1:7419/transcribe?token=tok&session=sess-1&sample_rate=16000&model=deepgram%2Fnova-3&language=en",
-  );
-
-  const httpsUrl = transcribeWsUrl("sess-2", "tok", {
-    base: { protocol: "https:", host: "jig.example" },
-  });
-  assert.ok(httpsUrl.startsWith("wss://jig.example/transcribe?"));
+  prompts()[0].done({});
+  assert.deepEqual(pane.transcribing, []);
+  assert.equal(pane.recording, null);
 });
 
-test("openTranscribeStream sends binary PCM16, receives interim/final/done, and reports pre-ready errors", async () => {
-  class FakeWs {
-    static OPEN = 1;
-    static instances: FakeWs[] = [];
-    readyState = FakeWs.OPEN;
-    binaryType = "";
-    sent: unknown[] = [];
-    closed = false;
-    onmessage: ((ev: MessageEvent) => void) | null = null;
-    onerror: (() => void) | null = null;
-    onclose: (() => void) | null = null;
-    constructor(readonly url: string) {
-      FakeWs.instances.push(this);
-    }
-    send(data: unknown) {
-      this.sent.push(data);
-    }
-    close() {
-      this.closed = true;
-      this.readyState = 3;
-      this.onclose?.();
-    }
-    emit(obj: unknown) {
-      this.onmessage?.({ data: JSON.stringify(obj) } as MessageEvent);
-    }
-  }
+test("a prompt that fails returns its text and recording, and sending again retries it", async () => {
+  const { pane, prompts } = setup();
+  pane.prompt = "spoken:";
+  pane.recording = recording();
+  await pane.submit(false);
+  pane.prompt = "typed meanwhile";
+  prompts()[0].done(undefined, { code: "action_failed", message: "provider error" });
+  assert.equal(pane.prompt, "spoken:\n\ntyped meanwhile");
+  assert.deepEqual(pane.recording, { ...recording(), problem: "Not transcribed" });
+  assert.deepEqual(pane.transcribing, []);
 
-  const interims: string[] = [];
-  const finals: string[] = [];
-  const errors: string[] = [];
-  const opening = openTranscribeStream({
-    session: "s1",
-    token: "t1",
-    base: { protocol: "http:", host: "127.0.0.1:7419" },
-    WebSocketCtor: FakeWs as unknown as typeof WebSocket,
-    onInterim: (t) => interims.push(t),
-    onFinal: (t) => finals.push(t),
-    onError: (c, m) => errors.push(`${c}:${m}`),
-  });
-  const ws = FakeWs.instances[0];
-  ws.emit({ type: "ready", model: "deepgram/nova-3", sample_rate: 16_000 });
-  const stream = await opening;
-  assert.equal(stream.model, "deepgram/nova-3");
-  assert.equal(stream.sampleRate, 16_000);
+  await pane.submit(false);
+  assert.deepEqual(prompts()[1].params, { agent: "s", text: "spoken:\n\ntyped meanwhile", audio });
+  prompts()[1].done(undefined, { code: "detached", message: "reconnected" });
+  assert.equal(pane.recording?.problem, "May have been sent");
+});
 
-  stream.sendAudio(new Int16Array([100, -100]));
-  assert.equal(ws.sent.length, 1);
-  assert.ok(ws.sent[0] instanceof ArrayBuffer);
-  assert.equal((ws.sent[0] as ArrayBuffer).byteLength, 4);
+test("a failed prompt waits while the prompt box has a recording or records one", async () => {
+  const { pane, prompts } = setup();
+  pane.recording = recording("first");
+  await pane.submit(false);
+  pane.capturing = true;
+  prompts()[0].done(undefined, { code: "action_failed" });
+  assert.equal(pane.recording, null);
+  assert.equal(pane.transcribing[0].failed, true);
 
-  ws.emit({ type: "interim", text: "hel" });
-  ws.emit({ type: "final", text: "hello world" });
-  assert.deepEqual(interims, ["hel"]);
-  assert.deepEqual(finals, ["hello world"]);
+  pane.recording = recording("second");
+  pane.capturing = false;
+  pane.restoreFailed();
+  assert.equal(pane.recording?.audio.data, "second");
+  await pane.submit(false);
+  assert.deepEqual(prompts()[1].params, { agent: "s", text: "", audio: { ...audio, data: "second" } });
+  assert.equal(pane.recording?.audio.data, "first");
 
-  const finishing = stream.finish(1000);
-  assert.equal(ws.sent[1], JSON.stringify({ type: "stop" }));
-  ws.emit({ type: "done" });
-  await finishing;
-  assert.equal(ws.closed, true);
-  assert.deepEqual(errors, []);
+  pane.removeRecording();
+  assert.equal(pane.recording, null);
+});
 
-  FakeWs.instances = [];
-  const rejected = openTranscribeStream({
-    session: "s1",
-    token: "t1",
-    base: { protocol: "http:", host: "127.0.0.1:7419" },
-    WebSocketCtor: FakeWs as unknown as typeof WebSocket,
-    onInterim: () => {},
-    onFinal: () => {},
-    onError: () => {},
-  });
-  FakeWs.instances[0].emit({ type: "error", code: "unsupported", message: "no streaming model" });
-  await assert.rejects(
-    () => rejected,
-    (err: unknown) => err instanceof TranscribeStreamError && err.code === "unsupported",
-  );
+test("a prompt that fails while the pane shows another agent returns when the pane shows its agent again", async () => {
+  const { pane, prompts } = setup();
+  pane.prompt = "for the root";
+  pane.recording = recording();
+  await pane.submit(false);
+  pane.show("s/1");
+  assert.deepEqual(pane.transcribing, []);
+  prompts()[0].done(undefined, { code: "action_failed" });
+  assert.equal(pane.prompt, "");
+  assert.equal(pane.recording, null);
 
-  FakeWs.instances = [];
-  const abortController = new AbortController();
-  const abortedOpen = openTranscribeStream({
-    session: "s1",
-    token: "t1",
-    signal: abortController.signal,
-    base: { protocol: "http:", host: "127.0.0.1:7419" },
-    WebSocketCtor: FakeWs as unknown as typeof WebSocket,
-    onInterim: () => {},
-    onFinal: () => {},
-    onError: () => {},
-  });
-  abortController.abort();
-  await assert.rejects(
-    () => abortedOpen,
-    (err: unknown) => err instanceof TranscribeStreamError && err.code === "aborted",
-  );
-  assert.equal(FakeWs.instances[0].closed, true);
-
-  FakeWs.instances = [];
-  const timedOutOpen = openTranscribeStream({
-    session: "s1",
-    token: "t1",
-    readyTimeoutMs: 25,
-    base: { protocol: "http:", host: "127.0.0.1:7419" },
-    WebSocketCtor: FakeWs as unknown as typeof WebSocket,
-    onInterim: () => {},
-    onFinal: () => {},
-    onError: () => {},
-  });
-  await assert.rejects(
-    () => timedOutOpen,
-    (err: unknown) => err instanceof TranscribeStreamError && err.code === "unavailable",
-  );
-  assert.equal(FakeWs.instances[0].closed, true);
+  pane.show("s");
+  assert.equal(pane.prompt, "for the root");
+  assert.equal(pane.recording?.problem, "Not transcribed");
 });

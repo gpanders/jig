@@ -190,7 +190,7 @@
         }
       }
     }
-    if (pane.toggleVoice) add("Dictate", () => pane.toggleVoice?.(), "Transcribe voice into prompt");
+    if (pane.toggleVoice) add("Dictate", () => pane.toggleVoice?.(), "Record a voice prompt");
     if (connection.surfaces.size > 0) {
       const surfaces = [...connection.surfaces.values()];
       const sid = connection.root || agent;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from "svelte";
   import Markdown from "./Markdown.svelte";
   import Stamp from "./Stamp.svelte";
 
@@ -10,11 +11,13 @@
     images = [],
     time = 0,
     queued = false,
+    children,
   }: {
     text: string;
     images?: PromptImage[];
     time?: number;
     queued?: boolean;
+    children?: Snippet;
   } = $props();
 
   function splitUserContent(raw: string, list: PromptImage[]): UserPart[] {
@@ -52,6 +55,7 @@
       <img class="prompt-image" src={`data:${part.image.media_type};base64,${part.image.data}`} alt="" />
     {/if}
   {/each}
+  {@render children?.()}
 </div>
 
 <style>

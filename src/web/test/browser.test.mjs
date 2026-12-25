@@ -2153,101 +2153,88 @@ test("on a phone a question opens as a sheet that can be put away and opened aga
   });
 });
 
-test("composer voice button streams live interim text and leaves the transcript in the prompt", { skip }, async () => {
+/** Replaces the microphone and MediaRecorder with fakes that record `webm` bytes. */
+const fakeRecorder = `(() => {
+  navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => [{ stop() {} }] });
+  window.MediaRecorder = class {
+    static isTypeSupported = (mime) => mime.startsWith("audio/webm");
+    state = "inactive";
+    mimeType = "audio/webm;codecs=opus";
+    start() { this.state = "recording"; }
+    stop() {
+      this.state = "inactive";
+      setTimeout(() => {
+        this.ondataavailable?.({ data: new Blob(["fake audio"]) });
+        this.onstop?.();
+      });
+    }
+  };
+})()`;
+
+test("a voice recording is sent at once, or attached and sent with typed text", { skip }, async () => {
   await load();
+  await evaluate(fakeRecorder);
+  const button = (label) => `document.querySelector('footer button[aria-label="${label}"]')`;
+  const chip = `document.querySelector("footer .recording-chip")`;
+  const box = `document.querySelector("footer textarea")`;
+  const spoken = "transcribed audio/webm (10 bytes)";
+  await until(button("Dictate"));
+  assert.ok(await evaluate(`${button("Send")}.disabled`));
+
+  await evaluate(`${button("Dictate")}.click()`);
+  await until(button("Stop and attach"));
+  await evaluate(`${button("Send")}.click()`);
+  await until(`${button("Dictate")} && paneText(0).includes(${JSON.stringify(spoken)})`);
+  assert.equal(await evaluate(chip), null);
+
+  await evaluate(`${button("Dictate")}.click()`);
+  await until(button("Cancel recording"));
+  await evaluate(`${button("Cancel recording")}.click()`);
+  await until(button("Dictate"));
+  assert.equal(await evaluate(chip), null);
+
+  await evaluate(`${button("Dictate")}.click()`);
+  await until(button("Stop and attach"));
+  await evaluate(`${button("Stop and attach")}.click()`);
+  await until(chip);
+  assert.match(await evaluate(`${chip}.textContent`), /Recording 0:0\d/);
+  assert.equal(await evaluate(button("Dictate")), null);
+  await evaluate(`document.querySelector('button[aria-label="Commands"]').click()`);
+  await until(`document.querySelector('dialog[open] [role="option"]')`);
+  const commands = await evaluate(`[...document.querySelectorAll('dialog[open] [role="option"] > span:first-child')].map((el) => el.textContent)`);
+  assert.ok(!commands.includes("Dictate"));
+  await evaluate(`document.querySelector("dialog[open]").close()`);
+  await until(`!document.querySelector("dialog[open]")`);
+  await evaluate(`(() => { ${box}.value = "Typed part"; ${box}.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  await evaluate(`${button("Send")}.click()`);
+  await until(`!${chip} && ${box}.value === "" && ${button("Dictate")}`);
+  await until(`[...document.querySelectorAll("main .user")].some((el) => el.textContent.includes("Typed part") && el.textContent.includes(${JSON.stringify(spoken)}))`);
+});
+
+test("a recording that cannot be sent returns to the prompt box and can be sent again", { skip }, async () => {
+  await load();
+  await evaluate(fakeRecorder);
+  const button = (label) => `document.querySelector('footer button[aria-label="${label}"]')`;
+  const chip = `document.querySelector("footer .recording-chip")`;
   await evaluate(`(() => {
-    navigator.mediaDevices.getUserMedia = async () => ({
-      getTracks: () => [{ stop() {} }],
-    });
-    window.AudioContext = class FakeAudioContext {
-      sampleRate = 16000;
-      state = "running";
-      destination = {};
-      async resume() {}
-      async close() {}
-      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
-      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
-      createScriptProcessor() {
-        const proc = {
-          onaudioprocess: null,
-          connect() {
-            const pcm = new Float32Array(8000).fill(0.25);
-            setTimeout(() => {
-              proc.onaudioprocess?.({ inputBuffer: { getChannelData: () => pcm } });
-            }, 50);
-            setTimeout(() => {
-              proc.onaudioprocess?.({ inputBuffer: { getChannelData: () => pcm } });
-            }, 150);
-          },
-          disconnect() {},
-        };
-        return proc;
-      }
+    const send = window.fetch;
+    window.fetch = (url, init) => {
+      if (!String(init?.body).includes("prompt_send")) return send(url, init);
+      window.fetch = send;
+      return new Promise((resolve) => (window.failPrompt = () => resolve(new Response("", { status: 502 }))));
     };
   })()`);
-  const mic = `document.querySelector('footer button[aria-label="Dictate"]')`;
-  await until(mic);
-  assert.ok(await evaluate(`document.querySelector('footer button[aria-label="Send"]').disabled`));
+  await until(button("Dictate"));
+  await evaluate(`${button("Dictate")}.click()`);
+  await until(button("Stop and attach"));
+  await evaluate(`${button("Send")}.click()`);
+  await until(`document.querySelector("main .transcribing")?.textContent.includes("Transcribing")`);
+  await evaluate(`window.failPrompt()`);
+  await until(`${chip}?.textContent.includes("Not transcribed")`);
+  assert.equal(await evaluate(`document.querySelector("main .transcribing")`), null);
 
-  await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }))`);
-  await until(`document.querySelector("dialog[open] [role=listbox]")`);
-  const paletteLabels = await evaluate(`[...document.querySelectorAll("dialog[open] [role=option]")].map((el) => el.textContent)`);
-  assert.ok(paletteLabels.some((label) => label.includes("Dictate")));
-  assert.ok(!paletteLabels.some((label) => label.trim() === "Transcribe"));
-  assert.ok(!paletteLabels.some((label) => label.includes("Switch model")), "transcription model does not appear in chat model switcher");
-  await evaluate(`document.querySelector("dialog[open]")?.close()`);
-
-  await evaluate(`${mic}.click()`);
-  const stopBtn = `document.querySelector('footer button[aria-label="Stop and transcribe"]')`;
-  const sendBtn = `document.querySelector('footer button.send[aria-label="Send"]')`;
-  await until(stopBtn);
-  assert.equal(await evaluate(`Boolean(${sendBtn}) && !${sendBtn}.disabled`), true);
-  await until(`document.querySelector("footer textarea")?.value === "hello world"`);
-
-  await evaluate(`${stopBtn}.click()`);
-  await until(mic);
-  const transcribed = await evaluate(`document.querySelector("footer textarea")?.value`);
-  assert.equal(transcribed, "hello world from fake stream");
-  await evaluate(`${sendBtn}.click()`);
-  await until(`paneText(0).includes(${JSON.stringify(transcribed)})`);
-
-  await until(mic);
-  await evaluate(`${mic}.click()`);
-  await until(stopBtn);
-  await until(`document.querySelector("footer textarea")?.value === "hello world"`);
-  await evaluate(`${sendBtn}.click()`);
-  await until(`${mic} && document.querySelector("footer textarea")?.value === ""`);
-  await until(`paneText(0).split(${JSON.stringify(transcribed)}).length >= 3`);
-
-  // Verify transparent fallback to batch transcription when /transcribe returns unsupported.
-  await evaluate(`(() => {
-    const NativeWs = window.WebSocket;
-    window.__origWs = NativeWs;
-    window.WebSocket = class UnsupportedWs {
-      static OPEN = 1;
-      readyState = 1;
-      binaryType = "";
-      constructor() {
-        setTimeout(() => {
-          this.onmessage?.({ data: JSON.stringify({ type: "error", code: "unsupported", message: "batch only" }) });
-        }, 10);
-      }
-      send() {}
-      close() { this.readyState = 3; }
-    };
-  })()`);
-  try {
-    await until(mic);
-    await evaluate(`${mic}.click()`);
-    await until(stopBtn);
-    await until(`document.querySelector("footer textarea")?.value?.startsWith("transcribed audio/wav (")`);
-    await evaluate(`${stopBtn}.click()`);
-    await until(mic);
-    const batchText = await evaluate(`document.querySelector("footer textarea")?.value`);
-    assert.ok(batchText.startsWith("transcribed audio/wav ("), batchText);
-  } finally {
-    await evaluate(`if (window.__origWs) window.WebSocket = window.__origWs;`);
-  }
+  await evaluate(`${button("Send")}.click()`);
+  await until(`!${chip} && paneText(0).includes("transcribed audio/webm (10 bytes)")`);
 });
 
 /** Starts a proxy to `jig web` on `port`, or on a free port. It answers with `state.status` when that is set. */

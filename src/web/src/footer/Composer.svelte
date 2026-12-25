@@ -1,24 +1,11 @@
 <script lang="ts">
   import { usePane } from "../context.ts";
-  import type { PromptMedium } from "$protocol";
-  import { app, small, token } from "../state.svelte.ts";
+  import { app, small } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
   import Part from "./Part.svelte";
+  import PlayButton from "./PlayButton.svelte";
   import { encode, imageFiles } from "./image.ts";
-  import {
-    formatDuration,
-    insertTranscript,
-    joinTranscript,
-    openTranscribeStream,
-    startRecording,
-    startStreamingRecording,
-    streamingVoiceSupported,
-    TranscribeStreamError,
-    voiceSupported,
-    type StreamingRecorder,
-    type TranscribeStream,
-    type VoiceRecorder,
-  } from "./voice.ts";
+  import { encodeAudio, formatDuration, startRecording, voiceSupported, type VoiceRecorder } from "./voice.ts";
   import { showToast } from "../toast.svelte.ts";
 
   const pane = usePane();
@@ -31,32 +18,20 @@
   let files = $state<HTMLInputElement>();
   let dropping = $state(false);
   let shiftHeld = $state(false);
-  let voiceState = $state<"idle" | "recording" | "transcribing">("idle");
+  let voiceState = $state<"idle" | "recording" | "stopping">("idle");
   let voiceSeconds = $state(0);
   let recorder: VoiceRecorder | null = null;
-  let streamRecorder: StreamingRecorder | null = null;
-  let transcribeStream: TranscribeStream | null = null;
-  let streamOpenAbort: AbortController | null = null;
-  let voiceTick: ReturnType<typeof setInterval> | null = null;
+  let voiceTick: ReturnType<typeof setInterval> | undefined;
   let voiceGen = 0;
-  let voiceBaseBefore = "";
-  let voiceBaseAfter = "";
-  let voiceBaseMedium: PromptMedium = "text";
-  let committedTranscript = "";
-  let interimTranscript = "";
-  let interimSeq = 0;
-  let latestAppliedSeq = 0;
-  let interimInFlight = false;
 
   const voiceAvailable = voiceSupported();
-  const canVoice = $derived(voiceAvailable && feed.available.has("transcribe"));
-  const canStreamVoice = $derived(connection.transcriptionModels.some((choice) => choice.streaming));
-  const promptEmpty = $derived(!pane.prompt.trim() && pane.attachments.length === 0);
+  const canVoice = $derived(voiceAvailable && connection.transcriptionModels.length > 0);
+  const promptEmpty = $derived(!pane.prompt.trim() && pane.attachments.length === 0 && !pane.recording);
 
   // An on-screen keyboard has no Shift+Enter, so Enter adds a line and the button sends.
   const touch = matchMedia("(pointer: coarse)");
 
-  const stop = $derived(feed.running && promptEmpty && voiceState !== "recording");
+  const stop = $derived(feed.running && promptEmpty && voiceState === "idle");
   const stopTitle = $derived(shiftHeld ? "Stop and end all jobs" : "Stop");
   const placeholder = "Message jig";
 
@@ -71,300 +46,84 @@
     for (const file of given) pane.attach(file, encode);
   }
 
-  function clearVoiceTimer() {
-    if (voiceTick) {
-      clearInterval(voiceTick);
-      voiceTick = null;
-    }
-  }
-
-  $effect(() => {
-    if (!pane.prompt.trim()) pane.promptMedium = "text";
-  });
-
-  function applyVoicePrompt(text: string, focusCursor = false) {
-    const base = voiceBaseBefore + voiceBaseAfter;
-    const inserted = insertTranscript(base, text, voiceBaseBefore.length, voiceBaseBefore.length);
-    pane.prompt = inserted.value;
-    if (text.trim()) pane.promptMedium = "voice";
-    if (focusCursor && !touch.matches) {
-      requestAnimationFrame(() => {
-        if (!prompt) return;
-        prompt.focus();
-        prompt.setSelectionRange(inserted.cursor, inserted.cursor);
-      });
-    }
-  }
-
-  function cancelVoice(restorePrompt = true) {
-    voiceGen += 1;
-    clearVoiceTimer();
-    const active = recorder;
+  function endVoice() {
+    clearInterval(voiceTick);
     recorder = null;
-    if (active) active.cancel();
-    const activeOpen = streamOpenAbort;
-    streamOpenAbort = null;
-    if (activeOpen) activeOpen.abort();
-    const activeStreamRec = streamRecorder;
-    streamRecorder = null;
-    if (activeStreamRec) activeStreamRec.cancel();
-    const activeStream = transcribeStream;
-    transcribeStream = null;
-    if (activeStream) activeStream.close();
-    if (restorePrompt && voiceState === "recording") {
-      pane.prompt = voiceBaseBefore + voiceBaseAfter;
-      pane.promptMedium = voiceBaseMedium;
-    }
-    committedTranscript = "";
-    interimTranscript = "";
-    interimInFlight = false;
     voiceState = "idle";
-    voiceSeconds = 0;
+    pane.capturing = false;
+    pane.restoreFailed();
   }
 
-  async function stopAndTranscribe(focusCursor = true): Promise<boolean> {
-    clearVoiceTimer();
-    const gen = voiceGen;
-    const activeOpen = streamOpenAbort;
-    streamOpenAbort = null;
-    const activeStreamRec = streamRecorder;
-    const activeStream = transcribeStream;
-    streamRecorder = null;
-    transcribeStream = null;
-    if (activeStreamRec || activeStream || activeOpen) {
-      activeStreamRec?.stop();
-      if (!activeStream) {
-        voiceGen += 1;
-        activeOpen?.abort();
-        voiceState = "idle";
-        voiceSeconds = 0;
-        committedTranscript = "";
-        interimTranscript = "";
-        return true;
-      }
-      voiceState = "transcribing";
-      try {
-        await activeStream.finish(1500);
-        if (gen !== voiceGen) return false;
-        const finalText = joinTranscript(committedTranscript, interimTranscript);
-        if (finalText) applyVoicePrompt(finalText, focusCursor);
-        return true;
-      } catch (err) {
-        if (gen !== voiceGen) return false;
-        const message = err instanceof Error ? err.message : String(err);
-        showToast("err", `Voice failed: ${message}`);
-        return false;
-      } finally {
-        if (gen === voiceGen) {
-          voiceState = "idle";
-          voiceSeconds = 0;
-          committedTranscript = "";
-          interimTranscript = "";
-        }
-      }
-    }
+  function cancelVoice() {
+    voiceGen += 1;
+    recorder?.cancel();
+    endVoice();
+  }
 
-    const active = recorder;
-    recorder = null;
-    if (!active) {
-      voiceState = "idle";
-      return true;
-    }
-    voiceState = "transcribing";
+  /** Ends the recording and attaches it to the prompt. Returns whether a recording was attached. */
+  async function attachRecording(): Promise<boolean> {
+    if (!recorder) return false;
+    clearInterval(voiceTick);
+    const gen = voiceGen;
+    voiceState = "stopping";
     try {
-      const audio = await active.stop();
+      const blob = await recorder.stop();
+      if (!blob) return false;
+      const audio = await encodeAudio(blob);
       if (gen !== voiceGen) return false;
-      if (audio) {
-        const { text } = await pane.transcribe({ ...audio, interim: false });
-        if (gen !== voiceGen) return false;
-        applyVoicePrompt(text, focusCursor);
-      }
+      pane.recording = { audio, url: URL.createObjectURL(blob), seconds: voiceSeconds, problem: "" };
       return true;
     } catch (err) {
-      if (gen !== voiceGen) return false;
-      const message = err instanceof Error ? err.message : String(err);
-      showToast("err", `Voice failed: ${message}`);
+      if (gen === voiceGen) showToast("err", `Voice failed: ${err instanceof Error ? err.message : String(err)}`);
       return false;
     } finally {
-      if (gen === voiceGen) {
-        voiceState = "idle";
-        voiceSeconds = 0;
-        interimInFlight = false;
-      }
+      if (gen === voiceGen) endVoice();
     }
-  }
-
-  async function startBatchVoice(gen: number) {
-    const active = await startRecording({
-      onLimit: () => void stopAndTranscribe(),
-      onInterim: (audio) => {
-        if (gen !== voiceGen || voiceState !== "recording" || interimInFlight) return;
-        interimInFlight = true;
-        const seq = ++interimSeq;
-        void pane.transcribe({ ...audio, interim: true }).then(
-          ({ text }) => {
-            if (gen !== voiceGen || voiceState !== "recording" || seq < latestAppliedSeq) return;
-            if (text.trim()) {
-              latestAppliedSeq = seq;
-              applyVoicePrompt(text, false);
-            }
-          },
-          () => {
-            // Ignore transient interim errors; final transcription will surface any persistent failure.
-          },
-        ).finally(() => {
-          if (gen === voiceGen) interimInFlight = false;
-        });
-      },
-    });
-    if (gen !== voiceGen) {
-      active.cancel();
-      return;
-    }
-    recorder = active;
-    voiceState = "recording";
-    voiceTick = setInterval(() => {
-      voiceSeconds += 1;
-    }, 1000);
   }
 
   async function toggleVoice() {
-    if (voiceState === "transcribing") return;
+    if (voiceState === "stopping" || pane.recording) return;
     if (voiceState === "recording") {
-      await stopAndTranscribe();
+      await attachRecording();
       return;
     }
-    if (!canVoice) return;
-    const startPos = prompt?.selectionStart ?? pane.prompt.length;
-    const endPos = prompt?.selectionEnd ?? pane.prompt.length;
     const gen = ++voiceGen;
-    voiceBaseBefore = pane.prompt.slice(0, startPos);
-    voiceBaseAfter = pane.prompt.slice(endPos);
-    voiceBaseMedium = pane.promptMedium;
-    committedTranscript = "";
-    interimTranscript = "";
-    interimSeq = 0;
-    latestAppliedSeq = 0;
-    interimInFlight = false;
     try {
-      voiceSeconds = 0;
-      if (canStreamVoice && streamingVoiceSupported()) {
-        const pendingChunks: Int16Array[] = [];
-        let readyStream: TranscribeStream | null = null;
-        const rec = await startStreamingRecording({
-          onLimit: () => void stopAndTranscribe(),
-          onChunk: (pcm16) => {
-            if (gen !== voiceGen) return;
-            if (readyStream) {
-              readyStream.sendAudio(pcm16);
-            } else if (pendingChunks.length < 64) {
-              pendingChunks.push(pcm16);
-            }
-          },
-        });
-        if (gen !== voiceGen) {
-          rec.cancel();
-          return;
-        }
-        streamRecorder = rec;
-        voiceState = "recording";
-        voiceTick = setInterval(() => {
-          voiceSeconds += 1;
-        }, 1000);
-
-        const openAbort = new AbortController();
-        streamOpenAbort = openAbort;
-        try {
-          const stream = await openTranscribeStream({
-            session: connection.root,
-            token,
-            signal: openAbort.signal,
-            onInterim: (text) => {
-              if (gen !== voiceGen || (voiceState !== "recording" && voiceState !== "transcribing")) return;
-              interimTranscript = text;
-              applyVoicePrompt(joinTranscript(committedTranscript, interimTranscript), false);
-            },
-            onFinal: (text) => {
-              if (gen !== voiceGen || (voiceState !== "recording" && voiceState !== "transcribing")) return;
-              committedTranscript = joinTranscript(committedTranscript, text);
-              interimTranscript = "";
-              applyVoicePrompt(committedTranscript, false);
-            },
-            onError: (_code, message) => {
-              if (gen !== voiceGen) return;
-              voiceGen += 1;
-              clearVoiceTimer();
-              const activeRec = streamRecorder;
-              streamRecorder = null;
-              activeRec?.stop();
-              transcribeStream = null;
-              streamOpenAbort = null;
-              voiceState = "idle";
-              voiceSeconds = 0;
-              committedTranscript = "";
-              interimTranscript = "";
-              showToast("err", `Voice failed: ${message}`);
-            },
-          });
-          if (streamOpenAbort === openAbort) streamOpenAbort = null;
-          if (gen !== voiceGen) {
-            stream.close();
-            return;
-          }
-          readyStream = stream;
-          transcribeStream = stream;
-          for (const chunk of pendingChunks) stream.sendAudio(chunk);
-          pendingChunks.length = 0;
-          return;
-        } catch (err) {
-          if (streamOpenAbort === openAbort) streamOpenAbort = null;
-          if (gen !== voiceGen) return;
-          clearVoiceTimer();
-          rec.cancel();
-          streamRecorder = null;
-          transcribeStream = null;
-          voiceState = "idle";
-          voiceSeconds = 0;
-          if (
-            err instanceof TranscribeStreamError
-            && (err.code === "unsupported" || err.code === "no_model")
-          ) {
-            await startBatchVoice(gen);
-            return;
-          }
-          throw err;
-        }
+      const active = await startRecording(() => void attachRecording());
+      if (gen !== voiceGen || pane.recording) {
+        active.cancel();
+        return;
       }
-      await startBatchVoice(gen);
+      recorder = active;
+      voiceSeconds = 0;
+      voiceState = "recording";
+      pane.capturing = true;
+      voiceTick = setInterval(() => (voiceSeconds += 1), 1000);
     } catch (err) {
       if (gen !== voiceGen) return;
-      clearVoiceTimer();
-      recorder = null;
-      streamRecorder = null;
-      transcribeStream = null;
-      streamOpenAbort = null;
-      voiceState = "idle";
-      voiceSeconds = 0;
-      const message = err instanceof Error ? err.message : String(err);
-      const prefix = err instanceof TranscribeStreamError ? "Voice failed" : "Microphone unavailable";
-      showToast("err", `${prefix}: ${message}`);
+      showToast("err", `Microphone unavailable: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
   $effect(() => {
     const current = pane;
-    current.toggleVoice = canVoice ? () => void toggleVoice() : null;
-    return () => {
-      if (current.toggleVoice) current.toggleVoice = null;
-      cancelVoice(false);
-    };
+    current.toggleVoice = canVoice && !pane.recording && voiceState !== "stopping" ? () => void toggleVoice() : null;
+    return () => (current.toggleVoice = null);
+  });
+
+  $effect(() => () => {
+    voiceGen += 1;
+    clearInterval(voiceTick);
+    recorder?.cancel();
+    pane.capturing = false;
   });
 
   async function submitPrompt(interrupt: boolean) {
-    if (voiceState === "transcribing") return;
+    if (voiceState === "stopping") return;
     if (voiceState === "recording") {
-      const ok = await stopAndTranscribe(false);
-      if (!ok) return;
+      const { agent, connection } = pane;
+      if (!(await attachRecording())) return;
+      if (pane.agent !== agent || pane.connection !== connection) return;
     }
     await pane.submit(interrupt);
   }
@@ -436,8 +195,16 @@
   ondrop={(event) => workspace.focused === pane && !composer?.contains(event.target as Node) && drop(event)}
 />
 
-{#if pane.attachments.length > 0}
+{#if pane.attachments.length > 0 || pane.recording}
   <div class="attachments">
+    {#if pane.recording}
+      {@const { url, seconds, problem } = pane.recording}
+      <div class="attachment recording-chip" class:failed={problem}>
+        <PlayButton {url} />
+        <span class="label">{problem || "Recording"} {formatDuration(seconds)}</span>
+        <button class="remove" type="button" title="Remove recording" aria-label="Remove recording" onclick={() => pane.removeRecording()}>×</button>
+      </div>
+    {/if}
     {#each pane.attachments as item (item.id)}
       <div class="attachment" class:encoding={item.encoding} class:failed={item.error}>
         {#if item.previewUrl}<img src={item.previewUrl} alt={item.name} />{/if}
@@ -483,37 +250,29 @@
   {/if}
   <textarea rows="1" {placeholder} bind:this={prompt} bind:value={pane.prompt} onkeydown={keydown} onpaste={paste}></textarea>
   {#if voiceState !== "idle"}
-    <div class="voice-controls" class:recording={voiceState === "recording"}>
-      {#if voiceState === "recording"}
-        <button
-          class="icon-button voice-cancel"
-          type="button"
-          title="Cancel recording (Esc)"
-          aria-label="Cancel recording"
-          onclick={() => cancelVoice(true)}
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
-        </button>
-      {/if}
+    <div class="voice-controls recording">
       <button
-        class="icon-button voice"
-        class:recording={voiceState === "recording"}
-        class:transcribing={voiceState === "transcribing"}
+        class="icon-button voice-cancel"
         type="button"
-        disabled={voiceState === "transcribing"}
-        title={voiceState === "recording" ? "Stop and transcribe" : "Transcribing…"}
-        aria-label={voiceState === "recording" ? "Stop and transcribe" : "Transcribing"}
+        title="Cancel recording (Esc)"
+        aria-label="Cancel recording"
+        onclick={cancelVoice}
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+      </button>
+      <button
+        class="icon-button voice recording"
+        type="button"
+        disabled={voiceState === "stopping"}
+        title="Stop and attach"
+        aria-label="Stop and attach"
         onclick={() => void toggleVoice()}
       >
-        {#if voiceState === "recording"}
-          <span class="rec-dot" aria-hidden="true"></span>
-          <span class="rec-time">{formatDuration(voiceSeconds)}</span>
-        {:else}
-          <svg class="spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.22-8.56" /></svg>
-        {/if}
+        <span class="rec-dot" aria-hidden="true"></span>
+        <span class="rec-time">{formatDuration(voiceSeconds)}</span>
       </button>
     </div>
-  {:else if canVoice}
+  {:else if canVoice && !pane.recording}
     <button class="icon-button voice" type="button" title="Dictate" aria-label="Dictate" onclick={() => void toggleVoice()}>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8" /></svg>
     </button>
@@ -521,7 +280,7 @@
   <button
     class="icon-button send"
     type="button"
-    disabled={!stop && (voiceState === "transcribing" || (promptEmpty && voiceState !== "recording"))}
+    disabled={!stop && (voiceState === "stopping" || (promptEmpty && voiceState !== "recording"))}
     title={stop
       ? stopTitle
       : voiceState === "recording"
@@ -585,14 +344,11 @@
     background: color-mix(in srgb, var(--error) 14%, transparent);
     color: var(--error); font-size: var(--smaller); font-variant-numeric: tabular-nums;
   }
-  .voice.transcribing { color: var(--accent); opacity: .85; cursor: progress; }
   .rec-dot {
     width: 8px; height: 8px; border-radius: 50%; background: var(--error);
     animation: voice-pulse 1.1s ease-in-out infinite;
   }
-  .spin { animation: voice-spin .9s linear infinite; }
   @keyframes voice-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
-  @keyframes voice-spin { to { transform: rotate(360deg); } }
   textarea {
     flex: 1; border: 0; outline: 0; resize: none; background: transparent; padding: 4px 0;
     min-height: 1.6em; max-height: 40vh; line-height: 1.5;
@@ -619,7 +375,6 @@
     .attach, .commands, .meta, .voice, .voice-controls, .send { grid-row: 2; }
     .attach, .commands, .send, .voice, .voice-cancel { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; }
     .voice.recording { width: auto; height: 36px; padding: 0 12px; }
-    .voice.transcribing { width: 36px; height: 36px; border-radius: 50%; background: var(--soft); }
     .commands svg { width: 20px; height: 20px; }
     .attach { grid-column: 1; }
     .commands { grid-column: 2; }

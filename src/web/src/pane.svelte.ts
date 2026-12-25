@@ -1,7 +1,7 @@
 import type { Connection } from "./connection.svelte.ts";
 import type { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
-import type { CoreActionArgs, CoreActionResult, Image, PromptMedium } from "$protocol";
+import type { Audio, Image } from "$protocol";
 import { showToast } from "./toast.svelte.ts";
 
 export interface Attachment {
@@ -14,13 +14,40 @@ export interface Attachment {
   done: Promise<void>;
 }
 
+/** A voice recording that goes with a prompt. */
+export interface Recording {
+  audio: Audio;
+  /** URL that plays the recording. */
+  url: string;
+  seconds: number;
+  /** Why the recording returned to the prompt box. Empty for a new recording. */
+  problem: string;
+}
+
+/** A prompt that the core has not accepted yet. */
+export interface SentPrompt {
+  id: number;
+  connection: Connection;
+  agent: string;
+  text: string;
+  attachments: Attachment[];
+  recording: Recording | null;
+  failed: boolean;
+}
+
 const MAX_PROMPT_IMAGES = 8;
 
 let nextPane = 1;
 let nextAttachment = 1;
+let nextPrompt = 1;
 
 function revokePreview(url: string) {
   if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+}
+
+function revokePreviews({ attachments, recording }: Pick<SentPrompt, "attachments" | "recording">) {
+  for (const item of attachments) revokePreview(item.previewUrl);
+  if (recording) revokePreview(recording.url);
 }
 
 /** A view of one agent or one session surface, with its own scroll and (for agents) prompt box. */
@@ -33,23 +60,35 @@ export class Pane {
   surface = $state<string | null>(null);
   feed = $state.raw<Feed>(null!);
   prompt = $state("");
-  promptMedium = $state<PromptMedium>("text");
   attachments = $state<Attachment[]>([]);
+  recording = $state<Recording | null>(null);
+  /** Whether the prompt box records a new recording. */
+  capturing = false;
   /** Whether the view follows the end of the transcript. */
   pinned = $state(true);
   /** Whether the model sent output since the user scrolled up. */
   unseen = $state(false);
   /** The pane's element, which holds its transcript or surface body. */
   element: HTMLElement | null = null;
-  /** Bound by the mounted composer so the command palette can toggle voice dictation. */
+  /** Bound by the mounted composer so the command palette can start and stop a voice recording. */
   toggleVoice: (() => void) | null = null;
   #submitting = false;
+  #sent = $state<SentPrompt[]>([]);
 
   constructor(connection: Connection, agent: string, surface: string | null = null) {
     this.connection = connection;
     this.agent = rootId(agent);
     this.surface = surface;
     if (surface == null) this.feed = connection.retain(this.agent);
+  }
+
+  /** The prompts to the current agent whose recordings are not transcribed yet. */
+  get transcribing(): SentPrompt[] {
+    return this.#sent.filter((prompt) => prompt.recording && this.#shows(prompt));
+  }
+
+  #shows(prompt: SentPrompt) {
+    return this.surface == null && prompt.agent === this.agent && prompt.connection === this.connection;
   }
 
   /** Keeps the scroll position while content that the user expands grows. */
@@ -68,6 +107,7 @@ export class Pane {
     this.feed = connection.retain(key);
     this.pinned = true;
     this.unseen = false;
+    this.restoreFailed();
   }
 
   /** Shows the persistent surface `surfaceId` of `connection` in this pane. */
@@ -84,7 +124,7 @@ export class Pane {
 
   close() {
     if (this.surface == null) this.connection.release(this.agent);
-    for (const item of this.attachments) revokePreview(item.previewUrl);
+    for (const prompt of [this, ...this.#sent]) revokePreviews(prompt);
   }
 
   /** Adds an image, which `encode` prepares while the user writes. */
@@ -112,6 +152,32 @@ export class Pane {
     this.attachments.splice(index, 1);
   }
 
+  removeRecording() {
+    if (this.recording) revokePreview(this.recording.url);
+    this.recording = null;
+    this.restoreFailed();
+  }
+
+  /**
+   * Returns failed prompts of the current agent to the prompt box. A prompt
+   * with a recording waits while the prompt box has or records another one.
+   */
+  restoreFailed() {
+    for (const prompt of this.#sent.filter((item) => item.failed && this.#shows(item)).reverse()) {
+      if (prompt.recording) {
+        if (this.recording || this.capturing) continue;
+        this.recording = prompt.recording;
+      }
+      this.restore(prompt.text);
+      this.attachments = [...prompt.attachments, ...this.attachments];
+      this.#forget(prompt.id);
+    }
+  }
+
+  #forget(id: number) {
+    this.#sent = this.#sent.filter((prompt) => prompt.id !== id);
+  }
+
   /** Restores returned prompt text and images into the composer. */
   restore(text: string, images: Image[] = []) {
     if (text) this.prompt = text + (this.prompt ? `\n\n${this.prompt}` : "");
@@ -128,8 +194,8 @@ export class Pane {
     this.attachments = [...restored, ...this.attachments];
   }
 
-  /** Sends the prompt and the images to the agent, interrupting its run when `interrupt` holds. */
-  async submit(interrupt: boolean, medium: PromptMedium = this.promptMedium) {
+  /** Sends the prompt, the images, and the recording to the agent, interrupting its run when `interrupt` holds. */
+  async submit(interrupt: boolean) {
     if (this.#submitting) return;
     this.#submitting = true;
     const agent = this.agent;
@@ -149,38 +215,42 @@ export class Pane {
         showToast("err", `Too many images on one prompt (max ${MAX_PROMPT_IMAGES})`);
         return;
       }
-      if (!rawText.trim() && images.length === 0) {
+      if (!rawText.trim() && images.length === 0 && !this.recording) {
         if (interrupt && this.feed.queued.length > 0) request("action_run", { agent, name: "send_now" });
         return;
       }
       const text = rawText.trim() ? rawText : "";
-      const sentAttachments = this.attachments;
+      const recording = this.recording;
+      const id = nextPrompt++;
+      this.#sent.push({ id, connection, agent, text: rawText, attachments: this.attachments, recording, failed: false });
       this.prompt = "";
-      this.promptMedium = "text";
       this.attachments = [];
+      this.recording = null;
       request(
         "prompt_send",
         {
           agent,
           text,
           ...(images.length > 0 && { images }),
-          ...(medium !== "text" && { medium }),
+          ...(recording && { audio: $state.snapshot(recording.audio) }),
           ...(interrupt && { interrupt }),
         },
         (_result, error) => {
-          if (error) {
-            if (this.agent === agent && this.connection === connection) {
-              if (rawText) this.prompt = rawText + (this.prompt ? `\n\n${this.prompt}` : "");
-              if (medium === "voice") this.promptMedium = "voice";
-              this.attachments = [...sentAttachments, ...this.attachments];
-            } else {
-              for (const item of sentAttachments) revokePreview(item.previewUrl);
-            }
+          const prompt = this.#sent.find((item) => item.id === id);
+          if (!prompt) return;
+          if (!error) {
+            this.#forget(id);
+            revokePreviews(prompt);
             return;
           }
-          for (const item of sentAttachments) revokePreview(item.previewUrl);
+          prompt.failed = true;
+          if (prompt.recording) {
+            prompt.recording.problem = error.code === "detached" ? "May have been sent" : "Not transcribed";
+          }
+          this.restoreFailed();
         },
       );
+      this.restoreFailed();
     } finally {
       this.#submitting = false;
     }
@@ -214,32 +284,6 @@ export class Pane {
   /** Runs an action of the agent's running call `callId`. */
   runOnCall(name: string, callId: string) {
     this.connection.request("action_run", { agent: this.agent, name, call_id: callId });
-  }
-
-  /** Runs the `transcribe` core or extension action with base64 audio and returns the transcript result. */
-  transcribe(args: CoreActionArgs["transcribe"]): Promise<CoreActionResult["transcribe"]> {
-    const agent = this.agent;
-    return new Promise((resolve, reject) => {
-      this.connection.request(
-        "action_run",
-        { agent, name: "transcribe", args },
-        (result, error) => {
-          if (error) {
-            reject(new Error(error.message || error.code || "transcription failed"));
-            return true;
-          }
-          const obj = typeof result === "object" && result !== null ? (result as Record<string, unknown>) : null;
-          const text = obj?.text;
-          if (typeof text !== "string") {
-            reject(new Error("transcription returned no text"));
-            return true;
-          }
-          const model = typeof obj?.model === "string" ? obj.model : "";
-          resolve({ text, model });
-          return true;
-        },
-      );
-    });
   }
 
   /** Runs a declarative part action with optional JSON arguments. Returns whether it succeeded. */
