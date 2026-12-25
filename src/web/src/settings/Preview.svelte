@@ -2,8 +2,10 @@
   import { partName } from "../footer/value.ts";
   import ContextMeter from "../footer/ContextMeter.svelte";
   import Icon from "../Icon.svelte";
+  import { resolveIcon } from "../icons.ts";
   import { defaultContextStyle, type FooterPart } from "../options.ts";
   import { app, small } from "../state.svelte.ts";
+  import { toolLabel } from "../transcript/group.ts";
   import type { Page } from "./rows.ts";
 
   let { page }: { page: Page } = $props();
@@ -12,11 +14,13 @@
     cwd: "~/work/app", title: "Fix the retry", model: "model", thinking: "high",
     "usage.cost": "$0.42", "usage.input": "68K in", "usage.output": "4K out", "usage.cache_hit": "91% cached",
   };
-  const calls = [{ name: "edit", args: "src/retry.ts" }, { name: "bash", args: "npm test" }];
+  const calls = [
+    { name: "edit", icon: "pencil", args: "src/retry.ts" },
+    { name: "bash", icon: "terminal", args: "npm test" },
+  ];
 
   const options = $derived(app.options);
-  const icon = $derived(options.tool_presentation === "icon" || options.tool_presentation === "both");
-  const name = $derived(options.tool_presentation === "name" || options.tool_presentation === "both");
+  const icons = $derived(options.tool_presentation === "icon" || options.tool_presentation === "both");
   const wide = $derived(!small.current);
 </script>
 
@@ -43,7 +47,9 @@
       <p class="call"><Icon name="chevron-right" class="chevron" /> 2 tool calls</p>
     {:else}
       {#each calls as call (call.name)}
-        <p class="call">{#if icon}<Icon name={call.name} />{/if}{#if name}<b>{call.name}</b>{/if}<span>{call.args}</span></p>
+        {@const icon = icons && !!resolveIcon(call.icon, options.icons)}
+        {@const label = toolLabel(options.tool_presentation, call.name, icon)}
+        <p class="call">{#if icon}<Icon name={call.icon} />{/if}{#if label}<b>{label}</b>{/if}<span>{call.args}</span></p>
         {#if options.tools === "expanded" && call.name === "bash"}<pre>42 tests passed</pre>{/if}
       {/each}
     {/if}

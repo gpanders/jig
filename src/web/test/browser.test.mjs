@@ -2426,6 +2426,22 @@ test("the font picker offers only the device's fonts and reports a missing one",
   await until(`!${settings}.textContent.includes("No Such Font")`);
 });
 
+test("the settings preview shows tool calls with the chosen labels", { skip }, async () => {
+  await load();
+  await openSettings("Transcript");
+  await evaluate(`${settingsButton("Collapsed")}.click()`);
+  const calls = `[...${settings}.querySelectorAll(".preview .call")].map((el) => [el.querySelectorAll("svg path").length > 0, el.querySelector("b")?.textContent ?? ""])`;
+  await until(`${calls}.length === 2`);
+  assert.deepEqual(await evaluate(calls), [[true, ""], [true, ""]]);
+  await evaluate(`${settingsButton("Both")}.click()`);
+  await until(`${calls}[0][1] === "edit"`);
+  assert.deepEqual(await evaluate(calls), [[true, "edit"], [true, "bash"]]);
+  await evaluate(`${settingsButton("Neither")}.click()`);
+  await until(`!${calls}[0][0]`);
+  assert.deepEqual(await evaluate(calls), [[false, ""], [false, ""]]);
+  await evaluate(`${settingsButton("Reset")}.click()`);
+});
+
 test("a settings search shows the matching settings of every page", { skip }, async () => {
   await load();
   await openSettings("Look");
