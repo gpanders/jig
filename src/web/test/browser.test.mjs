@@ -201,6 +201,7 @@ async function load() {
   await devtools.send("Page.navigate", { url: status.href }, session);
   await until(`location.pathname === "/status"`);
   await evaluate(`sessionStorage.clear()`);
+  await devtools.send("Page.resetNavigationHistory", {}, session);
   await devtools.send("Page.navigate", { url: `${page}#new` }, session);
   await until(`typeof paneAt === "function" && paneAt(0)?.querySelector("textarea") && paneAt(0).querySelector("footer .status")?.textContent.includes("Ready")`);
 }
