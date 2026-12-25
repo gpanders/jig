@@ -528,6 +528,7 @@ pub const Jobs = struct {
 
     /// Result returned by a background task when it finishes.
     pub const Outcome = struct {
+        details_json: []const u8 = "",
         status: Status,
         /// Optional final result text (shown in end event and `job__output`).
         text: []const u8 = "",
@@ -597,6 +598,7 @@ pub const Jobs = struct {
     };
 
     pub const Report = struct {
+        details_json: []const u8 = "",
         tool: []const u8,
         /// The output since the last read, at most `max_read` bytes of its end.
         text: []const u8,
@@ -1652,7 +1654,13 @@ const CallState = struct {
             .failed
         else
             .completed;
-        return .{ .status = status, .text = text, .body = result.body, .spilled = result.spilled };
+        return .{
+            .status = status,
+            .text = text,
+            .details_json = result.details_json,
+            .body = result.body,
+            .spilled = result.spilled,
+        };
     }
 
     fn deinit(gpa: Allocator, _: Io, raw: *anyopaque) void {
@@ -2072,6 +2080,7 @@ const Job = struct {
     read_to: u64 = 0,
     /// Final result text returned by the task, owned by `jobs.gpa`.
     result_text: []const u8 = "",
+    details_json: []const u8 = "",
     /// Rendered final result body for protocol snapshots, owned by `jobs.gpa`.
     end_body: tools.content.Body = &.{},
     /// True when `end_body` came from `outcome.body` rather than a plain preview.
@@ -2112,6 +2121,7 @@ const Job = struct {
         gpa.free(self.label);
         if (self.progress.len > 0) gpa.free(self.progress);
         self.display.deinit(gpa);
+        gpa.free(self.details_json);
         if (self.result_text.len > 0) gpa.free(self.result_text);
         tools.content.deinitBody(gpa, self.end_body);
         owned.deinit(gpa, self.spilled);
@@ -2168,6 +2178,7 @@ const Job = struct {
             try read_spill(self.state, arena, io, self.total)
         else
             null;
+        const details = try arena.dupe(u8, self.details_json);
         self.read_to = next_read_to;
         if (mark_result_read) self.result_returned = true;
         if (self.status != null and lost + skip == 0) self.result_read = true;
@@ -2175,6 +2186,7 @@ const Job = struct {
             .tool = tool_name,
             .text = text,
             .omitted = lost + skip,
+            .details_json = details,
             .status = self.status,
             .incomplete = self.incomplete,
             .elapsed_ms = self.elapsedMs(io),
@@ -2377,7 +2389,9 @@ const Job = struct {
     fn finish(self: *Job, outcome: Jobs.Outcome) void {
         const jobs = self.jobs;
         const io = jobs.io;
-        const owned_text = if (outcome.text.len > 0) jobs.gpa.dupe(u8, outcome.text) catch "" else "";
+        const details = jobs.gpa.dupe(u8, outcome.details_json) catch "";
+        const copy_failed = details.len != outcome.details_json.len;
+        const owned_text = if (copy_failed) "" else jobs.gpa.dupe(u8, outcome.text) catch "";
         const spilled = if (outcome.spilled) |file| owned.dupe(jobs.gpa, file) catch null else null;
         var event_arena: std.heap.ArenaAllocator = .init(jobs.gpa);
         defer event_arena.deinit();
@@ -2399,7 +2413,7 @@ const Job = struct {
                 };
             }
             short_preview = previewSlice(preview);
-            if (outcome.body.len > 0) {
+            if (!copy_failed and outcome.body.len > 0) {
                 self.end_body = tools.content.dupeBody(jobs.gpa, outcome.body) catch &.{};
                 self.has_outcome_body = self.end_body.len > 0;
             } else if (short_preview.len > 0) {
@@ -2416,7 +2430,8 @@ const Job = struct {
             self.ended = self.started.untilNow(io, .awake);
             ended_ms = Io.Clock.real.now(io).toMilliseconds();
             self.ended_ms = ended_ms;
-            final_status = if (self.stopping) .stopped else outcome.status;
+            self.details_json = details;
+            final_status = if (self.stopping) .stopped else if (copy_failed) .failed else outcome.status;
             self.status = final_status;
             if (self.progress.len > 0) {
                 jobs.gpa.free(self.progress);
@@ -2587,6 +2602,27 @@ pub fn describe(buffer: []u8, id: u32, command: []const u8, status: Jobs.Status,
             .{ id, shown, ellipsis, seconds },
         ),
     } catch buffer[0..0];
+}
+
+test "a job fails when it cannot retain structured results" {
+    const testing = std.testing;
+    var buffer: [0]u8 = .{};
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    var jobs: Jobs = .init(fixed.allocator(), testing.io);
+    defer jobs.deinit();
+    var job: Job = .{
+        .jobs = &jobs,
+        .id = 1,
+        .agent_id = "",
+        .call_id = "",
+        .tool = "tool",
+        .label = "",
+        .started = Io.Clock.awake.now(testing.io),
+        .started_ms = 0,
+    };
+    job.finish(.{ .status = .completed, .details_json = "false" });
+    try testing.expectEqual(Jobs.Status.failed, job.status.?);
+    try testing.expectEqualStrings("", job.details_json);
 }
 
 test "job output compacts without losing readable bytes or changing the omitted count" {

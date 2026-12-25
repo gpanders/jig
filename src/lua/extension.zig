@@ -13660,6 +13660,53 @@ test "Lua tool sees ctx.background and does not leak background to sub-tool call
     }
 }
 
+test "Lua job retains structured results across waits" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "structured",
+            \\  execute = function()
+            \\    return { job = "inner", items = { false, { ok = false } } }
+            \\  end,
+            \\}
+        );
+        const made = t.builder.registry();
+        var jobs: tools.Jobs = .init(testing.allocator, io);
+        defer jobs.deinit();
+        t.host.jobs = &jobs;
+        defer t.host.jobs = null;
+
+        var ctx = t.dir.context();
+        ctx.runtime = .{ .direct_jobs = &jobs, .tools = .{ .registry = &made } };
+        ctx.env.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
+
+        const started = made.call(ctx, t.dir.arena(), "structured", "{\"background\":true}");
+        try testing.expect(!started.is_error);
+        var abort: Latch = .{};
+        var results: [2][]const u8 = undefined;
+        for (&results) |*details| {
+            const waited = (try jobs.wait(t.dir.arena(), "agent-a", 1, 5000, &abort, null)).?;
+            try testing.expectEqual(tools.Jobs.Status.completed, waited.report.status.?);
+            details.* = waited.report.details_json;
+        }
+        jobs.shutdown();
+        for (results) |details| {
+            const value = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), details, .{});
+            try testing.expectEqualStrings("inner", value.object.get("job").?.string);
+            const items = value.object.get("items").?.array.items;
+            try testing.expectEqual(2, items.len);
+            try testing.expect(!items[0].bool);
+            try testing.expect(!items[1].object.get("ok").?.bool);
+        }
+    }
+}
+
 test "Lua wrapper replacing bash runs background=true via handoff without timeout and preserves exit code" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
