@@ -3,10 +3,10 @@ import { test } from "node:test";
 import { Connection } from "../src/connection.svelte.ts";
 import { base64 } from "../src/base64.ts";
 import { Pane } from "../src/pane.svelte.ts";
-import { encodeAudio, formatDuration, loudness, MAX_AUDIO_BYTES, pickAudioMimeType } from "../src/footer/voice.ts";
+import { encodeAudio, formatDuration, loudness, MAX_AUDIO_BYTES, pickAudioMimeType, shape } from "../src/footer/voice.ts";
 
 const audio = { media_type: "audio/webm", data: "AAEC" };
-const recording = (data = audio.data) => ({ audio: { ...audio, data }, url: "", seconds: 7, problem: "" });
+const recording = (data = audio.data) => ({ audio: { ...audio, data }, url: "", seconds: 7, levels: [0.5], problem: "" });
 
 function setup() {
   const sent: { method: string; params: unknown }[] = [];
@@ -143,4 +143,32 @@ test("loudness is 0 for silence, 1 for loud sound, and rises with the volume", (
   assert.equal(loudness(tone(1)), 1);
   const [quiet, normal] = [loudness(tone(0.01)), loudness(tone(0.1))];
   assert.ok(0 < quiet && quiet < normal && normal < 1);
+});
+
+test("a recording's shape has a fixed number of bars and scales to its loudest part", () => {
+  assert.deepEqual(shape([0, 0, 0.2, 0.4, 0.5, 0.5, 0, 0], 4), [0, 0.6, 1, 0].map((level) => (level === 0.6 ? (0.2 + 0.4) / 2 / 0.5 : level)));
+  assert.deepEqual(shape([0.25, 0.5], 4), [0.5, 0.5, 1, 1]);
+  assert.deepEqual(shape([], 3), [0, 0, 0]);
+  assert.ok(Math.max(...shape([0.01, 0.02], 2)) < 0.2, "background noise stays low");
+});
+
+test("a transcript is awaited from when its recording is sent until it shows or fails", async () => {
+  const { pane, prompts } = setup();
+  assert.equal(pane.awaitsTranscript, false);
+  pane.recording = recording();
+  await pane.submit(false);
+  prompts()[0]!.done({});
+  assert.equal(pane.awaitsTranscript, true);
+  pane.transcriptShown();
+  assert.equal(pane.awaitsTranscript, false);
+
+  pane.recording = recording();
+  await pane.submit(false);
+  prompts()[1]!.done(undefined, { code: "transcription_failed" });
+  assert.equal(pane.awaitsTranscript, false);
+
+  pane.recording = recording();
+  await pane.submit(false);
+  pane.show("s/1");
+  assert.equal(pane.awaitsTranscript, false, "another agent's prompts do not show the transcript");
 });

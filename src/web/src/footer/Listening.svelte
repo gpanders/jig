@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
 
-  let { level, draft }: { level: () => number; draft: string } = $props();
+  let { levels, draft }: { levels: readonly number[]; draft: string } = $props();
 
   let canvas: HTMLCanvasElement;
   const step = 5;
@@ -10,12 +10,10 @@
   onMount(() => {
     const context = canvas.getContext("2d")!;
     const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-    let levels: number[] = [];
 
     const draw = () => {
       const { clientWidth: width, clientHeight: height } = canvas;
       const count = Math.floor((width + step - bar) / step);
-      levels = [...levels, level()].slice(-count);
       canvas.width = width * devicePixelRatio;
       canvas.height = height * devicePixelRatio;
       context.scale(devicePixelRatio, devicePixelRatio);

@@ -20,6 +20,8 @@ export interface Recording {
   /** URL that plays the recording. */
   url: string;
   seconds: number;
+  /** The loudness of equal parts of the recording, from 0 to 1. */
+  levels: number[];
   /** Why the recording returned to the prompt box. Empty for a new recording. */
   problem: string;
 }
@@ -73,6 +75,7 @@ export class Pane {
   /** Bound by the mounted composer so the command palette can start and stop a voice recording. */
   toggleVoice: (() => void) | null = null;
   #submitting = false;
+  #awaited = 0;
   #sent = $state<SentPrompt[]>([]);
 
   constructor(connection: Connection, agent: string, surface: string | null = null) {
@@ -85,6 +88,16 @@ export class Pane {
   /** The prompts to the current agent whose recordings are not transcribed yet. */
   get transcribing(): SentPrompt[] {
     return this.#sent.filter((prompt) => prompt.recording && this.#shows(prompt));
+  }
+
+  /** Whether a sent recording's transcript has not been shown yet. */
+  get awaitsTranscript(): boolean {
+    return this.#awaited > 0;
+  }
+
+  /** Records that a sent recording's transcript was shown. */
+  transcriptShown() {
+    this.#awaited = Math.max(0, this.#awaited - 1);
   }
 
   #shows(prompt: SentPrompt) {
@@ -104,6 +117,7 @@ export class Pane {
     this.surface = null;
     this.connection = connection;
     this.agent = key;
+    this.#awaited = 0;
     this.feed = connection.retain(key);
     this.pinned = true;
     this.unseen = false;
@@ -226,6 +240,7 @@ export class Pane {
       this.prompt = "";
       this.attachments = [];
       this.recording = null;
+      if (recording) this.#awaited += 1;
       request(
         "prompt_send",
         {
@@ -245,6 +260,7 @@ export class Pane {
           }
           prompt.failed = true;
           if (prompt.recording) {
+            this.transcriptShown();
             prompt.recording.problem = error.code === "detached" ? "May have been sent" : "Not transcribed";
           }
           this.restoreFailed();

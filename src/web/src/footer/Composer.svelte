@@ -7,7 +7,7 @@
   import Part from "./Part.svelte";
   import PlayButton from "./PlayButton.svelte";
   import { encode, imageFiles } from "./image.ts";
-  import { encodeAudio, formatDuration, startRecording, voiceSupported, type VoiceRecorder } from "./voice.ts";
+  import { encodeAudio, formatDuration, shape, startRecording, voiceSupported, type VoiceRecorder } from "./voice.ts";
   import { labelFor } from "../keys.ts";
   import { showToast } from "../toast.svelte.ts";
 
@@ -24,7 +24,7 @@
   let shiftHeld = $state(false);
   let voiceState = $state<"idle" | "recording" | "stopping">("idle");
   let voiceSeconds = $state(0);
-  let recorder: VoiceRecorder | null = null;
+  let recorder = $state.raw<VoiceRecorder | null>(null);
   let voiceTick: ReturnType<typeof setInterval> | undefined;
   let voiceGen = 0;
 
@@ -87,11 +87,12 @@
     const gen = voiceGen;
     voiceState = "stopping";
     try {
+      const { levels } = recorder;
       const blob = await recorder.stop();
       if (!blob) return false;
       const audio = await encodeAudio(blob);
       if (gen !== voiceGen) return false;
-      pane.recording = { audio, url: URL.createObjectURL(blob), seconds: voiceSeconds, problem: "" };
+      pane.recording = { audio, url: URL.createObjectURL(blob), seconds: voiceSeconds, levels: shape(levels, 40), problem: "" };
       return true;
     } catch (err) {
       if (gen === voiceGen) showToast("err", `Voice failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -272,7 +273,7 @@
   {#if voiceState !== "idle"}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <div class="listening" role="group" aria-label="Voice recording" tabindex="-1" bind:this={listening} onkeydown={keydown}>
-      <Listening level={() => recorder?.level() ?? 0} draft={pane.prompt.trim()} />
+      <Listening levels={recorder?.levels ?? []} draft={pane.prompt.trim()} />
     </div>
   {/if}
   <textarea rows="1" hidden={voiceState !== "idle"} {placeholder} bind:this={prompt} bind:value={pane.prompt} onkeydown={keydown} onpaste={paste}></textarea>

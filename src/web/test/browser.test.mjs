@@ -2281,10 +2281,39 @@ test("a live waveform replaces the text box while a recording runs", { skip }, a
   await until(shown(box));
 
   await startRecording();
+  const newest = `(() => {
+    const canvas = ${listening}.querySelector("canvas");
+    const scale = canvas.width / canvas.clientWidth;
+    const count = Math.floor((canvas.clientWidth + 2) / 5);
+    return Array.from({ length: 12 }, (_, i) => {
+      const { data, height } = canvas.getContext("2d").getImageData(((count - 1 - i) * 5 + 1.5) * scale, 0, 1, canvas.height);
+      return data.filter((value, at) => at % 4 === 3 && value > 0).length / height;
+    });
+  })()`;
+  await evaluate(`volume.gain.value = 1`);
+  await until(`${newest}.every((height) => height > 0.7)`);
+  await evaluate(`volume.gain.value = 0`);
+  await until(`${newest}.every((height) => height < 0.3)`);
+  await evaluate(`(() => {
+    const send = window.fetch;
+    window.fetch = (url, init) => {
+      if (!String(init?.body).includes("prompt_send")) return send(url, init);
+      window.fetch = send;
+      return new Promise((resolve) => (window.sendPrompt = () => resolve(send(url, init))));
+    };
+  })()`);
   await evaluate(`document.activeElement.blur()`);
   await key("Enter");
   await until(`${shown(box)} && ${box}.value === ""`);
+  await until(`document.querySelector("main .transcribing .scan path")`);
+  const bars = await evaluate(`[...document.querySelector("main .transcribing .scan path").getAttribute("d").matchAll(/v([\\d.]+)/g)].map((match) => Number(match[1]))`);
+  assert.ok(bars.length >= 30);
+  assert.ok(Math.max(...bars.slice(-6)) < 0.3 * Math.max(...bars), bars.join(" "));
+  assert.ok(await evaluate(`document.querySelector("main .transcribing .scan .light").getAnimations().length === 1`));
+  await evaluate(`document.addEventListener("animationend", ({ target }) => (window.arrived ||= target.matches(".user:not(.queued)") && target.textContent.includes("transcribed audio/")))`);
+  await evaluate(`sendPrompt()`);
   await until(`paneText(0).includes("Typed part") && paneText(0).includes("transcribed audio/")`);
+  await until(`window.arrived`);
 });
 
 test("key bindings record a voice prompt, open the palette, and run actions", { skip }, async () => {

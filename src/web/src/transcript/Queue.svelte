@@ -1,6 +1,7 @@
 <script lang="ts">
   import { usePane } from "../context.ts";
   import { formatDuration } from "../footer/voice.ts";
+  import Scan from "./Scan.svelte";
   import UserPrompt from "./UserPrompt.svelte";
 
   const pane = usePane();
@@ -37,10 +38,14 @@
 
 {#each pane.transcribing as prompt (prompt.id)}
   <div class="transcribing">
-    <UserPrompt text={prompt.text} images={prompt.attachments.flatMap((item) => item.image ?? [])} queued>
+    <UserPrompt text={prompt.text} images={prompt.attachments.flatMap((item) => item.image ?? [])} queued={prompt.failed}>
       <span class="voice">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8" /></svg>
-        {prompt.failed ? prompt.recording?.problem : "Transcribing…"}
+        {#if prompt.failed}
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8" /></svg>
+          {prompt.recording?.problem}
+        {:else}
+          <Scan levels={prompt.recording?.levels ?? []} />
+        {/if}
         {formatDuration(prompt.recording?.seconds ?? 0)}
       </span>
     </UserPrompt>

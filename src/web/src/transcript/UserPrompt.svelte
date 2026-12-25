@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { Snippet } from "svelte";
+  import { untrack, type Snippet } from "svelte";
+  import { usePane } from "../context.ts";
   import Markdown from "./Markdown.svelte";
   import Stamp from "./Stamp.svelte";
 
@@ -19,6 +20,9 @@
     queued?: boolean;
     children?: Snippet;
   } = $props();
+
+  const pane = usePane();
+  const arriving = untrack(() => !children && pane.awaitsTranscript);
 
   function splitUserContent(raw: string, list: PromptImage[]): UserPart[] {
     if (list.length === 0) return raw ? [{ kind: "text", text: raw }] : [];
@@ -46,7 +50,7 @@
   }
 </script>
 
-<div class="user" class:queued>
+<div class="user" class:queued class:arriving onanimationend={() => arriving && pane.transcriptShown()}>
   {#if time > 0}<Stamp {time} />{/if}
   {#each splitUserContent(text, images) as part, index (index)}
     {#if part.kind === "text"}
@@ -70,6 +74,10 @@
   .user.queued {
     opacity: .55;
   }
+  @media (prefers-reduced-motion: no-preference) {
+    .arriving { animation: arrive .3s ease-out; }
+  }
+  @keyframes arrive { from { opacity: 0; filter: blur(3px); } }
   .user-text {
     overflow-wrap: anywhere;
     --md-block-gap: .45em;
