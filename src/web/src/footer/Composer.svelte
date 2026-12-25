@@ -69,7 +69,7 @@
   // An on-screen keyboard has no Shift+Enter, so Enter adds a line and the button sends.
   const touch = matchMedia("(pointer: coarse)");
 
-  const stop = $derived(feed.running && (promptEmpty || voiceState !== "idle"));
+  const stop = $derived(feed.running && promptEmpty && voiceState !== "recording");
   const stopTitle = $derived(shiftHeld ? "Stop and end all jobs" : "Stop");
   const placeholder = "Message jig";
 
@@ -171,7 +171,7 @@
     voiceSeconds = 0;
   }
 
-  async function stopAndTranscribe() {
+  async function stopAndTranscribe(focusCursor = true): Promise<boolean> {
     clearVoiceTimer();
     const gen = voiceGen;
     const activeOpen = streamOpenAbort;
@@ -189,18 +189,20 @@
         voiceSeconds = 0;
         committedTranscript = "";
         interimTranscript = "";
-        return;
+        return true;
       }
       voiceState = "transcribing";
       try {
         await activeStream.finish(5000);
-        if (gen !== voiceGen) return;
+        if (gen !== voiceGen) return false;
         const finalText = joinTranscript(committedTranscript, interimTranscript);
-        if (finalText) applyVoicePrompt(finalText, true);
+        if (finalText) applyVoicePrompt(finalText, focusCursor);
+        return true;
       } catch (err) {
-        if (gen !== voiceGen) return;
+        if (gen !== voiceGen) return false;
         const message = err instanceof Error ? err.message : String(err);
         showToast("err", `Voice failed: ${message}`);
+        return false;
       } finally {
         if (gen === voiceGen) {
           voiceState = "idle";
@@ -209,28 +211,29 @@
           interimTranscript = "";
         }
       }
-      return;
     }
 
     const active = recorder;
     recorder = null;
     if (!active) {
       voiceState = "idle";
-      return;
+      return true;
     }
     voiceState = "transcribing";
     try {
       const audio = await active.stop();
-      if (gen !== voiceGen) return;
+      if (gen !== voiceGen) return false;
       if (audio) {
         const { text } = await pane.transcribe({ ...audio, interim: false });
-        if (gen !== voiceGen) return;
-        applyVoicePrompt(text, true);
+        if (gen !== voiceGen) return false;
+        applyVoicePrompt(text, focusCursor);
       }
+      return true;
     } catch (err) {
-      if (gen !== voiceGen) return;
+      if (gen !== voiceGen) return false;
       const message = err instanceof Error ? err.message : String(err);
       showToast("err", `Voice failed: ${message}`);
+      return false;
     } finally {
       if (gen === voiceGen) {
         voiceState = "idle";
@@ -338,6 +341,7 @@
             },
             onError: (_code, message) => {
               if (gen !== voiceGen) return;
+              voiceGen += 1;
               clearVoiceTimer();
               const activeRec = streamRecorder;
               streamRecorder = null;
@@ -405,8 +409,13 @@
     };
   });
 
-  function submitPrompt(interrupt: boolean) {
-    void pane.submit(interrupt);
+  async function submitPrompt(interrupt: boolean) {
+    if (voiceState === "transcribing") return;
+    if (voiceState === "recording") {
+      const ok = await stopAndTranscribe(false);
+      if (!ok) return;
+    }
+    await pane.submit(interrupt);
   }
 
   function keydown(event: KeyboardEvent) {
@@ -418,7 +427,7 @@
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
     if (touch.matches && !event.altKey) return;
     event.preventDefault();
-    submitPrompt(event.altKey);
+    void submitPrompt(event.altKey);
   }
 
   function paste(event: ClipboardEvent) {
@@ -454,7 +463,7 @@
       if (event.shiftKey) pane.run("stop");
       else request("interrupt", pane.agent);
     } else {
-      submitPrompt(false);
+      void submitPrompt(false);
     }
     prompt?.focus();
   }
@@ -558,24 +567,30 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8" /></svg>
     </button>
   {/if}
-  {#if voiceState === "idle" || stop}
-    <button
-      class="icon-button send"
-      type="button"
-      disabled={!stop && promptEmpty}
-      title={stop ? stopTitle : feed.running ? "Queue (Enter) or interrupt (Alt+Enter)" : "Send (Enter)"}
-      aria-label={stop ? stopTitle : "Send"}
-      onclick={sendOrStop}
-    >
-      {#if stop}
-        <svg viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="15" height="15" rx="2.5" fill="currentColor" /></svg>
-      {:else}
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
-          ><path d="M12 19V5M6 11l6-6 6 6" /></svg
-        >
-      {/if}
-    </button>
-  {/if}
+  <button
+    class="icon-button send"
+    type="button"
+    disabled={!stop && (voiceState === "transcribing" || (promptEmpty && voiceState !== "recording"))}
+    title={stop
+      ? stopTitle
+      : voiceState === "recording"
+        ? feed.running
+          ? "Stop recording and queue (Enter)"
+          : "Stop recording and send (Enter)"
+        : feed.running
+          ? "Queue (Enter) or interrupt (Alt+Enter)"
+          : "Send (Enter)"}
+    aria-label={stop ? stopTitle : "Send"}
+    onclick={sendOrStop}
+  >
+    {#if stop}
+      <svg viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="15" height="15" rx="2.5" fill="currentColor" /></svg>
+    {:else}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+        ><path d="M12 19V5M6 11l6-6 6 6" /></svg
+      >
+    {/if}
+  </button>
 </div>
 <div class="meta">
   {#if cwd}

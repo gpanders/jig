@@ -2190,15 +2190,25 @@ test("composer voice button streams live interim text and leaves the transcript 
 
   await evaluate(`${mic}.click()`);
   const stopBtn = `document.querySelector('footer button[aria-label="Stop and transcribe"]')`;
+  const sendBtn = `document.querySelector('footer button.send[aria-label="Send"]')`;
   await until(stopBtn);
+  assert.equal(await evaluate(`Boolean(${sendBtn}) && !${sendBtn}.disabled`), true);
   await until(`document.querySelector("footer textarea")?.value === "hello world"`);
 
   await evaluate(`${stopBtn}.click()`);
-  await until(`document.querySelector('footer button.send[aria-label="Send"]')`);
+  await until(mic);
   const transcribed = await evaluate(`document.querySelector("footer textarea")?.value`);
   assert.equal(transcribed, "hello world from fake stream");
-  await evaluate(`document.querySelector('footer button.send[aria-label="Send"]').click()`);
+  await evaluate(`${sendBtn}.click()`);
   await until(`paneText(0).includes(${JSON.stringify(transcribed)})`);
+
+  await until(mic);
+  await evaluate(`${mic}.click()`);
+  await until(stopBtn);
+  await until(`document.querySelector("footer textarea")?.value === "hello world"`);
+  await evaluate(`${sendBtn}.click()`);
+  await until(`${mic} && document.querySelector("footer textarea")?.value === ""`);
+  await until(`paneText(0).split(${JSON.stringify(transcribed)}).length >= 3`);
 
   // Verify transparent fallback to batch transcription when /transcribe returns unsupported.
   await evaluate(`(() => {
@@ -2223,7 +2233,7 @@ test("composer voice button streams live interim text and leaves the transcript 
     await until(stopBtn);
     await until(`document.querySelector("footer textarea")?.value?.startsWith("transcribed audio/wav (")`);
     await evaluate(`${stopBtn}.click()`);
-    await until(`document.querySelector('footer button.send[aria-label="Send"]')`);
+    await until(mic);
     const batchText = await evaluate(`document.querySelector("footer textarea")?.value`);
     assert.ok(batchText.startsWith("transcribed audio/wav ("), batchText);
   } finally {
