@@ -14,6 +14,7 @@
     entryLive,
     entryProgramStatus,
     groupProgramState,
+    MAX_PER_PROJECT,
     projectLabels,
     sessionCreatedMs,
     sessionProject,
@@ -31,8 +32,6 @@
     type SessionAgentInfo,
     type SortBy,
   } from "./store.svelte.ts";
-
-  const MAX_PER_PROJECT = 5;
 
   const titles = programTitles;
 

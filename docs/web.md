@@ -66,7 +66,7 @@ The settings menu (the gear icon) sets the theme, the reply font, light or dark,
 
 ### On a phone
 
-On a narrow screen, the session list covers the page. It groups the sessions that need you, the ones that are working, the pinned ones, and the rest. Each group lists the latest change first.
+On a narrow screen, the session list covers the page. The sessions that need you, the ones that are working, and the pinned ones come first. The rest are grouped by project, as in the sidebar. Projects and sessions list the latest change first, and pinned projects come before the others. Tap a project to collapse or expand it.
 
 - Tap a session to open it. The back button, or the system's back gesture, returns to the list. A child agent opens as another screen after its session.
 - Swipe a session to the left to pin it, archive it, or show more actions, such as unload and delete.

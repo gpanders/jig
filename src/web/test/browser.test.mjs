@@ -1862,6 +1862,13 @@ test("on a phone the session list is a full screen, and back returns to it from 
     const row = `document.querySelector('.home [data-session=${JSON.stringify(opened)}]')`;
     await until(row);
     assert.ok(await evaluate(`${row}.getBoundingClientRect().height >= 44`));
+    const project = `document.querySelector(".home .project")`;
+    await until(`${project}?.closest("section").contains(${row})`);
+    assert.ok(await evaluate(`${project}.getBoundingClientRect().height >= 44`));
+    await evaluate(`${project}.click()`);
+    await until(`!${row} && ${project}.ariaExpanded === "false"`);
+    await evaluate(`${project}.click()`);
+    await until(row);
     await evaluate(`${row}.click()`);
     await until(`!document.querySelector(".home") && location.hash.slice(1) === ${JSON.stringify(opened)}`);
     assert.ok(await evaluate(`paneText(0).includes("pong")`));

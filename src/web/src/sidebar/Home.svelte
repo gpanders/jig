@@ -1,11 +1,12 @@
 <script lang="ts">
   import { tick } from "svelte";
   import type { SessionEntry } from "$proxy";
+  import Icon from "../Icon.svelte";
   import { programTitles } from "../live.ts";
   import Sheet from "../Sheet.svelte";
   import { app } from "../state.svelte.ts";
   import Toast from "../Toast.svelte";
-  import { homeSections } from "./home.ts";
+  import { homeSections, type HomeSection } from "./home.ts";
   import { SessionSearch } from "./search.svelte.ts";
   import {
     act,
@@ -13,12 +14,16 @@
     deleteSession,
     entryLive,
     entryProgramStatus,
+    groupProgramState,
+    MAX_PER_PROJECT,
     projectLabels,
     sessionProject,
     sessionWhen,
     sidebar,
     togglePinSession,
+    toggleProject,
     unarchiveSession,
+    workspaceLabel,
   } from "./store.svelte.ts";
 
   const PAGE = 50;
@@ -46,19 +51,40 @@
 
   const found = $derived(sidebar.list.filter((entry) =>
     (sidebar.showArchived || !sidebar.archived.has(entry.id)) && search.matches(entry, projectOf(entry), labelOf(entry))));
+  const grouped = $derived(homeSections(found, {
+    stateOf: (entry) => statusOf(entry).state,
+    projectOf,
+    pinned: sidebar.pinnedSessions,
+    pinnedProjects: sidebar.pinned,
+  }).map((section) => ({ ...section, ...listed(section) })));
+  const total = $derived(grouped.reduce((sum, { shown }) => sum + shown.length, 0));
   const sections = $derived.by(() => {
     let left = limit;
-    return homeSections(found, (entry) => statusOf(entry).state, sidebar.pinnedSessions).map(({ title, entries }) => {
-      const shown = entries.slice(0, left);
+    return grouped.map((section) => {
+      const shown = section.shown.slice(0, left);
+      const cut = shown.length < section.shown.length;
       left -= shown.length;
-      return { title, entries: shown };
-    }).filter(({ entries }) => entries.length > 0);
+      return { ...section, shown, cut };
+    }).filter(({ shown, cut }) => shown.length > 0 || !cut);
   });
   const projects = $derived.by(() => {
     const newest = [...sidebar.list].sort((a, b) => b.mtime_ms - a.mtime_ms);
     return [...new Set(newest.map(projectOf))].filter((project) => project.startsWith("/")).slice(0, MAX_PROJECTS);
   });
   const chosenLive = $derived(chosen != null && entryLive(chosen) != null);
+
+  function listed({ project, entries }: HomeSection) {
+    if (project == null || search.words.length > 0) return { shown: entries, collapsed: false, hidden: 0 };
+    if (sidebar.collapsed.has(project)) return { shown: [], collapsed: true, hidden: 0 };
+    if (sidebar.expanded.has(project)) return { shown: entries, collapsed: false, hidden: 0 };
+    const shown = entries.filter((entry, index) => index < MAX_PER_PROJECT || statusOf(entry).state === "done");
+    return { shown, collapsed: false, hidden: entries.length - shown.length };
+  }
+
+  function detailOf(entry: SessionEntry, inProject: boolean): string {
+    const place = inProject ? workspaceLabel(entry.cwd, projectOf(entry)) : labelOf(entry);
+    return [place, statusOf(entry).state === "done" ? "Unread reply" : ""].filter(Boolean).join(" · ");
+  }
 
   async function open(id: string, cwd?: string) {
     if (opening) return;
@@ -148,10 +174,26 @@
   </header>
 
   <div class="list">
-    {#each sections as section (section.title)}
+    {#each sections as section (section.project == null ? section.title : `project:${section.project}`)}
+      {@const { project, collapsed } = section}
+      {@const state = collapsed ? groupProgramState(section.entries) : null}
       <section>
-        <h2>{section.title}</h2>
-        {#each section.entries as entry (entry.id)}
+        {#if project == null}
+          <h2>{section.title}</h2>
+        {:else}
+          <h2>
+            <button type="button" class="project" aria-expanded={!collapsed} onclick={() => toggleProject(project)}>
+              <Icon name={collapsed ? "chevron-right" : "chevron-down"} class="chevron" />
+              <span class="project-name">{labels.get(project) ?? project}</span>
+              {#if collapsed}
+                {#if state}<span class="{state} state"><span class="dot" title={programTitles[state]}></span></span>{/if}
+                <span class="count">{section.entries.length}</span>
+              {/if}
+            </button>
+          </h2>
+        {/if}
+        {#each section.shown as entry (entry.id)}
+          {@const detail = detailOf(entry, project != null)}
           {@const status = statusOf(entry)}
           {@const pinned = sidebar.pinnedSessions.has(entry.id)}
           {@const snippet = search.hits[entry.id]}
@@ -207,24 +249,29 @@
               <span class="dot" title={programTitles[status.state]}></span>
               <span class="text">
                 <span class="name">{entry.title || entry.preview || "Untitled"}</span>
-                <span class="detail">
-                  {#if status.activity}{status.activity}
-                  {:else if snippet}{snippet}
-                  {:else}{labelOf(entry)}{status.state === "done" ? " · Unread reply" : ""}{/if}
-                </span>
+                {#if status.activity || snippet || detail}
+                  <span class="detail">{status.activity || snippet || detail}</span>
+                {/if}
               </span>
               <span class="when">{opening === entry.id ? "Opening…" : sessionWhen(entry.mtime_ms)}</span>
             </button>
           </div>
         {/each}
+        {#if project != null && !collapsed && !section.cut && search.words.length === 0}
+          {#if sidebar.expanded.has(project) && section.entries.length > MAX_PER_PROJECT}
+            <button type="button" class="more" onclick={() => sidebar.expanded.delete(project)}>Show less</button>
+          {:else if !sidebar.expanded.has(project) && section.hidden > 0}
+            <button type="button" class="more" onclick={() => sidebar.expanded.add(project)}>Show {section.hidden} more</button>
+          {/if}
+        {/if}
       </section>
     {:else}
       {#if sidebar.listed}
         <p class="empty">{search.searching ? "Searching transcripts…" : search.words.length > 0 ? "No matching sessions" : "No sessions yet"}</p>
       {/if}
     {/each}
-    {#if found.length > limit}
-      <button type="button" class="more" onclick={() => (limit += PAGE)}>Show more</button>
+    {#if total > limit}
+      <button type="button" class="more" onclick={() => (limit += PAGE)}>Show more sessions</button>
     {/if}
   </div>
 
@@ -305,6 +352,13 @@
   input { width: calc(100% - 10px); min-height: 44px; margin-top: 4px; padding: 8px 12px; border-radius: 12px; background: var(--soft); }
   .list { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
   section h2 { margin: 0; padding: 14px 16px 6px; color: var(--muted); font-size: var(--smaller); font-weight: 600; }
+  section h2:has(.project) { padding: 6px 0 0; }
+  .project {
+    display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; padding: 0 16px;
+    border: 0; border-radius: 0; color: inherit; font: inherit; text-align: left;
+  }
+  .project-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .count { margin-left: auto; font-weight: 400; }
   .row { position: relative; overflow: hidden; border-bottom: 1px solid var(--line); }
   .actions { position: absolute; inset: 0 0 0 auto; display: flex; width: 192px; }
   .actions button {
@@ -314,14 +368,14 @@
   .actions button:active { background: var(--line); }
   .actions svg { width: 22px; height: 22px; }
   .session {
-    position: relative; display: flex; align-items: center; gap: 12px; width: 100%; min-height: 64px; padding: 10px 16px;
+    position: relative; display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 10px 16px;
     border: 0; border-radius: 0; background: var(--bg); text-align: left;
     touch-action: pan-y; user-select: none; -webkit-user-select: none; transition: transform .2s ease-out;
   }
   .session.dragging { transition: none; }
   .session:active, .session.opening { background: var(--soft); }
   .session.blocked { background: color-mix(in srgb, var(--warning-dot) 12%, var(--bg)); }
-  .dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+  .dot { display: block; width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
   .blocked .dot { background: var(--warning-dot); }
   .working .dot { background: var(--accent); }
   .error .dot { background: var(--error); }
@@ -330,7 +384,7 @@
   .text { flex: 1; min-width: 0; }
   .name, .detail { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .name { font-size: 1rem; font-weight: 600; }
-  .detail { min-height: 1.55em; color: var(--muted); font-size: var(--small); }
+  .detail { color: var(--muted); font-size: var(--small); }
   .blocked .detail { color: var(--warning); }
   .error .detail { color: var(--error); }
   .when { flex-shrink: 0; color: var(--muted); font-size: var(--smaller); }

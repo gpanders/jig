@@ -11,6 +11,9 @@ import { push, setBadge } from "../push.svelte.ts";
 import type { LiveStatus, SessionEntry } from "$proxy";
 
 const token = new URLSearchParams(location.search).get("token") ?? "";
+/** The number of sessions that a project lists before "Show more". */
+export const MAX_PER_PROJECT = 5;
+
 const COLLAPSED_KEY = "jig.web.collapsedProjects";
 const PINNED_KEY = "jig.web.pinnedProjects";
 const PINNED_SESSIONS_KEY = "jig.web.pinnedSessions";
