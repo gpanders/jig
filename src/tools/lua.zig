@@ -1245,7 +1245,13 @@ const ToolPool = struct {
                     const gpa = self.gpa orelse {
                         self.queued_head += 1;
                         const answer: dialogs.Answer = if (self.runner.ctx.runtime) |rt|
-                            try rt.dialogWait(reply_arena, id, self.runner.ctx.call.abort, self.deadline)
+                            try rt.dialogWait(
+                                reply_arena,
+                                id,
+                                self.runner.ctx.call.abort,
+                                self.deadline,
+                                self.runner.ctx.call.restart,
+                            )
                         else
                             .cancel;
                         try replies.append(reply_arena, .{
@@ -1387,7 +1393,13 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
         },
         .dialog => {
             slot.dialog_answer = if (pool.runner.ctx.runtime) |rt|
-                rt.dialogWait(slot.arena.allocator(), slot.dialog_id, &slot.cancel, pool.deadline) catch {
+                rt.dialogWait(
+                    slot.arena.allocator(),
+                    slot.dialog_id,
+                    &slot.cancel,
+                    pool.deadline,
+                    pool.runner.ctx.call.restart,
+                ) catch {
                     slot.oom = true;
                     pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
                     return;
@@ -7742,6 +7754,7 @@ test "lua script manages surfaces via jig.ui.surfaces and opens dialogs via jig.
             id: u32,
             _: *const Latch,
             _: ?std.Io.Timestamp,
+            _: ?*tools.Context.RestartPoint,
         ) Allocator.Error!dialogs.Answer {
             if (id == 1) {
                 const picks = try alloc.alloc([]const dialogs.Choice, 2);
@@ -7868,6 +7881,7 @@ test "lua dialog wait rejects forged, negative, float, and unowned dialog IDs" {
             _: u32,
             abort: *const Latch,
             _: ?std.Io.Timestamp,
+            _: ?*tools.Context.RestartPoint,
         ) Allocator.Error!dialogs.Answer {
             const self: *Self = @ptrCast(@alignCast(ptr));
             _ = self.waited.fetchAdd(1, .acq_rel);

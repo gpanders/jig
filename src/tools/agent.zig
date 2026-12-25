@@ -159,6 +159,7 @@ fn waitStep(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, state_js
     var any_error = false;
     for (state.agents, 0..) |number, index| {
         const reply = rt.waitAgent(ctx.call, arena, number);
+        if (ctx.call.restart) |rp| if (rp.didYield()) return reply;
         any_error = any_error or reply.is_error;
         if (index > 0) out.writer.writeAll("\n\n") catch return tools.fail(arena, "out of memory", .{});
         out.writer.print("agent {d}:\n{s}", .{ number, reply.text }) catch

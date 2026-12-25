@@ -3781,6 +3781,7 @@ pub const Core = struct {
         id: u32,
         abort: *const Latch,
         deadline: ?std.Io.Timestamp,
+        restart: ?*tools.Context.RestartPoint,
     ) std.mem.Allocator.Error!dialogs.Answer {
         const slot = blk: {
             const guard = self.dialog_waits.map.lock(self.io);
@@ -3804,8 +3805,13 @@ pub const Core = struct {
         };
         {
             var abort_listener: Latch.Listener = .{ .event = &slot.done };
+            var restart_listener: Latch.Listener = .{ .event = &slot.done };
             abort.listen(self.io, &abort_listener);
             defer abort.unlisten(self.io, &abort_listener);
+            if (restart) |rp| rp.pending.listen(self.io, &restart_listener);
+            defer if (restart) |rp| rp.pending.unlisten(self.io, &restart_listener);
+            if (restart) |rp| rp.enterSafeWait();
+            defer if (restart) |rp| rp.leaveSafeWait();
             if (deadline) |dl| {
                 const ts: std.Io.Clock.Timestamp = .{ .raw = dl, .clock = .awake };
                 slot.done.waitTimeout(self.io, .{ .deadline = ts }) catch |err| switch (err) {
@@ -3824,6 +3830,9 @@ pub const Core = struct {
             defer guard.unlock(self.io);
             slot.waiters -= 1;
             const ok = slot.settled and !abort.isSet() and !self.ending.isSet();
+            if (!slot.settled and !abort.isSet() and !self.ending.isSet()) {
+                if (restart) |rp| if (rp.isPending()) rp.markYielded(self.io, "jig.ui.dialog");
+            }
             should_close = !slot.settled;
             const copy: std.mem.Allocator.Error!dialogs.Answer = if (ok)
                 owned_mem.dupe(arena, slot.answer)
@@ -5394,6 +5403,7 @@ pub const Core = struct {
         number: u32,
         job: u32,
         abort: *const Latch,
+        restart: ?*tools.Context.RestartPoint,
     ) tools.Result {
         var operation: Operation = .{
             .kind = .wait,
@@ -5411,11 +5421,21 @@ pub const Core = struct {
             return result;
         };
         defer reply.release();
-        if (!reply.waitDone(abort, null)) {
+        const resolved = blk: {
+            if (restart) |rp| rp.enterSafeWait();
+            defer if (restart) |rp| rp.leaveSafeWait();
+            const pending = if (restart) |rp| rp.pending else null;
+            break :blk reply.waitDone(abort, pending);
+        };
+        if (!resolved) {
             if (self.runtime_gate) |gate| if (gate.isClosed()) {
                 const text = arena.print("stopped waiting for agent {d}: jig is stopping", .{number}) catch
                     "stopped waiting: jig is stopping";
                 return tools.plainResult(arena, text, true);
+            };
+            if (!abort.isSet()) if (restart) |rp| if (rp.isPending()) {
+                rp.markYielded(self.io, "agent__wait");
+                return tools.plainResult(arena, "stopped waiting because jig restarts", true);
             };
             self.stopAgent(reply.agent_id);
             _ = reply.waitDone(null, null);
@@ -11966,6 +11986,146 @@ test "background lua job waiting in job__wait yields on restart once child pause
         const expected = "Background job #2 (lua: jig.tools.job.wait({ id = 1, timeout = 60 }), " ++
             "call call-waiter) stopped at a safe point (job__wait) for restart.";
         try testing.expect(std.mem.find(u8, snap, expected) != null);
+    }
+}
+
+test "background lua job waiting in agent__spawn background=false yields on restart once child pauses" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var tmp: helpers.TempDir = try .init(io);
+        defer tmp.cleanup();
+        const sid = "20261202T190012-01234567";
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, sid, tmp.path());
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        var builder: Registry.Builder = try .init(arena);
+        try builder.register(.{
+            .name = "echo",
+            .description = "Echoes.",
+            .parameters_json = "{\"type\":\"object\"}",
+            .execute = echoTool,
+        });
+        for (tools.builtin) |t| try builder.register(t.*);
+        try builder.register(tools.agent.spawn_tool);
+        const registry = builder.registry();
+
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.session_id = sid;
+        options.session_dir = tmp.dir;
+        options.journal = journal;
+        options.registry = &registry;
+        options.agents = &kinds;
+        options.restart = restart.hook();
+        const spawn_args = "{\"script\":" ++
+            "\"jig.tools.agent.spawn({ title = 'worker', prompt = 'work', background = false })\"," ++
+            "\"background\":true}";
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("call-orch", "lua", spawn_args)},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"orchestrating"}, .prompt = "go" },
+            .{
+                .calls = &.{toolCall("c1", "echo", "{\"text\":\"step1\"}")},
+                .finish = .tool_calls,
+                .hold = true,
+                .prompt = "work",
+            },
+            .{ .text = &.{"should not run before restart"}, .prompt = "work" },
+        }, options);
+        defer harness.deinit();
+
+        try harness.run("go");
+        var waited: usize = 0;
+        while (harness.script.answered(2) == null and waited < 500) : (waited += 1) {
+            try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+        }
+        try testing.expect(harness.script.answered(2) != null);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try harness.log.waitFor(.restart_pending, 1);
+        try testing.expect(!restart.asked);
+
+        harness.script.release();
+        try restart.called.waitTimeout(
+            io,
+            .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+        );
+        try testing.expect(restart.asked);
+        try testing.expect(harness.script.answered(3) == null);
+
+        const snap = try harness.core.root.journal.?.snapshot(arena);
+        try testing.expect(std.mem.find(u8, snap, "stopped at a safe point (agent__wait) for restart.") != null);
+
+        const child_path = try arena.print("{s}/agents/1.jsonl", .{sid});
+        const child_raw = try tmp.dir.readFileAlloc(io, child_path, arena, .limited(256 * 1024));
+        var child_loaded = try Journal.parse(testing.allocator, child_raw);
+        defer child_loaded.deinit(testing.allocator);
+        try testing.expect(child_loaded.resume_run);
+    }
+}
+
+test "background lua job waiting on jig.ui.dialog yields on restart and closes dialog" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var tmp: helpers.TempDir = try .init(io);
+        defer tmp.cleanup();
+        const sid = "20261202T190013-01234567";
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, sid, tmp.path());
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var builder: Registry.Builder = try .init(arena);
+        for (tools.builtin) |t| try builder.register(t.*);
+        const registry = builder.registry();
+
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.session_id = sid;
+        options.session_dir = tmp.dir;
+        options.journal = journal;
+        options.registry = &registry;
+        options.restart = restart.hook();
+        const dialog_args = "{\"script\":" ++
+            "\"local d = jig.ui.dialog({ items = { { options = { 'Yes', 'No' } } } }); d:wait()\"," ++
+            "\"background\":true}";
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("call-dialog", "lua", dialog_args)},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+
+        try harness.run("go");
+        try harness.log.waitFor(.dialog_opened, 1);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try restart.called.waitTimeout(
+            io,
+            .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+        );
+        try testing.expect(restart.asked);
+        try harness.log.waitFor(.dialog_closed, 1);
+
+        const snap = try harness.core.root.journal.?.snapshot(arena);
+        try testing.expect(std.mem.find(u8, snap, "stopped at a safe point (jig.ui.dialog) for restart.") != null);
     }
 }
 
@@ -22394,7 +22554,7 @@ test "waitAgent returns a markdown body even when the agent is already quiescent
     try testing.expect(harness.inspect(child_id).quiescent);
 
     var abort: Latch = .{};
-    const waited = harness.core.waitAgent(arena, harness.core.id, 1, 0, &abort);
+    const waited = harness.core.waitAgent(arena, harness.core.id, 1, 0, &abort, null);
     try testing.expect(!waited.is_error);
     try testing.expectEqual(@as(usize, 1), waited.body.len);
     const markdown = waited.body[0].bundle.markdown() orelse return error.MissingMarkdown;
@@ -28813,7 +28973,7 @@ test "concurrent jig.ui.surfaces and background dialog wait drain safely across 
     try testing.expectEqual(@as(usize, 0), (try retained.surfacesList(arena)).len);
     var local_abort: Latch = .{};
     try testing.expectEqual(@as(u32, 0), try retained.dialogOpen(.{ .id = 0, .questions = &.{} }));
-    try testing.expectEqual(dialogs.Answer.cancel, try retained.dialogWait(arena, 1, &local_abort, null));
+    try testing.expectEqual(dialogs.Answer.cancel, try retained.dialogWait(arena, 1, &local_abort, null, null));
     retained.dialogClose(1);
 }
 test "Session.create, Session.sendStart, and Core job callbacks clean up on tripwire errors" {

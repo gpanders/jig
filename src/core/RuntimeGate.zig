@@ -357,11 +357,12 @@ fn dialogWaitFn(
     id: u32,
     abort: *const Latch,
     deadline: ?Io.Timestamp,
+    restart: ?*tools.Context.RestartPoint,
 ) Allocator.Error!dialogs.Answer {
     const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
     const core = self.enter() orelse return .cancel;
     defer self.leave();
-    return core.waitToolDialog(arena, id, abort, deadline);
+    return core.waitToolDialog(arena, id, abort, deadline, restart);
 }
 
 fn dialogCloseFn(ptr: *anyopaque, id: u32) void {
@@ -461,7 +462,7 @@ fn waitAgentFn(
     defer self.leave();
     const caller = if (agent_id.len > 0) agent_id else core.id;
     const job = if (call.job) |handle| handle.id() else 0;
-    return core.waitAgent(arena, caller, number, job, call.abort);
+    return core.waitAgent(arena, caller, number, job, call.abort, call.restart);
 }
 
 fn acquireJobsFn(ptr: *anyopaque) ?tools.Runtime.JobsLease {

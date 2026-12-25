@@ -176,6 +176,7 @@ pub const VTable = struct {
         id: u32,
         abort: *const Latch,
         deadline: ?std.Io.Timestamp,
+        restart: ?*tool_mod.Context.RestartPoint,
     ) Allocator.Error!dialogs.Answer = null,
     dialog_close: ?*const fn (
         ptr: *anyopaque,
@@ -450,9 +451,10 @@ pub fn dialogWait(
     id: u32,
     abort: *const Latch,
     deadline: ?std.Io.Timestamp,
+    restart: ?*tool_mod.Context.RestartPoint,
 ) Allocator.Error!dialogs.Answer {
     const func = self.vtable.dialog_wait orelse return .cancel;
-    return func(self.ptr, arena, id, abort, deadline);
+    return func(self.ptr, arena, id, abort, deadline, restart);
 }
 
 pub fn dialogClose(self: Runtime, id: u32) void {
