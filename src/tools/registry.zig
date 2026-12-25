@@ -642,6 +642,9 @@ pub const Registry = struct {
         tool: *const Tool,
         args_json: []const u8,
     ) tools.Result {
+        if (args_json.len > tools.Jobs.max_restart_args_bytes) {
+            return tools.fail(arena, "arguments exceed {d} bytes", .{tools.Jobs.max_restart_args_bytes});
+        }
         var first_ctx = ctx;
         first_ctx.call.background = true;
         const first = tool.execute(tool, first_ctx, arena, args_json);
@@ -652,7 +655,8 @@ pub const Registry = struct {
         const lease = (if (ctx.runtime) |rt| rt.acquireJobs() else null) orelse
             return tools.fail(arena, "background jobs are not available here", .{});
         defer lease.release();
-        const id = lease.jobs.continueCall(ctx, tool, state) catch |err| return backgroundStartError(arena, err);
+        const id = lease.jobs.continueCall(ctx, tool, args_json, state) catch |err|
+            return backgroundStartError(arena, err);
         var result = first;
         result.next = null;
         const note = "continues in the background; check or stop it with the job__* tools]";

@@ -4592,6 +4592,8 @@ fn recordRestartJournals(self: *Loop) void {
     defer arena_state.deinit();
     self.tree.lockPointers();
     defer self.tree.unlockPointers();
+    var restart_id: u64 = undefined;
+    self.core.io.random(std.mem.asBytes(&restart_id));
     var all = self.tree.iterate();
     while (all.next()) |agent| {
         if (agent.lifetime != .session) continue;
@@ -4602,7 +4604,7 @@ fn recordRestartJournals(self: *Loop) void {
         switch (agent.session.state) {
             .owned => |session| if (session.journal) |journal| {
                 // ziglint-ignore: Z026
-                journal.restart(agent.resume_on_restart, jobs) catch {};
+                journal.restart(agent.resume_on_restart, restart_id, jobs) catch {};
             },
             .borrowed => {},
         }
@@ -4619,6 +4621,7 @@ fn continuingJobs(self: *Loop, arena: Allocator, agent: *const Node) Allocator.E
         .tool = job.tool,
         .label = job.label,
         .call_id = job.call_id,
+        .args_json = job.args_json,
         .state = job.state,
     };
     return jobs;
@@ -6112,6 +6115,13 @@ fn addResuming(self: *Loop, resuming: *Core.Resuming, owner: *Node, jobs: []cons
     const session = owner.session.require();
     var added: usize = 0;
     for (jobs) |job| {
+        tools.Jobs.validateCheckpoint(self.core.gpa, job.args_json, job.state) catch |err| {
+            var buffer: [128]u8 = undefined;
+            const warning = std.mem.print(&buffer, "job {d} cannot resume: {t}", .{ job.id, err }) catch
+                "invalid job checkpoint";
+            self.sendNotice(.err, warning);
+            continue;
+        };
         const copy = deep.dupe(arena, job) catch break;
         var ctx = session.resumeContext(arena, copy.call_id) catch break;
         resuming.calls.append(arena, .{
@@ -6120,8 +6130,9 @@ fn addResuming(self: *Loop, resuming: *Core.Resuming, owner: *Node, jobs: []cons
             .job = .{
                 .id = copy.id,
                 .tool = copy.tool,
-                .label = if (copy.label.len > 0) copy.label else copy.tool,
+                .label = copy.label,
                 .call_id = copy.call_id,
+                .args_json = copy.args_json orelse unreachable,
                 .state = copy.state,
             },
         }) catch {

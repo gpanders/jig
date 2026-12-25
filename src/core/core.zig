@@ -6800,6 +6800,19 @@ const Harness = struct {
         steps: []const Scripted.Step,
         base: Core.Options,
     ) !void {
+        try self.initWithReplay(gpa, io, steps, base);
+        for (self.log.events.items) |event| event.deinit(testing.allocator);
+        self.log.events.clearRetainingCapacity();
+        self.log.clearAgents();
+    }
+
+    fn initWithReplay(
+        self: *Harness,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        steps: []const Scripted.Step,
+        base: Core.Options,
+    ) !void {
         self.io = io;
         self.log = .{ .io = io, .skip = protocol_testing.isState };
         errdefer self.log.deinit();
@@ -6820,9 +6833,6 @@ const Harness = struct {
         for (self.log.events.items) |event| {
             if (event == .response and event.response.outcome == .err) return error.Refused;
         }
-        for (self.log.events.items) |event| event.deinit(testing.allocator);
-        self.log.events.clearRetainingCapacity();
-        self.log.clearAgents();
     }
 
     /// Subscribes `sink` to the root agent's live events and replays its
@@ -11751,6 +11761,8 @@ test "restart pauses a multi-turn child agent at turn boundary and resumes it wi
             var root_loaded = try Journal.parse(testing.allocator, root_at_exec);
             defer root_loaded.deinit(testing.allocator);
             try testing.expect(!root_loaded.resume_run);
+            try testing.expect(root_loaded.restart_id != null);
+            try testing.expectEqual(root_loaded.restart_id, child_loaded.restart_id);
             try testing.expectEqual(1, root_loaded.restart_jobs.len);
             try testing.expectEqual(1, root_loaded.restart_jobs[0].id);
             try testing.expectEqualStrings("agent__spawn", root_loaded.restart_jobs[0].tool);
@@ -11824,7 +11836,7 @@ test "restart pauses a multi-turn child agent at turn boundary and resumes it wi
     }
 }
 
-test "a restart resumes a job in a continue step with its id once its tool is available" {
+test "a restart resumes a job with its id and original arguments once its tool is available" {
     const Waiter = struct {
         const Self = @This();
         io: std.Io,
@@ -11916,7 +11928,7 @@ test "a restart resumes a job in a continue step with its id once its tool is av
             var harness: Harness = undefined;
             try harness.initOptions(io, &.{
                 .{
-                    .calls = &.{toolCall("c1", "waiter", "{\"background\":true}")},
+                    .calls = &.{toolCall("c1", "waiter", "{\"nullable\":null,\"enabled\":false,\"background\":true}")},
                     .finish = .tool_calls,
                     .prompt = "go",
                 },
@@ -11937,10 +11949,12 @@ test "a restart resumes a job in a continue step with its id once its tool is av
         const resumed_journal = try testing.allocator.create(Journal);
         var opened = try resumed_journal.open(testing.allocator, io, tmp.dir, sid, null);
         defer opened.deinit(testing.allocator);
+        try testing.expect(opened.restart_id != null);
         try testing.expectEqual(1, opened.restart_jobs.len);
         try testing.expectEqual(1, opened.restart_jobs[0].id);
         try testing.expectEqualStrings("waiter", opened.restart_jobs[0].tool);
         try testing.expectEqualStrings("c1", opened.restart_jobs[0].call_id);
+        try testing.expectEqualStrings("{\"nullable\":null,\"enabled\":false}", opened.restart_jobs[0].args_json.?);
         try testing.expectEqualStrings("{\"phase\":\"wait\"}", opened.restart_jobs[0].state);
 
         var waiter2: Waiter = .{ .io = io, .hold = false };
@@ -11957,16 +11971,22 @@ test "a restart resumes a job in a continue step with its id once its tool is av
         options2.history = opened.history;
         options2.posts = opened.posts;
         opened.history = .empty;
-        options2.restart_jobs = opened.restart_jobs;
+        options2.restart_jobs = &.{
+            .{ .id = 2, .tool = "waiter", .state = "false" },
+            .{ .id = 3, .tool = "waiter", .args_json = "{", .state = "false" },
+            .{ .id = 4, .tool = "waiter", .args_json = "{}", .state = "x" },
+            opened.restart_jobs[0],
+        };
         options2.registry = &registry2;
         var resumed: Harness = undefined;
-        try resumed.initOptions(io, &.{
+        try resumed.initWithReplay(testing.allocator, io, &.{
             .{ .text = &.{"got the job"}, .prompt = "go" },
         }, options2);
         defer resumed.deinit();
 
         try testing.expect(!opened.resume_run);
-        try resumed.log.waitFor(.text_delta, 1);
+        try resumed.log.waitFor(.job_ended, 1);
+        try resumed.log.waitFor(.text_delta, 2);
         try resumed.waitIdle("");
         const answered = resumed.script.answered(0) orelse return error.TestUnexpectedResult;
         const delivered = for (answered.messages) |message| switch (message) {
@@ -11976,6 +11996,13 @@ test "a restart resumes a job in a continue step with its id once its tool is av
             else => {},
         } else false;
         try testing.expect(delivered);
+        try testing.expectEqual(1, resumed.log.count(.job_started));
+        var skipped: usize = 0;
+        for (resumed.log.events.items) |event| {
+            if (event != .notice or event.notice.kind != .err) continue;
+            if (std.mem.find(u8, event.notice.text(), "cannot resume") != null) skipped += 1;
+        }
+        try testing.expectEqual(3, skipped);
     }
 }
 
@@ -12294,6 +12321,7 @@ test "restart preserves idle child's resuming continuing job before parent agent
                 .tool = "waiter",
                 .label = "waiter",
                 .call_id = "extra",
+                .args_json = "{}",
                 .state = "{\"phase\":\"extra\"}",
             };
         }

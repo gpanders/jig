@@ -514,7 +514,16 @@ pub const Jobs = struct {
 
     pub const incomplete_note = "; output may be incomplete";
 
-    pub const Error = Allocator.Error || Io.ConcurrentError || error{ TooManyJobs, InvalidId };
+    pub const max_restart_args_bytes = 1024 * 1024;
+
+    pub const Error = Allocator.Error || Io.ConcurrentError || error{
+        TooManyJobs,
+        InvalidId,
+        MissingArguments,
+        InvalidArguments,
+        InvalidState,
+        ArgumentsTooLarge,
+    };
 
     /// Replacement task specification for `Handle.handoff`.
     pub const Handoff = struct {
@@ -614,7 +623,6 @@ pub const Jobs = struct {
         body: tools.content.Body = &.{},
         /// True when output may be incomplete (for example, pipe left open).
         incomplete: bool = false,
-        /// True to format the end event using the command/label style (`describe`).
         /// Optional custom header line for the end event (text still capped at `max_event_result`).
         event_header: ?[]const u8 = null,
         /// The file that holds all of a long output.
@@ -627,9 +635,9 @@ pub const Jobs = struct {
         id: ?u32 = null,
         /// Optional restart yield point checked dynamically for safe waits.
         restart_point: ?*const tools.Context.RestartPoint = null,
-        /// The JSON state of the call's current continue step, when the job
-        /// resumes one.
         next_state: []const u8 = "",
+        /// Tool input owned by `state` until `deinit`.
+        args_json: []const u8 = "",
         tool: []const u8,
         icon: ?[]const u8 = null,
         label: []const u8,
@@ -760,10 +768,16 @@ pub const Jobs = struct {
         });
     }
 
-    /// Starts a job for the caller in `ctx` that runs the continue steps of
-    /// `tool` from `state`.
-    pub fn continueCall(self: *Jobs, ctx: tools.Context, tool: *const tools.Tool, state: []const u8) Error!u32 {
-        return self.startCallState(ctx, tool, state, .{
+    /// Starts a job with the original tool arguments and the next step state.
+    pub fn continueCall(
+        self: *Jobs,
+        ctx: tools.Context,
+        tool: *const tools.Tool,
+        args_json: []const u8,
+        state: []const u8,
+    ) Error!u32 {
+        try validateCheckpoint(self.gpa, args_json, state);
+        return self.startCallState(ctx, tool, args_json, .{
             .tool = tool.name,
             .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
             .call_id = ctx.call.call_id,
@@ -777,7 +791,7 @@ pub const Jobs = struct {
         tool: []const u8,
         label: []const u8,
         call_id: []const u8,
-        /// The JSON state of the current continue step.
+        args_json: []const u8,
         state: []const u8,
         /// Whether the last continue step has returned.
         steps_ended: bool = false,
@@ -799,6 +813,7 @@ pub const Jobs = struct {
                 .tool = try arena.dupe(u8, job.tool),
                 .label = try arena.dupe(u8, job.label),
                 .call_id = try arena.dupe(u8, job.call_id),
+                .args_json = try arena.dupe(u8, job.args_json),
                 .state = try arena.dupe(u8, job.next_state),
                 .steps_ended = job.steps_ended or job.status != null,
             });
@@ -820,14 +835,23 @@ pub const Jobs = struct {
     /// continue step, the job fails.
     pub fn resumeCall(self: *Jobs, ctx: tools.Context, tool: ?*const tools.Tool, resumed: Continuing) Error!u32 {
         if (resumed.id == 0 or resumed.id == std.math.maxInt(u32)) return error.InvalidId;
+        try validateCheckpoint(self.gpa, resumed.args_json, resumed.state);
         const found = tool orelse &unavailable;
-        return self.startCallState(ctx, found, resumed.state, .{
+        return self.startCallState(ctx, found, resumed.args_json, .{
             .id = resumed.id,
             .tool = resumed.tool,
             .label = resumed.label,
             .call_id = resumed.call_id,
             .next_state = resumed.state,
         });
+    }
+
+    pub fn validateCheckpoint(gpa: Allocator, args: ?[]const u8, state: []const u8) Error!void {
+        const input = args orelse return error.MissingArguments;
+        if (input.len > max_restart_args_bytes) return error.ArgumentsTooLarge;
+        if (state.len > tools.CallOutput.maxStateBytes(state)) return error.InvalidState;
+        if (!try std.json.validate(gpa, input)) return error.InvalidArguments;
+        if (!try std.json.validate(gpa, state)) return error.InvalidState;
     }
 
     const unavailable: tools.Tool = .{
@@ -859,6 +883,7 @@ pub const Jobs = struct {
         labels: CallLabels,
     ) Error!u32 {
         const agent_id = ctx.env.metadata.agent_id orelse "";
+        if (tool.@"continue" != null and args_json.len > max_restart_args_bytes) return error.ArgumentsTooLarge;
         const state = try self.gpa.create(CallState);
         errdefer self.gpa.destroy(state);
         state.* = .{
@@ -866,7 +891,6 @@ pub const Jobs = struct {
             .tool = tool,
             .ctx = undefined,
             .args_json = "",
-            .resumed = labels.next_state.len > 0,
             .restart_point = .{
                 .pending = &self.restart_yield,
                 .on_safe_wait = .{ .ctx = self, .notify = notifySafeWait },
@@ -883,6 +907,7 @@ pub const Jobs = struct {
             .icon = tool.icon,
             .label = labels.label,
             .call_id = labels.call_id,
+            .args_json = state.args_json,
             .next_state = labels.next_state,
             .started = Io.Clock.awake.now(self.io),
             .state = state,
@@ -975,6 +1000,9 @@ pub const Jobs = struct {
         started: Io.Timestamp,
     ) Error!tools.Result {
         if (!self.hasCapacity()) return error.TooManyJobs;
+        if (tool.@"continue" != null and state.call.args_json.len > max_restart_args_bytes) {
+            return error.ArgumentsTooLarge;
+        }
         state.pauseForeground();
         errdefer state.resumeForeground();
         const seen_copy, const total = blk: {
@@ -990,6 +1018,7 @@ pub const Jobs = struct {
             .icon = tool.icon,
             .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
             .call_id = ctx.call.call_id,
+            .args_json = state.call.args_json,
             .started = started,
             .seen = seen_copy,
             .total = total,
@@ -1041,6 +1070,7 @@ pub const Jobs = struct {
             .tool = tool_name,
             .icon = icon,
             .label = label,
+            .args_json = task.args_json,
             .next_state = next_state,
             .started = task.started,
             .started_ms = started_ms,
@@ -1666,8 +1696,6 @@ const CallState = struct {
     tool: *const tools.Tool,
     ctx: tools.Context,
     args_json: []const u8,
-    /// Whether `args_json` holds the state of a continue step to resume.
-    resumed: bool = false,
     restart_point: tools.Context.RestartPoint,
 
     fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
@@ -1685,14 +1713,11 @@ const CallState = struct {
             .on_result = Job.sendNestedResult,
         };
         const arena = self.arena.allocator();
-        if (self.resumed) {
-            const saved = tools.CallOutput.savedText(arena, self.args_json) catch null;
-            if (saved) |text| handle.job.append(text);
-        }
-        const result = if (self.resumed)
-            self.tool.resumeFrom(self.ctx, arena, self.args_json)
-        else
-            self.tool.run(self.ctx, arena, self.args_json);
+        const result = if (handle.job.next_state.len > 0) blk: {
+            const state = arena.dupe(u8, handle.job.next_state) catch return .{ .status = .failed };
+            if (tools.CallOutput.savedText(arena, state) catch null) |text| handle.job.append(text);
+            break :blk self.tool.resumeFrom(self.ctx, arena, state);
+        } else self.tool.run(self.ctx, arena, self.args_json);
         return CallState.outcome(self.arena.allocator(), handle, &self.restart_point, result);
     }
 
@@ -2133,8 +2158,7 @@ const Job = struct {
     deinit_fn: ?*const fn (gpa: Allocator, io: Io, state: *anyopaque) void = null,
     handoff: ?Jobs.Handoff = null,
     handoff_label: ?[]const u8 = null,
-    /// The JSON state of the call's current continue step, owned by
-    /// `jobs.gpa`. Empty while the call has no continue step.
+    args_json: []const u8 = "",
     next_state: []const u8 = "",
     /// Set once the call's last continue step returns. `next_state` keeps the
     /// state of that step until the job ends.
@@ -2837,6 +2861,8 @@ test "the background flag and its default decide whether a call runs as a job" {
     const started = reg.call(ctx, arena, "slow", "{\"x\":\"bg\",\"background\":true}");
     try testing.expect(!started.is_error);
     try testing.expect(std.mem.find(u8, started.text, "job 1") != null);
+
+    try testing.expectEqual(0, (try jobs.continuing(arena, "agent-a")).len);
 
     // Another agent cannot see or manage job 1.
     var other_ctx = ctx;
@@ -4262,7 +4288,9 @@ test "a job in a continue step is listed for a restart and does not block it" {
     };
     Stepper.entered = .unset;
     try testing.expect(!reg.call(ctx, arena, "stepper", "{\"background\":true}").is_error);
-    Stepper.entered.waitUncancelable(testing.io);
+    try Stepper.entered.waitTimeout(testing.io, .{
+        .duration = .{ .raw = .fromSeconds(5), .clock = .awake },
+    });
 
     try testing.expectEqual(1, jobs.running());
     try testing.expectEqual(0, jobs.runningNonYieldable());
@@ -4272,8 +4300,71 @@ test "a job in a continue step is listed for a restart and does not block it" {
     try testing.expectEqual(1, listed[0].id);
     try testing.expectEqualStrings("stepper", listed[0].tool);
     try testing.expectEqualStrings("c1", listed[0].call_id);
+    try testing.expectEqualStrings("{}", listed[0].args_json);
     try testing.expectEqualStrings("{\"phase\":\"wait\"}", listed[0].state);
     try testing.expectEqual(0, (try jobs.continuing(arena, "other")).len);
+}
+
+test "a job validates the argument and state limits independently before resume" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    try testing.expectError(error.MissingArguments, Jobs.validateCheckpoint(gpa, null, "false"));
+    try testing.expectError(error.InvalidArguments, Jobs.validateCheckpoint(gpa, "{", "false"));
+    try testing.expectError(error.InvalidState, Jobs.validateCheckpoint(gpa, "{}", ""));
+    try testing.expectError(error.InvalidState, Jobs.validateCheckpoint(gpa, "{}", "false null"));
+    var none = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var nested: [128]u8 = undefined;
+    @memset(nested[0..64], '[');
+    @memset(nested[64..], ']');
+    try testing.expectError(error.OutOfMemory, Jobs.validateCheckpoint(none.allocator(), "{}", &nested));
+    const args = try gpa.alloc(u8, Jobs.max_restart_args_bytes + 1);
+    defer gpa.free(args);
+    @memset(args, ' ');
+    @memcpy(args[0..2], "{}");
+    try testing.expectError(error.ArgumentsTooLarge, Jobs.validateCheckpoint(gpa, args, "false"));
+    try Jobs.validateCheckpoint(gpa, args[0..Jobs.max_restart_args_bytes], "false");
+    const state = args[0 .. tools.max_continue_state_bytes + 1];
+    try testing.expectError(error.InvalidState, Jobs.validateCheckpoint(gpa, "null", state));
+    try Jobs.validateCheckpoint(gpa, "null", state[0..tools.max_continue_state_bytes]);
+}
+
+test "a restored job owns the original arguments separately from the next state" {
+    const testing = std.testing;
+    const io = testing.io;
+    var jobs: Jobs = .init(testing.allocator, io);
+    defer jobs.deinit();
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{
+        .env = .{ .io = io, .gpa = testing.allocator, .environ = .empty, .metadata = .{ .agent_id = "child" } },
+        .call = .{ .abort = &abort },
+    };
+    Stepper.entered = .unset;
+    {
+        var input: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer input.deinit();
+        const source = input.allocator();
+        const record: Jobs.Continuing = try owned.dupe(source, Jobs.Continuing{
+            .id = 92,
+            .tool = "public",
+            .label = "pause here",
+            .call_id = "c3",
+            .args_json = "{\"background\":false,\"x\":null}",
+            .state = "{\"phase\":\"wait\"}",
+        });
+        try testing.expectEqual(92, try jobs.resumeCall(ctx, &Stepper.tool, record));
+    }
+    try Stepper.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    var saved: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer saved.deinit();
+    const records = try jobs.continuing(saved.allocator(), "child");
+    jobs.shutdown();
+    try testing.expectEqual(1, records.len);
+    try testing.expectEqual(92, records[0].id);
+    try testing.expectEqualStrings("public", records[0].tool);
+    try testing.expectEqualStrings("pause here", records[0].label);
+    try testing.expectEqualStrings("c3", records[0].call_id);
+    try testing.expectEqualStrings("{\"background\":false,\"x\":null}", records[0].args_json);
+    try testing.expectEqualStrings("{\"phase\":\"wait\"}", records[0].state);
 }
 
 test "a resumed job keeps its id and runs its continue step from the saved state" {
@@ -4294,6 +4385,7 @@ test "a resumed job keeps its id and runs its continue step from the saved state
         .runtime = .{ .direct_jobs = &jobs },
     };
     const id = try jobs.resumeCall(ctx, &Stepper.tool, .{
+        .args_json = "{}",
         .id = 7,
         .tool = "stepper",
         .label = "stepper",
@@ -4305,6 +4397,7 @@ test "a resumed job keeps its id and runs its continue step from the saved state
     try testing.expect(std.mem.find(u8, done.text, "resumed at {\"n\":2}") != null);
 
     const gone = try jobs.resumeCall(ctx, null, .{
+        .args_json = "{}",
         .id = 8,
         .tool = "gone",
         .label = "gone",
@@ -4333,6 +4426,7 @@ test "a new job does not take an id reserved for a job that resumes later" {
     jobs.reserveId(1);
     const fresh = try jobs.startCall(ctx, &Stepper.tool, "{}");
     const resumed = try jobs.resumeCall(ctx, &Stepper.tool, .{
+        .args_json = "{}",
         .id = 1,
         .tool = "stepper",
         .label = "stepper",
@@ -4413,6 +4507,7 @@ test "Jobs.reserveId and resumeCall reject zero and max u32 ids without overflow
     jobs.reserveId(0);
     jobs.reserveId(std.math.maxInt(u32));
     try testing.expectError(error.InvalidId, jobs.resumeCall(ctx, &Stepper.tool, .{
+        .args_json = "{}",
         .id = 0,
         .tool = "stepper",
         .label = "stepper",
@@ -4420,6 +4515,7 @@ test "Jobs.reserveId and resumeCall reject zero and max u32 ids without overflow
         .state = "{\"n\":1}",
     }));
     try testing.expectError(error.InvalidId, jobs.resumeCall(ctx, &Stepper.tool, .{
+        .args_json = "{}",
         .id = std.math.maxInt(u32),
         .tool = "stepper",
         .label = "stepper",
@@ -4434,6 +4530,7 @@ test "Jobs.reserveId and resumeCall reject zero and max u32 ids without overflow
 
     jobs.reserveId(std.math.maxInt(u32) - 1);
     const near_max = try jobs.resumeCall(ctx, &Stepper.tool, .{
+        .args_json = "{}",
         .id = std.math.maxInt(u32) - 1,
         .tool = "stepper",
         .label = "stepper",

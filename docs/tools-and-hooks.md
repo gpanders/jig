@@ -163,6 +163,11 @@ An MCP tool whose schema declares its own `background` parameter keeps it unchan
 
 A tool call can run in steps. `execute` is the first step. A step can return `ctx.continue(state)` instead of a result. The tool's `continue(ctx, state)` then runs the next step with `state`. It returns the same values as `execute`, so it can return `ctx.continue` again.
 
+A restart record stores the tool's original JSON arguments separately from its continue state.
+Jig removes its scheduling flag before it saves the arguments. A tool-defined `background` field is part of the input.
+The arguments can occupy up to 1 MiB. The continue state has a separate limit.
+Jig loads the history of older sessions and reports any job it skips because its arguments are missing or invalid.
+
 When Jig restarts while a background call runs a continue step, the new core runs that step again from its state. `execute` never runs again. Use steps for a call that waits for work outside Jig, such as a deployment:
 
 ```lua
