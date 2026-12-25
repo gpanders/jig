@@ -4,6 +4,7 @@ import { Folds, Tabs } from "../parts.svelte.ts";
 import type { Notification } from "../rpc.ts";
 import { app } from "../state.svelte.ts";
 import { formatElapsed } from "../time.svelte.ts";
+import { Fade } from "./fade.ts";
 import { Flow } from "./flow.ts";
 
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -86,11 +87,20 @@ export class Text {
   /** The whole text, ahead of `text` while it streams. */
   raw = "";
   readonly #flow = new Flow();
+  readonly #fade = new Fade();
+  #flowing = false;
   constructor(readonly kind: "assistant" | "thinking", readonly time: number) {}
 
   sync() {
+    this.#flowing = false;
     this.text = this.raw;
   }
+
+  /** Fades in the words that `advance` added. Call it when `root` shows a new `text`. */
+  readonly fadeIn = (root: HTMLElement) => {
+    if (reducedMotion.matches) return;
+    this.#fade.apply(root, this.#flowing);
+  };
 
   append(text: string) {
     this.raw += text;
@@ -100,7 +110,10 @@ export class Text {
   /** Shows the text due after `elapsed` ms, and returns whether that is all of it. */
   advance(elapsed: number) {
     if (reducedMotion.matches) this.sync();
-    else this.text = this.raw.slice(0, this.#flow.next(this.raw, this.text.length, elapsed));
+    else {
+      this.#flowing = true;
+      this.text = this.raw.slice(0, this.#flow.next(this.raw, this.text.length, elapsed));
+    }
     return this.text.length === this.raw.length;
   }
 }

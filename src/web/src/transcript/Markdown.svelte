@@ -1,13 +1,26 @@
 <script lang="ts">
   import { createBlockRenderer } from "../render.ts";
 
-  let { text = "", breaks = false, html }: { text?: string; breaks?: boolean; html?: string } = $props();
+  let { text = "", breaks = false, html, rendered }: {
+    text?: string;
+    breaks?: boolean;
+    html?: string;
+    /** Called after each change to the content. */
+    rendered?: (root: HTMLElement) => void;
+  } = $props();
+
+  let root: HTMLElement;
 
   const render = createBlockRenderer();
   const blocks = $derived(html === undefined ? render(text, breaks) : [html]);
+
+  $effect(() => {
+    void blocks;
+    rendered?.(root);
+  });
 </script>
 
-<div class="md">
+<div class="md" bind:this={root}>
   {#each blocks as html, index (index)}{@html html}{/each}
 </div>
 

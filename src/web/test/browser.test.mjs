@@ -2312,3 +2312,46 @@ test("the page shows a retry screen when jig is unreachable and opens the app wh
     await proxy.stop();
   }
 });
+
+test("streamed words fade in and end as plain text", { skip }, async () => {
+  await load();
+  await evaluate(`tapSend("ping")`);
+  await until(`paneText(0).includes("pong")`);
+  await evaluate(`(() => {
+    const [stream] = window.streams;
+    const agent = decodeURIComponent(location.hash.slice(1));
+    const say = (method, params) => stream.onmessage({ data: JSON.stringify({ method, agent, params }) });
+    window.faded = 0;
+    new MutationObserver(() => (window.faded = Math.max(window.faded, document.querySelectorAll(".reply .fade").length)))
+      .observe(document.body, { childList: true, subtree: true });
+    say("reply_started", { time: Date.now() });
+    say("text_delta", "one two **three four** five six seven");
+  })()`);
+  await until(`paneText(0).includes("one two three four five six seven")`);
+  await until(`window.faded > 1 && !document.querySelector(".reply span")`);
+});
+
+test("a selection in a streamed reply outlasts the fade", { skip }, async () => {
+  await load();
+  await evaluate(`tapSend("ping")`);
+  await until(`paneText(0).includes("pong") && !document.querySelector(".fade")`);
+  await evaluate(`(() => {
+    const [stream] = window.streams;
+    const agent = decodeURIComponent(location.hash.slice(1));
+    const say = (method, params) => stream.onmessage({ data: JSON.stringify({ method, agent, params }) });
+    window.selected = new Promise((resolve) => {
+      new MutationObserver((_, observer) => {
+        const words = [...document.querySelectorAll(".reply .fade")];
+        if (words.length < 3) return;
+        observer.disconnect();
+        getSelection().setBaseAndExtent(words[0].firstChild, 0, words[2].firstChild, words[2].textContent.length);
+        resolve(getSelection().toString());
+      }).observe(document.body, { childList: true, subtree: true });
+    });
+    say("reply_started", { time: Date.now() });
+    say("text_delta", "one two three");
+  })()`);
+  assert.equal(await evaluate(`window.selected`), "one two three");
+  await until(`!document.querySelector(".fade")`);
+  assert.equal(await evaluate(`getSelection().toString()`), "one two three");
+});
