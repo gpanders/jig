@@ -343,7 +343,10 @@ test("a connected page gets the status of a running session without requests", {
   await load();
   await evaluate(`performance.clearResourceTimings()`);
   await evaluate(`send(0, "sleep")`);
-  await until(`Number.parseInt(document.querySelector(".tool .mark circle.elapsed")?.getAttribute("stroke-dasharray")) >= 3`);
+  await until(`Number.parseInt(document.querySelector(".tool .elapsed")?.textContent.replace("·", "")) >= 3`);
+  assert.deepEqual(await evaluate(`[...new Set(document.querySelector(".tool .mark").getAnimations({ subtree: true })
+    .flatMap((animation) => animation.effect.getKeyframes())
+    .flatMap((frame) => Object.keys(frame).filter((key) => !["offset", "computedOffset", "easing", "composite"].includes(key))))]`), ["transform"]);
   await until(`document.querySelector(".session .live.working")`);
   const requests = await evaluate(`performance.getEntriesByType("resource").filter((entry) => entry.name.includes("/status")).length`);
   assert.equal(requests, 0);

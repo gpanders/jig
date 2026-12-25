@@ -8,10 +8,11 @@
   {#if state === "pending"}
     <svg viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.9" fill="none" stroke="currentColor" stroke-width="1.2" /></svg>
   {:else if state === "background" || state === "running"}
-    <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7">
-      <circle cx="6" cy="6" r="5" opacity=".25" />
-      <circle class="elapsed" cx="6" cy="6" r="5" pathLength="100" stroke-dasharray="100" transform="rotate(-90 6 6)" />
-    </svg>
+    <span class="ring">
+      <svg viewBox="-.5 -.5 13 13" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="6" cy="6" r="5" opacity=".25" /></svg>
+      <span class="half right"><svg viewBox="-.5 -.5 13 13" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 1A5 5 0 0 1 6 11" /></svg></span>
+      <span class="half left"><svg viewBox="-.5 -.5 13 13" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 1A5 5 0 0 1 6 11" /></svg></span>
+    </span>
   {:else if state === "done"}
     <svg viewBox="0 0 12 12"><path d="M1.8 6.4L4.5 9.2L10.2 2.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
   {:else}
@@ -20,19 +21,31 @@
 </span>
 
 <style>
-  .elapsed {
-    stroke-dashoffset: 100;
-    animation: ring-fill 2s infinite;
+  /* An even width puts the seam between the halves on a whole pixel. */
+  .ring { position: relative; display: block; width: 14px; height: 14px; }
+  .ring svg { width: 14px; height: 14px; }
+  .half { position: absolute; top: 0; width: 50%; height: 100%; overflow: hidden; }
+  .right { right: 0; }
+  .left { left: 0; }
+  .half svg { position: absolute; top: 0; }
+  .right svg { right: 0; animation: ring-right 2s infinite; }
+  .left svg { left: 0; animation: ring-left 2s infinite; }
+  /* The two curves are the halves of ease-in-out, so the ring turns as one. */
+  @keyframes ring-right {
+    0% { transform: rotate(-180deg); animation-timing-function: cubic-bezier(.42, 0, .71, .5); }
+    25% { transform: rotate(0deg); }
+    50% { transform: rotate(0deg); animation-timing-function: cubic-bezier(.42, 0, .71, .5); }
+    75%, 100% { transform: rotate(180deg); }
   }
-  @keyframes ring-fill {
-    0% { stroke-dashoffset: 100; animation-timing-function: ease-in-out; }
-    50% { stroke-dashoffset: 0; animation-timing-function: ease-in-out; }
-    100% { stroke-dashoffset: -100; }
+  @keyframes ring-left {
+    0% { transform: rotate(0deg); }
+    25% { transform: rotate(0deg); animation-timing-function: cubic-bezier(.29, .5, .58, 1); }
+    50% { transform: rotate(180deg); }
+    75% { transform: rotate(180deg); animation-timing-function: cubic-bezier(.29, .5, .58, 1); }
+    100% { transform: rotate(360deg); }
   }
   @media (prefers-reduced-motion: reduce) {
-    .elapsed {
-      animation: none;
-      stroke-dashoffset: 25;
-    }
+    .half svg { animation: none; }
+    .left svg { transform: rotate(90deg); }
   }
 </style>

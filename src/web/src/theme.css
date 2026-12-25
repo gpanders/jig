@@ -116,6 +116,5 @@ pre { font: var(--code-size)/1.5 var(--mono); margin: 0; white-space: pre-wrap; 
 .mark.pending { color: var(--muted); }
 .mark.background { color: var(--muted); }
 .mark.running { color: var(--accent); }
-.mark:is(.running, .background) svg { width: 13px; height: 13px; }
 .mark.done { color: var(--added); }
 .mark.failed { color: var(--error); }
