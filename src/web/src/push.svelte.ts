@@ -1,5 +1,5 @@
 //! Push notifications that `jig web` sends when no page is open.
-import { app, token } from "./state.svelte.ts";
+import { app, token, type NotifyEvent } from "./state.svelte.ts";
 
 const DETAILS_KEY = "jig.web.pushDetails";
 
@@ -37,6 +37,7 @@ async function register(subscription: PushSubscription): Promise<boolean> {
     auth: encode(subscription.getKey("auth")),
     page: `${location.origin}${location.pathname}${location.search}`,
     details: push.details,
+    events: app.look.notify,
   });
   return response?.ok ?? false;
 }
@@ -92,8 +93,20 @@ export async function setPushDetails(details: boolean) {
   try {
     localStorage.setItem(DETAILS_KEY, String(details));
   } catch {}
+  await registerAgain();
+}
+
+/** Sets whether to send notifications about `event`. */
+export async function setNotify(event: NotifyEvent, on: boolean) {
+  app.look.notify[event] = on;
+  await registerAgain();
+}
+
+async function registerAgain() {
+  if (!push.on) return;
+  push.error = "";
   const subscription = await manager()?.getSubscription();
-  if (subscription && push.on && !(await register(subscription))) push.error = "Cannot reach jig";
+  if (subscription && !(await register(subscription))) push.error = "Cannot reach jig";
 }
 
 /** Shows the number of sessions that need the user on the app's icon. */

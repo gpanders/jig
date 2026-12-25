@@ -44,11 +44,11 @@ pub const Change = enum {
     failed,
     finished,
 
-    fn summary(self: Change) []const u8 {
+    fn event(self: Change) Subscribers.Event {
         return switch (self) {
-            .waiting => "A session needs your answer",
-            .failed => "A session failed",
-            .finished => "A session finished",
+            .waiting => .waiting,
+            .failed => .failed,
+            .finished => .finished,
         };
     }
 };
@@ -339,7 +339,7 @@ const Session = struct {
             .session = self.id,
             .title = if (alert.title) |own| try arena.dupe(u8, own) else title,
             .body = try arena.dupe(u8, alert.body),
-            .summary = "A session sent an alert",
+            .event = .alert,
             .badge = 0,
         });
         const kind = change orelse return;
@@ -351,7 +351,7 @@ const Session = struct {
                 .failed => "Run failed",
                 .finished => "Finished",
             },
-            .summary = kind.summary(),
+            .event = kind.event(),
             .badge = 0,
         });
     }
@@ -620,8 +620,8 @@ const Fixture = struct {
     }
 };
 
-fn alertOf(text: []const u8, summary: []const u8, badge: u32) Subscribers.Notification {
-    return .{ .session = "s1", .title = "Fix it", .body = text, .summary = summary, .badge = badge };
+fn notificationOf(text: []const u8, event: Subscribers.Event, badge: u32) Subscribers.Notification {
+    return .{ .session = "s1", .title = "Fix it", .body = text, .event = event, .badge = badge };
 }
 
 const root =
@@ -639,9 +639,9 @@ test "push watcher: a notification holds the question, the error and the number 
     defer fixture.deinit();
     try fixture.waitReady();
     try fixture.send(side_question);
-    try fixture.expect(&.{alertOf("Left or right?", "A session needs your answer", 1)});
+    try fixture.expect(&.{notificationOf("Left or right?", .waiting, 1)});
     try fixture.send("{\"method\":\"dialog_closed\",\"params\":4}\n" ++ root_failed);
-    try fixture.expect(&.{alertOf("No key", "A session failed", 0)});
+    try fixture.expect(&.{notificationOf("No key", .failed, 0)});
 }
 
 test "push watcher: an alert is sent once, and alerts from before the start are not sent" {
@@ -661,7 +661,7 @@ test "push watcher: an alert is sent once, and alerts from before the start are 
         .session = "s1",
         .title = "CI",
         .body = "Passed",
-        .summary = "A session sent an alert",
+        .event = .alert,
         .badge = 0,
     };
     try fixture.expect(&.{passed});
@@ -672,7 +672,7 @@ test "push watcher: an alert is sent once, and alerts from before the start are 
         \\{{"method":"notice","params":{{"kind":"info","time":{d},"alert":{{"body":"Deployed"}}}}}}
         \\
     , .{now_ms + 60_002}));
-    try fixture.expect(&.{alertOf("Deployed", "A session sent an alert", 0)});
+    try fixture.expect(&.{notificationOf("Deployed", .alert, 0)});
 }
 
 test "push watcher: a session without a core is removed" {

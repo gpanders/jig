@@ -48,6 +48,7 @@ function setHidden(hidden: boolean) {
 
 afterEach(() => {
   app.look.notifications = true;
+  app.look.notify = { waiting: true, failed: true, finished: false, alert: true };
   if (originalNotification === undefined) delete (globalThis as Record<string, unknown>).Notification;
   else (globalThis as Record<string, unknown>).Notification = originalNotification;
   if (originalDocument === undefined) delete (globalThis as Record<string, unknown>).document;
@@ -101,7 +102,7 @@ test("notice with alert sends a browser notification and empty content skips the
   assert.equal(sent[1].body, "Alert body");
 });
 
-test("dialog_opened and finished runs send browser notifications only while the page is hidden", () => {
+test("a hidden page sends browser notifications for the events that are turned on", () => {
   const sent = installFakeNotification("granted");
   const panes: Pane[] = [];
   const conn = new Connection(() => Promise.resolve(null), {
@@ -142,16 +143,29 @@ test("dialog_opened and finished runs send browser notifications only while the 
   assert.equal(sent[1].title, "Fix deploy");
   sent.pop();
 
-  conn.handle({
+  const run = (started_ms: number | null, reason: "completed" | "failed" = "completed") => conn.handle({
     method: "agent_updated",
     params: {
       agent: { id: "s1", parent: "", call_id: "", name: "default", title: "Fix deploy", cwd: "/repo", model: "m", level: null },
-      state: { started_ms: null, ended: { reason: "completed", time: 2000, error: "" }, activity: null, retry: null, calls: 0, active_ms: 0 },
+      state: { started_ms, ended: started_ms ? null : { reason, time: 2000, error: "" }, activity: null, retry: null, calls: 0, active_ms: 0 },
     },
   });
+  run(null);
+  assert.equal(sent.length, 1, "a finished run is off by default");
+  app.look.notify.finished = true;
+  run(3000);
+  run(null);
   assert.equal(sent.length, 2);
   assert.equal(sent[1].title, "Fix deploy");
   assert.equal(sent[1].body, "Finished");
+
+  app.look.notify = { waiting: false, failed: false, finished: false, alert: false };
+  run(4000);
+  run(null, "failed");
+  conn.handle({ method: "dialog_opened", params: { id: 4, agent: "s1", activity: "Approve deploy", questions: [] } });
+  conn.handle({ method: "notice", params: { kind: "info", content: {}, agents: [], alert: { title: "Off", body: "Ignored" } } });
+  assert.equal(sent.length, 2);
+  app.look.notify.alert = true;
 
   app.look.notifications = false;
   conn.handle({

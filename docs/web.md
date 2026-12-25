@@ -49,7 +49,7 @@ The page shows one pane at first. A pane shows one agent: its transcript, its qu
 
 The command palette lists the core's actions and the page's commands, such as a new session, session info, a model or a thinking level. Open it with Ctrl+K, Ctrl+Shift+P (Cmd on macOS) or the `>_` icon. Type to filter the list. Press Enter to run the selected command. Click the `i` icon in the header (or run `Session info` from the command palette) to view and copy the session ID, directory, journal file, socket path, process ID, message counts, and token/cost usage.
 
-The settings menu (the gear icon) sets the theme, the reply font, light or dark, and how the transcript shows [tool icons and names](ui.md#options), [grouped calls](tui.md#transcript), thinking and timestamps. The browser keeps the theme, the font and the light or dark choice.
+The settings (the gear icon) choose the theme, the reply font, light or dark, the [notifications](#push-notifications), and how the transcript shows [tool icons and names](ui.md#options), [grouped calls](tui.md#transcript), thinking and timestamps. The browser keeps the theme, the font, the light or dark choice, and the notifications.
 
 - In the prompt box, press `Enter` to send, `Shift+Enter` for a newline, and `Alt+Enter` to interrupt an active run and send immediately.
 - On a touch screen, `Enter` adds a newline. Tap the send button to send.
@@ -89,17 +89,17 @@ If the page cannot load because `jig web` is unreachable, a screen with a `Try a
 
 - a session waits for your answer
 - a run fails
-- a run of 30 seconds or more finishes
+- a run of 30 seconds or more finishes, if you turn on `Finished runs`
 - a Lua script calls `jig.notify` with an `alert`
 
 This includes sessions that run in a terminal.
 
-Turn on `Notifications` in the settings menu. This needs:
+Turn on `Notifications` in the settings, then choose the events for this device. This needs:
 
 - a browser with Declarative Web Push, such as Safari. On an iPhone or iPad, first [install the page as an app](#install-as-an-app).
 - a page with an `https` URL. Use a proxy with a certificate.
 
-A notification shows the session's title and the question or error. An alert shows its own title and text. Set `Session details in notifications` to `Hidden` to show only the kind of event. Tap a notification to open its session. The badge on the app's icon is the number of sessions that wait for you.
+A notification shows the session's title and the question or error. An alert shows its own title and text. Turn off `Show session details` to show only the kind of event. Tap a notification to open its session. The badge on the app's icon is the number of sessions that wait for you.
 
 The notifications go through the browser vendor's push service, encrypted for your device. Jig keeps the subscriptions in `~/.local/state/jig/web-push.json`, or under `$XDG_STATE_HOME/jig`. Alerts from before `jig web` started are not sent.
 
@@ -175,6 +175,7 @@ The client must attach before the core sends it messages. To skip a round trip, 
 - `p256dh` and `auth`: the subscription's keys as unpadded base64url
 - `page`: the `https` URL of the UI, without a fragment. A notification opens this URL with the session ID as its fragment.
 - `details`: whether notifications show titles, questions, errors, and alerts. The default is `true`.
+- `events`: the events to send notifications for, as booleans: `waiting`, `failed`, `finished`, and `alert`. Each is `true` by default, except `finished`.
 
 `POST /push/remove?token=TOKEN` with the body `{"endpoint":"URL"}` removes a subscription.
 

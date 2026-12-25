@@ -1,4 +1,4 @@
-import { app } from "./state.svelte.ts";
+import { app, type NotifyEvent } from "./state.svelte.ts";
 
 export type Permission = "default" | "granted" | "denied";
 
@@ -25,11 +25,12 @@ export function isPageHidden(): boolean {
 }
 
 export function sendBrowserNotification(
+  event: NotifyEvent,
   title: string,
   body: string,
   opts?: { tag?: string; onClick?: () => void },
 ): Notification | null {
-  if (!app.look.notifications) return null;
+  if (!app.look.notifications || !app.look.notify[event]) return null;
   if (!notificationsSupported() || globalThis.Notification.permission !== "granted") return null;
   const trimmed = body.trim();
   if (!trimmed) return null;

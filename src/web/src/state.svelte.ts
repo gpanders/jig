@@ -55,6 +55,10 @@ export const labels: Record<string, string> = {
   false: "Hidden", true: "Shown",
 };
 
+/** The events that a notification can be about. */
+export const notifyEvents = ["waiting", "failed", "finished", "alert"] as const;
+export type NotifyEvent = (typeof notifyEvents)[number];
+
 export interface Look {
   theme: (typeof lookChoices.theme)[number];
   font: (typeof lookChoices.font)[number];
@@ -62,6 +66,7 @@ export interface Look {
   sidebar: boolean;
   sidebarWidth: number;
   notifications: boolean;
+  notify: Record<NotifyEvent, boolean>;
 }
 
 function loadLook(): Look {
@@ -72,10 +77,16 @@ function loadLook(): Look {
     sidebar: true,
     sidebarWidth: 250,
     notifications: true,
+    notify: { waiting: true, failed: true, finished: false, alert: true },
   };
   try {
     const saved = JSON.parse(localStorage.getItem("jig.web.look") ?? "{}");
+    for (const event of notifyEvents) {
+      const on = saved.notify?.[event];
+      if (typeof on === "boolean") look.notify[event] = on;
+    }
     for (const name of Object.keys(look) as (keyof Look)[]) {
+      if (name === "notify") continue;
       const fits = name in lookChoices
         ? (lookChoices[name as keyof typeof lookChoices] as readonly unknown[]).includes(saved[name])
         : typeof saved[name] === typeof look[name];

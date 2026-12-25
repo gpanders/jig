@@ -1421,14 +1421,14 @@ test("mobile header keeps title readable, surfaces menu in viewport, and pane he
     await evaluate(`document.querySelector('header button[aria-label="More actions"]').click()`);
     await until(`document.querySelector(".more-menu")`);
     await evaluate(`document.querySelector('.more-menu button[data-action="settings"]').click()`);
-    await until(`document.querySelector("#settings:popover-open")`);
+    await until(`document.querySelector("dialog.sheet[aria-label=Settings][open]")`);
     const settingsRect = await evaluate(`(() => {
-      const r = document.querySelector("#settings").getBoundingClientRect();
+      const r = document.querySelector("dialog.sheet[aria-label=Settings]").getBoundingClientRect();
       return { left: r.left, right: r.right };
     })()`);
-    assert.ok(settingsRect.left >= 0 && settingsRect.right <= 390, `expected Settings popover within viewport, got ${JSON.stringify(settingsRect)}`);
-    await evaluate(`document.querySelector("#settings").hidePopover()`);
-    await until(`!document.querySelector("#settings:popover-open")`);
+    assert.ok(settingsRect.left >= 0 && settingsRect.right <= 390, `expected Settings within viewport, got ${JSON.stringify(settingsRect)}`);
+    await evaluate(`document.querySelector('dialog.sheet[aria-label=Settings] button[aria-label="Close"]').click()`);
+    await until(`!document.querySelector("dialog.sheet[aria-label=Settings][open]")`);
 
     // Close the surface pane back to the agent pane.
     await evaluate(`document.querySelector(".pane .header button[aria-label='Close pane']").click()`);
@@ -2354,4 +2354,30 @@ test("a selection in a streamed reply outlasts the fade", { skip }, async () => 
   assert.equal(await evaluate(`window.selected`), "one two three");
   await until(`!document.querySelector(".fade")`);
   assert.equal(await evaluate(`getSelection().toString()`), "one two three");
+});
+
+test("the settings choose the notifications, and the page keeps the choice", { skip }, async () => {
+  await load();
+  const settings = `document.querySelector("dialog.settings[open]")`;
+  const toggle = (name) => `${settings}?.querySelector('[role="switch"][aria-label=${JSON.stringify(name)}]')`;
+  const open = async () => {
+    await evaluate(`document.querySelector('header button[aria-label="Settings"]').click()`);
+    await until(settings);
+  };
+  await evaluate(`(() => {
+    window.Notification = class { static permission = "granted"; };
+  })()`);
+  await open();
+  assert.deepEqual(
+    await evaluate(`[...${settings}.querySelectorAll('.events [role="switch"]')].map((item) => [item.ariaLabel, item.ariaChecked])`),
+    [["Questions", "true"], ["Failed runs", "true"], ["Finished runs", "false"], ["Alerts from scripts", "true"]],
+  );
+  await evaluate(`${toggle("Finished runs")}.click()`);
+  await until(`${toggle("Finished runs")}.ariaChecked === "true"`);
+  await evaluate(`${toggle("Notifications")}.click()`);
+  await until(`!${toggle("Finished runs")}`);
+  await evaluate(`${toggle("Notifications")}.click()`);
+  await evaluate(`${settings}.querySelector('button[aria-label="Close settings"]').click()`);
+  await until(`!${settings}`);
+  assert.equal(await evaluate(`JSON.parse(localStorage.getItem("jig.web.look")).notify.finished`), true);
 });

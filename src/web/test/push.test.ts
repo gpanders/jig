@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
-import { push, setPush, setPushDetails, startPush } from "../src/push.svelte.ts";
+import { push, setNotify, setPush, setPushDetails, startPush } from "../src/push.svelte.ts";
 import { app } from "../src/state.svelte.ts";
 
 const names = ["location", "pushManager", "fetch"] as const;
@@ -52,11 +52,12 @@ afterEach(() => {
     else delete (globalThis as Record<string, unknown>)[name];
   }
   app.look.notifications = true;
+  app.look.notify = { waiting: true, failed: true, finished: false, alert: true };
 });
 
-const registration = (details: boolean) => ({
+const registration = (details: boolean, finished = false) => ({
   path: "/push",
-  body: { endpoint: "https://push.example/one", p256dh: "BAUG", auth: "-_8", page: "https://jig.example/?token=t", details },
+  body: { endpoint: "https://push.example/one", p256dh: "BAUG", auth: "-_8", page: "https://jig.example/?token=t", details, events: { waiting: true, failed: true, finished, alert: true } },
 });
 
 test("push notifications register the browser, hide details, and unregister", async () => {
@@ -75,6 +76,16 @@ test("push notifications register the browser, hide details, and unregister", as
     registration(false),
     { path: "/push/remove", body: { endpoint: "https://push.example/one" } },
   ]);
+});
+
+test("a change to the events registers a subscribed browser again", async () => {
+  await startPush();
+  await setNotify("finished", true);
+  assert.equal(app.look.notify.finished, true);
+  assert.equal(requests.length, 1);
+  await setPush(true);
+  await setNotify("finished", false);
+  assert.deepEqual(requests.slice(1), [registration(true, true), registration(true)]);
 });
 
 test("a page with a subscription registers it again", async () => {

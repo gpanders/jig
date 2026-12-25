@@ -33,6 +33,37 @@ timeout: Io.Duration = .fromSeconds(20),
 key: Ecdsa.KeyPair,
 list: Locked(std.ArrayList(Subscriber)) = .init(.empty),
 
+/// What a notification is about.
+pub const Event = enum {
+    waiting,
+    failed,
+    finished,
+    alert,
+
+    fn summary(self: Event) []const u8 {
+        return switch (self) {
+            .waiting => "A session needs your answer",
+            .failed => "A session failed",
+            .finished => "A session finished",
+            .alert => "A session sent an alert",
+        };
+    }
+};
+
+/// The events that a subscriber receives notifications for.
+pub const Events = struct {
+    waiting: bool = true,
+    failed: bool = true,
+    finished: bool = false,
+    alert: bool = true,
+
+    fn has(self: Events, event: Event) bool {
+        return switch (event) {
+            inline else => |tag| @field(self, @tagName(tag)),
+        };
+    }
+};
+
 /// A browser's push subscription.
 pub const Subscriber = struct {
     /// The push service's URL for the browser.
@@ -43,6 +74,7 @@ pub const Subscriber = struct {
     page: []const u8,
     /// Whether notifications show session titles and message text.
     details: bool = true,
+    events: Events = .{},
 
     fn dupe(self: Subscriber, gpa: Allocator) Allocator.Error!Subscriber {
         return owned.dupe(gpa, self);
@@ -58,8 +90,7 @@ pub const Notification = struct {
     session: []const u8,
     title: []const u8,
     body: []const u8,
-    /// Shown instead of `title` and `body` to a subscriber without `details`.
-    summary: []const u8,
+    event: Event,
     /// How many sessions need the user.
     badge: u32,
 };
@@ -141,7 +172,7 @@ pub fn isEmpty(self: *Subscribers) bool {
     return guard.value.items.len == 0;
 }
 
-/// Sends `notification` to each subscriber. Removes the subscribers that the
+/// Sends `notification` to each subscriber to its event. Removes the subscribers that the
 /// push service no longer has.
 pub fn send(self: *Subscribers, notification: Notification) !void {
     var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
@@ -156,6 +187,7 @@ pub fn send(self: *Subscribers, notification: Notification) !void {
         break :blk copies;
     };
     for (targets) |subscriber| {
+        if (!subscriber.events.has(notification.event)) continue;
         const status = self.postWithTimeout(arena, subscriber, notification) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => {
@@ -234,7 +266,7 @@ fn payload(arena: Allocator, subscriber: Subscriber, notification: Notification)
         .web_push = 8030,
         .notification = .{
             .title = if (subscriber.details) cut(notification.title) else "jig",
-            .body = if (subscriber.details) cut(notification.body) else notification.summary,
+            .body = if (subscriber.details) cut(notification.body) else notification.event.summary(),
             .navigate = try arena.print("{s}#{s}", .{ subscriber.page, notification.session }),
             .app_badge = try arena.print("{d}", .{notification.badge}),
         },
@@ -327,6 +359,7 @@ test "push subscribers: the key and the subscribers are kept in a private file" 
     try first.add(test_subscriber);
     var changed = test_subscriber;
     changed.details = false;
+    changed.events = .{ .waiting = false, .finished = true };
     try first.add(changed);
     var other = test_subscriber;
     other.endpoint = "https://push.example/two";
@@ -461,7 +494,7 @@ test "push subscribers: a notification goes to each one, and an expired one is r
         var subscribers: Subscribers = try .init(testing.allocator, io, fixture.path, &fixture.client);
         defer subscribers.deinit();
         try service.subscribe(&subscribers);
-        try subscribers.send(.{ .session = "s", .title = "t", .body = "b", .summary = "Finished", .badge = 1 });
+        try subscribers.send(.{ .session = "s", .title = "t", .body = "b", .event = .failed, .badge = 1 });
 
         try testing.expectEqual(2, service.count);
         for (service.requests, [_][]const u8{ "/one", "/two" }) |request, target| {
@@ -470,6 +503,27 @@ test "push subscribers: a notification goes to each one, and an expired one is r
         }
         try testing.expectEqual(status == .gone, subscribers.isEmpty());
     }
+}
+
+test "push subscribers: a subscriber receives only its events" {
+    const io = testing.io;
+    var fixture: Fixture = undefined;
+    try fixture.init(io);
+    defer fixture.deinit();
+    var address: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var service: PushService = .{ .server = try address.listen(io, .{}), .io = io, .status = .created };
+    defer service.server.deinit(io);
+    var task = try io.concurrent(PushService.serve, .{&service});
+    defer task.cancel(io);
+
+    var subscribers: Subscribers = try .init(testing.allocator, io, fixture.path, &fixture.client);
+    defer subscribers.deinit();
+    try service.subscribe(&subscribers);
+    subscribers.list.inner.items[1].events.finished = true;
+    try subscribers.send(.{ .session = "s", .title = "t", .body = "b", .event = .finished, .badge = 0 });
+
+    try testing.expectEqual(1, service.count);
+    try testing.expectEqualStrings("/two", service.requests[0].target[0..service.requests[0].target_len]);
 }
 
 test "push subscribers: a push service that never answers does not block and keeps its subscriber" {
@@ -487,7 +541,7 @@ test "push subscribers: a push service that never answers does not block and kee
     defer subscribers.deinit();
     subscribers.timeout = .fromMilliseconds(100);
     try service.subscribe(&subscribers);
-    try subscribers.send(.{ .session = "s", .title = "t", .body = "b", .summary = "Finished", .badge = 1 });
+    try subscribers.send(.{ .session = "s", .title = "t", .body = "b", .event = .failed, .badge = 1 });
     try testing.expectEqual(2, subscribers.list.inner.items.len);
 }
 
@@ -502,7 +556,7 @@ test "push subscribers: a notification hides its details from a subscriber that 
         .session = "20260102T030405-0123abcd",
         .title = "Rewrite the client",
         .body = "Which policy?",
-        .summary = "A session needs your answer",
+        .event = .waiting,
         .badge = 2,
     };
     try testing.expectEqualStrings(
@@ -523,7 +577,7 @@ test "push subscribers: a long text is cut to fit in a message" {
         .session = "s",
         .title = text,
         .body = text,
-        .summary = "",
+        .event = .waiting,
         .badge = 0,
     });
     try testing.expect(json.len <= web_push.max_message);

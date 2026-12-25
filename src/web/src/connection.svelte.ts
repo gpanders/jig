@@ -327,6 +327,7 @@ export class Connection {
       if (message.params.alert) {
         const target = message.agent ?? message.params.agents[0] ?? this.root;
         sendBrowserNotification(
+          "alert",
           message.params.alert.title ?? this.#titleFor(target),
           message.params.alert.body,
           { onClick: () => this.#focusAgent(target) },
@@ -415,12 +416,14 @@ export class Connection {
           if (!agent.parent && isPageHidden() && !push.on) {
             if (ended?.reason === "failed") {
               sendBrowserNotification(
+                "failed",
                 this.#titleFor(key),
                 firstLine(ended.error || "Run failed"),
                 { tag: `run:${this.root}`, onClick: () => this.#focusAgent(key) },
               );
             } else if (ended?.reason === "completed") {
               sendBrowserNotification(
+                "finished",
                 this.#titleFor(key),
                 "Finished",
                 { tag: `run:${this.root}`, onClick: () => this.#focusAgent(key) },
@@ -504,7 +507,7 @@ export class Connection {
     if (!isPageHidden() || push.on) return;
     const target = dialog.agent || this.root;
     const body = dialog.activity || dialog.questions[0]?.text.text || "Waiting for your input";
-    sendBrowserNotification(this.#titleFor(target), body, {
+    sendBrowserNotification("waiting", this.#titleFor(target), body, {
       tag: `dialog:${this.root}:${dialog.id}`,
       onClick: () => this.#focusAgent(target),
     });
