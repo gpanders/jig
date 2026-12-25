@@ -118,7 +118,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `cursor.blink` | `true` | Whether the editor cursor blinks. |
 | `open_call_rows` | `20` | Maximum rows shown in an expanded tool call body (`0` shows all). |
 | `thinking` | `"hidden"` | How thinking blocks show: `"hidden"`, `"collapsed"` to one label each, or `"expanded"` in full. `tui.cycle_thinking` changes it until the option changes. |
-| `tool_presentation` | `"compact"` | [Tool icons and names](ui.md#options) in individual rows. Choose `"compact"`, `"name"`, `"both"` or `"neither"`. |
+| `tool_presentation` | `"icon"` | [Tool icons and names](ui.md#options) in individual rows. Choose `"icon"`, `"name"`, `"both"` or `"neither"`. |
 | `tools` | `"coalesced"` | How tool calls show: `"coalesced"` groups consecutive calls, `"collapsed"` shows one row for each call, and `"expanded"` opens every call. `tui.cycle_tools` changes it until the option changes. |
 | `tool_group_min` | `4` | Minimum number of consecutive completed tool calls collapsed into a group when `tools` is `"coalesced"` (at least `2`). |
 | `divider` | `900` | Seconds. A prompt that comes more than this long after the latest time above it has a dim rule with its local time, and the date when the day changed. `0` shows no rules. |

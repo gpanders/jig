@@ -110,7 +110,7 @@ const call_part = body_part - 1;
 
 /// How the open body of a call shows.
 pub const Options = struct {
-    presentation: transcripts.ToolPresentation = .compact,
+    presentation: transcripts.ToolPresentation = .icon,
     /// The most rows it shows. 0 shows all.
     rows: u16 = 0,
     /// Memoizes the body as a part of the item.
@@ -1023,7 +1023,7 @@ pub fn expandable(tool: *const transcripts.ToolResult) bool {
 /// Single-line tool call header: name, truncated first line of arguments and
 /// trailing summary.
 const Header = struct {
-    presentation: transcripts.ToolPresentation = .compact,
+    presentation: transcripts.ToolPresentation = .icon,
     tool: *const transcripts.ToolResult,
     theme: *const Theme,
     now_ms: i64,
@@ -1063,7 +1063,7 @@ const Header = struct {
             .failed => .{ theme.tool_failed, theme.tool_failed_name, theme.tool_failed_icon },
             .ok => .{ theme.tool_done, theme.tool_done_name, theme.tool_done_icon },
         };
-        const show_icon = self.presentation == .compact or self.presentation == .both;
+        const show_icon = self.presentation == .icon or self.presentation == .both;
         const tool_icon: ?tui_icons.Placement = if (!show_icon) null else if (self.icons) |cache|
             if (tool.icon) |icon_name|
                 try cache.resolve(

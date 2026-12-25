@@ -4350,7 +4350,7 @@ pub const Tui = struct {
         else
             .{ theme.tool_done, theme.tool_done_name, theme.tool_done_icon };
         const mode = look.tool_presentation;
-        const show_icon = mode == .compact or mode == .both;
+        const show_icon = mode == .icon or mode == .both;
         const resolved_icon: ?[]const u8 = if (show_icon) if (icons) |cache|
             if (cache.enabled) if (job.icon) |value|
                 if (cache.sourceFor(value) != null) value else null
@@ -15927,7 +15927,7 @@ test "job rows respect tool_presentation across icon availability" {
         .started_ms = 1_000,
     };
 
-    look.tool_presentation = .compact;
+    look.tool_presentation = .icon;
     const compact_icon = try Tui.formatJobRow(
         arena,
         &view_theme.default,

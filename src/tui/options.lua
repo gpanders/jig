@@ -7,7 +7,7 @@
 ---@field cursor jig.ui.TuiCursor
 ---@field open_call_rows integer Maximum rows shown in an expanded tool call body (`0` shows all).
 ---@field thinking "hidden"|"collapsed"|"expanded" How thinking blocks show when the UI attaches. Defaults to `"hidden"`.
----@field tool_presentation "compact"|"name"|"both"|"neither" How individual calls show icons and names. Defaults to "compact".
+---@field tool_presentation "icon"|"name"|"both"|"neither" How individual calls show icons and names. Defaults to "icon".
 ---@field tools "coalesced"|"collapsed"|"expanded" How tool calls show when the UI attaches. Defaults to `"coalesced"`.
 ---@field tool_group_min integer Minimum consecutive completed tool calls collapsed into a group when `tools` is `"coalesced"` (at least `2`). Defaults to `4`.
 ---@field divider integer Seconds. A prompt that comes more than this long after the latest time above it has a rule with its time. `0` shows no rules. Defaults to `900`.

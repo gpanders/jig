@@ -49,7 +49,7 @@ In both UIs, incoming agent messages start collapsed. Select "From agent N" to s
 
 Both UIs support `tool_presentation` independently of [tool grouping](tui.md#transcript).
 
-- `"compact"` (default) replaces the standalone tool name or namespace with the tool icon. For example, `job.output` shows the clock icon followed by `output`. If the UI cannot display the icon, it shows the full name.
+- `"icon"` (default) replaces the standalone tool name or namespace with the tool icon. For example, `job.output` shows the clock icon followed by `output`. If the UI cannot display the icon, it shows the full name.
 - `"name"` shows the full name.
 - `"both"` shows the icon and full name.
 - `"neither"` hides both.

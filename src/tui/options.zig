@@ -31,7 +31,7 @@ pub const Options = struct {
     cursor: Cursor = .{},
     /// The most rows that the open body of a tool call shows. 0 shows all.
     open_call_rows: u16 = 20,
-    tool_presentation: transcripts.ToolPresentation = .compact,
+    tool_presentation: transcripts.ToolPresentation = .icon,
     /// How thinking blocks show when the UI attaches.
     thinking: transcripts.ThinkingDisplay = .hidden,
     /// How tool calls show when the UI attaches.

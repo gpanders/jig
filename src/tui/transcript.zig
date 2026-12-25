@@ -204,14 +204,14 @@ pub const ThinkingDisplay = enum { hidden, collapsed, expanded };
 
 /// Controls the icon and name on individual tool rows.
 pub const ToolPresentation = enum {
-    compact,
+    icon,
     name,
     both,
     neither,
 
     pub fn label(self: ToolPresentation, full: []const u8, icon: bool) []const u8 {
         if (self == .neither) return "";
-        if (self != .compact or !icon) return full;
+        if (self != .icon or !icon) return full;
         const dot = std.mem.findScalar(u8, full, '.') orelse return "";
         return full[dot + 1 ..];
     }
@@ -3514,13 +3514,13 @@ test "a reused call ID preserves the previous result and expansion" {
     try testing.expectEqualStrings("second", items[2].tool.summary.text);
 }
 
-test "compact labels keep the local name and respect icon fallback" {
-    const compact: ToolPresentation = .compact;
-    try testing.expectEqualStrings("", compact.label("bash", true));
-    try testing.expectEqualStrings("bash", compact.label("bash", false));
+test "icon labels keep the local name and respect icon fallback" {
+    const presentation: ToolPresentation = .icon;
+    try testing.expectEqualStrings("", presentation.label("bash", true));
+    try testing.expectEqualStrings("bash", presentation.label("bash", false));
     for ([_][]const u8{ "db.list", "db.search" }) |full| {
-        try testing.expectEqualStrings(full[3..], compact.label(full, true));
-        try testing.expectEqualStrings(full, compact.label(full, false));
+        try testing.expectEqualStrings(full[3..], presentation.label(full, true));
+        try testing.expectEqualStrings(full, presentation.label(full, false));
         try testing.expectEqualStrings(full, ToolPresentation.name.label(full, true));
         try testing.expectEqualStrings(full, ToolPresentation.both.label(full, true));
         try testing.expectEqualStrings("", ToolPresentation.neither.label(full, true));
