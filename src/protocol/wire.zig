@@ -774,15 +774,6 @@ test "every request is one line and reads back as the same request" {
             .id = 11,
             .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } },
         },
-        .{
-            .id = 28,
-            .method = .{ .transcribe_stream = .{
-                .model = "deepgram/nova-3",
-                .language = "en",
-                .prompt = tricky,
-                .sample_rate = 16_000,
-            } },
-        },
         .{ .id = 21, .method = .{ .agent_update = .{ .agent = "s", .cwd = "../work dir" } } },
         .{ .id = 22, .method = .{ .status = .{} } },
         .{ .id = 24, .method = .{ .status = .{ .agent = "20260102T030405-0123abcd" } } },
@@ -1111,7 +1102,6 @@ test "any line reads as a delivery or fails with Invalid" {
                 .action_run => "{\"count\":42}",
                 .action_options => "{\"options\":[{\"label\":\"A\"}]}",
                 .sandbox_run => "{\"deny\":\"no\"}",
-                .transcribe_stream => "{\"model\":\"deepgram/nova-3\",\"sample_rate\":16000}",
                 .restart => "{\"pending\":\"busy\"}",
                 .status => "{\"session\":{}}",
                 else => if (@FieldType(Result, @tagName(method)) == void) "null" else @compileError(@tagName(method)),

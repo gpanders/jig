@@ -10,13 +10,9 @@ const web_ui = @import("web_ui");
 
 const browser = @import("../base/browser.zig");
 const cli = @import("../base/cli.zig");
-const Latch = @import("../base/Latch.zig");
 const Locked = @import("../base/locked.zig").Locked;
 const workaround = @import("../base/workaround.zig");
 const net_http = @import("../net/http.zig");
-const ws = @import("../net/ws.zig");
-const protocol = @import("../protocol/protocol.zig");
-const wire = @import("../protocol/wire.zig");
 const runtime = @import("../runtime/runtime.zig");
 const session_dirs = @import("../session/dirs.zig");
 const helpers = @import("../testing.zig");
@@ -33,7 +29,6 @@ const private_file: Io.File.Permissions = .fromMode(0o600);
 const max_sse_batch_events: usize = 256;
 const keep_cores_env = "JIG_WEB_CORES";
 const max_sse_batch_bytes: usize = 256 * 1024;
-const max_transcribe_event_bytes: usize = 1024 * 1024;
 
 const EmbeddedAsset = struct {
     gzip: []const u8,
@@ -56,7 +51,6 @@ const api_get_paths: std.StaticStringMap(void) = .initComptime(.{
     .{ "/dirs", {} },
     .{ "/search", {} },
     .{ "/push", {} },
-    .{ "/transcribe", {} },
 });
 
 fn comptimeEtag(comptime data: []const u8, comptime suffix: []const u8) []const u8 {
@@ -881,12 +875,12 @@ pub const App = struct {
 
         while (!self.stop_requested.load(.acquire)) {
             var req = server.receiveHead() catch return;
-            const keep_going = self.handleRequest(&req, stream);
+            const keep_going = self.handleRequest(&req);
             if (!keep_going) return;
         }
     }
 
-    fn handleRequest(self: *App, req: *http.Server.Request, stream: Io.net.Stream) bool {
+    fn handleRequest(self: *App, req: *http.Server.Request) bool {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -912,10 +906,6 @@ pub const App = struct {
         if (method == .GET) {
             if (std.mem.eql(u8, path, "/events")) {
                 self.handleEvents(arena, req, query_raw);
-                return false;
-            }
-            if (std.mem.eql(u8, path, "/transcribe")) {
-                self.handleTranscribe(arena, req, query_raw, stream);
                 return false;
             }
             self.handleGet(arena, req, path, query_raw);
@@ -948,219 +938,6 @@ pub const App = struct {
         const given = queryParam(arena, query_raw, "token") catch return false;
         const found = given orelse return false;
         return constantTimeEql(found, self.token);
-    }
-
-    fn sendWsErrorAndClose(arena: Allocator, conn: *ws.Conn, code: []const u8, message: []const u8) void {
-        const text = std.json.Stringify.valueAlloc(arena, .{
-            .type = "error",
-            .code = code,
-            .message = message,
-        }, .{}) catch return;
-        // ziglint-ignore: Z026 -- best-effort error notification before closing websocket
-        conn.writeText(text) catch {};
-        // ziglint-ignore: Z026 -- best-effort close handshake on error path
-        conn.writeClose(.normal, "") catch {};
-    }
-
-    fn resolveTranscribeSocket(self: *App, arena: Allocator, sid: []const u8) ![]const u8 {
-        const target = (self.cores.resolveTarget(arena, sid) catch return error.NotFound) orelse return error.NotFound;
-        return switch (target) {
-            .live => |p| p,
-            .spawned => |core| core.socketPath(arena, self.cores.runtime_parent, 5_000) catch return error.Unavailable,
-        };
-    }
-
-    fn nonEmptyQueryParam(arena: Allocator, query_raw: []const u8, key: []const u8) ?[]const u8 {
-        const raw = (queryParam(arena, query_raw, key) catch null) orelse return null;
-        return if (raw.len > 0) raw else null;
-    }
-
-    fn handleTranscribe(
-        self: *App,
-        arena: Allocator,
-        req: *http.Server.Request,
-        query_raw: []const u8,
-        stream: Io.net.Stream,
-    ) void {
-        const sid = (queryParam(arena, query_raw, "session") catch null) orelse "";
-        const model = nonEmptyQueryParam(arena, query_raw, "model");
-        const language = nonEmptyQueryParam(arena, query_raw, "language");
-        const prompt = nonEmptyQueryParam(arena, query_raw, "prompt");
-        const rate_raw = nonEmptyQueryParam(arena, query_raw, "sample_rate");
-        const parsed_rate: ?u32 = if (rate_raw) |s| (std.fmt.parseInt(u32, s, 10) catch null) else 16_000;
-
-        const conn = ws.Conn.accept(self.gpa, self.io, stream, req, 128 * 1024) catch |err| {
-            if (err == error.InvalidHandshake) {
-                respondText(req, .bad_request, "websocket upgrade required\n");
-            }
-            return;
-        };
-        defer conn.deinit();
-
-        const sample_rate = parsed_rate orelse {
-            sendWsErrorAndClose(arena, conn, "invalid", "sample_rate must be a valid integer");
-            return;
-        };
-
-        const sock_path = self.resolveTranscribeSocket(arena, sid) catch |err| {
-            const code: []const u8 = if (err == error.NotFound) "not_found" else "unavailable";
-            const msg: []const u8 = if (err == error.NotFound) "unknown session" else "core unavailable";
-            sendWsErrorAndClose(arena, conn, code, msg);
-            return;
-        };
-        const unix_addr = runtime.unixAddress(sock_path) catch {
-            sendWsErrorAndClose(arena, conn, "unavailable", "invalid core socket path");
-            return;
-        };
-        var core_sock = unix_addr.connect(self.io) catch {
-            sendWsErrorAndClose(arena, conn, "unavailable", "cannot connect to core");
-            return;
-        };
-        defer core_sock.close(self.io);
-
-        var c_rbuf: [8192]u8 = undefined;
-        var c_wbuf: [8192]u8 = undefined;
-        var core_reader = core_sock.reader(self.io, &c_rbuf);
-        var core_writer = core_sock.writer(self.io, &c_wbuf);
-
-        wire.writeRequest(&core_writer.interface, .{
-            .id = 1,
-            .method = .{ .transcribe_stream = .{
-                .model = model,
-                .language = language,
-                .prompt = prompt,
-                .sample_rate = sample_rate,
-            } },
-        }) catch {
-            sendWsErrorAndClose(arena, conn, "unavailable", "core write failed");
-            return;
-        };
-        core_writer.interface.flush() catch {
-            sendWsErrorAndClose(arena, conn, "unavailable", "core write failed");
-            return;
-        };
-
-        var head_buf: Io.Writer.Allocating = .init(arena);
-        _ = core_reader.interface.streamDelimiterLimit(
-            &head_buf.writer,
-            '\n',
-            .limited(max_transcribe_event_bytes),
-        ) catch {
-            sendWsErrorAndClose(arena, conn, "unavailable", "core closed connection");
-            return;
-        };
-        _ = core_reader.interface.takeByte() catch {
-            sendWsErrorAndClose(arena, conn, "unavailable", "core closed connection");
-            return;
-        };
-        const first_line = head_buf.written();
-
-        const method_lookup = struct {
-            fn of(_: ?*anyopaque, _: protocol.RequestId) ?std.meta.Tag(protocol.Request.Method) {
-                return .transcribe_stream;
-            }
-        }.of;
-        const msg = wire.readMessage(arena, first_line, .{ .of = method_lookup }) catch {
-            sendWsErrorAndClose(arena, conn, "unavailable", "invalid core response");
-            return;
-        };
-        const response = switch (msg) {
-            .response => |r| r,
-            else => {
-                sendWsErrorAndClose(arena, conn, "unavailable", "unexpected core message");
-                return;
-            },
-        };
-        switch (response.outcome) {
-            .err => |e| {
-                sendWsErrorAndClose(arena, conn, @tagName(e.code), e.message);
-                return;
-            },
-            .result => |res| switch (res) {
-                .transcribe_stream => |ts| {
-                    const ready_text = std.json.Stringify.valueAlloc(arena, .{
-                        .type = "ready",
-                        .model = ts.model,
-                        .sample_rate = ts.sample_rate,
-                    }, .{}) catch return;
-                    conn.writeText(ready_text) catch return;
-                },
-                else => {
-                    sendWsErrorAndClose(arena, conn, "unavailable", "unexpected core result");
-                    return;
-                },
-            },
-        }
-
-        var core_to_ws = self.io.concurrent(
-            relayCoreEventsToWs,
-            .{ self.gpa, self.io, &core_reader.interface, conn },
-        ) catch {
-            sendWsErrorAndClose(arena, conn, "busy", "cannot start relay");
-            return;
-        };
-        defer {
-            // ziglint-ignore: Z026 -- best-effort shutdown to unblock core reader on exit
-            core_sock.shutdown(self.io, .both) catch {};
-            core_to_ws.await(self.io);
-        }
-
-        relayWsAudioToCore(self.gpa, conn, &core_writer.interface);
-    }
-
-    fn relayCoreEventsToWs(gpa: Allocator, _: Io, reader: *Io.Reader, conn: *ws.Conn) void {
-        var line_buf: Io.Writer.Allocating = .init(gpa);
-        defer line_buf.deinit();
-        while (true) {
-            line_buf.clearRetainingCapacity();
-            _ = reader.streamDelimiterLimit(
-                &line_buf.writer,
-                '\n',
-                .limited(max_transcribe_event_bytes),
-            ) catch break;
-            _ = reader.takeByte() catch break;
-            const line = line_buf.written();
-            if (line.len == 0) continue;
-            conn.writeText(line) catch break;
-        }
-        // ziglint-ignore: Z026 -- best-effort close on core EOF
-        conn.writeClose(.normal, "") catch {};
-        conn.shutdown();
-    }
-
-    fn relayWsAudioToCore(gpa: Allocator, conn: *ws.Conn, core_writer: *Io.Writer) void {
-        var msg_arena: std.heap.ArenaAllocator = .init(gpa);
-        defer msg_arena.deinit();
-        while (true) {
-            _ = msg_arena.reset(.retain_capacity);
-            var frame = conn.readMessage() catch break;
-            defer frame.deinit(gpa);
-            switch (frame) {
-                .binary => |pcm| {
-                    if (pcm.len == 0) continue;
-                    if (pcm.len > runtime.max_audio_frame_bytes) break;
-                    var hdr: [4]u8 = undefined;
-                    std.mem.writeInt(u32, &hdr, @intCast(pcm.len), .little);
-                    core_writer.writeAll(&hdr) catch break;
-                    core_writer.writeAll(pcm) catch break;
-                    core_writer.flush() catch break;
-                },
-                .text => |txt| {
-                    const parsed = std.json.parseFromSliceLeaky(
-                        struct { type: ?[]const u8 = null },
-                        msg_arena.allocator(),
-                        txt,
-                        .{ .ignore_unknown_fields = true },
-                    ) catch continue;
-                    if (parsed.type) |t| if (std.mem.eql(u8, t, "stop")) {
-                        const zero = [4]u8{ 0, 0, 0, 0 };
-                        core_writer.writeAll(&zero) catch break;
-                        core_writer.flush() catch break;
-                    };
-                },
-                .close, .closed => break,
-            }
-        }
     }
 
     fn handleGet(
@@ -3675,210 +3452,4 @@ test "web: App.run exits promptly when an HTTP keep-alive client stays connected
     app.requestStop();
     try stopped.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
     run_task.await(io);
-}
-
-test "web: /transcribe enforces token auth and relays WebSocket audio and transcripts" {
-    const io = testing.io;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var tmp: helpers.TempDir = try .init(io);
-    defer tmp.cleanup();
-    const rt = try Io.Dir.path.join(arena, &.{ tmp.path(), "rt" });
-    const sess_id = "sess-ws-test";
-    const sess_dir = try Io.Dir.path.join(arena, &.{ rt, sess_id });
-    try Io.Dir.cwd().createDirPath(io, sess_dir);
-
-    const MockStream = struct {
-        const Self = @This();
-        gpa: Allocator,
-        io: Io,
-        ready: Io.Event = .unset,
-        state: Locked(State) = .init(.{}),
-
-        const State = struct {
-            got_audio: bool = false,
-            sent_interim: bool = false,
-            finished: bool = false,
-            sent_final: bool = false,
-        };
-
-        fn sendAudio(ctx: *anyopaque, pcm16: []const u8) runtime.TranscribeStream.Error!void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            if (pcm16.len == 0) return;
-            const g = self.state.lock(self.io);
-            defer g.unlock(self.io);
-            g.value.got_audio = true;
-            self.ready.set(self.io);
-        }
-
-        fn finish(ctx: *anyopaque) runtime.TranscribeStream.Error!void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            const g = self.state.lock(self.io);
-            defer g.unlock(self.io);
-            g.value.finished = true;
-            self.ready.set(self.io);
-        }
-
-        fn nextEvent(
-            ctx: *anyopaque,
-            ev_arena: Allocator,
-        ) runtime.TranscribeStream.Error!runtime.TranscribeStream.Event {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            while (true) {
-                const action: enum { wait, interim, final, done } = blk: {
-                    const g = self.state.lock(self.io);
-                    defer g.unlock(self.io);
-                    if (g.value.got_audio and !g.value.sent_interim) {
-                        g.value.sent_interim = true;
-                        break :blk .interim;
-                    }
-                    if (g.value.finished and !g.value.sent_final) {
-                        g.value.sent_final = true;
-                        break :blk .final;
-                    }
-                    if (g.value.finished and g.value.sent_final) break :blk .done;
-                    self.ready.reset();
-                    break :blk .wait;
-                };
-                switch (action) {
-                    .interim => return .{ .interim = try ev_arena.dupe(u8, "hello") },
-                    .final => {
-                        const long = try ev_arena.alloc(u8, 12_000);
-                        @memset(long, 'a');
-                        return .{ .final = long };
-                    },
-                    .done => return .done,
-                    .wait => self.ready.wait(self.io) catch return error.Aborted,
-                }
-            }
-        }
-
-        fn close(ctx: *anyopaque) void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            const gpa = self.gpa;
-            self.* = undefined;
-            gpa.destroy(self);
-        }
-    };
-
-    const Adapter = struct {
-        const Self = @This();
-        io: Io,
-
-        fn open(
-            ctx: *anyopaque,
-            _: Allocator,
-            req: protocol.TranscribeStreamRequest,
-            _: *Latch,
-        ) runtime.Transcriber.OpenOutcome {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            const s = testing.allocator.create(MockStream) catch return .oom;
-            s.* = .{ .gpa = testing.allocator, .io = self.io };
-            return .{ .ok = .{
-                .stream = .{
-                    .ctx = s,
-                    .sendAudioFn = MockStream.sendAudio,
-                    .finishFn = MockStream.finish,
-                    .nextEventFn = MockStream.nextEvent,
-                    .closeFn = MockStream.close,
-                },
-                .model = "fake/fake-transcribe-stream",
-                .sample_rate = req.sample_rate,
-            } };
-        }
-    };
-
-    var adapter: Adapter = .{ .io = io };
-    const core_sock = try runtime.Socket.listen(testing.allocator, io, sess_dir, .{
-        .transcriber = .{ .ctx = &adapter, .open = Adapter.open },
-    });
-    defer core_sock.destroy();
-
-    const bind_addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
-    const listener = try bind_addr.listen(io, .{ .reuse_address = true });
-    const port = listener.socket.address.getPort();
-    var env: std.process.Environ.Map = .init(arena);
-
-    var app: App = undefined;
-    try app.init(testing.allocator, arena, io, &env, .{
-        .listener = listener,
-        .port = port,
-        .token = "secret",
-        .jig_exe = "/nonexistent/jig",
-        .core_args = &.{},
-        .runtime_parent = rt,
-        .sessions_root = null,
-        .assets_dir = null,
-    });
-    defer _ = app.close();
-
-    var stopped: Io.Event = .unset;
-    const Runner = struct {
-        fn go(a: *App, done: *Io.Event) void {
-            _ = a.run();
-            done.set(a.io);
-        }
-    };
-    var run_task = try io.concurrent(Runner.go, .{ &app, &stopped });
-    defer {
-        app.requestStop();
-        run_task.await(io);
-    }
-
-    var client: net_http.Client = .{ .allocator = testing.allocator, .io = io };
-    defer client.deinit();
-
-    const bad_url = try arena.print("ws://127.0.0.1:{d}/transcribe?session={s}&token=wrong", .{ port, sess_id });
-    var fail: ws.HandshakeFailure = .{};
-    defer fail.deinit(testing.allocator);
-    try testing.expectError(
-        error.HandshakeRejected,
-        ws.Conn.connect(testing.allocator, &client, try std.Uri.parse(bad_url), .{}, &fail),
-    );
-    try testing.expectEqual(@as(?http.Status, .forbidden), fail.status);
-
-    const ok_url = try arena.print(
-        "ws://127.0.0.1:{d}/transcribe?session={s}&token=secret&sample_rate=16000",
-        .{ port, sess_id },
-    );
-    const conn = try ws.Conn.connect(testing.allocator, &client, try std.Uri.parse(ok_url), .{}, null);
-    defer conn.deinit();
-
-    var m0 = try conn.readMessage();
-    defer m0.deinit(testing.allocator);
-    try testing.expect(m0 == .text);
-    try testing.expect(std.mem.find(u8, m0.text, "\"type\":\"ready\"") != null);
-    try testing.expect(std.mem.find(u8, m0.text, "fake/fake-transcribe-stream") != null);
-
-    try conn.writeBinary("\x01\x00\x02\x00");
-    var m1 = try conn.readMessage();
-    defer m1.deinit(testing.allocator);
-    try testing.expect(m1 == .text);
-    try testing.expect(std.mem.find(u8, m1.text, "\"type\":\"interim\"") != null);
-    try testing.expect(std.mem.find(u8, m1.text, "\"hello\"") != null);
-
-    try conn.writeText("{\"type\":\"stop\"}");
-    var m2 = try conn.readMessage();
-    defer m2.deinit(testing.allocator);
-    try testing.expect(m2 == .text);
-    try testing.expect(m2.text.len > 12_000);
-    try testing.expect(std.mem.find(u8, m2.text, "\"type\":\"final\"") != null);
-
-    var m3 = try conn.readMessage();
-    defer m3.deinit(testing.allocator);
-    try testing.expect(m3 == .text);
-    try testing.expect(std.mem.find(u8, m3.text, "\"type\":\"done\"") != null);
-
-    const bad_rate_url = try arena.print(
-        "ws://127.0.0.1:{d}/transcribe?session={s}&token=secret&sample_rate=notanumber",
-        .{ port, sess_id },
-    );
-    const bad_rate_conn = try ws.Conn.connect(testing.allocator, &client, try std.Uri.parse(bad_rate_url), .{}, null);
-    defer bad_rate_conn.deinit();
-    var m_err = try bad_rate_conn.readMessage();
-    defer m_err.deinit(testing.allocator);
-    try testing.expect(m_err == .text);
-    try testing.expect(std.mem.find(u8, m_err.text, "\"code\":\"invalid\"") != null);
 }

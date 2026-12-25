@@ -162,7 +162,7 @@ if reply then print(reply.text) end
 - A callback without an agent, such as a `ui_attach` hook, must specify `model`. Its usage is not counted toward any agent.
 - Invalid argument types or values raise. Runtime and provider failures (such as no model, unknown or unavailable model, HTTP error, timeout, or abort) return `nil, err`.
 - In extensions, `jig.models.text` and `jig.models.transcribe` yield while waiting so other Lua hooks and `jig.async` tasks keep running. In the `lua` tool, calls run concurrently inside `jig.async` tasks and are capped by `jig.lua.model_calls` (default 50).
-- `jig.models.transcribe(req)` transcribes raw audio bytes (`data`, `media_type`, optional `model`, `language`, `prompt`, `timeout`) with a configured transcription model and returns `{ text, model }` or `nil, err`. When `model` is omitted, Jig uses `jig.models.transcription` (`nil` picks the first usable transcription model, `false` disables default transcription, or a model name selects that model).
+- `jig.models.transcribe(req)` transcribes raw audio bytes (`data`, `media_type`, optional `model`, `language`, `prompt`, `timeout`) with a configured transcription model and returns `{ text, model }` or `nil, err`. When `model` is omitted, Jig uses `jig.models.transcription` (`nil` uses `gpt-4o-transcribe` if it is usable, and otherwise the first usable transcription model, `false` disables default transcription, or a model name selects that model).
 - `jig.models.list()` returns read-only metadata for all available models (`name`, `provider`, `full_name`, `kind`, `context_window`, `max_output`, `images`, `thinking`, and optional `cost`).
 
 ## Timers

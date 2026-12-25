@@ -308,13 +308,6 @@ pub const tool_background: Available = .{
     .label = "Run in background",
     .description = "Move running tool to background",
 };
-/// Transcribes an audio recording and returns its text.
-pub const transcribe: Available = .{
-    .name = "transcribe",
-    .label = "Transcribe",
-    .description = "Transcribe audio to text",
-    .hidden = true,
-};
 
 /// Arguments for the built-in `compact` action.
 pub const CompactArgs = struct {
@@ -328,38 +321,12 @@ pub const McpRefreshArgs = struct {
     server: ?[]const u8 = null,
 };
 
-/// Arguments for the built-in `transcribe` action.
-pub const TranscribeArgs = struct {
-    /// Audio bytes encoded as standard base64.
-    data: []const u8,
-    /// Audio MIME type, such as `audio/wav` or `audio/webm`.
-    media_type: []const u8,
-    /// Optional transcription model (`provider/name` or unique model name).
-    model: ?[]const u8 = null,
-    /// Optional ISO-639-1 language code hint.
-    language: ?[]const u8 = null,
-    /// Optional transcription prompt hint.
-    prompt: ?[]const u8 = null,
-    /// True for preview requests while recording is still active.
-    interim: bool = false,
-};
-
-/// Result of the built-in `transcribe` action.
-pub const TranscribeResult = struct {
-    /// Transcribed text.
-    text: []const u8,
-    /// Resolved `provider/name` transcription model used.
-    model: []const u8,
-};
-
 /// Typed arguments for built-in core actions that accept structured payloads.
 pub const CoreArgs = union(enum) {
     /// Arguments for `compact`.
     compact: CompactArgs,
     /// Arguments for `mcp_refresh`.
     mcp_refresh: McpRefreshArgs,
-    /// Arguments for `transcribe`.
-    transcribe: TranscribeArgs,
 };
 
 /// Typed return values for built-in core actions that return structured payloads.
@@ -368,8 +335,6 @@ pub const CoreResult = union(enum) {
     compact,
     /// `mcp_refresh` returns null.
     mcp_refresh,
-    /// `transcribe` returns transcribed text and resolved model name.
-    transcribe: TranscribeResult,
 };
 
 /// Dispatches the functions of extension actions asynchronously.

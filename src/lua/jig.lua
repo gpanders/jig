@@ -452,7 +452,6 @@ function jig.every(seconds, fn) end
 ---| "gemini" # The Google Gemini API of Google AI Studio. The URL is the `streamGenerateContent?alt=sse` endpoint of the model. The credential goes in an `x-goog-api-key` header by default.
 ---| "openai_transcriptions" # The OpenAI Audio Transcriptions API. The credential goes in an `Authorization: Bearer` header by default.
 ---| "deepgram_listen" # Deepgram's recorded audio API. The credential goes in an `Authorization: Token` header by default.
----| "deepgram_ws" # Deepgram-compatible live WebSocket transcription API (such as Deepgram Nova-3 or Flux). The credential goes in an `Authorization: Token` header by default.
 
 ---@class jig.Provider
 ---@field shape? jig.Shape The shape of a model that sets none. The default is "chat_completions".
@@ -1265,7 +1264,8 @@ jig.models = {}
 jig.models.catalog = { url = "https://models.dev/api.json" }
 
 ---Default transcription model (`"provider/name"` or unique model name), `false` to disable,
----or `nil` (default) to select the first usable transcription model.
+---or `nil` (default) to use `gpt-4o-transcribe` if it is usable, and otherwise the first
+---usable transcription model.
 ---@type string|false|nil
 jig.models.transcription = nil
 

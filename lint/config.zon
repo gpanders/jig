@@ -16,7 +16,7 @@
             .{ .name = "lua", .may_import = .{ "base", "protocol", "runtime", "providers", "sandbox", "session", "prompt", "tools", "core" } },
             .{ .name = "app", .may_import = .{ "base", "protocol", "net", "runtime", "providers", "sandbox", "session", "prompt", "tools", "core", "lua", "tui", "web" } },
             .{ .name = "tui", .may_import = .{ "base", "protocol", "runtime", "session/list.zig", "session/dirs.zig" } },
-            .{ .name = "web", .may_import = .{ "base", "protocol", "runtime", "net/http.zig", "net/ws.zig", "session/list.zig", "session/dirs.zig" } },
+            .{ .name = "web", .may_import = .{ "base", "protocol", "runtime", "net/http.zig", "session/list.zig", "session/dirs.zig" } },
             .{ .name = "wasm", .may_import = .{ "core", "protocol", "session" } },
         },
         .edges = .{

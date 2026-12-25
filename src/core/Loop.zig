@@ -1902,22 +1902,6 @@ pub fn main(core: *Core, root: *Session) void {
                 }
                 self.publish();
             },
-            .transcribe_action_done => |done| {
-                self.workers.ended();
-                assert(self.transcribe_workers > 0);
-                self.transcribe_workers -= 1;
-                if (done.reply) |reply| {
-                    switch (done.outcome) {
-                        .ok => |json| self.answer(reply, .{ .action_run = .{ .text = json } }),
-                        .err => |msg| {
-                            defer if (msg.len > 0) core.gpa.free(msg);
-                            self.failMessage(reply, .action_failed, msg);
-                        },
-                    }
-                } else {
-                    done.outcome.deinit(core.gpa);
-                }
-            },
             .transcribe_prompt_done => |done| {
                 self.workers.ended();
                 assert(self.transcribe_workers > 0);
@@ -3084,12 +3068,11 @@ fn refreshCustomActions(self: *Loop) bool {
 }
 
 /// Contextual core actions that `agent` can run now: `recall`, `send_now`,
-/// `interrupt`, `compact`, `mcp_refresh`, `transcribe`, and `stop`.
+/// `interrupt`, `compact`, `mcp_refresh`, and `stop`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
-    assert(buffer.len >= 7);
+    assert(buffer.len >= 6);
     var count: usize = 0;
     const has_mcp_refresh = if (self.core.currentRegistry().dynamic) |dyn| dyn.refresh != null else false;
-    const has_transcribe = self.core.hasTranscriptionModel();
     if (self.selectionOf(agent).isNone()) {
         if (self.functions > 0) {
             buffer[count] = actions.interrupt;
@@ -3097,10 +3080,6 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         }
         if (has_mcp_refresh) {
             buffer[count] = actions.mcp_refresh;
-            count += 1;
-        }
-        if (has_transcribe) {
-            buffer[count] = actions.transcribe;
             count += 1;
         }
         if (!self.tree.subtreeQuiescent(agent.number)) {
@@ -3128,10 +3107,6 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
     }
     if (has_mcp_refresh) {
         buffer[count] = actions.mcp_refresh;
-        count += 1;
-    }
-    if (has_transcribe) {
-        buffer[count] = actions.transcribe;
         count += 1;
     }
     if (!self.tree.subtreeQuiescent(agent.number)) {
@@ -3423,9 +3398,6 @@ fn runNamedAction(
     if (std.mem.eql(u8, name, actions.mcp_refresh.name)) {
         return self.startMcpRefresh(args_json, reply);
     }
-    if (std.mem.eql(u8, name, actions.transcribe.name)) {
-        return self.startTranscribeAction(args_json, reply);
-    }
     if (self.runAction(agent, from, name, call_id, args_json)) return .ran;
     for (self.custom_actions) |entry| {
         if (!std.mem.eql(u8, entry.available.name, name)) continue;
@@ -3532,78 +3504,6 @@ fn startMcpRefresh(self: *Loop, args_json: []const u8, reply: ?Reply) ActionRun 
 }
 
 const max_transcribe_workers: u32 = 4;
-
-fn dupeOptionalNonEmpty(gpa: Allocator, value: ?[]const u8) Allocator.Error!?[]u8 {
-    const raw = value orelse return null;
-    if (raw.len == 0) return null;
-    return try gpa.dupe(u8, raw);
-}
-
-fn createTranscribeActionTask(
-    gpa: Allocator,
-    args_json: []const u8,
-    abort: *Latch,
-    reply: ?Reply,
-) error{ OutOfMemory, Invalid }!*Core.TranscribeActionTask {
-    if (args_json.len == 0) return error.Invalid;
-    var parsed = std.json.parseFromSlice(
-        actions.TranscribeArgs,
-        gpa,
-        args_json,
-        .{ .ignore_unknown_fields = true },
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.Invalid,
-    };
-    defer parsed.deinit();
-    const args = parsed.value;
-    const audio_bytes = content.decodeAudio(gpa, .{
-        .media_type = args.media_type,
-        .data = args.data,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidMediaType, error.EmptyAudio, error.TooLarge, error.InvalidBase64 => return error.Invalid,
-    };
-    errdefer gpa.free(audio_bytes);
-    const media_type = try gpa.dupe(u8, args.media_type);
-    errdefer gpa.free(media_type);
-    const model = try dupeOptionalNonEmpty(gpa, args.model);
-    errdefer if (model) |m| gpa.free(m);
-    const language = try dupeOptionalNonEmpty(gpa, args.language);
-    errdefer if (language) |l| gpa.free(l);
-    const prompt = try dupeOptionalNonEmpty(gpa, args.prompt);
-    errdefer if (prompt) |p| gpa.free(p);
-    const task = try gpa.create(Core.TranscribeActionTask);
-    task.* = .{
-        .data = audio_bytes,
-        .media_type = media_type,
-        .model = model,
-        .language = language,
-        .prompt = prompt,
-        .interim = args.interim,
-        .abort = abort,
-        .reply = reply,
-    };
-    return task;
-}
-
-fn startTranscribeAction(self: *Loop, args_json: []const u8, reply: ?Reply) ActionRun {
-    const core = self.core;
-    if (!core.hasTranscriptionModel()) return .unknown;
-    if (self.transcribe_workers >= max_transcribe_workers or self.tree.stopping) return .busy;
-    const task = createTranscribeActionTask(core.gpa, args_json, &self.transcribe_abort, reply) catch |err| {
-        return switch (err) {
-            error.OutOfMemory => .busy,
-            error.Invalid => .invalid,
-        };
-    };
-    self.workers.start(core.io, Core.runTranscribeAction, .{ core, task }) catch {
-        task.deinit(core.gpa);
-        return .busy;
-    };
-    self.transcribe_workers += 1;
-    return .pending;
-}
 
 fn createTranscribePromptTask(
     gpa: Allocator,
@@ -4038,7 +3938,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.answer(reply, .surface_view);
             if (changed) self.queueSurfaceViewHook(req.surface);
         },
-        .sandbox_run, .transcribe_stream => {
+        .sandbox_run => {
             request.deinit(self.core.gpa);
             self.fail(reply, .unsupported);
         },
@@ -5294,7 +5194,6 @@ fn choices(self: *Loop) Allocator.Error![]const protocol.Session.Choice {
             .kind = if (is_transcription) .transcription else .chat,
             .levels = try levels.toOwnedSlice(gpa),
             .cost = entry.cost,
-            .streaming = is_transcription and entry.shape.streamsTranscription(),
         });
     }
     return list.toOwnedSlice(gpa);
@@ -7912,18 +7811,4 @@ test "a worker counts as working until it tells that it ended" {
     try testing.expect(workers.idle());
     workers.await(testing.io);
     awaited = true;
-}
-
-test "createTranscribeActionTask frees every allocation on OOM" {
-    const Case = struct {
-        fn run(gpa: Allocator) !void {
-            var abort: Latch = .{};
-            const args = "{\"data\":\"UklGRg==\",\"media_type\":\"audio/wav\"," ++
-                "\"model\":\"openai/stt\",\"language\":\"en\",\"prompt\":\"ctx\",\"interim\":true}";
-            const task = try createTranscribeActionTask(gpa, args, &abort, null);
-            defer task.deinit(gpa);
-            try testing.expect(task.interim);
-        }
-    };
-    try testing.checkAllAllocationFailures(testing.allocator, Case.run, .{});
 }
