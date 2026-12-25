@@ -2452,6 +2452,29 @@ test("a long directory in the footer shortens and leaves room for the other part
   await until(`${shown} === ${JSON.stringify(full)}`);
 });
 
+test("a setting changed in another tab applies here and is kept", { skip }, async () => {
+  await load();
+  await openSettings("Transcript");
+  await evaluate(`(() => {
+    const frame = document.createElement("iframe");
+    document.body.append(frame);
+    frame.contentWindow.localStorage.setItem("jig.web.options", JSON.stringify({ scheme: "dark", width: "full" }));
+    frame.remove();
+  })()`);
+  await until(`document.body.classList.contains("dark") && document.body.dataset.width === "full"`);
+  await evaluate(`${settingsButton("Expanded")}.click()`);
+  await until(`${settings}.textContent.includes("3 changes")`);
+  const saved = await evaluate(`JSON.parse(localStorage.getItem("jig.web.options"))`);
+  assert.deepEqual(saved, { scheme: "dark", width: "full", tools: "expanded" });
+  await evaluate(`(() => {
+    const frame = document.createElement("iframe");
+    document.body.append(frame);
+    frame.contentWindow.localStorage.clear();
+    frame.remove();
+  })()`);
+  await until(`!${settings}.textContent.includes("3 changes") && document.body.dataset.width !== "full"`);
+});
+
 test("a settings search shows the matching settings of every page", { skip }, async () => {
   await load();
   await openSettings("Look");

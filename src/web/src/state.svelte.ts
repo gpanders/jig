@@ -87,6 +87,12 @@ class App {
   sessionInfoOpen = $state(false);
   renaming = $state(false);
 
+  constructor() {
+    globalThis.addEventListener?.("storage", ({ key, newValue }) => {
+      if (key === deviceKey || key === null) this.device = parseDevice(newValue);
+    });
+  }
+
   /** Changes one option on this device. Returns false if `value` does not fit. */
   set(path: Path, value: unknown): boolean {
     if (!fits(path, value)) return false;
