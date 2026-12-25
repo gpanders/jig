@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { usePane } from "../context.ts";
   import { app, small } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
+  import Listening from "./Listening.svelte";
   import Part from "./Part.svelte";
   import PlayButton from "./PlayButton.svelte";
   import { encode, imageFiles } from "./image.ts";
@@ -15,6 +17,7 @@
 
   let prompt = $state<HTMLTextAreaElement>();
   let composer = $state<HTMLElement>();
+  let listening = $state<HTMLElement>();
   let files = $state<HTMLInputElement>();
   let dropping = $state(false);
   let shiftHeld = $state(false);
@@ -37,9 +40,13 @@
 
   $effect(() => {
     void pane.prompt;
-    if (!prompt) return;
+    if (!prompt || voiceState !== "idle") return;
     prompt.style.height = "auto";
     prompt.style.height = `${prompt.scrollHeight}px`;
+  });
+
+  $effect(() => {
+    if (workspace.focused === pane) listening?.focus();
   });
 
   function attach(given: File[]) {
@@ -52,6 +59,15 @@
     voiceState = "idle";
     pane.capturing = false;
     pane.restoreFailed();
+    void focusPrompt();
+  }
+
+  /** Focuses the prompt box unless the focus is outside the composer. */
+  async function focusPrompt() {
+    const active = document.activeElement;
+    if (touch.matches || workspace.focused !== pane || (active !== document.body && !composer?.contains(active))) return;
+    await tick();
+    prompt?.focus();
   }
 
   function cancelVoice() {
@@ -135,7 +151,7 @@
       return;
     }
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
-    if (touch.matches && !event.altKey) return;
+    if (touch.matches && !event.altKey && voiceState === "idle") return;
     event.preventDefault();
     void submitPrompt(event.altKey);
   }
@@ -190,6 +206,7 @@
 />
 
 <svelte:document
+  onkeydown={(event) => voiceState === "recording" && workspace.focused === pane && event.target === document.body && keydown(event)}
   onpaste={pasteAnywhere}
   ondragover={(event) => hasFiles(event) && event.preventDefault()}
   ondrop={(event) => workspace.focused === pane && !composer?.contains(event.target as Node) && drop(event)}
@@ -248,7 +265,13 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 7 5 5-5 5M12 17h7" /></svg>
     </button>
   {/if}
-  <textarea rows="1" {placeholder} bind:this={prompt} bind:value={pane.prompt} onkeydown={keydown} onpaste={paste}></textarea>
+  {#if voiceState !== "idle"}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div class="listening" role="group" aria-label="Voice recording" tabindex="-1" bind:this={listening} onkeydown={keydown}>
+      <Listening level={() => recorder?.level() ?? 0} draft={pane.prompt.trim()} />
+    </div>
+  {/if}
+  <textarea rows="1" hidden={voiceState !== "idle"} {placeholder} bind:this={prompt} bind:value={pane.prompt} onkeydown={keydown} onpaste={paste}></textarea>
   {#if voiceState !== "idle"}
     <div class="voice-controls recording">
       <button
@@ -349,6 +372,7 @@
     animation: voice-pulse 1.1s ease-in-out infinite;
   }
   @keyframes voice-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  .listening { flex: 1; min-width: 0; padding: 4px 0; outline: 0; }
   textarea {
     flex: 1; border: 0; outline: 0; resize: none; background: transparent; padding: 4px 0;
     min-height: 1.6em; max-height: 40vh; line-height: 1.5;
@@ -371,7 +395,7 @@
     }
     .box:focus-within { border-color: var(--faint); }
     .composer { display: contents; }
-    textarea { grid-column: 1 / -1; padding: 4px 8px 8px; }
+    textarea, .listening { grid-column: 1 / -1; padding: 4px 8px 8px; }
     .attach, .commands, .meta, .voice, .voice-controls, .send { grid-row: 2; }
     .attach, .commands, .send, .voice, .voice-cancel { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; }
     .voice.recording { width: auto; height: 36px; padding: 0 12px; }

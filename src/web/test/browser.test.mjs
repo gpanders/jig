@@ -2211,6 +2211,68 @@ test("a voice recording is sent at once, or attached and sent with typed text", 
   await until(`[...document.querySelectorAll("main .user")].some((el) => el.textContent.includes("Typed part") && el.textContent.includes(${JSON.stringify(spoken)}))`);
 });
 
+test("a live waveform replaces the text box while a recording runs", { skip }, async () => {
+  await load();
+  await evaluate(`navigator.mediaDevices.getUserMedia = async () => {
+    const context = new AudioContext();
+    const tone = context.createOscillator();
+    window.volume = context.createGain();
+    volume.gain.value = 0;
+    const output = context.createMediaStreamDestination();
+    tone.connect(volume).connect(output);
+    tone.start();
+    return output.stream;
+  }`);
+  const button = (label) => `document.querySelector('footer button[aria-label="${label}"]')`;
+  const box = `document.querySelector("footer textarea")`;
+  const listening = `document.querySelector("footer .listening")`;
+  const shown = (element) => `(${element}?.checkVisibility() ?? false)`;
+  const tallest = `(() => {
+    const canvas = ${listening}.querySelector("canvas");
+    const { data, width, height } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+    const rows = new Set();
+    for (let i = 3; i < data.length; i += 4) if (data[i] > 0) rows.add(Math.floor(i / 4 / width));
+    return rows.size / height;
+  })()`;
+  const key = async (name) => {
+    for (const type of ["keyDown", "keyUp"]) await devtools.send("Input.dispatchKeyEvent", { type, key: name, code: name }, session);
+  };
+  const startRecording = async () => {
+    const at = await evaluate(`(() => { const r = ${button("Dictate")}.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await devtools.send("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 }, session);
+    }
+    await until(shown(listening));
+  };
+
+  await until(button("Dictate"));
+  await evaluate(`draft(0, "Typed part")`);
+  await startRecording();
+  assert.equal(await evaluate(shown(box)), false);
+  assert.match(await evaluate(`${listening}.textContent`), /Listening.*Typed part|Typed part.*Listening/s);
+  await until(`${tallest} > 0`);
+  assert.ok(await evaluate(`${tallest} < 0.3`));
+  await evaluate(`volume.gain.value = 1`);
+  await until(`${tallest} > 0.7`);
+
+  await key("Escape");
+  await until(shown(box));
+  assert.equal(await evaluate(listening), null);
+  assert.equal(await evaluate(`${box}.value`), "Typed part");
+  assert.ok(await evaluate(`document.activeElement === ${box}`));
+
+  await startRecording();
+  await evaluate(`document.activeElement.blur()`);
+  await key("Escape");
+  await until(shown(box));
+
+  await startRecording();
+  await evaluate(`document.activeElement.blur()`);
+  await key("Enter");
+  await until(`${shown(box)} && ${box}.value === ""`);
+  await until(`paneText(0).includes("Typed part") && paneText(0).includes("transcribed audio/")`);
+});
+
 test("a recording that cannot be sent returns to the prompt box and can be sent again", { skip }, async () => {
   await load();
   await evaluate(fakeRecorder);

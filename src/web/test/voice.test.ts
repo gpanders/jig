@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { Connection } from "../src/connection.svelte.ts";
 import { base64 } from "../src/base64.ts";
 import { Pane } from "../src/pane.svelte.ts";
-import { encodeAudio, formatDuration, MAX_AUDIO_BYTES, pickAudioMimeType } from "../src/footer/voice.ts";
+import { encodeAudio, formatDuration, loudness, MAX_AUDIO_BYTES, pickAudioMimeType } from "../src/footer/voice.ts";
 
 const audio = { media_type: "audio/webm", data: "AAEC" };
 const recording = (data = audio.data) => ({ audio: { ...audio, data }, url: "", seconds: 7, problem: "" });
@@ -134,4 +134,13 @@ test("a prompt that fails while the pane shows another agent returns when the pa
   pane.show("s");
   assert.equal(pane.prompt, "for the root");
   assert.equal(pane.recording?.problem, "Not transcribed");
+});
+
+test("loudness is 0 for silence, 1 for loud sound, and rises with the volume", () => {
+  const tone = (peak: number) => Float32Array.from({ length: 2048 }, (_, i) => peak * Math.sin(i / 5));
+  assert.equal(loudness(new Float32Array(2048)), 0);
+  assert.equal(loudness(new Float32Array(0)), 0);
+  assert.equal(loudness(tone(1)), 1);
+  const [quiet, normal] = [loudness(tone(0.01)), loudness(tone(0.1))];
+  assert.ok(0 < quiet && quiet < normal && normal < 1);
 });

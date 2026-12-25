@@ -5,6 +5,8 @@ export interface VoiceRecorder {
   /** Ends the recording and returns its audio, or null when it was cancelled. */
   stop(): Promise<Blob | null>;
   cancel(): void;
+  /** The current loudness, from 0 to 1. Always 0 when the browser cannot measure it. */
+  level(): number;
 }
 
 export const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
@@ -42,6 +44,40 @@ export function formatDuration(seconds: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
+const QUIET_DB = -50;
+const LOUD_DB = -6;
+
+/** The loudness of `samples`, from 0 for silence to 1 for loud speech. */
+export function loudness(samples: Float32Array): number {
+  let sum = 0;
+  for (const sample of samples) sum += sample * sample;
+  if (sum === 0) return 0;
+  const db = 10 * Math.log10(sum / samples.length);
+  return Math.min(1, Math.max(0, (db - QUIET_DB) / (LOUD_DB - QUIET_DB))) ** 2;
+}
+
+function meter(stream: MediaStream): { level(): number; close(): void } {
+  let context: AudioContext | undefined;
+  const close = () => void context?.close().catch(() => {});
+  try {
+    context = new AudioContext();
+    const analyser = context.createAnalyser();
+    context.createMediaStreamSource(stream).connect(analyser);
+    void context.resume().catch(() => {});
+    const samples = new Float32Array(analyser.fftSize);
+    return {
+      level() {
+        analyser.getFloatTimeDomainData(samples);
+        return loudness(samples);
+      },
+      close,
+    };
+  } catch {
+    close();
+    return { level: () => 0, close() {} };
+  }
+}
+
 export async function encodeAudio(blob: Blob): Promise<Audio> {
   if (blob.size === 0) throw new Error("recording was empty");
   if (blob.size > MAX_AUDIO_BYTES) throw new Error("recording is too large");
@@ -68,6 +104,7 @@ export async function startRecording(onLimit: () => void): Promise<VoiceRecorder
     throw err;
   }
 
+  const { level, close } = meter(stream);
   const chunks: Blob[] = [];
   let cancelled = false;
   let settled = false;
@@ -78,6 +115,7 @@ export async function startRecording(onLimit: () => void): Promise<VoiceRecorder
       clearTimeout(timer);
       timer = null;
     }
+    close();
     for (const track of stream.getTracks()) track.stop();
   };
 
@@ -115,9 +153,15 @@ export async function startRecording(onLimit: () => void): Promise<VoiceRecorder
     if (recorder.state === "recording") onLimit();
   }, MAX_RECORDING_MS);
 
-  recorder.start();
+  try {
+    recorder.start();
+  } catch (err) {
+    releaseTracks();
+    throw err;
+  }
 
   return {
+    level,
     stop() {
       if (recorder.state !== "inactive") recorder.stop();
       return done;
