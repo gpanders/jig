@@ -87,7 +87,7 @@
     const inserted = insertTranscript(base, text, voiceBaseBefore.length, voiceBaseBefore.length);
     pane.prompt = inserted.value;
     if (text.trim()) pane.promptMedium = "voice";
-    if (focusCursor) {
+    if (focusCursor && !touch.matches) {
       requestAnimationFrame(() => {
         if (!prompt) return;
         prompt.focus();
@@ -144,7 +144,7 @@
       }
       voiceState = "transcribing";
       try {
-        await activeStream.finish(5000);
+        await activeStream.finish(1500);
         if (gen !== voiceGen) return false;
         const finalText = joinTranscript(committedTranscript, interimTranscript);
         if (finalText) applyVoicePrompt(finalText, focusCursor);
@@ -416,7 +416,7 @@
     } else {
       void submitPrompt(false);
     }
-    prompt?.focus();
+    if (!touch.matches) prompt?.focus();
   }
 </script>
 
@@ -625,8 +625,8 @@
     textarea { grid-column: 1 / -1; padding: 4px 8px 8px; }
     .attach, .commands, .meta, .voice, .voice-controls, .send { grid-row: 2; }
     .attach, .commands, .send, .voice, .voice-cancel { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; }
-    .voice.recording { width: auto; height: 40px; padding: 0 12px; }
-    .voice.transcribing { border-radius: 50%; background: var(--soft); }
+    .voice.recording { width: auto; height: 36px; padding: 0 12px; }
+    .voice.transcribing { width: 36px; height: 36px; border-radius: 50%; background: var(--soft); }
     .commands svg { width: 20px; height: 20px; }
     .attach { grid-column: 1; }
     .commands { grid-column: 2; }
@@ -634,7 +634,12 @@
     .meta-left { flex: 0 1 auto; }
     .meta-right { flex: 0 1 auto; margin: 0; min-width: 0; }
     .voice, .voice-controls { grid-column: 4; }
-    .send { grid-column: 5; border-radius: 50%; background: var(--fg); color: var(--bg); }
+    .voice-controls { margin-right: 4px; }
+    .send { position: relative; grid-column: 5; color: var(--bg); }
+    .send::before {
+      content: ""; position: absolute; width: 36px; height: 36px; border-radius: 50%; background: var(--fg);
+    }
+    .send svg { position: relative; width: 18px; height: 18px; }
     .voice-active .meta { display: none; }
   }
   @media (max-width: 360px) {
