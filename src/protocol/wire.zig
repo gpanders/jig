@@ -431,8 +431,8 @@ test "every message is one line and reads back as the same message" {
             .call_id = "call-1",
             .started_ms = 1_794_000_000_123,
             .actions = &.{
-                .{ .name = "tool.stop", .label = "stop" },
-                .{ .name = "tool.background", .label = "run in background" },
+                .{ .name = "tool_stop", .label = "stop" },
+                .{ .name = "tool_background", .label = "run in background" },
             },
         } },
         .{ .tool_started = .{ .call_id = "call-2", .started_ms = 0, .actions = &.{} } },
@@ -519,7 +519,7 @@ test "every message is one line and reads back as the same message" {
         .{ .selection = .{ .agent = "call-1/call-2", .model = "plain", .level = null } },
         .{
             .actions = &.{
-                .{ .name = "tool.stop", .label = "stop" },
+                .{ .name = "tool_stop", .label = "stop" },
                 .{ .name = "interrupt", .label = "interrupt", .description = tricky },
                 .{ .name = "hidden.act", .label = "", .source = .extension, .hidden = true },
             },
@@ -1079,7 +1079,7 @@ test "any line reads as a request that survives a round trip, or as an error" {
         "{\"id\":1,\"method\":\"attach\",\"params\":{\"version\":1,\"name\":\"tui\"}}",
         "{\"id\":2,\"method\":\"prompt_send\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}",
         "{\"id\":3,\"method\":\"restart\",\"params\":null}",
-        "{\"id\":4,\"method\":\"action_run\",\"params\":{\"agent\":\"s\",\"name\":\"tool.stop\",\"call_id\":\"c1\"}}",
+        "{\"id\":4,\"method\":\"action_run\",\"params\":{\"agent\":\"s\",\"name\":\"tool_stop\",\"call_id\":\"c1\"}}",
         "{\"id\":13,\"method\":\"dialog_reply\",\"params\":{\"id\":7,\"answer\":\"cancel\"}}",
         "{\"id\":14,\"method\":\"action_reply\",\"params\":{\"id\":3,\"outcome\":{\"result\":[1,\"a\"]}}}",
         "{\"id\":22,\"method\":\"status\"}",

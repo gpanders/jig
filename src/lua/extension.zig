@@ -6039,23 +6039,10 @@ fn registerAction(state_or_null: ?State) callconv(.c) c_int {
     const arena = host.jobArena();
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
     const name = textField(state, arena, 1, "jig.action", "name", true) orelse "";
-    if (name.len == 0) lua.raise(state, "jig.action: name must not be empty", .{});
-    var parts = std.mem.splitScalar(u8, name, '.');
-    while (parts.next()) |part| {
-        if (part.len == 0) lua.raise(state, "jig.action: invalid action name {s}", .{name});
-    }
-    for ([_][]const u8{
-        actions.interrupt.name,
-        actions.recall.name,
-        actions.send_now.name,
-        actions.compact.name,
-        actions.mcp_refresh.name,
-        actions.stop.name,
-    }) |reserved| {
-        if (std.mem.eql(u8, name, reserved)) {
-            lua.raise(state, "jig.action: {s} is reserved", .{name});
-        }
-    }
+    const dot = std.mem.findScalar(u8, name, '.') orelse
+        lua.raise(state, "jig.action: name must be namespace.name, got '{s}'", .{name});
+    validateNamespace(state, name[0..dot], "jig.action");
+    validateEventName(state, name[dot + 1 ..], "jig.action");
     const hidden = readOptionalBool(state, 1, "hidden", false);
     const label = textField(state, arena, 1, "jig.action", "label", !hidden) orelse "";
     if (!hidden and label.len == 0) {
@@ -12921,7 +12908,7 @@ test "example extensions load and run their tools and hooks" {
     // An extension action that launches the web UI.
     var saw_web = false;
     for (t.host.custom_actions.inner.entries.items) |action| {
-        if (std.mem.eql(u8, action.name, "web")) saw_web = true;
+        if (std.mem.eql(u8, action.name, "ui.web")) saw_web = true;
     }
     try testing.expect(saw_web);
 
@@ -13998,14 +13985,14 @@ test "ctx.fs and ctx.exec start at ctx.cwd while jig.fs starts at the core's dir
         \\  local dir = ctx.exec({ "pwd" }).stdout:match("([^/]*)\n$")
         \\  return table.concat({ ctx.fs.read("x"), jig.fs.read("x"), dir }, " ")
         \\end }
-        \\jig.action { name = "look", label = "Look", execute = function(ctx)
+        \\jig.action { name = "demo.look", label = "Look", execute = function(ctx)
         \\  seen = ctx.fs.read("x")
         \\end }
     );
     t.dir.metadata = .{ .cwd = try Io.Dir.path.join(arena, &.{ t.dir.root, "agent" }) };
     try testing.expectEqualStrings("agent core agent", t.call("look", "{}").text);
     const caller = t.host.caller();
-    try callAction(&t, caller.lookup.?(caller.ctx, "look").?, "");
+    try callAction(&t, caller.lookup.?(caller.ctx, "demo.look").?, "");
     try t.loadClean("assert(seen == 'core', seen)");
 }
 
@@ -14968,10 +14955,10 @@ test "an action that fails gives a notice" {
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            "jig.action { name = 'unlucky', label = 'Unlucky', execute = function() error('no luck') end }",
+            "jig.action { name = 'demo.unlucky', label = 'Unlucky', execute = function() error('no luck') end }",
         );
         const caller = t.host.caller();
-        try callAction(&t, caller.lookup.?(caller.ctx, "unlucky").?, "");
+        try callAction(&t, caller.lookup.?(caller.ctx, "demo.unlucky").?, "");
         try testing.expect(std.mem.find(u8, t.lastNotice(), "no luck") != null);
     }
 }
@@ -14986,19 +14973,19 @@ test "jig.action returns JSON-encoded value and reports Lua errors to caller" {
         defer t.deinit();
         try t.loadClean(
             \\jig.action {
-            \\  name = "double",
+            \\  name = "demo.double",
             \\  label = "Double",
             \\  execute = function(_, args)
             \\    return { doubled = (args and args.n or 0) * 2 }
             \\  end,
             \\}
             \\jig.action {
-            \\  name = "empty",
+            \\  name = "demo.empty",
             \\  label = "Empty",
             \\  execute = function() end,
             \\}
             \\jig.action {
-            \\  name = "boom",
+            \\  name = "demo.boom",
             \\  label = "Boom",
             \\  execute = function() error("bad input") end,
             \\}
@@ -15041,7 +15028,7 @@ test "jig.action returns JSON-encoded value and reports Lua errors to caller" {
         {
             var cap: Capture = .{ .io = io, .gpa = testing.allocator };
             defer cap.deinit();
-            const fn_ref = caller.lookup.?(caller.ctx, "double").?;
+            const fn_ref = caller.lookup.?(caller.ctx, "demo.double").?;
             try caller.call(caller.ctx, fn_ref, "{\"n\":21}", null, "", cap.callback());
             try cap.done.wait(io);
             try testing.expect(!cap.is_err);
@@ -15050,7 +15037,7 @@ test "jig.action returns JSON-encoded value and reports Lua errors to caller" {
         {
             var cap: Capture = .{ .io = io, .gpa = testing.allocator };
             defer cap.deinit();
-            try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "empty").?, "", null, "", cap.callback());
+            try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "demo.empty").?, "", null, "", cap.callback());
             try cap.done.wait(io);
             try testing.expect(!cap.is_err);
             try testing.expectEqualStrings("", cap.text);
@@ -15058,7 +15045,7 @@ test "jig.action returns JSON-encoded value and reports Lua errors to caller" {
         {
             var cap: Capture = .{ .io = io, .gpa = testing.allocator };
             defer cap.deinit();
-            try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "boom").?, "", null, "", cap.callback());
+            try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "demo.boom").?, "", null, "", cap.callback());
             try cap.done.wait(io);
             try testing.expect(cap.is_err);
             try testing.expect(std.mem.find(u8, cap.text, "bad input") != null);
@@ -15112,13 +15099,13 @@ test "the function of an action runs until it is stopped" {
         defer t.deinit();
         t.host.cwd = t.dir.root;
         try t.loadClean(
-            \\jig.action { name = 'spin', label = 'Spin', execute = function()
+            \\jig.action { name = 'demo.spin', label = 'Spin', execute = function()
             \\  assert(jig.fs.write('started', '')); while true do end
             \\end }
         );
         var ended: EndedEvent = .{ .io = io };
         const caller = t.host.caller();
-        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", ended.doneCallback());
+        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "demo.spin").?, "", null, "", ended.doneCallback());
         try waitForFile(&t, "started");
         caller.stop(caller.ctx);
         try ended.event.wait(io);
@@ -15154,13 +15141,13 @@ test "the function of an action gets the context of the agent that runs it" {
         var fake: Agents = .{};
         t.host.core = .{ .ctx = &fake, .agent_metadata = Agents.metadata };
         try t.loadClean(
-            \\jig.action { name = 'who', label = 'Who', execute = function(ctx)
+            \\jig.action { name = 'demo.who', label = 'Who', execute = function(ctx)
             \\  seen = { id = ctx.agent and ctx.agent.id, cwd = ctx.cwd, model = ctx.model }
             \\end }
         );
         var ended: EndedEvent = .{ .io = io };
         const caller = t.host.caller();
-        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "who").?, "", null, "s/2", ended.doneCallback());
+        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "demo.who").?, "", null, "s/2", ended.doneCallback());
         try ended.event.wait(io);
         try t.host.vm.run(
             \\assert(seen.id == "s/2", tostring(seen.id))
@@ -15177,10 +15164,12 @@ test "the host stops the functions of actions that run when it ends" {
         const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
-        try t.loadClean("jig.action { name = 'spin', label = 'Spin', execute = function() while true do end end }");
+        try t.loadClean(
+            "jig.action { name = 'demo.spin', label = 'Spin', execute = function() while true do end end }",
+        );
         var ended: EndedEvent = .{ .io = io };
         const caller = t.host.caller();
-        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", ended.doneCallback());
+        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "demo.spin").?, "", null, "", ended.doneCallback());
         t.deinit();
         try testing.expect(ended.event.isSet());
     }
@@ -15194,10 +15183,10 @@ test "an action waits for a command while other Lua code runs" {
     try gate.init(&t);
     defer gate.deinit();
     try t.loadClean(
-        \\jig.action { name = 'wait', label = 'Wait', execute = function() code = jig.exec(gate).code end }
+        \\jig.action { name = 'demo.wait', label = 'Wait', execute = function() code = jig.exec(gate).code end }
     );
     const caller = t.host.caller();
-    var calling = try testing.io.concurrent(callAction, .{ &t, caller.lookup.?(caller.ctx, "wait").?, "" });
+    var calling = try testing.io.concurrent(callAction, .{ &t, caller.lookup.?(caller.ctx, "demo.wait").?, "" });
     try gate.open(&t);
     try calling.await(testing.io);
     try t.loadClean("assert(code == 0)");
@@ -15254,8 +15243,8 @@ test "ctx.calls lists the running calls of the agent of ctx and runs their actio
         try t.init(io, .{});
         defer t.deinit();
         var fake: FakeActor = .{ .calls = &.{.{ .id = "c1", .name = "bash", .actions = &.{
-            .{ .name = "tool.stop", .label = "Stop" },
-            .{ .name = "tool.background", .label = "Run in background" },
+            .{ .name = "tool_stop", .label = "Stop" },
+            .{ .name = "tool_background", .label = "Run in background" },
         } }} };
         defer fake.triggered.deinit(testing.allocator);
         defer fake.listed.deinit(testing.allocator);
@@ -15266,9 +15255,9 @@ test "ctx.calls lists the running calls of the agent of ctx and runs their actio
             \\  assert(calls == ctx.calls and #calls == 1)
             \\  local call = calls[1]
             \\  assert(call.id == "c1" and call.name == "bash")
-            \\  assert(call.actions.tool.background.label == "Run in background")
-            \\  assert(call.actions.tool.background.trigger() == true)
-            \\  stale = call.actions.tool.stop
+            \\  assert(call.actions.tool_background.label == "Run in background")
+            \\  assert(call.actions.tool_background.trigger() == true)
+            \\  stale = call.actions.tool_stop
             \\  return "ok"
             \\end }
             \\jig.on("ui_attach", function(ctx) outside = ctx.calls end)
@@ -15276,7 +15265,7 @@ test "ctx.calls lists the running calls of the agent of ctx and runs their actio
         t.dir.metadata.agent_id = "s/2";
         try testing.expectEqualStrings("ok", t.call("act", "{}").text);
         try testing.expectEqualStrings("s/2;", fake.listed.items);
-        try testing.expectEqualStrings("s/2 c1 tool.background;", fake.triggered.items);
+        try testing.expectEqualStrings("s/2 c1 tool_background;", fake.triggered.items);
 
         fake.calls = &.{};
         try t.loadClean("assert(stale.trigger() == false)");
@@ -15345,18 +15334,36 @@ test "jig.action registers, replaces, validates and exposes custom actions" {
         try callAction(&t, caller.lookup.?(caller.ctx, "git.status").?, "");
         try t.loadClean("assert(#calls == 2 and calls[2] == 'v2')");
 
+        const bad_names = [_]struct { name: []const u8, message: []const u8 }{
+            .{ .name = "foo", .message = "name must be namespace.name" },
+            .{ .name = "compact", .message = "name must be namespace.name" },
+            .{ .name = "a.b.c", .message = "invalid name 'b.c'" },
+            .{ .name = "a..b", .message = "invalid name '.b'" },
+            .{ .name = ".a", .message = "invalid namespace ''" },
+            .{ .name = "demo.", .message = "invalid name ''" },
+            .{ .name = "Demo.run", .message = "invalid namespace 'Demo'" },
+            .{ .name = "jig.foo", .message = "namespace 'jig' is reserved" },
+        };
+        for (bad_names) |bad| {
+            const before = t.host.notices.items.len;
+            try t.load(try arena_state.allocator().print(
+                "jig.action {{ name = '{s}', label = 'x', execute = function() end }}",
+                .{bad.name},
+            ));
+            try testing.expect(t.host.notices.items.len > before);
+            const notice = t.host.notices.items[before];
+            try testing.expect(std.mem.find(u8, notice.text, bad.message) != null);
+        }
+
         const invalid = [_][]const u8{
             "jig.action { name = '', label = 'x', execute = function() end }",
-            "jig.action { name = 'a..b', label = 'x', execute = function() end }",
-            "jig.action { name = '.a', label = 'x', execute = function() end }",
-            "jig.action { name = 'compact', label = 'x', execute = function() end }",
-            "jig.action { name = 'ok', label = '', execute = function() end }",
-            "jig.action { name = 'ok', label = 'Ok', execute = 1 }",
-            "jig.action { name = 'ok', label = 'Ok', ui = '', execute = function() end }",
-            "jig.action { name = 'ok', label = 'Ok', ui = {}, execute = function() end }",
-            "jig.action { name = 'ok', label = 'Ok', ui = { '' }, execute = function() end }",
-            "jig.action { name = 'ok', label = 'Ok', ui = { 1 }, execute = function() end }",
-            "jig.action { name = 'ok', label = 'Ok', ui = 42, execute = function() end }",
+            "jig.action { name = 'demo.ok', label = '', execute = function() end }",
+            "jig.action { name = 'demo.ok', label = 'Ok', execute = 1 }",
+            "jig.action { name = 'demo.ok', label = 'Ok', ui = '', execute = function() end }",
+            "jig.action { name = 'demo.ok', label = 'Ok', ui = {}, execute = function() end }",
+            "jig.action { name = 'demo.ok', label = 'Ok', ui = { '' }, execute = function() end }",
+            "jig.action { name = 'demo.ok', label = 'Ok', ui = { 1 }, execute = function() end }",
+            "jig.action { name = 'demo.ok', label = 'Ok', ui = 42, execute = function() end }",
         };
         for (invalid) |code| {
             const before = t.host.notices.items.len;
@@ -15515,15 +15522,15 @@ test "jig.action supports hidden flag and declarative params with static and dyn
         try testing.expectEqualStrings("Thread for alpha", parsed.value.placeholder);
 
         const invalid = [_][]const u8{
-            "jig.action { name = 'b1', label = 'x', hidden = 'yes', execute = function() end }",
-            "jig.action { name = 'b2', hidden = false, execute = function() end }",
-            "jig.action { name = 'b3', execute = function() end }",
-            "jig.action { name = 'b4', label = 'x', params = 'no', execute = function() end }",
-            "jig.action { name = 'b5', label = 'x', params = { { name = '' } }, execute = function() end }",
-            "jig.action { name = 'b6', label = 'x', params = {{name='a'},{name='a'}}, execute = function() end }",
-            "jig.action { name = 'b7', label = 'x', params = {{name='a', options=123}}, execute = function() end }",
-            "jig.action{name='b8',label='x',params={{name='a',options={'x'},selected=0}},execute=function() end}",
-            "jig.action{name='b9',label='x',params={{name='a',options={'x'},selected=2}},execute=function() end}",
+            "jig.action { name = 'demo.b1', label = 'x', hidden = 'yes', execute = function() end }",
+            "jig.action { name = 'demo.b2', hidden = false, execute = function() end }",
+            "jig.action { name = 'demo.b3', execute = function() end }",
+            "jig.action { name = 'demo.b4', label = 'x', params = 'no', execute = function() end }",
+            "jig.action { name = 'demo.b5', label = 'x', params = { { name = '' } }, execute = function() end }",
+            "jig.action { name = 'demo.b6', label = 'x', params = {{name='a'},{name='a'}}, execute = function() end }",
+            "jig.action{name='demo.b7',label='x',params={{name='a',options=123}},execute=function() end}",
+            "jig.action{name='demo.b8',label='x',params={{name='a',options={'x'},selected=0}},execute=function() end}",
+            "jig.action{name='demo.b9',label='x',params={{name='a',options={'x'},selected=2}},execute=function() end}",
         };
         for (invalid) |code| {
             const before = t.host.notices.items.len;
@@ -16240,7 +16247,7 @@ test "a dialog opened by an action or a timer names no waiting agent and keeps t
         var waiter: TestNoticeWaiter = .{ .io = io };
         t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
         try t.loadClean(
-            \\jig.action { name = "pick", label = "Pick", execute = function()
+            \\jig.action { name = "demo.pick", label = "Pick", execute = function()
             \\  jig.ui.dialog {
             \\    items = { { options = { "a" } } },
             \\    execute = function(ctx)
@@ -16256,7 +16263,7 @@ test "a dialog opened by an action or a timer names no waiting agent and keeps t
         );
         const caller = t.host.caller();
         var ended: EndedEvent = .{ .io = io };
-        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "pick").?, "", null, "s/2", ended.doneCallback());
+        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "demo.pick").?, "", null, "s/2", ended.doneCallback());
         try ended.event.wait(io);
         try testing.expectEqualStrings("", fake.last().agent);
 
@@ -20268,7 +20275,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\  end
             \\end)
             \\jig.action({
-            \\  name = "stop_two",
+            \\  name = "demo.stop_two",
             \\  label = "Stop two",
             \\  execute = function(ctx)
             \\    action_stop_result = assert(ctx.stop({ agent = 2 }))
@@ -20478,7 +20485,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             .id = 17,
             .method = .{ .action_run = .{
                 .agent = try testing.allocator.dupe(u8, "s"),
-                .name = try testing.allocator.dupe(u8, "stop_two"),
+                .name = try testing.allocator.dupe(u8, "demo.stop_two"),
             } },
         }));
         try log.waitForState("s/2", .idle);
@@ -21866,7 +21873,7 @@ test "surface converter runs Lua jig.converter from Lua jig.action without deadl
         \\  end,
         \\})
         \\jig.action({
-        \\  name = "show_diagram",
+        \\  name = "demo.show_diagram",
         \\  label = "Show diagram",
         \\  execute = function()
         \\    jig.ui.surfaces.set("diag", {
@@ -21943,7 +21950,7 @@ test "surface converter runs Lua jig.converter from Lua jig.action without deadl
         .id = 2,
         .method = .{ .action_run = .{
             .agent = try testing.allocator.dupe(u8, "s"),
-            .name = try testing.allocator.dupe(u8, "show_diagram"),
+            .name = try testing.allocator.dupe(u8, "demo.show_diagram"),
         } },
     }));
     try log.waitFor(.response, 3);
@@ -21971,7 +21978,7 @@ test "surface converter runs Lua jig.converter from Lua jig.action without deadl
         .id = 3,
         .method = .{ .action_run = .{
             .agent = try testing.allocator.dupe(u8, "s"),
-            .name = try testing.allocator.dupe(u8, "show_diagram"),
+            .name = try testing.allocator.dupe(u8, "demo.show_diagram"),
         } },
     }));
     try log.waitFor(.response, 4);

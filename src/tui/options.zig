@@ -245,8 +245,8 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "alt+up", .action = "recall" },
     .{ .key = "alt+enter", .action = "send_now" },
     .{ .key = "alt+enter", .action = "tui.submit_now" },
-    .{ .key = "alt+x", .action = "tool.stop" },
-    .{ .key = "alt+b", .action = "tool.background" },
+    .{ .key = "alt+x", .action = "tool_stop" },
+    .{ .key = "alt+b", .action = "tool_background" },
 };
 
 /// Terminal color: `"default"`, a 0-255 palette index, or an RGB hex `#rrggbb`.

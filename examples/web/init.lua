@@ -37,7 +37,7 @@ exit 1
 ]]
 
 jig.action({
-  name = "web",
+  name = "ui.web",
   label = "Open in web UI",
   description = "Launch the local web UI attached to this session and open it in a browser",
   execute = function(ctx)

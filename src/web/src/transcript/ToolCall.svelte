@@ -89,8 +89,8 @@
   }
 
   function actionIcon(name: string): "stop" | "background" | null {
-    if (name === "tool.stop" && resolveIcon("stop", app.options.icons)) return "stop";
-    if (name === "tool.background" && resolveIcon("background", app.options.icons)) return "background";
+    if (name === "tool_stop" && resolveIcon("stop", app.options.icons)) return "stop";
+    if (name === "tool_background" && resolveIcon("background", app.options.icons)) return "background";
     return null;
   }
 

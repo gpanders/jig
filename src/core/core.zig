@@ -4163,7 +4163,7 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .action_ended = .{ .from_worker = true } }) catch unreachable;
     }
 
-    /// Runs `mcp.refresh` on a worker task and posts the outcome back to the loop.
+    /// Runs `mcp_refresh` on a worker task and posts the outcome back to the loop.
     pub fn runMcpRefresh(self: *Core, task: *McpRefreshTask) void {
         defer task.deinit(self.gpa);
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
@@ -14091,8 +14091,8 @@ test "registered tool runs and sends its result to UI and model" {
     const started = harness.log.events.items[5].tool_started;
     try testing.expectEqualStrings("call-1", started.call_id);
     try testing.expect(started.started_ms > 1_700_000_000_000);
-    try testing.expectEqualStrings("tool.stop", started.actions[0].name);
-    try testing.expectEqualStrings("tool.background", started.actions[1].name);
+    try testing.expectEqualStrings("tool_stop", started.actions[0].name);
+    try testing.expectEqualStrings("tool_background", started.actions[1].name);
     try testing.expectEqual(2, started.actions.len);
     try testing.expect(!harness.log.events.items[6].tool_result.is_error);
     try expectMessages(&.{
@@ -14174,8 +14174,8 @@ test "a namespaced tool reaches UIs with a dot and the model with its own name" 
                     shown_calls += 1;
                 },
                 .tool_started => |started| {
-                    try testing.expectEqualStrings("tool.stop", started.actions[0].name);
-                    try testing.expectEqualStrings("tool.background", started.actions[1].name);
+                    try testing.expectEqualStrings("tool_stop", started.actions[0].name);
+                    try testing.expectEqualStrings("tool_background", started.actions[1].name);
                     try testing.expectEqual(2, started.actions.len);
                 },
                 .job_started => |job| {
@@ -14293,8 +14293,8 @@ test "a running call lists its actions, which run only with its call id" {
         defer harness.deinit();
 
         try expectActions(&harness, &.{"compact"});
-        try testing.expectEqual(.unknown_action, try harness.roundTrip(try callAction("tool.stop", "call-1")));
-        try testing.expect(!harness.core.triggerCall("", "call-1", "tool.stop"));
+        try testing.expectEqual(.unknown_action, try harness.roundTrip(try callAction("tool_stop", "call-1")));
+        try testing.expect(!harness.core.triggerCall("", "call-1", "tool_stop"));
         try testing.expectEqual(0, (try harness.core.callList(arena, "")).len);
 
         try harness.submit("go");
@@ -14306,22 +14306,22 @@ test "a running call lists its actions, which run only with its call id" {
         try testing.expectEqualStrings("waiter", calls[0].name);
         const offered = calls[0].actions;
         try testing.expectEqual(2, offered.len);
-        try testing.expectEqualStrings("tool.stop", offered[0].name);
-        try testing.expectEqualStrings("tool.background", offered[1].name);
+        try testing.expectEqualStrings("tool_stop", offered[0].name);
+        try testing.expectEqualStrings("tool_background", offered[1].name);
 
         try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("tui.quit", "")));
-        try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("tool.stop", "")));
+        try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("tool_stop", "")));
         try testing.expectEqual(
             .unknown_action,
-            try harness.roundTrip(try runAction("tool.stop", "{\"call_id\":\"call-1\"}")),
+            try harness.roundTrip(try runAction("tool_stop", "{\"call_id\":\"call-1\"}")),
         );
         try testing.expect(!harness.core.triggerCall("", "call-1", "waiter.fly"));
-        try testing.expect(!harness.core.triggerCall("", "call-9", "tool.background"));
-        try testing.expect(!harness.core.trigger("", "tool.background"));
+        try testing.expect(!harness.core.triggerCall("", "call-9", "tool_background"));
+        try testing.expect(!harness.core.trigger("", "tool_background"));
 
-        try testing.expect(harness.core.triggerCall("", "call-1", "tool.stop"));
+        try testing.expect(harness.core.triggerCall("", "call-1", "tool_stop"));
         try harness.log.waitFor(.tool_started, 2);
-        try testing.expectEqual(.ok, try harness.roundTrip(try callAction("tool.stop", "call-2")));
+        try testing.expectEqual(.ok, try harness.roundTrip(try callAction("tool_stop", "call-2")));
         try harness.log.waitForRunEnds(1);
         const first = harness.request(1).messages[2].tool_result;
         const second = harness.request(2).messages[4].tool_result;
@@ -14377,8 +14377,8 @@ test "a child agent lists and triggers the actions of its running call" {
             try std.Io.sleep(io, .fromMilliseconds(1), .awake);
         } else return error.Timeout;
         try testing.expectEqual(0, (try harness.core.callList(arena, "")).len);
-        try testing.expect(!harness.core.triggerCall("", call_id, "tool.stop"));
-        try testing.expect(harness.core.triggerCall("s/1", call_id, "tool.stop"));
+        try testing.expect(!harness.core.triggerCall("", call_id, "tool_stop"));
+        try testing.expect(harness.core.triggerCall("s/1", call_id, "tool_stop"));
         try harness.script.waitForCount(5);
         const result = harness.script.answered(4).?.messages[2].tool_result;
         try testing.expect(std.mem.find(u8, result.text, "stopped") != null);
@@ -16037,7 +16037,7 @@ test "hidden actions, required param validation, and action_options RPC" {
     }
 }
 
-test "mcp.refresh core action exposes dynamic server choices and refreshes asynchronously" {
+test "mcp_refresh core action exposes dynamic server choices and refreshes asynchronously" {
     const MockDynamic = struct {
         const Self = @This();
         refreshed_buf: [32]u8 = undefined,
@@ -29298,7 +29298,7 @@ test "core emits tool_progress for foreground, background, and custom render_pro
     }
 }
 
-test "tool.stop and tool.background work generically for running tools and respect background = false" {
+test "tool_stop and tool_background work generically for running tools and respect background = false" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -29376,8 +29376,8 @@ test "tool.stop and tool.background work generically for running tools and respe
             if (ev != .tool_started) continue;
             if (std.mem.eql(u8, ev.tool_started.call_id, "c-bg")) {
                 try testing.expectEqual(@as(usize, 2), ev.tool_started.actions.len);
-                try testing.expectEqualStrings("tool.stop", ev.tool_started.actions[0].name);
-                try testing.expectEqualStrings("tool.background", ev.tool_started.actions[1].name);
+                try testing.expectEqualStrings("tool_stop", ev.tool_started.actions[0].name);
+                try testing.expectEqualStrings("tool_background", ev.tool_started.actions[1].name);
                 saw_bg_start = true;
             }
         }
@@ -29385,7 +29385,7 @@ test "tool.stop and tool.background work generically for running tools and respe
 
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .action_run = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
-            .name = try testing.allocator.dupe(u8, "tool.background"),
+            .name = try testing.allocator.dupe(u8, "tool_background"),
             .call_id = try testing.allocator.dupe(u8, "c-bg"),
         } }));
         try harness.log.waitFor(.job_started, 1);
@@ -29398,7 +29398,7 @@ test "tool.stop and tool.background work generically for running tools and respe
             if (ev != .tool_started) continue;
             if (std.mem.eql(u8, ev.tool_started.call_id, "c-never")) {
                 try testing.expectEqual(@as(usize, 1), ev.tool_started.actions.len);
-                try testing.expectEqualStrings("tool.stop", ev.tool_started.actions[0].name);
+                try testing.expectEqualStrings("tool_stop", ev.tool_started.actions[0].name);
                 saw_never_start = true;
             }
         }
@@ -29406,12 +29406,12 @@ test "tool.stop and tool.background work generically for running tools and respe
 
         try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .action_run = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
-            .name = try testing.allocator.dupe(u8, "tool.background"),
+            .name = try testing.allocator.dupe(u8, "tool_background"),
             .call_id = try testing.allocator.dupe(u8, "c-never"),
         } }));
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .action_run = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
-            .name = try testing.allocator.dupe(u8, "tool.stop"),
+            .name = try testing.allocator.dupe(u8, "tool_stop"),
             .call_id = try testing.allocator.dupe(u8, "c-never"),
         } }));
 
@@ -32655,169 +32655,6 @@ test "prompt_send.audio rejects whitespace-only transcripts and joins text prefi
         try testing.expectEqualStrings("Context:\ncheck tests", core.root.history.items(.message)[0].user.text);
         try testing.expectEqual(protocol.PromptMedium.voice, core.root.history.items(.message)[0].user.medium);
     }
-}
-
-test "ui-scoped extension transcribe action overrides core transcribe only for matching UI" {
-    const FakeProvider = @import("../providers/fake.zig").Fake;
-    const io = testing.io;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const CustomCaller = struct {
-        const Self = @This();
-        ui_scope: []const []const u8,
-        calls: std.atomic.Value(u32) = .init(0),
-
-        fn list(ctx: *anyopaque, a: std.mem.Allocator) std.mem.Allocator.Error![]const actions.Scoped {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            return a.dupe(actions.Scoped, &.{.{
-                .available = .{
-                    .name = "transcribe",
-                    .label = "Custom Transcribe",
-                    .source = .extension,
-                    .hidden = true,
-                },
-                .ui = self.ui_scope,
-            }});
-        }
-
-        fn lookup(_: *anyopaque, name: []const u8) ?i32 {
-            return if (std.mem.eql(u8, name, "transcribe")) 7 else null;
-        }
-
-        fn call(
-            ctx: *anyopaque,
-            _: i32,
-            _: []const u8,
-            _: ?u32,
-            _: []const u8,
-            done: actions.Caller.Done,
-        ) error{OutOfMemory}!void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            _ = self.calls.fetchAdd(1, .acq_rel);
-            done.call(.{ .ok = "{\"text\":\"from-lua\",\"model\":\"lua/custom\"}" });
-        }
-
-        fn stop(_: *anyopaque) void {}
-    };
-
-    var fake: FakeProvider = .{ .io = io, .transcript = "from-core" };
-    const entries = [_]models.Entry{
-        .{ .name = "chat", .id = "chat", .provider = "fake", .max_output = 1024 },
-        .{
-            .name = "stt",
-            .id = "stt",
-            .provider = "fake",
-            .shape = .openai_transcriptions,
-            .max_output = 0,
-        },
-    };
-    var builder: Registry.Builder = try .init(arena);
-    const reg = builder.registry();
-
-    var tui_only: CustomCaller = .{ .ui_scope = &.{"tui"} };
-    const core = try Core.init(testing.allocator, io, .{
-        .environ = .empty,
-        .providers = &.{.{ .name = "fake", .provider = fake.asProvider() }},
-        .base_prompt = "sys",
-        .registry = &reg,
-        .models = &entries,
-        .model = 0,
-        .caller = .{
-            .ctx = &tui_only,
-            .call = CustomCaller.call,
-            .stop = CustomCaller.stop,
-            .list = CustomCaller.list,
-            .lookup = CustomCaller.lookup,
-        },
-        .cwd = ".",
-    });
-    defer core.deinit();
-    try core.start();
-
-    var tui_log: EventLog = .{ .io = io };
-    defer tui_log.deinit();
-    const tui_link = try core.connect(tui_log.deliveries(), null);
-    defer tui_link.close();
-    try testing.expect(tui_link.requests().send(.{
-        .id = 1,
-        .method = .{ .attach = .{ .version = protocol.version, .name = try testing.allocator.dupe(u8, "tui") } },
-    }));
-    try tui_log.waitFor(.response, 1);
-    try testing.expect(tui_link.requests().send(.{
-        .id = 2,
-        .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
-    }));
-    try tui_log.waitFor(.response, 2);
-    try testing.expect(tui_link.requests().send(.{
-        .id = 3,
-        .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
-    }));
-    try tui_log.waitFor(.replay_ended, 1);
-
-    var web_log: EventLog = .{ .io = io };
-    defer web_log.deinit();
-    const web_link = try core.connect(web_log.deliveries(), null);
-    defer web_link.close();
-    try testing.expect(web_link.requests().send(.{
-        .id = 1,
-        .method = .{ .attach = .{ .version = protocol.version, .name = try testing.allocator.dupe(u8, "web") } },
-    }));
-    try web_log.waitFor(.response, 1);
-    try testing.expect(web_link.requests().send(.{
-        .id = 2,
-        .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
-    }));
-    try web_log.waitFor(.response, 2);
-    try testing.expect(web_link.requests().send(.{
-        .id = 3,
-        .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
-    }));
-    try web_log.waitFor(.replay_ended, 1);
-
-    var tui_count: usize = 0;
-    for (lastOf(&tui_log, .actions).?) |a| {
-        if (std.mem.eql(u8, a.name, "transcribe")) {
-            tui_count += 1;
-            try testing.expectEqual(actions.Available.Source.extension, a.source);
-        }
-    }
-    try testing.expectEqual(@as(usize, 1), tui_count);
-
-    var web_count: usize = 0;
-    for (lastOf(&web_log, .actions).?) |a| {
-        if (std.mem.eql(u8, a.name, "transcribe")) {
-            web_count += 1;
-            try testing.expectEqual(actions.Available.Source.core, a.source);
-        }
-    }
-    try testing.expectEqual(@as(usize, 1), web_count);
-
-    try testing.expect(tui_link.requests().send(.{
-        .id = 4,
-        .method = .{ .action_run = .{
-            .agent = try testing.allocator.dupe(u8, core.id),
-            .name = try testing.allocator.dupe(u8, "transcribe"),
-            .args = .{ .text = try testing.allocator.dupe(u8, "{\"data\":\"UklGRg==\",\"media_type\":\"audio/wav\"}") },
-        } },
-    }));
-    try tui_log.waitFor(.response, 4);
-    const tui_res = lastOf(&tui_log, .response).?.outcome.result.action_run.text;
-    try testing.expect(std.mem.find(u8, tui_res, "from-lua") != null);
-    try testing.expectEqual(@as(u32, 1), tui_only.calls.load(.acquire));
-
-    try testing.expect(web_link.requests().send(.{
-        .id = 4,
-        .method = .{ .action_run = .{
-            .agent = try testing.allocator.dupe(u8, core.id),
-            .name = try testing.allocator.dupe(u8, "transcribe"),
-            .args = .{ .text = try testing.allocator.dupe(u8, "{\"data\":\"UklGRg==\",\"media_type\":\"audio/wav\"}") },
-        } },
-    }));
-    try web_log.waitFor(.response, 4);
-    const web_res = lastOf(&web_log, .response).?.outcome.result.action_run.text;
-    try testing.expect(std.mem.find(u8, web_res, "from-core") != null);
 }
 
 test "transcribe worker limit returns busy on saturation and voice prompts wrap only for model" {

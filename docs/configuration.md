@@ -258,7 +258,7 @@ Jig refreshes MCP tool catalogs without restarting the core in four ways:
 
 - Servers that emit `notifications/tools/list_changed` on stdio or an active HTTP response stream trigger a background refresh for that server.
 - An in-place reload refreshes all configured MCP servers in the background.
-- The built-in `mcp.refresh` action refreshes all configured servers or one selected server and reconnects failed servers.
+- The built-in `mcp_refresh` action refreshes all configured servers or one selected server and reconnects failed servers.
 - Lua scripts in the `lua` tool can call `jig.catalog.refresh(prefix?)` to refresh MCP servers and update `jig.catalog` and `jig.tools` within the same script.
 
 By default, the `lua` tool lists each MCP namespace and its tool count. Set `collapse = false` on an HTTP or stdio server to include each callable tool's Lua signature. This setting leaves visibility unchanged.

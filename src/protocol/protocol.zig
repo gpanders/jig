@@ -1098,7 +1098,7 @@ pub const Message = union(enum) {
         call_id: []const u8,
         /// Start time in Unix milliseconds.
         started_ms: i64,
-        /// Foreground calls offer `tool.stop` and, when supported, `tool.background`.
+        /// Foreground calls offer `tool_stop` and, when supported, `tool_background`.
         actions: []const Action,
     },
     /// Text that a running call printed, which follows the text of the
@@ -1454,7 +1454,7 @@ pub const Request = struct {
         agent_update: AgentUpdate,
         /// Runs a named core, call, or extension action with optional
         /// arguments for the agent with this id. A call action, such as
-        /// `tool.stop`, runs on the running call `call_id` and fails
+        /// `tool_stop`, runs on the running call `call_id` and fails
         /// without it. `tool_started` lists the actions of a call. When
         /// `surface` is set, the core verifies `name` is in that surface's
         /// `actions` allowlist.

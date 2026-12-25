@@ -4,7 +4,7 @@
 //! state: `interrupt` during a run, `compact` while idle, `stop` while an
 //! agent or a descendant runs or has jobs, `recall` while the user's prompts
 //! are queued, and `send_now` while prompts are queued during a run. A running
-//! call offers `tool.stop` and, when supported, `tool.background`.
+//! call offers `tool_stop` and, when supported, `tool_background`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -78,7 +78,7 @@ pub const OptionsResult = struct {
 
 /// An action of the core that can run now.
 pub const Available = struct {
-    /// Action name (e.g. `interrupt` or `tool.background`).
+    /// Action name (e.g. `interrupt` or `tool_background`).
     name: []const u8,
     /// Human-readable label (e.g. `Run in background`).
     label: []const u8,
@@ -279,7 +279,7 @@ pub const compact: Available = .{
     .description = "Summarize earlier conversation",
     .params = &compact_params,
 };
-/// Parameters for the built-in `mcp.refresh` action.
+/// Parameters for the built-in `mcp_refresh` action.
 pub const mcp_refresh_params = [_]Param{.{
     .name = "server",
     .label = "MCP server",
@@ -291,20 +291,20 @@ pub const mcp_refresh_params = [_]Param{.{
 }};
 /// Refreshes tool catalogs and reconnects failed MCP servers.
 pub const mcp_refresh: Available = .{
-    .name = "mcp.refresh",
+    .name = "mcp_refresh",
     .label = "Refresh MCP",
     .description = "Refresh tools and reconnect MCP servers",
     .params = &mcp_refresh_params,
 };
 /// Stops a running foreground tool call without aborting the turn.
 pub const tool_stop: Available = .{
-    .name = "tool.stop",
+    .name = "tool_stop",
     .label = "Stop",
     .description = "Stop the running tool call",
 };
 /// Moves a running foreground tool call to a background job.
 pub const tool_background: Available = .{
-    .name = "tool.background",
+    .name = "tool_background",
     .label = "Run in background",
     .description = "Move running tool to background",
 };
@@ -322,7 +322,7 @@ pub const CompactArgs = struct {
     instructions: []const u8 = "",
 };
 
-/// Arguments for the built-in `mcp.refresh` action.
+/// Arguments for the built-in `mcp_refresh` action.
 pub const McpRefreshArgs = struct {
     /// Optional MCP server name to refresh. Omit to refresh all servers.
     server: ?[]const u8 = null,
@@ -356,8 +356,8 @@ pub const TranscribeResult = struct {
 pub const CoreArgs = union(enum) {
     /// Arguments for `compact`.
     compact: CompactArgs,
-    /// Arguments for `mcp.refresh`.
-    @"mcp.refresh": McpRefreshArgs,
+    /// Arguments for `mcp_refresh`.
+    mcp_refresh: McpRefreshArgs,
     /// Arguments for `transcribe`.
     transcribe: TranscribeArgs,
 };
@@ -366,8 +366,8 @@ pub const CoreArgs = union(enum) {
 pub const CoreResult = union(enum) {
     /// `compact` returns null.
     compact,
-    /// `mcp.refresh` returns null.
-    @"mcp.refresh",
+    /// `mcp_refresh` returns null.
+    mcp_refresh,
     /// `transcribe` returns transcribed text and resolved model name.
     transcribe: TranscribeResult,
 };

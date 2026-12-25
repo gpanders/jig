@@ -207,7 +207,7 @@ pub const Call = struct {
     /// Whether a UI shows nothing of the call.
     hidden: bool = false,
     abort: *Latch,
-    /// Set when this call is stopped individually via `tool.stop` (in addition to `abort`).
+    /// Set when this call is stopped individually via `tool_stop` (in addition to `abort`).
     stopped: ?*const Latch = null,
     /// Shared restart yield signal propagated down tool call chains so leaf wait
     /// primitives can unwind cleanly at safe points on graceful restart.

@@ -255,20 +255,20 @@ before(async () => {
       "  renderresult = function()",
       '    if not jig.store.get("input_render_result") then return nil end',
       '    return "Input card", { { bundle = {',
-      '      ["application/vnd.jig.input+json"] = { action = "surface_echo", placeholder = "Transcript ask...", label = "Go", args = { source = "transcript" } },',
+      '      ["application/vnd.jig.input+json"] = { action = "surface.echo", placeholder = "Transcript ask...", label = "Go", args = { source = "transcript" } },',
       "    } } }",
       "  end,",
       "}",
       "local secret_called = false",
       "jig.action {",
-      '  name = "surface_echo",',
+      '  name = "surface.echo",',
       '  label = "Surface echo",',
       "  execute = function(ctx, args)",
       "    return { ok = true, echoed = args, agent = ctx.agent and ctx.agent.id or nil }",
       "  end,",
       "}",
       "jig.action {",
-      '  name = "surface_secret",',
+      '  name = "surface.secret",',
       '  label = "Surface secret",',
       "  execute = function()",
       "    secret_called = true",
@@ -276,14 +276,14 @@ before(async () => {
       "  end,",
       "}",
       "jig.action {",
-      '  name = "surface_secret_check",',
+      '  name = "surface.secret_check",',
       '  label = "Surface secret check",',
       "  execute = function()",
       "    return { secret_called = secret_called }",
       "  end,",
       "}",
       "jig.action {",
-      '  name = "surface_fail",',
+      '  name = "surface.fail",',
       '  label = "Surface fail",',
       "  execute = function()",
       '    error("input rejected")',
@@ -1029,22 +1029,22 @@ test("live HTML surface updates JSON data without iframe reload and enforces all
     '    document.getElementById("data").textContent = JSON.stringify(d);',
     "  });",
     '  document.getElementById("btn-echo").addEventListener("click", async () => {',
-    '    try { const res = await window.jig.action("surface_echo", { n: 7 }); document.getElementById("echo").textContent = JSON.stringify(res); }',
+    '    try { const res = await window.jig.action("surface.echo", { n: 7 }); document.getElementById("echo").textContent = JSON.stringify(res); }',
     '    catch (e) { document.getElementById("echo").textContent = "ERR:" + e.message; }',
     "  });",
     '  document.getElementById("btn-secret").addEventListener("click", async () => {',
-    '    try { const res = await window.jig.action("surface_secret", {}); document.getElementById("secret").textContent = JSON.stringify(res); }',
+    '    try { const res = await window.jig.action("surface.secret", {}); document.getElementById("secret").textContent = JSON.stringify(res); }',
     '    catch (e) { document.getElementById("secret").textContent = "ERR:" + e.message; }',
     "  });",
     '  document.getElementById("btn-check").addEventListener("click", async () => {',
-    '    try { const res = await window.jig.action("surface_secret_check"); document.getElementById("check").textContent = JSON.stringify(res); }',
+    '    try { const res = await window.jig.action("surface.secret_check"); document.getElementById("check").textContent = JSON.stringify(res); }',
     '    catch (e) { document.getElementById("check").textContent = "ERR:" + e.message; }',
     "  });",
     "</script>",
   ].join("");
 
   const luaSurface = (dataLua) =>
-    `lua jig.ui.surfaces.set("live-dash", { title = "Live Dash", body = { { bundle = { ["text/html"] = ${JSON.stringify(html)}, ["text/markdown"] = "# Live Dash", ["application/vnd.jig.segments+json"] = { text = "Live Dash", runs = jig.json.array() }, ["text/plain"] = "Live Dash" } } }, data = ${dataLua}, actions = { "surface_echo", "surface_secret_check" } }, { persist = true, open = true })`;
+    `lua jig.ui.surfaces.set("live-dash", { title = "Live Dash", body = { { bundle = { ["text/html"] = ${JSON.stringify(html)}, ["text/markdown"] = "# Live Dash", ["application/vnd.jig.segments+json"] = { text = "Live Dash", runs = jig.json.array() }, ["text/plain"] = "Live Dash" } } }, data = ${dataLua}, actions = { "surface.echo", "surface.secret_check" } }, { persist = true, open = true })`;
 
   await evaluate(`send(0, ${JSON.stringify(luaSurface('{ step = 1, label = "init" }'))})`);
   await until(`document.querySelector(".surface-view iframe.artifact-frame")`);
@@ -1114,7 +1114,7 @@ test("live HTML surface updates JSON data without iframe reload and enforces all
 test("clicking a Part.actions button in a foldable summary runs action_run without toggling details", { skip }, async () => {
   await load();
   await evaluate(`send(0, ${JSON.stringify(
-    'lua jig.ui.surfaces.set("act-part", { title = "Part Actions", body = { { title = "Foldable Item", fold = "collapsed", id = "item", actions = { { name = "surface_echo", label = "Ping", args = { n = 11 } } }, bundle = { ["text/plain"] = "secret-inside" } } } }, { open = true })',
+    'lua jig.ui.surfaces.set("act-part", { title = "Part Actions", body = { { title = "Foldable Item", fold = "collapsed", id = "item", actions = { { name = "surface.echo", label = "Ping", args = { n = 11 } } }, bundle = { ["text/plain"] = "secret-inside" } } } }, { open = true })',
   )})`);
   await until(`document.querySelector(".surface-view details summary button.part-action")`);
 
@@ -1129,7 +1129,7 @@ test("clicking a Part.actions button in a foldable summary runs action_run witho
   })()`);
   assert.equal(before.open, false);
   assert.equal(before.label, "Ping");
-  assert.equal(before.title, "Ping (surface_echo)");
+  assert.equal(before.title, "Ping (surface.echo)");
 
   // Intercept action_run request and verify button click dispatches it without opening <details>.
   await evaluate(`(() => {
@@ -1153,7 +1153,7 @@ test("clicking a Part.actions button in a foldable summary runs action_run witho
     call: window.__partActionCalls[0],
   })`);
   assert.equal(afterClick.open, false);
-  assert.equal(afterClick.call.name, "surface_echo");
+  assert.equal(afterClick.call.name, "surface.echo");
   assert.deepEqual(afterClick.call.args, { n: 11 });
   assert.equal(afterClick.call.surface, undefined);
 
@@ -1165,7 +1165,7 @@ test("clicking a Part.actions button in a foldable summary runs action_run witho
 test("typing in an application/vnd.jig.input+json part and pressing Enter dispatches merged action_run and clears on success", { skip }, async () => {
   await load();
   await evaluate(`send(0, ${JSON.stringify(
-    'lua jig.ui.surfaces.set("input-part", { title = "Ask Surface", body = { { bundle = { ["application/vnd.jig.input+json"] = { action = "surface_echo", placeholder = "Ask something...", label = "Ask", field = "question", args = { surface_id = "input-part", question = "base" } }, ["text/plain"] = "fallback" } }, { bundle = { ["application/vnd.jig.input+json"] = { action = "surface_fail", placeholder = "Fails...", label = "Fail" } } } } }, { open = true })',
+    'lua jig.ui.surfaces.set("input-part", { title = "Ask Surface", body = { { bundle = { ["application/vnd.jig.input+json"] = { action = "surface.echo", placeholder = "Ask something...", label = "Ask", field = "question", args = { surface_id = "input-part", question = "base" } }, ["text/plain"] = "fallback" } }, { bundle = { ["application/vnd.jig.input+json"] = { action = "surface.fail", placeholder = "Fails...", label = "Fail" } } } } }, { open = true })',
   )})`);
   await until(`document.querySelectorAll(".surface-view form.part-input-bar").length === 2`);
 
@@ -1181,7 +1181,7 @@ test("typing in an application/vnd.jig.input+json part and pressing Enter dispat
   })()`);
   assert.equal(initial.placeholder, "Ask something...");
   assert.equal(initial.label, "Ask");
-  assert.equal(initial.title, "Ask (surface_echo)");
+  assert.equal(initial.title, "Ask (surface.echo)");
 
   await evaluate(`(() => {
     window.__inputActionCalls = [];
@@ -1219,7 +1219,7 @@ test("typing in an application/vnd.jig.input+json part and pressing Enter dispat
 
   await until(`window.__inputActionCalls.length === 1 && document.querySelector(".surface-view form.part-input-bar input").value === ""`);
   const firstCall = await evaluate(`window.__inputActionCalls[0]`);
-  assert.equal(firstCall.name, "surface_echo");
+  assert.equal(firstCall.name, "surface.echo");
   assert.deepEqual(firstCall.args, { surface_id: "input-part", question: "How does this work?" });
 
   // When the action fails, the typed text stays intact.
@@ -1237,7 +1237,7 @@ test("typing in an application/vnd.jig.input+json part and pressing Enter dispat
 
   // Surface owned by a child agent routes PartInput action_run to that child agent.
   await evaluate(`send(0, ${JSON.stringify(
-    'lua jig.tools.agent.spawn({ title = "child", prompt = \'lua jig.ui.surfaces.set("child-input", { title = "Child Ask", body = { { bundle = { ["application/vnd.jig.input+json"] = { action = "surface_echo", placeholder = "Child prompt...", label = "ChildAsk" } } } } }, { open = true })\', background = false })',
+    'lua jig.tools.agent.spawn({ title = "child", prompt = \'lua jig.ui.surfaces.set("child-input", { title = "Child Ask", body = { { bundle = { ["application/vnd.jig.input+json"] = { action = "surface.echo", placeholder = "Child prompt...", label = "ChildAsk" } } } } }, { open = true })\', background = false })',
   )})`);
   await until(`document.querySelector('.surface-view input[placeholder="Child prompt..."]') !== null`);
   await evaluate(`(() => {
@@ -1250,7 +1250,7 @@ test("typing in an application/vnd.jig.input+json part and pressing Enter dispat
   await until(`window.__inputActionCalls.length === 3`);
   const childCall = await evaluate(`window.__inputActionCalls[2]`);
   assert.match(childCall.agent, /\/1$/);
-  assert.equal(childCall.name, "surface_echo");
+  assert.equal(childCall.name, "surface.echo");
   assert.deepEqual(childCall.args, { text: "from child surface" });
 
   // PartInput inside a transcript tool result (Body.svelte) renders and dispatches action_run.
@@ -1272,7 +1272,7 @@ test("typing in an application/vnd.jig.input+json part and pressing Enter dispat
   })()`);
   await until(`window.__inputActionCalls.length === 4`);
   const transcriptCall = await evaluate(`window.__inputActionCalls[3]`);
-  assert.equal(transcriptCall.name, "surface_echo");
+  assert.equal(transcriptCall.name, "surface.echo");
   assert.deepEqual(transcriptCall.args, { source: "transcript", text: "in transcript" });
   await evaluate(`send(0, 'lua jig.store.set("input_render_result", nil)')`);
 });

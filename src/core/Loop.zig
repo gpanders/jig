@@ -3084,12 +3084,12 @@ fn refreshCustomActions(self: *Loop) bool {
 }
 
 /// Contextual core actions that `agent` can run now: `recall`, `send_now`,
-/// `interrupt`, `compact`, `mcp.refresh`, `transcribe`, and `stop`.
+/// `interrupt`, `compact`, `mcp_refresh`, `transcribe`, and `stop`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
     assert(buffer.len >= 7);
     var count: usize = 0;
     const has_mcp_refresh = if (self.core.currentRegistry().dynamic) |dyn| dyn.refresh != null else false;
-    const has_transcribe = self.core.hasTranscriptionModel() and !self.hasGlobalCustomAction(actions.transcribe.name);
+    const has_transcribe = self.core.hasTranscriptionModel();
     if (self.selectionOf(agent).isNone()) {
         if (self.functions > 0) {
             buffer[count] = actions.interrupt;
@@ -3139,24 +3139,6 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         count += 1;
     }
     return buffer[0..count];
-}
-
-fn hasGlobalCustomAction(self: *const Loop, name: []const u8) bool {
-    for (self.custom_actions) |entry| {
-        if (std.mem.eql(u8, entry.available.name, name) and entry.ui.len == 0) return true;
-    }
-    return false;
-}
-
-fn hasCustomActionFor(self: *const Loop, name: []const u8, from: ActionCaller) bool {
-    for (self.custom_actions) |entry| {
-        if (!std.mem.eql(u8, entry.available.name, name)) continue;
-        return switch (from) {
-            .core => true,
-            .client => |client| entry.allows(client.ui_name),
-        };
-    }
-    return false;
 }
 
 fn publish(self: *Loop) void {
@@ -3441,7 +3423,7 @@ fn runNamedAction(
     if (std.mem.eql(u8, name, actions.mcp_refresh.name)) {
         return self.startMcpRefresh(args_json, reply);
     }
-    if (std.mem.eql(u8, name, actions.transcribe.name) and !self.hasCustomActionFor(actions.transcribe.name, from)) {
+    if (std.mem.eql(u8, name, actions.transcribe.name)) {
         return self.startTranscribeAction(args_json, reply);
     }
     if (self.runAction(agent, from, name, call_id, args_json)) return .ran;

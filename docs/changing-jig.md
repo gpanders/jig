@@ -30,7 +30,7 @@ Run `jig docs <topic>` to search the installed documentation for an option or fu
 If `init.lua` raises an error on restart, Jig displays a notice with the file name and line number:
 
 ```text
-init.lua:7: jig.action: name cannot be empty
+init.lua:7: jig.action: name must be namespace.name, got 'status'
 ```
 
 Statements executed before the error can still take effect. Fix the error and restart again. If a broken `init.lua` prevents Jig from starting, start without it:

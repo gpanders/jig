@@ -10079,7 +10079,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     choices[0] = .{ .name = try dupe("fake/a"), .levels = levels };
     tui.session.?.models = choices;
     try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("fake/a"), .level = .medium } });
-    try startCall(&harness, "c1", "bash", "sleep 10", &.{"tool.background"});
+    try startCall(&harness, "c1", "bash", "sleep 10", &.{"tool_background"});
     try harness.apply(.{ .actions = try actions.copyList(gpa, &.{
         actions.compact,
         .{ .name = "git.status", .label = "Git status", .description = "Show changed files" },
@@ -10097,7 +10097,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
             try testing.expect(std.ascii.orderIgnoreCase(palette_opts[i - 1].label, item.label) != .gt);
         }
         if (std.mem.eql(u8, item.label, "Compact")) saw_compact = true;
-        if (std.mem.eql(u8, item.label, "tool.background \u{b7} bash sleep 10")) saw_bg = true;
+        if (std.mem.eql(u8, item.label, "tool_background \u{b7} bash sleep 10")) saw_bg = true;
         if (std.mem.eql(u8, item.label, "Hidden action")) saw_hidden = true;
     }
     try testing.expect(saw_compact);
@@ -10697,8 +10697,8 @@ test "action hints show inline on running tools, queued prompts, and background 
         .summary = try .init(testing.allocator, &.{.{ .text = "sleep 10" }}),
     } });
     const tool_actions = try testing.allocator.alloc(protocol.Action, 2);
-    tool_actions[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
-    tool_actions[1] = .{ .name = try dupe("tool.background"), .label = try dupe("Run in background") };
+    tool_actions[0] = .{ .name = try dupe("tool_stop"), .label = try dupe("Stop") };
+    tool_actions[1] = .{ .name = try dupe("tool_background"), .label = try dupe("Run in background") };
     try harness.apply(.{ .tool_started = .{
         .call_id = try dupe("c1"),
         .started_ms = 1000,
@@ -10709,9 +10709,9 @@ test "action hints show inline on running tools, queued prompts, and background 
     try testing.expectEqual(@as(usize, 0), harness.tui.screen.key_hints.len);
     const both_hints = harness.tui.pane.feed.transcript.items.items[0].tool.action_hints;
     try testing.expectEqual(@as(usize, 2), both_hints.len);
-    try testing.expectEqualStrings("tool.stop", both_hints[0].name);
+    try testing.expectEqualStrings("tool_stop", both_hints[0].name);
     try testing.expectEqualStrings("alt+x", both_hints[0].key);
-    try testing.expectEqualStrings("tool.background", both_hints[1].name);
+    try testing.expectEqualStrings("tool_background", both_hints[1].name);
     try testing.expectEqualStrings("alt+b", both_hints[1].key);
 
     try harness.apply(.{ .tool_call = .{
@@ -10720,7 +10720,7 @@ test "action hints show inline on running tools, queued prompts, and background 
         .summary = try .init(testing.allocator, &.{.{ .text = "slow.txt" }}),
     } });
     const second_actions = try testing.allocator.alloc(protocol.Action, 1);
-    second_actions[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
+    second_actions[0] = .{ .name = try dupe("tool_stop"), .label = try dupe("Stop") };
     try harness.apply(.{ .tool_started = .{
         .call_id = try dupe("c2"),
         .started_ms = 1100,
@@ -12509,7 +12509,7 @@ test "a replay updates running tools' action hints only on replay_ended" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
-    try harness.allow(&.{ "tool.stop", "interrupt" });
+    try harness.allow(&.{ "tool_stop", "interrupt" });
 
     try harness.apply(.{ .replay_started = .{} });
     try harness.apply(.{ .tool_call = .{
@@ -12518,7 +12518,7 @@ test "a replay updates running tools' action hints only on replay_ended" {
         .summary = try .init(testing.allocator, &.{.{ .text = "sleep 10" }}),
     } });
     const tool_actions = try testing.allocator.alloc(protocol.Action, 1);
-    tool_actions[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
+    tool_actions[0] = .{ .name = try dupe("tool_stop"), .label = try dupe("Stop") };
     try harness.apply(.{ .tool_started = .{
         .call_id = try dupe("c1"),
         .started_ms = 1000,
@@ -12529,7 +12529,7 @@ test "a replay updates running tools' action hints only on replay_ended" {
 
     try harness.apply(.{ .replay_ended = .{} });
     try testing.expectEqual(1, tool.action_hints.len);
-    try testing.expectEqualStrings("tool.stop", tool.action_hints[0].name);
+    try testing.expectEqualStrings("tool_stop", tool.action_hints[0].name);
 }
 
 test "messages_dropped mid-replay clears replaying and restores chrome updates" {
@@ -12549,7 +12549,7 @@ test "two running calls that offer the same action show it without a key" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
-    try harness.allow(&.{ "tool.stop", "interrupt" });
+    try harness.allow(&.{ "tool_stop", "interrupt" });
 
     try harness.apply(.{ .tool_call = .{
         .id = try dupe("c1"),
@@ -12563,11 +12563,11 @@ test "two running calls that offer the same action show it without a key" {
     } });
 
     const a2 = try testing.allocator.alloc(protocol.Action, 1);
-    a2[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
+    a2[0] = .{ .name = try dupe("tool_stop"), .label = try dupe("Stop") };
     try harness.apply(.{ .tool_started = .{ .call_id = try dupe("c2"), .started_ms = 1000, .actions = a2 } });
 
     const a1 = try testing.allocator.alloc(protocol.Action, 1);
-    a1[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
+    a1[0] = .{ .name = try dupe("tool_stop"), .label = try dupe("Stop") };
     try harness.apply(.{ .tool_started = .{ .call_id = try dupe("c1"), .started_ms = 1100, .actions = a1 } });
 
     const c1 = harness.tui.pane.feed.transcript.items.items[0].tool;
@@ -14511,10 +14511,10 @@ test "a call action key acts on the only running call that offers it" {
     try testing.expect(try harness.tui.handle(stop_key));
     try testing.expectEqual(@as(usize, 0), harness.sent.count(.action_run));
 
-    try startCall(&harness, "c1", "bash", "sleep 10", &.{ "tool.stop", "tool.background" });
+    try startCall(&harness, "c1", "bash", "sleep 10", &.{ "tool_stop", "tool_background" });
     try testing.expect(try harness.tui.handle(background_key));
     const sent = lastMethod(&harness).action_run;
-    try testing.expectEqualStrings("tool.background", sent.name);
+    try testing.expectEqualStrings("tool_background", sent.name);
     try testing.expectEqualStrings("c1", sent.call_id);
     try harness.respond(.ok);
     try testing.expectEqualStrings("one Xtwo", harness.tui.pane.editor.slice());
@@ -14528,17 +14528,17 @@ test "a call action key that several running calls offer opens a picker of those
     const stop_key: Event = .{ .key_press = .{ .codepoint = 'x', .mods = .{ .alt = true } } };
     const background_key: Event = .{ .key_press = .{ .codepoint = 'b', .mods = .{ .alt = true } } };
 
-    try startCall(&harness, "c1", "bash", "sleep 10", &.{ "tool.stop", "tool.background" });
-    try startCall(&harness, "c2", "read", "slow.txt", &.{"tool.stop"});
+    try startCall(&harness, "c1", "bash", "sleep 10", &.{ "tool_stop", "tool_background" });
+    try startCall(&harness, "c2", "read", "slow.txt", &.{"tool_stop"});
 
     try testing.expect(try tui.handle(stop_key));
     try testing.expectEqual(@as(usize, 0), harness.sent.count(.action_run));
     try testing.expectEqual(dialog_view.Source.command_palette, tui.dialogs.focused().?.source);
     const picked = tui.dialogs.top().?.dialog.questions[0].options;
     try testing.expectEqual(@as(usize, 3), picked.len);
-    try testing.expectEqualStrings("tool.stop \u{b7} bash sleep 10", picked[0].label);
-    try testing.expectEqualStrings("tool.stop \u{b7} read slow.txt", picked[1].label);
-    try testing.expectEqualStrings("tool.stop \u{b7} all calls", picked[2].label);
+    try testing.expectEqualStrings("tool_stop \u{b7} bash sleep 10", picked[0].label);
+    try testing.expectEqualStrings("tool_stop \u{b7} read slow.txt", picked[1].label);
+    try testing.expectEqualStrings("tool_stop \u{b7} all calls", picked[2].label);
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.enter);
     try testing.expectEqualStrings("c2", lastMethod(&harness).action_run.call_id);
@@ -14555,7 +14555,7 @@ test "a call action key that several running calls offer opens a picker of those
 
     try testing.expect(try tui.handle(background_key));
     try testing.expectEqual(@as(usize, 4), harness.sent.count(.action_run));
-    try testing.expectEqualStrings("tool.background", lastMethod(&harness).action_run.name);
+    try testing.expectEqualStrings("tool_background", lastMethod(&harness).action_run.name);
 }
 
 /// Shows a reply of two paragraphs and selects both.
@@ -15833,12 +15833,12 @@ test "tool action icon hover clears when the pointer moves away" {
     } });
     const actions_slice = try testing.allocator.alloc(protocol.Available, 2);
     actions_slice[0] = .{
-        .name = try dupe("tool.stop"),
+        .name = try dupe("tool_stop"),
         .label = try dupe("Stop"),
         .description = try dupe("Stop"),
     };
     actions_slice[1] = .{
-        .name = try dupe("tool.background"),
+        .name = try dupe("tool_background"),
         .label = try dupe("Background"),
         .description = try dupe("Background"),
     };
@@ -15848,8 +15848,8 @@ test "tool action icon hover clears when the pointer moves away" {
         .actions = actions_slice,
     } });
     try tui.pane.feed.transcript.setActionHints(tui.pane.feed.transcript.items.items[0].tool, &.{
-        .{ .name = "tool.stop", .label = "Stop", .key = "alt+x" },
-        .{ .name = "tool.background", .label = "Background", .key = "alt+b" },
+        .{ .name = "tool_stop", .label = "Stop", .key = "alt+x" },
+        .{ .name = "tool_background", .label = "Background", .key = "alt+b" },
     });
     try harness.showTools();
     try tui.draw(screen.win);

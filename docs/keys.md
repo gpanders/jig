@@ -127,11 +127,11 @@ table.insert(event.options.keys, {
 ```
 
 See [Compaction](configuration.md#compaction).
-- `mcp.refresh` (unbound): available when MCP servers are configured. Refreshes tool catalogs and reconnects failed servers without restarting the core. Accepts `{ server = "<name>" }` to target one server, or omits `server` to refresh all configured servers.
+- `mcp_refresh` (unbound): available when MCP servers are configured. Refreshes tool catalogs and reconnects failed servers without restarting the core. Accepts `{ server = "<name>" }` to target one server, or omits `server` to refresh all configured servers.
 
 ### Tool actions
 
-Every running foreground tool call exposes `tool.stop` (`alt+x`). Running calls whose tool allows background execution (`background` is not `false`) also expose `tool.background` (`alt+b`).
+Every running foreground tool call exposes `tool_stop` (`alt+x`). Running calls whose tool allows background execution (`background` is not `false`) also expose `tool_background` (`alt+b`).
 
 A key for a tool action acts on the one running call that offers the action. When several running calls offer it, the key opens a picker with an entry for each call and one entry for all of them. The command palette lists the actions of each running call. Each running call also shows its actions as buttons, with the key when only that call offers the action.
 
@@ -156,7 +156,7 @@ jig.on("ui_attach", function(_, event)
 end)
 ```
 
-- `name` must be non-empty, cannot have empty `.` segments, and cannot reuse reserved built-in core action names (`interrupt`, `stop`, `recall`, `send_now`, `compact`, `mcp.refresh`). Extensions may register `"transcribe"` to override the built-in transcription action (globally or for specific UIs via `ui`).
+- `name` must be `namespace.name`. Each part starts with a lowercase letter and contains only lowercase letters, digits, and underscores. The namespace `jig` is reserved. The names of built-in actions have no namespace.
 - `label` is shown in the command palette. `label` is optional when `hidden` is `true`. `description` is optional.
 - `hidden` is optional (`false` by default). Set `hidden = true` to omit the action from direct user pickers such as command palettes while still exposing it to UIs, `ctx.actions`, and allowlisted surfaces.
 - `ui` is optional: a UI name (such as `"tui"`) or a list of UI names. When set, only attached UIs whose name matches receive or run the action. Omit `ui` to expose the action to every UI.
@@ -172,17 +172,17 @@ end)
 
 `ctx.actions` is a read-only nested table of core and extension actions available to `ctx`'s agent. Each leaf entry contains `name`, `label`, `description` (when set), and `trigger()`.
 
-`ctx.calls` is a read-only list of the agent's running calls, in the order they started. Each call contains `id`, `name` (the tool's name), and `actions`, a nested table of the call's actions with the same entries as `ctx.actions`.
+`ctx.calls` is a read-only list of the agent's running calls, in the order they started. Each call contains `id`, `name` (the tool's name), and `actions`, a table of the call's actions by name with the same entries as `ctx.actions`.
 
 A context without an agent has no `ctx.actions` and no `ctx.calls`.
 
 ```lua
 jig.action {
-  name = "background_all",
+  name = "demo.background_all",
   label = "Run all calls in background",
   execute = function(ctx)
     for _, call in ipairs(ctx.calls) do
-      local background = call.actions.tool.background
+      local background = call.actions.tool_background
       if background then background.trigger() end
     end
   end,

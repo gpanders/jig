@@ -842,7 +842,7 @@ function jig.ui.action(name, args, opts) end
 function jig.ui.list() end
 
 ---@class jig.Action Currently available action.
----@field name string Such as `"interrupt"` or `"tool.background"`.
+---@field name string Such as `"interrupt"` or `"tool_background"`.
 ---@field label string Human-readable label.
 ---@field description? string Optional longer description shown in UI action pickers.
 ---@field trigger? fun(): boolean Runs the action for the context's agent, or for its running call in `ctx.calls`. Returns false if it can no longer run. Only present in `ctx.actions` and `ctx.calls`.
@@ -850,7 +850,7 @@ function jig.ui.list() end
 ---@class jig.RunningCall A running call in `ctx.calls`.
 ---@field id string The call's id.
 ---@field name string The name of the tool.
----@field actions table<string, table<string, jig.Action>> The call's actions: `tool.stop`, and `tool.background` when the tool can run in the background.
+---@field actions table<string, jig.Action> The call's actions: `tool_stop`, and `tool_background` when the tool can run in the background.
 
 ---@class jig.ActionOption One selectable choice for an action parameter.
 ---@field label string Human-readable choice label.
@@ -879,7 +879,7 @@ function jig.ui.list() end
 ---@field skipsingle? boolean Whether a single non-custom choice is selected automatically without prompting.
 
 ---@class jig.ActionSpec Definition passed to `jig.action`.
----@field name string Unique action name (must be non-empty, without empty `.` segments or built-in core names).
+---@field name string Unique action name, as `namespace.name`. Each part starts with a lowercase letter and contains only lowercase letters, digits, and underscores. The namespace `jig` is reserved.
 ---@field label? string Short human-readable label. Required unless `hidden` is `true`.
 ---@field description? string Optional longer description.
 ---@field hidden? boolean Whether to omit the action from direct user pickers such as command palettes (default `false`).

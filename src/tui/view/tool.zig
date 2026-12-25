@@ -512,8 +512,8 @@ fn typedCall(arena: std.mem.Allocator, tool: *const transcripts.ToolResult) std.
 const ActionKind = enum { stop, background, other };
 
 fn actionKind(name: []const u8) ActionKind {
-    if (std.mem.eql(u8, name, "tool.stop")) return .stop;
-    if (std.mem.eql(u8, name, "tool.background")) return .background;
+    if (std.mem.eql(u8, name, "tool_stop")) return .stop;
+    if (std.mem.eql(u8, name, "tool_background")) return .background;
     return .other;
 }
 
@@ -1673,8 +1673,8 @@ test "a running call renders stop and background icons and records action clicks
         .actions = &.{},
     } });
     try transcript.setActionHints(transcript.items.items[0].tool, &.{
-        .{ .name = "tool.stop", .label = "Stop", .key = "alt+x" },
-        .{ .name = "tool.background", .label = "Run in background", .key = "alt+b" },
+        .{ .name = "tool_stop", .label = "Stop", .key = "alt+x" },
+        .{ .name = "tool_background", .label = "Run in background", .key = "alt+b" },
     });
 
     const drawn = try (try widget(
@@ -1702,7 +1702,7 @@ test "a running call renders stop and background icons and records action clicks
     } });
     const clicked = transcript.takeToolActionClick() orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("c1", clicked.call_id);
-    try testing.expectEqualStrings("tool.background", clicked.action);
+    try testing.expectEqualStrings("tool_background", clicked.action);
 
     var icons: tui_icons.Icons = .init(testing.allocator);
     defer icons.deinit();
