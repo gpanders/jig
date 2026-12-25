@@ -212,6 +212,7 @@ pub const Call = struct {
     /// Shared restart yield signal propagated down tool call chains so leaf wait
     /// primitives can unwind cleanly at safe points on graceful restart.
     restart: ?*RestartPoint = null,
+    in_background: bool = false,
     /// Set when this call runs in the background.
     background: bool = false,
     /// Active background job handle for this call, allowing a tool to hand off
@@ -314,7 +315,7 @@ pub const Call = struct {
             const name = @tagName(tag);
             @field(out, name) = switch (tag) {
                 .abort, .hidden, .script => @field(self, name),
-                .background => true,
+                .background, .in_background => true,
                 .call_id => try arena.dupe(u8, self.call_id),
                 .call_summary => try arena.dupe(u8, self.call_summary),
                 .stopped, .restart, .job, .detail, .output, .progress, .nested, .callback, .written => null,
@@ -649,6 +650,7 @@ pub const Nested = struct {
 };
 
 pub const Result = struct {
+    command: ?bash.Completion = null,
     text: []const u8,
     /// The part of `text` that the call did not show while it ran. Null when
     /// it showed nothing.
@@ -1259,6 +1261,7 @@ fn executeTool(
     const images = if (@hasField(@TypeOf(output), "images")) output.images else &.{};
     const body = withImages(arena, shown.body, images, output.text) catch shown.body;
     return .{
+        .command = if (module == bash) output.command else null,
         .text = output.text,
         .rest = rest,
         .problem = problem,

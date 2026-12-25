@@ -1631,6 +1631,21 @@ const CallState = struct {
         restart_point: *tools.Context.RestartPoint,
         result: tools.Result,
     ) Jobs.Outcome {
+        if (result.command) |command| {
+            const label = handle.gpa().dupe(u8, command.label) catch return .{ .status = .failed };
+            {
+                const guard = handle.job.jobs.mutex.lock(handle.io());
+                defer guard.unlock(handle.io());
+                handle.gpa().free(handle.job.label);
+                handle.job.label = label;
+            }
+            return .{
+                .status = if (handle.abort().isSet()) .stopped else command.status,
+                .incomplete = command.incomplete,
+                .command_event = true,
+                .spilled = result.spilled,
+            };
+        }
         const shown = result.rest != null or handle.job.hasOutput();
         if (result.rest) |rest| {
             handle.job.append(rest);
@@ -1734,6 +1749,7 @@ const DetachState = struct {
         try snapshotCall(&self.call, ctx, args_json);
         errdefer self.call.ctx.release();
         self.call.ctx.call.background = false;
+        self.call.ctx.call.in_background = ctx.call.in_background;
         self.call.ctx.call.abort = &self.abort;
         self.call.ctx.call.stopped = &self.stopped;
         self.call.ctx.call.restart = &self.call.restart_point;

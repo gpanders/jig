@@ -13707,7 +13707,7 @@ test "Lua job retains structured results across waits" {
     }
 }
 
-test "Lua wrapper replacing bash runs background=true via handoff without timeout and preserves exit code" {
+test "Lua background wrapper finishes after bash exits" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
@@ -13727,8 +13727,14 @@ test "Lua wrapper replacing bash runs background=true via handoff without timeou
         \\      assert(not err and file.content:find("ok"), "helper read must run in foreground")
         \\      args.check_read = nil
         \\    end
+        \\    local watch
+        \\    if args.description == "watch" then
+        \\      watch = function(chunk) ctx.output(chunk) end
+        \\    end
         \\    args.description = nil
-        \\    return ctx.tools.bash.execute(args)
+        \\    local result, err = ctx.tools.bash.execute(args, watch)
+        \\    assert(not err)
+        \\    return { message = "wrapper finished: " .. result.code }
         \\  end,
         \\}
     );
@@ -13742,8 +13748,9 @@ test "Lua wrapper replacing bash runs background=true via handoff without timeou
     ctx.runtime = .{ .direct_jobs = &jobs, .tools = .{ .registry = &made } };
     ctx.env.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
 
+    try testing.expect(!t.dir.call("bash", .{ .command = "mkfifo gate", .cwd = t.dir.root }).is_error);
     const args_json = try std.json.Stringify.valueAlloc(t.dir.arena(), .{
-        .command = "sleep 1.2; echo done; exit 7",
+        .command = "read < gate; echo done; exit 7",
         .timeout = 1,
         .cwd = t.dir.root,
         .description = "slow command",
@@ -13754,11 +13761,37 @@ test "Lua wrapper replacing bash runs background=true via handoff without timeou
     try testing.expect(!started.is_error);
     try testing.expectStringStartsWith(started.text, "[started job 1 (bash) in the background;");
 
+    var abort: Latch = .{};
+    const pending = (try jobs.wait(t.dir.arena(), "agent-a", 1, 1250, &abort, null)).?;
+    try testing.expect(pending.timed_out);
+    const release = t.dir.call("bash", .{ .command = "echo go > gate", .cwd = t.dir.root, .timeout = 3 });
+    try testing.expect(!release.is_error);
     const waited = made.call(ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(!waited.is_error);
     try testing.expect(std.mem.find(u8, waited.text, "timed out") == null);
     try testing.expect(std.mem.find(u8, waited.text, "done") != null);
     try testing.expect(std.mem.find(u8, waited.text, "exit code 7") != null);
+    const report = (try jobs.read(t.dir.arena(), "agent-a", 1)).?;
+    try testing.expectEqualStrings("{\"message\":\"wrapper finished: 7\"}", report.details_json);
+
+    const watched_json = try std.json.Stringify.valueAlloc(t.dir.arena(), .{
+        .command = "read < gate; echo watched; exit 7",
+        .timeout = 1,
+        .cwd = t.dir.root,
+        .description = "watch",
+        .background = true,
+    }, .{});
+    const watched = made.call(ctx, t.dir.arena(), "bash", watched_json);
+    try testing.expect(!watched.is_error);
+    const watching = (try jobs.wait(t.dir.arena(), "agent-a", 2, 1250, &abort, null)).?;
+    try testing.expect(watching.timed_out);
+    const resume_watch = t.dir.call("bash", .{ .command = "echo go > gate", .cwd = t.dir.root, .timeout = 3 });
+    try testing.expect(!resume_watch.is_error);
+    const finished = (try jobs.wait(t.dir.arena(), "agent-a", 2, 5000, &abort, null)).?;
+    try testing.expectEqual(tools.Jobs.Status.completed, finished.report.status.?);
+    try testing.expectEqualStrings(report.details_json, finished.report.details_json);
+    try testing.expectEqual(1, std.mem.count(u8, finished.report.text, "watched"));
+    try testing.expectEqual(1, std.mem.count(u8, waited.text, "done"));
 }
 
 test "Lua tool prompt function builds guidelines from ctx.tools and falls back on error" {

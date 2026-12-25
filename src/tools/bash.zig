@@ -55,7 +55,14 @@ pub const Details = struct {
     killed: Killed,
 };
 
+pub const Completion = struct {
+    label: []const u8,
+    status: Jobs.Status,
+    incomplete: bool,
+};
+
 pub const Output = struct {
+    command: ?Completion = null,
     /// The text for the model.
     text: []const u8,
     /// The part of `text` that was not shown while the command ran. Null when
@@ -287,12 +294,12 @@ pub fn invalid(detail: tools.Detail, text: []const u8) error{InvalidArguments} {
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const command = args.command.value;
     const cwd = try ctx.resolve(arena, if (args.cwd) |given| given.value else ".");
-    if (ctx.call.background) {
-        const job_handle = ctx.call.job orelse return invalid(ctx.detail(), "background jobs are not available here");
-        return handoffJob(ctx, arena, job_handle, command, cwd);
-    }
-    const timeout = if (args.timeout) |given| given.value else default_timeout;
-    return runCommand(ctx, arena, command, cwd, timeout);
+    return runCommand(ctx, arena, command, cwd, timeoutSeconds(ctx.call, args));
+}
+
+fn timeoutSeconds(call: tools.Call, args: Args) ?i64 {
+    if (call.in_background) return null;
+    return if (args.timeout) |given| given.value else default_timeout;
 }
 
 /// At most this many denials show, so that a command that is denied in a
@@ -622,51 +629,12 @@ const DetachedProcess = struct {
     }
 };
 
-fn handoffJob(
-    ctx: tools.Context,
-    arena: std.mem.Allocator,
-    handle: Jobs.Handle,
-    command: []const u8,
-    cwd: []const u8,
-) !Output {
-    const file: ?OutputFile = if (ctx.env.spill) |spill|
-        try .init(arena, spill, ctx.call.call_id)
-    else
-        null;
-    const spawned = try spawn(ctx, arena, command, cwd);
-    const state = DetachedProcess.create(handle.gpa(), spawned, "", 0, file) catch |err| {
-        killGroup(spawned.signals, spawned.pid);
-        var child = spawned.child();
-        child.kill(ctx.env.io);
-        spawned.output.close(ctx.env.io);
-        spawned.call.end(ctx.env.io);
-        return err;
-    };
-    handle.handoff(.{
-        .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else command,
-        .sandbox_call = spawned.call.id,
-        .spill_fn = DetachedProcess.readSpill,
-        .state = state,
-        .run = DetachedProcess.run,
-        .deinit = DetachedProcess.deinit,
-    }) catch |err| {
-        killGroup(spawned.signals, spawned.pid);
-        var child = spawned.child();
-        child.kill(ctx.env.io);
-        spawned.output.close(ctx.env.io);
-        spawned.call.end(ctx.env.io);
-        DetachedProcess.deinit(handle.gpa(), ctx.env.io, state);
-        return err;
-    };
-    return .{ .text = "" };
-}
-
 fn runCommand(
     ctx: tools.Context,
     arena: std.mem.Allocator,
     command: []const u8,
     cwd: []const u8,
-    timeout_seconds: i64,
+    timeout_seconds: ?i64,
 ) !Output {
     const spawned = try spawn(ctx, arena, command, cwd);
     const pid = spawned.pid;
@@ -687,12 +655,12 @@ fn runCommand(
         own = try .init(ctx.env.gpa orelse arena, arena, ctx);
         break :blk if (own) |*o| o else unreachable;
     };
-    const timeout: std.Io.Timeout = .{
+    const timeout: std.Io.Timeout = if (timeout_seconds) |limit| .{
         .duration = .{
-            .raw = .fromSeconds(timeout_seconds),
+            .raw = .fromSeconds(limit),
             .clock = .awake,
         },
-    };
+    } else .none;
 
     const Done = union(enum) {
         output: (std.Io.File.Reader.Error || std.mem.Allocator.Error)!void,
@@ -734,6 +702,7 @@ fn runCommand(
             .output => |result| read = result,
             .exited => |result| {
                 exited = result;
+                if (ctx.call.in_background) killGroup(spawned.signals, pid);
                 if (read == null) {
                     try select.concurrent(
                         .grace,
@@ -829,6 +798,23 @@ fn runCommand(
         };
     }
     const term = try exited.?;
+    if (ctx.call.background and ctx.call.callback == null and ctx.call.written == null) {
+        try out.flush();
+        return .{
+            .text = "",
+            .rest = "",
+            .command = .{
+                .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else command,
+                .status = switch (term) {
+                    .exited => |value| .{ .exited = value },
+                    .signal => |signal| .{ .signal = @intCast(@backingInt(signal)) },
+                    else => .{ .exited = 1 },
+                },
+                .incomplete = if (read) |result| if (result) |_| false else |_| true else true,
+            },
+            .spilled = if (out.file) |*file| try file.spilled(arena, out.total) else null,
+        };
+    }
     if (read) |result| {
         try result;
     }
@@ -843,7 +829,7 @@ fn runCommand(
         .stopped => try arena.print("[stopped by user, elapsed {d:.2}s]", .{seconds}),
         .timed_out => try arena.print(
             "[timed out after {d}s, killed, elapsed {d:.2}s]",
-            .{ timeout_seconds, seconds },
+            .{ timeout_seconds orelse unreachable, seconds },
         ),
         .none => try arena.print(
             "[exit code {d}, elapsed {d:.2}s{s}]",
@@ -1239,6 +1225,13 @@ test "bash reports a command killed by a signal as 128 plus the signal" {
     const result = bash(&dir, "kill -TERM $$", 10);
     try testing.expect(!result.is_error);
     _ = try expectStatus(result.text, "[exit code 143, elapsed ");
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    dir.jobs = &jobs;
+    _ = dir.call("bash", .{ .command = "kill -TERM $$", .cwd = dir.root, .background = true });
+    var abort: Latch = .{};
+    const waited = (try jobs.wait(dir.arena(), "", 1, 5000, &abort, null)).?;
+    try testing.expectEqual(Jobs.Status{ .signal = 15 }, waited.report.status.?);
 }
 
 test "bash runs in the requested cwd" {
@@ -2015,7 +2008,7 @@ test "a command in the background keeps all of its long output in a file" {
     try testing.expectEqual(@as(usize, 1000), (try dir.read("session/output/call_2.txt")).len);
 }
 
-test "background bash handoff spills output after CallState.arena is freed" {
+test "background bash spills output after the caller frees its arguments" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -2052,7 +2045,6 @@ test "background bash handoff spills output after CallState.arena is freed" {
     };
     const bash_tool = dir.registry.find("bash").?;
     const job_id = try jobs.startCall(ctx, bash_tool, args_json);
-    // Free all caller-owned buffers immediately; CallState.arena also frees on handoff.
     spill_arena.deinit();
 
     for (0..500) |_| {
@@ -2123,6 +2115,19 @@ test "a job reads again the start of a character that the output before it ends 
     const report = (try jobs.read(arena.allocator(), "", id)).?;
     try testing.expectEqualStrings("\u{20AC}b", report.text);
     try testing.expectEqual(0, report.omitted);
+}
+
+test "bash applies timeouts only in foreground calls" {
+    var abort: Latch = .{};
+    var call: tools.Call = .{ .abort = &abort };
+    var args: Args = .{ .command = .{ .value = "true" } };
+    try testing.expectEqual(120, timeoutSeconds(call, args).?);
+    args.timeout = .{ .value = 3 };
+    try testing.expectEqual(3, timeoutSeconds(call, args).?);
+    call.in_background = true;
+    try testing.expectEqual(null, timeoutSeconds(call, args));
+    args.timeout = null;
+    try testing.expectEqual(null, timeoutSeconds(call, args));
 }
 
 test "bash requires only command and defaults to working directory" {
