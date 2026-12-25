@@ -15,6 +15,9 @@ pub const credential_header = models.defaultCredentialHeader(.deepgram_ws);
 pub const ParsedEvent = union(enum) {
     interim: []const u8,
     final: []const u8,
+    turn_end: []const u8,
+    connected,
+    metadata,
     ignore,
     err: []const u8,
 };
@@ -141,13 +144,16 @@ pub fn parseEvent(arena: Allocator, payload: []const u8) Allocator.Error!ParsedE
     };
     const event_type = getString(obj, "type") orelse return .ignore;
 
+    if (std.mem.eql(u8, event_type, "Connected")) return .connected;
+    if (std.mem.eql(u8, event_type, "Metadata")) return .metadata;
+
     if (std.mem.eql(u8, event_type, "TurnInfo")) {
         const turn_event = getString(obj, "event") orelse return .ignore;
         const transcript = getString(obj, "transcript") orelse "";
-        if (transcript.len == 0) return .ignore;
         if (std.mem.eql(u8, turn_event, "EndOfTurn")) {
-            return .{ .final = try arena.dupe(u8, transcript) };
+            return .{ .turn_end = if (transcript.len > 0) try arena.dupe(u8, transcript) else "" };
         }
+        if (transcript.len == 0) return .ignore;
         if (std.mem.eql(u8, turn_event, "StartOfTurn") or
             std.mem.eql(u8, turn_event, "Update") or
             std.mem.eql(u8, turn_event, "EagerEndOfTurn") or
@@ -252,6 +258,9 @@ pub const DeepgramStream = struct {
     done_event: std.Io.Event = .unset,
     watcher: std.Io.Future(void),
     err_state: Locked(ErrorSlot) = .init(.{}),
+    is_flux: std.atomic.Value(bool) = .init(false),
+    finished: std.atomic.Value(bool) = .init(false),
+    pending_done: bool = false,
 
     const ErrorSlot = struct {
         buf: [512]u8 = undefined,
@@ -323,6 +332,14 @@ pub const DeepgramStream = struct {
     fn finish(ctx: *anyopaque) provider.StreamError!void {
         const self: *DeepgramStream = @ptrCast(@alignCast(ctx));
         if (self.abort.isSet()) return error.Aborted;
+        self.finished.store(true, .release);
+        if (self.is_flux.load(.acquire)) {
+            self.conn.writeText("{\"type\":\"ForceEndTurn\"}") catch |err| {
+                if (self.abort.isSet()) return error.Aborted;
+                self.recordError(@errorName(err));
+                return error.Http;
+            };
+        }
         self.conn.writeText("{\"type\":\"CloseStream\"}") catch |err| {
             if (self.abort.isSet()) return error.Aborted;
             self.recordError(@errorName(err));
@@ -332,6 +349,7 @@ pub const DeepgramStream = struct {
 
     fn nextEvent(ctx: *anyopaque, arena: Allocator) provider.StreamError!provider.TranscriptEvent {
         const self: *DeepgramStream = @ptrCast(@alignCast(ctx));
+        if (self.pending_done) return .done;
         while (true) {
             if (self.abort.isSet()) return error.Aborted;
             var msg = self.conn.readMessage() catch |err| {
@@ -346,6 +364,30 @@ pub const DeepgramStream = struct {
                     switch (try parseEvent(arena, payload)) {
                         .interim => |text| return .{ .interim = text },
                         .final => |text| return .{ .final = text },
+                        .turn_end => |text| {
+                            self.is_flux.store(true, .release);
+                            if (self.finished.load(.acquire)) {
+                                if (text.len > 0) {
+                                    self.pending_done = true;
+                                    return .{ .final = text };
+                                }
+                                return .done;
+                            }
+                            if (text.len > 0) return .{ .final = text };
+                            continue;
+                        },
+                        .connected => {
+                            self.is_flux.store(true, .release);
+                            if (self.finished.load(.acquire)) {
+                                // ziglint-ignore: Z026 -- best-effort flush if finish raced Connected
+                                self.conn.writeText("{\"type\":\"ForceEndTurn\"}") catch {};
+                            }
+                            continue;
+                        },
+                        .metadata => {
+                            if (self.finished.load(.acquire)) return .done;
+                            continue;
+                        },
                         .ignore => continue,
                         .err => |detail| {
                             self.recordError(detail);
@@ -444,7 +486,7 @@ test "parseEvent handles Flux TurnInfo, Nova-3 Results, ignored frames, and erro
         arena,
         "{\"type\":\"TurnInfo\",\"event\":\"EndOfTurn\",\"transcript\":\"hello world\"}",
     );
-    try testing.expectEqualStrings("hello world", flux_final.final);
+    try testing.expectEqualStrings("hello world", flux_final.turn_end);
 
     const nova_interim = try parseEvent(
         arena,
@@ -458,8 +500,8 @@ test "parseEvent handles Flux TurnInfo, Nova-3 Results, ignored frames, and erro
     );
     try testing.expectEqualStrings("hi there", nova_final.final);
 
-    try testing.expect((try parseEvent(arena, "{\"type\":\"Connected\"}")) == .ignore);
-    try testing.expect((try parseEvent(arena, "{\"type\":\"Metadata\",\"request_id\":\"1\"}")) == .ignore);
+    try testing.expect((try parseEvent(arena, "{\"type\":\"Connected\"}")) == .connected);
+    try testing.expect((try parseEvent(arena, "{\"type\":\"Metadata\",\"request_id\":\"1\"}")) == .metadata);
     try testing.expect((try parseEvent(arena, "{\"type\":\"SpeechStarted\"}")) == .ignore);
     try testing.expect((try parseEvent(arena, "{\"type\":\"UtteranceEnd\"}")) == .ignore);
 
@@ -538,11 +580,13 @@ test "DeepgramStream streams binary audio, receives interim/final events, and un
             try conn.writeText("{\"type\":\"Connected\"}");
             try conn.writeText("{\"type\":\"TurnInfo\",\"event\":\"Update\",\"transcript\":\"hel\"}");
 
+            var force_cmd = try conn.readMessage();
+            defer force_cmd.deinit(testing.allocator);
+            try testing.expectEqualStrings("{\"type\":\"ForceEndTurn\"}", force_cmd.text);
             var close_cmd = try conn.readMessage();
             defer close_cmd.deinit(testing.allocator);
             try testing.expectEqualStrings("{\"type\":\"CloseStream\"}", close_cmd.text);
             try conn.writeText("{\"type\":\"TurnInfo\",\"event\":\"EndOfTurn\",\"transcript\":\"hello\"}");
-            try conn.writeClose(.normal, "");
         }
     };
 
