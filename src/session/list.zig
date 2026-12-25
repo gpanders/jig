@@ -11,6 +11,9 @@ const wire = @import("../protocol/wire.zig");
 const runtime = @import("../runtime/runtime.zig");
 const helpers = @import("../testing.zig");
 const session_dirs = @import("dirs.zig");
+const Journal = @import("Journal.zig");
+
+pub const createdMs = Journal.createdMs;
 
 /// Live state reported by a running core.
 pub const LiveState = enum {
@@ -229,7 +232,7 @@ fn mergeLive(
     try entries.append(gpa, .{
         .id = id,
         .cwd = cwd,
-        .mtime_ms = now_ms,
+        .mtime_ms = createdMs(item.id) orelse now_ms,
         .title = title,
         .preview = preview,
         .vars = vars,
@@ -380,4 +383,16 @@ test "a probe of a core that does not answer gives up after its timeout" {
     const waited = start.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
     try testing.expect(waited >= probe_timeout_ms);
     try testing.expect(waited < 2 * probe_timeout_ms);
+}
+
+test "an unsaved session is listed by its creation time" {
+    const known: [2]Known = .{
+        .{ .id = "20260102T030405-0123abcd", .cwd = "/a", .state = .idle },
+        .{ .id = "20260102T030406-0123abcd", .cwd = "/a", .state = .idle },
+    };
+    const entries = try list(testing.allocator, testing.io, null, null, null, &known);
+    defer freeEntries(testing.allocator, entries);
+    try testing.expectEqual(2, entries.len);
+    try testing.expectEqual(1_767_323_046_000, entries[0].mtime_ms);
+    try testing.expectEqual(1_767_323_045_000, entries[1].mtime_ms);
 }

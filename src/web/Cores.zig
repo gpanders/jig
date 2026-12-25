@@ -872,7 +872,7 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
             .id = id,
             .cwd = try arena.dupe(u8, info.cwd),
             .vars = .{ .text = live_vars },
-            .mtime_ms = now_ms,
+            .mtime_ms = session_list.createdMs(id) orelse now_ms,
             .preview = try arena.dupe(u8, info.preview),
             .title = try arena.dupe(u8, info.title),
             .locked = false,
@@ -1168,6 +1168,8 @@ test "stopping a live core sends attach and stop and waits for both responses" {
     try helpers.Sim.onRealAndSimulated(testing.io, checkStopLiveSocket);
 }
 
+const unsaved_id = "20260102T030405-0123abcd";
+
 fn countStatusRequests(io: Io, server: *Io.net.Server, connections: *std.atomic.Value(usize)) !void {
     while (true) {
         const stream = try server.accept(io);
@@ -1178,13 +1180,13 @@ fn countStatusRequests(io: Io, server: *Io.net.Server, connections: *std.atomic.
         _ = reader.interface.takeDelimiterInclusive('\n') catch continue;
         var out_buffer: [256]u8 = undefined;
         var writer = stream.writer(io, &out_buffer);
-        const outcome: protocol.Response.Outcome = .{ .result = .{ .status = .{ .session = .{ .id = "s1" } } } };
+        const outcome: protocol.Response.Outcome = .{ .result = .{ .status = .{ .session = .{ .id = unsaved_id } } } };
         try wire.writeMessage(&writer.interface, .{ .response = .{ .id = 0, .outcome = outcome } });
         try writer.interface.flush();
     }
 }
 
-test "the live status connects once to each core" {
+test "a running session without a journal has a live status and is listed by its creation time" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1207,8 +1209,12 @@ test "the live status connects once to each core" {
     defer _ = cores.close();
 
     const status = try cores.liveStatusJson(arena);
-    try testing.expectStringStartsWith(status, "{\"s1\":");
+    try testing.expectStringStartsWith(status, "{\"" ++ unsaved_id ++ "\":");
     try testing.expectEqual(1, connections.load(.monotonic));
+
+    const sessions = try cores.collectSessions(arena, true, "");
+    try testing.expectEqual(1, sessions.len);
+    try testing.expectEqual(1_767_323_045_000, sessions[0].mtime_ms);
 }
 
 test "web: openSession waits for a restarting core holding the journal lock" {

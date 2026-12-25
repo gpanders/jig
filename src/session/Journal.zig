@@ -5635,6 +5635,27 @@ fn idAt(unix_seconds: i64, random: [4]u8) [id_len]u8 {
     return id;
 }
 
+/// The creation time that starts `id`, in milliseconds since the Unix epoch, or null if `id` does not start
+/// with a valid time. The rest of `id` is not checked.
+pub fn createdMs(id: []const u8) ?i64 {
+    if (id.len != id_len or id[8] != 'T') return null;
+    const year = std.fmt.parseInt(u32, id[0..4], 10) catch return null;
+    const month = std.fmt.parseInt(u32, id[4..6], 10) catch return null;
+    const day = std.fmt.parseInt(u32, id[6..8], 10) catch return null;
+    const hour = std.fmt.parseInt(u32, id[9..11], 10) catch return null;
+    const minute = std.fmt.parseInt(u32, id[11..13], 10) catch return null;
+    const second = std.fmt.parseInt(u32, id[13..15], 10) catch return null;
+    if (year < 1970 or month < 1 or month > 12 or day < 1) return null;
+
+    const march_year = if (month <= 2) year - 1 else year;
+    const march_month = (month + 9) % 12;
+    const leap_days = march_year / 4 - march_year / 100 + march_year / 400;
+    const days = 365 * march_year + leap_days + (153 * march_month + 2) / 5 + day - 1 - 719_468;
+    const seconds = @as(i64, days) * std.time.s_per_day + hour * 3600 + minute * 60 + second;
+    if (!std.mem.eql(u8, idAt(seconds, @splat(0))[0..16], id[0..16])) return null;
+    return seconds * std.time.ms_per_s;
+}
+
 /// The longest header that `Journal.create` writes: JSON escapes a byte of
 /// the cwd as at most 6 bytes.
 pub const max_header_len = ("{\"type\":\"session\",\"version\":4294967295,\"id\":\"\",\"cwd\":\"\"," ++
@@ -6629,6 +6650,21 @@ test "a session id holds its time and ids sort by time" {
     const early = idAt(1767323045, .{ 0xff, 0xff, 0xff, 0xff });
     const late = idAt(1767323046, .{ 0, 0, 0, 0 });
     try testing.expectEqual(.lt, std.mem.order(u8, &early, &late));
+}
+
+test "a session id holds the time when the session was created" {
+    for ([_]i64{ 0, 951_782_399, 951_782_400, 1_767_323_045, 4_107_542_400 }) |seconds| {
+        try testing.expectEqual(seconds * 1000, createdMs(&idAt(seconds, .{ 1, 2, 3, 4 })));
+    }
+    for ([_][]const u8{
+        "",
+        "s1",
+        "20260230T030405-0123abcd",
+        "20260102T036005-0123abcd",
+        "2026x102T030405-0123abcd",
+    }) |id| {
+        try testing.expectEqual(null, createdMs(id));
+    }
 }
 
 test "a session id that could name another file is refused" {
