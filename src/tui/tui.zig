@@ -2005,6 +2005,7 @@ pub const Tui = struct {
                 },
                 .prompt_send => sent.prompt.?.deinit(self.gpa),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
+                .transcribe_stream => |stream_res| self.gpa.free(stream_res.model),
                 .status => |reported| {
                     defer reported.deinit(self.gpa);
                     if (reported.details) |details| try self.openSessionInfo(details, reported.usage);

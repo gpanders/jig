@@ -2,7 +2,7 @@
   import { usePane } from "../context.ts";
   import type { Level, PromptMedium } from "$protocol";
   import { fitPath, shortPath } from "../path.ts";
-  import { app, levels, small } from "../state.svelte.ts";
+  import { app, levels, small, token } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
   import { contextMeter } from "../usage.ts";
   import Picker from "./Picker.svelte";
@@ -10,8 +10,15 @@
   import {
     formatDuration,
     insertTranscript,
+    joinTranscript,
+    openTranscribeStream,
     startRecording,
+    startStreamingRecording,
+    streamingVoiceSupported,
+    TranscribeStreamError,
     voiceSupported,
+    type StreamingRecorder,
+    type TranscribeStream,
     type VoiceRecorder,
   } from "./voice.ts";
   import { showToast } from "../toast.svelte.ts";
@@ -32,17 +39,23 @@
   let voiceState = $state<"idle" | "recording" | "transcribing">("idle");
   let voiceSeconds = $state(0);
   let recorder: VoiceRecorder | null = null;
+  let streamRecorder: StreamingRecorder | null = null;
+  let transcribeStream: TranscribeStream | null = null;
+  let streamOpenAbort: AbortController | null = null;
   let voiceTick: ReturnType<typeof setInterval> | null = null;
   let voiceGen = 0;
   let voiceBaseBefore = "";
   let voiceBaseAfter = "";
   let voiceBaseMedium: PromptMedium = "text";
+  let committedTranscript = "";
+  let interimTranscript = "";
   let interimSeq = 0;
   let latestAppliedSeq = 0;
   let interimInFlight = false;
 
   const voiceAvailable = voiceSupported();
   const canVoice = $derived(voiceAvailable && feed.available.has("transcribe"));
+  const canStreamVoice = $derived(connection.transcriptionModels.some((choice) => choice.streaming));
   const promptEmpty = $derived(!pane.prompt.trim() && pane.attachments.length === 0);
 
   let measureCtx: CanvasRenderingContext2D | null = null;
@@ -138,18 +151,67 @@
     const active = recorder;
     recorder = null;
     if (active) active.cancel();
+    const activeOpen = streamOpenAbort;
+    streamOpenAbort = null;
+    if (activeOpen) activeOpen.abort();
+    const activeStreamRec = streamRecorder;
+    streamRecorder = null;
+    if (activeStreamRec) activeStreamRec.cancel();
+    const activeStream = transcribeStream;
+    transcribeStream = null;
+    if (activeStream) activeStream.close();
     if (restorePrompt && voiceState === "recording") {
       pane.prompt = voiceBaseBefore + voiceBaseAfter;
       pane.promptMedium = voiceBaseMedium;
     }
+    committedTranscript = "";
+    interimTranscript = "";
     interimInFlight = false;
-    if (voiceState === "recording") voiceState = "idle";
+    voiceState = "idle";
     voiceSeconds = 0;
   }
 
   async function stopAndTranscribe() {
     clearVoiceTimer();
     const gen = voiceGen;
+    const activeOpen = streamOpenAbort;
+    streamOpenAbort = null;
+    const activeStreamRec = streamRecorder;
+    const activeStream = transcribeStream;
+    streamRecorder = null;
+    transcribeStream = null;
+    if (activeStreamRec || activeStream || activeOpen) {
+      activeStreamRec?.stop();
+      if (!activeStream) {
+        voiceGen += 1;
+        activeOpen?.abort();
+        voiceState = "idle";
+        voiceSeconds = 0;
+        committedTranscript = "";
+        interimTranscript = "";
+        return;
+      }
+      voiceState = "transcribing";
+      try {
+        await activeStream.finish(5000);
+        if (gen !== voiceGen) return;
+        const finalText = joinTranscript(committedTranscript, interimTranscript);
+        if (finalText) applyVoicePrompt(finalText, true);
+      } catch (err) {
+        if (gen !== voiceGen) return;
+        const message = err instanceof Error ? err.message : String(err);
+        showToast("err", `Voice failed: ${message}`);
+      } finally {
+        if (gen === voiceGen) {
+          voiceState = "idle";
+          voiceSeconds = 0;
+          committedTranscript = "";
+          interimTranscript = "";
+        }
+      }
+      return;
+    }
+
     const active = recorder;
     recorder = null;
     if (!active) {
@@ -178,6 +240,40 @@
     }
   }
 
+  async function startBatchVoice(gen: number) {
+    const active = await startRecording({
+      onLimit: () => void stopAndTranscribe(),
+      onInterim: (audio) => {
+        if (gen !== voiceGen || voiceState !== "recording" || interimInFlight) return;
+        interimInFlight = true;
+        const seq = ++interimSeq;
+        void pane.transcribe({ ...audio, interim: true }).then(
+          ({ text }) => {
+            if (gen !== voiceGen || voiceState !== "recording" || seq < latestAppliedSeq) return;
+            if (text.trim()) {
+              latestAppliedSeq = seq;
+              applyVoicePrompt(text, false);
+            }
+          },
+          () => {
+            // Ignore transient interim errors; final transcription will surface any persistent failure.
+          },
+        ).finally(() => {
+          if (gen === voiceGen) interimInFlight = false;
+        });
+      },
+    });
+    if (gen !== voiceGen) {
+      active.cancel();
+      return;
+    }
+    recorder = active;
+    voiceState = "recording";
+    voiceTick = setInterval(() => {
+      voiceSeconds += 1;
+    }, 1000);
+  }
+
   async function toggleVoice() {
     if (voiceState === "transcribing") return;
     if (voiceState === "recording") {
@@ -191,48 +287,112 @@
     voiceBaseBefore = pane.prompt.slice(0, startPos);
     voiceBaseAfter = pane.prompt.slice(endPos);
     voiceBaseMedium = pane.promptMedium;
+    committedTranscript = "";
+    interimTranscript = "";
     interimSeq = 0;
     latestAppliedSeq = 0;
     interimInFlight = false;
     try {
       voiceSeconds = 0;
-      const active = await startRecording({
-        onLimit: () => void stopAndTranscribe(),
-        onInterim: (audio) => {
-          if (gen !== voiceGen || voiceState !== "recording" || interimInFlight) return;
-          interimInFlight = true;
-          const seq = ++interimSeq;
-          void pane.transcribe({ ...audio, interim: true }).then(
-            ({ text }) => {
-              if (gen !== voiceGen || voiceState !== "recording" || seq < latestAppliedSeq) return;
-              if (text.trim()) {
-                latestAppliedSeq = seq;
-                applyVoicePrompt(text, false);
-              }
+      if (canStreamVoice && streamingVoiceSupported()) {
+        const pendingChunks: Int16Array[] = [];
+        let readyStream: TranscribeStream | null = null;
+        const rec = await startStreamingRecording({
+          onLimit: () => void stopAndTranscribe(),
+          onChunk: (pcm16) => {
+            if (gen !== voiceGen) return;
+            if (readyStream) {
+              readyStream.sendAudio(pcm16);
+            } else if (pendingChunks.length < 64) {
+              pendingChunks.push(pcm16);
+            }
+          },
+        });
+        if (gen !== voiceGen) {
+          rec.cancel();
+          return;
+        }
+        streamRecorder = rec;
+        voiceState = "recording";
+        voiceTick = setInterval(() => {
+          voiceSeconds += 1;
+        }, 1000);
+
+        const openAbort = new AbortController();
+        streamOpenAbort = openAbort;
+        try {
+          const stream = await openTranscribeStream({
+            session: connection.root,
+            token,
+            signal: openAbort.signal,
+            onInterim: (text) => {
+              if (gen !== voiceGen || (voiceState !== "recording" && voiceState !== "transcribing")) return;
+              interimTranscript = text;
+              applyVoicePrompt(joinTranscript(committedTranscript, interimTranscript), false);
             },
-            () => {
-              // Ignore transient interim errors; final transcription will surface any persistent failure.
+            onFinal: (text) => {
+              if (gen !== voiceGen || (voiceState !== "recording" && voiceState !== "transcribing")) return;
+              committedTranscript = joinTranscript(committedTranscript, text);
+              interimTranscript = "";
+              applyVoicePrompt(committedTranscript, false);
             },
-          ).finally(() => {
-            if (gen === voiceGen) interimInFlight = false;
+            onError: (_code, message) => {
+              if (gen !== voiceGen) return;
+              clearVoiceTimer();
+              const activeRec = streamRecorder;
+              streamRecorder = null;
+              activeRec?.stop();
+              transcribeStream = null;
+              streamOpenAbort = null;
+              voiceState = "idle";
+              voiceSeconds = 0;
+              committedTranscript = "";
+              interimTranscript = "";
+              showToast("err", `Voice failed: ${message}`);
+            },
           });
-        },
-      });
-      if (gen !== voiceGen) {
-        active.cancel();
-        return;
+          if (streamOpenAbort === openAbort) streamOpenAbort = null;
+          if (gen !== voiceGen) {
+            stream.close();
+            return;
+          }
+          readyStream = stream;
+          transcribeStream = stream;
+          for (const chunk of pendingChunks) stream.sendAudio(chunk);
+          pendingChunks.length = 0;
+          return;
+        } catch (err) {
+          if (streamOpenAbort === openAbort) streamOpenAbort = null;
+          if (gen !== voiceGen) return;
+          clearVoiceTimer();
+          rec.cancel();
+          streamRecorder = null;
+          transcribeStream = null;
+          voiceState = "idle";
+          voiceSeconds = 0;
+          if (
+            err instanceof TranscribeStreamError
+            && (err.code === "unsupported" || err.code === "no_model")
+          ) {
+            await startBatchVoice(gen);
+            return;
+          }
+          throw err;
+        }
       }
-      recorder = active;
-      voiceState = "recording";
-      voiceTick = setInterval(() => {
-        voiceSeconds += 1;
-      }, 1000);
+      await startBatchVoice(gen);
     } catch (err) {
+      if (gen !== voiceGen) return;
       clearVoiceTimer();
       recorder = null;
+      streamRecorder = null;
+      transcribeStream = null;
+      streamOpenAbort = null;
       voiceState = "idle";
+      voiceSeconds = 0;
       const message = err instanceof Error ? err.message : String(err);
-      showToast("err", `Microphone unavailable: ${message}`);
+      const prefix = err instanceof TranscribeStreamError ? "Voice failed" : "Microphone unavailable";
+      showToast("err", `${prefix}: ${message}`);
     }
   }
 

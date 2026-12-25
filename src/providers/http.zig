@@ -17,6 +17,7 @@ const anthropic_messages = @import("anthropic_messages.zig");
 const auth = @import("auth.zig");
 const chaining = @import("chain.zig");
 const chat_completions = @import("chat_completions.zig");
+const deepgram_ws = @import("deepgram_ws.zig");
 const gemini = @import("gemini.zig");
 const models = @import("models.zig");
 const openai_responses = @import("openai_responses.zig");
@@ -115,7 +116,48 @@ pub const Http = struct {
     }
 
     pub fn asProvider(self: *Http) provider.Provider {
-        return .{ .ctx = self, .streamFn = stream, .transcribeFn = transcribe };
+        return .{
+            .ctx = self,
+            .streamFn = stream,
+            .transcribeFn = transcribe,
+            .openTranscriptionStreamFn = openTranscriptionStream,
+        };
+    }
+
+    fn openTranscriptionStream(
+        ctx: *anyopaque,
+        request: provider.TranscriptionStreamRequest,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) provider.StreamError!provider.TranscriptionStream {
+        const self: *Http = @ptrCast(@alignCast(ctx));
+        if (request.model.shape != .deepgram_ws) {
+            return diagnostics.fail("the model {s} does not support streaming transcription", .{request.model.name});
+        }
+        var prep = try self.prepareRequest(
+            request.model,
+            "",
+            null,
+            &.{},
+            deepgram_ws.credential_header,
+            abort,
+            diagnostics,
+        );
+        defer prep.deinit(self.gpa);
+
+        var uri_arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer uri_arena.deinit();
+        const url_text = try deepgram_ws.buildUri(uri_arena.allocator(), prep.uri, request);
+        const ws_uri = std.Uri.parse(url_text) catch
+            return diagnostics.fail("the url of {s} is not valid", .{request.model.name});
+
+        const conn = try self.connectWsWithRefresh(&prep, ws_uri, request.model.name, abort, diagnostics, null);
+        errdefer conn.deinit();
+        const dg = deepgram_ws.DeepgramStream.create(self.gpa, self.io, conn, abort) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ConcurrencyUnavailable => return diagnostics.fail("cannot start transcription watcher", .{}),
+        };
+        return dg.asStream();
     }
 
     fn transcribe(
@@ -171,6 +213,9 @@ pub const Http = struct {
         diagnostics: *Diagnostics,
         progress: *Progress,
     ) provider.StreamError![]const u8 {
+        if (request.model.shape == .deepgram_ws) {
+            return self.transcribeDeepgramWav(arena, request, abort, diagnostics, progress);
+        }
         if (request.model.shape != .openai_transcriptions) {
             return diagnostics.fail("the model {s} does not support transcription", .{request.model.name});
         }
@@ -245,6 +290,138 @@ pub const Http = struct {
             },
         );
         return text;
+    }
+
+    fn transcribeDeepgramWav(
+        self: *Http,
+        arena: Allocator,
+        request: provider.TranscribeApiRequest,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+        progress: *Progress,
+    ) provider.StreamError![]const u8 {
+        const semi = std.mem.findScalar(u8, request.media_type, ';') orelse request.media_type.len;
+        const mime = std.mem.trim(u8, request.media_type[0..semi], " \t");
+        if (!std.ascii.eqlIgnoreCase(mime, "audio/wav") and !std.ascii.eqlIgnoreCase(mime, "audio/wave")) {
+            return diagnostics.fail(
+                "deepgram_ws one-shot transcription requires audio/wav, got {s}",
+                .{request.media_type},
+            );
+        }
+        const wav = deepgram_ws.parseWavPcm16Mono(request.data) catch {
+            return diagnostics.fail("invalid PCM16 mono WAV audio", .{});
+        };
+
+        var stream_abort: Latch = .{};
+        var watch_done: std.Io.Event = .unset;
+        const Relay = struct {
+            fn run(io: std.Io, parent: *Latch, child: *Latch, done: *std.Io.Event) void {
+                const Watch = union(enum) {
+                    done: std.Io.Cancelable!void,
+                    stop: bool,
+                };
+                var buf: [2]Watch = undefined;
+                var select: std.Io.Select(Watch) = .init(io, &buf);
+                defer select.cancelDiscard();
+                select.concurrent(.done, std.Io.Event.wait, .{ done, io }) catch return;
+                select.concurrent(.stop, Latch.wait, .{ parent, io, .none }) catch return;
+                while (true) switch (select.await() catch return) {
+                    .done => return,
+                    .stop => |set| if (set) {
+                        child.set(io);
+                        return;
+                    },
+                };
+            }
+        };
+        var abort_relay = self.io.concurrent(Relay.run, .{ self.io, abort, &stream_abort, &watch_done }) catch |err|
+            return diagnostics.fail("{s}", .{@errorName(err)});
+        defer {
+            watch_done.set(self.io);
+            abort_relay.await(self.io);
+        }
+
+        const stream_handle = try openTranscriptionStream(self, .{
+            .model = request.model,
+            .language = request.language,
+            .prompt = request.prompt,
+            .sample_rate = wav.sample_rate,
+        }, &stream_abort, diagnostics);
+        defer stream_handle.deinit();
+
+        const Sender = struct {
+            fn run(
+                io: std.Io,
+                s: provider.TranscriptionStream,
+                pcm: []const u8,
+                local_abort: *Latch,
+            ) provider.StreamError!void {
+                const chunk_size: usize = 8192;
+                var offset: usize = 0;
+                while (offset < pcm.len) {
+                    const end = @min(offset + chunk_size, pcm.len);
+                    s.sendAudio(pcm[offset..end]) catch |err| {
+                        local_abort.set(io);
+                        return err;
+                    };
+                    offset = end;
+                }
+                s.finish() catch |err| {
+                    local_abort.set(io);
+                    return err;
+                };
+            }
+        };
+
+        var send_task = self.io.concurrent(Sender.run, .{ self.io, stream_handle, wav.pcm, &stream_abort }) catch |err|
+            return diagnostics.fail("{s}", .{@errorName(err)});
+        var send_awaited = false;
+        defer if (!send_awaited) {
+            stream_abort.set(self.io);
+            _ = send_task.await(self.io) catch {};
+        };
+
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(self.gpa);
+        var event_arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer event_arena.deinit();
+        while (true) {
+            _ = event_arena.reset(.retain_capacity);
+            const ev = stream_handle.nextEvent(event_arena.allocator()) catch |err| {
+                stream_abort.set(self.io);
+                const send_res = send_task.await(self.io);
+                send_awaited = true;
+                if (abort.isSet()) return error.Aborted;
+                var err_buf: [512]u8 = undefined;
+                const detail = stream_handle.lastError(&err_buf);
+                if (detail.len > 0) diagnostics.print("{s}", .{detail});
+                if (err == error.Aborted) {
+                    try send_res;
+                }
+                return err;
+            };
+            progress.mark(self.io);
+            switch (ev) {
+                .interim => {},
+                .final => |segment| {
+                    const trimmed = std.mem.trim(u8, segment, " \t\r\n");
+                    if (trimmed.len > 0) {
+                        if (joined.items.len > 0) try joined.append(self.gpa, ' ');
+                        try joined.appendSlice(self.gpa, trimmed);
+                    }
+                },
+                .done => break,
+            }
+        }
+        send_awaited = true;
+        send_task.await(self.io) catch |err| {
+            if (abort.isSet()) return error.Aborted;
+            var err_buf: [512]u8 = undefined;
+            const detail = stream_handle.lastError(&err_buf);
+            if (detail.len > 0) diagnostics.print("{s}", .{detail});
+            return err;
+        };
+        return arena.dupe(u8, joined.items);
     }
 
     fn readTranscriptionBody(
@@ -345,7 +522,7 @@ pub const Http = struct {
         progress: *Progress,
     ) provider.StreamError!provider.Finish {
         return switch (request.model.shape) {
-            .openai_transcriptions => diagnostics.fail(
+            .openai_transcriptions, .deepgram_ws => diagnostics.fail(
                 "the model {s} is a transcription model, not a chat model",
                 .{request.model.name},
             ),
@@ -1623,7 +1800,7 @@ fn Api(comptime shape: models.Shape) type {
         .anthropic_messages => anthropic_messages,
         .openai_responses => openai_responses,
         .gemini => gemini,
-        .openai_transcriptions => comptime unreachable,
+        .openai_transcriptions, .deepgram_ws => comptime unreachable,
     };
 }
 
@@ -2323,7 +2500,7 @@ test "credential header uses provider override, shape default or winning extra h
                 "\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
             .openai_responses => "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
             .gemini => "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n",
-            .openai_transcriptions => unreachable,
+            .openai_transcriptions, .deepgram_ws => unreachable,
         }, false);
         defer server.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
@@ -4355,6 +4532,7 @@ test {
     _ = chaining;
     _ = strict;
     _ = chat_completions;
+    _ = deepgram_ws;
     _ = anthropic_messages;
     _ = openai_responses;
     _ = openai_transcriptions;
@@ -4400,4 +4578,95 @@ test "gemini parser handles any event stream without crashing or leaking" {
         @embedFile("testdata/gemini_tools.sse"),
         @embedFile("testdata/gemini_thinking.sse"),
     });
+}
+
+test "Http.transcribe runs one-shot WAV over deepgram_ws WebSocket" {
+    const io = testing.io;
+    var arena_s: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_s.deinit();
+    const arena = arena_s.allocator();
+
+    const bind: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var server = try bind.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const Server = struct {
+        fn run(gpa: Allocator, run_io: std.Io, s: *std.Io.net.Server) void {
+            var stream = s.accept(run_io) catch return;
+            defer stream.close(run_io);
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var sr = stream.reader(run_io, &rbuf);
+            var sw = stream.writer(run_io, &wbuf);
+            var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
+            var req = http_srv.receiveHead() catch return;
+            const conn = ws.Conn.accept(gpa, run_io, stream, &req, 1024 * 1024) catch return;
+            defer conn.deinit();
+
+            var got_pcm: usize = 0;
+            while (true) {
+                var msg = conn.readMessage() catch break;
+                defer msg.deinit(gpa);
+                switch (msg) {
+                    .binary => |pcm| got_pcm += pcm.len,
+                    .text => |txt| {
+                        if (std.mem.find(u8, txt, "CloseStream") != null) {
+                            if (got_pcm > 0) {
+                                const reply_json =
+                                    "{\"type\":\"Results\",\"is_final\":true," ++
+                                    "\"channel\":{\"alternatives\":[{\"transcript\":\"one shot ws\"}]}}";
+                                conn.writeText(reply_json) catch break;
+                            }
+                            conn.writeClose(.normal, "") catch break;
+                            break;
+                        }
+                    },
+                    .close, .closed => break,
+                }
+            }
+        }
+    };
+
+    var srv_task = try io.concurrent(Server.run, .{ testing.allocator, io, &server });
+    defer srv_task.await(io);
+
+    const url = try arena.print("ws://127.0.0.1:{d}/v1/listen?interim_results=true", .{port});
+    const entry: models.Entry = .{
+        .name = "nova-3",
+        .id = "nova-3",
+        .provider = "deepgram",
+        .shape = .deepgram_ws,
+        .url = url,
+        .max_output = 0,
+    };
+
+    var http_prov: Http = try .init(testing.allocator, io, .{ .url = url, .token = "dg-key" });
+    defer http_prov.deinit();
+
+    var wav: [44 + 8]u8 = undefined;
+    @memcpy(wav[0..4], "RIFF");
+    std.mem.writeInt(u32, wav[4..8], 36 + 8, .little);
+    @memcpy(wav[8..12], "WAVE");
+    @memcpy(wav[12..16], "fmt ");
+    std.mem.writeInt(u32, wav[16..20], 16, .little);
+    std.mem.writeInt(u16, wav[20..22], 1, .little);
+    std.mem.writeInt(u16, wav[22..24], 1, .little);
+    std.mem.writeInt(u32, wav[24..28], 16_000, .little);
+    std.mem.writeInt(u32, wav[28..32], 32_000, .little);
+    std.mem.writeInt(u16, wav[32..34], 2, .little);
+    std.mem.writeInt(u16, wav[34..36], 16, .little);
+    @memcpy(wav[36..40], "data");
+    std.mem.writeInt(u32, wav[40..44], 8, .little);
+    @memcpy(wav[44..52], "\x01\x00\x02\x00\x03\x00\x04\x00");
+
+    var abort: Latch = .{};
+    var diag: Diagnostics = .{};
+    const text = try http_prov.asProvider().transcribe(
+        arena,
+        .{ .model = &entry, .data = &wav, .media_type = "audio/wav" },
+        &abort,
+        &diag,
+    );
+    try testing.expectEqualStrings("one shot ws", text);
 }

@@ -361,6 +361,8 @@ pub const Session = struct {
         levels: []const Level = &.{},
         /// Its prices. Null when they are unknown.
         cost: ?meter.Cost = null,
+        /// True when the model supports live streaming transcription (`transcribe_stream`).
+        streaming: bool = false,
     };
 
     pub fn deinit(self: Session, gpa: std.mem.Allocator) void {
@@ -617,6 +619,8 @@ pub const Response = struct {
         action_reply,
         /// Verdict and optional profile for a shimmed command.
         sandbox_run: Checked,
+        /// Negotiated model and sample rate for a streaming transcription session.
+        transcribe_stream: TranscribeStreamResult,
         /// Outcome of a restart request: `restarting`, `reloaded`, `pending`
         /// (carrying the delay reason), or `cancelled`.
         restart: RestartResult,
@@ -1328,6 +1332,26 @@ pub const SandboxRun = struct {
     call: u64 = 0,
 };
 
+/// Parameters for opening a streaming transcription session on `core.sock`.
+pub const TranscribeStreamRequest = struct {
+    /// Optional transcription model name (`provider/name` or `name`). Null uses the default.
+    model: ?[]const u8 = null,
+    /// Optional BCP-47 language hint.
+    language: ?[]const u8 = null,
+    /// Optional prompt hint for vocabulary bias.
+    prompt: ?[]const u8 = null,
+    /// PCM16 mono sample rate in Hz.
+    sample_rate: u32 = 16_000,
+};
+
+/// Initial response after opening a `transcribe_stream` session on `core.sock`.
+pub const TranscribeStreamResult = struct {
+    /// Resolved transcription model (`provider/name`).
+    model: []const u8,
+    /// Negotiated PCM16 mono sample rate in Hz.
+    sample_rate: u32,
+};
+
 /// A request from any client to the core.
 pub const Request = struct {
     id: RequestId,
@@ -1481,6 +1505,8 @@ pub const Request = struct {
         /// Shim authorization request for a sandboxed command. May block
         /// waiting for user confirmation.
         sandbox_run: SandboxRun,
+        /// Opens a bidirectional streaming speech-to-text session on `core.sock`.
+        transcribe_stream: TranscribeStreamRequest,
         /// Reloads in place when unchanged, or replaces the core process with
         /// the binary on disk while keeping the session. Any client may send
         /// it. At a safe point, returns `restarting` and execs right away;

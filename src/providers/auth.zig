@@ -30,6 +30,7 @@ pub const default_sources = [_]Source{
     .{ .provider = "google", .env = "GEMINI_API_KEY" },
     .{ .provider = "workers-ai", .env = "CLOUDFLARE_API_TOKEN" },
     .{ .provider = "cloudflare-ai-gateway", .env = "CLOUDFLARE_API_TOKEN" },
+    .{ .provider = "deepgram", .env = "DEEPGRAM_API_KEY" },
 };
 
 /// One entry of the credential file.
@@ -1741,6 +1742,7 @@ test "the default sources name the built-in providers and their variables" {
         .{ "google", "GEMINI_API_KEY" },
         .{ "workers-ai", "CLOUDFLARE_API_TOKEN" },
         .{ "cloudflare-ai-gateway", "CLOUDFLARE_API_TOKEN" },
+        .{ "deepgram", "DEEPGRAM_API_KEY" },
     };
     try testing.expectEqual(expected.len, default_sources.len);
     for (default_sources, expected) |source, want| {

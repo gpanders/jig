@@ -4056,7 +4056,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.answer(reply, .surface_view);
             if (changed) self.queueSurfaceViewHook(req.surface);
         },
-        .sandbox_run => {
+        .sandbox_run, .transcribe_stream => {
             request.deinit(self.core.gpa);
             self.fail(reply, .unsupported);
         },
@@ -5312,6 +5312,7 @@ fn choices(self: *Loop) Allocator.Error![]const protocol.Session.Choice {
             .kind = if (is_transcription) .transcription else .chat,
             .levels = try levels.toOwnedSlice(gpa),
             .cost = entry.cost,
+            .streaming = is_transcription and entry.shape.streamsTranscription(),
         });
     }
     return list.toOwnedSlice(gpa);

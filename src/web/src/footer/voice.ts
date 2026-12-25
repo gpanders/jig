@@ -10,6 +10,52 @@ export interface VoiceRecorder {
   cancel(): void;
 }
 
+export interface StreamingRecorder {
+  stop(): void;
+  cancel(): void;
+}
+
+export interface StreamingRecordingOptions {
+  onChunk: (pcm16: Int16Array) => void;
+  onLimit?: () => void;
+  maxMs?: number;
+  sampleRate?: number;
+}
+
+export interface TranscribeStream {
+  readonly model: string;
+  readonly sampleRate: number;
+  sendAudio(pcm16: Int16Array): void;
+  finish(timeoutMs?: number): Promise<void>;
+  close(): void;
+}
+
+export interface TranscribeStreamOptions {
+  session: string;
+  token: string;
+  sampleRate?: number;
+  model?: string;
+  language?: string;
+  prompt?: string;
+  signal?: AbortSignal;
+  readyTimeoutMs?: number;
+  onInterim: (text: string) => void;
+  onFinal: (text: string) => void;
+  onError: (code: string, message: string) => void;
+  WebSocketCtor?: typeof WebSocket;
+  base?: { protocol: string; host: string };
+}
+
+export class TranscribeStreamError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "TranscribeStreamError";
+    this.code = code;
+  }
+}
+
 export interface RecordingOptions {
   onInterim?: (audio: EncodedAudio) => void;
   onLimit?: () => void;
@@ -48,6 +94,13 @@ export function voiceSupported(): boolean {
   return audioContextCtor() !== null || typeof MediaRecorder !== "undefined";
 }
 
+export function streamingVoiceSupported(): boolean {
+  if (typeof navigator === "undefined" || typeof navigator.mediaDevices?.getUserMedia !== "function") {
+    return false;
+  }
+  return audioContextCtor() !== null && typeof WebSocket !== "undefined";
+}
+
 export function pickAudioMimeType(
   isSupported: (mime: string) => boolean = (mime) =>
     typeof MediaRecorder !== "undefined"
@@ -65,6 +118,37 @@ export function formatDuration(seconds: number): string {
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function joinTranscript(committed: string, interim: string): string {
+  const left = committed.trim();
+  const right = interim.trim();
+  if (!left) return right;
+  if (!right) return left;
+  return `${left} ${right}`;
+}
+
+export function transcribeWsUrl(
+  session: string,
+  token: string,
+  opts?: {
+    sampleRate?: number;
+    model?: string;
+    language?: string;
+    prompt?: string;
+    base?: { protocol: string; host: string };
+  },
+): string {
+  const base = opts?.base ?? globalThis.location;
+  const proto = base.protocol === "https:" ? "wss:" : "ws:";
+  const params = new URLSearchParams();
+  params.set("token", token);
+  if (session) params.set("session", session);
+  params.set("sample_rate", String(opts?.sampleRate ?? TARGET_SAMPLE_RATE));
+  if (opts?.model) params.set("model", opts.model);
+  if (opts?.language) params.set("language", opts.language);
+  if (opts?.prompt) params.set("prompt", opts.prompt);
+  return `${proto}//${base.host}/transcribe?${params.toString()}`;
 }
 
 export function insertTranscript(
@@ -375,4 +459,227 @@ export async function startRecording(options?: RecordingOptions): Promise<VoiceR
   const Ctor = audioContextCtor();
   if (Ctor) return startPcmRecording(Ctor, options);
   return startMediaRecorder(options);
+}
+
+export async function startStreamingRecording(
+  options: StreamingRecordingOptions,
+): Promise<StreamingRecorder> {
+  if (!voiceSupported()) throw new Error("voice recording is not supported in this browser");
+  const Ctor = audioContextCtor();
+  if (!Ctor) throw new Error("AudioContext is required for streaming voice");
+  const targetRate = options.sampleRate ?? TARGET_SAMPLE_RATE;
+
+  const ctx = new Ctor();
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+  } catch (err) {
+    void ctx.close().catch(() => {});
+    throw err;
+  }
+
+  if (ctx.state === "suspended") {
+    await ctx.resume().catch(() => {});
+  }
+
+  const source = ctx.createMediaStreamSource(stream);
+  const processor = ctx.createScriptProcessor(4096, 1, 1);
+  const silence = ctx.createGain();
+  silence.gain.value = 0;
+
+  let stopped = false;
+
+  processor.onaudioprocess = (event) => {
+    if (stopped) return;
+    const channel = event.inputBuffer.getChannelData(0);
+    const down = downsamplePcm(channel, ctx.sampleRate || targetRate, targetRate);
+    if (down.length === 0) return;
+    options.onChunk(toPcm16(down));
+  };
+
+  source.connect(processor);
+  processor.connect(silence);
+  silence.connect(ctx.destination);
+
+  let limitTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    if (!stopped) options.onLimit?.();
+  }, options.maxMs ?? MAX_RECORDING_MS);
+
+  const teardown = () => {
+    if (stopped) return;
+    stopped = true;
+    if (limitTimer) {
+      clearTimeout(limitTimer);
+      limitTimer = null;
+    }
+    processor.onaudioprocess = null;
+    try { source.disconnect(); } catch {}
+    try { processor.disconnect(); } catch {}
+    try { silence.disconnect(); } catch {}
+    for (const track of stream.getTracks()) track.stop();
+    void ctx.close().catch(() => {});
+  };
+
+  return {
+    stop: teardown,
+    cancel: teardown,
+  };
+}
+
+export function openTranscribeStream(options: TranscribeStreamOptions): Promise<TranscribeStream> {
+  if (options.signal?.aborted) {
+    return Promise.reject(new TranscribeStreamError("aborted", "transcription stream aborted"));
+  }
+  const WsCtor = options.WebSocketCtor ?? WebSocket;
+  const sampleRate = options.sampleRate ?? TARGET_SAMPLE_RATE;
+  const readyTimeoutMs = options.readyTimeoutMs ?? 10_000;
+  const url = transcribeWsUrl(options.session, options.token, {
+    sampleRate,
+    model: options.model,
+    language: options.language,
+    prompt: options.prompt,
+    base: options.base,
+  });
+
+  return new Promise<TranscribeStream>((resolve, reject) => {
+    const ws = new WsCtor(url);
+    ws.binaryType = "arraybuffer";
+
+    let ready = false;
+    let closed = false;
+    let finishResolve: (() => void) | null = null;
+    let finishTimer: ReturnType<typeof setTimeout> | null = null;
+    let readyTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearReadyGuards = () => {
+      if (readyTimer) {
+        clearTimeout(readyTimer);
+        readyTimer = null;
+      }
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const settleFinish = () => {
+      if (finishTimer) {
+        clearTimeout(finishTimer);
+        finishTimer = null;
+      }
+      const done = finishResolve;
+      finishResolve = null;
+      done?.();
+    };
+
+    const failBeforeReady = (code: string, message: string) => {
+      if (ready || closed) return;
+      closed = true;
+      clearReadyGuards();
+      try { ws.close(); } catch {}
+      reject(new TranscribeStreamError(code, message));
+    };
+
+    const onAbort = () => {
+      failBeforeReady("aborted", "transcription stream aborted");
+    };
+
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    readyTimer = setTimeout(() => {
+      failBeforeReady("unavailable", "transcription stream timed out");
+    }, readyTimeoutMs);
+
+    ws.onmessage = (event: MessageEvent) => {
+      if (typeof event.data !== "string") return;
+      let msg: { type?: string; text?: string; model?: string; sample_rate?: number; code?: string; message?: string };
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (!ready) {
+        if (msg.type === "ready") {
+          ready = true;
+          clearReadyGuards();
+          resolve({
+            model: msg.model ?? "",
+            sampleRate: msg.sample_rate ?? sampleRate,
+            sendAudio(pcm16: Int16Array) {
+              if (closed || ws.readyState !== WsCtor.OPEN || pcm16.byteLength === 0) return;
+              const bytes = new Uint8Array(pcm16.byteLength);
+              bytes.set(new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength));
+              ws.send(bytes.buffer);
+            },
+            finish(timeoutMs = 5000): Promise<void> {
+              if (closed || ws.readyState !== WsCtor.OPEN) {
+                closed = true;
+                return Promise.resolve();
+              }
+              return new Promise<void>((done) => {
+                finishResolve = done;
+                finishTimer = setTimeout(() => {
+                  closed = true;
+                  try { ws.close(); } catch {}
+                  settleFinish();
+                }, timeoutMs);
+                try {
+                  ws.send(JSON.stringify({ type: "stop" }));
+                } catch {
+                  closed = true;
+                  settleFinish();
+                }
+              });
+            },
+            close() {
+              closed = true;
+              settleFinish();
+              try { ws.close(); } catch {}
+            },
+          });
+          return;
+        }
+        if (msg.type === "error") {
+          failBeforeReady(msg.code ?? "action_failed", msg.message ?? "transcription failed");
+        }
+        return;
+      }
+      if (closed) return;
+      if (msg.type === "interim" && typeof msg.text === "string") {
+        options.onInterim(msg.text);
+      } else if (msg.type === "final" && typeof msg.text === "string") {
+        options.onFinal(msg.text);
+      } else if (msg.type === "done") {
+        closed = true;
+        settleFinish();
+        try { ws.close(); } catch {}
+      } else if (msg.type === "error") {
+        closed = true;
+        options.onError(msg.code ?? "action_failed", msg.message ?? "transcription failed");
+        settleFinish();
+        try { ws.close(); } catch {}
+      }
+    };
+
+    ws.onerror = () => {
+      if (!ready) {
+        failBeforeReady("unavailable", "transcription stream failed to connect");
+      } else if (!closed) {
+        closed = true;
+        options.onError("unavailable", "transcription stream disconnected");
+        settleFinish();
+      }
+    };
+
+    ws.onclose = () => {
+      if (!ready) {
+        failBeforeReady("unavailable", "transcription stream closed before ready");
+      } else {
+        closed = true;
+        settleFinish();
+      }
+    };
+  });
 }

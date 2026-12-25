@@ -6,6 +6,7 @@
         .cache_ttl = 300,
         // Requests with the same value reach the instance that holds the prompt cache.
         .session_header = "x-session-affinity",
+        .credential_header = .{ .name = "authorization", .scheme = "Bearer" },
         .models = .{
             .{
                 .name = "phonellm-mini-alpha-2",
@@ -166,5 +167,24 @@
         .url = "https://generativelanguage.googleapis.com/v1beta/models/",
         .cache_ttl = 1200,
         .catalog = .{ .url = "?pageSize=1000" },
+    },
+    .{
+        .name = "deepgram",
+        .shape = .deepgram_ws,
+        .url = "https://api.deepgram.com/v1/listen",
+        .models = .{
+            .{
+                .name = "flux-general-en",
+                .id = "flux-general-en",
+                .url = "https://api.deepgram.com/v2/listen",
+                .shape = .deepgram_ws,
+            },
+            .{
+                .name = "nova-3",
+                .id = "nova-3",
+                .url = "https://api.deepgram.com/v1/listen?interim_results=true&smart_format=true",
+                .shape = .deepgram_ws,
+            },
+        },
     },
 }

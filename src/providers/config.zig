@@ -817,7 +817,8 @@ test "built-in config provides Workers AI models" {
     );
     try testing.expectEqualStrings("secret", provider.token.?);
     try testing.expectEqualStrings("x-session-affinity", provider.session_header.?);
-    try testing.expectEqual(null, provider.credential_header);
+    try testing.expectEqualStrings("authorization", provider.credential_header.?.name);
+    try testing.expectEqualStrings("Bearer", provider.credential_header.?.scheme.?);
 }
 
 test "built-in AI Gateway provider expands id and routes Anthropic and OpenAI models" {

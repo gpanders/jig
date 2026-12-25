@@ -571,7 +571,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const Fake = if (fake_provider.enabled) fake_provider.Fake else void;
-    var fake: Fake = if (fake_provider.enabled) .{ .io = io, .cwd = cwd } else {};
+    var fake: Fake = if (fake_provider.enabled) .{ .io = io, .gpa = gpa, .cwd = cwd } else {};
     var session_env: serve.SessionEnv = .{
         .gpa = gpa,
         .io = io,
@@ -767,6 +767,7 @@ test {
     _ = @import("web/Subscribers.zig");
     _ = @import("web/Watcher.zig");
     _ = @import("providers/http.zig");
+    _ = @import("providers/deepgram_ws.zig");
     _ = @import("providers/net_test.zig");
     _ = @import("providers/fake.zig");
     _ = @import("testing.zig");

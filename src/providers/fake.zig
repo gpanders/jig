@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/locked.zig").Locked;
 const helpers = @import("../testing.zig");
 const Recorder = @import("http.zig").Recorder;
 const models = @import("models.zig");
@@ -18,6 +19,7 @@ const png = @embedFile("fake.png");
 
 pub const Fake = struct {
     io: std.Io,
+    gpa: std.mem.Allocator = std.heap.smp_allocator,
     /// The directory the tool calls work in.
     cwd: []const u8 = ".",
     /// Delay between characters for the `slow` script.
@@ -26,7 +28,186 @@ pub const Fake = struct {
     transcript: ?[]const u8 = null,
 
     pub fn asProvider(self: *Fake) provider.Provider {
-        return .{ .ctx = self, .streamFn = stream, .transcribeFn = transcribe };
+        return .{
+            .ctx = self,
+            .streamFn = stream,
+            .transcribeFn = transcribe,
+            .openTranscriptionStreamFn = openTranscriptionStream,
+        };
+    }
+
+    const FakeStream = struct {
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        abort: *Latch,
+        transcript: ?[]const u8,
+        state: Locked(QueueState) = .init(.{}),
+        ready: std.Io.Event = .unset,
+
+        const Queued = union(enum) {
+            interim: []u8,
+            final: []u8,
+            done,
+        };
+
+        const QueueState = struct {
+            events: std.ArrayList(Queued) = .empty,
+            head: usize = 0,
+            chunks: usize = 0,
+            finished: bool = false,
+        };
+
+        const default_words = [_][]const u8{ "hello", "world", "from", "fake", "stream" };
+
+        fn create(
+            gpa: std.mem.Allocator,
+            io: std.Io,
+            transcript: ?[]const u8,
+            abort: *Latch,
+        ) std.mem.Allocator.Error!*FakeStream {
+            const self = try gpa.create(FakeStream);
+            self.* = .{
+                .gpa = gpa,
+                .io = io,
+                .abort = abort,
+                .transcript = transcript,
+            };
+            return self;
+        }
+
+        fn asStream(self: *FakeStream) provider.TranscriptionStream {
+            return .{
+                .ctx = self,
+                .sendAudioFn = sendAudio,
+                .finishFn = finish,
+                .nextEventFn = nextEvent,
+                .deinitFn = closeStream,
+            };
+        }
+
+        fn buildProgressive(self: *FakeStream, count: usize) std.mem.Allocator.Error![]u8 {
+            if (self.transcript) |fixed| {
+                var words: std.ArrayList([]const u8) = .empty;
+                defer words.deinit(self.gpa);
+                var it = std.mem.tokenizeAny(u8, fixed, " \t\r\n");
+                while (it.next()) |w| try words.append(self.gpa, w);
+                if (words.items.len == 0) return self.gpa.dupe(u8, fixed);
+                const take = @min(count, words.items.len);
+                return std.mem.join(self.gpa, " ", words.items[0..take]);
+            }
+            const take = @min(count, default_words.len);
+            return std.mem.join(self.gpa, " ", default_words[0..take]);
+        }
+
+        fn sendAudio(ctx: *anyopaque, pcm16: []const u8) provider.StreamError!void {
+            const self: *FakeStream = @ptrCast(@alignCast(ctx));
+            if (self.abort.isSet()) return error.Aborted;
+            if (pcm16.len == 0) return;
+            const guard = self.state.lockCancelable(self.io) catch return error.Aborted;
+            defer guard.unlock(self.io);
+            if (guard.value.finished) return;
+            guard.value.chunks += 1;
+            const text = try self.buildProgressive(guard.value.chunks);
+            errdefer self.gpa.free(text);
+            try guard.value.events.append(self.gpa, .{ .interim = text });
+            self.ready.set(self.io);
+        }
+
+        fn finish(ctx: *anyopaque) provider.StreamError!void {
+            const self: *FakeStream = @ptrCast(@alignCast(ctx));
+            if (self.abort.isSet()) return error.Aborted;
+            const guard = self.state.lockCancelable(self.io) catch return error.Aborted;
+            defer guard.unlock(self.io);
+            if (guard.value.finished) return;
+            guard.value.finished = true;
+            if (guard.value.chunks > 0) {
+                const full = if (self.transcript) |fixed|
+                    try self.gpa.dupe(u8, fixed)
+                else
+                    try std.mem.join(self.gpa, " ", &default_words);
+                errdefer self.gpa.free(full);
+                try guard.value.events.append(self.gpa, .{ .final = full });
+            }
+            try guard.value.events.append(self.gpa, .done);
+            self.ready.set(self.io);
+        }
+
+        fn nextEvent(ctx: *anyopaque, arena: std.mem.Allocator) provider.StreamError!provider.TranscriptEvent {
+            const self: *FakeStream = @ptrCast(@alignCast(ctx));
+            while (true) {
+                if (self.abort.isSet()) return error.Aborted;
+                const popped: ?Queued = blk: {
+                    const guard = self.state.lockCancelable(self.io) catch return error.Aborted;
+                    defer guard.unlock(self.io);
+                    if (guard.value.head < guard.value.events.items.len) {
+                        const item = guard.value.events.items[guard.value.head];
+                        guard.value.head += 1;
+                        if (guard.value.head == guard.value.events.items.len) {
+                            guard.value.events.clearRetainingCapacity();
+                            guard.value.head = 0;
+                            self.ready.reset();
+                        }
+                        break :blk item;
+                    }
+                    self.ready.reset();
+                    break :blk null;
+                };
+                if (popped) |ev| {
+                    switch (ev) {
+                        .interim => |text| {
+                            defer self.gpa.free(text);
+                            return .{ .interim = try arena.dupe(u8, text) };
+                        },
+                        .final => |text| {
+                            defer self.gpa.free(text);
+                            return .{ .final = try arena.dupe(u8, text) };
+                        },
+                        .done => return .done,
+                    }
+                }
+                const Wait = union(enum) {
+                    ready: std.Io.Cancelable!void,
+                    stop: bool,
+                };
+                var buf: [2]Wait = undefined;
+                var select: std.Io.Select(Wait) = .init(self.io, &buf);
+                defer select.cancelDiscard();
+                select.concurrent(.ready, std.Io.Event.wait, .{ &self.ready, self.io }) catch return error.Aborted;
+                select.concurrent(.stop, Latch.wait, .{ self.abort, self.io, .none }) catch return error.Aborted;
+                switch (select.await() catch return error.Aborted) {
+                    .ready => |res| res catch return error.Aborted,
+                    .stop => |set| if (set) return error.Aborted,
+                }
+            }
+        }
+
+        fn closeStream(ctx: *anyopaque) void {
+            const self: *FakeStream = @ptrCast(@alignCast(ctx));
+            const s = &self.state.inner;
+            for (s.events.items[s.head..]) |ev| switch (ev) {
+                .interim, .final => |text| self.gpa.free(text),
+                .done => {},
+            };
+            s.events.deinit(self.gpa);
+            const gpa = self.gpa;
+            self.* = undefined;
+            gpa.destroy(self);
+        }
+    };
+
+    fn openTranscriptionStream(
+        ctx: *anyopaque,
+        request: provider.TranscriptionStreamRequest,
+        abort: *Latch,
+        diagnostics: *provider.Diagnostics,
+    ) provider.StreamError!provider.TranscriptionStream {
+        const self: *Fake = @ptrCast(@alignCast(ctx));
+        if (abort.isSet()) return error.Aborted;
+        if (!request.model.shape.streamsTranscription()) {
+            return diagnostics.fail("the model {s} does not support streaming transcription", .{request.model.name});
+        }
+        const stream_obj = try FakeStream.create(self.gpa, self.io, self.transcript, abort);
+        return stream_obj.asStream();
     }
 
     fn transcribe(
@@ -403,4 +584,37 @@ test "the image script writes a PNG and reads it" {
     const parsed = try std.json.parseFromSlice(Args, testing.allocator, recorder.calls.items[0].args_json, .{});
     defer parsed.deinit();
     try testing.expectStringEndsWith(parsed.value.path, "/fake.png");
+}
+
+test "Fake openTranscriptionStream emits progressive interim words and final plus done on finish" {
+    const model: models.Entry = .{
+        .name = "fake-transcribe-stream",
+        .id = "fake-transcribe-stream",
+        .provider = "fake",
+        .shape = .deepgram_ws,
+        .max_output = 0,
+    };
+    var fake: Fake = .{ .io = testing.io, .gpa = testing.allocator, .transcript = "alpha beta gamma" };
+    var abort: Latch = .{};
+    var diag: provider.Diagnostics = .{};
+    const s = try fake.asProvider().openTranscriptionStream(.{ .model = &model }, &abort, &diag);
+    defer s.deinit();
+
+    var arena_s: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_s.deinit();
+    const arena = arena_s.allocator();
+
+    try s.sendAudio("\x01\x00\x02\x00");
+    const e1 = try s.nextEvent(arena);
+    try testing.expectEqualStrings("alpha", e1.interim);
+
+    try s.sendAudio("\x03\x00\x04\x00");
+    const e2 = try s.nextEvent(arena);
+    try testing.expectEqualStrings("alpha beta", e2.interim);
+
+    try s.finish();
+    const e3 = try s.nextEvent(arena);
+    try testing.expectEqualStrings("alpha beta gamma", e3.final);
+    const e4 = try s.nextEvent(arena);
+    try testing.expect(e4 == .done);
 }

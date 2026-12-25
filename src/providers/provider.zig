@@ -426,6 +426,53 @@ pub const StreamError = error{ Aborted, Http, Provider, ContextOverflow, OutOfMe
 
 pub const Diagnostics = http.Diagnostics;
 
+/// Input to a streaming speech-to-text provider call (`Provider.openTranscriptionStream`).
+pub const TranscriptionStreamRequest = struct {
+    model: *const models.Entry,
+    language: ?[]const u8 = null,
+    prompt: ?[]const u8 = null,
+    sample_rate: u32 = 16_000,
+};
+
+/// One event produced by an active `TranscriptionStream`.
+pub const TranscriptEvent = union(enum) {
+    interim: []const u8,
+    final: []const u8,
+    done,
+};
+
+/// Active bidirectional streaming speech-to-text session.
+pub const TranscriptionStream = struct {
+    ctx: *anyopaque,
+    sendAudioFn: *const fn (ctx: *anyopaque, pcm16: []const u8) StreamError!void,
+    finishFn: *const fn (ctx: *anyopaque) StreamError!void,
+    nextEventFn: *const fn (ctx: *anyopaque, arena: std.mem.Allocator) StreamError!TranscriptEvent,
+    lastErrorFn: ?*const fn (ctx: *anyopaque, out: []u8) []const u8 = null,
+    deinitFn: *const fn (ctx: *anyopaque) void,
+
+    pub fn sendAudio(self: TranscriptionStream, pcm16: []const u8) StreamError!void {
+        return self.sendAudioFn(self.ctx, pcm16);
+    }
+
+    pub fn finish(self: TranscriptionStream) StreamError!void {
+        return self.finishFn(self.ctx);
+    }
+
+    pub fn nextEvent(self: TranscriptionStream, arena: std.mem.Allocator) StreamError!TranscriptEvent {
+        return self.nextEventFn(self.ctx, arena);
+    }
+
+    /// Copies the stream's first recorded error description into `out` and returns the slice.
+    pub fn lastError(self: TranscriptionStream, out: []u8) []const u8 {
+        const func = self.lastErrorFn orelse return "";
+        return func(self.ctx, out);
+    }
+
+    pub fn deinit(self: TranscriptionStream) void {
+        self.deinitFn(self.ctx);
+    }
+};
+
 pub const Provider = struct {
     ctx: *anyopaque,
     streamFn: *const fn (
@@ -442,6 +489,12 @@ pub const Provider = struct {
         abort: *Latch,
         diagnostics: *Diagnostics,
     ) StreamError![]const u8 = null,
+    openTranscriptionStreamFn: ?*const fn (
+        ctx: *anyopaque,
+        request: TranscriptionStreamRequest,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) StreamError!TranscriptionStream = null,
 
     /// Streams one reply to `out` and returns how it ended. Once `abort` is
     /// set, it should return `error.Aborted` soon; `out` may already have
@@ -468,6 +521,18 @@ pub const Provider = struct {
         const func = self.transcribeFn orelse
             return diagnostics.fail("provider does not support transcription", .{});
         return func(self.ctx, arena, request, abort, diagnostics);
+    }
+
+    /// Opens a bidirectional streaming transcription session.
+    pub fn openTranscriptionStream(
+        self: Provider,
+        request: TranscriptionStreamRequest,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) StreamError!TranscriptionStream {
+        const func = self.openTranscriptionStreamFn orelse
+            return diagnostics.fail("provider does not support streaming transcription", .{});
+        return func(self.ctx, request, abort, diagnostics);
     }
 };
 

@@ -1043,13 +1043,17 @@ pub const Core = struct {
                 break :blk if (self.usableTranscription(&self.models[found])) found else null;
             },
             .auto => blk: {
+                var preferred_batch: ?usize = null;
                 var fallback: ?usize = null;
                 for (self.models, 0..) |*entry, index| {
                     if (!self.usableTranscription(entry)) continue;
-                    if (std.mem.eql(u8, entry.name, "gpt-4o-transcribe")) break :blk index;
+                    if (entry.shape.streamsTranscription()) break :blk index;
+                    if (preferred_batch == null and std.mem.eql(u8, entry.name, "gpt-4o-transcribe")) {
+                        preferred_batch = index;
+                    }
                     if (fallback == null) fallback = index;
                 }
-                break :blk fallback;
+                break :blk preferred_batch orelse fallback;
             },
         };
     }
@@ -1954,6 +1958,149 @@ pub const Core = struct {
             },
         };
         return .{ .ok = .{ .text = text, .model = target.full_name } };
+    }
+
+    pub const StreamOpenOutcome = union(enum) {
+        ok: struct {
+            stream: provider.TranscriptionStream,
+            model: []const u8,
+            sample_rate: u32,
+        },
+        err: protocol.Response.Error,
+        oom,
+    };
+
+    /// Opens a streaming speech-to-text session on `req.model` or the default
+    /// streaming transcription model. Safe from any task.
+    pub fn openTranscriptionStream(
+        self: *Core,
+        arena: std.mem.Allocator,
+        req: protocol.TranscribeStreamRequest,
+        abort: *Latch,
+    ) StreamOpenOutcome {
+        if (self.ending.isSet() or abort.isSet()) {
+            return .{ .err = .{ .code = .busy, .message = "core is stopping" } };
+        }
+        const rate = if (req.sample_rate == 0) 16_000 else req.sample_rate;
+        if (rate < 8_000 or rate > 48_000) {
+            return .{ .err = .{ .code = .invalid, .message = "sample_rate must be between 8000 and 48000" } };
+        }
+        const resolved = self.resolveStreamingTranscriptionModel(arena, req.model) catch return .oom;
+        const target = switch (resolved) {
+            .ok => |found| found,
+            .err => |e| return .{ .err = e },
+        };
+        const entry = target.entry;
+        var diag: provider.Diagnostics = .{};
+        const stream_handle = target.prov.openTranscriptionStream(
+            .{
+                .model = &entry,
+                .language = req.language,
+                .prompt = req.prompt,
+                .sample_rate = rate,
+            },
+            abort,
+            &diag,
+        ) catch |err| return switch (err) {
+            error.OutOfMemory => .oom,
+            error.Aborted => .{ .err = .{ .code = .busy, .message = "request aborted" } },
+            else => blk: {
+                const detail = diag.message();
+                const msg = if (detail.len > 0) detail else @errorName(err);
+                const copy = arena.dupe(u8, msg) catch return .oom;
+                break :blk .{ .err = .{ .code = .action_failed, .message = copy } };
+            },
+        };
+        return .{ .ok = .{
+            .stream = stream_handle,
+            .model = target.full_name,
+            .sample_rate = rate,
+        } };
+    }
+
+    const ResolvedStreaming = union(enum) {
+        ok: struct { entry: models.Entry, prov: provider.Provider, full_name: []const u8 },
+        err: protocol.Response.Error,
+    };
+
+    fn resolveStreamingTranscriptionModel(
+        self: *Core,
+        arena: std.mem.Allocator,
+        explicit: ?[]const u8,
+    ) std.mem.Allocator.Error!ResolvedStreaming {
+        const status_guard = self.status_lock.lock(self.io);
+        defer status_guard.unlock(self.io);
+        const index: usize = if (explicit) |name| blk: {
+            const found = models.indexOf(self.models, name) orelse {
+                const msg = if (models.count(self.models, name) > 1)
+                    try arena.print(
+                        "the model {s} is in more than one provider; name it as provider/name",
+                        .{name},
+                    )
+                else
+                    try arena.print("unknown model {s}", .{name});
+                return .{ .err = .{ .code = .unknown_model, .message = msg } };
+            };
+            if (self.models[found].pending) {
+                return .{ .err = .{
+                    .code = .unknown_model,
+                    .message = try arena.print("unknown model {s}", .{name}),
+                } };
+            }
+            break :blk found;
+        } else blk: {
+            switch (self.transcription_model) {
+                .disabled => return .{ .err = .{ .code = .no_model, .message = "transcription is disabled" } },
+                .named => |name| {
+                    const found = models.indexOf(self.models, name) orelse return .{ .err = .{
+                        .code = .no_model,
+                        .message = try arena.print("the transcription model {s} is not available", .{name}),
+                    } };
+                    if (!self.usableTranscription(&self.models[found])) return .{ .err = .{
+                        .code = .no_model,
+                        .message = try arena.print("the transcription model {s} is not available", .{name}),
+                    } };
+                    break :blk found;
+                },
+                .auto => {
+                    var has_batch = false;
+                    for (self.models, 0..) |*cand, ci| {
+                        if (!self.usableTranscription(cand)) continue;
+                        if (cand.shape.streamsTranscription()) break :blk ci;
+                        has_batch = true;
+                    }
+                    if (has_batch) {
+                        return .{ .err = .{
+                            .code = .unsupported,
+                            .message = "no streaming transcription model is available",
+                        } };
+                    }
+                    return .{ .err = .{ .code = .no_model, .message = "no transcription model is available" } };
+                },
+            }
+        };
+        const entry = self.models[index];
+        if (entry.shape.kind() != .transcription or !entry.shape.streamsTranscription()) {
+            return .{ .err = .{
+                .code = .unsupported,
+                .message = try arena.print(
+                    "the model {s} does not support streaming transcription",
+                    .{self.full_names[index]},
+                ),
+            } };
+        }
+        const prov = self.providerOf(&entry) orelse {
+            const name = explicit orelse self.full_names[index];
+            return .{ .err = .{
+                .code = .no_model,
+                .message = try arena.print("the provider of {s} is not available", .{name}),
+            } };
+        };
+        return .{ .ok = .{
+            .entry = entry,
+            .prov = prov,
+            .full_name = try arena.dupe(u8, self.full_names[index]),
+        } };
     }
 
     const ResolvedTranscription = union(enum) {
@@ -32356,6 +32503,48 @@ test "interim transcription prefers same-provider mini model without overriding 
         .interim = true,
     });
     try testing.expectEqualStrings("local/whisper", custom_interim.ok.model);
+
+    var abort: Latch = .{};
+    const batch_only_stream = auto_core.openTranscriptionStream(arena, .{}, &abort);
+    try testing.expectEqual(protocol.Response.Error.Code.unsupported, batch_only_stream.err.code);
+
+    var dg_fake: FakeProvider = .{ .io = io, .gpa = testing.allocator, .transcript = "streamed words" };
+    const mixed_entries = [_]models.Entry{
+        .{ .name = "chat", .id = "chat", .provider = "openai", .max_output = 1024 },
+        .{
+            .name = "gpt-4o-transcribe",
+            .id = "gpt-4o-transcribe",
+            .provider = "openai",
+            .shape = .openai_transcriptions,
+            .max_output = 0,
+        },
+        .{
+            .name = "nova-3",
+            .id = "nova-3",
+            .provider = "deepgram",
+            .shape = .deepgram_ws,
+            .max_output = 0,
+        },
+    };
+    const mixed_providers = [_]Core.NamedProvider{
+        .{ .name = "openai", .provider = openai_fake.asProvider() },
+        .{ .name = "deepgram", .provider = dg_fake.asProvider() },
+    };
+    const stream_core = try Core.init(testing.allocator, io, .{
+        .environ = .empty,
+        .providers = &mixed_providers,
+        .base_prompt = "sys",
+        .registry = &reg,
+        .models = &mixed_entries,
+        .model = 0,
+        .cwd = ".",
+    });
+    defer stream_core.deinit();
+    const auto_pick = stream_core.transcribe(arena, .{ .data = "RIFF", .media_type = "audio/wav" });
+    try testing.expectEqualStrings("deepgram/nova-3", auto_pick.ok.model);
+    const opened = stream_core.openTranscriptionStream(arena, .{}, &abort);
+    defer opened.ok.stream.deinit();
+    try testing.expectEqualStrings("deepgram/nova-3", opened.ok.model);
 }
 
 test "prompt_send.audio rejects whitespace-only transcripts and joins text prefix" {

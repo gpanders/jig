@@ -2163,6 +2163,9 @@ test("composer voice button streams live interim text and leaves the transcript 
             setTimeout(() => {
               proc.onaudioprocess?.({ inputBuffer: { getChannelData: () => pcm } });
             }, 50);
+            setTimeout(() => {
+              proc.onaudioprocess?.({ inputBuffer: { getChannelData: () => pcm } });
+            }, 150);
           },
           disconnect() {},
         };
@@ -2185,14 +2188,44 @@ test("composer voice button streams live interim text and leaves the transcript 
   await evaluate(`${mic}.click()`);
   const stopBtn = `document.querySelector('footer button[aria-label="Stop and transcribe"]')`;
   await until(stopBtn);
-  await until(`document.querySelector("footer textarea")?.value?.startsWith("transcribed audio/wav (")`);
+  await until(`document.querySelector("footer textarea")?.value === "hello world"`);
 
   await evaluate(`${stopBtn}.click()`);
   await until(`document.querySelector('footer button.send[aria-label="Send"]')`);
   const transcribed = await evaluate(`document.querySelector("footer textarea")?.value`);
-  assert.ok(transcribed.startsWith("transcribed audio/wav ("), transcribed);
+  assert.equal(transcribed, "hello world from fake stream");
   await evaluate(`document.querySelector('footer button.send[aria-label="Send"]').click()`);
   await until(`paneText(0).includes(${JSON.stringify(transcribed)})`);
+
+  // Verify transparent fallback to batch transcription when /transcribe returns unsupported.
+  await evaluate(`(() => {
+    const NativeWs = window.WebSocket;
+    window.__origWs = NativeWs;
+    window.WebSocket = class UnsupportedWs {
+      static OPEN = 1;
+      readyState = 1;
+      binaryType = "";
+      constructor() {
+        setTimeout(() => {
+          this.onmessage?.({ data: JSON.stringify({ type: "error", code: "unsupported", message: "batch only" }) });
+        }, 10);
+      }
+      send() {}
+      close() { this.readyState = 3; }
+    };
+  })()`);
+  try {
+    await until(mic);
+    await evaluate(`${mic}.click()`);
+    await until(stopBtn);
+    await until(`document.querySelector("footer textarea")?.value?.startsWith("transcribed audio/wav (")`);
+    await evaluate(`${stopBtn}.click()`);
+    await until(`document.querySelector('footer button.send[aria-label="Send"]')`);
+    const batchText = await evaluate(`document.querySelector("footer textarea")?.value`);
+    assert.ok(batchText.startsWith("transcribed audio/wav ("), batchText);
+  } finally {
+    await evaluate(`if (window.__origWs) window.WebSocket = window.__origWs;`);
+  }
 });
 
 /** Starts a proxy to `jig web` on `port`, or on a free port. It answers with `state.status` when that is set. */

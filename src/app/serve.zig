@@ -11,6 +11,7 @@ const Core = @import("../core/core.zig").Core;
 const Place = @import("../core/Place.zig");
 const extension = @import("../lua/extension.zig");
 const http_client = @import("../net/http.zig");
+const ws = @import("../net/ws.zig");
 const agents = @import("../prompt/agents.zig");
 const docs = @import("../prompt/docs.zig");
 const FileCache = @import("../prompt/FileCache.zig");
@@ -24,7 +25,9 @@ const auth = @import("../providers/auth.zig");
 const catalog = @import("../providers/catalog.zig");
 const config = @import("../providers/config.zig");
 const fake_provider = @import("../providers/fake.zig");
+const http_provider = @import("../providers/http.zig");
 const models = @import("../providers/models.zig");
+const providers = @import("../providers/provider.zig");
 const provider_testing = @import("../providers/testing.zig");
 const runtime = @import("../runtime/runtime.zig");
 const denials = @import("../sandbox/denials.zig");
@@ -56,7 +59,14 @@ const fake_transcribe_model: models.Entry = .{
     .shape = .openai_transcriptions,
     .max_output = 0,
 };
-const fake_models = [_]models.Entry{ fake_model, fake_transcribe_model };
+const fake_transcribe_stream_model: models.Entry = .{
+    .name = "fake-transcribe-stream",
+    .id = "fake-transcribe-stream",
+    .provider = config.fake_provider,
+    .shape = .deepgram_ws,
+    .max_output = 0,
+};
+const fake_models = [_]models.Entry{ fake_model, fake_transcribe_model, fake_transcribe_stream_model };
 
 pub fn bootstrapHost(
     gpa: std.mem.Allocator,
@@ -1765,11 +1775,98 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
     var stdio: ?*Connection = if (options.stdio) try core.connect(end.sink(), end.hangup()) else null;
     defer if (stdio) |link| link.close();
     if (stdio) |link| core.setOwner(link);
+    const CoreTranscriber = struct {
+        const StreamBox = struct {
+            gpa: std.mem.Allocator,
+            inner: providers.TranscriptionStream,
+
+            fn sendAudio(ctx: *anyopaque, pcm16: []const u8) runtime.TranscribeStream.Error!void {
+                const self: *StreamBox = @ptrCast(@alignCast(ctx));
+                self.inner.sendAudio(pcm16) catch |err| return mapStreamErr(err);
+            }
+
+            fn finish(ctx: *anyopaque) runtime.TranscribeStream.Error!void {
+                const self: *StreamBox = @ptrCast(@alignCast(ctx));
+                self.inner.finish() catch |err| return mapStreamErr(err);
+            }
+
+            fn nextEvent(
+                ctx: *anyopaque,
+                arena: std.mem.Allocator,
+            ) runtime.TranscribeStream.Error!runtime.TranscribeStream.Event {
+                const self: *StreamBox = @ptrCast(@alignCast(ctx));
+                const ev = self.inner.nextEvent(arena) catch |err| return mapStreamErr(err);
+                return switch (ev) {
+                    .interim => |t| .{ .interim = t },
+                    .final => |t| .{ .final = t },
+                    .done => .done,
+                };
+            }
+
+            fn lastError(ctx: *anyopaque, buf: []u8) []const u8 {
+                const self: *StreamBox = @ptrCast(@alignCast(ctx));
+                return self.inner.lastError(buf);
+            }
+
+            fn close(ctx: *anyopaque) void {
+                const self: *StreamBox = @ptrCast(@alignCast(ctx));
+                self.inner.deinit();
+                const gpa = self.gpa;
+                self.* = undefined;
+                gpa.destroy(self);
+            }
+
+            fn mapStreamErr(err: providers.StreamError) runtime.TranscribeStream.Error {
+                return switch (err) {
+                    error.Aborted => error.Aborted,
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.Failed,
+                };
+            }
+        };
+
+        fn open(
+            ctx: *anyopaque,
+            arena: std.mem.Allocator,
+            req: protocol.TranscribeStreamRequest,
+            abort: *Latch,
+        ) runtime.Transcriber.OpenOutcome {
+            const c: *Core = @ptrCast(@alignCast(ctx));
+            return switch (c.openTranscriptionStream(arena, req, abort)) {
+                .ok => |ok| blk: {
+                    const box = c.gpa.create(StreamBox) catch {
+                        ok.stream.deinit();
+                        break :blk .oom;
+                    };
+                    box.* = .{ .gpa = c.gpa, .inner = ok.stream };
+                    break :blk .{ .ok = .{
+                        .stream = .{
+                            .ctx = box,
+                            .sendAudioFn = StreamBox.sendAudio,
+                            .finishFn = StreamBox.finish,
+                            .nextEventFn = StreamBox.nextEvent,
+                            .lastErrorFn = StreamBox.lastError,
+                            .closeFn = StreamBox.close,
+                        },
+                        .model = ok.model,
+                        .sample_rate = ok.sample_rate,
+                    } };
+                },
+                .err => |e| .{ .err = e },
+                .oom => .oom,
+            };
+        }
+    };
     var socket_ui: remote.SocketUi = .{ .core = core };
     const socket: ?*runtime.Socket = if (options.runtime) |runtime_dir| socket: {
         const listen: runtime.Socket.Options = .{
             .decider = if (options.shim_set) |set| set.decider else null,
             .ui = socket_ui.ui(),
+            .transcriber = .{
+                .ctx = core,
+                .open = CoreTranscriber.open,
+                .shutdown = &core.ending,
+            },
         };
         break :socket runtime.Socket.listen(init.gpa, io, runtime_dir.root, listen) catch |err| {
             core.sendNotice(.err, try init.arena.allocator().print("other UIs cannot connect: {t}", .{err}));
@@ -3521,6 +3618,77 @@ test "a place has the problems, skills, agents and default model of its director
     try testing.expectEqual(0, a.problems.len);
     try testing.expectEqual(null, a.agents.?.find("helper"));
     try testing.expectEqual(null, a.agents.?.root_agent.?.model);
+}
+
+test "Core.openTranscriptionStream surfaces post-open Deepgram Error frame without dangling diagnostics" {
+    const io = testing.io;
+    var arena_s: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_s.deinit();
+    const arena = arena_s.allocator();
+
+    const bind: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = try bind.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(gpa: std.mem.Allocator, s_io: std.Io, l: *std.Io.net.Server) void {
+            const stream = l.accept(s_io) catch return;
+            defer stream.close(s_io);
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var sr = stream.reader(s_io, &rbuf);
+            var sw = stream.writer(s_io, &wbuf);
+            var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
+            var req = http_srv.receiveHead() catch return;
+            const conn = ws.Conn.accept(gpa, s_io, stream, &req, 64 * 1024) catch return;
+            defer conn.deinit();
+            var pcm = conn.readMessage() catch return;
+            defer pcm.deinit(gpa);
+            conn.writeText("{\"type\":\"Error\",\"description\":\"bad audio encoding\"}") catch return;
+        }
+    };
+    var srv_task = try io.concurrent(Server.run, .{ testing.allocator, io, &listener });
+    defer srv_task.await(io);
+
+    const url = try arena.print("ws://127.0.0.1:{d}/v1/listen", .{port});
+    var http_prov: http_provider.Http = try .init(testing.allocator, io, .{ .url = url, .token = "dg-key" });
+    defer http_prov.deinit();
+
+    const entries = [_]models.Entry{
+        .{ .name = "chat", .id = "chat", .provider = "deepgram", .max_output = 1024 },
+        .{
+            .name = "nova-3",
+            .id = "nova-3",
+            .provider = "deepgram",
+            .shape = .deepgram_ws,
+            .url = url,
+            .max_output = 0,
+        },
+    };
+    var builder: Registry.Builder = try .init(arena);
+    const reg = builder.registry();
+    const named = [_]Core.NamedProvider{.{ .name = "deepgram", .provider = http_prov.asProvider() }};
+    const core = try Core.init(testing.allocator, io, .{
+        .environ = .empty,
+        .providers = &named,
+        .base_prompt = "sys",
+        .registry = &reg,
+        .models = &entries,
+        .model = 0,
+        .cwd = ".",
+    });
+    defer core.deinit();
+
+    var abort: Latch = .{};
+    const opened = core.openTranscriptionStream(arena, .{}, &abort);
+    const stream = opened.ok.stream;
+    defer stream.deinit();
+
+    try stream.sendAudio("\x01\x00\x02\x00");
+    try testing.expectError(error.Provider, stream.nextEvent(arena));
+    var err_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("bad audio encoding", stream.lastError(&err_buf));
 }
 
 const testing = std.testing;
