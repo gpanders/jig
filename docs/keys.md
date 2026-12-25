@@ -128,6 +128,7 @@ table.insert(event.options.keys, {
 
 See [Compaction](configuration.md#compaction).
 - `mcp_refresh` (unbound): available when MCP servers are configured. Refreshes tool catalogs and reconnects failed servers without restarting the core. Accepts `{ server = "<name>" }` to target one server, or omits `server` to refresh all configured servers.
+- `set_transcription_model` (unbound): available when a [transcription model](configuration.md#transcription-model) other than the active one can be selected. Selects the model that transcribes voice prompts. Accepts `{ model = "provider/name" }`, or `{ model = "auto" }` for automatic selection.
 
 ### Tool actions
 

@@ -438,11 +438,24 @@ pub fn flushTitle(self: *Session) void {
     self.keep(file.setTitle(text));
 }
 
-/// Writes pending persisted variables to `journal`. Called only by the task
-/// that currently owns this session.
+/// Writes pending persisted variables, and the root's chosen transcription
+/// model, to `journal`. Called only by the task that currently owns this
+/// session.
 pub fn flushVars(self: *Session) void {
-    if (self.isRoot()) if (self.core.currentVars()) |vars| self.recordVars(.session, vars);
+    if (self.isRoot()) {
+        if (self.core.currentVars()) |vars| self.recordVars(.session, vars);
+        self.recordTranscriptionModel();
+    }
     self.recordVars(.agent, &self.vars);
+}
+
+fn recordTranscriptionModel(self: *Session) void {
+    if (!self.loaded) return;
+    const file = self.recorder() orelse return;
+    const gpa = self.core.gpa;
+    const chosen = (self.core.takeTranscriptionChoice(gpa) catch return) orelse return;
+    defer gpa.free(chosen);
+    self.keep(file.setTranscriptionModel(chosen));
 }
 
 fn recordVars(self: *Session, scope: Journal.Var.Scope, vars: *Vars) void {

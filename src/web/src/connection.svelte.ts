@@ -62,9 +62,9 @@ export class Connection {
     return this.models.filter((choice) => choice.kind !== "transcription");
   }
 
-  /** Speech-to-text models available for transcription. */
-  get transcriptionModels(): SessionChoice[] {
-    return this.models.filter((choice) => choice.kind === "transcription");
+  /** Whether the core can transcribe voice prompts. */
+  get canTranscribe(): boolean {
+    return this.models.some((choice) => choice.kind === "transcription" && choice.default);
   }
 
   /** Whether the core is currently attached and accepting live requests. */

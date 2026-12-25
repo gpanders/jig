@@ -165,3 +165,42 @@ fn fuzzRecovery(_: void, smith: *testing.Smith) !void {
     const end = call + 1 + smith.index(prompts.len - call);
     _ = try crashWhileWriting(start, seed, ops, call, end);
 }
+
+test "a chosen transcription model survives a power loss once it is written" {
+    for (0..4) |seed| {
+        var ops: u64 = 0;
+        while (true) : (ops += 1) {
+            try testing.expect(ops < 1000);
+            var world: mar.World = try .init(std.heap.smp_allocator, .{ .seed = seed });
+            defer world.deinit();
+            const sim = try world.simulate(.{ .disk = .{ .sector_size = 16 } });
+            const io = sim.env.io();
+            try std.Io.Dir.cwd().createDirPath(io, "sessions");
+            try sim.env.disk.syncDir(.{ .path = "." });
+            const dir = try std.Io.Dir.cwd().openDir(io, "sessions", .{});
+            var journal: Journal = undefined;
+            try journal.create(io, dir, id, "/work");
+            try journal.setTranscriptionModel("a/first");
+            try sim.control.disk.setFaults(.{
+                .crash_lost_write_rate = .percent(50),
+                .crash_torn_write_rate = .percent(50),
+            });
+            try sim.control.disk.crashAfterOps(ops);
+            const written = if (journal.setTranscriptionModel("a/second")) |_| true else |_| false;
+            const finished = try sim.control.disk.disarmCrash();
+            if (finished) try sim.control.disk.crash();
+            try sim.control.disk.restart();
+            try sim.control.process.restart(0);
+
+            const after = try std.Io.Dir.cwd().openDir(io, "sessions", .{});
+            defer after.close(io);
+            var again: Journal = undefined;
+            const loaded = try again.open(testing.allocator, io, after, id, null);
+            defer loaded.deinit(testing.allocator);
+            defer again.close();
+            const name = loaded.transcription_model.?;
+            if (written or !std.mem.eql(u8, name, "a/first")) try testing.expectEqualStrings("a/second", name);
+            if (finished) break;
+        }
+    }
+}

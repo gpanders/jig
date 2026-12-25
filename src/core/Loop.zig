@@ -3068,11 +3068,12 @@ fn refreshCustomActions(self: *Loop) bool {
 }
 
 /// Contextual core actions that `agent` can run now: `recall`, `send_now`,
-/// `interrupt`, `compact`, `mcp_refresh`, and `stop`.
+/// `interrupt`, `compact`, `mcp_refresh`, `set_transcription_model`, and `stop`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
-    assert(buffer.len >= 6);
+    assert(buffer.len >= 7);
     var count: usize = 0;
     const has_mcp_refresh = if (self.core.currentRegistry().dynamic) |dyn| dyn.refresh != null else false;
+    const has_transcription_models = self.canSwitchTranscriptionModel();
     if (self.selectionOf(agent).isNone()) {
         if (self.functions > 0) {
             buffer[count] = actions.interrupt;
@@ -3080,6 +3081,10 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         }
         if (has_mcp_refresh) {
             buffer[count] = actions.mcp_refresh;
+            count += 1;
+        }
+        if (has_transcription_models) {
+            buffer[count] = actions.set_transcription_model;
             count += 1;
         }
         if (!self.tree.subtreeQuiescent(agent.number)) {
@@ -3107,6 +3112,10 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
     }
     if (has_mcp_refresh) {
         buffer[count] = actions.mcp_refresh;
+        count += 1;
+    }
+    if (has_transcription_models) {
+        buffer[count] = actions.set_transcription_model;
         count += 1;
     }
     if (!self.tree.subtreeQuiescent(agent.number)) {
@@ -3398,6 +3407,9 @@ fn runNamedAction(
     if (std.mem.eql(u8, name, actions.mcp_refresh.name)) {
         return self.startMcpRefresh(args_json, reply);
     }
+    if (std.mem.eql(u8, name, actions.set_transcription_model.name)) {
+        return self.setTranscriptionModel(args_json);
+    }
     if (self.runAction(agent, from, name, call_id, args_json)) return .ran;
     for (self.custom_actions) |entry| {
         if (!std.mem.eql(u8, entry.available.name, name)) continue;
@@ -3440,6 +3452,9 @@ fn runActionOptions(
 ) ActionRun {
     if (std.mem.eql(u8, name, actions.mcp_refresh.name) and std.mem.eql(u8, param, "server")) {
         return self.answerMcpServerOptions(reply);
+    }
+    if (std.mem.eql(u8, name, actions.set_transcription_model.name) and std.mem.eql(u8, param, "model")) {
+        return self.answerTranscriptionModelOptions(reply);
     }
     for (self.custom_actions) |entry| {
         if (!std.mem.eql(u8, entry.available.name, name)) continue;
@@ -3504,6 +3519,76 @@ fn startMcpRefresh(self: *Loop, args_json: []const u8, reply: ?Reply) ActionRun 
 }
 
 const max_transcribe_workers: u32 = 4;
+
+/// Whether a transcription model other than the active one can be selected.
+fn canSwitchTranscriptionModel(self: *Loop) bool {
+    const core = self.core;
+    if (core.transcription_model == .disabled) return false;
+    return core.countTranscriptionModels() > @intFromBool(core.hasTranscriptionModel());
+}
+
+fn setTranscriptionModel(self: *Loop, args_json: []const u8) ActionRun {
+    const core = self.core;
+    if (!self.canSwitchTranscriptionModel()) return .unknown;
+    const parsed = std.json.parseFromSlice(
+        actions.SetTranscriptionModelArgs,
+        core.gpa,
+        args_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => .busy,
+        else => .invalid,
+    };
+    defer parsed.deinit();
+    const wanted = parsed.value.model;
+    if (std.mem.eql(u8, wanted, actions.SetTranscriptionModelArgs.automatic)) {
+        core.setTranscriptionModel(.auto) catch return .busy;
+    } else {
+        const index = models.indexOf(core.models, wanted) orelse return .invalid;
+        if (!core.usableTranscription(&core.models[index])) return .invalid;
+        core.setTranscriptionModel(.{ .named = core.full_names[index] }) catch return .busy;
+    }
+    self.flushVars(self.rootAgent());
+    if (self.choices()) |list| self.send(.{ .models = list }) else |_| self.lose(self.rootAgent(), .models);
+    self.publish();
+    return .ran;
+}
+
+fn answerTranscriptionModelOptions(self: *Loop, reply: Reply) ActionRun {
+    const core = self.core;
+    if (!self.canSwitchTranscriptionModel()) return .unknown;
+    var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
+    defer arena_state.deinit();
+    const result = self.transcriptionModelOptions(arena_state.allocator()) catch return .busy;
+    const copy = deep.dupe(core.gpa, result) catch return .busy;
+    self.answer(reply, .{ .action_options = copy });
+    return .pending;
+}
+
+fn transcriptionModelOptions(self: *Loop, arena: Allocator) Allocator.Error!actions.OptionsResult {
+    const core = self.core;
+    const automatic = core.automaticTranscriptionModel();
+    const current: ?usize = switch (core.transcription_model) {
+        .named => |name| models.indexOf(core.models, name),
+        .auto, .disabled => null,
+    };
+    var options: std.ArrayList(actions.ParamOption) = .empty;
+    try options.append(arena, .{
+        .label = "Automatic",
+        .detail = if (automatic) |index| core.full_names[index] else "",
+        .value = .{ .text = "\"" ++ actions.SetTranscriptionModelArgs.automatic ++ "\"" },
+    });
+    var selected: u32 = 0;
+    for (core.models, core.full_names, 0..) |*entry, name, index| {
+        if (!core.usableTranscription(entry)) continue;
+        if (index == current) selected = @intCast(options.items.len);
+        try options.append(arena, .{
+            .label = name,
+            .value = .{ .text = try std.json.Stringify.valueAlloc(arena, name, .{}) },
+        });
+    }
+    return .{ .options = options.items, .selected = try arena.dupe(u32, &.{selected}) };
+}
 
 fn createTranscribePromptTask(
     gpa: Allocator,
@@ -5166,6 +5251,7 @@ fn describeSession(self: *Loop) protocol.Session {
 /// The models that can be selected, with their levels, in `gpa`.
 fn choices(self: *Loop) Allocator.Error![]const protocol.Session.Choice {
     const gpa = self.core.gpa;
+    const default_transcription = self.core.defaultTranscriptionModel();
     var list: std.ArrayList(protocol.Session.Choice) = .empty;
     errdefer {
         for (list.items) |choice| {
@@ -5194,6 +5280,7 @@ fn choices(self: *Loop) Allocator.Error![]const protocol.Session.Choice {
             .kind = if (is_transcription) .transcription else .chat,
             .levels = try levels.toOwnedSlice(gpa),
             .cost = entry.cost,
+            .default = is_transcription and index == default_transcription,
         });
     }
     return list.toOwnedSlice(gpa);

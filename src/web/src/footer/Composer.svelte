@@ -25,7 +25,7 @@
   let voiceGen = 0;
 
   const voiceAvailable = voiceSupported();
-  const canVoice = $derived(voiceAvailable && connection.transcriptionModels.length > 0);
+  const canVoice = $derived(voiceAvailable && connection.canTranscribe);
   const promptEmpty = $derived(!pane.prompt.trim() && pane.attachments.length === 0 && !pane.recording);
 
   // An on-screen keyboard has no Shift+Enter, so Enter adds a line and the button sends.

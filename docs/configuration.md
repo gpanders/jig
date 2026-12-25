@@ -216,6 +216,8 @@ jig.models.transcription = false -- reject voice prompts
 
 When `jig.models.transcription` is `nil`, Jig uses `gpt-4o-transcribe` if it is available, and otherwise the first available transcription model. The built-in transcription models are `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, and `whisper-1` of `openai`, and `nova-3` of `deepgram`. A model is available when its provider has a credential. When `jig.models.transcription` is `false`, the core rejects prompts that have audio.
 
+The `set_transcription_model` action ("Switch transcription model") selects another available transcription model for the session. The session file records the selection, which replaces `jig.models.transcription` when the session is resumed, unless that is `false`. If the selected model becomes unavailable, Jig rejects prompts that have audio until you select another model.
+
 ## Provider credentials
 
 `jig.auth` configures where each provider gets its credential. Providers hold no secrets directly. Jig checks sources in this order:

@@ -104,8 +104,10 @@ pub const Core = struct {
     full_names: []const []const u8,
     /// The names of the models that the core started with, which it frees.
     own_names: []const []const u8,
-    /// Default transcription model selection configured at startup. Immutable after init.
+    /// Default transcription model selection. Written only by the loop, under `status_lock`.
     transcription_model: models.TranscriptionDefault = .auto,
+    /// Whether the session file lacks the current `transcription_model`.
+    transcription_model_dirty: bool = false,
     /// The sessions that run or can run, the root first. Guarded by
     /// `status_lock`.
     sessions: std.ArrayList(*Session) = .empty,
@@ -819,6 +821,10 @@ pub const Core = struct {
         model: ?usize,
         /// Default transcription model selection (`jig.models.transcription`).
         transcription_model: models.TranscriptionDefault = .auto,
+        /// The transcription model that the user chose in an earlier run of the
+        /// session, empty for automatic. Replaces `transcription_model` unless
+        /// that disables transcription.
+        chosen_transcription_model: ?[]const u8 = null,
         level: protocol.Level = protocol.default_level,
         cwd: []const u8,
         /// The root agent's id. Empty for a new id. Copied by `init`.
@@ -1007,31 +1013,83 @@ pub const Core = struct {
         return model.shape.kind() == .transcription and !model.pending and self.providerOf(model) != null;
     }
 
-    /// Index of the default transcription model under `status_lock`, or null when unavailable or disabled.
-    pub fn defaultTranscriptionModelLocked(self: *const Core) ?usize {
+    /// Index of the active transcription model, or null when unavailable or disabled.
+    pub fn defaultTranscriptionModel(self: *Core) ?usize {
+        const status_guard = self.status_lock.lock(self.io);
+        defer status_guard.unlock(self.io);
+        return self.defaultTranscriptionModelLocked();
+    }
+
+    /// Index of the model that automatic selection picks, or null when none can be used.
+    pub fn automaticTranscriptionModel(self: *Core) ?usize {
+        const status_guard = self.status_lock.lock(self.io);
+        defer status_guard.unlock(self.io);
+        return self.automaticTranscriptionModelLocked();
+    }
+
+    fn defaultTranscriptionModelLocked(self: *const Core) ?usize {
         return switch (self.transcription_model) {
             .disabled => null,
             .named => |name| blk: {
                 const found = models.indexOf(self.models, name) orelse break :blk null;
                 break :blk if (self.usableTranscription(&self.models[found])) found else null;
             },
-            .auto => blk: {
-                var fallback: ?usize = null;
-                for (self.models, 0..) |*entry, index| {
-                    if (!self.usableTranscription(entry)) continue;
-                    if (std.mem.eql(u8, entry.name, "gpt-4o-transcribe")) break :blk index;
-                    if (fallback == null) fallback = index;
-                }
-                break :blk fallback;
-            },
+            .auto => self.automaticTranscriptionModelLocked(),
         };
+    }
+
+    fn automaticTranscriptionModelLocked(self: *const Core) ?usize {
+        var fallback: ?usize = null;
+        for (self.models, 0..) |*entry, index| {
+            if (!self.usableTranscription(entry)) continue;
+            if (std.mem.eql(u8, entry.name, "gpt-4o-transcribe")) return index;
+            if (fallback == null) fallback = index;
+        }
+        return fallback;
     }
 
     /// Whether a default transcription model is configured and usable.
     pub fn hasTranscriptionModel(self: *Core) bool {
+        return self.defaultTranscriptionModel() != null;
+    }
+
+    /// How many transcription models can be used.
+    pub fn countTranscriptionModels(self: *Core) usize {
         const status_guard = self.status_lock.lock(self.io);
         defer status_guard.unlock(self.io);
-        return self.defaultTranscriptionModelLocked() != null;
+        var count: usize = 0;
+        for (self.models) |*entry| count += @intFromBool(self.usableTranscription(entry));
+        return count;
+    }
+
+    /// Makes `choice` the active transcription model and saves it with the
+    /// session. Called only by the loop, and not while transcription is disabled.
+    pub fn setTranscriptionModel(self: *Core, choice: union(enum) { auto, named: []const u8 }) error{OutOfMemory}!void {
+        const next: models.TranscriptionDefault = switch (choice) {
+            .auto => .auto,
+            .named => |name| .{ .named = try self.gpa.dupe(u8, name) },
+        };
+        const status_guard = self.status_lock.lock(self.io);
+        defer status_guard.unlock(self.io);
+        std.debug.assert(self.transcription_model != .disabled);
+        const old = self.transcription_model;
+        self.transcription_model = next;
+        self.transcription_model_dirty = true;
+        if (old == .named) self.gpa.free(old.named);
+    }
+
+    /// Copies the choice of `setTranscriptionModel` that is not saved yet,
+    /// empty for automatic. Returns null when there is none.
+    pub fn takeTranscriptionChoice(self: *Core, gpa: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+        const status_guard = self.status_lock.lock(self.io);
+        defer status_guard.unlock(self.io);
+        if (!self.transcription_model_dirty) return null;
+        const copy = try gpa.dupe(u8, switch (self.transcription_model) {
+            .named => |name| name,
+            .auto, .disabled => "",
+        });
+        self.transcription_model_dirty = false;
+        return copy;
     }
 
     pub const Selection = struct {
@@ -1069,7 +1127,14 @@ pub const Core = struct {
             name.* = try models.fullName(gpa, entry);
             made += 1;
         }
-        const owned_transcription: models.TranscriptionDefault = switch (options.transcription_model) {
+        const configured = options.transcription_model;
+        const wanted_transcription: models.TranscriptionDefault = if (configured == .disabled)
+            .disabled
+        else if (options.chosen_transcription_model) |name|
+            if (name.len == 0) .auto else .{ .named = name }
+        else
+            configured;
+        const owned_transcription: models.TranscriptionDefault = switch (wanted_transcription) {
             .auto => .auto,
             .disabled => .disabled,
             .named => |name| .{ .named = try gpa.dupe(u8, name) },
@@ -32512,4 +32577,169 @@ test "a voice prompt over the transcription limit returns busy, and voice prompt
     try log.waitFor(.replay_ended, 1);
     try testing.expectEqualStrings("spoken command", lastOf(&log, .user_message).?.text);
     core.stop();
+}
+
+const transcription_test_models = [_]models.Entry{
+    .{ .name = "chat", .id = "chat", .provider = "fake", .max_output = 1024 },
+    .{ .name = "slow", .id = "slow", .provider = "fake", .shape = .openai_transcriptions, .max_output = 0 },
+    .{
+        .name = "gpt-4o-transcribe",
+        .id = "gpt-4o-transcribe",
+        .provider = "fake",
+        .shape = .openai_transcriptions,
+        .max_output = 0,
+    },
+};
+
+fn defaultChoice(list: []const protocol.Session.Choice) ?[]const u8 {
+    for (list) |choice| if (choice.default) return choice.name;
+    return null;
+}
+
+test "set_transcription_model is available when another model can be selected" {
+    const io = testing.io;
+    const cases = [_]struct { count: usize, config: models.TranscriptionDefault, action: bool }{
+        .{ .count = 1, .config = .auto, .action = false },
+        .{ .count = 2, .config = .auto, .action = false },
+        .{ .count = 3, .config = .auto, .action = true },
+        .{ .count = 3, .config = .disabled, .action = false },
+        .{ .count = 2, .config = .{ .named = "fake/slow" }, .action = false },
+        .{ .count = 2, .config = .{ .named = "fake/gone" }, .action = true },
+        .{ .count = 1, .config = .{ .named = "fake/gone" }, .action = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{d} models, {t}\n", .{ case.count, case.config });
+        var options = testOptions(&.{});
+        options.models = transcription_test_models[0..case.count];
+        options.transcription_model = case.config;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+        var log: EventLog = .{ .io = io };
+        defer log.deinit();
+        try harness.sendFrom(log.deliveries(), .{ .attach = .{
+            .version = protocol.version,
+            .name = try testing.allocator.dupe(u8, "web"),
+        } });
+        try log.waitFor(.response, 1);
+        try harness.subscribeFrom(log.deliveries());
+        try log.waitFor(.replay_ended, 1);
+        var found = false;
+        for (lastOf(&log, .actions).?) |action| {
+            if (std.mem.eql(u8, action.name, actions.set_transcription_model.name)) found = true;
+        }
+        try testing.expectEqual(case.action, found);
+
+        const seen = log.count(.response);
+        try harness.sendFrom(log.deliveries(), .{ .action_options = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, actions.set_transcription_model.name),
+            .param = try testing.allocator.dupe(u8, "model"),
+        } });
+        try log.waitFor(.response, seen + 1);
+        try testing.expectEqual(case.action, lastOf(&log, .response).?.outcome == .result);
+    }
+}
+
+test "set_transcription_model switches the model for each UI and the choice survives a restart" {
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var chosen: ?[]const u8 = null;
+    defer if (chosen) |name| testing.allocator.free(name);
+    const Step = struct { args: []const u8, active: ?[]const u8, selected: u32, saved: ?[]const u8 };
+    const steps = [_]Step{
+        .{ .args = "{\"model\":\"fake/none\"}", .active = null, .selected = 0, .saved = null },
+        .{ .args = "{\"model\":\"fake/chat\"}", .active = null, .selected = 0, .saved = null },
+        .{ .args = "{}", .active = null, .selected = 0, .saved = null },
+        .{ .args = "{\"model\":\"fake/slow\"}", .active = "fake/slow", .selected = 1, .saved = "fake/slow" },
+        .{ .args = "{\"model\":\"auto\"}", .active = "fake/gpt-4o-transcribe", .selected = 0, .saved = "" },
+        .{ .args = "{\"model\":\"fake/slow\"}", .active = "fake/slow", .selected = 1, .saved = "fake/slow" },
+    };
+    for (steps, 0..) |step, round| {
+        errdefer std.debug.print("step {d}: {s}\n", .{ round, step.args });
+        const journal = try testing.allocator.create(Journal);
+        var history: Journal.History.Slice = .empty;
+        if (round == 0) {
+            try journal.create(io, tmp.dir, session_id, "/work");
+        } else {
+            var loaded = try journal.open(testing.allocator, io, tmp.dir, session_id, null);
+            history = loaded.history;
+            loaded.history = .empty;
+            loaded.deinit(testing.allocator);
+        }
+        var options = testOptions(&.{});
+        options.models = &transcription_test_models;
+        options.session_id = session_id;
+        options.journal = journal;
+        options.session_dir = tmp.dir;
+        options.history = history;
+        options.chosen_transcription_model = chosen;
+        {
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{}, options);
+            defer harness.deinit();
+            var log: EventLog = .{ .io = io };
+            defer log.deinit();
+            try harness.sendFrom(log.deliveries(), .{ .attach = .{
+                .version = protocol.version,
+                .name = try testing.allocator.dupe(u8, "web"),
+            } });
+            try log.waitFor(.response, 1);
+            const session = log.events.items[0].response.outcome.result.attach.snapshot.session;
+            const automatic = "fake/gpt-4o-transcribe";
+            const name_before = chosen orelse "";
+            const before = if (name_before.len > 0) name_before else automatic;
+            try testing.expectEqualStrings(before, defaultChoice(session.models).?);
+
+            try harness.subscribeFrom(log.deliveries());
+            try log.waitFor(.replay_ended, 1);
+            const answered = log.count(.response);
+            const listed_before = log.count(.models);
+
+            try harness.sendFrom(log.deliveries(), .{ .action_run = .{
+                .agent = try testing.allocator.dupe(u8, harness.core.id),
+                .name = try testing.allocator.dupe(u8, actions.set_transcription_model.name),
+                .args = .{ .text = try testing.allocator.dupe(u8, step.args) },
+            } });
+            try log.waitFor(.response, answered + 1);
+            const outcome = lastOf(&log, .response).?.outcome;
+            if (step.active) |name| {
+                try testing.expect(outcome == .result);
+                try log.waitFor(.models, listed_before + 1);
+                try testing.expectEqualStrings(name, defaultChoice(lastOf(&log, .models).?).?);
+            } else {
+                try testing.expectEqual(protocol.Response.Error.Code.invalid, outcome.err.code);
+            }
+
+            try harness.sendFrom(log.deliveries(), .{ .action_options = .{
+                .agent = try testing.allocator.dupe(u8, harness.core.id),
+                .name = try testing.allocator.dupe(u8, actions.set_transcription_model.name),
+                .param = try testing.allocator.dupe(u8, "model"),
+            } });
+            try log.waitFor(.response, answered + 2);
+            const listed = lastOf(&log, .response).?.outcome.result.action_options;
+            try testing.expectEqual(3, listed.options.len);
+            const labels = [_][]const u8{ "Automatic", "fake/slow", "fake/gpt-4o-transcribe" };
+            const details = [_][]const u8{ "fake/gpt-4o-transcribe", "", "" };
+            const values = [_][]const u8{
+                "\"auto\"",
+                "\"fake/slow\"",
+                "\"fake/gpt-4o-transcribe\"",
+            };
+            for (listed.options, labels, details, values) |option, label, detail, value| {
+                try testing.expectEqualStrings(label, option.label);
+                try testing.expectEqualStrings(detail, option.detail);
+                try testing.expectEqualStrings(value, option.value.text);
+            }
+            try testing.expectEqualSlices(u32, &.{step.selected}, listed.selected);
+        }
+        var reopened: Journal = undefined;
+        const loaded = try reopened.open(testing.allocator, io, tmp.dir, session_id, null);
+        defer reopened.close();
+        defer loaded.deinit(testing.allocator);
+        try testing.expectEqualDeep(step.saved, loaded.transcription_model);
+        if (chosen) |name| testing.allocator.free(name);
+        chosen = if (loaded.transcription_model) |name| try testing.allocator.dupe(u8, name) else null;
+    }
 }

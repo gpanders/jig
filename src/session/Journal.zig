@@ -67,12 +67,14 @@ const Pending = struct {
     id: [id_len]u8,
     cwd: []u8,
     title: ?[]u8 = null,
+    transcription_model: ?[]u8 = null,
     vars: ScopedVars = .initFill(.empty),
     time: i64,
 
     fn deinit(self: *Pending) void {
         self.gpa.free(self.cwd);
         if (self.title) |t| self.gpa.free(t);
+        if (self.transcription_model) |name| self.gpa.free(name);
         deinitScopedVars(self.gpa, &self.vars);
         self.* = undefined;
     }
@@ -367,6 +369,15 @@ pub const Title = struct {
     parent: ?u32,
     time: i64,
     title: []const u8,
+};
+
+/// The transcription model that the user chose. Empty for automatic.
+pub const TranscriptionModel = struct {
+    type: []const u8 = "transcription_model",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    model: []const u8,
 };
 
 /// A persisted variable update. Empty `value.text` clears `name`.
@@ -689,6 +700,9 @@ pub const Loaded = struct {
     /// The last title recorded in the file. Null when no `title` record was
     /// written; empty slice when cleared.
     title: ?[]const u8 = null,
+    /// The transcription model that the user chose last, empty for automatic.
+    /// Null when the user chose none.
+    transcription_model: ?[]const u8 = null,
     /// Latest persisted session vars encoded as a JSON object, or empty when none.
     vars: []const u8 = "",
     /// Latest persisted vars of the journal's agent, encoded like `vars`.
@@ -722,6 +736,7 @@ pub const Loaded = struct {
         if (self.selection) |chosen| gpa.free(chosen.model);
         if (self.cwd) |cwd| gpa.free(cwd);
         if (self.title) |t| gpa.free(t);
+        if (self.transcription_model) |name| gpa.free(name);
         if (self.vars.len > 0) gpa.free(self.vars);
         if (self.agent_vars.len > 0) gpa.free(self.agent_vars);
         freeLoadedSurfaces(gpa, self.surfaces);
@@ -1067,6 +1082,7 @@ pub const Record = union(enum) {
     cwd: Cwd,
     title: Title,
     @"var": Var,
+    transcription_model: TranscriptionModel,
     post: Post,
     restart: Restart,
     unknown: Unknown,
@@ -1520,6 +1536,7 @@ fn recordToMessage(
         .cwd,
         .title,
         .@"var",
+        .transcription_model,
         .usage,
         .tool_call,
         .display,
@@ -1833,6 +1850,7 @@ fn indexJournalLine(
         .cwd,
         .title,
         .@"var",
+        .transcription_model,
         .usage,
         .tool_call,
         .display,
@@ -2495,6 +2513,7 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
         .cwd,
         .title,
         .@"var",
+        .transcription_model,
         .post,
         .restart,
         .unknown,
@@ -2649,6 +2668,8 @@ fn parseLinearReader(
     errdefer if (moved_cwd) |c| gpa.free(c);
     var renamed_title: ?[]u8 = null;
     errdefer if (renamed_title) |t| gpa.free(t);
+    var transcription_model: ?[]u8 = null;
+    errdefer if (transcription_model) |name| gpa.free(name);
     var var_maps: ScopedVars = .initFill(.empty);
     defer deinitScopedVars(gpa, &var_maps);
     var used: meter.Used = .{};
@@ -2896,6 +2917,19 @@ fn parseLinearReader(
                 };
                 try replaceOwned(gpa, &renamed_title, record.title);
             },
+            .transcription_model => {
+                const record = parseLine(TranscriptionModel, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                try replaceOwned(gpa, &transcription_model, record.model);
+            },
             .@"var" => {
                 const record = parseLine(Var, arena, line) catch |err| {
                     if (damage) |found| found.line = line_number;
@@ -2998,6 +3032,7 @@ fn parseLinearReader(
             .selection = if (chosen_model) |m| .{ .model = m, .level = chosen_level } else null,
             .cwd = moved_cwd,
             .title = renamed_title,
+            .transcription_model = transcription_model,
             .vars = vars_json,
             .agent_vars = agent_vars_json,
             .surfaces = surfaces_slice,
@@ -3031,6 +3066,7 @@ fn parseBranched(
     var chosen: ?Selection = null;
     var moved: ?Cwd = null;
     var renamed: ?Title = null;
+    var transcription: ?TranscriptionModel = null;
     var var_maps: ScopedVars = .initFill(.empty);
     defer deinitScopedVars(arena, &var_maps);
     var loaded_surfaces: std.ArrayList(LoadedSurface) = .empty;
@@ -3054,6 +3090,7 @@ fn parseBranched(
             .cwd => |r| r.time,
             .title => |r| r.time,
             .@"var" => |r| r.time,
+            .transcription_model => |r| r.time,
             .post => |r| r.time,
             .restart => |r| r.time,
             .usage => |r| r.time,
@@ -3086,6 +3123,7 @@ fn parseBranched(
             .selection => |record| chosen = record,
             .cwd => |record| moved = record,
             .title => |record| renamed = record,
+            .transcription_model => |record| transcription = record,
             .@"var" => |record| {
                 try putVarEntry(arena, var_maps.getPtr(record.scope), record.name, record.value.text);
             },
@@ -3111,6 +3149,8 @@ fn parseBranched(
     errdefer if (cwd) |path| gpa.free(path);
     const title = if (renamed) |record| try gpa.dupe(u8, record.title) else null;
     errdefer if (title) |t| gpa.free(t);
+    const transcription_model = if (transcription) |record| try gpa.dupe(u8, record.model) else null;
+    errdefer if (transcription_model) |name| gpa.free(name);
     const vars_json = try serializeVarMap(gpa, var_maps.getPtrConst(.session));
     errdefer if (vars_json.len > 0) gpa.free(vars_json);
     const agent_vars_json = try serializeVarMap(gpa, var_maps.getPtrConst(.agent));
@@ -3145,6 +3185,7 @@ fn parseBranched(
         .selection = if (chosen) |selected| .{ .model = model.?, .level = selected.level } else null,
         .cwd = cwd,
         .title = title,
+        .transcription_model = transcription_model,
         .vars = vars_json,
         .agent_vars = agent_vars_json,
         .surfaces = surfaces_slice,
@@ -5355,6 +5396,24 @@ pub fn setTitle(self: *Journal, text: []const u8) Error!void {
     _ = try self.appendRecord(Title{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .title = text });
 }
 
+/// Records the transcription model that the user chose. An empty name records
+/// automatic selection. A deferred journal stores it without creating the file.
+pub fn setTranscriptionModel(self: *Journal, model: []const u8) Error!void {
+    if (self.storage == .pending) {
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
+        const pending = &self.storage.pending;
+        replaceOwned(pending.gpa, &pending.transcription_model, model) catch return error.WriteFailed;
+        return;
+    }
+    _ = try self.appendRecord(TranscriptionModel{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = self.now(),
+        .model = model,
+    });
+}
+
 /// Records a persisted variable update in `scope`, or clears `name` when `value_json` is null.
 pub fn setVar(self: *Journal, scope: Var.Scope, name: []const u8, value_json: ?[]const u8) Error!void {
     if (self.storage == .pending) {
@@ -5502,6 +5561,11 @@ fn writePendingHeader(self: *Journal, pending: *const Pending, out: *Io.Writer) 
 fn writePendingState(pending: *const Pending, time: i64, next_id: *u32, leaf: *?u32, out: *Io.Writer) Error!void {
     if (pending.title) |t| {
         try writeLine(out, Title{ .id = next_id.*, .parent = leaf.*, .time = time, .title = t });
+        leaf.* = next_id.*;
+        next_id.* += 1;
+    }
+    if (pending.transcription_model) |model| {
+        try writeLine(out, TranscriptionModel{ .id = next_id.*, .parent = leaf.*, .time = time, .model = model });
         leaf.* = next_id.*;
         next_id.* += 1;
     }
@@ -7686,6 +7750,33 @@ test "Journal persists vars lazily while pending, restores on open, and seals in
     defer copy.close();
     try testing.expectEqualStrings(loaded.vars, kept.vars);
     try testing.expectEqualStrings(loaded.agent_vars, kept.agent_vars);
+}
+
+test "a session file keeps the last chosen transcription model" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sid = "20260102T030405-0123abcd";
+    for ([_]?[]const u8{ null, "a/later", "" }) |last| {
+        defer tmp.dir.deleteFile(io, sid ++ extension) catch unreachable;
+        var journal: Journal = undefined;
+        try journal.createDeferred(testing.allocator, io, tmp.dir, sid, "/work");
+        try journal.setTranscriptionModel("a/first");
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, sid ++ extension, .{}));
+        _ = try journal.user(.{ .text = "hello" }, 10);
+        if (last) |name| try journal.setTranscriptionModel(name);
+        journal.close();
+
+        const text = try tmp.dir.readFileAlloc(io, sid ++ extension, testing.allocator, .limited(1 << 20));
+        defer testing.allocator.free(text);
+        const linear = try parse(testing.allocator, text);
+        defer linear.deinit(testing.allocator);
+        try testing.expectEqualStrings(last orelse "a/first", linear.transcription_model.?);
+        const branched = try parseBranched(testing.allocator, text, null, false, null);
+        defer branched.deinit(testing.allocator);
+        try testing.expectEqualStrings(last orelse "a/first", branched.transcription_model.?);
+        try testing.expectEqual(1, linear.history.len);
+    }
 }
 
 test "posts project to model messages and branch snapshots keep every entry" {

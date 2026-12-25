@@ -640,7 +640,9 @@ test("a second attach keeps the device's options, updates those of init.lua, and
       },
     });
     assert.deepEqual(connection.chatModels.map((m) => m.name), ["openai/gpt-5"]);
-    assert.deepEqual(connection.transcriptionModels.map((m) => m.name), ["openai/gpt-4o-transcribe"]);
+    assert.equal(connection.canTranscribe, false);
+    connection.models = connection.models.map((model) => ({ ...model, default: model.kind === "transcription" }));
+    assert.equal(connection.canTranscribe, true);
     assert.equal(app.options.timestamps, false);
     assert.deepEqual(app.options.icons, { bash: "<svg/>" });
 

@@ -309,6 +309,20 @@ pub const tool_background: Available = .{
     .description = "Move running tool to background",
 };
 
+const set_transcription_model_params = [_]Param{.{
+    .name = "model",
+    .label = "Transcription model",
+    .kind = .choice,
+    .dynamic = true,
+}};
+/// Selects the model that transcribes voice prompts.
+pub const set_transcription_model: Available = .{
+    .name = "set_transcription_model",
+    .label = "Switch transcription model",
+    .description = "Choose the speech-to-text model",
+    .params = &set_transcription_model_params,
+};
+
 /// Arguments for the built-in `compact` action.
 pub const CompactArgs = struct {
     /// Optional custom instructions for the compaction summary.
@@ -321,12 +335,22 @@ pub const McpRefreshArgs = struct {
     server: ?[]const u8 = null,
 };
 
+/// Arguments for the built-in `set_transcription_model` action.
+pub const SetTranscriptionModelArgs = struct {
+    /// `provider/name`, or `auto` to let the core select the model.
+    model: []const u8,
+
+    pub const automatic = "auto";
+};
+
 /// Typed arguments for built-in core actions that accept structured payloads.
 pub const CoreArgs = union(enum) {
     /// Arguments for `compact`.
     compact: CompactArgs,
     /// Arguments for `mcp_refresh`.
     mcp_refresh: McpRefreshArgs,
+    /// Arguments for `set_transcription_model`.
+    set_transcription_model: SetTranscriptionModelArgs,
 };
 
 /// Typed return values for built-in core actions that return structured payloads.
@@ -335,6 +359,8 @@ pub const CoreResult = union(enum) {
     compact,
     /// `mcp_refresh` returns null.
     mcp_refresh,
+    /// `set_transcription_model` returns null.
+    set_transcription_model,
 };
 
 /// Dispatches the functions of extension actions asynchronously.

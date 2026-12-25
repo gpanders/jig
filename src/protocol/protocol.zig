@@ -361,6 +361,8 @@ pub const Session = struct {
         levels: []const Level = &.{},
         /// Its prices. Null when they are unknown.
         cost: ?meter.Cost = null,
+        /// True for the transcription model that voice prompts use.
+        default: bool = false,
     };
 
     pub fn deinit(self: Session, gpa: std.mem.Allocator) void {

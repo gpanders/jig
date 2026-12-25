@@ -302,7 +302,17 @@ fn emitRecord(
             .tokens_after = done.tokens_after,
             .elapsed_ms = done.elapsed_ms,
         } }),
-        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .restart, .unknown => {},
+        .surface,
+        .surface_remove,
+        .selection,
+        .usage,
+        .cwd,
+        .title,
+        .@"var",
+        .transcription_model,
+        .restart,
+        .unknown,
+        => {},
     }
 }
 
@@ -326,7 +336,17 @@ fn isDisplayRecord(comptime T: type, item: T) bool {
     if (!isShown(T, item)) return false;
     return switch (tagOf(T, item)) {
         .user, .assistant, .tool_call, .tool_result, .event, .display, .compaction, .post => true,
-        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .restart, .unknown => false,
+        .surface,
+        .surface_remove,
+        .selection,
+        .usage,
+        .cwd,
+        .title,
+        .@"var",
+        .transcription_model,
+        .restart,
+        .unknown,
+        => false,
     };
 }
 
@@ -344,6 +364,7 @@ fn isTurnBoundary(comptime T: type, item: T) bool {
         .cwd,
         .title,
         .@"var",
+        .transcription_model,
         .restart,
         .unknown,
         => false,
