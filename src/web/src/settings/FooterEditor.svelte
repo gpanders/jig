@@ -186,5 +186,7 @@
   @media (max-width: 760px) {
     .chip, .gap { min-height: 40px; }
     .buttons button { min-height: 40px; }
+    .line + .line { margin-top: 12px; }
+    .options { padding-bottom: 12px; }
   }
 </style>
