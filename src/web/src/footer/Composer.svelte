@@ -460,7 +460,7 @@
       >
         {#if small.current}
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
-            <circle cx="10" cy="10" r="7.5" opacity=".25" />
+            <circle class="track" cx="10" cy="10" r="7.5" />
             <circle cx="10" cy="10" r="7.5" pathLength="100" stroke-dasharray={`${context.fill} 100`} transform="rotate(-90 10 10)" />
           </svg>
         {:else}
@@ -568,7 +568,8 @@
     .voice, .voice-controls { grid-column: 4; }
     .send { grid-column: 5; border-radius: 50%; background: var(--fg); color: var(--bg); }
     .cwd, .voice-active .meta-right { display: none; }
-    .context { width: 18px; height: 18px; border-radius: 0; background: none; overflow: visible; color: var(--muted); transform: none; }
+    .context { width: 18px; height: 18px; border-radius: 0; background: none; overflow: visible; color: var(--accent); transform: none; }
+    .context .track { stroke: var(--line); }
     .context svg { width: 18px; height: 18px; }
     .context.warning { color: var(--warning); }
     .context.error { color: var(--error); }
