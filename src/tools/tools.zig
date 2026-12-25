@@ -451,32 +451,99 @@ pub const ProgressInfo = struct {
     progress: []const u8 = "",
 };
 
+/// Access policy evaluated against registered and dynamically added tools.
+/// Self-contained and copyable across background job and resume snapshots.
+pub const Policy = struct {
+    /// When non-null, only exact tool names in this slice are allowed.
+    allow: ?[]const []const u8 = null,
+    /// Exact tool names excluded even when `allow` is null.
+    deny: []const []const u8 = &.{},
+    /// Name prefixes excluded (for example `"agent__"` when depth is 0).
+    deny_prefixes: []const []const u8 = &.{},
+
+    /// Returns true when `name` is permitted by this policy.
+    pub fn allows(self: Policy, name: []const u8) bool {
+        if (self.allow) |names| {
+            if (!containsName(names, name)) return false;
+        }
+        if (containsName(self.deny, name)) return false;
+        for (self.deny_prefixes) |prefix| {
+            if (std.mem.startsWith(u8, name, prefix)) return false;
+        }
+        return true;
+    }
+
+    /// Returns true when this policy allows every tool name unconditionally.
+    pub fn isOpen(self: Policy) bool {
+        return self.allow == null and self.deny.len == 0 and self.deny_prefixes.len == 0;
+    }
+
+    /// Deep-copies all slices and strings into `arena`.
+    pub fn dupe(self: Policy, arena: Allocator) Allocator.Error!Policy {
+        var out: Policy = undefined;
+        inline for (@typeInfo(Policy).@"struct".field_names) |field_name| {
+            switch (@field(std.meta.FieldEnum(Policy), field_name)) {
+                .allow => out.allow = if (self.allow) |names| try dupeNames(arena, names) else null,
+                .deny => out.deny = try dupeNames(arena, self.deny),
+                .deny_prefixes => out.deny_prefixes = try dupeNames(arena, self.deny_prefixes),
+            }
+        }
+        return out;
+    }
+
+    fn containsName(names: []const []const u8, name: []const u8) bool {
+        for (names) |entry| {
+            if (std.mem.eql(u8, entry, name)) return true;
+        }
+        return false;
+    }
+
+    fn dupeNames(arena: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+        if (names.len == 0) return &.{};
+        const out = try arena.alloc([]const u8, names.len);
+        for (names, out) |entry, *slot| slot.* = try arena.dupe(u8, entry);
+        return out;
+    }
+};
+
 /// The tools that a call may run itself, through the hooks of `registry`.
 pub const Tools = struct {
     registry: *const Registry,
-    ctx: ?*const anyopaque = null,
-    /// Whether the call may run the tool `name`. Null allows every tool.
-    allows: ?*const fn (ctx: ?*const anyopaque, name: []const u8) bool = null,
+    /// Access policy checked for each tool lookup. Default allows every tool.
+    policy: Policy = .{},
     /// How many calls above this one ran it through their tools.
     depth: u8 = 0,
 
+    /// Copies `policy` into `arena` while keeping `registry` and `depth`.
+    pub fn dupe(self: Tools, arena: Allocator) Allocator.Error!Tools {
+        var out: Tools = undefined;
+        inline for (@typeInfo(Tools).@"struct".field_names) |field_name| {
+            switch (@field(std.meta.FieldEnum(Tools), field_name)) {
+                .registry => out.registry = self.registry,
+                .policy => out.policy = try self.policy.dupe(arena),
+                .depth => out.depth = self.depth,
+            }
+        }
+        return out;
+    }
+
     /// The tool `name`, or null when there is none or the call may not run it.
     pub fn find(self: Tools, name: []const u8) ?*const Tool {
-        if (self.allows) |allows| if (!allows(self.ctx, name)) return null;
+        if (!self.policy.allows(name)) return null;
         return self.registry.find(name);
     }
 
     /// Whether the call may run at least one tool in namespace `name`.
     pub fn hasNamespace(self: Tools, arena: Allocator, name: []const u8) bool {
         if (!self.registry.hasNamespace(name)) return false;
-        const allows = self.allows orelse return true;
+        if (self.policy.isOpen()) return true;
         for (self.registry.tools.keys()) |key| {
-            if (Registry.memberOf(key, name) and allows(self.ctx, key)) return true;
+            if (Registry.memberOf(key, name) and self.policy.allows(key)) return true;
         }
         const more = self.registry.dynamic orelse return false;
         const listed = more.list(more.ctx, arena) catch return false;
         for (listed) |tool| {
-            if (Registry.memberOf(tool.name, name) and allows(self.ctx, tool.name)) return true;
+            if (Registry.memberOf(tool.name, name) and self.policy.allows(tool.name)) return true;
         }
         return false;
     }

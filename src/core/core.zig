@@ -8652,6 +8652,170 @@ test "Core wires tools.Runtime end to end across store, models, time, and read-o
         try testing.expect(saw_reloaded);
     }
 }
+
+test "jig.catalog.refresh exposes new dynamic tools in turn, background job, and resumeContext" {
+    const Dyn = struct {
+        const Self = @This();
+        stage: u8 = 0,
+        alpha: tools.Tool = .{
+            .name = "gw__alpha",
+            .description = "Initial dynamic tool",
+            .parameters_json = "{\"type\":\"object\"}",
+            .visibility = .lua,
+            .execute = struct {
+                fn run(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+                    return tools.plainResult(arena, "alpha-ok", false);
+                }
+            }.run,
+        },
+        beta: tools.Tool = .{
+            .name = "gw__beta",
+            .description = "Added on first refresh",
+            .parameters_json = "{\"type\":\"object\"}",
+            .visibility = .lua,
+            .execute = struct {
+                fn run(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+                    return tools.plainResult(arena, "beta-ok", false);
+                }
+            }.run,
+        },
+        gamma: tools.Tool = .{
+            .name = "gw__gamma",
+            .description = "Added on second refresh",
+            .parameters_json = "{\"type\":\"object\"}",
+            .visibility = .lua,
+            .execute = struct {
+                fn run(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+                    return tools.plainResult(arena, "gamma-ok", false);
+                }
+            }.run,
+        },
+
+        fn list(ctx_raw: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const *const tools.Tool {
+            const self: *Self = @ptrCast(@alignCast(ctx_raw));
+            const count: usize = @as(usize, self.stage) + 1;
+            const out = try arena.alloc(*const tools.Tool, count);
+            out[0] = &self.alpha;
+            if (self.stage >= 1) out[1] = &self.beta;
+            if (self.stage >= 2) out[2] = &self.gamma;
+            return out;
+        }
+
+        fn settle(_: *anyopaque, _: *Latch, _: std.Io.Duration) void {}
+
+        fn refresh(
+            ctx_raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ?[]const u8,
+            _: ?*Latch,
+        ) anyerror!Dynamic.RefreshResult {
+            const self: *Self = @ptrCast(@alignCast(ctx_raw));
+            if (self.stage < 2) {
+                self.stage += 1;
+                return .{ .added = 1, .removed = 0, .total = @as(usize, self.stage) + 1, .changed = true };
+            }
+            return .{ .added = 0, .removed = 0, .total = 3, .changed = false };
+        }
+
+        fn dropRead(
+            _: ?*anyopaque,
+            _: std.mem.Allocator,
+            prompt: *Prompt,
+            _: *Diagnostics,
+        ) anyerror!void {
+            _ = prompt.tools.orderedRemove("read");
+        }
+    };
+
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var dir: tools.TestDir = try .init(io);
+        defer dir.deinit();
+
+        var builder: Registry.Builder = try .init(dir.arena());
+        for (tools.builtin) |builtin_tool| try builder.register(builtin_tool.*);
+        try builder.hook(.{ .name = "drop-read", .turn_start = Dyn.dropRead });
+        var reg = builder.registry();
+        var dyn: Dyn = .{};
+        reg.dynamic = .{
+            .ctx = &dyn,
+            .list = Dyn.list,
+            .settle = Dyn.settle,
+            .refresh = Dyn.refresh,
+        };
+
+        var options = testOptions(&.{});
+        options.registry = &reg;
+        options.cwd = dir.root;
+        options.session_dir = dir.tmp.dir;
+        options.session_id = "refresh-policy";
+
+        const fg_script =
+            \\assert(jig.tools.read == nil, "turn_start exclusion must hold before refresh")
+            \\assert(jig.tools.gw.beta == nil, "beta should not exist before refresh")
+            \\local a, aerr = jig.tools.gw.alpha({})
+            \\assert(aerr == nil and a == "alpha-ok", tostring(aerr))
+            \\local res, rerr = jig.catalog.refresh()
+            \\assert(rerr == nil and res.added == 1 and res.changed == true, tostring(rerr))
+            \\assert(jig.tools.read == nil, "turn_start exclusion must hold after refresh")
+            \\assert(jig.tools.gw.beta ~= nil, "beta must appear in jig.tools after refresh")
+            \\local b, berr = jig.tools.gw.beta({})
+            \\assert(berr == nil and b == "beta-ok", tostring(berr))
+            \\return "fg-ok"
+        ;
+        const bg_script =
+            \\assert(jig.tools.read == nil, "turn_start exclusion must hold in background job")
+            \\assert(jig.tools.gw.gamma == nil, "gamma should not exist before background refresh")
+            \\local res, rerr = jig.catalog.refresh()
+            \\assert(rerr == nil and res.added == 1 and res.changed == true, tostring(rerr))
+            \\assert(jig.tools.gw.gamma ~= nil, "gamma must appear in background job after refresh")
+            \\local g, gerr = jig.tools.gw.gamma({})
+            \\assert(gerr == nil and g == "gamma-ok", tostring(gerr))
+            \\return "bg-ok"
+        ;
+        const fg_args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = fg_script }, .{});
+        const bg_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+            .script = bg_script,
+            .background = true,
+        }, .{});
+        const wait_args = "{\"id\":1,\"timeout\":30}";
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .calls = &.{.{ .id = "c1", .name = "lua", .args_json = fg_args }} },
+            .{ .calls = &.{.{ .id = "c2", .name = "lua", .args_json = bg_args }} },
+            .{ .calls = &.{.{ .id = "c3", .name = "job__wait", .args_json = wait_args }} },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+
+        var resume_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer resume_arena.deinit();
+        var resumed = try harness.core.root.resumeContext(resume_arena.allocator(), "resumed-1");
+        defer resumed.release();
+        try testing.expect(resumed.runtime.?.tools.?.find("gw__alpha") != null);
+        try testing.expect(resumed.runtime.?.tools.?.find("gw__beta") == null);
+
+        try harness.run("refresh");
+
+        var saw_fg = false;
+        var saw_bg = false;
+        for (0..harness.script.requests.items.len) |idx| {
+            for (harness.request(idx).messages) |msg| {
+                if (msg == .tool_result) {
+                    if (std.mem.eql(u8, msg.tool_result.text, "fg-ok")) saw_fg = true;
+                    if (std.mem.find(u8, msg.tool_result.text, "bg-ok") != null) saw_bg = true;
+                }
+            }
+        }
+        try testing.expect(saw_fg);
+        try testing.expect(saw_bg);
+        try testing.expect(resumed.runtime.?.tools.?.find("gw__beta") != null);
+        try testing.expect(resumed.runtime.?.tools.?.find("gw__gamma") != null);
+    }
+}
 test "a UI gets the transcript of an agent only while it subscribes, after a replay" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();

@@ -252,10 +252,8 @@ pub const JobsLease = struct {
 fn noopRetain(_: *anyopaque) void {}
 fn noopRelease(_: *anyopaque) void {}
 
-/// Retains a reference to the backing runtime and copies `agent_id` into
-/// `arena`. Pair every successful `retain` with `release`. Any `tools` handle
-/// carrying a borrowed allowlist closure (`ctx` or `allows`) is stripped so a
-/// bare snapshot cannot retain a dangling closure or bypass tool restrictions.
+/// Retains a reference to the backing runtime and copies `agent_id` and any
+/// `tools` policy into `arena`. Pair every successful `retain` with `release`.
 pub fn retain(self: Runtime, arena: Allocator) Allocator.Error!Runtime {
     var out: Runtime = undefined;
     var retained = false;
@@ -265,10 +263,7 @@ pub fn retain(self: Runtime, arena: Allocator) Allocator.Error!Runtime {
             .ptr => out.ptr = self.ptr,
             .vtable => out.vtable = self.vtable,
             .agent_id => out.agent_id = if (self.agent_id.len > 0) try arena.dupe(u8, self.agent_id) else "",
-            .tools => out.tools = if (self.tools) |given|
-                if (given.ctx != null or given.allows != null) null else given
-            else
-                null,
+            .tools => out.tools = if (self.tools) |given| try given.dupe(arena) else null,
             .direct_jobs => out.direct_jobs = self.direct_jobs,
         }
     }

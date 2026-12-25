@@ -9629,11 +9629,6 @@ test "ctx.tools in a render function blocks execute and filters to allowed tools
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
-        const Native = struct {
-            fn allows(_: ?*const anyopaque, name: []const u8) bool {
-                return !std.mem.eql(u8, name, "edit");
-            }
-        };
         try t.loadClean(
             \\jig.tool {
             \\  name = "masked",
@@ -9649,7 +9644,7 @@ test "ctx.tools in a render function blocks execute and filters to allowed tools
         const made = t.builder.registry();
         const masked = (try made.renderCall(
             arena,
-            .{ .tools = .{ .registry = &made, .allows = Native.allows } },
+            .{ .tools = .{ .registry = &made, .policy = .{ .deny = &.{"edit"} } } },
             "masked",
             "{}",
         )).?;
@@ -9801,9 +9796,6 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
                     false,
                 );
             }
-            fn allows(_: ?*const anyopaque, name: []const u8) bool {
-                return !std.mem.eql(u8, name, "edit");
-            }
         };
         try t.builder.register(.{ .name = "seen", .description = "", .parameters_json = "{}", .execute = Native.seen });
         try t.loadClean(
@@ -9825,7 +9817,7 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
         );
         const made = t.builder.registry();
         var ctx = t.dir.context();
-        ctx.runtime.?.tools = .{ .registry = &made, .allows = Native.allows };
+        ctx.runtime.?.tools = .{ .registry = &made, .policy = .{ .deny = &.{"edit"} } };
         const result = made.call(ctx, t.dir.arena(), "probe", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
         try testing.expectEqualStrings("ok", result.text);
         try testing.expectEqualStrings("hello\n", try t.dir.read("a.txt"));
@@ -13716,21 +13708,10 @@ test "ctx.tools hides namespaces without usable tools while keeping extends and 
     t.host.tool_registry = &t.made;
     defer t.host.tool_registry = null;
 
-    const AllowNone = struct {
-        fn allows(_: ?*const anyopaque, name: []const u8) bool {
-            return std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "probe") or
-                std.mem.eql(u8, name, "wrapper");
-        }
-    };
-    const AllowSome = struct {
-        fn allows(_: ?*const anyopaque, name: []const u8) bool {
-            return std.mem.eql(u8, name, "probe") or std.mem.eql(u8, name, "documents__search") or
-                std.mem.eql(u8, name, "remote__ping");
-        }
-    };
-
     var restricted_ctx = t.dir.context();
-    restricted_ctx.runtime = .{ .tools = .{ .registry = &t.made, .allows = AllowNone.allows } };
+    restricted_ctx.runtime = .{
+        .tools = .{ .registry = &t.made, .policy = .{ .allow = &.{ "read", "probe", "wrapper" } } },
+    };
     const none_res = t.made.call(restricted_ctx, t.dir.arena(), "probe", "{}");
     try testing.expect(!none_res.is_error);
     try testing.expectEqualStrings("docs=false,remote=false,read=true", none_res.text);
@@ -13744,7 +13725,9 @@ test "ctx.tools hides namespaces without usable tools while keeping extends and 
     try testing.expectEqualStrings("replaced:base", repl_res.text);
 
     var partial_ctx = t.dir.context();
-    partial_ctx.runtime = .{ .tools = .{ .registry = &t.made, .allows = AllowSome.allows } };
+    partial_ctx.runtime = .{
+        .tools = .{ .registry = &t.made, .policy = .{ .allow = &.{ "probe", "documents__search", "remote__ping" } } },
+    };
     const some_res = t.made.call(partial_ctx, t.dir.arena(), "probe", "{}");
     try testing.expect(!some_res.is_error);
     try testing.expectEqualStrings("docs=true,remote=true,read=false,search=true,list=false,ping=true", some_res.text);

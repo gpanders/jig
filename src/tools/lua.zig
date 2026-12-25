@@ -3541,8 +3541,7 @@ fn executeNestedCall(
     child_ctx.call.job = null;
     child_ctx.runtime = child_ctx.runtime.?.withTools(.{
         .registry = available.registry,
-        .ctx = available.ctx,
-        .allows = available.allows,
+        .policy = available.policy,
         .depth = available.depth +| 1,
     });
 
@@ -5566,9 +5565,6 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         fn echo(_: *const tools.Tool, _: tools.Context, a: Allocator, args_json: []const u8) tools.Result {
             return tools.plainResult(a, args_json, false);
         }
-        fn allow(_: ?*const anyopaque, name: []const u8) bool {
-            return !std.mem.eql(u8, name, "blocked_tool");
-        }
     };
 
     var builder: Registry.Builder = try .init(arena);
@@ -5642,7 +5638,7 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
     const registry = builder.registry();
 
     var ctx = dir.context();
-    ctx.runtime = .{ .tools = .{ .registry = &registry, .allows = Handlers.allow } };
+    ctx.runtime = .{ .tools = .{ .registry = &registry, .policy = .{ .deny = &.{"blocked_tool"} } } };
 
     const script =
         \\-- jig.catalog.list returns sorted callable tools and excludes direct, deferred, and disallowed tools.

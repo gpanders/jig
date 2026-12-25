@@ -1048,6 +1048,41 @@ fn mayUse(self: *const Session, name: []const u8) bool {
     return self.agentDefinition().mayUse(name);
 }
 
+fn toolPolicy(
+    self: *const Session,
+    arena: std.mem.Allocator,
+    extra_deny: []const []const u8,
+) std.mem.Allocator.Error!tools.Policy {
+    const limits = self.core.currentLimits();
+    const agent = self.agentDefinition();
+    const deny_spawn = if (limits.depth) |limit| self.depth >= limit else false;
+    const deny_agent_prefix = limits.depth == 0;
+
+    var deny: std.ArrayList([]const u8) = .empty;
+    const extra_count = (if (agent.tools == null) agent.without.len else 0) +
+        @intFromBool(deny_spawn) + extra_deny.len;
+    if (extra_count > 0) {
+        try deny.ensureTotalCapacity(arena, extra_count);
+        if (agent.tools == null) {
+            for (agent.without) |name| deny.appendAssumeCapacity(try arena.dupe(u8, name));
+        }
+        if (deny_spawn) deny.appendAssumeCapacity(tools.agent.tool_name);
+        for (extra_deny) |name| deny.appendAssumeCapacity(try arena.dupe(u8, name));
+    }
+
+    const allow: ?[]const []const u8 = if (agent.tools) |names| blk: {
+        const copy = try arena.alloc([]const u8, names.len);
+        for (names, copy) |name, *slot| slot.* = try arena.dupe(u8, name);
+        break :blk copy;
+    } else null;
+
+    return .{
+        .allow = allow,
+        .deny = deny.items,
+        .deny_prefixes = if (deny_agent_prefix) &.{"agent__"} else &.{},
+    };
+}
+
 /// The set of tools that the run can use now, in `arena`.
 fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
     const all = try self.core.currentRegistry().definitions(arena);
@@ -1084,11 +1119,20 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
         .run = run,
         .abort = &self.abort,
     };
+    const initial_names: []const []const u8 = if (run_hooks)
+        try arena.dupe([]const u8, initial.tools.keys())
+    else
+        &.{};
     const reg = core.currentRegistry();
     const shown = if (run_hooks)
         reg.turnStart(arena, initial, self.notifier())
     else
         initial;
+    var removed: std.ArrayList([]const u8) = .empty;
+    for (initial_names) |name| {
+        if (!shown.tools.contains(name)) try removed.append(arena, name);
+    }
+    const policy = try self.toolPolicy(arena, removed.items);
     var direct: tools.Set = .empty;
     try direct.ensureTotalCapacity(arena, shown.tools.count());
     for (shown.tools.keys(), shown.tools.values()) |name, definition| {
@@ -1118,7 +1162,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
         .system = rendered.text,
         .system_static_len = rendered.static_len,
         .tools = direct,
-        .offered = shown.tools,
+        .policy = policy,
         .messages = shown.messages,
     };
 }
@@ -1152,8 +1196,8 @@ pub const Prompt = struct {
     system_static_len: usize = 0,
     /// Direct tools sent to the model provider (`visibility.inDirect()`).
     tools: tools.Set = .empty,
-    /// All tools surviving `turn_start` hooks, including `lua`-only tools.
-    offered: tools.Set = .empty,
+    /// Access policy for nested tool lookups during this turn.
+    policy: tools.Policy = .{},
     /// Messages appended at the tail of this request only.
     messages: []const provider.Posted = &.{},
 };
@@ -1680,8 +1724,7 @@ fn callContext(
         },
         .runtime = if (core.runtime(self.id)) |rt| rt.withTools(.{
             .registry = core.currentRegistry(),
-            .ctx = batch,
-            .allows = batchAllows,
+            .policy = batch.policy,
         }) else null,
         .turn = .{
             .cd = .{ .ctx = self, .change = changeDir },
@@ -1689,18 +1732,6 @@ fn callContext(
         },
     };
 }
-
-const AllowedTools = struct {
-    names: []const []const u8,
-
-    fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
-        const self: *const AllowedTools = @ptrCast(@alignCast(ctx.?));
-        for (self.names) |entry| {
-            if (std.mem.eql(u8, entry, name)) return true;
-        }
-        return false;
-    }
-};
 
 /// A snapshotted context in `arena` for a job of this agent that resumes
 /// outside a turn. Pair a returned context with `release`.
@@ -1711,30 +1742,16 @@ pub fn resumeContext(
 ) std.mem.Allocator.Error!tools.Context {
     const core = self.core;
     const registry = core.currentRegistry();
+    const policy = try self.toolPolicy(arena, &.{});
     const raw: tools.Context = .{
         .env = self.toolEnv(self.metadata()),
         .call = .{ .abort = &self.abort, .call_id = call_id },
         .runtime = if (core.runtime(self.id)) |rt| rt.withTools(.{
             .registry = registry,
+            .policy = policy,
         }) else null,
     };
-    var snap = try raw.snapshot(arena);
-    errdefer snap.release();
-    if (snap.runtime != null) {
-        const defs = try registry.definitions(arena);
-        var kept: std.ArrayList([]const u8) = .empty;
-        for (defs.keys()) |name| {
-            if (self.mayUse(name)) try kept.append(arena, try arena.dupe(u8, name));
-        }
-        const allowed = try arena.create(AllowedTools);
-        allowed.* = .{ .names = kept.items };
-        snap.runtime.?.tools = .{
-            .registry = registry,
-            .ctx = allowed,
-            .allows = AllowedTools.allows,
-        };
-    }
-    return snap;
+    return raw.snapshot(arena);
 }
 
 fn toolEnv(self: *Session, run: tools.Context.Metadata) tools.Env {
@@ -2082,16 +2099,6 @@ fn mayEnter(self: *Session, cwd: []const u8) !bool {
     return self.core.mayEnterFrom(scratch.allocator(), self.id, self.place, cwd, &.{&self.abort});
 }
 
-pub fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
-    const self: *const Session = @ptrCast(@alignCast(ctx.?));
-    return self.mayUse(name);
-}
-
-fn batchAllows(ctx: ?*const anyopaque, name: []const u8) bool {
-    const batch: *const Batch = @ptrCast(@alignCast(ctx.?));
-    return batch.session.mayUse(name) and batch.offered.contains(name);
-}
-
 fn nestedReporter(self: *Session) tools.Nested {
     return .{
         .ctx = self,
@@ -2138,7 +2145,7 @@ fn nestedOnResult(raw: *anyopaque, result: tools.ResultEvent) void {
 pub const Batch = struct {
     session: *Session,
     tools: tools.Set,
-    offered: tools.Set,
+    policy: tools.Policy,
     stream: *const Stream,
     calls: []const ToolCall,
     results: []Outcome,
@@ -2182,7 +2189,7 @@ pub const Batch = struct {
         return .{
             .session = session,
             .tools = ctx.prompt.tools,
-            .offered = ctx.prompt.offered,
+            .policy = ctx.prompt.policy,
             .stream = stream,
             .calls = calls,
             .results = results,
@@ -3293,7 +3300,10 @@ pub const Stream = struct {
         const ctx: tools.RenderContext = .{
             .cwd = session.place.cwd,
             .session = if (session.core.recorded()) session.core.id else null,
-            .tools = .{ .registry = core.currentRegistry(), .ctx = session, .allows = Session.allows },
+            .tools = .{
+                .registry = core.currentRegistry(),
+                .policy = try session.toolPolicy(arena, &.{}),
+            },
             .partial = partial,
         };
         const rendered = try core.currentRegistry().renderCall(arena, ctx, name, args_json) orelse return .nothing;

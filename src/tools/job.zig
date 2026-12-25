@@ -1510,16 +1510,7 @@ const CallState = struct {
     args_json: []const u8,
     /// Whether `args_json` holds the state of a continue step to resume.
     resumed: bool = false,
-    allowed: ?[]const []const u8 = null,
     restart_point: tools.Context.RestartPoint,
-
-    fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
-        const self: *const CallState = @ptrCast(@alignCast(ctx.?));
-        for (self.allowed.?) |entry| {
-            if (std.mem.eql(u8, entry, name)) return true;
-        }
-        return false;
-    }
 
     fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
         const self: *CallState = @ptrCast(@alignCast(raw));
@@ -2393,32 +2384,7 @@ const Job = struct {
 fn snapshotCall(target: *CallState, ctx: tools.Context, args_json: []const u8) Allocator.Error!void {
     const arena = target.arena.allocator();
     target.args_json = try arena.dupe(u8, args_json);
-    var copy = try ctx.snapshot(arena);
-    errdefer copy.release();
-    if (ctx.runtime) |rt| {
-        if (rt.tools) |given| {
-            if (given.allows) |allows_fn| {
-                var kept: std.ArrayList([]const u8) = .empty;
-                const defs = try given.registry.definitions(arena);
-                for (defs.keys()) |name| {
-                    if (allows_fn(given.ctx, name)) try kept.append(arena, try arena.dupe(u8, name));
-                }
-                target.allowed = kept.items;
-                copy.runtime.?.tools = .{
-                    .registry = given.registry,
-                    .ctx = target,
-                    .allows = CallState.allows,
-                    .depth = given.depth,
-                };
-            } else {
-                copy.runtime.?.tools = .{
-                    .registry = given.registry,
-                    .depth = given.depth,
-                };
-            }
-        }
-    }
-    target.ctx = copy;
+    target.ctx = try ctx.snapshot(arena);
 }
 
 const EventText = struct {
@@ -3765,7 +3731,7 @@ test "background and detached jobs route display and notify through Runtime with
     try testing.expectEqual(@as(usize, 0), rec.refs);
 }
 
-test "snapshotCall preserves an empty tool allowlist instead of granting unrestricted access" {
+test "snapshotCall preserves empty allowlist and permits dynamically added tools under deny policy" {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -3774,6 +3740,8 @@ test "snapshotCall preserves an empty tool allowlist instead of granting unrestr
     const arena = arena_state.allocator();
 
     const Dummy = struct {
+        const Self = @This();
+        added: bool = false,
         fn exec(_: *const tools.Tool, _: tools.Context, _: Allocator, _: []const u8) tools.Result {
             return .{ .text = "ok" };
         }
@@ -3783,15 +3751,41 @@ test "snapshotCall preserves an empty tool allowlist instead of granting unrestr
             .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
             .execute = exec,
         };
-        fn denyAll(_: ?*const anyopaque, _: []const u8) bool {
-            return false;
+        const blocked: tools.Tool = .{
+            .name = "blocked",
+            .description = "blocked",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+            .execute = exec,
+        };
+        const later: tools.Tool = .{
+            .name = "gw__later",
+            .description = "added later",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+            .execute = exec,
+        };
+
+        fn list(ctx_raw: *anyopaque, a: Allocator) Allocator.Error![]const *const tools.Tool {
+            const self: *Self = @ptrCast(@alignCast(ctx_raw));
+            if (!self.added) return &.{};
+            const items = try a.alloc(*const tools.Tool, 1);
+            items[0] = &later;
+            return items;
         }
     };
 
     const Registry = @import("registry.zig").Registry;
     var builder: Registry.Builder = try .init(arena);
     try builder.register(Dummy.tool);
-    const reg = builder.registry();
+    try builder.register(Dummy.blocked);
+    var reg = builder.registry();
+    var dyn: Dummy = .{};
+    reg.dynamic = .{
+        .ctx = &dyn,
+        .list = Dummy.list,
+        .settle = struct {
+            fn f(_: *anyopaque, _: *Latch, _: Io.Duration) void {}
+        }.f,
+    };
 
     var abort: Latch = .{};
     const restricted_ctx: tools.Context = .{
@@ -3800,14 +3794,14 @@ test "snapshotCall preserves an empty tool allowlist instead of granting unrestr
         .runtime = .{
             .tools = .{
                 .registry = &reg,
-                .allows = Dummy.denyAll,
+                .policy = .{ .allow = &.{} },
             },
         },
     };
 
     var bare = try restricted_ctx.snapshot(arena);
     defer bare.release();
-    try testing.expect(bare.runtime.?.tools == null);
+    try testing.expect(bare.runtime.?.tools.?.find("probe") == null);
 
     var pending_latch: Latch = .{};
     var state: CallState = .{
@@ -3824,6 +3818,42 @@ test "snapshotCall preserves an empty tool allowlist instead of granting unrestr
     try snapshotCall(&state, restricted_ctx, "{}");
     const snap_tools = state.ctx.runtime.?.tools.?;
     try testing.expect(snap_tools.find("probe") == null);
+
+    var dyn_state: CallState = .{
+        .arena = .init(gpa),
+        .tool = &Dummy.tool,
+        .ctx = undefined,
+        .args_json = "",
+        .restart_point = .{ .pending = &pending_latch },
+    };
+    defer {
+        dyn_state.ctx.release();
+        dyn_state.arena.deinit();
+    }
+    {
+        const blocked_copy = try gpa.dupe(u8, "blocked");
+        defer gpa.free(blocked_copy);
+        const deny_slice = [_][]const u8{blocked_copy};
+        const policy_ctx: tools.Context = .{
+            .env = .{ .io = io, .gpa = gpa, .environ = .empty },
+            .call = .{ .abort = &abort },
+            .runtime = .{
+                .tools = .{
+                    .registry = &reg,
+                    .policy = .{ .deny = &deny_slice },
+                },
+            },
+        };
+        try snapshotCall(&dyn_state, policy_ctx, "{}");
+    }
+    const dyn_tools = dyn_state.ctx.runtime.?.tools.?;
+    try testing.expect(dyn_tools.find("probe") != null);
+    try testing.expect(dyn_tools.find("blocked") == null);
+    try testing.expect(dyn_tools.find("gw__later") == null);
+
+    dyn.added = true;
+    try testing.expect(dyn_tools.find("gw__later") != null);
+    try testing.expect(dyn_tools.find("blocked") == null);
 }
 
 test "Jobs.runDetachable revokes Turn capabilities after detach and preserves foreground on TooManyJobs" {
