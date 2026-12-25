@@ -262,14 +262,16 @@ fn post(
 
 /// The declarative push message that shows `notification`.
 fn payload(arena: Allocator, subscriber: Subscriber, notification: Notification) ![]const u8 {
+    const badge = try arena.print("{d}", .{notification.badge});
     return std.json.Stringify.valueAlloc(arena, .{
         .web_push = 8030,
         .notification = .{
             .title = if (subscriber.details) cut(notification.title) else "jig",
             .body = if (subscriber.details) cut(notification.body) else notification.event.summary(),
             .navigate = try arena.print("{s}#{s}", .{ subscriber.page, notification.session }),
-            .app_badge = try arena.print("{d}", .{notification.badge}),
+            .app_badge = badge,
         },
+        .app_badge = badge,
     }, .{});
 }
 
@@ -550,7 +552,7 @@ test "push subscribers: a notification hides its details from a subscriber that 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const target =
-        \\"navigate":"https://jig.example/?token=t#20260102T030405-0123abcd","app_badge":"2"}}
+        \\"navigate":"https://jig.example/?token=t#20260102T030405-0123abcd","app_badge":"2"},"app_badge":"2"}
     ;
     const notification: Notification = .{
         .session = "20260102T030405-0123abcd",
