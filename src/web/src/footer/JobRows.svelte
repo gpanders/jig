@@ -32,7 +32,7 @@
 {#each jobs as job (job.id)}
   {@const line = job.summary.split("\n")[0]}
   {@const mode = app.options.tool_presentation}
-  {@const icon = (mode === "compact" || mode === "both") && !!resolveIcon(job.icon, app.options.icons)}
+  {@const icon = (mode === "icon" || mode === "both") && !!resolveIcon(job.icon, app.options.icons)}
   {@const name = toolLabel(mode, job.tool, icon)}
   <div class="job">
     <span class="muted job-id" style:min-width={`${maxIdWidth}ch`}>#{short(job.id)}</span>

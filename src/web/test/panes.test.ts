@@ -8,7 +8,8 @@ import type { SessionEntry } from "$proxy";
 import { ATTACH_ID, Rpc } from "../src/rpc.ts";
 import { applyStatus, groupProgramState, markSeen, reconcileStatusUnread, sessionProject, sidebar } from "../src/sidebar/store.svelte.ts";
 import { REPLAY_PAGE } from "../src/transcript/model.svelte.ts";
-import { app, readOptions, shortPath } from "../src/state.svelte.ts";
+import { readOptions } from "../src/options.ts";
+import { app, shortPath } from "../src/state.svelte.ts";
 import { showToast, toast } from "../src/toast.svelte.ts";
 
 function setup() {
@@ -303,18 +304,17 @@ test("showing an agent in a pane moves the pane's subscription", () => {
 
 test("attaching clears connection.line and preserves user options", () => {
   const { connection, open, attach } = setup();
-  app.optionsLoaded = false;
-  app.options.timestamps = false;
+  app.reset();
   open("s");
   attach();
   assert.equal(connection.line, null);
-  assert.equal(app.optionsLoaded, true);
 
-  app.options.timestamps = true;
+  app.set("timestamps", true);
   const second = setup();
   second.open("s");
   second.attach();
   assert.equal(app.options.timestamps, true);
+  app.reset();
 });
 
 test("agentless prompts_returned restores text to the focused pane and disconnect stops unsubscribe", () => {
@@ -471,16 +471,12 @@ test("sessionProject groups by configured session var and falls back to cwd", ()
   assert.equal(sessionProject({ ...base, vars: null }), "/work/workspaces/ws1");
 
   const valid = readOptions({ group_by: "ticket" });
-  assert.equal(valid.options.group_by, "ticket");
+  assert.equal(valid.given.group_by, "ticket");
   assert.deepEqual(valid.invalid, []);
 
   const invalid = readOptions({ group_by: 123 });
-  assert.equal(invalid.options.group_by, "project");
+  assert.deepEqual(invalid.given, {});
   assert.equal(invalid.invalid.length, 1);
-
-  assert.equal(readOptions({}).options.cost, true);
-  assert.equal(readOptions({ cost: false }).options.cost, false);
-  assert.equal(readOptions({ cost: "no" }).invalid.length, 1);
 
   assert.equal(shortPath("/Users/alice/work/repo"), "~/work/repo");
   assert.equal(shortPath("/home/bob"), "~");
@@ -619,14 +615,12 @@ test("a run that finishes in view stays read when its status arrives later", (t)
   sidebar.unread.clear();
 });
 
-test("second attached() preserves user-toggled options while updating icons and splits chat vs transcription models", () => {
+test("a second attach keeps the device's options, updates those of init.lua, and splits chat vs transcription models", () => {
   const { connection } = setup();
-  const prevOptions = { ...app.options };
-  const prevLoaded = app.optionsLoaded;
+  const prevGiven = app.given;
   try {
-    app.optionsLoaded = false;
     connection.attached({
-      options: { timestamps: false, cost: true, icons: { bash: "<svg/>" } },
+      options: { timestamps: false, icons: { bash: "<svg/>" } },
       snapshot: {
         session: {
           id: "s",
@@ -650,11 +644,10 @@ test("second attached() preserves user-toggled options while updating icons and 
     assert.equal(app.options.timestamps, false);
     assert.deepEqual(app.options.icons, { bash: "<svg/>" });
 
-    app.options.timestamps = true;
-    app.options.cost = false;
+    app.set("timestamps", true);
 
     connection.attached({
-      options: { timestamps: false, cost: true, icons: { read: "<svg id='r'/>" } },
+      options: { timestamps: false, divider: 60, icons: { read: "<svg id='r'/>" } },
       snapshot: {
         session: { id: "s", model: "openai/gpt-5", level: null, cwd: "/", models: [], vars: null },
         dialogs: [],
@@ -664,10 +657,10 @@ test("second attached() preserves user-toggled options while updating icons and 
       },
     });
     assert.equal(app.options.timestamps, true);
-    assert.equal(app.options.cost, false);
+    assert.equal(app.options.divider, 60);
     assert.deepEqual(app.options.icons, { read: "<svg id='r'/>" });
   } finally {
-    app.options = prevOptions;
-    app.optionsLoaded = prevLoaded;
+    app.given = prevGiven;
+    app.reset();
   }
 });

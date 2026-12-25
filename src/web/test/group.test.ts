@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readOptions } from "../src/state.svelte.ts";
+import { readOptions, resolve } from "../src/options.ts";
 import { defaultToolGroupMin, partitionToolGroup, toolLabel } from "../src/transcript/group.ts";
 import type { Tool } from "../src/transcript/model.svelte.ts";
 
@@ -55,13 +55,13 @@ test("partitionToolGroup separates running calls and the active tail while group
   );
 });
 
-test("compact tool labels retain the local name and fall back to the full name", () => {
-  assert.equal(toolLabel("compact", "bash", true), "");
-  assert.equal(toolLabel("compact", "bash", false), "bash");
+test("icon tool labels retain the local name and fall back to the full name", () => {
+  assert.equal(toolLabel("icon", "bash", true), "");
+  assert.equal(toolLabel("icon", "bash", false), "bash");
   for (const name of ["list", "search"]) {
     const full = "db." + name;
-    assert.equal(toolLabel("compact", full, true), name);
-    assert.equal(toolLabel("compact", full, false), full);
+    assert.equal(toolLabel("icon", full, true), name);
+    assert.equal(toolLabel("icon", full, false), full);
     assert.equal(toolLabel("both", full, true), full);
     assert.equal(toolLabel("name", full, true), full);
     assert.equal(toolLabel("neither", full, true), "");
@@ -116,12 +116,12 @@ test("an active group coalesces failed calls past the tail while keeping the tai
 });
 
 test("readOptions validates tool_group_min as an integer of at least 2", () => {
-  assert.equal(readOptions({}).options.tool_group_min, 4);
-  assert.equal(readOptions({ tool_group_min: 2 }).options.tool_group_min, 2);
-  assert.equal(readOptions({ tool_group_min: 6 }).options.tool_group_min, 6);
+  assert.equal(resolve(readOptions({}).given, {}).tool_group_min, 4);
+  assert.equal(resolve(readOptions({ tool_group_min: 2 }).given, {}).tool_group_min, 2);
+  assert.equal(resolve(readOptions({ tool_group_min: 6 }).given, {}).tool_group_min, 6);
   for (const bad of [0, 1, -2, 2.5, "4"]) {
     const res = readOptions({ tool_group_min: bad });
-    assert.equal(res.options.tool_group_min, 4);
+    assert.equal(resolve(res.given, {}).tool_group_min, 4);
     assert.equal(res.invalid.length, 1);
   }
 });

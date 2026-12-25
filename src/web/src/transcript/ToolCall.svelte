@@ -21,7 +21,7 @@
 
   const pane = usePane();
   const mode = $derived(app.options.tool_presentation);
-  const icon = $derived((mode === "compact" || mode === "both") && !!resolveIcon(tool.call.icon, app.options.icons));
+  const icon = $derived((mode === "icon" || mode === "both") && !!resolveIcon(tool.call.icon, app.options.icons));
   const name = $derived(toolLabel(mode, tool.call.name, icon));
   const job = $derived(jobOf(pane.connection.jobs, tool.call.id));
   const status = $derived(shownState(pane.connection.jobs, tool));

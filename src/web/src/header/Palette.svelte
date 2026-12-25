@@ -281,8 +281,7 @@
         sidebar.showArchived = !sidebar.showArchived;
       });
     }
-    add(app.options.timestamps ? "Hide timestamps" : "Show timestamps", () => (app.options.timestamps = !app.options.timestamps));
-    add(app.options.cost ? "Hide cost" : "Show cost", () => (app.options.cost = !app.options.cost));
+    add(app.options.timestamps ? "Hide timestamps" : "Show timestamps", () => app.set("timestamps", !app.options.timestamps));
     add("Jump to bottom", () => (pane.pinned = true));
     add("Settings", () => (app.settingsOpen = true));
     if (connection && "waiting" in connection.restartPending) {

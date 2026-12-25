@@ -1,11 +1,9 @@
 <script lang="ts">
   import { usePane } from "../context.ts";
-  import type { Level, PromptMedium } from "$protocol";
-  import { fitPath, shortPath } from "../path.ts";
-  import { app, levels, small, token } from "../state.svelte.ts";
+  import type { PromptMedium } from "$protocol";
+  import { app, small, token } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
-  import { contextMeter } from "../usage.ts";
-  import Picker from "./Picker.svelte";
+  import Part from "./Part.svelte";
   import { encode, imageFiles } from "./image.ts";
   import {
     formatDuration,
@@ -27,13 +25,10 @@
   const feed = $derived(pane.feed);
   const connection = $derived(pane.connection);
   const request = $derived(connection.request);
-  const choices = $derived(levels(connection.models, feed.selection.model));
 
   let prompt = $state<HTMLTextAreaElement>();
   let composer = $state<HTMLElement>();
   let files = $state<HTMLInputElement>();
-  let cwdEl = $state<HTMLElement>();
-  let cwdWidth = $state(0);
   let dropping = $state(false);
   let shiftHeld = $state(false);
   let voiceState = $state<"idle" | "recording" | "transcribing">("idle");
@@ -58,56 +53,12 @@
   const canStreamVoice = $derived(connection.transcriptionModels.some((choice) => choice.streaming));
   const promptEmpty = $derived(!pane.prompt.trim() && pane.attachments.length === 0);
 
-  let measureCtx: CanvasRenderingContext2D | null = null;
-  function textWidth(text: string, font: string): number {
-    measureCtx ??= document.createElement("canvas").getContext("2d");
-    if (!measureCtx) return 0;
-    measureCtx.font = font;
-    return measureCtx.measureText(text).width;
-  }
-
   // An on-screen keyboard has no Shift+Enter, so Enter adds a line and the button sends.
   const touch = matchMedia("(pointer: coarse)");
 
   const stop = $derived(feed.running && promptEmpty && voiceState !== "recording");
   const stopTitle = $derived(shiftHeld ? "Stop and end all jobs" : "Stop");
   const placeholder = "Message jig";
-
-  const cwd = $derived(connection.agents.get(pane.agent)?.cwd || connection.session?.cwd || "");
-  const displayCwd = $derived.by(() => {
-    if (!cwd) return "";
-    void app.look.font;
-    void app.look.theme;
-    const el = cwdEl;
-    const width = cwdWidth;
-    if (!el || width <= 0) return shortPath(cwd);
-    const style = getComputedStyle(el);
-    const font = style.font || `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-    return fitPath(cwd, width, (candidate) => textWidth(candidate, font));
-  });
-
-  $effect(() => {
-    const el = cwdEl;
-    if (!el) {
-      cwdWidth = 0;
-      return;
-    }
-    cwdWidth = el.clientWidth;
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver((entries) => {
-      cwdWidth = entries[0]?.contentRect.width ?? el.clientWidth;
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  });
-
-  const cost = $derived.by(() => {
-    if (!feed.usage) return "";
-    const { usd, unpriced } = feed.usage.cost;
-    return usd || unpriced ? `$${usd.toFixed(2)}${unpriced ? "+" : ""}` : "";
-  });
-
-  const context = $derived(contextMeter(feed.usage));
 
   $effect(() => {
     void pane.prompt;
@@ -593,56 +544,11 @@
   </button>
 </div>
 <div class="meta">
-  {#if cwd}
-    <span class="cwd" bind:this={cwdEl} title={cwd}>{displayCwd}</span>
-  {/if}
+  <div class="meta-left">
+    {#each app.options.footer.left as part}<Part {part} />{/each}
+  </div>
   <div class="meta-right">
-    {#if connection.known(pane.agent)}
-      <Picker
-        title="Model"
-        label={feed.selection.model.split("/").pop() ?? ""}
-        values={connection.chatModels.map((choice) => choice.name)}
-        value={feed.selection.model}
-        choose={(model) => request("agent_update", { agent: pane.agent, model })}
-      />
-      {#if choices.length > 0}
-        <Picker
-          secondary
-          title="Thinking level"
-          label={feed.selection.level ?? ""}
-          values={choices}
-          value={feed.selection.level ?? ""}
-          choose={(level) => request("agent_update", { agent: pane.agent, level: level as Level })}
-        />
-      {/if}
-    {:else if feed.selection.model}
-      <span class="cost">{feed.selection.model.split("/").pop() ?? ""}</span>
-    {/if}
-    {#if app.options.cost && cost}
-      <span class="cost">{cost}</span>
-    {/if}
-    {#if context}
-      <span
-        class="context"
-        class:warning={context.level === "warning"}
-        class:error={context.level === "error"}
-        role="meter"
-        aria-label="Context usage"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={context.percent}
-        title={context.title}
-      >
-        {#if small.current}
-          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
-            <circle class="track" cx="10" cy="10" r="7.5" />
-            <circle cx="10" cy="10" r="7.5" pathLength="100" stroke-dasharray={`${context.fill} 100`} transform="rotate(-90 10 10)" />
-          </svg>
-        {:else}
-          <span class="context-fill" style:width={`${context.fill}%`}></span>
-        {/if}
-      </span>
-    {/if}
+    {#each app.options.footer.right as part}<Part {part} />{/each}
   </div>
 </div>
 </div>
@@ -706,50 +612,32 @@
     display: flex; align-items: center; gap: 10px;
     padding: 6px 4px 0; font-size: var(--smaller); color: var(--muted);
   }
-  .cwd {
-    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .meta-right {
-    display: flex; align-items: center; gap: 10px; flex-shrink: 0; margin-left: auto;
-  }
-  .cost { font-variant-numeric: tabular-nums; }
-  .context {
-    display: inline-flex; align-items: center; width: 32px; height: 6px;
-    border-radius: 999px; background: var(--line); overflow: hidden; flex-shrink: 0;
-    transform: translateY(0.5px);
-  }
-  .context-fill {
-    display: block; height: 100%; background: var(--accent); transition: width 150ms ease;
-  }
-  .context.warning .context-fill { background: var(--warning); }
-  .context.error .context-fill { background: var(--error); }
-  .meta :global(svg) { width: 12px; height: 12px; }
+  .meta-left { display: flex; flex: 1; align-items: center; gap: 10px; min-width: 0; }
+  .meta-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; margin-left: auto; }
+  .meta :global(.picker svg) { width: 12px; height: 12px; }
   @media (max-width: 760px) {
     .box {
       display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto; align-items: center;
       padding: 8px; border: 1px solid var(--line); border-radius: 22px;
     }
     .box:focus-within { border-color: var(--faint); }
-    .composer, .meta { display: contents; }
+    .composer { display: contents; }
     textarea { grid-column: 1 / -1; padding: 4px 8px 8px; }
-    .attach, .commands, .meta-right, .voice, .voice-controls, .send { grid-row: 2; }
+    .attach, .commands, .meta, .voice, .voice-controls, .send { grid-row: 2; }
     .attach, .commands, .send, .voice, .voice-cancel { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; }
     .voice.recording { width: auto; height: 40px; padding: 0 12px; }
     .voice.transcribing { border-radius: 50%; background: var(--soft); }
     .commands svg { width: 20px; height: 20px; }
     .attach { grid-column: 1; }
     .commands { grid-column: 2; }
-    .meta-right { grid-column: 3; margin: 0; padding: 0 4px; min-width: 0; font-size: var(--smaller); color: var(--muted); }
+    .meta { grid-column: 3; padding: 0 4px; min-width: 0; overflow: hidden; }
+    .meta-left { flex: 0 1 auto; }
+    .meta-right { flex: 0 1 auto; margin: 0; min-width: 0; }
     .voice, .voice-controls { grid-column: 4; }
     .send { grid-column: 5; border-radius: 50%; background: var(--fg); color: var(--bg); }
-    .cwd, .voice-active .meta-right { display: none; }
-    .context { width: 18px; height: 18px; border-radius: 0; background: none; overflow: visible; color: var(--accent); transform: none; }
-    .context .track { stroke: var(--line); }
-    .context svg { width: 18px; height: 18px; }
-    .context.warning { color: var(--warning); }
-    .context.error { color: var(--error); }
+    .voice-active .meta { display: none; }
   }
   @media (max-width: 360px) {
-    .cost { display: none; }
+    .meta :global(.cost) { display: none; }
   }
 </style>

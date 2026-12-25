@@ -1,6 +1,5 @@
 :root {
   --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
-  --serif: Charter, "Iowan Old Style", "Palatino Linotype", Georgia, serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --column: 80em;
   --font: .9375rem;
@@ -11,7 +10,8 @@
   --reply-font: var(--sans);
   --reply-size: 1rem;
 }
-[data-font="serif"] { --reply-font: var(--serif); --reply-size: 1.125rem; }
+[data-width="narrow"] { --column: 48em; }
+[data-width="full"] { --column: 100%; }
 
 [data-theme="neutral"] {
   color-scheme: light;

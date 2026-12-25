@@ -1,4 +1,4 @@
-import type { Options } from "../state.svelte.ts";
+import type { Options } from "../options.ts";
 import type { Tool } from "./model.svelte.ts";
 
 export type GroupSegment =
@@ -7,7 +7,7 @@ export type GroupSegment =
 
 export function toolLabel(mode: Options["tool_presentation"], name: string, icon: boolean): string {
   if (mode === "neither") return "";
-  if (mode !== "compact" || !icon) return name;
+  if (mode !== "icon" || !icon) return name;
   const dot = name.indexOf(".");
   return dot === -1 ? "" : name.slice(dot + 1);
 }

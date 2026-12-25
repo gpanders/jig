@@ -4,7 +4,7 @@
   import Header from "./header/Header.svelte";
   import Palette from "./header/Palette.svelte";
   import SessionInfo from "./header/SessionInfo.svelte";
-  import Settings from "./header/Settings.svelte";
+  import Settings from "./settings/Settings.svelte";
   import { rootId } from "./ids.ts";
   import type { LiveStatus } from "$proxy";
   import { listShown, startScreens } from "./screens.ts";
@@ -40,9 +40,15 @@
 
   $effect(() => {
     const body = document.body;
-    body.dataset.theme = app.look.theme;
-    body.dataset.font = app.look.font;
-    body.classList.toggle("dark", app.look.scheme === "dark" || (app.look.scheme === "system" && systemDark));
+    const { theme, scheme, font, width } = app.options;
+    body.dataset.theme = theme;
+    body.dataset.width = width;
+    body.classList.toggle("dark", scheme === "dark" || (scheme === "system" && systemDark));
+    const family = (name: string, rest: string) => (name === "system" ? null : `"${name}", ${rest}`);
+    body.style.setProperty("--sans", family(font.interface, "system-ui, sans-serif"));
+    body.style.setProperty("--reply-font", family(font.reply, "var(--sans)"));
+    body.style.setProperty("--mono", family(font.code, "ui-monospace, monospace"));
+    body.style.setProperty("--reply-size", `${font.size / 16}rem`);
     body.style.setProperty("--sidebar-width", `${app.look.sidebarWidth}px`);
     localStorage.setItem("jig.web.look", JSON.stringify(app.look));
   });

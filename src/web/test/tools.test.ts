@@ -7,7 +7,7 @@ import { formatToolElapsed } from "../src/time.svelte.ts";
 
 import { app } from "../src/state.svelte.ts";
 
-app.options.tools = "collapsed";
+app.set("tools", "collapsed");
 const empty = { text: "", runs: [] };
 
 function call(transcript: Transcript, id: string) {
@@ -161,7 +161,7 @@ test("replayed and older paginated calls show immediately without scheduling tim
 
 test("tool presentation uses monotonic performance.now even if wall-clock Date.now jumps backwards", () => {
   mock.timers.enable({ apis: ["setTimeout"], now: 1000 });
-  app.options.tools = "coalesced";
+  app.set("tools", "coalesced");
   let wall = 5000;
   let mono = 1000;
   const dateMock = mock.method(Date, "now", () => wall);
@@ -185,7 +185,7 @@ test("tool presentation uses monotonic performance.now even if wall-clock Date.n
 });
 
 test("a reused call ID preserves the previous result and expansion", () => {
-  app.options.tools = "coalesced";
+  app.set("tools", "coalesced");
   const transcript = new Transcript({ running: () => true, fetch: () => {} });
   const first = call(transcript, "id");
   assert.equal(first.held, "hidden");
@@ -205,7 +205,7 @@ test("a reused call ID preserves the previous result and expansion", () => {
 });
 
 test("active groups survive model waits and settle on visible prose or idle", () => {
-  app.options.tools = "coalesced";
+  app.set("tools", "coalesced");
   for (const replay of [false, true]) {
     const transcript = new Transcript({ running: () => true, fetch: () => {} });
     if (replay) transcript.handle({ method: "replay_started", params: { prepend: false } });
@@ -231,7 +231,7 @@ test("active groups survive model waits and settle on visible prose or idle", ()
 });
 
 test("paged replay groups calls as a single replay does", () => {
-  app.options.tools = "coalesced";
+  app.set("tools", "coalesced");
   const messages: TranscriptMessage[] = [
     { method: "user_message", params: { text: "go", time: 1, images: [] } },
   ];

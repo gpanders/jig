@@ -1421,14 +1421,14 @@ test("mobile header keeps title readable, surfaces menu in viewport, and pane he
     await evaluate(`document.querySelector('header button[aria-label="More actions"]').click()`);
     await until(`document.querySelector(".more-menu")`);
     await evaluate(`document.querySelector('.more-menu button[data-action="settings"]').click()`);
-    await until(`document.querySelector("dialog.sheet[aria-label=Settings][open]")`);
+    await until(`document.querySelector("dialog.settings[open]")`);
     const settingsRect = await evaluate(`(() => {
-      const r = document.querySelector("dialog.sheet[aria-label=Settings]").getBoundingClientRect();
+      const r = document.querySelector("dialog.settings").getBoundingClientRect();
       return { left: r.left, right: r.right };
     })()`);
     assert.ok(settingsRect.left >= 0 && settingsRect.right <= 390, `expected Settings within viewport, got ${JSON.stringify(settingsRect)}`);
-    await evaluate(`document.querySelector('dialog.sheet[aria-label=Settings] button[aria-label="Close"]').click()`);
-    await until(`!document.querySelector("dialog.sheet[aria-label=Settings][open]")`);
+    await evaluate(`document.querySelector('dialog.settings button[aria-label="Close settings"]').click()`);
+    await until(`!document.querySelector("dialog.settings[open]")`);
 
     // Close the surface pane back to the agent pane.
     await evaluate(`document.querySelector(".pane .header button[aria-label='Close pane']").click()`);
@@ -2356,28 +2356,109 @@ test("a selection in a streamed reply outlasts the fade", { skip }, async () => 
   assert.equal(await evaluate(`getSelection().toString()`), "one two three");
 });
 
+const settings = `document.querySelector("dialog.settings[open]")`;
+const settingsButton = (text) => `[...${settings}.querySelectorAll("button")].find((el) => el.checkVisibility() && (el.ariaLabel ?? el.textContent.trim()) === ${JSON.stringify(text)})`;
+
+async function openSettings(page) {
+  await evaluate(`document.querySelector('header button[aria-label="Settings"]').click()`);
+  await until(settings);
+  await evaluate(`${settingsButton(page)}.click()`);
+  await until(`${settings}.querySelector("nav .on").textContent === ${JSON.stringify(page)}`);
+}
+
 test("the settings choose the notifications, and the page keeps the choice", { skip }, async () => {
   await load();
-  const settings = `document.querySelector("dialog.settings[open]")`;
   const toggle = (name) => `${settings}?.querySelector('[role="switch"][aria-label=${JSON.stringify(name)}]')`;
-  const open = async () => {
-    await evaluate(`document.querySelector('header button[aria-label="Settings"]').click()`);
-    await until(settings);
-  };
   await evaluate(`(() => {
     window.Notification = class { static permission = "granted"; };
   })()`);
-  await open();
+  await openSettings("Notifications");
+  if (await evaluate(`${toggle("Notifications on this device")}.ariaChecked === "false"`)) {
+    await evaluate(`${toggle("Notifications on this device")}.click()`);
+  }
+  await until(toggle("Finished runs"));
   assert.deepEqual(
-    await evaluate(`[...${settings}.querySelectorAll('.events [role="switch"]')].map((item) => [item.ariaLabel, item.ariaChecked])`),
+    await evaluate(`[...${settings}.querySelectorAll('[role="switch"]')].slice(1, 5).map((item) => [item.ariaLabel, item.ariaChecked])`),
     [["Questions", "true"], ["Failed runs", "true"], ["Finished runs", "false"], ["Alerts from scripts", "true"]],
   );
   await evaluate(`${toggle("Finished runs")}.click()`);
   await until(`${toggle("Finished runs")}.ariaChecked === "true"`);
-  await evaluate(`${toggle("Notifications")}.click()`);
+  await evaluate(`${toggle("Notifications on this device")}.click()`);
   await until(`!${toggle("Finished runs")}`);
-  await evaluate(`${toggle("Notifications")}.click()`);
-  await evaluate(`${settings}.querySelector('button[aria-label="Close settings"]').click()`);
+  await evaluate(`${toggle("Notifications on this device")}.click()`);
+  await evaluate(`${settingsButton("Close settings")}.click()`);
   await until(`!${settings}`);
   assert.equal(await evaluate(`JSON.parse(localStorage.getItem("jig.web.look")).notify.finished`), true);
+});
+
+test("a setting changed on the device outlasts a reload, copies as Lua, and resets", { skip }, async () => {
+  await load();
+  await openSettings("Look");
+  await evaluate(`${settingsButton("Dark")}.click()`);
+  await until(`document.body.classList.contains("dark") && ${settings}.textContent.includes("Changed on this device")`);
+
+  await load();
+  await until(`document.body.classList.contains("dark")`);
+  await openSettings("Look");
+  await evaluate(`navigator.clipboard.writeText = async (text) => { window.copied = text; }`);
+  await evaluate(`${settingsButton("Copy as Lua")}.click()`);
+  await until(`window.copied`);
+  assert.match(await evaluate(`window.copied`), /^  event\.options\.scheme = "dark"$/m);
+
+  await evaluate(`${settingsButton("Reset Mode")}.click()`);
+  await until(`!${settings}.textContent.includes("Changed on this device")`);
+  assert.equal(await evaluate(`localStorage.getItem("jig.web.options")`), "{}");
+});
+
+test("the font picker offers only the device's fonts and reports a missing one", { skip }, async () => {
+  await load();
+  await openSettings("Text");
+  const names = await evaluate(`[...${settings}.querySelector(".fonts").querySelectorAll(".name")].map((el) => el.textContent)`);
+  assert.equal(names[0], "System");
+  await evaluate(`(() => {
+    const input = ${settings}.querySelector('input[placeholder="Type a name"]');
+    input.value = "No Such Font";
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await until(`${settings}.textContent.includes("This device does not have No Such Font.")`);
+  assert.match(await evaluate(`${settings}.querySelector(".foot").textContent`), /1 change on this device/);
+  await evaluate(`${settingsButton("Reset")}.click()`);
+  await until(`!${settings}.textContent.includes("No Such Font")`);
+});
+
+test("a settings search shows the matching settings of every page", { skip }, async () => {
+  await load();
+  await openSettings("Look");
+  await evaluate(`(() => {
+    const input = ${settings}.querySelector('input[type="search"]');
+    input.value = "font";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await until(`${settings}.querySelector(".content").textContent.includes("Code font")`);
+  assert.ok(!(await evaluate(`${settings}.querySelector(".content").textContent`)).includes("Column width"));
+});
+
+test("a footer part dragged in the settings moves in the message box's footer", { skip }, async () => {
+  await load();
+  await openSettings("Footer");
+  const chip = (name) => settingsButton(name);
+  const center = (el) => evaluate(`(({ x, y, width, height }) => ({ x: x + width / 2, y: y + height / 2 }))(${el}.getBoundingClientRect())`);
+  const drag = async (from, to) => {
+    const mouse = (type, { x, y }) => devtools.send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: 1, clickCount: 1 }, session);
+    await mouse("mousePressed", from);
+    await mouse("mouseMoved", { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 });
+    await mouse("mouseMoved", to);
+    await mouse("mouseReleased", to);
+  };
+  await drag(await center(chip("Add Session title")), await center(chip("Directory, left side")));
+  await until(chip("Session title, left side"));
+  await drag(await center(chip("Directory, left side")), await center(`${settings}.querySelector(".unused")`));
+  await until(chip("Add Directory"));
+  const footer = await evaluate(`JSON.parse(localStorage.getItem("jig.web.options")).footer`);
+  assert.deepEqual(footer.left, ["title"]);
+  await evaluate(`${chip("Session title, left side")}.click()`);
+  await until(`${settings}.querySelector('[aria-label="Session title options"]')`);
+  assert.equal(await evaluate(`document.querySelector("footer .cwd")`), null);
+  await evaluate(`${settingsButton("Reset")}.click()`);
+  await until(`document.querySelector("footer .cwd")`);
 });

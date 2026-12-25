@@ -9,7 +9,8 @@ import type { Notification, Request, RpcError } from "./rpc.ts";
 import { isPageHidden, sendBrowserNotification } from "./notifications.ts";
 import { push } from "./push.svelte.ts";
 import { expandProject, listSessions, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
-import { app, readOptions } from "./state.svelte.ts";
+import { readOptions } from "./options.ts";
+import { app } from "./state.svelte.ts";
 import { showToast } from "./toast.svelte.ts";
 import { accepts, REPLAY_PAGE } from "./transcript/model.svelte.ts";
 
@@ -252,14 +253,9 @@ export class Connection {
 
   /** Takes the core's attach result. The event stream subscribes to the root agent itself. */
   attached(result: Attached) {
-    const { options, invalid } = readOptions(result.options);
+    const { given, invalid } = readOptions(result.options);
     const snapshot = result.snapshot;
-    if (!app.optionsLoaded) {
-      app.options = options;
-      app.optionsLoaded = true;
-    } else {
-      app.options.icons = options.icons;
-    }
+    app.given = given;
     this.line = null;
     this.session = snapshot.session;
     this.connecting = snapshot.session.id;
@@ -391,9 +387,8 @@ export class Connection {
         break;
       }
       case "ui_options": {
-        const { options, invalid } = readOptions(message.params);
-        app.options = options;
-        app.optionsLoaded = true;
+        const { given, invalid } = readOptions(message.params);
+        app.given = given;
         for (const text of invalid) this.note("err", text);
         break;
       }

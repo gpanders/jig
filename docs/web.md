@@ -49,7 +49,7 @@ The page shows one pane at first. A pane shows one agent: its transcript, its qu
 
 The command palette lists the core's actions and the page's commands, such as a new session, session info, a model or a thinking level. Open it with Ctrl+K, Ctrl+Shift+P (Cmd on macOS) or the `>_` icon. Type to filter the list. Press Enter to run the selected command. Click the `i` icon in the header (or run `Session info` from the command palette) to view and copy the session ID, directory, journal file, socket path, process ID, message counts, and token/cost usage.
 
-The settings (the gear icon) choose the theme, the reply font, light or dark, the [notifications](#push-notifications), and how the transcript shows [tool icons and names](ui.md#options), [grouped calls](tui.md#transcript), thinking and timestamps. The browser keeps the theme, the font, the light or dark choice, and the notifications.
+The settings (the gear icon) choose the theme, the fonts, the column width, the footer, the [notifications](#push-notifications), and how the transcript shows [tool icons and names](ui.md#options), [grouped calls](tui.md#transcript), thinking, and timestamps. The browser keeps each value that you change. See [Options](#options) for the values and for their defaults in `init.lua`.
 
 - In the prompt box, press `Enter` to send, `Shift+Enter` for a newline, and `Alt+Enter` to interrupt an active run and send immediately.
 - On a touch screen, `Enter` adds a newline. Tap the send button to send.
@@ -77,11 +77,61 @@ On a narrow screen, the session list covers the page. The sessions that need you
 - A question opens as a sheet over the transcript. Close the sheet to read the transcript. `Answer` opens the sheet again.
 - There are no splits and no tab bar.
 
+In a long session, the page first shows the newest messages and adds older ones as you scroll up. The browser's find command searches only the messages already shown.
+
 ### Install as an app
 
 Add the page to a phone's home screen, or use the browser's install command. Install it from the URL that `jig web` prints, because the app opens the URL that it was installed from. Use `--token-file` so that the token in that URL stays valid after `jig web` restarts. The app reopens its last layout and unsent prompt text.
 
 If the page cannot load because `jig web` is unreachable, a screen with a `Try again` button shows instead. The screen also checks the connection every few seconds and opens the page when `jig web` answers. This needs an `https` or `localhost` URL, and the page must have loaded once before.
+
+### Options
+
+Set the web UI's defaults in `init.lua`:
+
+```lua
+jig.on("ui_attach", function(_, event)
+  if event.name ~= "web" then return end
+  event.options.scheme = "dark"
+  event.options.font = { reply = "Charter", size = 18 }
+  event.options.footer = {
+    left = { "cwd", "var.branch" },
+    right = { "model", "thinking", { part = "context", as = "ring" } },
+  }
+end)
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `theme` | `"neutral"` | Colors: `"neutral"` or `"warm"`. |
+| `scheme` | `"system"` | `"system"`, `"light"`, or `"dark"`. |
+| `width` | `"medium"` | Column width: `"narrow"`, `"medium"`, or `"full"`. |
+| `font` | | `reply`, `interface`, and `code` are font names, or `"system"`. `size` is the size of replies in pixels, from `12` to `28`, defaulting to `16`. A device without the font uses its system font. |
+| `footer` | | `left` and `right` list the parts next to the message box. See [Footer parts](#footer-parts). |
+| `thinking` | `"hidden"` | `"hidden"`, `"collapsed"`, or `"expanded"`. |
+| `tools` | `"coalesced"` | `"coalesced"`, `"collapsed"`, or `"expanded"`. |
+| `tool_group_min` | `4` | Minimum number of consecutive completed tool calls collapsed into a group when `tools` is `"coalesced"` (at least `2`). |
+| `tool_presentation` | `"icon"` | [Tool icons and names](ui.md#options): `"icon"`, `"name"`, `"both"`, or `"neither"`. |
+| `divider` | `900` | Seconds between two prompts that put a divider between them. |
+| `timestamps` | `false` | Whether messages show their time. |
+| `group_by` | `"project"` | Persisted session variable that groups the sidebar's sessions. `""` groups by working directory. |
+| `icons` | `{}` | Maps icon names to `<svg>` markup, bare SVG path `d` strings, or `false`. `icons = false` disables all icons. |
+
+An invalid value emits a notice and keeps that option's default.
+
+The settings change these options for one device, except `tool_group_min`, `divider`, `group_by`, and `icons`. A value from the device wins over `init.lua`. The settings mark each value that the device changes or that `init.lua` sets. `Reset` removes the device's values. `Copy as Lua` copies them as a hook for `init.lua`.
+
+#### Footer parts
+
+- `"cwd"`: the working directory
+- `"title"`: the session's title
+- `"model"` and `"thinking"`: menus that change the model and the thinking level
+- `"context"`: how full the context is. Use `{ part = "context", as = "ring" }` to choose `"bar"`, `"ring"`, `"percent"`, or `"tokens"`. The default is a ring on a phone and a bar elsewhere.
+- `"usage.cost"`, `"usage.input"`, `"usage.output"`, and `"usage.cache_hit"`: the session's estimated cost, tokens, and cache hit rate
+- `"var.NAME"`: a variable that a script sets with `jig.vars.set` or `ctx.vars.set`
+- `{ text = "..." }`: fixed text
+
+A part without a value is hidden. On a phone, the default footer leaves out the working directory.
 
 ### Push notifications
 
