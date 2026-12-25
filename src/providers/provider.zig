@@ -184,6 +184,9 @@ pub const Prompt = struct {
     text: []const u8,
     images: []const content.Image = &.{},
     medium: protocol.PromptMedium = .text,
+    /// Length of the typed text at the start of a voice prompt. The rest of
+    /// the text is a transcript.
+    typed: usize = 0,
 
     pub fn deinit(self: Prompt, gpa: std.mem.Allocator) void {
         gpa.free(self.text);
@@ -197,14 +200,21 @@ pub const Prompt = struct {
     pub fn dupe(self: Prompt, gpa: std.mem.Allocator) std.mem.Allocator.Error!Prompt {
         const text = try gpa.dupe(u8, self.text);
         errdefer gpa.free(text);
-        return .{ .text = text, .images = try dupeImages(gpa, self.images), .medium = self.medium };
+        return .{
+            .text = text,
+            .images = try dupeImages(gpa, self.images),
+            .medium = self.medium,
+            .typed = self.typed,
+        };
     }
 
-    /// The parts of the text that `model` reads. Voice prompts are wrapped in
-    /// `<transcript>` tags when formatting for a model (`model != null`). A note
-    /// stands for images that the model does not get. A null model gets raw text.
-    pub fn parts(self: Prompt, model: ?*const models.Entry) [4][]const u8 {
-        const wrap = model != null and self.medium == .voice and self.text.len > 0;
+    /// The parts of the text that `model` reads. The spoken part of a voice
+    /// prompt is wrapped in `<transcript>` tags when formatting for a model
+    /// (`model != null`). A note stands for images that the model does not get.
+    /// A null model gets raw text.
+    pub fn parts(self: Prompt, model: ?*const models.Entry) [5][]const u8 {
+        const typed = @min(self.typed, self.text.len);
+        const wrap = model != null and self.medium == .voice and typed < self.text.len;
         const image_input = if (model) |entry| entry.images else true;
         const note: []const u8 = if (self.images.len == 0 or image_input)
             ""
@@ -213,8 +223,9 @@ pub const Prompt = struct {
         else
             image_left_out;
         return .{
+            self.text[0..typed],
             if (wrap) "<transcript>\n" else "",
-            self.text,
+            self.text[typed..],
             if (wrap) "\n</transcript>" else "",
             note,
         };
@@ -619,6 +630,17 @@ test "Prompt.parts wraps voice prompts in transcript tags only for a model" {
     const for_model = try std.mem.concat(std.testing.allocator, u8, &voice.parts(&model));
     defer std.testing.allocator.free(for_model);
     try std.testing.expectEqualStrings("<transcript>\nrefactor the parser\n</transcript>", for_model);
+
+    const mixed: Prompt = .{ .text = "In ws.zig:\nfix the timeout", .medium = .voice, .typed = "In ws.zig:\n".len };
+    const mixed_for_model = try std.mem.concat(std.testing.allocator, u8, &mixed.parts(&model));
+    defer std.testing.allocator.free(mixed_for_model);
+    try std.testing.expectEqualStrings(
+        "In ws.zig:\n<transcript>\nfix the timeout\n</transcript>",
+        mixed_for_model,
+    );
+    const mixed_raw = try std.mem.concat(std.testing.allocator, u8, &mixed.parts(null));
+    defer std.testing.allocator.free(mixed_raw);
+    try std.testing.expectEqualStrings(mixed.text, mixed_raw);
 
     const raw = try std.mem.concat(std.testing.allocator, u8, &voice.parts(null));
     defer std.testing.allocator.free(raw);

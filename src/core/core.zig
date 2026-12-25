@@ -4255,6 +4255,7 @@ pub const Core = struct {
                     .text = combined,
                     .images = task.images,
                     .medium = .voice,
+                    .typed = combined.len - transcript.len,
                 } };
             },
             .err => |msg| blk: {
@@ -32654,6 +32655,7 @@ test "prompt_send.audio rejects whitespace-only transcripts and joins text prefi
         core.stop();
         try testing.expectEqualStrings("Context:\ncheck tests", core.root.history.items(.message)[0].user.text);
         try testing.expectEqual(protocol.PromptMedium.voice, core.root.history.items(.message)[0].user.medium);
+        try testing.expectEqual("Context:\n".len, core.root.history.items(.message)[0].user.typed);
     }
 }
 

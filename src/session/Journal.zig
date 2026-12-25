@@ -200,6 +200,8 @@ pub const User = struct {
     /// that agent.
     from: ?[]const u8 = null,
     medium: protocol.PromptMedium = .text,
+    /// Length of the typed text at the start of a voice prompt.
+    typed: usize = 0,
     images: []const content.Image = &.{},
     artifacts: []const Display.Artifact = &.{},
 
@@ -216,6 +218,10 @@ pub const User = struct {
         if (self.medium != .text) {
             try json.objectField("medium");
             try json.write(self.medium);
+        }
+        if (self.typed > 0) {
+            try json.objectField("typed");
+            try json.write(self.typed);
         }
         if (self.images.len > 0) {
             try json.objectField("images");
@@ -1466,6 +1472,7 @@ fn userMessage(arena: Allocator, source: ?ArtifactSource, record: User) Allocato
     return .{ .user = .{
         .text = record.text,
         .medium = record.medium,
+        .typed = record.typed,
         .images = try hydrateUserImagesArena(arena, source, record.images, record.artifacts),
     } };
 }
@@ -5191,6 +5198,7 @@ pub fn userWithArtifacts(
         .time = time,
         .text = prompt.text,
         .medium = prompt.medium,
+        .typed = prompt.typed,
         .images = if (artifacts.len > 0) &.{} else prompt.images,
         .artifacts = artifacts,
     });
@@ -8100,7 +8108,7 @@ test "Display.Part JSON decode rejects parts nested deeper than max_depth" {
     );
 }
 
-test "Journal.user persists voice medium and omits default text medium" {
+test "Journal.user persists voice medium and typed length, and omits their defaults" {
     var tmp: testing.TmpDir = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
@@ -8111,6 +8119,7 @@ test "Journal.user persists voice medium and omits default text medium" {
         defer journal.close();
         _ = try journal.user(.{ .text = "typed line", .medium = .text }, 2);
         _ = try journal.user(.{ .text = "spoken line", .medium = .voice }, 3);
+        _ = try journal.user(.{ .text = "typed\nspoken", .medium = .voice, .typed = "typed\n".len }, 4);
     }
     const raw = try tmp.dir.readFileAlloc(io, session_id ++ extension, testing.allocator, .limited(64 * 1024));
     defer testing.allocator.free(raw);
@@ -8122,7 +8131,10 @@ test "Journal.user persists voice medium and omits default text medium" {
     defer loaded.deinit(testing.allocator);
     defer reopened.close();
     const msgs = loaded.history.items(.message);
-    try testing.expectEqual(@as(usize, 2), msgs.len);
+    try testing.expectEqual(@as(usize, 3), msgs.len);
+    try testing.expectEqual(0, msgs[1].user.typed);
+    try testing.expectEqual("typed\n".len, msgs[2].user.typed);
+    try testing.expectEqual(1, std.mem.count(u8, raw, "\"typed\":"));
     try testing.expectEqual(protocol.PromptMedium.text, msgs[0].user.medium);
     try testing.expectEqualStrings("typed line", msgs[0].user.text);
     try testing.expectEqual(protocol.PromptMedium.voice, msgs[1].user.medium);
