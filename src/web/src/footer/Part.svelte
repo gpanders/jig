@@ -23,6 +23,8 @@
 
 {#if typeof part === "object" && "text" in part}
   <span class="text">{part.text}</span>
+{:else if name === "spacer"}
+  <span class="spacer"></span>
 {:else if name === "cwd"}
   {#if cwd}<Cwd {cwd} />{/if}
 {:else if name === "title"}
@@ -62,6 +64,7 @@
 {/if}
 
 <style>
+  .spacer { flex: 1 1 0; min-width: 0; }
   .text { white-space: nowrap; font-variant-numeric: tabular-nums; }
   .title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 </style>

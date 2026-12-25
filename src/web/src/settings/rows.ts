@@ -29,7 +29,7 @@ export const rows: Row[] = [
   { page: "Transcript", kind: "choice", id: "tool_presentation", label: "Tool labels", names: { icon: "Icon", name: "Name", both: "Both", neither: "Neither" } },
   { page: "Transcript", kind: "choice", id: "thinking", label: "Thinking", names: amounts },
   { page: "Transcript", kind: "switch", id: "timestamps", label: "Timestamps" },
-  { page: "Footer", kind: "footer", id: "footer", label: "Footer", words: "cost context model directory drag" },
+  { page: "Footer", kind: "footer", id: "footer", label: "Footer", words: "cost context model directory spacer drag" },
   { page: "Notifications", kind: "notifications", id: "notifications", label: "Notifications on this device" },
   { page: "Notifications", kind: "event", id: "notify.waiting", event: "waiting", label: "Questions", hint: "A session needs your answer" },
   { page: "Notifications", kind: "event", id: "notify.failed", event: "failed", label: "Failed runs", hint: "A run ends with an error" },

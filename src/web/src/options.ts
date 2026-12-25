@@ -1,10 +1,9 @@
 import { isValidIconsOption, normalizeIconsOption, type IconsOption } from "./icons.ts";
 import { defaultToolGroupMin } from "./transcript/group.ts";
 
-/** A footer part: the name of a value, a context meter with a style, or fixed text. */
+/** A footer part: the name of a value, a `spacer`, a context meter with a style, or fixed text. */
 export type FooterPart = string | { part: "context"; as: ContextStyle } | { text: string };
 export type ContextStyle = (typeof contextStyles)[number];
-export type Footer = { left: FooterPart[]; right: FooterPart[] };
 
 export const contextStyles = ["bar", "ring", "percent", "tokens"] as const;
 
@@ -13,6 +12,7 @@ export const defaultContextStyle = (phone: boolean): ContextStyle => (phone ? "r
 
 /** The footer parts by name, besides `var.NAME` and fixed text. */
 export const footerParts = {
+  spacer: "Spacer",
   cwd: "Directory",
   title: "Session title",
   model: "Model",
@@ -42,7 +42,8 @@ export interface Options {
   font: { reply: string; interface: string; code: string; size: number };
   /** The widest that the transcript and the prompt box get. */
   width: Choice<"width">;
-  footer: Footer;
+  /** The parts next to the message box. Spacers share the free space. */
+  footer: FooterPart[];
   thinking: Choice<"thinking">;
   tool_presentation: Choice<"tool_presentation">;
   tools: Choice<"tools">;
@@ -64,7 +65,7 @@ export const defaults: Options = {
   scheme: "system",
   font: { reply: "system", interface: "system", code: "system", size: 16 },
   width: "medium",
-  footer: { left: ["cwd"], right: ["model", "thinking", "usage.cost", "context"] },
+  footer: ["cwd", "spacer", "model", "thinking", "usage.cost", "context"],
   thinking: "hidden",
   tools: "coalesced",
   tool_group_min: defaultToolGroupMin,
@@ -75,7 +76,7 @@ export const defaults: Options = {
   icons: {},
 };
 
-const phoneFooter: Footer = { left: [], right: defaults.footer.right };
+const phoneFooter = defaults.footer.slice(2);
 
 /** The path of one value, such as `tools` or `font.reply`. */
 export type Path = Exclude<keyof Options, "font"> | `font.${keyof Options["font"]}`;
@@ -91,7 +92,6 @@ const isPart = (part: unknown) =>
     : isRecord(part) && (typeof part.text === "string" ||
       (part.part === "context" && (contextStyles as readonly unknown[]).includes(part.as)));
 const isEmpty = (value: unknown) => isRecord(value) && Object.keys(value).length === 0;
-const isParts = (parts: unknown) => parts === undefined || isEmpty(parts) || (Array.isArray(parts) && parts.every(isPart));
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const isCount = (value: unknown, min: number) => typeof value === "number" && Number.isSafeInteger(value) && value >= min;
 
@@ -103,7 +103,7 @@ const checks: Record<Path, (value: unknown) => boolean> = {
   "font.interface": isFont,
   "font.code": isFont,
   "font.size": (value) => isCount(value, fontSizes.min) && (value as number) <= fontSizes.max,
-  footer: (value) => isRecord(value) && isParts(value.left) && isParts(value.right),
+  footer: (value) => isEmpty(value) || (Array.isArray(value) && value.every(isPart)),
   tool_group_min: (value) => isCount(value, 2),
   divider: (value) => typeof value === "number" && value >= 0,
   timestamps: (value) => typeof value === "boolean",
@@ -138,10 +138,7 @@ export function readOptions(from: unknown): { given: Values; invalid: string[] }
 
 function normal(path: Path, value: unknown): unknown {
   if (path === "icons") return normalizeIconsOption(value as IconsOption);
-  if (path !== "footer") return value;
-  const { left, right } = value as Partial<Footer>;
-  const parts = (side: unknown) => (Array.isArray(side) ? side : []);
-  return { left: parts(left), right: parts(right) };
+  return path === "footer" && !Array.isArray(value) ? [] : value;
 }
 
 /** Reads the values saved on the device. Drops the ones that do not fit. */
@@ -196,13 +193,9 @@ export function luaFor(values: Values): string {
   const font: Record<string, unknown> = {};
   for (const [path, value] of Object.entries(values)) {
     if (path.startsWith("font.")) font[path.slice(5)] = value;
-    else if (path !== "footer") lines.push(`event.options.${path} = ${lua(value)}`);
+    else lines.push(`event.options.${path} = ${lua(value)}`);
   }
   if (Object.keys(font).length > 0) lines.push(`event.options.font = ${lua(font)}`);
-  if (values.footer) {
-    const { left, right } = values.footer as Footer;
-    lines.push("event.options.footer = {", `  left = ${lua(left)},`, `  right = ${lua(right)},`, "}");
-  }
   return `jig.on("ui_attach", function(_, event)
   if event.name ~= "web" then return end
 ${lines.map((line) => `  ${line}\n`).join("")}end)

@@ -544,12 +544,7 @@
   </button>
 </div>
 <div class="meta">
-  <div class="meta-left">
-    {#each app.options.footer.left as part}<Part {part} />{/each}
-  </div>
-  <div class="meta-right">
-    {#each app.options.footer.right as part}<Part {part} />{/each}
-  </div>
+  {#each app.options.footer as part}<Part {part} />{/each}
 </div>
 </div>
 
@@ -612,8 +607,6 @@
     display: flex; align-items: center; gap: 10px;
     padding: 6px 4px 0; font-size: var(--smaller); color: var(--muted);
   }
-  .meta-left { display: flex; flex: 1; align-items: center; gap: 10px; min-width: 0; }
-  .meta-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; margin-left: auto; }
   .meta :global(.picker svg) { width: 12px; height: 12px; }
   @media (max-width: 760px) {
     .box {
@@ -631,8 +624,6 @@
     .attach { grid-column: 1; }
     .commands { grid-column: 2; }
     .meta { grid-column: 3; padding: 0 4px; min-width: 0; overflow: hidden; }
-    .meta-left { flex: 0 1 auto; }
-    .meta-right { flex: 0 1 auto; margin: 0; min-width: 0; }
     .voice, .voice-controls { grid-column: 4; }
     .voice-controls { margin-right: 4px; }
     .send { position: relative; grid-column: 5; color: var(--bg); }

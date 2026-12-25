@@ -95,8 +95,8 @@ jig.on("ui_attach", function(_, event)
   event.options.scheme = "dark"
   event.options.font = { reply = "Charter", size = 18 }
   event.options.footer = {
-    left = { "cwd", "var.branch" },
-    right = { "model", "thinking", { part = "context", as = "ring" } },
+    "cwd", "var.branch", "spacer", "model", "thinking",
+    { part = "context", as = "ring" },
   }
 end)
 ```
@@ -107,7 +107,7 @@ end)
 | `scheme` | `"system"` | `"system"`, `"light"`, or `"dark"`. |
 | `width` | `"medium"` | Column width: `"narrow"`, `"medium"`, or `"full"`. |
 | `font` | | `reply`, `interface`, and `code` are font names, or `"system"`. `size` is the size of replies in pixels, from `12` to `28`, defaulting to `16`. A device without the font uses its system font. |
-| `footer` | | `left` and `right` list the parts next to the message box. See [Footer parts](#footer-parts). |
+| `footer` | | The parts next to the message box, from left to right. See [Footer parts](#footer-parts). |
 | `thinking` | `"hidden"` | `"hidden"`, `"collapsed"`, or `"expanded"`. |
 | `tools` | `"coalesced"` | `"coalesced"`, `"collapsed"`, or `"expanded"`. |
 | `tool_group_min` | `4` | Minimum number of consecutive completed tool calls collapsed into a group when `tools` is `"coalesced"` (at least `2`). |
@@ -124,6 +124,7 @@ The settings change these options for one device, except `tool_group_min`, `divi
 #### Footer parts
 
 - `"cwd"`: the working directory
+- `"spacer"`: takes up free space. Several spacers share it equally.
 - `"title"`: the session's title
 - `"model"` and `"thinking"`: menus that change the model and the thinking level
 - `"context"`: how full the context is. Use `{ part = "context", as = "ring" }` to choose `"bar"`, `"ring"`, `"percent"`, or `"tokens"`. The default is a ring on a phone and a bar elsewhere.

@@ -1,26 +1,20 @@
-import type { Footer, FooterPart } from "../options.ts";
-import { footerParts } from "../options.ts";
+import { footerParts, type FooterPart } from "../options.ts";
 import { partName } from "../footer/value.ts";
 
-export type Side = keyof Footer;
-export type Place = { side: Side; index: number };
-
-/** The footer with the part at `from`, or a new part, at `to`. Without `to` the part is gone. */
-export function placePart(footer: Footer, part: FooterPart, from: Place | null, to: Place | null): Footer {
-  const next: Footer = { left: [...footer.left], right: [...footer.right] };
-  let index = to?.index ?? 0;
-  if (from) {
-    next[from.side].splice(from.index, 1);
-    if (to && from.side === to.side && from.index < index) index -= 1;
-  }
-  if (to) next[to.side].splice(index, 0, part);
+/** `parts` with the part at `from`, or a new part, at `to`. Without `to` the part is gone. */
+export function placePart(parts: FooterPart[], part: FooterPart, from: number | null, to: number | null): FooterPart[] {
+  const next = [...parts];
+  if (to !== null) next.splice(to, 0, part);
+  if (from !== null) next.splice(to !== null && to <= from ? from + 1 : from, 1);
   return next;
 }
 
-/** The parts that `footer` does not hold yet: the known ones, then the given script variables. */
-export function unusedParts(footer: Footer, variables: string[]): string[] {
-  const used = new Set([...footer.left, ...footer.right].map(partName));
-  return [...Object.keys(footerParts), ...variables.map((name) => `var.${name}`)].filter((name) => !used.has(name));
+/** A spacer and the parts that `parts` does not hold yet: the known ones, then the given script variables. */
+export function unusedParts(parts: FooterPart[], variables: string[]): string[] {
+  const used = new Set(parts.map(partName));
+  return [...Object.keys(footerParts), ...variables.map((name) => `var.${name}`)].filter(
+    (name) => name === "spacer" || !used.has(name),
+  );
 }
 
 export function partLabel(part: FooterPart): string {

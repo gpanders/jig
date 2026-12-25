@@ -3,49 +3,40 @@
   import { partName } from "../footer/value.ts";
   import { app, small } from "../state.svelte.ts";
   import { focusedConnection, workspace } from "../stream.ts";
-  import { dropIndex, partLabel, placePart, unusedParts, type Place, type Side } from "./footer.ts";
+  import { dropIndex, partLabel, placePart, unusedParts } from "./footer.ts";
   import Segmented from "./Segmented.svelte";
 
   const START_PX = 5;
-  const sides: Side[] = ["left", "right"];
   const styleNames: Record<ContextStyle, string> = { bar: "Bar", ring: "Ring", percent: "%", tokens: "Tokens" };
 
-  type Drag = { part: FooterPart; from: Place | null; x: number; y: number; to: Place | null };
+  type Drag = { part: FooterPart; from: number | null; x: number; y: number; to: number | null };
 
-  let boxes = $state<Record<Side, HTMLElement | undefined>>({ left: undefined, right: undefined });
+  let box = $state<HTMLElement>();
   let drag = $state<Drag | null>(null);
-  let selected = $state<Place | null>(null);
+  let selected = $state<number | null>(null);
   let dragged = false;
 
   const footer = $derived(app.options.footer);
   const variables = $derived(Object.keys(focusedConnection()?.varsFor(workspace.focused?.agent ?? "") ?? {}));
   const unused = $derived(unusedParts(footer, variables));
-  const chosen = $derived(selected ? footer[selected.side][selected.index] : undefined);
+  const chosen = $derived(selected === null ? undefined : footer[selected]);
 
-  function place(part: FooterPart, from: Place | null, to: Place | null) {
+  function place(part: FooterPart, from: number | null, to: number | null) {
     app.set("footer", placePart(footer, part, from, to));
-    selected = to && { side: to.side, index: from?.side === to.side && from.index < to.index ? to.index - 1 : to.index };
+    selected = from !== null && to !== null && from < to ? to - 1 : to;
   }
 
   function replace(part: FooterPart) {
-    if (!selected) return;
-    const next = { left: [...footer.left], right: [...footer.right] };
-    next[selected.side][selected.index] = part;
-    app.set("footer", next);
+    app.set("footer", footer.map((other, index) => (index === selected ? part : other)));
   }
 
-  function target(x: number, y: number): Place | null {
-    for (const side of sides) {
-      const box = boxes[side];
-      const bounds = box?.getBoundingClientRect();
-      if (!box || !bounds || x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) continue;
-      const chips = [...box.querySelectorAll("[data-chip]")].map((chip) => chip.getBoundingClientRect());
-      return { side, index: dropIndex(chips, x, y) };
-    }
-    return null;
+  function target(x: number, y: number): number | null {
+    const bounds = box?.getBoundingClientRect();
+    if (!box || !bounds || x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) return null;
+    return dropIndex([...box.querySelectorAll("[data-chip]")].map((chip) => chip.getBoundingClientRect()), x, y);
   }
 
-  function press(event: PointerEvent, part: FooterPart, from: Place | null) {
+  function press(event: PointerEvent, part: FooterPart, from: number | null) {
     if (event.button !== 0) return;
     const { clientX, clientY, pointerId } = event;
     const chip = event.currentTarget as HTMLElement;
@@ -62,35 +53,34 @@
       chip.removeEventListener("pointercancel", end);
       const dropped = drag;
       drag = null;
-      if (type === "pointerup" && dropped && (dropped.from || dropped.to)) place(part, from, dropped.to);
+      if (type === "pointerup" && dropped && (dropped.from !== null || dropped.to !== null)) place(part, from, dropped.to);
     };
     chip.addEventListener("pointermove", move);
     chip.addEventListener("pointerup", end);
     chip.addEventListener("pointercancel", end);
   }
 
-  function tap(event: MouseEvent, part: FooterPart, from: Place | null) {
+  function tap(event: MouseEvent, part: FooterPart, from: number | null) {
     if (dragged && event.detail > 0) return;
-    if (from) selected = selected?.side === from.side && selected.index === from.index ? null : from;
-    else place(part, null, { side: "right", index: footer.right.length });
+    if (from === null) place(part, null, footer.length);
+    else selected = selected === from ? null : from;
   }
 
   function step(by: -1 | 1) {
-    if (!selected || chosen === undefined) return;
-    const { side, index } = selected;
-    if (index + by < 0 || index + by >= footer[side].length) return;
-    place(chosen, selected, { side, index: by < 0 ? index - 1 : index + 2 });
+    if (selected === null || chosen === undefined) return;
+    if (selected + by < 0 || selected + by >= footer.length) return;
+    place(chosen, selected, by < 0 ? selected - 1 : selected + 2);
   }
 </script>
 
-{#snippet chip(part: FooterPart, from: Place | null)}
+{#snippet chip(part: FooterPart, from: number | null)}
   <button
     type="button"
     class="chip"
-    class:on={from != null && selected?.side === from.side && selected.index === from.index}
-    class:lifted={drag != null && drag.part === part && drag.from?.side === from?.side && drag.from?.index === from?.index}
-    data-chip={from ? "" : undefined}
-    aria-label={from ? `${partLabel(part)}, ${from.side} side` : `Add ${partLabel(part)}`}
+    class:on={from !== null && selected === from}
+    class:lifted={drag?.part === part && drag.from === from}
+    data-chip={from === null ? undefined : ""}
+    aria-label={from === null ? `Add ${partLabel(part)}` : `${partLabel(part)}, ${from + 1} of ${footer.length}`}
     onpointerdown={(event) => press(event, part, from)}
     onclick={(event) => tap(event, part, from)}
   >
@@ -98,20 +88,15 @@
   </button>
 {/snippet}
 
-<div class="editor">
-  {#each sides as side (side)}
-    <div class="side" class:over={drag?.to?.side === side} bind:this={boxes[side]} role="group" aria-label={`Footer, ${side} side`}>
-      <span class="caption">{side === "left" ? "Left" : "Right"}</span>
-      {#each footer[side] as part, index}
-        {#if drag?.to?.side === side && drag.to.index === index}<span class="gap"></span>{/if}
-        {@render chip(part, { side, index })}
-      {/each}
-      {#if drag?.to?.side === side && drag.to.index === footer[side].length}<span class="gap"></span>{/if}
-    </div>
+<div class="editor" class:over={drag !== null && drag.to !== null} bind:this={box} role="group" aria-label="Footer parts">
+  {#each footer as part, index}
+    {#if drag?.to === index}<span class="gap"></span>{/if}
+    {@render chip(part, index)}
   {/each}
+  {#if drag?.to === footer.length}<span class="gap"></span>{/if}
 </div>
 
-{#if selected && chosen !== undefined}
+{#if selected !== null && chosen !== undefined}
   <div class="options" role="group" aria-label={`${partLabel(chosen)} options`}>
     <h4>{partLabel(chosen)}</h4>
     {#if partName(chosen) === "context"}
@@ -127,18 +112,9 @@
     {:else if typeof chosen === "object" && "text" in chosen}
       <label class="line"><span>Text</span><input type="text" value={chosen.text} oninput={(event) => replace({ text: event.currentTarget.value })} /></label>
     {/if}
-    <div class="line">
-      <span>Side</span>
-      <Segmented
-        label="Side"
-        names={{ left: "Left", right: "Right" }}
-        value={selected.side}
-        change={(side) => side !== selected!.side && place(chosen, selected, { side: side as Side, index: footer[side as Side].length })}
-      />
-    </div>
     <div class="line buttons">
-      <button type="button" onclick={() => step(-1)} disabled={selected.index === 0}>Move left</button>
-      <button type="button" onclick={() => step(1)} disabled={selected.index === footer[selected.side].length - 1}>Move right</button>
+      <button type="button" onclick={() => step(-1)} disabled={selected === 0}>Move left</button>
+      <button type="button" onclick={() => step(1)} disabled={selected === footer.length - 1}>Move right</button>
       <button type="button" class="remove" onclick={() => place(chosen, selected, null)}>Remove</button>
     </div>
   </div>
@@ -147,20 +123,20 @@
 <h4>Add</h4>
 <div class="unused">
   {#each unused as part (part)}{@render chip(part, null)}{/each}
-  <button type="button" class="chip" onclick={() => place({ text: "·" }, null, { side: "right", index: footer.right.length })}>Text…</button>
+  <button type="button" class="chip" onclick={() => place({ text: "·" }, null, footer.length)}>Text…</button>
 </div>
-<p>Drag a part, or select it for its options. Names that start with <code>var.</code> come from your scripts.</p>
+<p>Drag a part, or select it for its options. Spacers share the free space. Names that start with <code>var.</code> come from your scripts.</p>
 
 {#if drag}
   <span class="chip floating" style:left={`${drag.x}px`} style:top={`${drag.y}px`}><span class="grip">⠿</span>{partLabel(drag.part)}</span>
 {/if}
 
 <style>
-  .editor { overflow: hidden; border: 1px solid var(--line); border-radius: 10px; }
-  .side { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 52px; padding: 9px 10px; }
-  .side + .side { border-top: 1px dashed var(--line); }
-  .side.over { background: color-mix(in srgb, var(--accent) 7%, transparent); }
-  .caption { width: 38px; color: var(--muted); font-size: var(--smaller); }
+  .editor {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 52px; padding: 9px 10px;
+    border: 1px solid var(--line); border-radius: 10px;
+  }
+  .editor.over { background: color-mix(in srgb, var(--accent) 7%, transparent); }
   .chip {
     display: inline-flex; align-items: center; gap: 7px; min-height: 32px; padding: 3px 10px; border-radius: 8px;
     background: var(--soft); color: var(--fg); white-space: nowrap; cursor: grab; touch-action: none;

@@ -336,7 +336,7 @@ test("a prompt goes to the pane's agent", { skip }, async () => {
   await load();
   await evaluate(`send(0, "ping")`);
   await until(`paneText(0).includes("pong")`);
-  assert.equal(await evaluate(`document.querySelector(".meta-right button[title='Compact the conversation']")`), null);
+  assert.equal(await evaluate(`document.querySelector(".meta button[title='Compact the conversation']")`), null);
 });
 
 test("a connected page gets the status of a running session without requests", { skip }, async () => {
@@ -2041,7 +2041,7 @@ test("on a phone a run shows its activity, a stop button and a dictation button"
 
     await devtools.send("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, deviceScaleFactor: 2, mobile: true }, session);
     const overlap = await evaluate(`(() => {
-      const meta = document.querySelector("footer .meta-right");
+      const meta = document.querySelector("footer .meta");
       const model = meta.querySelector(".label").getBoundingClientRect();
       const right = Math.max(...[...meta.querySelectorAll("*")].map((el) => el.getBoundingClientRect().right));
       return { model: model.width, past: right - ${button("Dictate")}.getBoundingClientRect().left };
@@ -2442,6 +2442,16 @@ test("the settings preview shows tool calls with the chosen labels", { skip }, a
   await evaluate(`${settingsButton("Reset")}.click()`);
 });
 
+test("a long directory in the footer shortens and leaves room for the other parts", { skip }, async () => {
+  await load();
+  const shown = `document.querySelector("footer .cwd .shown").textContent`;
+  const full = await evaluate(shown);
+  await evaluate(`document.querySelector("footer .meta").style.width = "120px"`);
+  await until(`${shown} !== ${JSON.stringify(full)}`);
+  await evaluate(`document.querySelector("footer .meta").style.width = ""`);
+  await until(`${shown} === ${JSON.stringify(full)}`);
+});
+
 test("a settings search shows the matching settings of every page", { skip }, async () => {
   await load();
   await openSettings("Look");
@@ -2466,15 +2476,27 @@ test("a footer part dragged in the settings moves in the message box's footer", 
     await mouse("mouseMoved", to);
     await mouse("mouseReleased", to);
   };
-  await drag(await center(chip("Add Session title")), await center(chip("Directory, left side")));
-  await until(chip("Session title, left side"));
-  await drag(await center(chip("Directory, left side")), await center(`${settings}.querySelector(".unused")`));
+  const gap = `(() => {
+    const [cwd, , next] = document.querySelector("footer .meta").children;
+    return next.getBoundingClientRect().left - cwd.getBoundingClientRect().right;
+  })()`;
+  assert.ok(await evaluate(gap) > 100, "the spacer pushes the parts apart");
+
+  const directory = await center(chip("Directory, 1 of 6"));
+  await drag(await center(chip("Add Session title")), { x: directory.x - 10, y: directory.y });
+  await until(chip("Session title, 1 of 7"));
+  await drag(await center(chip("Directory, 2 of 7")), await center(`${settings}.querySelector(".unused")`));
   await until(chip("Add Directory"));
   const footer = await evaluate(`JSON.parse(localStorage.getItem("jig.web.options")).footer`);
-  assert.deepEqual(footer.left, ["title"]);
-  await evaluate(`${chip("Session title, left side")}.click()`);
-  await until(`${settings}.querySelector('[aria-label="Session title options"]')`);
+  assert.deepEqual(footer.slice(0, 3), ["title", "spacer", "model"]);
   assert.equal(await evaluate(`document.querySelector("footer .cwd")`), null);
+
+  await evaluate(`${chip("Session title, 1 of 6")}.click()`);
+  await until(`${settings}.querySelector('[aria-label="Session title options"]')`);
+  await evaluate(`${settingsButton("Move right")}.click()`);
+  await until(chip("Session title, 2 of 6"));
+  await evaluate(`${settingsButton("Add Spacer")}.click()`);
+  await until(chip("Spacer, 7 of 7"));
   await evaluate(`${settingsButton("Reset")}.click()`);
   await until(`document.querySelector("footer .cwd")`);
 });

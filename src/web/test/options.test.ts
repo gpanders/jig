@@ -14,7 +14,7 @@ test("a value from the device wins over init.lua, which wins over the default", 
 
 test("invalid options keep their defaults and are reported", () => {
   const { given, invalid } = readOptions({
-    theme: "blue", font: { size: 400, reply: "Charter" }, width: 3, footer: { left: ["nope"] }, unknown: 1,
+    theme: "blue", font: { size: 400, reply: "Charter" }, width: 3, footer: ["nope"], unknown: 1,
   });
   assert.deepEqual(given, { "font.reply": "Charter" });
   assert.equal(invalid.length, 5);
@@ -25,16 +25,13 @@ test("a font name cannot carry other CSS", () => {
   assert.deepEqual(readOptions({ font: { reply: "Iosevka Term SS08" } }).invalid, []);
 });
 
-test("the footer takes known parts, script variables, text, and a context style", () => {
-  const footer = {
-    left: ["cwd", "var.branch", { text: "·" }],
-    right: ["model", "thinking", "usage.cost", { part: "context", as: "ring" }],
-  };
+test("the footer takes known parts, spacers, script variables, text, and a context style", () => {
+  const footer = ["cwd", "var.branch", { text: "·" }, "spacer", "model", "spacer", "usage.cost", { part: "context", as: "ring" }];
   const { given, invalid } = readOptions({ footer });
   assert.deepEqual(invalid, []);
   assert.deepEqual(resolve(given, {}).footer, footer);
-  assert.equal(readOptions({ footer: { right: [{ part: "context", as: "cube" }] } }).invalid.length, 1);
-  assert.deepEqual(resolve(readOptions({ footer: { left: ["cwd"] } }).given, {}).footer, { left: ["cwd"], right: [] });
+  assert.equal(readOptions({ footer: [{ part: "context", as: "cube" }] }).invalid.length, 1);
+  assert.equal(readOptions({ footer: { cwd: true } }).invalid.length, 1);
 });
 
 test("saved device values that no longer fit are dropped", () => {
@@ -58,17 +55,14 @@ test("the device's values copy as a Lua hook", () => {
     timestamps: true,
     "font.reply": 'A "b"',
     "font.size": 18,
-    footer: { left: ["cwd"], right: [{ part: "context", as: "ring" }, { text: "\\" }] },
+    footer: ["cwd", "spacer", { part: "context", as: "ring" }, { text: "\\" }],
   });
   assert.equal(lua, `jig.on("ui_attach", function(_, event)
   if event.name ~= "web" then return end
   event.options.tools = "expanded"
   event.options.timestamps = true
+  event.options.footer = { "cwd", "spacer", { part = "context", as = "ring" }, { text = "\\\\" } }
   event.options.font = { reply = "A \\"b\\"", size = 18 }
-  event.options.footer = {
-    left = { "cwd" },
-    right = { { part = "context", as = "ring" }, { text = "\\\\" } },
-  }
 end)
 `);
 });
@@ -84,14 +78,14 @@ test("a default that init.lua returns unchanged does not count as set", () => {
   assert.deepEqual(invalid, []);
 });
 
-test("an empty Lua table is an empty footer side", () => {
-  const { given, invalid } = readOptions({ footer: { left: {}, right: ["model"] } });
-  assert.deepEqual(given, { footer: { left: [], right: ["model"] } });
+test("an empty Lua table is an empty footer", () => {
+  const { given, invalid } = readOptions({ footer: {} });
+  assert.deepEqual(given, { footer: [] });
   assert.deepEqual(invalid, []);
 });
 
 test("the default footer leaves out the directory on a phone", () => {
-  assert.deepEqual(resolve({}, {}, true).footer.left, []);
-  assert.deepEqual(resolve({}, {}, false).footer.left, ["cwd"]);
-  assert.deepEqual(resolve({ footer: { left: ["title"], right: [] } }, {}, true).footer.left, ["title"]);
+  assert.equal(resolve({}, {}, true).footer.includes("cwd"), false);
+  assert.deepEqual(resolve({}, {}, false).footer.slice(0, 2), ["cwd", "spacer"]);
+  assert.deepEqual(resolve({ footer: ["title"] }, {}, true).footer, ["title"]);
 });

@@ -1,28 +1,26 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Footer } from "../src/options.ts";
+import type { FooterPart } from "../src/options.ts";
 import { dropIndex, partLabel, placePart, unusedParts } from "../src/settings/footer.ts";
 import { findRows } from "../src/settings/rows.ts";
 
-const footer: Footer = { left: ["cwd", "title"], right: ["model", "context"] };
+const footer: FooterPart[] = ["cwd", "title", "spacer", "model"];
 
-test("a footer part moves within a side, to the other side, in, and out", () => {
-  assert.deepEqual(placePart(footer, "cwd", { side: "left", index: 0 }, { side: "left", index: 2 }).left, ["title", "cwd"]);
-  assert.deepEqual(placePart(footer, "title", { side: "left", index: 1 }, { side: "left", index: 0 }).left, ["title", "cwd"]);
-  assert.deepEqual(placePart(footer, "cwd", { side: "left", index: 0 }, { side: "right", index: 1 }), {
-    left: ["title"], right: ["model", "cwd", "context"],
-  });
-  assert.deepEqual(placePart(footer, "usage.cost", null, { side: "right", index: 2 }).right, ["model", "context", "usage.cost"]);
-  assert.deepEqual(placePart(footer, "model", { side: "right", index: 0 }, null).right, ["context"]);
-  assert.deepEqual(footer, { left: ["cwd", "title"], right: ["model", "context"] });
+test("a footer part moves, comes in, and goes out", () => {
+  assert.deepEqual(placePart(footer, "cwd", 0, 2), ["title", "cwd", "spacer", "model"]);
+  assert.deepEqual(placePart(footer, "model", 3, 0), ["model", "cwd", "title", "spacer"]);
+  assert.deepEqual(placePart(footer, "usage.cost", null, 4), ["cwd", "title", "spacer", "model", "usage.cost"]);
+  assert.deepEqual(placePart(footer, "spacer", 2, null), ["cwd", "title", "model"]);
+  assert.deepEqual(footer, ["cwd", "title", "spacer", "model"]);
 });
 
-test("the unused parts leave out the parts in the footer", () => {
-  assert.deepEqual(unusedParts({ left: ["var.branch"], right: ["model", { part: "context", as: "bar" }] }, ["branch", "checks"]), [
-    "cwd", "title", "thinking", "usage.cost", "usage.input", "usage.output", "usage.cache_hit", "var.checks",
+test("the unused parts leave out the parts in the footer, but always offer a spacer", () => {
+  assert.deepEqual(unusedParts(["var.branch", "spacer", "model", { part: "context", as: "bar" }], ["branch", "checks"]), [
+    "spacer", "cwd", "title", "thinking", "usage.cost", "usage.input", "usage.output", "usage.cache_hit", "var.checks",
   ]);
   assert.equal(partLabel("var.checks"), "var.checks");
   assert.equal(partLabel("usage.cost"), "Cost");
+  assert.equal(partLabel("spacer"), "Spacer");
 });
 
 test("a dropped part goes before the first part whose middle is past the pointer", () => {

@@ -13,7 +13,7 @@
     if (!el || width <= 0) return shortPath(cwd);
     const style = getComputedStyle(el);
     const font = style.font || `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-    return fitPath(cwd, width, (candidate) => textWidth(candidate, font));
+    return fitPath(cwd, width + 1, (candidate) => textWidth(candidate, font));
   });
 
   function textWidth(text: string, font: string): number {
@@ -25,7 +25,7 @@
 
   $effect(() => {
     if (!el) return;
-    width = el.clientWidth;
+    width = el.getBoundingClientRect().width;
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => (width = entries[0]?.contentRect.width ?? 0));
     observer.observe(el);
@@ -33,8 +33,13 @@
   });
 </script>
 
-<span class="cwd" bind:this={el} title={cwd}>{shown}</span>
+<span class="cwd" bind:this={el} title={cwd}>
+  <span class="full" aria-hidden="true">{shortPath(cwd)}</span>
+  <span class="shown">{shown}</span>
+</span>
 
 <style>
-  .cwd { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cwd { display: grid; flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; }
+  .full, .shown { grid-area: 1 / 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .full { visibility: hidden; }
 </style>

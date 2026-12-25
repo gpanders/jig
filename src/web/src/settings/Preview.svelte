@@ -27,6 +27,8 @@
 {#snippet part(item: FooterPart)}
   {#if typeof item === "object" && "text" in item}
     <span>{item.text}</span>
+  {:else if item === "spacer"}
+    <span class="spacer"></span>
   {:else if partName(item) === "context"}
     <ContextMeter usage={{ context_tokens: 68_000, context_window: 200_000 }} as={typeof item === "object" ? item.as : defaultContextStyle(!wide)} />
   {:else}
@@ -57,8 +59,7 @@
   {/if}
   {#if wide || page === "Footer"}
     <div class="footer">
-      <div class="left">{#each options.footer.left as item}{@render part(item)}{/each}</div>
-      <div class="right">{#each options.footer.right as item}{@render part(item)}{/each}</div>
+      {#each options.footer as item}{@render part(item)}{/each}
     </div>
   {/if}
 </div>
@@ -74,9 +75,9 @@
   .thinking { color: var(--muted); font-style: italic; }
   .time { color: var(--muted); font-size: var(--small); }
   pre { padding: 6px 10px; border-radius: 6px; background: var(--soft); }
-  .footer, .left, .right { display: flex; align-items: center; gap: 10px; min-width: 0; overflow: hidden; white-space: nowrap; }
+  .footer { display: flex; align-items: center; gap: 10px; min-width: 0; overflow: hidden; white-space: nowrap; }
   .footer { color: var(--muted); font-size: var(--smaller); }
-  .left { flex: 1; }
+  .spacer { flex: 1 1 0; }
   @media (min-width: 761px) {
     .footer { margin-top: auto; padding: 9px 11px; border: 1px solid var(--line); border-radius: 10px; }
     .preview { height: 100%; }
