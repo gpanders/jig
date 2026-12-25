@@ -1,13 +1,17 @@
 //! Streams replies over HTTP and server-sent events, in the API shape of each model.
 
 const std = @import("std");
+const Sha256 = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
 
 const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/locked.zig").Locked;
 const logging = @import("../base/log.zig");
 const trace = @import("../base/trace.zig");
 const http_client = @import("../net/http.zig");
 const sse = @import("../net/sse.zig");
+const tls = @import("../net/tls.zig");
+const ws = @import("../net/ws.zig");
 const helpers = @import("../testing.zig");
 const anthropic_messages = @import("anthropic_messages.zig");
 const auth = @import("auth.zig");
@@ -25,6 +29,9 @@ const log = logging.Scoped(.http);
 
 /// How much of an error body is kept.
 const max_error_bytes = 16 * 1024;
+const max_idle_ws: usize = 4;
+const max_ws_idle_age: std.Io.Duration = .fromSeconds(50 * 60);
+const max_ws_attempts: u8 = 4;
 
 pub const Options = struct {
     /// The endpoint of a model that sets no url.
@@ -52,6 +59,44 @@ pub const Http = struct {
     options: Options,
     uri: std.Uri,
     client: http_client.Client,
+    ws_pool: Locked(WsPool) = .init(.{}),
+
+    const PooledWs = struct {
+        conn: *ws.Conn,
+        key_hash: [Sha256.digest_length]u8,
+        last_response_id: std.ArrayList(u8) = .empty,
+        last_history_digest: [Sha256.digest_length]u8 = @splat(0),
+        last_msg_count: usize = 0,
+        idle_since: std.Io.Timestamp = .zero,
+
+        fn deinit(self: *PooledWs, gpa: Allocator) void {
+            self.conn.deinit();
+            self.last_response_id.deinit(gpa);
+            self.* = undefined;
+        }
+    };
+
+    const WsPool = struct {
+        entries: std.ArrayList(PooledWs) = .empty,
+
+        fn deinit(self: *WsPool, gpa: Allocator) void {
+            for (self.entries.items) |*entry| entry.deinit(gpa);
+            self.entries.deinit(gpa);
+            self.* = undefined;
+        }
+
+        fn evictExpired(self: *WsPool, gpa: Allocator, now: std.Io.Timestamp) void {
+            var idx: usize = 0;
+            while (idx < self.entries.items.len) {
+                if (self.entries.items[idx].idle_since.durationTo(now).nanoseconds >= max_ws_idle_age.nanoseconds) {
+                    var expired = self.entries.orderedRemove(idx);
+                    expired.deinit(gpa);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    };
 
     pub fn init(gpa: Allocator, io: std.Io, options: Options) std.Uri.ParseError!Http {
         return .{
@@ -64,6 +109,7 @@ pub const Http = struct {
     }
 
     pub fn deinit(self: *Http) void {
+        self.ws_pool.inner.deinit(self.gpa);
         self.client.deinit();
         self.* = undefined;
     }
@@ -304,6 +350,9 @@ pub const Http = struct {
                 .{request.model.name},
             ),
             inline .chat_completions, .anthropic_messages, .openai_responses, .gemini => |shape| {
+                if (shape == .openai_responses and self.useWebSocket(request.model)) {
+                    return self.receiveResponsesWs(request, out, abort, diagnostics, progress);
+                }
                 const api = Api(shape);
                 if (comptime !chains(
                     api,
@@ -369,7 +418,7 @@ pub const Http = struct {
         self: *Http,
         model: *const models.Entry,
         session_id: []const u8,
-        accept: []const u8,
+        accept: ?[]const u8,
         api_headers: []const std.http.Header,
         default_placement: models.CredentialHeader,
         abort: *Latch,
@@ -386,7 +435,9 @@ pub const Http = struct {
             .placement = self.options.credential_header orelse default_placement,
         };
         errdefer prep.deinit(self.gpa);
-        try prep.headers.append(self.gpa, .{ .name = "accept", .value = accept });
+        if (accept) |value| {
+            try prep.headers.append(self.gpa, .{ .name = "accept", .value = value });
+        }
         for (api_headers) |header| {
             if (!self.given(header.name)) try prep.headers.append(self.gpa, header);
         }
@@ -693,6 +744,9 @@ pub const Http = struct {
                 return p.apply(data, sink);
             }
         };
+        errdefer if (comptime chains(api)) {
+            chain.rejected = false;
+        };
         try self.readEventStream(
             &req,
             &response,
@@ -719,6 +773,412 @@ pub const Http = struct {
             },
         );
         return finish;
+    }
+
+    fn useWebSocket(self: *const Http, model: *const models.Entry) bool {
+        if (model.responses.websocket == true) return true;
+        const url = if (model.url.len > 0) model.url else self.options.url;
+        return std.ascii.startsWithIgnoreCase(url, "ws://") or
+            std.ascii.startsWithIgnoreCase(url, "wss://");
+    }
+
+    fn acquireWs(self: *Http, key_hash: [Sha256.digest_length]u8) std.Io.Cancelable!?PooledWs {
+        const guard = try self.ws_pool.lockCancelable(self.io);
+        defer guard.unlock(self.io);
+        guard.value.evictExpired(self.gpa, std.Io.Clock.awake.now(self.io));
+        var idx = guard.value.entries.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (std.mem.eql(u8, &guard.value.entries.items[idx].key_hash, &key_hash)) {
+                return guard.value.entries.orderedRemove(idx);
+            }
+        }
+        return null;
+    }
+
+    fn releaseWs(self: *Http, entry: PooledWs) void {
+        var owned = entry;
+        const guard = self.ws_pool.lock(self.io);
+        defer guard.unlock(self.io);
+        const now = std.Io.Clock.awake.now(self.io);
+        guard.value.evictExpired(self.gpa, now);
+        if (guard.value.entries.items.len >= max_idle_ws) {
+            var oldest = guard.value.entries.orderedRemove(0);
+            oldest.deinit(self.gpa);
+        }
+        owned.idle_since = now;
+        guard.value.entries.append(self.gpa, owned) catch {
+            owned.deinit(self.gpa);
+        };
+    }
+
+    fn refreshPrepToken(
+        self: *Http,
+        prep: *PreparedRequest,
+        pending: *auth.Pending,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) provider.StreamError!void {
+        const failed_gen = if (prep.owned_token) |t| t.generation else 0;
+        const next = try pending.refreshOrAbort(self.gpa, self.io, failed_gen, abort);
+        if (prep.owned_token) |prev| prev.deinit(self.gpa);
+        prep.owned_token = next;
+        switch (next.result) {
+            .problem => |reason| {
+                diagnostics.retryable = false;
+                return diagnostics.fail(
+                    "the provider {s} is not available: {s}",
+                    .{ pending.provider, reason },
+                );
+            },
+            .token => |tok| if (tok.len > 0 and !self.given(prep.placement.name)) {
+                const next_cred = try formatCredential(self.gpa, prep.placement, tok);
+                if (prep.credential) |old| self.gpa.free(old);
+                prep.credential = next_cred;
+                if (prep.cred_index) |idx| {
+                    prep.headers.items[idx].value = next_cred;
+                } else {
+                    prep.cred_index = prep.headers.items.len;
+                    try prep.headers.append(self.gpa, .{ .name = prep.placement.name, .value = next_cred });
+                }
+            },
+        }
+    }
+
+    fn connectWsWithRefresh(
+        self: *Http,
+        prep: *PreparedRequest,
+        ws_uri: std.Uri,
+        model_name: []const u8,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+        progress: ?*Progress,
+    ) provider.StreamError!*ws.Conn {
+        var refreshed = false;
+        while (true) {
+            const started = std.Io.Clock.awake.now(self.io);
+            if (abort.isSet()) return error.Aborted;
+            if (progress) |p| p.mark(self.io);
+            var failure: ws.HandshakeFailure = .{};
+            defer failure.deinit(self.gpa);
+            const conn = ws.Conn.connect(
+                self.gpa,
+                &self.client,
+                ws_uri,
+                .{ .extra_headers = prep.headers.items },
+                &failure,
+            ) catch |err| {
+                if (err == error.HandshakeRejected) {
+                    if (failure.status == .unauthorized and !refreshed) {
+                        if (self.options.pending_token) |pending| {
+                            if (pending.canRefresh(self.io)) {
+                                refreshed = true;
+                                try self.refreshPrepToken(prep, pending, abort, diagnostics);
+                                continue;
+                            }
+                        }
+                    }
+                    return self.handleWsHandshakeFailure(model_name, &failure, started, diagnostics);
+                }
+                return logSendError(model_name, err, diagnostics, self.io, started);
+            };
+            if (progress) |p| p.mark(self.io);
+            return conn;
+        }
+    }
+
+    fn handleWsHandshakeFailure(
+        self: *Http,
+        model_name: []const u8,
+        failure: *const ws.HandshakeFailure,
+        started: std.Io.Timestamp,
+        diagnostics: *Diagnostics,
+    ) provider.StreamError {
+        const status = failure.status orelse .bad_gateway;
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const raw = failure.body;
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch null;
+        const message = if (value) |parsed|
+            errorMessage(arena, parsed) catch return error.OutOfMemory
+        else
+            cleanErrorBody(arena, status, raw) catch return error.OutOfMemory;
+        const overflow = contextOverflow(status, raw);
+        diagnostics.retryable = !overflow and isRetryableStatus(status);
+        const header_retry = parseRetryAfterHeader(status, failure.retry_after);
+        const retry_after_ms: ?u64 = if (header_retry) |seconds|
+            seconds *| std.time.ms_per_s
+        else
+            retryAfterFromBody(status, value, message);
+        diagnostics.retry_after_ms = retry_after_ms;
+        log.warn(
+            "ws_handshake_error model={s} status={d} retryable={} overflow={} elapsed_ms={d}",
+            .{
+                model_name,
+                @backingInt(status),
+                diagnostics.retryable,
+                overflow,
+                started.untilNow(self.io, .awake).toMilliseconds(),
+            },
+        );
+        if (header_retry) |seconds| {
+            return diagnostics.fail(
+                "HTTP {d} (retry after {d}s): {s}",
+                .{ @backingInt(status), seconds, message },
+            );
+        }
+        const fail_err = diagnostics.fail("HTTP {d}: {s}", .{ @backingInt(status), message });
+        return if (overflow) error.ContextOverflow else fail_err;
+    }
+
+    fn receiveResponsesWs(
+        self: *Http,
+        request: provider.Request,
+        out: provider.StreamSink,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+        progress: *Progress,
+    ) provider.StreamError!provider.Finish {
+        var prep = try self.prepareRequest(
+            request.model,
+            request.session_id,
+            null,
+            openai_responses.headers,
+            openai_responses.credential_header,
+            abort,
+            diagnostics,
+        );
+        defer prep.deinit(self.gpa);
+
+        const ws_uri = toWebSocketUri(prep.uri);
+        const url_str = if (request.model.url.len > 0) request.model.url else self.options.url;
+        const store = !request.warm and (request.model.responses.store orelse false);
+        var chain: chaining.Chain = .{};
+        var allow_ws_chain = !request.warm;
+        var allow_reuse = true;
+        var current: ?PooledWs = null;
+        defer if (current) |*c| c.deinit(self.gpa);
+
+        for (0..max_ws_attempts) |_| {
+            const key_hash = wsKeyHash(url_str, prep.headers.items);
+            var reused = false;
+            if (current == null) {
+                if (allow_reuse) {
+                    if (self.acquireWs(key_hash) catch return error.Aborted) |pooled| {
+                        current = pooled;
+                        reused = true;
+                    }
+                }
+                if (current == null) {
+                    const conn = try self.connectWsWithRefresh(
+                        &prep,
+                        ws_uri,
+                        request.model.name,
+                        abort,
+                        diagnostics,
+                        progress,
+                    );
+                    current = .{ .conn = conn, .key_hash = wsKeyHash(url_str, prep.headers.items) };
+                }
+            }
+            const pooled = &(current orelse unreachable);
+            const outcome = try self.runWsResponsesTurn(
+                pooled,
+                url_str,
+                prep.headers.items,
+                request,
+                store,
+                &chain,
+                allow_ws_chain,
+                reused,
+                out,
+                abort,
+                diagnostics,
+                progress,
+            );
+            switch (outcome) {
+                .finished => |finish| {
+                    const to_pool = current orelse unreachable;
+                    current = null;
+                    self.releaseWs(to_pool);
+                    return finish;
+                },
+                .retry_redial => {
+                    pooled.deinit(self.gpa);
+                    current = null;
+                    allow_reuse = false;
+                    allow_ws_chain = false;
+                    diagnostics.* = .{};
+                },
+                .retry_full_history => {
+                    pooled.last_response_id.clearRetainingCapacity();
+                    pooled.last_msg_count = 0;
+                    if (store) chain.allowed = false;
+                    chain.rejected = false;
+                    allow_ws_chain = false;
+                    diagnostics.* = .{};
+                },
+            }
+        }
+        return diagnostics.failRetryable("websocket responses retries exhausted", .{});
+    }
+
+    const WsTurnOutcome = union(enum) {
+        finished: provider.Finish,
+        retry_redial,
+        retry_full_history,
+    };
+
+    fn runWsResponsesTurn(
+        self: *Http,
+        pooled: *PooledWs,
+        url_str: []const u8,
+        headers: []const std.http.Header,
+        request: provider.Request,
+        store: bool,
+        chain: *chaining.Chain,
+        allow_ws_chain: bool,
+        reused: bool,
+        out: provider.StreamSink,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+        progress: *Progress,
+    ) provider.StreamError!WsTurnOutcome {
+        var body: std.Io.Writer.Allocating = .init(self.gpa);
+        defer body.deinit();
+        var turn_input_hash: ?Sha256 = null;
+        var used_ws_previous = false;
+        {
+            const span = trace.begin("http.body");
+            defer span.end();
+            var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer scratch_state.deinit();
+            const scratch = scratch_state.allocator();
+            chain.identify(url_str, headers);
+            var body_opts: openai_responses.BodyOptions = .{ .websocket = true };
+            if (!store and allow_ws_chain and pooled.last_response_id.items.len > 0) {
+                const matched = openai_responses.matchesWsPrefix(
+                    scratch,
+                    request.model,
+                    request.messages,
+                    pooled.last_msg_count,
+                    pooled.last_history_digest,
+                ) catch return error.OutOfMemory;
+                if (matched) {
+                    body_opts.ws_previous = pooled.last_response_id.items;
+                    body_opts.ws_start = pooled.last_msg_count;
+                    used_ws_previous = true;
+                }
+            }
+            if (!store and !request.warm) {
+                turn_input_hash = openai_responses.wsMessagesHash(
+                    scratch,
+                    request.model,
+                    request.messages,
+                ) catch return error.OutOfMemory;
+            }
+            openai_responses.writeChainedBodyWithOptions(
+                scratch,
+                &body.writer,
+                request,
+                chain,
+                body_opts,
+            ) catch return error.OutOfMemory;
+        }
+        trace.count("http.body_bytes", body.written().len);
+
+        const started = std.Io.Clock.awake.now(self.io);
+        if (abort.isSet()) return error.Aborted;
+        progress.mark(self.io);
+        pooled.conn.writeText(body.written()) catch |err| {
+            if (abort.isSet()) return error.Aborted;
+            if (reused) return .retry_redial;
+            return logSendError(request.model.name, err, diagnostics, self.io, started);
+        };
+
+        var turn_done: std.Io.Event = .unset;
+        var idle_timed_out: std.atomic.Value(bool) = .init(false);
+        var watcher = self.io.concurrent(
+            wsShutdownWatcher,
+            .{ self.io, pooled.conn, abort, progress, self.options.idle_timeout, &turn_done, &idle_timed_out },
+        ) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
+        defer {
+            turn_done.set(self.io);
+            watcher.await(self.io);
+        }
+
+        const stream_span = trace.begin("http.stream");
+        defer stream_span.end();
+        var parser: openai_responses.Parser = .init(self.gpa, diagnostics);
+        defer parser.deinit();
+        parser.chain = chain;
+        if (openai_responses.stripsStrictNulls(request.model)) parser.strict_tools = request.tools;
+        defer parser.usage.report(out);
+
+        var received_any = false;
+        while (true) {
+            var msg = pooled.conn.readMessage() catch |err| {
+                if (abort.isSet()) return error.Aborted;
+                if (idle_timed_out.load(.acquire)) {
+                    diagnostics.retryable = true;
+                    diagnostics.print("the server sent nothing for {f}", .{self.options.idle_timeout});
+                    return error.Http;
+                }
+                if (reused and !received_any) return .retry_redial;
+                return logSendError(request.model.name, err, diagnostics, self.io, started);
+            };
+            defer msg.deinit(self.gpa);
+            if (abort.isSet()) return error.Aborted;
+            progress.mark(self.io);
+            switch (msg) {
+                .text => |payload| {
+                    received_any = true;
+                    if (payload.len == 0) continue;
+                    const done = parser.apply(payload, out) catch |err| {
+                        if (err == error.Provider and chain.rejected and
+                            ((store and chain.allowed) or used_ws_previous))
+                        {
+                            return .retry_full_history;
+                        }
+                        return err;
+                    };
+                    if (done) break;
+                },
+                .binary => {
+                    received_any = true;
+                },
+                .close, .closed => {
+                    if (reused and !received_any) return .retry_redial;
+                    break;
+                },
+            }
+        }
+
+        if (abort.isSet()) return error.Aborted;
+        const finish = try parser.end(out);
+        if (!store and !request.warm and parser.completed_response_id.items.len > 0) {
+            if (turn_input_hash) |input_hash| {
+                pooled.last_response_id.clearRetainingCapacity();
+                try pooled.last_response_id.appendSlice(self.gpa, parser.completed_response_id.items);
+                pooled.last_history_digest = parser.wsHistoryDigest(input_hash);
+                pooled.last_msg_count = request.messages.len + 1;
+            }
+        } else {
+            pooled.last_response_id.clearRetainingCapacity();
+            pooled.last_msg_count = 0;
+        }
+        log.info(
+            "ws_request_done model={s} finish={t} total_ms={d} body_bytes={d} reused={}",
+            .{
+                request.model.name,
+                finish,
+                started.untilNow(self.io, .awake).toMilliseconds(),
+                body.written().len,
+                reused,
+            },
+        );
+        return .{ .finished = finish };
     }
 
     /// Whether the provider sets a header with this name, which replaces the one of the shape.
@@ -851,6 +1311,65 @@ fn isRetryableCode(code: i64) bool {
 
 fn isRetryAfterStatus(status: std.http.Status) bool {
     return status == .too_many_requests or status == .service_unavailable;
+}
+
+fn parseRetryAfterHeader(status: std.http.Status, value: ?[]const u8) ?u64 {
+    if (!isRetryAfterStatus(status)) return null;
+    const raw = value orelse return null;
+    if (raw.len == 0) return null;
+    for (raw) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseUnsigned(u64, raw, 10) catch null;
+}
+
+fn toWebSocketUri(uri: std.Uri) std.Uri {
+    var out = uri;
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) {
+        out.scheme = "wss";
+    } else if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) {
+        out.scheme = "ws";
+    }
+    return out;
+}
+
+fn wsKeyHash(url: []const u8, headers: []const std.http.Header) [Sha256.digest_length]u8 {
+    var chain: chaining.Chain = .{};
+    chain.identify(url, headers);
+    return chain.account;
+}
+
+fn wsShutdownWatcher(
+    io: std.Io,
+    conn: *ws.Conn,
+    abort: *Latch,
+    progress: *Progress,
+    idle_timeout: std.Io.Duration,
+    turn_done: *std.Io.Event,
+    idle_timed_out: *std.atomic.Value(bool),
+) void {
+    const Watch = union(enum) {
+        done: std.Io.Cancelable!void,
+        stop: bool,
+        idle: std.Io.Cancelable!void,
+    };
+    var buf: [3]Watch = undefined;
+    var select: std.Io.Select(Watch) = .init(io, &buf);
+    defer select.cancelDiscard();
+    select.concurrent(.done, std.Io.Event.wait, .{ turn_done, io }) catch return;
+    select.concurrent(.stop, Latch.wait, .{ abort, io, .none }) catch return;
+    select.concurrent(.idle, Progress.waitIdle, .{ progress, io, idle_timeout }) catch return;
+    while (true) switch (select.await() catch return) {
+        .done => return,
+        .stop => |set| if (set) {
+            conn.shutdown();
+            return;
+        },
+        .idle => |res| {
+            res catch return;
+            idle_timed_out.store(true, .release);
+            conn.shutdown();
+            return;
+        },
+    };
 }
 
 fn retryAfter(head: http_client.ResponseHead) ?u64 {
@@ -3320,6 +3839,515 @@ test "http transcribe surfaces provider HTTP errors" {
         &diag,
     ));
     try testing.expect(std.mem.find(u8, diag.message(), "audio too short") != null);
+}
+
+test "Responses WebSocket runs full turns over ws and wss with query preservation and store=false continuation" {
+    const io = testing.io;
+    const runMode = struct {
+        fn exec(io_arg: std.Io, use_tls: bool) !void {
+            const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+            var listener = try addr.listen(io_arg, .{ .reuse_address = true });
+            defer listener.deinit(io_arg);
+            const port = listener.socket.address.getPort();
+
+            const Server = struct {
+                fn run(l: *std.Io.net.Server, s_io: std.Io, tls_mode: bool, accepted: *u32) !void {
+                    var stream = try l.accept(s_io);
+                    defer stream.close(s_io);
+                    accepted.* += 1;
+
+                    var identity: tls.ServerIdentity = undefined;
+                    if (tls_mode) try identity.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
+                    defer if (tls_mode) identity.deinit();
+
+                    var target: []u8 = &.{};
+                    defer if (target.len > 0) testing.allocator.free(target);
+
+                    const conn: *ws.Conn = if (tls_mode)
+                        try ws.Conn.acceptTls(testing.allocator, s_io, stream, &identity, 1024 * 1024, &target)
+                    else blk: {
+                        var r_buf: [4096]u8 = undefined;
+                        var w_buf: [4096]u8 = undefined;
+                        var sr = stream.reader(s_io, &r_buf);
+                        var sw = stream.writer(s_io, &w_buf);
+                        var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
+                        var req = try http_srv.receiveHead();
+                        try testing.expectEqualStrings("/v1/responses?model=gpt-5", req.head.target);
+                        break :blk try ws.Conn.accept(testing.allocator, s_io, stream, &req, 1024 * 1024);
+                    };
+                    defer conn.deinit();
+                    if (tls_mode) try testing.expectEqualStrings("/v1/responses?model=gpt-5", target);
+
+                    {
+                        var m1 = try conn.readMessage();
+                        defer m1.deinit(testing.allocator);
+                        var arena_s: std.heap.ArenaAllocator = .init(testing.allocator);
+                        defer arena_s.deinit();
+                        const obj = (try std.json.parseFromSliceLeaky(
+                            std.json.Value,
+                            arena_s.allocator(),
+                            m1.text,
+                            .{},
+                        )).object;
+                        try testing.expectEqualStrings("response.create", obj.get("type").?.string);
+                        try testing.expectEqual(@as(?std.json.Value, null), obj.get("stream"));
+                        try testing.expectEqual(@as(?std.json.Value, null), obj.get("previous_response_id"));
+                        try testing.expectEqual(@as(usize, 1), obj.get("input").?.array.items.len);
+
+                        try conn.writeText(
+                            "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}",
+                        );
+                        try conn.writeText(
+                            "{\"type\":\"response.output_item.done\",\"output_index\":0," ++
+                                "\"item\":{\"type\":\"message\"}}",
+                        );
+                        try conn.writeText(
+                            "{\"type\":\"response.completed\"," ++
+                                "\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}",
+                        );
+                    }
+
+                    {
+                        var m2 = try conn.readMessage();
+                        defer m2.deinit(testing.allocator);
+                        var arena_s: std.heap.ArenaAllocator = .init(testing.allocator);
+                        defer arena_s.deinit();
+                        const obj = (try std.json.parseFromSliceLeaky(
+                            std.json.Value,
+                            arena_s.allocator(),
+                            m2.text,
+                            .{},
+                        )).object;
+                        try testing.expectEqualStrings("resp_1", obj.get("previous_response_id").?.string);
+                        try testing.expectEqual(@as(usize, 1), obj.get("input").?.array.items.len);
+                        try testing.expectEqualStrings(
+                            "next",
+                            obj.get("input").?.array.items[0].object.get("content").?.string,
+                        );
+
+                        try conn.writeText(
+                            "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"world\"}",
+                        );
+                        try conn.writeText(
+                            "{\"type\":\"response.output_item.done\",\"output_index\":0," ++
+                                "\"item\":{\"type\":\"message\"}}",
+                        );
+                        try conn.writeText(
+                            "{\"type\":\"response.completed\"," ++
+                                "\"response\":{\"id\":\"resp_2\",\"status\":\"completed\"}}",
+                        );
+                    }
+                }
+            };
+
+            var accepted: u32 = 0;
+            var srv_task = try io_arg.concurrent(Server.run, .{ &listener, io_arg, use_tls, &accepted });
+            defer srv_task.cancel(io_arg) catch {};
+
+            var trust: tls.TrustStore = undefined;
+            try trust.initPem(tls.test_p521_root_pem);
+            defer trust.deinit(testing.allocator);
+
+            var url_buf: [128]u8 = undefined;
+            const url = try std.mem.print(
+                &url_buf,
+                "{s}://localhost:{d}/v1/responses?model=gpt-5",
+                .{ if (use_tls) "https" else "http", port },
+            );
+            var http_prov: Http = try .init(testing.allocator, io_arg, .{ .url = url, .token = "tok" });
+            defer http_prov.deinit();
+            http_prov.client.custom_trust = &trust;
+            const prov = http_prov.asProvider();
+
+            const model: models.Entry = .{
+                .name = "gpt-5",
+                .id = "gpt-5",
+                .provider = "openai",
+                .shape = .openai_responses,
+                .responses = .{ .store = false, .websocket = true },
+                .max_output = 1024,
+            };
+
+            var abort: Latch = .{};
+            var diag: Diagnostics = .{};
+            var rec1: Recorder = .{ .gpa = testing.allocator };
+            defer rec1.deinit();
+            const msgs1 = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
+            const f1 = try prov.stream(
+                .{ .system = "", .messages = &msgs1, .tools = .empty, .model = &model },
+                rec1.sink(),
+                &abort,
+                &diag,
+            );
+            try testing.expectEqual(provider.Finish.stop, f1);
+            try testing.expectEqualStrings("hello", rec1.text.items);
+
+            var rec2: Recorder = .{ .gpa = testing.allocator };
+            defer rec2.deinit();
+            const msgs2 = [_]provider.Message{
+                .{ .user = .{ .text = "hi" } },
+                .{ .assistant = .{ .text = "hello", .tool_calls = &.{} } },
+                .{ .user = .{ .text = "next" } },
+            };
+            const f2 = try prov.stream(
+                .{ .system = "", .messages = &msgs2, .tools = .empty, .model = &model },
+                rec2.sink(),
+                &abort,
+                &diag,
+            );
+            try testing.expectEqual(provider.Finish.stop, f2);
+            try testing.expectEqualStrings("world", rec2.text.items);
+
+            try srv_task.await(io_arg);
+            try testing.expectEqual(@as(u32, 1), accepted);
+        }
+    };
+
+    try runMode.exec(io, false);
+    try runMode.exec(io, true);
+}
+
+test "Responses WebSocket falls back to full history on previous_response_not_found" {
+    const io = testing.io;
+    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(l: *std.Io.net.Server, s_io: std.Io) !void {
+            var stream = try l.accept(s_io);
+            defer stream.close(s_io);
+            var r_buf: [4096]u8 = undefined;
+            var w_buf: [4096]u8 = undefined;
+            var sr = stream.reader(s_io, &r_buf);
+            var sw = stream.writer(s_io, &w_buf);
+            var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
+            var req = try http_srv.receiveHead();
+            var conn = try ws.Conn.accept(testing.allocator, s_io, stream, &req, 1024 * 1024);
+            defer conn.deinit();
+
+            {
+                var m1 = try conn.readMessage();
+                defer m1.deinit(testing.allocator);
+                try conn.writeText(
+                    "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"first\"}",
+                );
+                try conn.writeText(
+                    "{\"type\":\"response.completed\"," ++
+                        "\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}",
+                );
+            }
+            {
+                var m2 = try conn.readMessage();
+                defer m2.deinit(testing.allocator);
+                try testing.expect(std.mem.find(u8, m2.text, "\"previous_response_id\":\"resp_1\"") != null);
+                try conn.writeText(
+                    "{\"type\":\"error\"," ++
+                        "\"error\":{\"code\":\"previous_response_not_found\",\"message\":\"expired\"}}",
+                );
+            }
+            {
+                var m3 = try conn.readMessage();
+                defer m3.deinit(testing.allocator);
+                try testing.expect(std.mem.find(u8, m3.text, "previous_response_id") == null);
+                try testing.expect(std.mem.find(u8, m3.text, "\"hi\"") != null);
+                try testing.expect(std.mem.find(u8, m3.text, "\"second\"") != null);
+                try conn.writeText(
+                    "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"recovered\"}",
+                );
+                try conn.writeText(
+                    "{\"type\":\"response.completed\"," ++
+                        "\"response\":{\"id\":\"resp_2\",\"status\":\"completed\"}}",
+                );
+            }
+        }
+    };
+
+    var srv_task = try io.concurrent(Server.run, .{ &listener, io });
+    defer srv_task.cancel(io) catch {};
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "ws://127.0.0.1:{d}/v1/responses", .{port});
+    var http_prov: Http = try .init(testing.allocator, io, .{ .url = url, .token = "tok" });
+    defer http_prov.deinit();
+    const prov = http_prov.asProvider();
+    const model: models.Entry = .{
+        .name = "gpt-5",
+        .id = "gpt-5",
+        .provider = "openai",
+        .shape = .openai_responses,
+        .responses = .{ .store = false },
+        .max_output = 1024,
+    };
+
+    var abort: Latch = .{};
+    var diag: Diagnostics = .{};
+    var rec1: Recorder = .{ .gpa = testing.allocator };
+    defer rec1.deinit();
+    const msgs1 = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
+    _ = try prov.stream(
+        .{ .system = "", .messages = &msgs1, .tools = .empty, .model = &model },
+        rec1.sink(),
+        &abort,
+        &diag,
+    );
+
+    var rec2: Recorder = .{ .gpa = testing.allocator };
+    defer rec2.deinit();
+    const msgs2 = [_]provider.Message{
+        .{ .user = .{ .text = "hi" } },
+        .{ .assistant = .{ .text = "first", .tool_calls = &.{} } },
+        .{ .user = .{ .text = "second" } },
+    };
+    const f2 = try prov.stream(
+        .{ .system = "", .messages = &msgs2, .tools = .empty, .model = &model },
+        rec2.sink(),
+        &abort,
+        &diag,
+    );
+    try testing.expectEqual(provider.Finish.stop, f2);
+    try testing.expectEqualStrings("recovered", rec2.text.items);
+    try srv_task.await(io);
+}
+
+test "Responses WebSocket refreshes command-backed token on 401 handshake" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const token_file = try std.Io.Dir.path.join(arena, &.{ root, "token" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "token", .data = "stale-ws\n" });
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+
+    var commands: auth.Commands = try .init(testing.allocator, io, &env, &.{
+        .{ .provider = "mock", .command = &.{ "/bin/sh", "-c", try arena.print("cat \"{s}\"", .{token_file}) } },
+    }, null, .fromSeconds(5));
+    defer commands.deinit();
+    commands.start(null);
+    defer commands.stop();
+
+    const pending = commands.find("mock").?;
+    const initial = try pending.wait(testing.allocator, io);
+    defer initial.deinit(testing.allocator);
+    try testing.expectEqualStrings("stale-ws", initial.result.token);
+
+    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(l: *std.Io.net.Server, s_io: std.Io, dir: std.Io.Dir) !void {
+            {
+                var stream = try l.accept(s_io);
+                defer stream.close(s_io);
+                var r_buf: [4096]u8 = undefined;
+                var w_buf: [4096]u8 = undefined;
+                var sr = stream.reader(s_io, &r_buf);
+                var sw = stream.writer(s_io, &w_buf);
+                var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
+                var req = try http_srv.receiveHead();
+                try dir.writeFile(s_io, .{ .sub_path = "token", .data = "fresh-ws\n" });
+                try req.respond("{\"error\":{\"message\":\"expired\"}}", .{
+                    .status = .unauthorized,
+                    .keep_alive = false,
+                });
+            }
+            {
+                var stream = try l.accept(s_io);
+                defer stream.close(s_io);
+                var r_buf: [4096]u8 = undefined;
+                var w_buf: [4096]u8 = undefined;
+                var sr = stream.reader(s_io, &r_buf);
+                var sw = stream.writer(s_io, &w_buf);
+                var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
+                var req = try http_srv.receiveHead();
+                var saw_fresh = false;
+                var it = req.iterateHeaders();
+                while (it.next()) |hdr| {
+                    if (std.ascii.eqlIgnoreCase(hdr.name, "authorization") and
+                        std.mem.eql(u8, hdr.value, "Bearer fresh-ws"))
+                    {
+                        saw_fresh = true;
+                    }
+                }
+                try testing.expect(saw_fresh);
+                var conn = try ws.Conn.accept(testing.allocator, s_io, stream, &req, 1024 * 1024);
+                defer conn.deinit();
+                var m = try conn.readMessage();
+                defer m.deinit(testing.allocator);
+                try conn.writeText(
+                    "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"authed\"}",
+                );
+                try conn.writeText(
+                    "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}",
+                );
+            }
+        }
+    };
+
+    var srv_task = try io.concurrent(Server.run, .{ &listener, io, tmp.dir });
+    defer srv_task.cancel(io) catch {};
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "ws://127.0.0.1:{d}/v1/responses", .{port});
+    var http_prov: Http = try .init(testing.allocator, io, .{
+        .url = url,
+        .token = null,
+        .pending_token = pending,
+    });
+    defer http_prov.deinit();
+
+    const model: models.Entry = .{
+        .name = "gpt-5",
+        .id = "gpt-5",
+        .provider = "mock",
+        .shape = .openai_responses,
+        .max_output = 1024,
+    };
+    var abort: Latch = .{};
+    var diag: Diagnostics = .{};
+    var rec: Recorder = .{ .gpa = testing.allocator };
+    defer rec.deinit();
+    const msgs = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
+    const finish = try http_prov.asProvider().stream(
+        .{ .system = "", .messages = &msgs, .tools = .empty, .model = &model },
+        rec.sink(),
+        &abort,
+        &diag,
+    );
+    try testing.expectEqual(provider.Finish.stop, finish);
+    try testing.expectEqualStrings("authed", rec.text.items);
+    try srv_task.await(io);
+}
+
+test "Responses WebSocket mid-stream abort unblocks promptly and discards dirty socket" {
+    const io = testing.io;
+    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    var delta_sent: std.Io.Event = .unset;
+    var release_first: std.Io.Event = .unset;
+
+    const Server = struct {
+        fn run(
+            l: *std.Io.net.Server,
+            s_io: std.Io,
+            sent: *std.Io.Event,
+            release: *std.Io.Event,
+            accepted: *u32,
+        ) !void {
+            {
+                var stream = try l.accept(s_io);
+                defer stream.close(s_io);
+                accepted.* += 1;
+                var r_buf: [4096]u8 = undefined;
+                var w_buf: [4096]u8 = undefined;
+                var sr = stream.reader(s_io, &r_buf);
+                var sw = stream.writer(s_io, &w_buf);
+                var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
+                var req = try http_srv.receiveHead();
+                var conn = try ws.Conn.accept(testing.allocator, s_io, stream, &req, 1024 * 1024);
+                defer conn.deinit();
+                var m = try conn.readMessage();
+                defer m.deinit(testing.allocator);
+                try conn.writeText("{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"part\"}");
+                sent.set(s_io);
+                release.waitUncancelable(s_io);
+            }
+            {
+                var stream = try l.accept(s_io);
+                defer stream.close(s_io);
+                accepted.* += 1;
+                var r_buf: [4096]u8 = undefined;
+                var w_buf: [4096]u8 = undefined;
+                var sr = stream.reader(s_io, &r_buf);
+                var sw = stream.writer(s_io, &w_buf);
+                var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
+                var req = try http_srv.receiveHead();
+                var conn = try ws.Conn.accept(testing.allocator, s_io, stream, &req, 1024 * 1024);
+                defer conn.deinit();
+                var m = try conn.readMessage();
+                defer m.deinit(testing.allocator);
+                try conn.writeText(
+                    "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"clean\"}",
+                );
+                try conn.writeText(
+                    "{\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"status\":\"completed\"}}",
+                );
+            }
+        }
+    };
+
+    var accepted: u32 = 0;
+    var srv_task = try io.concurrent(Server.run, .{ &listener, io, &delta_sent, &release_first, &accepted });
+    defer {
+        release_first.set(io);
+        srv_task.cancel(io) catch {};
+    }
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "ws://127.0.0.1:{d}/v1/responses", .{port});
+    var http_prov: Http = try .init(testing.allocator, io, .{ .url = url, .token = "tok" });
+    defer http_prov.deinit();
+    const prov = http_prov.asProvider();
+    const model: models.Entry = .{
+        .name = "gpt-5",
+        .id = "gpt-5",
+        .provider = "openai",
+        .shape = .openai_responses,
+        .max_output = 1024,
+    };
+
+    var abort1: Latch = .{};
+    var diag1: Diagnostics = .{};
+    var rec1: Recorder = .{ .gpa = testing.allocator };
+    defer rec1.deinit();
+    const msgs = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
+
+    const Run = struct {
+        fn go(
+            p: provider.Provider,
+            m: *const models.Entry,
+            ms: []const provider.Message,
+            s: provider.StreamSink,
+            a: *Latch,
+            d: *Diagnostics,
+        ) provider.StreamError!provider.Finish {
+            return p.stream(.{ .system = "", .messages = ms, .tools = .empty, .model = m }, s, a, d);
+        }
+    };
+
+    var t1 = try io.concurrent(Run.go, .{ prov, &model, &msgs, rec1.sink(), &abort1, &diag1 });
+    try delta_sent.wait(io);
+    abort1.set(io);
+    try testing.expectError(error.Aborted, t1.await(io));
+    release_first.set(io);
+
+    var abort2: Latch = .{};
+    var diag2: Diagnostics = .{};
+    var rec2: Recorder = .{ .gpa = testing.allocator };
+    defer rec2.deinit();
+    const f2 = try prov.stream(
+        .{ .system = "", .messages = &msgs, .tools = .empty, .model = &model },
+        rec2.sink(),
+        &abort2,
+        &diag2,
+    );
+    try testing.expectEqual(provider.Finish.stop, f2);
+    try testing.expectEqualStrings("clean", rec2.text.items);
+    try srv_task.await(io);
+    try testing.expectEqual(@as(u32, 2), accepted);
 }
 
 test {

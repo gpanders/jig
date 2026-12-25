@@ -423,6 +423,7 @@ function jig.every(seconds, fn) end
 ---@class jig.ResponsesOptions Options of the OpenAI Responses API.
 ---@field store? boolean Lets the server keep the reply. Default: false (thinking is sent back encrypted in each request).
 ---@field strict_tools? boolean Sends eligible tool schemas with `strict: true`. Default: true.
+---@field websocket? boolean Uses the Responses WebSocket endpoint (`response.create`) instead of HTTP/SSE. Default: false (enabled automatically for `ws://` and `wss://` URLs).
 
 ---@class jig.AnthropicOptions Options of the Anthropic Messages API.
 ---@field threads? boolean Keeps the conversation in a message thread on the server, so that each request sends only the new messages. Default: false.

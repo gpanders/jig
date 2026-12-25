@@ -34,7 +34,7 @@
         .{ .path = "providers/gemini.zig", .lines = 4 },
         .{ .path = "providers/http.zig", .lines = 4 },
         .{ .path = "providers/models.zig", .lines = 2 },
-        .{ .path = "providers/openai_responses.zig", .lines = 15 },
+        .{ .path = "providers/openai_responses.zig", .lines = 14 },
         .{ .path = "sandbox/denials.zig", .lines = 4 },
         .{ .path = "sandbox/sandbox.zig", .lines = 10 },
         .{ .path = "sandbox/shims.zig", .lines = 4 },

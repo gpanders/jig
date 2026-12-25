@@ -61,6 +61,12 @@ pub fn stripsStrictNulls(model: *const models.Entry) bool {
     return model.responses.strict_tools orelse true;
 }
 
+pub const BodyOptions = struct {
+    websocket: bool = false,
+    ws_previous: []const u8 = "",
+    ws_start: usize = 0,
+};
+
 /// Writes the JSON body of a streaming Responses request with the full
 /// history. `scratch` holds temporary data.
 pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.Request) Error!void {
@@ -76,22 +82,50 @@ pub fn writeChainedBody(
     request: provider.Request,
     chain: *Chain,
 ) Error!void {
+    return writeChainedBodyWithOptions(scratch, writer, request, chain, .{});
+}
+
+/// Writes the JSON body of a Responses request for HTTP/SSE or WebSocket
+/// (`response.create`), supporting both stored chains and connection-scoped
+/// WebSocket continuation when `store` is false.
+pub fn writeChainedBodyWithOptions(
+    scratch: Allocator,
+    writer: *std.Io.Writer,
+    request: provider.Request,
+    chain: *Chain,
+    options: BodyOptions,
+) Error!void {
     const store = !request.warm and (request.model.responses.store orelse false);
-    const start = if (store) try chaining.find(scratch, request, chain, "response", "", writeItems) else 0;
+    const use_ws_chain = options.websocket and !store and options.ws_previous.len > 0 and
+        options.ws_start <= request.messages.len;
+    const start = if (store)
+        try chaining.find(scratch, request, chain, "response", "", writeItems)
+    else if (use_ws_chain)
+        options.ws_start
+    else
+        0;
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
+    if (options.websocket) {
+        try json.objectField("type");
+        try json.write("response.create");
+    }
     try json.objectField("model");
     try json.write(request.model.id);
-    try json.objectField("stream");
-    try json.write(true);
+    if (!options.websocket) {
+        try json.objectField("stream");
+        try json.write(true);
+    }
     try json.objectField("store");
     try json.write(store);
-    // The reasoning stays in the local history, which can replace a stored reply.
     try json.objectField("include");
     try json.write(.{"reasoning.encrypted_content"});
     if (store and chain.previous.len > 0) {
         try json.objectField("previous_response_id");
         try json.write(chain.previous);
+    } else if (use_ws_chain) {
+        try json.objectField("previous_response_id");
+        try json.write(options.ws_previous);
     }
     if (request.system.len > 0) {
         try json.objectField("instructions");
@@ -136,6 +170,64 @@ pub fn writeChainedBody(
     }
     try json.endArray();
     try json.endObject();
+}
+
+/// Computes the SHA-256 prefix hash of `model` and `messages` serialized as
+/// Responses API input items, used to verify connection-scoped WebSocket chains.
+pub fn wsMessagesHash(
+    scratch: Allocator,
+    model: *const models.Entry,
+    messages: []const provider.Message,
+) Error!Sha256 {
+    var buffer: [1024]u8 = undefined;
+    var hashing: std.Io.Writer.Hashing(Sha256) = .initHasher(.init(.{}), &buffer);
+    hashSlice(&hashing.hasher, model.id);
+    for (messages) |message| {
+        var json: std.json.Stringify = .{ .writer = &hashing.writer };
+        try json.beginArray();
+        try writeItems(scratch, &json, message, model);
+        try json.endArray();
+    }
+    try hashing.writer.flush();
+    return hashing.hasher;
+}
+
+/// Checks whether `request.messages[0..msg_count]` matches the exact history
+/// digest recorded at the end of the previous WebSocket turn.
+pub fn matchesWsPrefix(
+    scratch: Allocator,
+    model: *const models.Entry,
+    messages: []const provider.Message,
+    msg_count: usize,
+    expected_digest: [Sha256.digest_length]u8,
+) Error!bool {
+    if (msg_count == 0 or messages.len <= msg_count) return false;
+    const assistant = switch (messages[msg_count - 1]) {
+        .assistant => |a| a,
+        else => return false,
+    };
+    const prefix = try wsMessagesHash(scratch, model, messages[0 .. msg_count - 1]);
+    var text_digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(assistant.text, &text_digest, .{});
+    const state_json = http.stateItems(assistant, model);
+    var hash = prefix;
+    hashSlice(&hash, state_json);
+    hashSlice(&hash, &text_digest);
+    for (assistant.tool_calls) |call| {
+        hashSlice(&hash, call.id);
+        hashSlice(&hash, call.name);
+        hashSlice(&hash, call.args_json);
+    }
+    var actual: [Sha256.digest_length]u8 = undefined;
+    hash.final(&actual);
+    return std.mem.eql(u8, &actual, &expected_digest);
+}
+
+fn hashSlice(hash: *Sha256, bytes: []const u8) void {
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, bytes.len, .little);
+    hash.update(&len_buf);
+    hash.update(bytes);
 }
 
 fn writeItems(
@@ -497,6 +589,7 @@ const Event = struct {
         @"error": ?std.json.Value = null,
     } = null,
     code: ?std.json.Value = null,
+    param: ?std.json.Value = null,
     message: ?[]const u8 = null,
     @"error": ?std.json.Value = null,
 };
@@ -529,8 +622,10 @@ pub const Parser = struct {
     finish: ?provider.Finish = null,
     usage: http.UsageReport = .{},
     diagnostics: *Diagnostics,
-    /// The request of the reply, when it may be stored.
-    chain: ?*const Chain = null,
+    /// The request of the reply, when it may be stored or chained.
+    chain: ?*Chain = null,
+    /// Response ID captured from `response.completed`.
+    completed_response_id: std.ArrayList(u8) = .empty,
     /// Tool schemas used to strip synthesized strict-mode nulls before
     /// recording chain digests and emitting completed calls.
     strict_tools: ?provider.ToolSet = null,
@@ -572,6 +667,7 @@ pub const Parser = struct {
         self.stretches.deinit(self.gpa);
         self.message_texts.deinit(self.gpa);
         self.state.deinit();
+        self.completed_response_id.deinit(self.gpa);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -706,6 +802,10 @@ pub const Parser = struct {
                 }
                 try self.order();
                 try self.stripStrictCalls();
+                if (std.mem.eql(u8, event.type, "response.completed") and response.id.len > 0) {
+                    self.completed_response_id.clearRetainingCapacity();
+                    try self.completed_response_id.appendSlice(self.gpa, response.id);
+                }
                 try self.keepStored(response.id, response.store, response.previous_response_id);
                 return true;
             },
@@ -717,6 +817,11 @@ pub const Parser = struct {
                 return self.diagnostics.fail("{s}", .{try http.errorMessage(arena, err_val)});
             },
             .@"error" => {
+                if (self.chain) |c| {
+                    if (self.text_length == 0 and self.calls.items.len == 0 and errorRejectsPrevious(event)) {
+                        c.rejected = true;
+                    }
+                }
                 const err_val: std.json.Value = event.@"error" orelse .null;
                 const msg = event.message orelse try http.errorMessage(arena, err_val);
                 const code_retry = if (event.code) |c| http.isRetryableErrorCode(c) else false;
@@ -871,7 +976,7 @@ pub const Parser = struct {
         try self.stripStrictCalls();
 
         // A single message keeps its place among the calls.
-        if (self.keeps_state or self.messages > 1 or (self.messages > 0 and self.calls.items.len > 0)) {
+        if (self.emitsState()) {
             self.state.writer.writeByte(']') catch return error.OutOfMemory;
             out.keepState(.{ .shape = .openai_responses, .json = self.state.written() });
         }
@@ -883,7 +988,47 @@ pub const Parser = struct {
         }
         return finish;
     }
+
+    fn emitsState(self: *const Parser) bool {
+        return self.keeps_state or self.messages > 1 or (self.messages > 0 and self.calls.items.len > 0);
+    }
+
+    /// Computes the full history digest after `end` completes, matching
+    /// `matchesWsPrefix` on the subsequent turn.
+    pub fn wsHistoryDigest(self: *Parser, input_hash: Sha256) [Sha256.digest_length]u8 {
+        var text_digest: [Sha256.digest_length]u8 = undefined;
+        var text_hash = self.text;
+        text_hash.final(&text_digest);
+        const state_json = if (self.emitsState()) self.state.written() else "";
+        var hash = input_hash;
+        hashSlice(&hash, state_json);
+        hashSlice(&hash, &text_digest);
+        for (self.calls.items) |known| {
+            const args = if (known.arguments.items.len > 0) known.arguments.items else "{}";
+            hashSlice(&hash, known.id.items);
+            hashSlice(&hash, known.name.items);
+            hashSlice(&hash, args);
+        }
+        var out_digest: [Sha256.digest_length]u8 = undefined;
+        hash.final(&out_digest);
+        return out_digest;
+    }
 };
+
+fn errorRejectsPrevious(event: Event) bool {
+    if (isString(event.code, "previous_response_not_found") or
+        isString(event.param, "previous_response_id"))
+    {
+        return true;
+    }
+    const err_val = event.@"error" orelse return false;
+    const detail = switch (err_val) {
+        .object => |object| object,
+        else => return false,
+    };
+    return isString(detail.get("code"), "previous_response_not_found") or
+        isString(detail.get("param"), "previous_response_id");
+}
 
 const testing = std.testing;
 const Recorder = http.Recorder;
@@ -1928,7 +2073,7 @@ fn chainedBody(arena: Allocator, request: provider.Request, chain: *Chain) !std.
 }
 
 /// Parses `events` as the reply to a request of `chain` and returns its state, as the model gpt produced it.
-fn chainedReply(recorder: *Recorder, chain: *const Chain, events: []const u8) !?provider.State {
+fn chainedReply(recorder: *Recorder, chain: *Chain, events: []const u8) !?provider.State {
     var diagnostics: Diagnostics = .{};
     var parser: Parser = .init(testing.allocator, &diagnostics);
     defer parser.deinit();
@@ -2295,4 +2440,94 @@ test "strict null stripping preserves store=true chain digests" {
     try testing.expect(!warm_body.get("store").?.bool);
     try testing.expectEqual(@as(?std.json.Value, null), warm_body.get("previous_response_id"));
     try testing.expectEqual(@as(i64, 16), warm_body.get("max_output_tokens").?.integer);
+}
+
+test "writeChainedBodyWithOptions emits response.create without stream and supports ws continuation" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const model: models.Entry = .{
+        .name = "gpt",
+        .id = "gpt-5",
+        .provider = "openai",
+        .shape = .openai_responses,
+        .responses = .{ .store = false, .websocket = true },
+        .max_output = 1024,
+    };
+    const messages = [_]provider.Message{
+        .{ .user = .{ .text = "first" } },
+        .{ .assistant = .{ .text = "reply", .tool_calls = &.{} } },
+        .{ .user = .{ .text = "second" } },
+    };
+    var chain: Chain = .{};
+    var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer buf.deinit();
+
+    try writeChainedBodyWithOptions(
+        arena,
+        &buf.writer,
+        .{ .system = "sys", .messages = &messages, .tools = .empty, .model = &model },
+        &chain,
+        .{ .websocket = true, .ws_previous = "resp_ws_1", .ws_start = 2 },
+    );
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, buf.written(), .{});
+    const obj = parsed.object;
+    try testing.expectEqualStrings("response.create", obj.get("type").?.string);
+    try testing.expectEqual(@as(?std.json.Value, null), obj.get("stream"));
+    try testing.expect(!obj.get("store").?.bool);
+    try testing.expectEqualStrings("resp_ws_1", obj.get("previous_response_id").?.string);
+    try testing.expectEqual(@as(usize, 1), obj.get("input").?.array.items.len);
+    try testing.expectEqualStrings("second", obj.get("input").?.array.items[0].object.get("content").?.string);
+}
+
+test "Parser captures completed_response_id and marks chain.rejected on previous_response_not_found" {
+    var diagnostics: Diagnostics = .{};
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+
+    {
+        var parser: Parser = .init(testing.allocator, &diagnostics);
+        defer parser.deinit();
+        try testing.expect(!try parser.apply(
+            "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hi\"}",
+            recorder.sink(),
+        ));
+        try testing.expect(try parser.apply(
+            "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_abc\",\"status\":\"completed\"}}",
+            recorder.sink(),
+        ));
+        try testing.expectEqualStrings("resp_abc", parser.completed_response_id.items);
+        try testing.expectEqual(provider.Finish.stop, try parser.end(recorder.sink()));
+    }
+
+    {
+        var chain: Chain = .{};
+        var parser: Parser = .init(testing.allocator, &diagnostics);
+        defer parser.deinit();
+        parser.chain = &chain;
+        try testing.expectError(
+            error.Provider,
+            parser.apply(
+                "{\"type\":\"error\",\"error\":{\"code\":\"previous_response_not_found\",\"message\":\"gone\"}}",
+                recorder.sink(),
+            ),
+        );
+        try testing.expect(chain.rejected);
+    }
+
+    {
+        var chain: Chain = .{};
+        var parser: Parser = .init(testing.allocator, &diagnostics);
+        defer parser.deinit();
+        parser.chain = &chain;
+        try testing.expectError(
+            error.Provider,
+            parser.apply(
+                "{\"type\":\"error\",\"param\":\"previous_response_id\",\"message\":\"invalid\"}",
+                recorder.sink(),
+            ),
+        );
+        try testing.expect(chain.rejected);
+    }
 }

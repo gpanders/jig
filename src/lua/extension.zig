@@ -11553,7 +11553,7 @@ test "jig.providers seeds core defaults and lets Lua add, edit or remove entries
             \\assert(cloud.models.old.anthropic.threads == true and cloud.anthropic == nil)
             \\cloud.anthropic = { threads = true }
             \\big.chat_completions = { include_usage = false }
-            \\big.responses = { store = false }
+            \\big.responses = { store = false, websocket = true }
             \\big.shape = "openai_responses"
             \\cloud.models.old = nil
             \\cloud.models.small = { context_window = 8192 }
@@ -11590,6 +11590,7 @@ test "jig.providers seeds core defaults and lets Lua add, edit or remove entries
         try testing.expectEqual(false, cloud_big.chat_completions.include_usage.?);
         try testing.expectEqual(models.Shape.openai_responses, cloud_big.shape);
         try testing.expectEqual(false, cloud_big.responses.store.?);
+        try testing.expectEqual(true, cloud_big.responses.websocket.?);
         try testing.expect(cloud_big.images);
         try testing.expect(!built.models[models.indexOf(built.models, "small").?].images);
         try testing.expectEqual(true, cloud_big.anthropic.threads.?);

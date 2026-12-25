@@ -396,7 +396,7 @@ fn resolve(
     missing.* = "";
 
     const vars: Vars = .{ .env = env, .stored = credential.vars };
-    const url = try httpUrl(try expandVars(arena, entry.url, vars, missing));
+    const url = try providerUrl(try expandVars(arena, entry.url, vars, missing));
     const base = std.Uri.parse(url) catch unreachable;
     const headers = try expandHeaders(arena, entry.headers, vars, missing);
     if (entry.session_header) |name| if (!http.isToken(name)) return error.BadHeaderName;
@@ -513,7 +513,7 @@ fn modelUrl(
     BadUrl,
     OtherOrigin,
 }![]const u8 {
-    const resolved = try httpUrl(
+    const resolved = try providerUrl(
         try resolveUrl(arena, base, try expandVars(arena, reference, vars, missing)),
     );
 
@@ -522,6 +522,20 @@ fn modelUrl(
     }
 
     return resolved;
+}
+
+/// `text` when it is an http, https, ws, or wss url.
+pub fn providerUrl(text: []const u8) error{BadUrl}![]const u8 {
+    const uri = std.Uri.parse(text) catch return error.BadUrl;
+
+    const ok_scheme = std.mem.eql(u8, uri.scheme, "http") or
+        std.mem.eql(u8, uri.scheme, "https") or
+        std.mem.eql(u8, uri.scheme, "ws") or
+        std.mem.eql(u8, uri.scheme, "wss");
+    if (!ok_scheme) return error.BadUrl;
+    if (uri.host == null) return error.BadUrl;
+
+    return text;
 }
 
 /// `text` when it is an http or https url.
@@ -1582,6 +1596,16 @@ test "the global catalog request expands its url and headers without a credentia
         error.BadUrl,
         buildGlobalCatalog(arena, .{ .url = "ftp://list.example/api.json" }, &fixture.env),
     );
+    try testing.expectEqualStrings(
+        "ws://127.0.0.1:8080/v1/responses",
+        try providerUrl("ws://127.0.0.1:8080/v1/responses"),
+    );
+    try testing.expectEqualStrings(
+        "wss://api.example.com/v1/responses",
+        try providerUrl("wss://api.example.com/v1/responses"),
+    );
+    try testing.expectError(error.BadUrl, providerUrl("ftp://api.example.com/v1"));
+    try testing.expectError(error.BadUrl, httpUrl("wss://api.example.com/v1"));
 }
 
 test "built-in openai transcription models resolve audio/transcriptions and zero max_output" {

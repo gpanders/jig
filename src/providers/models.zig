@@ -72,6 +72,9 @@ pub const ResponsesOptions = struct {
     store: ?bool = null,
     /// Sends eligible tool schemas with `strict: true`. On by default.
     strict_tools: ?bool = null,
+    /// Uses the Responses WebSocket endpoint (`response.create`) instead of HTTP/SSE.
+    /// Off by default unless the resolved URL uses `ws://` or `wss://`.
+    websocket: ?bool = null,
 };
 
 /// Options of the Anthropic Messages API. Null leaves a field to jig.
