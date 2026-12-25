@@ -451,6 +451,7 @@ function jig.every(seconds, fn) end
 ---| "openai_responses" # The OpenAI Responses API.
 ---| "gemini" # The Google Gemini API of Google AI Studio. The URL is the `streamGenerateContent?alt=sse` endpoint of the model. The credential goes in an `x-goog-api-key` header by default.
 ---| "openai_transcriptions" # The OpenAI Audio Transcriptions API. The credential goes in an `Authorization: Bearer` header by default.
+---| "deepgram_listen" # Deepgram's recorded audio API. The credential goes in an `Authorization: Token` header by default.
 ---| "deepgram_ws" # Deepgram-compatible live WebSocket transcription API (such as Deepgram Nova-3 or Flux). The credential goes in an `Authorization: Token` header by default.
 
 ---@class jig.Provider

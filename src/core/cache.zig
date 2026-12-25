@@ -30,7 +30,7 @@ pub fn defaultTtl(shape: models.Shape) u32 {
     return switch (shape) {
         .gemini => 1200,
         .anthropic_messages, .openai_responses, .chat_completions => 300,
-        .openai_transcriptions, .deepgram_ws => 0,
+        .openai_transcriptions, .deepgram_listen, .deepgram_ws => 0,
     };
 }
 
@@ -52,7 +52,7 @@ pub fn maxOutput(shape: models.Shape) u32 {
     return switch (shape) {
         .openai_responses => 16,
         .anthropic_messages, .gemini, .chat_completions => 1,
-        .openai_transcriptions, .deepgram_ws => 0,
+        .openai_transcriptions, .deepgram_listen, .deepgram_ws => 0,
     };
 }
 

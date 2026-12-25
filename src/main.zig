@@ -767,6 +767,7 @@ test {
     _ = @import("web/Subscribers.zig");
     _ = @import("web/Watcher.zig");
     _ = @import("providers/http.zig");
+    _ = @import("providers/deepgram_listen.zig");
     _ = @import("providers/deepgram_ws.zig");
     _ = @import("providers/net_test.zig");
     _ = @import("providers/fake.zig");

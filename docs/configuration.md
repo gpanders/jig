@@ -91,7 +91,7 @@ Only `url` is required. Define `models`, `catalog`, or both to expose models.
 | Field | Description |
 | --- | --- |
 | `url` | HTTP, HTTPS, WS, or WSS endpoint URL. |
-| `shape` | Request API: `chat_completions` (default), `anthropic_messages`, `openai_responses`, `gemini` (the `streamGenerateContent?alt=sse` endpoint), `openai_transcriptions` (the multipart audio transcriptions endpoint), or `deepgram_ws` (Deepgram-compatible live WebSocket transcription). |
+| `shape` | Request API: `chat_completions` (default), `anthropic_messages`, `openai_responses`, `gemini` (the `streamGenerateContent?alt=sse` endpoint), `openai_transcriptions` (the multipart audio transcriptions endpoint), `deepgram_listen` (Deepgram's recorded audio endpoint), or `deepgram_ws` (Deepgram-compatible live WebSocket transcription). |
 | `headers` | Table of HTTP header names and string values. |
 | `credential_header` | `{ name = "...", scheme = "..." }`. Omit `scheme` to send the credential without a prefix. |
 | `session_header` | Header name that carries the session ID. |
@@ -107,7 +107,7 @@ URLs and header values expand variables:
 - `${NAME}` expands to the value of the environment variable `NAME` (which may be empty). If `NAME` is unset, Jig uses the value that `jig auth login` stored for the provider. If neither is set, the entry is unavailable.
 - `${NAME:-fallback}` expands to `fallback` when Jig finds no value for `NAME`, or when the value is empty.
 
-By default, Jig sends the provider credential in `Authorization: Bearer <credential>`, in `x-api-key: <credential>` for `anthropic_messages`, in `x-goog-api-key: <credential>` for `gemini`, or in `Authorization: Token <credential>` for `deepgram_ws`. An explicit entry in `headers` with the same name (case-insensitive) takes precedence.
+By default, Jig sends the provider credential in `Authorization: Bearer <credential>`, in `x-api-key: <credential>` for `anthropic_messages`, in `x-goog-api-key: <credential>` for `gemini`, or in `Authorization: Token <credential>` for `deepgram_listen` and `deepgram_ws`. An explicit entry in `headers` with the same name (case-insensitive) takes precedence.
 
 Jig automatically retries transient provider failures up to 3 times per request with exponential backoff and jitter (honoring numeric `Retry-After` headers and error-body retry delays up to 60 seconds). Retried failures include HTTP 408, 429, 500, 502-504, 520-524, and 529, transient transport or stream truncations (such as `HttpChunkTruncated`), idle timeouts, premature SSE stream endings, and transient SSE error events.
 
@@ -214,7 +214,7 @@ jig.models.transcription = "openai/gpt-4o-transcribe" -- pin a specific model
 jig.models.transcription = false -- disable built-in transcription
 ```
 
-When `jig.models.transcription` is `nil` (default), Jig selects the first usable streaming transcription model (`shape = "deepgram_ws"`), then `gpt-4o-transcribe`, then the first usable batch transcription model (`shape = "openai_transcriptions"`). Built-in `deepgram` includes `flux-general-en` and `nova-3` when `DEEPGRAM_API_KEY` is configured. Built-in `openai` includes `gpt-4o-transcribe` and `gpt-4o-mini-transcribe` automatically when OpenAI credentials are configured. During batch interim preview requests (`interim = true` without an explicit `model`), Jig uses same-provider `gpt-4o-mini-transcribe` when the default is `gpt-4o-transcribe`. Setting `jig.models.transcription = false` hides the built-in `transcribe` action and rejects audio prompts until re-enabled.
+When `jig.models.transcription` is `nil` (default), Jig selects the first usable streaming transcription model (`shape = "deepgram_ws"`), then `gpt-4o-transcribe`, then the first usable batch transcription model (`shape = "openai_transcriptions"`). Built-in `deepgram` includes `nova-3` when `DEEPGRAM_API_KEY` is configured. Built-in `openai` includes `gpt-4o-transcribe` and `gpt-4o-mini-transcribe` automatically when OpenAI credentials are configured. During batch interim preview requests (`interim = true` without an explicit `model`), Jig uses same-provider `gpt-4o-mini-transcribe` when the default is `gpt-4o-transcribe`. Setting `jig.models.transcription = false` hides the built-in `transcribe` action and rejects audio prompts until re-enabled.
 
 ## Provider credentials
 

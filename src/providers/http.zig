@@ -12,11 +12,13 @@ const http_client = @import("../net/http.zig");
 const sse = @import("../net/sse.zig");
 const tls = @import("../net/tls.zig");
 const ws = @import("../net/ws.zig");
+const content = @import("../protocol/content.zig");
 const helpers = @import("../testing.zig");
 const anthropic_messages = @import("anthropic_messages.zig");
 const auth = @import("auth.zig");
 const chaining = @import("chain.zig");
 const chat_completions = @import("chat_completions.zig");
+const deepgram_listen = @import("deepgram_listen.zig");
 const deepgram_ws = @import("deepgram_ws.zig");
 const gemini = @import("gemini.zig");
 const models = @import("models.zig");
@@ -216,27 +218,25 @@ pub const Http = struct {
         if (request.model.shape == .deepgram_ws) {
             return self.transcribeDeepgramWav(arena, request, abort, diagnostics, progress);
         }
-        if (request.model.shape != .openai_transcriptions) {
-            return diagnostics.fail("the model {s} does not support transcription", .{request.model.name});
-        }
+        const placement = switch (request.model.shape) {
+            .openai_transcriptions => openai_transcriptions.credential_header,
+            .deepgram_listen => deepgram_listen.credential_header,
+            else => return diagnostics.fail(
+                "the model {s} does not support transcription",
+                .{request.model.name},
+            ),
+        };
         var prep = try self.prepareRequest(
             request.model,
             "",
             "application/json",
             &.{},
-            openai_transcriptions.credential_header,
+            placement,
             abort,
             diagnostics,
         );
         defer prep.deinit(self.gpa);
-        const built = openai_transcriptions.buildBody(self.gpa, self.io, request) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidMediaType => return diagnostics.fail(
-                "unsupported audio media type: {s}",
-                .{request.media_type},
-            ),
-            error.InvalidField => return diagnostics.fail("invalid transcription request parameter", .{}),
-        };
+        const built = try self.transcriptionBody(arena, &prep.uri, request, diagnostics);
         defer built.deinit(self.gpa);
 
         var req: http_client.Request = undefined;
@@ -273,7 +273,7 @@ pub const Http = struct {
             &req,
             &response,
             reader,
-            request.model.name,
+            request.model,
             meta,
             abort,
             diagnostics,
@@ -290,6 +290,33 @@ pub const Http = struct {
             },
         );
         return text;
+    }
+
+    /// Builds the request body, which the caller frees with `gpa`, and adds
+    /// the parameters that belong in `uri`.
+    fn transcriptionBody(
+        self: *Http,
+        arena: Allocator,
+        uri: *std.Uri,
+        request: provider.TranscribeApiRequest,
+        diagnostics: *Diagnostics,
+    ) provider.StreamError!openai_transcriptions.BuiltBody {
+        const format = content.audioFormat(request.media_type) orelse
+            return diagnostics.fail("unsupported audio media type: {s}", .{request.media_type});
+        if (request.model.shape == .deepgram_listen) {
+            uri.* = try deepgram_listen.requestUri(arena, uri.*, request);
+            const content_type = try self.gpa.dupe(u8, format.mime);
+            errdefer self.gpa.free(content_type);
+            return .{ .content_type = content_type, .body = try self.gpa.dupe(u8, request.data) };
+        }
+        return openai_transcriptions.buildBody(self.gpa, self.io, request) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidMediaType => diagnostics.fail(
+                "unsupported audio media type: {s}",
+                .{request.media_type},
+            ),
+            error.InvalidField => diagnostics.fail("invalid transcription request parameter", .{}),
+        };
     }
 
     fn transcribeDeepgramWav(
@@ -430,7 +457,7 @@ pub const Http = struct {
         req: *http_client.Request,
         response: *http_client.Response,
         reader: *std.Io.Reader,
-        model_name: []const u8,
+        model: *const models.Entry,
         meta: SendMeta,
         abort: *Latch,
         diagnostics: *Diagnostics,
@@ -441,7 +468,7 @@ pub const Http = struct {
         var limited_buf: [8192]u8 = undefined;
         while (out.written().len <= openai_transcriptions.max_response_bytes) {
             const read = reader.readSliceShort(&limited_buf) catch
-                return logSendError(model_name, bodyError(req, response), diagnostics, self.io, meta.started);
+                return logSendError(model.name, bodyError(req, response), diagnostics, self.io, meta.started);
             if (read == 0) break;
             out.writer.writeAll(limited_buf[0..read]) catch return error.OutOfMemory;
             progress.mark(self.io);
@@ -450,7 +477,11 @@ pub const Http = struct {
             return diagnostics.fail("transcription response exceeded size limit", .{});
         }
         if (abort.isSet()) return error.Aborted;
-        return openai_transcriptions.parseResponse(arena, out.written()) catch |err| switch (err) {
+        const parsed = switch (model.shape) {
+            .deepgram_listen => deepgram_listen.parseResponse(arena, out.written()),
+            else => openai_transcriptions.parseResponse(arena, out.written()),
+        };
+        return parsed catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidResponse => return diagnostics.fail(
                 "transcription response was not valid JSON with text",
@@ -522,7 +553,7 @@ pub const Http = struct {
         progress: *Progress,
     ) provider.StreamError!provider.Finish {
         return switch (request.model.shape) {
-            .openai_transcriptions, .deepgram_ws => diagnostics.fail(
+            .openai_transcriptions, .deepgram_listen, .deepgram_ws => diagnostics.fail(
                 "the model {s} is a transcription model, not a chat model",
                 .{request.model.name},
             ),
@@ -1800,7 +1831,7 @@ fn Api(comptime shape: models.Shape) type {
         .anthropic_messages => anthropic_messages,
         .openai_responses => openai_responses,
         .gemini => gemini,
-        .openai_transcriptions, .deepgram_ws => comptime unreachable,
+        .openai_transcriptions, .deepgram_listen, .deepgram_ws => comptime unreachable,
     };
 }
 
@@ -2500,7 +2531,7 @@ test "credential header uses provider override, shape default or winning extra h
                 "\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
             .openai_responses => "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
             .gemini => "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n",
-            .openai_transcriptions, .deepgram_ws => unreachable,
+            .openai_transcriptions, .deepgram_listen, .deepgram_ws => unreachable,
         }, false);
         defer server.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
@@ -3980,6 +4011,53 @@ test "http transcribe posts multipart audio with auth and parses JSON text" {
     try testing.expect(std.mem.find(u8, sent, "content-type: multipart/form-data; boundary=----jig-") != null);
     try testing.expect(std.mem.find(u8, sent, "filename=\"audio.wav\"") != null);
     try testing.expect(std.mem.find(u8, sent, "RIFF\x00\x01WAVE") != null);
+}
+
+test "http transcribe posts raw audio to Deepgram and returns the transcript" {
+    var server: TestServer = undefined;
+    try server.start(
+        testing.io,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" ++
+            "{\"results\":{\"channels\":[{\"alternatives\":[{\"transcript\":\"hello from nova\"}]}]}}",
+        false,
+    );
+    defer server.deinit();
+
+    var client: Http = try .init(testing.allocator, testing.io, .{
+        .url = server.url(),
+        .token = "secret-key",
+    });
+    defer client.deinit();
+
+    const model: models.Entry = .{
+        .name = "nova-3",
+        .id = "nova-3",
+        .provider = "deepgram",
+        .shape = .deepgram_listen,
+        .max_output = 0,
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var abort: Latch = .{};
+    var diag: Diagnostics = .{};
+    const text = try client.asProvider().transcribe(
+        arena_state.allocator(),
+        .{
+            .model = &model,
+            .data = "\x1a\x45\xdf\xa3audio",
+            .media_type = "audio/webm;codecs=opus",
+            .language = "en",
+        },
+        &abort,
+        &diag,
+    );
+    try testing.expectEqualStrings("hello from nova", text);
+    const sent = try server.received();
+    const line = sent[0..std.mem.find(u8, sent, "\r\n").?];
+    try testing.expectStringEndsWith(line, "?model=nova-3&language=en HTTP/1.1");
+    try testing.expect(std.mem.find(u8, sent, "authorization: Token secret-key\r\n") != null);
+    try testing.expect(std.mem.find(u8, sent, "content-type: audio/webm\r\n") != null);
+    try testing.expectStringEndsWith(sent, "\r\n\r\n\x1a\x45\xdf\xa3audio");
 }
 
 test "http transcribe surfaces provider HTTP errors" {

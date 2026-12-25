@@ -170,21 +170,10 @@
     },
     .{
         .name = "deepgram",
-        .shape = .deepgram_ws,
-        .url = "https://api.deepgram.com/v1/listen",
+        .shape = .deepgram_listen,
+        .url = "https://api.deepgram.com/v1/listen?smart_format=true",
         .models = .{
-            .{
-                .name = "flux-general-en",
-                .id = "flux-general-en",
-                .url = "https://api.deepgram.com/v2/listen",
-                .shape = .deepgram_ws,
-            },
-            .{
-                .name = "nova-3",
-                .id = "nova-3",
-                .url = "https://api.deepgram.com/v1/listen?interim_results=true&smart_format=true",
-                .shape = .deepgram_ws,
-            },
+            .{ .name = "nova-3", .id = "nova-3" },
         },
     },
 }

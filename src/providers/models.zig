@@ -13,6 +13,7 @@ pub const Shape = enum {
     openai_responses,
     gemini,
     openai_transcriptions,
+    deepgram_listen,
     deepgram_ws,
 
     /// The capability category of an API shape.
@@ -20,7 +21,7 @@ pub const Shape = enum {
 
     pub fn kind(self: Shape) Kind {
         return switch (self) {
-            .openai_transcriptions, .deepgram_ws => .transcription,
+            .openai_transcriptions, .deepgram_listen, .deepgram_ws => .transcription,
             .chat_completions, .anthropic_messages, .openai_responses, .gemini => .chat,
         };
     }
@@ -53,7 +54,7 @@ pub fn defaultCredentialHeader(shape: Shape) CredentialHeader {
     return switch (shape) {
         .anthropic_messages => .{ .name = "x-api-key" },
         .gemini => .{ .name = "x-goog-api-key" },
-        .deepgram_ws => .{ .name = "authorization", .scheme = "Token" },
+        .deepgram_listen, .deepgram_ws => .{ .name = "authorization", .scheme = "Token" },
         .chat_completions,
         .openai_responses,
         .openai_transcriptions,
