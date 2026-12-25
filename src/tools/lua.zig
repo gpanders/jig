@@ -176,9 +176,22 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "---@return boolean?, string?\n" ++
             "function jig.post(opts) end\n" ++
             "---@alias jig.Task {{ wait: (fun(self): boolean, ...), cancel: fun(self), done: fun(self): boolean }}\n" ++
-            "---@type {{ start: fun(fn): jig.Task, waitany: fun(...): jig.Task, all: (fun(...): table, table), " ++
-            "race: (fun(...): integer, boolean, ...), timeout: (fun(s: number, fn): boolean, ...) }}\n" ++
-            "jig.async = {{}}\n" ++
+            "---@param fn fun(): ...\n" ++
+            "---@return jig.Task\n" ++
+            "function jig.async.start(fn) end\n" ++
+            "---@param ... jig.Task\n" ++
+            "---@return jig.Task\n" ++
+            "function jig.async.waitany(...) end\n" ++
+            "---@param ... fun(): any\n" ++
+            "---@return table results, table errors\n" ++
+            "function jig.async.all(...) end\n" ++
+            "---@param ... fun(): ...\n" ++
+            "---@return integer winner, boolean ok, ...\n" ++
+            "function jig.async.race(...) end\n" ++
+            "---@param s number\n" ++
+            "---@param fn fun(): ...\n" ++
+            "---@return boolean ok, ...\n" ++
+            "function jig.async.timeout(s, fn) end\n" ++
             "---@param req {{ model?: string, system?: string, prompt?: string, messages?: table[], " ++
             "thinking?: string, max_output?: integer, timeout?: number, schema?: table }}\n" ++
             "---@return {{ text: string, data?: table, thinking?: string, finish: string, model: string, " ++
@@ -5534,6 +5547,21 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     const desc = try describe(arena, offered, .{});
     try testing.expect(std.mem.find(u8, desc, "jig.async") != null);
     try testing.expect(std.mem.find(u8, desc, "jig.Task") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        desc,
+        "---@param ... jig.Task\n---@return jig.Task\nfunction jig.async.waitany(...) end",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        desc,
+        "---@param ... fun(): any\n---@return table results, table errors\nfunction jig.async.all(...) end",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        desc,
+        "---@param ... fun(): ...\n---@return integer winner, boolean ok, ...\nfunction jig.async.race(...) end",
+    ) != null);
     try testing.expect(std.mem.find(u8, desc, "jig.parallel") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.json") != null);
     try testing.expect(std.mem.find(u8, desc, "jig.catalog.search") != null);
@@ -5628,7 +5656,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         "- jig.tools.alpha (1 tool)\n- jig.tools[\"cf-portal\"] (1 tool)\n- jig.tools.portal (300 tools)",
     ) != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal.tool_0") == null);
-    try testing.expect(many_desc.len < 5750);
+    try testing.expect(many_desc.len < 6000);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -5688,7 +5716,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-one") == null);
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-two") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    try testing.expect(desc.len < 7600);
+    try testing.expect(desc.len < 7850);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {
