@@ -1376,6 +1376,12 @@ test "core.sock transcribe_stream relays interim/final/done, aborts on EOF and s
         try testing.expect(std.mem.find(u8, l3, "\"type\":\"done\"") != null);
     }
 
+    const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(10));
+    while (sock.active_transcribe_streams.load(.acquire) > 0) {
+        try testing.expect(Io.Clock.awake.now(io).nanoseconds < deadline.nanoseconds);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
     var held: [max_transcribe_streams]net.Stream = undefined;
     var opened_count: usize = 0;
     defer for (held[0..opened_count]) |s| s.close(io);
