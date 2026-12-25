@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { Connection } from "../src/connection.svelte.ts";
 import { base64 } from "../src/base64.ts";
 import { Pane } from "../src/pane.svelte.ts";
-import { encodeAudio, formatDuration, loudness, MAX_AUDIO_BYTES, pickAudioMimeType, shape } from "../src/footer/voice.ts";
+import { encodeAudio, formatDuration, keepAwake, loudness, MAX_AUDIO_BYTES, pickAudioMimeType, shape, startRecording } from "../src/footer/voice.ts";
 
 const audio = { media_type: "audio/webm", data: "AAEC" };
 const recording = (data = audio.data) => ({ audio: { ...audio, data }, url: "", seconds: 7, levels: [0.5], problem: "" });
@@ -171,4 +171,224 @@ test("a transcript is awaited from when its recording is sent until it shows or 
   await pane.submit(false);
   pane.show("s/1");
   assert.equal(pane.awaitsTranscript, false, "another agent's prompts do not show the transcript");
+});
+
+function withGlobals(overrides: Record<string, unknown>, t: { after: (fn: () => void) => void }) {
+  for (const [key, value] of Object.entries(overrides)) {
+    const prev = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+    t.after(() => {
+      if (prev) Object.defineProperty(globalThis, key, prev);
+      else Reflect.deleteProperty(globalThis, key);
+    });
+  }
+}
+
+test("keepAwake acquires a screen wake lock, releases it, and handles release before resolve", async (t) => {
+  const requests: string[] = [];
+  let releasedCount = 0;
+  let pendingResolve!: (lock: WakeLockSentinel) => void;
+
+  const makeLock = () => {
+    const listeners = new Map<string, Set<() => void>>();
+    const lock = {
+      released: false,
+      type: "screen",
+      async release() {
+        if (!lock.released) {
+          lock.released = true;
+          releasedCount += 1;
+          for (const fn of listeners.get("release") ?? []) fn();
+        }
+      },
+      addEventListener(event: string, fn: () => void) {
+        let set = listeners.get(event);
+        if (!set) {
+          set = new Set();
+          listeners.set(event, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(event: string, fn: () => void) {
+        listeners.get(event)?.delete(fn);
+      },
+    } as unknown as WakeLockSentinel;
+    return lock;
+  };
+
+  let nextLock: (() => Promise<WakeLockSentinel>) = async () => makeLock();
+  const docListeners = new Map<string, Set<() => void>>();
+  const fakeDoc = {
+    visibilityState: "visible",
+    addEventListener(event: string, fn: () => void) {
+      let set = docListeners.get(event);
+      if (!set) {
+        set = new Set();
+        docListeners.set(event, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(event: string, fn: () => void) {
+      docListeners.get(event)?.delete(fn);
+    },
+  };
+
+  withGlobals({
+    navigator: {
+      wakeLock: {
+        request(type: string) {
+          requests.push(type);
+          return nextLock();
+        },
+      },
+    },
+    document: fakeDoc,
+  }, t);
+
+  const release1 = keepAwake();
+  await Promise.resolve();
+  assert.deepEqual(requests, ["screen"]);
+  assert.equal(releasedCount, 0);
+
+  for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+  await Promise.resolve();
+  assert.equal(requests.length, 1, "does not re-request while lock is still held");
+
+  release1();
+  await Promise.resolve();
+  assert.equal(releasedCount, 1);
+  assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 0, "removes visibility listener on release");
+
+  nextLock = () => new Promise<WakeLockSentinel>((resolve) => { pendingResolve = resolve; });
+  const release2 = keepAwake();
+  release2();
+  pendingResolve(makeLock());
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(releasedCount, 2, "releases sentinel that resolves after caller already released");
+});
+
+test("keepAwake re-acquires when the document becomes visible again and ignores failures", async (t) => {
+  const locks: Array<{ released: boolean; release: () => Promise<void>; fireRelease: () => void }> = [];
+  const docListeners = new Set<() => void>();
+  const fakeDoc = {
+    visibilityState: "visible",
+    addEventListener(event: string, fn: () => void) {
+      if (event === "visibilitychange") docListeners.add(fn);
+    },
+    removeEventListener(event: string, fn: () => void) {
+      if (event === "visibilitychange") docListeners.delete(fn);
+    },
+  };
+
+  let shouldReject = false;
+  withGlobals({
+    navigator: {
+      wakeLock: {
+        request() {
+          if (shouldReject) return Promise.reject(new Error("low power mode"));
+          const onRelease = new Set<() => void>();
+          const entry = {
+            released: false,
+            async release() {
+              entry.released = true;
+            },
+            addEventListener(event: string, fn: () => void) {
+              if (event === "release") onRelease.add(fn);
+            },
+            fireRelease() {
+              entry.released = true;
+              for (const fn of onRelease) fn();
+            },
+          };
+          locks.push(entry);
+          return Promise.resolve(entry as unknown as WakeLockSentinel);
+        },
+      },
+    },
+    document: fakeDoc,
+  }, t);
+
+  const release = keepAwake();
+  await Promise.resolve();
+  assert.equal(locks.length, 1);
+
+  fakeDoc.visibilityState = "hidden";
+  locks[0]!.fireRelease();
+  for (const fn of docListeners) fn();
+  await Promise.resolve();
+  assert.equal(locks.length, 1, "does not re-acquire while hidden");
+
+  fakeDoc.visibilityState = "visible";
+  for (const fn of docListeners) fn();
+  await Promise.resolve();
+  assert.equal(locks.length, 2, "re-acquires on return to visible");
+
+  shouldReject = true;
+  locks[1]!.fireRelease();
+  for (const fn of docListeners) fn();
+  await Promise.resolve();
+  assert.equal(locks.length, 2, "swallows wake lock rejection cleanly");
+
+  release();
+  assert.equal(docListeners.size, 0);
+});
+
+test("startRecording holds a screen wake lock while recording and releases it on stop and cancel", async (t) => {
+  let requests = 0;
+  let releases = 0;
+  let stoppedTracks = 0;
+
+  class FakeMediaRecorder {
+    state = "inactive";
+    mimeType = "audio/webm";
+    ondataavailable: ((e: { data: Blob }) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onstop: (() => void) | null = null;
+    static isTypeSupported() { return true; }
+    start() { this.state = "recording"; }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }) });
+      this.onstop?.();
+    }
+  }
+
+  withGlobals({
+    navigator: {
+      mediaDevices: {
+        async getUserMedia() {
+          return { getTracks: () => [{ stop() { stoppedTracks += 1; } }] };
+        },
+      },
+      wakeLock: {
+        async request() {
+          requests += 1;
+          return {
+            released: false,
+            async release() { releases += 1; },
+            addEventListener() {},
+          };
+        },
+      },
+    },
+    MediaRecorder: FakeMediaRecorder,
+    document: undefined,
+  }, t);
+
+  const rec1 = await startRecording(() => {});
+  await Promise.resolve();
+  assert.equal(requests, 1);
+  assert.equal(releases, 0);
+  const blob = await rec1.stop();
+  assert.ok(blob && blob.size === 3);
+  assert.equal(releases, 1);
+  assert.equal(stoppedTracks, 1);
+
+  const rec2 = await startRecording(() => {});
+  await Promise.resolve();
+  assert.equal(requests, 2);
+  rec2.cancel();
+  assert.equal(releases, 2);
+  assert.equal(stoppedTracks, 2);
 });

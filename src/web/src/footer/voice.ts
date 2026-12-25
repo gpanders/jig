@@ -100,6 +100,61 @@ export async function encodeAudio(blob: Blob): Promise<Audio> {
   };
 }
 
+/** Prevents the screen from sleeping until the returned function is called. */
+export function keepAwake(): () => void {
+  if (typeof navigator === "undefined" || typeof navigator.wakeLock?.request !== "function") {
+    return () => {};
+  }
+  let released = false;
+  let requesting = false;
+  let sentinel: WakeLockSentinel | null = null;
+
+  const acquire = () => {
+    if (released || requesting || (sentinel && !sentinel.released)) return;
+    requesting = true;
+    try {
+      navigator.wakeLock.request("screen").then(
+        (lock) => {
+          requesting = false;
+          if (released) {
+            void lock.release().catch(() => {});
+            return;
+          }
+          sentinel = lock;
+          lock.addEventListener?.("release", () => {
+            if (sentinel === lock) sentinel = null;
+          });
+        },
+        () => {
+          requesting = false;
+        },
+      );
+    } catch {
+      requesting = false;
+    }
+  };
+
+  const onVisibility = () => {
+    if (typeof document !== "undefined" && document.visibilityState === "visible") acquire();
+  };
+
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", onVisibility);
+  }
+  acquire();
+
+  return () => {
+    if (released) return;
+    released = true;
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
+    const current = sentinel;
+    sentinel = null;
+    if (current) void current.release().catch(() => {});
+  };
+}
+
 /** Starts a recording. Calls `onLimit` when the recording reaches the longest allowed time. */
 export async function startRecording(onLimit: () => void): Promise<VoiceRecorder> {
   const stream = await navigator.mediaDevices.getUserMedia({
@@ -117,6 +172,7 @@ export async function startRecording(onLimit: () => void): Promise<VoiceRecorder
   }
 
   const { level, close } = meter(stream);
+  const releaseWakeLock = keepAwake();
   const levels: number[] = [];
   const sampler = setInterval(() => levels.push(level()), LEVEL_MS);
   const chunks: Blob[] = [];
@@ -131,6 +187,7 @@ export async function startRecording(onLimit: () => void): Promise<VoiceRecorder
     }
     clearInterval(sampler);
     close();
+    releaseWakeLock();
     for (const track of stream.getTracks()) track.stop();
   };
 
