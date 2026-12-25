@@ -2475,6 +2475,18 @@ test("a setting changed in another tab applies here and is kept", { skip }, asyn
   await until(`!${settings}.textContent.includes("3 changes") && document.body.dataset.width !== "full"`);
 });
 
+test("Done closes the settings and keeps the changes", { skip }, async () => {
+  await load();
+  await openSettings("Transcript");
+  await evaluate(`${settingsButton("Expanded")}.click()`);
+  await until(settingsButton("Copy as Lua"));
+  assert.equal(await evaluate(`${settings}.querySelector(".foot button:last-child").textContent`), "Done");
+  await evaluate(`${settingsButton("Done")}.click()`);
+  await until(`!document.querySelector("dialog.settings[open]")`);
+  assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem("jig.web.options"))`), { tools: "expanded" });
+  await evaluate(`localStorage.removeItem("jig.web.options")`);
+});
+
 test("a settings search shows the matching settings of every page", { skip }, async () => {
   await load();
   await openSettings("Look");

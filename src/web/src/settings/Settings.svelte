@@ -186,10 +186,11 @@
         }}>Reload jig</button
       >
       {#if count > 0}
-        <span class="muted">{count === 1 ? "1 change" : `${count} changes`}<span class="where">{" on this device"}</span></span>
+        <button type="button" onclick={copy}>{copied ? "Copied" : "Copy as Lua"}</button>
         <button type="button" onclick={() => app.reset()}>Reset</button>
-        <button type="button" class="primary" onclick={copy}>{copied ? "Copied" : "Copy as Lua"}</button>
+        <span class="muted">{count === 1 ? "1 change" : `${count} changes`} on this device</span>
       {/if}
+      <button type="button" class="primary" onclick={close}>Done</button>
     </div>
   </div>
 </dialog>
@@ -234,8 +235,8 @@
   .mark-text button:hover { background: none; }
   input[type="range"] { width: 160px; padding: 0; accent-color: var(--accent); }
   .foot { grid-area: foot; display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-top: 1px solid var(--line); }
-  .foot .muted { margin-left: auto; font-size: var(--small); }
-  .primary { border-color: transparent; background: var(--fg); color: var(--bg); font-weight: 600; }
+  .foot .muted { font-size: var(--small); }
+  .primary { margin-left: auto; border-color: transparent; background: var(--fg); color: var(--bg); font-weight: 600; }
   .primary:hover { background: var(--fg); }
   @media (max-width: 760px) {
     dialog { inset: 0; width: 100%; height: 100dvh; margin: 0; border: 0; border-radius: 0; }
@@ -263,9 +264,8 @@
     h3 { margin: 12px 0 0; color: var(--muted); font-size: var(--smaller); }
     .row { min-height: 52px; }
     .row:has(:global(.segmented)) { flex-wrap: wrap; padding: 8px 0; }
-    .foot { padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); }
+    .foot { flex-wrap: wrap; gap: 8px; padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); }
     .foot button { min-height: 44px; }
-    .foot .muted { flex: 1; margin: 0; }
-    .where { display: none; }
+    .foot .muted { display: none; }
   }
 </style>
