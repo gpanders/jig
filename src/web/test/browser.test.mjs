@@ -1490,7 +1490,7 @@ test("tabs reorder by drag, sessions open in new tabs, and unread replies show d
   assert.notEqual(firstId, secondId);
 
   // Idle loaded sessions keep normal styling with no dot.
-  await until(`document.querySelector('.session[data-session=${JSON.stringify(firstId)}]')`);
+  await until(`document.querySelector('.session-row:has(.session[data-session=${JSON.stringify(firstId)}]) .live.none')`);
   const idleRow = await evaluate(`(() => {
     const row = document.querySelector('.session[data-session=${JSON.stringify(firstId)}]')?.closest(".session-row");
     return {
