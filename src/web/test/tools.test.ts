@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { inputSource, MIN_RUNNING_MS, partsText, presentation, SHOW_DELAY_MS, Transcript } from "../src/transcript/model.svelte.ts";
-import type { Tool, TranscriptMessage } from "../src/transcript/model.svelte.ts";
+import type { Text, Tool, TranscriptMessage } from "../src/transcript/model.svelte.ts";
 import type { Part } from "$protocol";
 import { formatToolElapsed } from "../src/time.svelte.ts";
 
@@ -376,4 +376,23 @@ test("inputSource leaves out the notes after a command", () => {
   const note = { bundle: { "application/vnd.jig.segments+json": { text: "in /tmp", runs: [] } } };
   assert.equal(inputSource([{ bundle: { "text/x-shellscript": "ls" } }, note] as Part[]), "ls");
   assert.equal(inputSource([note] as Part[]), "in /tmp");
+});
+
+test("streamed text shows gradually and ends complete", async () => {
+  const transcript = new Transcript({ running: () => false, fetch: () => {} });
+  const text = "word ".repeat(200).trim();
+  transcript.handle({ method: "reply_started", params: { time: 5 } });
+  transcript.handle({ method: "text_delta", params: text });
+  const item = transcript.items[0] as Text;
+  const seen = new Set<string>();
+  const deadline = Date.now() + 5000;
+  transcript.endRun();
+  while (item.text !== text && Date.now() < deadline) {
+    seen.add(item.text);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(item.text, text);
+  assert.ok(seen.size > 1 && seen.size < 15, `${seen.size} updates`);
+  for (const part of seen) assert.ok(text.startsWith(part));
+  transcript.dispose();
 });

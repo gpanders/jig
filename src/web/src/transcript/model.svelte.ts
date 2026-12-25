@@ -4,6 +4,9 @@ import { Folds, Tabs } from "../parts.svelte.ts";
 import type { Notification } from "../rpc.ts";
 import { app } from "../state.svelte.ts";
 import { formatElapsed } from "../time.svelte.ts";
+import { Flow } from "./flow.ts";
+
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
 type Call = Notifications["tool_call"];
 
@@ -80,12 +83,25 @@ export class Display {
 export class Text {
   text = $state("");
   open = $state(app.options.thinking === "expanded");
-  /** The whole text, ahead of `text` while a frame is pending. */
+  /** The whole text, ahead of `text` while it streams. */
   raw = "";
+  readonly #flow = new Flow();
   constructor(readonly kind: "assistant" | "thinking", readonly time: number) {}
 
   sync() {
     this.text = this.raw;
+  }
+
+  append(text: string) {
+    this.raw += text;
+    this.#flow.arrive(this.raw.length - this.text.length);
+  }
+
+  /** Shows the text due after `elapsed` ms, and returns whether that is all of it. */
+  advance(elapsed: number) {
+    if (reducedMotion.matches) this.sync();
+    else this.text = this.raw.slice(0, this.#flow.next(this.raw, this.text.length, elapsed));
+    return this.text.length === this.raw.length;
   }
 }
 
@@ -157,6 +173,11 @@ export class Tool {
     this.output = this.raw;
   }
 
+  advance() {
+    this.sync();
+    return true;
+  }
+
   dispose() {
     clearTimeout(this.timer);
     this.timer = undefined;
@@ -213,16 +234,40 @@ interface Chunk {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-// Text and output update once a frame, however many deltas arrive.
+// The least time between two updates, so that a page shows about 15 a second.
+const UPDATE_MS = 60;
+
 const dirty = new Set<Text | Tool>();
+let timer: ReturnType<typeof setTimeout> | undefined;
 let frame = 0;
+let updated = 0;
 
 function schedule(item: Text | Tool) {
   dirty.add(item);
-  frame ||= requestAnimationFrame(flush);
+  if (timer !== undefined || frame !== 0) return;
+  updated = Math.max(updated, performance.now() - UPDATE_MS);
+  wait();
+}
+
+function wait() {
+  timer = setTimeout(() => {
+    timer = undefined;
+    frame = requestAnimationFrame(update);
+  }, Math.max(0, updated + UPDATE_MS - performance.now()));
+}
+
+function update() {
+  frame = 0;
+  const now = performance.now();
+  const elapsed = now - updated;
+  updated = now;
+  for (const item of dirty) if (item.advance(elapsed)) dirty.delete(item);
+  if (dirty.size > 0) wait();
 }
 
 function flush() {
+  clearTimeout(timer);
+  timer = undefined;
   cancelAnimationFrame(frame);
   frame = 0;
   for (const item of dirty) item.sync();
@@ -355,7 +400,7 @@ class Builder {
       this.open = new Text(kind, kind === "assistant" ? this.replyTime : 0);
       this.items.push(this.open);
     }
-    this.open.raw += text;
+    this.open.append(text);
     if (this.streaming) schedule(this.open);
     else this.open.sync();
   }
@@ -647,7 +692,6 @@ export class Transcript {
 
   /** Ends the text in progress, since the run that streamed it ended. */
   endRun() {
-    flush();
     this.#main.open = null;
     this.#main.settle();
     this.#main.release();
