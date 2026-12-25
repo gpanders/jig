@@ -5,7 +5,9 @@
   import Palette from "./header/Palette.svelte";
   import SessionInfo from "./header/SessionInfo.svelte";
   import Settings from "./settings/Settings.svelte";
+  import { needsParamPrompt } from "./header/actionParams.ts";
   import { rootId } from "./ids.ts";
+  import { findBinding, type KeyBinding } from "./keys.ts";
   import type { LiveStatus } from "$proxy";
   import { listShown, startScreens } from "./screens.ts";
   import Home from "./sidebar/Home.svelte";
@@ -125,7 +127,42 @@
     };
   });
 
+  function canRun({ action }: KeyBinding): boolean {
+    if (action === "web.command_palette") return true;
+    const pane = workspace.focused;
+    if (!pane || listShown() || document.querySelector("dialog:modal")) return false;
+    return action === "web.record" ? pane.toggleVoice !== null : (pane.feed?.available.has(action!) ?? false);
+  }
+
+  function runBinding({ action, args = {} }: KeyBinding) {
+    const pane = workspace.focused;
+    if (action === "web.command_palette") {
+      app.paletteOpen = !app.paletteOpen;
+    } else if (action === "web.record") {
+      pane?.toggleVoice?.();
+    } else {
+      const available = pane?.feed.available.get(action!);
+      if (available && needsParamPrompt(available.params, true, args)) {
+        app.paletteAction = { action: available, args };
+        app.paletteOpen = true;
+      } else {
+        pane?.run(action!, args);
+      }
+    }
+  }
+
+  function keydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing) return;
+    const { target } = event;
+    const typing = target instanceof HTMLElement && (target.isContentEditable || target.matches("input, textarea, select"));
+    const binding = findBinding(app.options.keys, event, canRun, typing);
+    if (!binding) return;
+    event.preventDefault();
+    if (!event.repeat) runBinding(binding);
+  }
 </script>
+
+<svelte:document onkeydown={keydown} />
 
 {#if listShown()}<Home />{:else if sidebar.open}<Sidebar />{/if}
 <Settings />

@@ -2,7 +2,7 @@
 
 ## Bind keys
 
-Key bindings belong to each UI. In the TUI, configure them through `event.options.keys` and `event.options.modes` in a `ui_attach` hook (see [Terminal UI](tui.md#options)).
+Key bindings belong to each UI. The web UI has fewer key features and its own actions (see [Web UI](web.md#key-bindings)). In the TUI, configure key bindings through `event.options.keys` and `event.options.modes` in a `ui_attach` hook (see [Terminal UI](tui.md#options)).
 
 ```lua
 jig.on("ui_attach", function(_, event)

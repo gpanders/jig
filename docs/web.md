@@ -47,7 +47,7 @@ The page shows one pane at first. A pane shows one agent: its transcript, its qu
 - While the panes show more than one session, each question dialog names its session.
 - On a narrow screen, a tab shows only its focused pane. See [On a phone](#on-a-phone).
 
-The command palette lists the core's actions and the page's commands, such as a new session, session info, a model or a thinking level. Open it with Ctrl+K, Ctrl+Shift+P (Cmd on macOS) or the `>_` icon. Type to filter the list. Press Enter to run the selected command. Click the `i` icon in the header (or run `Session info` from the command palette) to view and copy the session ID, directory, journal file, socket path, process ID, message counts, and token/cost usage.
+The command palette lists the core's actions and the page's commands, such as a new session, session info, a model or a thinking level. Open it with Ctrl+K, Ctrl+Shift+P (Cmd on macOS), or the `>_` icon. Type to filter the list. Press Enter to run the selected command. Click the `i` icon in the header (or run `Session info` from the command palette) to view and copy the session ID, directory, journal file, socket path, process ID, message counts, and token/cost usage.
 
 The settings (the gear icon) choose the theme, the fonts, the column width, the footer, the [notifications](#push-notifications), and how the transcript shows [tool icons and names](ui.md#options), [grouped calls](tui.md#transcript), thinking, and timestamps. The browser keeps each value that you change. See [Options](#options) for the values and for their defaults in `init.lua`.
 
@@ -55,7 +55,7 @@ The settings (the gear icon) choose the theme, the fonts, the column width, the 
 - On a touch screen, `Enter` adds a newline. Tap the send button to send.
 - A prompt sent during a run waits in a queue and shows dimmed above the prompt box. `Send now` interrupts the run and sends it. The pencil button puts it back in the prompt box.
 - Paste, drag-and-drop, or attach images from the composer. The images go to the model with the prompt and show in the transcript.
-- Record a voice prompt with the microphone button, which shows when a [transcription model](configuration.md#transcription-model) is available. While you record, a live waveform of the microphone's volume replaces the text box. Press `Enter` or the send button to send the recording at once, or stop to attach it and add text or images. `Esc` discards the recording. The model and the transcript receive the transcribed text. If the prompt fails, the recording returns to the prompt box so that you can send it again.
+- Record a voice prompt with the microphone button or `Ctrl+M`, which are available when a [transcription model](configuration.md#transcription-model) is available. While you record, a live waveform of the microphone's volume replaces the text box. Text that you typed before shows dimmed above it. Press `Enter` or the send button to send the recording at once, or press `Ctrl+M` or the stop button to attach it and add text or images. `Esc` discards the recording. The model and the transcript receive the transcribed text. If the prompt fails, the recording returns to the prompt box so that you can send it again.
 - Click the text or the chevron of a tool call to expand or collapse it.
 - An expanded tool call shows its input above its output in one card. A call whose input is only the text of its row, such as `read`, shows only its output. The input and the output each show at most 20 lines and scroll when they are taller. `Show all` below the text shows all of it. The output of a running call follows its end until you scroll up. Scroll down to the end to follow it again.
 - The copy buttons in the card copy the input or the output as plain text. Markdown copies as its source.
@@ -116,11 +116,40 @@ end)
 | `divider` | `900` | Seconds between two prompts that put a divider between them. |
 | `timestamps` | `false` | Whether messages show their time. |
 | `group_by` | `"project"` | Persisted session variable that groups the sidebar's sessions. `""` groups by working directory. |
+| `keys` | | Key bindings, oldest first. The table holds the default bindings when hooks run. See [Key bindings](#key-bindings). |
 | `icons` | `{}` | Maps icon names to `<svg>` markup, bare SVG path `d` strings, or `false`. `icons = false` disables all icons. |
 
 An invalid value emits a notice and keeps that option's default.
 
-The settings change these options for one device, except `tool_group_min`, `divider`, `group_by`, and `icons`. A value from the device wins over `init.lua`. The settings mark each value that the device changes or that `init.lua` sets. `Reset` removes the device's values. `Copy as Lua` copies them as a hook for `init.lua`.
+The settings change these options for one device, except `tool_group_min`, `divider`, `group_by`, `keys`, and `icons`. A value from the device wins over `init.lua`. The settings mark each value that the device changes or that `init.lua` sets. `Reset` removes the device's values. `Copy as Lua` copies them as a hook for `init.lua`.
+
+#### Key bindings
+
+Each entry in `event.options.keys` is `{ key, action?, args? }`, as in the TUI. See [Bind keys](keys.md#bind-keys) for the key names and the order of bindings.
+
+```lua
+jig.on("ui_attach", function(_, event)
+  if event.name ~= "web" then return end
+  local keys = event.options.keys
+  table.insert(keys, { key = "alt+r", action = "web.record" })
+  table.insert(keys, { key = "ctrl+shift+e", action = "compact" })
+  table.insert(keys, { key = "ctrl+k" })
+end)
+```
+
+The web UI has these actions, with their default keys:
+
+- `web.command_palette` (`ctrl+k`, `super+k`, `ctrl+shift+p`, `super+shift+p`): opens or closes the command palette
+- `web.record` (`ctrl+m`): starts a voice recording, or stops it and attaches it to the prompt. Available when a [transcription model](configuration.md#transcription-model) is available and no recording is attached.
+
+A key can also run a [core action](keys.md#core-actions) or an [extension action](keys.md#extension-actions) of the focused pane's agent. If the action needs a parameter that `args` does not set, the command palette asks for it.
+
+- Key sequences, modes, and actions of a single tool call are not supported.
+- While the settings or another window covers the page, only `web.command_palette` runs. An agent's question on a wide screen does not cover the page.
+- In a text field, a key that types a character does so and does not run its binding. Use `ctrl`, `alt`, or `super` in keys that must work there.
+- The browser or the operating system can reserve a key. The page does not receive it.
+
+An invalid binding emits a notice. The other bindings still apply.
 
 #### Footer parts
 

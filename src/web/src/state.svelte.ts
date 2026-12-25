@@ -1,5 +1,5 @@
 import { MediaQuery } from "svelte/reactivity";
-import type { Level, SessionChoice } from "$protocol";
+import type { Available, Level, SessionChoice } from "$protocol";
 import { changed, fits, parseDevice, resolve, type Options, type Path, type Values } from "./options.ts";
 import { narrow } from "./sidebar/store.svelte.ts";
 
@@ -66,6 +66,7 @@ class OptionsView implements Options {
   divider = $derived(this.#all.divider);
   timestamps = $derived(this.#all.timestamps);
   group_by = $derived(this.#all.group_by);
+  keys = $derived(this.#all.keys);
   icons = $derived(this.#all.icons);
 
   constructor(read: () => Options) {
@@ -83,6 +84,8 @@ class App {
   look = $state(loadLook());
   settingsOpen = $state(false);
   paletteOpen = $state(false);
+  /** The action whose parameters the command palette asks for when it opens. */
+  paletteAction: { action: Available; args: Record<string, unknown> } | null = null;
   dirPickerOpen = $state(false);
   sessionInfoOpen = $state(false);
   renaming = $state(false);

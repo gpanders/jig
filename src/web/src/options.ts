@@ -1,4 +1,5 @@
 import { isValidIconsOption, normalizeIconsOption, type IconsOption } from "./icons.ts";
+import { defaultKeys, isBinding, type KeyBinding } from "./keys.ts";
 import { defaultToolGroupMin } from "./transcript/group.ts";
 
 /** A footer part: the name of a value, a `spacer`, a context meter with a style, or fixed text. */
@@ -54,6 +55,8 @@ export interface Options {
   timestamps: boolean;
   /** Session variable name used to group sidebar sessions, or empty to group by cwd. */
   group_by: string;
+  /** Key bindings, oldest first. */
+  keys: KeyBinding[];
   /** Named vector icon overrides (`false` disables all icons). */
   icons: IconsOption;
 }
@@ -73,6 +76,7 @@ export const defaults: Options = {
   divider: 900,
   timestamps: false,
   group_by: "project",
+  keys: defaultKeys,
   icons: {},
 };
 
@@ -108,6 +112,7 @@ const checks: Record<Path, (value: unknown) => boolean> = {
   divider: (value) => typeof value === "number" && value >= 0,
   timestamps: (value) => typeof value === "boolean",
   group_by: (value) => typeof value === "string",
+  keys: (value) => isEmpty(value) || (Array.isArray(value) && value.every(isBinding)),
   icons: isValidIconsOption,
 };
 
@@ -129,6 +134,9 @@ export function readOptions(from: unknown): { given: Values; invalid: string[] }
   for (const [name, value] of Object.entries(isRecord(from) ? from : {})) {
     if (name === "font" && isRecord(value)) {
       for (const [key, item] of Object.entries(value)) read(`font.${key}`, item);
+    } else if (name === "keys" && Array.isArray(value)) {
+      for (const item of value) if (!isBinding(item)) invalid.push(`invalid web key binding: ${JSON.stringify(item)}`);
+      read(name, value.filter(isBinding));
     } else {
       read(name, value);
     }
@@ -138,6 +146,10 @@ export function readOptions(from: unknown): { given: Values; invalid: string[] }
 
 function normal(path: Path, value: unknown): unknown {
   if (path === "icons") return normalizeIconsOption(value as IconsOption);
+  if (path === "keys") {
+    const bindings = Array.isArray(value) ? (value as KeyBinding[]) : [];
+    return bindings.map(({ key, action, args }) => ({ key, ...(action && { action }), ...(args && { args }) }));
+  }
   return path === "footer" && !Array.isArray(value) ? [] : value;
 }
 

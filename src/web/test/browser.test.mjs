@@ -283,6 +283,20 @@ before(async () => {
       "  end,",
       "}",
       "jig.action {",
+      '  name = "test.greet",',
+      '  label = "Greet",',
+      '  params = { { name = "who", label = "Who", required = true } },',
+      "  execute = function(_, args)",
+      '    jig.notify("Hello " .. args.who .. (args.mark or ""))',
+      "  end,",
+      "}",
+      'jig.on("ui_attach", function(_, event)',
+      '  if event.name ~= "web" then return end',
+      "  local keys = event.options.keys",
+      '  table.insert(keys, { key = "ctrl+alt+g", action = "test.greet", args = { who = "Ada" } })',
+      '  table.insert(keys, { key = "ctrl+alt+h", action = "test.greet", args = { mark = "!" } })',
+      "end)",
+      "jig.action {",
       '  name = "surface.fail",',
       '  label = "Surface fail",',
       "  execute = function()",
@@ -2271,6 +2285,43 @@ test("a live waveform replaces the text box while a recording runs", { skip }, a
   await key("Enter");
   await until(`${shown(box)} && ${box}.value === ""`);
   await until(`paneText(0).includes("Typed part") && paneText(0).includes("transcribed audio/")`);
+});
+
+test("key bindings record a voice prompt, open the palette, and run actions", { skip }, async () => {
+  await load();
+  await evaluate(fakeRecorder);
+  const press = async (key, modifiers = 0) => {
+    const params = { key, code: key.length === 1 ? `Key${key.toUpperCase()}` : key, modifiers, windowsVirtualKeyCode: key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0 };
+    await devtools.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...params }, session);
+    await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...params }, session);
+  };
+  const [alt, ctrl] = [1, 2];
+  const listening = `document.querySelector("footer .listening")`;
+  const palette = `document.querySelector("dialog[open] input")`;
+  await until(`document.querySelector('footer button[aria-label="Dictate"]')`);
+  assert.equal(await evaluate(`document.querySelector('footer button[aria-label="Dictate"]').title`), "Dictate (Ctrl+M)");
+
+  await evaluate(`composer(0).focus()`);
+  await press("m", ctrl);
+  await until(listening);
+  await press("m", ctrl);
+  await until(`document.querySelector(".recording-chip") && !${listening}`);
+  await evaluate(`document.querySelector('[aria-label="Remove recording"]').click()`);
+
+  await press("k", ctrl);
+  await until(palette);
+  await press("m", ctrl);
+  await press("k", ctrl);
+  await until(`!${palette}`);
+  assert.equal(await evaluate(listening), null);
+
+  await press("g", ctrl | alt);
+  await until(`document.body.innerText.includes("Hello Ada")`);
+  await press("h", ctrl | alt);
+  await until(`${palette}?.placeholder === "Enter Who"`);
+  await devtools.send("Input.insertText", { text: "Grace" }, session);
+  await press("Enter");
+  await until(`document.body.innerText.includes("Hello Grace!")`);
 });
 
 test("a recording that cannot be sent returns to the prompt box and can be sent again", { skip }, async () => {

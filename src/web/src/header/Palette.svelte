@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { agentNumber, rootId } from "../ids.ts";
   import { agentHint } from "../live.ts";
   import type { Agent, Available } from "$protocol";
@@ -84,6 +84,9 @@
     dialog?.showModal();
     clearParamFlow();
     showCommands();
+    const pending = app.paletteAction;
+    app.paletteAction = null;
+    if (pending) untrack(() => void startActionFlow(pending.action, pending.args));
   });
 
   function showCommands() {
@@ -108,10 +111,10 @@
     paramError = "";
   }
 
-  async function startActionFlow(action: Available) {
+  async function startActionFlow(action: Available, args: Record<string, unknown> = {}) {
     const pane = workspace.focused;
     if (!pane) return;
-    const flow = new ActionParamFlow(action.params ?? [], {}, true);
+    const flow = new ActionParamFlow(action.params ?? [], args, true);
     paramFlow = flow;
     paramAction = action;
     paramStep = null;
@@ -421,18 +424,7 @@
       run(current);
     }
   }
-
-  function toggle(event: KeyboardEvent) {
-    const mod = event.ctrlKey || event.metaKey;
-    const key = event.key.toLowerCase();
-    if (mod && !event.altKey && ((key === "k" && !event.shiftKey) || (key === "p" && event.shiftKey))) {
-      event.preventDefault();
-      app.paletteOpen = !app.paletteOpen;
-    }
-  }
 </script>
-
-<svelte:document onkeydown={toggle} />
 
 {#snippet content()}
   {#if app.paletteOpen}

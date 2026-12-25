@@ -8,6 +8,7 @@
   import PlayButton from "./PlayButton.svelte";
   import { encode, imageFiles } from "./image.ts";
   import { encodeAudio, formatDuration, startRecording, voiceSupported, type VoiceRecorder } from "./voice.ts";
+  import { labelFor } from "../keys.ts";
   import { showToast } from "../toast.svelte.ts";
 
   const pane = usePane();
@@ -33,6 +34,9 @@
 
   // An on-screen keyboard has no Shift+Enter, so Enter adds a line and the button sends.
   const touch = matchMedia("(pointer: coarse)");
+
+  const recordKey = $derived(labelFor(app.options.keys, "web.record"));
+  const withRecordKey = (title: string) => (recordKey ? `${title} (${recordKey})` : title);
 
   const stop = $derived(feed.running && promptEmpty && voiceState === "idle");
   const stopTitle = $derived(shiftHeld ? "Stop and end all jobs" : "Stop");
@@ -287,7 +291,7 @@
         class="icon-button voice recording"
         type="button"
         disabled={voiceState === "stopping"}
-        title="Stop and attach"
+        title={withRecordKey("Stop and attach")}
         aria-label="Stop and attach"
         onclick={() => void toggleVoice()}
       >
@@ -296,7 +300,7 @@
       </button>
     </div>
   {:else if canVoice && !pane.recording}
-    <button class="icon-button voice" type="button" title="Dictate" aria-label="Dictate" onclick={() => void toggleVoice()}>
+    <button class="icon-button voice" type="button" title={withRecordKey("Dictate")} aria-label="Dictate" onclick={() => void toggleVoice()}>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8" /></svg>
     </button>
   {/if}

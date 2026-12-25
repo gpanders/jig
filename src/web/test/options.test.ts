@@ -34,6 +34,16 @@ test("the footer takes known parts, spacers, script variables, text, and a conte
   assert.equal(readOptions({ footer: { cwd: true } }).invalid.length, 1);
 });
 
+test("key bindings that hooks add keep the defaults, and invalid ones are reported one by one", () => {
+  const added = { action: "compact", key: "ctrl+shift+c", args: {} };
+  const { given, invalid } = readOptions({ keys: [...defaults.keys, { key: "ctrl+nope", action: "compact" }, added] });
+  assert.deepEqual(resolve(given, {}).keys, [...defaults.keys, added]);
+  assert.equal(invalid.length, 1);
+  assert.match(invalid[0]!, /ctrl\+nope/);
+  assert.deepEqual(readOptions({ keys: defaults.keys.map(({ key, action }) => ({ action, key })) }).given, {});
+  assert.deepEqual(resolve(readOptions({ keys: {} }).given, {}).keys, []);
+});
+
 test("saved device values that no longer fit are dropped", () => {
   assert.deepEqual(parseDevice(`{"tools":"expanded","tool_presentation":"compact","font.size":"big","x":1}`), { tools: "expanded" });
   assert.deepEqual(parseDevice("nonsense"), {});
