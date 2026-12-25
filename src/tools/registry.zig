@@ -357,10 +357,10 @@ pub const Registry = struct {
         name: []const u8,
         args_json: []const u8,
     ) tools.Result {
-        return self.run(ctx, arena, name, self.find(name), args_json);
+        return self.run(ctx, arena, name, self.find(name), args_json, .launch);
     }
 
-    /// Executes `tool` as `call` does, without looking it up by name.
+    /// Executes a nested tool inline after its call hooks.
     pub fn callTool(
         self: *const Registry,
         ctx: tools.Context,
@@ -368,8 +368,10 @@ pub const Registry = struct {
         tool: *const Tool,
         args_json: []const u8,
     ) tools.Result {
-        return self.run(ctx, arena, tool.name, tool, args_json);
+        return self.run(ctx, arena, tool.name, tool, args_json, .nested);
     }
+
+    const Mode = enum { launch, nested };
 
     fn run(
         self: *const Registry,
@@ -378,6 +380,7 @@ pub const Registry = struct {
         name: []const u8,
         found: ?*const Tool,
         args_json: []const u8,
+        mode: Mode,
     ) tools.Result {
         const made: Call = .{
             .name = name,
@@ -393,7 +396,7 @@ pub const Registry = struct {
         if (made.origin == .script and ctx.call.callback != null) {
             return self.executeWithResultHook(notify, arena, ctx, name, found, args_json, made);
         }
-        const result = execute(ctx, arena, name, found, args_json);
+        const result = executeScoped(ctx, arena, name, found, args_json, mode);
         if (made.origin == .script) return self.changeResult(notify, arena, made, result);
         return result;
     }
@@ -455,6 +458,17 @@ pub const Registry = struct {
         found: ?*const Tool,
         args_json: []const u8,
     ) tools.Result {
+        return executeScoped(ctx, arena, name, found, args_json, .launch);
+    }
+
+    fn executeScoped(
+        ctx: tools.Context,
+        arena: Allocator,
+        name: []const u8,
+        found: ?*const Tool,
+        args_json: []const u8,
+        mode: Mode,
+    ) tools.Result {
         const tool = found orelse return tools.fail(arena, "unknown tool: {s}", .{name});
         const split = splitBackground(arena, tool, args_json) catch |err| return switch (err) {
             error.InvalidBackground => tools.fail(arena, "invalid arguments for {s}: background must be a boolean", .{
@@ -470,6 +484,7 @@ pub const Registry = struct {
             }
             return Forward.run(ctx, arena, tool, run_args);
         }
+        if (mode == .nested) return tool.run(ctx, arena, run_args);
         if (split.background) {
             if (tool.@"continue" != null) return continueInBackground(ctx, arena, tool, run_args);
             return startGenericJob(ctx, arena, tool, run_args);

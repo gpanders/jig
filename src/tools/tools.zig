@@ -307,6 +307,17 @@ pub const Call = struct {
         progress.set(progress.ctx, self.call_id, tool, self.call_summary, text);
     }
 
+    pub fn nestedCall(self: Call) Call {
+        var nested = self;
+        nested.in_background = self.in_background or self.background;
+        nested.background = false;
+        nested.job = null;
+        if (self.job != null) nested.restart = null;
+        nested.callback = null;
+        nested.written = null;
+        return nested;
+    }
+
     /// Copies call identity into `arena` for background execution and clears
     /// foreground-scoped pointers and sinks.
     pub fn backgroundCopy(self: Call, arena: Allocator) Allocator.Error!Call {

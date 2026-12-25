@@ -243,8 +243,8 @@ pub const List = struct {
         call.request.name = try arena.dupe(u8, request.name);
         call.request.args_json = try arena.dupe(u8, request.args_json);
         call.ctx.call.abort = &call.abort;
+        call.ctx.call = call.ctx.call.nestedCall();
         call.ctx.call.restart = null;
-        call.ctx.call.job = null;
         call.ctx.call.callback = .{ .ctx = call, .call = pass };
         call.on_parent = .{ .latch = &call.abort };
         call.parent.listen(io, &call.on_parent);

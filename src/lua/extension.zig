@@ -5063,12 +5063,19 @@ fn executeTool(state_or_null: ?State) callconv(.c) c_int {
         if (available.depth == max_nesting) lua.raise(state, "ctx.tools.{s}: the calls nest too deep", .{target.name});
         available.depth += 1;
     }
+    var ctx = running.ctx;
+    ctx.runtime = rt.withTools(available);
+    ctx.call = ctx.call.nestedCall();
+    const route: Route = if (replaced) .itself else .through_hooks;
+    if (!replaced) {
+        ctx.call.hidden = true;
+        ctx.call.call_summary = "";
+        ctx.call.output = null;
+    }
     switch (c.lua_type(state, 2)) {
         c.LUA_TNONE, c.LUA_TNIL => {},
         c.LUA_TFUNCTION => {
-            var ctx = running.ctx;
-            ctx.runtime = rt.withTools(available);
-            return Watching.start(state, work, ctx, target, if (replaced) .itself else .through_hooks);
+            return Watching.start(state, work, ctx, target, route);
         },
         else => lua.raise(state, "ctx.tools.{s}: the callback must be a function", .{target.name}),
     }
@@ -5077,35 +5084,18 @@ fn executeTool(state_or_null: ?State) callconv(.c) c_int {
     const nested = call_arena.create(NestedCall) catch outOfMemory(state);
     nested.* = .{
         .target = target,
-        .replaced = if (replaced) .itself else .through_hooks,
-        .ctx = running.ctx,
+        .replaced = route,
+        .ctx = ctx,
         .running = running,
         .arena = call_arena,
         .args = if (c.lua_type(state, 1) <= c.LUA_TNIL) "{}" else encode(state, call_arena, 1, "ctx.tools"),
         .wait = .{ .ctx = nested, .run = NestedCall.run },
     };
-    nested.ctx.runtime = rt.withTools(available);
     if (current.parent != null) nested.ctx.call.abort = &current.cancel;
-    if (replaced) {
-        nested.ctx.call.written = running.written;
-    } else {
-        hideCall(&nested.ctx.call);
-    }
+    if (replaced) nested.ctx.call.written = running.written;
     return host.lua_actor.wait(state, &nested.wait, executedTool, @intCast(@intFromPtr(nested)));
 }
 
-/// Makes `call` a nested call that no UI shows.
-fn hideCall(call: *tools.Call) void {
-    call.hidden = true;
-    call.call_summary = "";
-    call.background = false;
-    call.job = null;
-    call.output = null;
-    call.callback = null;
-    call.written = null;
-}
-
-/// Replaced tools execute directly to avoid re-running hooks.
 const Route = enum { itself, through_hooks };
 
 /// A call of `ctx.tools` with a callback. The stack holds the arguments and
@@ -5132,8 +5122,6 @@ const Watching = struct {
         else
             encode(state, arena, 1, "ctx.tools");
         var call_ctx = ctx;
-        if (route == .through_hooks) hideCall(&call_ctx.call);
-        call_ctx.call.written = null;
         const watched_list: *WatchedCall.List = if (current.parent != null) blk: {
             const task: *ChildTask = @fieldParentPtr("request", current);
             call_ctx.call.abort = &current.cancel;
@@ -13914,6 +13902,132 @@ test "jig.tool sets, inherits, and clears opaque icon names" {
         try testing.expectEqualStrings("rocket", inherited.icon.?);
         try testing.expectEqualStrings("spark", overridden.icon.?);
         try testing.expectEqual(@as(?[]const u8, null), cleared.icon);
+    }
+}
+
+test "a background wrapper retains its checkpoint while the original continues" {
+    const Gate = struct {
+        const Self = @This();
+
+        independent: Latch = .{},
+        entered: Latch = .{},
+        release: Latch = .{},
+        ends: std.atomic.Value(u32) = .init(0),
+
+        fn begin(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            return tools.continueWith(arena, .{ .inner = true });
+        }
+
+        fn step(inner_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, state: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(inner_tool.ctx orelse unreachable));
+            if (!std.mem.eql(u8, state, "{\"inner\":true}")) return tools.fail(arena, "wrong inner state", .{});
+            if (ctx.call.background and ctx.call.job != null) {
+                self.independent.set(ctx.env.io);
+            } else if (ctx.call.background or ctx.call.job != null or !ctx.call.in_background) {
+                return tools.fail(arena, "unexpected nested authority", .{});
+            } else self.entered.set(ctx.env.io);
+            if (!self.release.wait(ctx.env.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })) {
+                return tools.fail(arena, "gate timed out", .{});
+            }
+            return tools.plainResult(arena, "inner", false);
+        }
+
+        fn send(raw: *anyopaque, _: []const u8, _: []const u8, _: u32, _: []const u8, _: tools.content.Body) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            _ = self.ends.fetchAdd(1, .monotonic);
+        }
+    };
+    for ([_][]const u8{ "direct", "watch", "other", "shell", "stop", "script" }) |mode| {
+        var gate: Gate = .{};
+        const io = testing.io;
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        for ([_][]const u8{ "original", "other" }) |name| {
+            try t.builder.register(.{
+                .name = name,
+                .description = "Pauses during a continuation.",
+                .parameters_json = "{\"type\":\"object\"}",
+                .ctx = &gate,
+                .execute = Gate.begin,
+                .@"continue" = Gate.step,
+                .callback = true,
+            });
+        }
+        try t.loadClean(
+            \\jig.tool {
+            \\  extends = "original",
+            \\  execute = function(ctx, args) return ctx.continue { outer = args.mode } end,
+            \\  continue = function(ctx, state)
+            \\    assert(state.outer, "outer continue state missing")
+            \\    local watch
+            \\    if state.outer == "watch" or state.outer == "stop" then
+            \\      watch = function(value)
+            \\        if state.outer == "stop" then return false end
+            \\      end
+            \\    end
+            \\    if state.outer == "shell" then
+            \\      local shell = assert(ctx.tools.bash.execute({ command = "exit 7", background = true }))
+            \\      assert(shell.code == 7 and shell.job == nil)
+            \\    end
+            \\    if state.outer == "script" then
+            \\      local script = "local j = assert(jig.tools.other({background=true})); return j.job"
+            \\      assert(ctx.tools.lua.execute({ script = script }))
+            \\    end
+            \\    local inner = state.outer == "other" and ctx.tools.other or ctx.tools.original
+            \\    local result, err = inner.execute({}, watch)
+            \\    if err then return nil, err end
+            \\    if state.outer == "stop" then assert(result == false) end
+            \\    return "wrapper:" .. tostring(result)
+            \\  end,
+            \\}
+        );
+        const made = t.builder.registry();
+        var jobs: tools.Jobs = .init(testing.allocator, io);
+        defer jobs.deinit();
+        jobs.listen(.{ .ctx = &gate, .send = Gate.send });
+        defer gate.release.set(io);
+        t.host.jobs = &jobs;
+        defer t.host.jobs = null;
+        var ctx = t.dir.context();
+        ctx.runtime = .{ .direct_jobs = &jobs, .tools = .{ .registry = &made } };
+        ctx.env.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
+
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .mode = mode, .background = true }, .{});
+        const started = made.call(ctx, arena, "original", args);
+        try testing.expect(!started.is_error);
+        try testing.expect(gate.entered.wait(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }));
+        const script = std.mem.eql(u8, mode, "script");
+        const count: usize = if (script) 2 else 1;
+        if (script) try testing.expect(gate.independent.wait(io, .{ .duration = .{
+            .raw = .fromSeconds(5),
+            .clock = .awake,
+        } }));
+        const records = try jobs.continuing(arena, "agent-a");
+        try testing.expectEqual(count, records.len);
+        const saved = if (records[0].id == 1) records[0] else records[1];
+        const expected = try std.json.Stringify.valueAlloc(arena, .{ .outer = mode }, .{});
+        try testing.expectEqualStrings(expected, saved.state);
+        try testing.expect(!saved.steps_ended);
+        try testing.expectEqual(count, jobs.running());
+        gate.release.set(io);
+        var abort: Latch = .{};
+        const done = (try jobs.wait(arena, "agent-a", 1, 5000, &abort, null)).?;
+        const final = if (std.mem.eql(u8, mode, "stop")) "wrapper:false" else "wrapper:inner";
+        try testing.expectEqualStrings(final, done.report.text);
+        if (script) {
+            const child = (try jobs.wait(arena, "agent-a", 2, 5000, &abort, null)).?;
+            try testing.expectEqualStrings("inner", child.report.text);
+        }
+        jobs.shutdown();
+        try testing.expectEqual(count, gate.ends.load(.monotonic));
+        try testing.expectEqual(1, try jobs.resumeCall(ctx, made.find(saved.tool), saved));
+        const resumed = (try jobs.wait(arena, "agent-a", 1, 5000, &abort, null)).?;
+        try testing.expectEqual(tools.Jobs.Status.completed, resumed.report.status.?);
+        try testing.expectEqualStrings(final, resumed.report.text);
+        jobs.shutdown();
+        try testing.expectEqual(count * 2, gate.ends.load(.monotonic));
     }
 }
 
