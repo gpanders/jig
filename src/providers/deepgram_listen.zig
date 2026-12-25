@@ -57,14 +57,17 @@ fn appendParameter(
     };
 }
 
-/// Parses the transcript of the first channel into `arena`.
+/// Parses the transcript of the first channel into `arena`. Accepts Deepgram's
+/// response and the same response in the `result` field of Cloudflare's API.
 pub fn parseResponse(arena: Allocator, raw: []const u8) ParseError![]const u8 {
-    const Response = struct {
-        results: struct {
-            channels: []const struct {
-                alternatives: []const struct { transcript: []const u8 },
-            },
+    const Results = struct {
+        channels: []const struct {
+            alternatives: []const struct { transcript: []const u8 },
         },
+    };
+    const Response = struct {
+        results: ?Results = null,
+        result: ?struct { results: Results } = null,
     };
     const parsed = std.json.parseFromSliceLeaky(Response, arena, raw, .{
         .ignore_unknown_fields = true,
@@ -72,7 +75,9 @@ pub fn parseResponse(arena: Allocator, raw: []const u8) ParseError![]const u8 {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidResponse,
     };
-    const channels = parsed.results.channels;
+    const results = parsed.results orelse
+        if (parsed.result) |result| result.results else return error.InvalidResponse;
+    const channels = results.channels;
     if (channels.len == 0 or channels[0].alternatives.len == 0) return error.InvalidResponse;
     return arena.dupe(u8, channels[0].alternatives[0].transcript);
 }
@@ -123,6 +128,9 @@ test "parseResponse returns the first channel's transcript" {
     try testing.expectEqualStrings("hello there", try parseResponse(arena,
         \\{"metadata":{"request_id":"r"},"results":{"channels":[{"alternatives":
         \\[{"transcript":"hello there","confidence":0.9,"words":[]}]}]}}
+    ));
+    try testing.expectEqualStrings("wrapped", try parseResponse(arena,
+        \\{"result":{"results":{"channels":[{"alternatives":[{"transcript":"wrapped"}]}]}},"success":true}
     ));
     try testing.expectEqualStrings("", try parseResponse(arena,
         \\{"results":{"channels":[{"alternatives":[{"transcript":""}]}]}}

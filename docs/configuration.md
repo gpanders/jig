@@ -91,7 +91,7 @@ Only `url` is required. Define `models`, `catalog`, or both to expose models.
 | Field | Description |
 | --- | --- |
 | `url` | HTTP, HTTPS, WS, or WSS endpoint URL. |
-| `shape` | Request API: `chat_completions` (default), `anthropic_messages`, `openai_responses`, `gemini` (the `streamGenerateContent?alt=sse` endpoint), `openai_transcriptions` (the multipart audio transcriptions endpoint), or `deepgram_listen` (Deepgram's recorded audio endpoint). |
+| `shape` | Request API: `chat_completions` (default), `anthropic_messages`, `openai_responses`, `gemini` (the `streamGenerateContent?alt=sse` endpoint), `openai_transcriptions` (the multipart audio transcriptions endpoint), or `deepgram_listen` (Deepgram's recorded audio endpoint, or a Deepgram transcription model on Workers AI). |
 | `headers` | Table of HTTP header names and string values. |
 | `credential_header` | `{ name = "...", scheme = "..." }`. Omit `scheme` to send the credential without a prefix. |
 | `session_header` | Header name that carries the session ID. |
@@ -214,7 +214,7 @@ jig.models.transcription = "openai/gpt-4o-transcribe" -- pin a specific model
 jig.models.transcription = false -- reject voice prompts
 ```
 
-When `jig.models.transcription` is `nil`, Jig uses `gpt-4o-transcribe` if it is available, and otherwise the first available transcription model. The built-in transcription models are `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, and `whisper-1` of `openai`, and `nova-3` of `deepgram`. A model is available when its provider has a credential. When `jig.models.transcription` is `false`, the core rejects prompts that have audio.
+When `jig.models.transcription` is `nil`, Jig uses `gpt-4o-transcribe` if it is available, and otherwise the first available transcription model. The built-in transcription models are `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, and `whisper-1` of `openai`, and `nova-3` of `workers-ai` and `deepgram`. A model is available when its provider has a credential. When `jig.models.transcription` is `false`, the core rejects prompts that have audio.
 
 The `set_transcription_model` action ("Switch transcription model") selects another available transcription model for the session. The session file records the selection, which replaces `jig.models.transcription` when the session is resumed, unless that is `false`. If the selected model becomes unavailable, Jig rejects prompts that have audio until you select another model.
 

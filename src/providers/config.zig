@@ -88,16 +88,22 @@ pub const Catalog = struct {
 };
 
 /// The providers and models that jig has without an `init.lua`.
+/// The AI Gateway provider also has the chat models of Workers AI. The gateway
+/// rejects raw audio, so it has none of the transcription models.
 pub const builtin_providers: []const ProviderEntry = blk: {
     const listed: []const ProviderEntry = @import("providers.zon");
     var all = listed[0..listed.len].*;
-    // The gateway serves every Workers AI model too.
     const workers_ai = for (listed) |entry| {
         if (std.mem.eql(u8, entry.name, "workers-ai")) break entry;
     } else unreachable;
+    var chat: []const Model = &.{};
+    for (workers_ai.models) |model| {
+        const shape = model.shape orelse workers_ai.shape;
+        if (shape.kind() == .chat) chat = chat ++ .{model};
+    }
     for (&all) |*entry| {
         if (std.mem.eql(u8, entry.name, "cloudflare-ai-gateway")) {
-            entry.models = workers_ai.models ++ entry.models;
+            entry.models = chat ++ entry.models;
         }
     }
     const built = all;
@@ -819,6 +825,20 @@ test "built-in config provides Workers AI models" {
     try testing.expectEqualStrings("x-session-affinity", provider.session_header.?);
     try testing.expectEqualStrings("authorization", provider.credential_header.?.name);
     try testing.expectEqualStrings("Bearer", provider.credential_header.?.scheme.?);
+}
+
+test "Workers AI provides Deepgram Nova-3 for transcription and AI Gateway does not" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&builtin_env);
+    defer fixture.deinit();
+    const built = try fixture.build(.{ .credentials = &builtin_credentials });
+    const nova = built.models[models.indexOf(built.models, "workers-ai/nova-3").?];
+    try testing.expectEqual(models.Shape.deepgram_listen, nova.shape);
+    try testing.expectEqualStrings(
+        "https://api.cloudflare.com/client/v4/accounts/acct/ai/run/@cf/deepgram/nova-3?smart_format=true",
+        nova.url,
+    );
+    try testing.expectEqual(null, models.indexOf(built.models, "cloudflare-ai-gateway/nova-3"));
 }
 
 test "built-in AI Gateway provider expands id and routes Anthropic and OpenAI models" {

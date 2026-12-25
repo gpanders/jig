@@ -89,6 +89,12 @@
                 .images = true,
             },
             .{
+                .name = "nova-3",
+                .id = "@cf/deepgram/nova-3",
+                .url = "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/deepgram/nova-3?smart_format=true",
+                .shape = .deepgram_listen,
+            },
+            .{
                 .name = "eurollm-9b-it",
                 .id = "@cf/utter-project/eurollm-9b-it",
                 .context_window = 32_000,
