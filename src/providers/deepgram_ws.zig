@@ -15,6 +15,7 @@ pub const credential_header = models.defaultCredentialHeader(.deepgram_ws);
 pub const ParsedEvent = union(enum) {
     interim: []const u8,
     final: []const u8,
+    turn_interim: []const u8,
     turn_end: []const u8,
     connected,
     metadata,
@@ -153,13 +154,16 @@ pub fn parseEvent(arena: Allocator, payload: []const u8) Allocator.Error!ParsedE
         if (std.mem.eql(u8, turn_event, "EndOfTurn")) {
             return .{ .turn_end = if (transcript.len > 0) try arena.dupe(u8, transcript) else "" };
         }
-        if (transcript.len == 0) return .ignore;
         if (std.mem.eql(u8, turn_event, "StartOfTurn") or
-            std.mem.eql(u8, turn_event, "Update") or
-            std.mem.eql(u8, turn_event, "EagerEndOfTurn") or
             std.mem.eql(u8, turn_event, "TurnResumed"))
         {
-            return .{ .interim = try arena.dupe(u8, transcript) };
+            return .{ .turn_interim = if (transcript.len > 0) try arena.dupe(u8, transcript) else "" };
+        }
+        if (transcript.len == 0) return .ignore;
+        if (std.mem.eql(u8, turn_event, "Update") or
+            std.mem.eql(u8, turn_event, "EagerEndOfTurn"))
+        {
+            return .{ .turn_interim = try arena.dupe(u8, transcript) };
         }
         return .ignore;
     }
@@ -259,7 +263,10 @@ pub const DeepgramStream = struct {
     watcher: std.Io.Future(void),
     err_state: Locked(ErrorSlot) = .init(.{}),
     is_flux: std.atomic.Value(bool) = .init(false),
+    flux_in_turn: std.atomic.Value(bool) = .init(false),
+    saw_turn_end: std.atomic.Value(bool) = .init(false),
     finished: std.atomic.Value(bool) = .init(false),
+    complete_on_close: std.atomic.Value(bool) = .init(false),
     pending_done: bool = false,
 
     const ErrorSlot = struct {
@@ -334,6 +341,13 @@ pub const DeepgramStream = struct {
         if (self.abort.isSet()) return error.Aborted;
         self.finished.store(true, .release);
         if (self.is_flux.load(.acquire)) {
+            if (self.saw_turn_end.load(.acquire) and !self.flux_in_turn.load(.acquire)) {
+                // ziglint-ignore: Z026 -- best-effort close when no Flux turn is active
+                self.conn.writeText("{\"type\":\"CloseStream\"}") catch {};
+                self.complete_on_close.store(true, .release);
+                self.conn.shutdown();
+                return;
+            }
             self.conn.writeText("{\"type\":\"ForceEndTurn\"}") catch |err| {
                 if (self.abort.isSet()) return error.Aborted;
                 self.recordError(@errorName(err));
@@ -349,10 +363,11 @@ pub const DeepgramStream = struct {
 
     fn nextEvent(ctx: *anyopaque, arena: Allocator) provider.StreamError!provider.TranscriptEvent {
         const self: *DeepgramStream = @ptrCast(@alignCast(ctx));
-        if (self.pending_done) return .done;
+        if (self.pending_done or self.complete_on_close.load(.acquire)) return .done;
         while (true) {
             if (self.abort.isSet()) return error.Aborted;
             var msg = self.conn.readMessage() catch |err| {
+                if (self.complete_on_close.load(.acquire)) return .done;
                 if (self.abort.isSet()) return error.Aborted;
                 self.recordError(@errorName(err));
                 return error.Http;
@@ -364,8 +379,16 @@ pub const DeepgramStream = struct {
                     switch (try parseEvent(arena, payload)) {
                         .interim => |text| return .{ .interim = text },
                         .final => |text| return .{ .final = text },
+                        .turn_interim => |text| {
+                            self.is_flux.store(true, .release);
+                            self.flux_in_turn.store(true, .release);
+                            if (text.len > 0) return .{ .interim = text };
+                            continue;
+                        },
                         .turn_end => |text| {
                             self.is_flux.store(true, .release);
+                            self.flux_in_turn.store(false, .release);
+                            self.saw_turn_end.store(true, .release);
                             if (self.finished.load(.acquire)) {
                                 if (text.len > 0) {
                                     self.pending_done = true;
@@ -480,7 +503,7 @@ test "parseEvent handles Flux TurnInfo, Nova-3 Results, ignored frames, and erro
         arena,
         "{\"type\":\"TurnInfo\",\"event\":\"Update\",\"transcript\":\"hello wor\"}",
     );
-    try testing.expectEqualStrings("hello wor", flux_update.interim);
+    try testing.expectEqualStrings("hello wor", flux_update.turn_interim);
 
     const flux_final = try parseEvent(
         arena,
@@ -615,6 +638,66 @@ test "DeepgramStream streams binary audio, receives interim/final events, and un
     try stream.finish();
     const ev2 = try stream.nextEvent(arena);
     try testing.expectEqualStrings("hello", ev2.final);
+    try testing.expect((try stream.nextEvent(arena)) == .done);
+    try srv_task.await(io);
+}
+
+test "DeepgramStream finishes immediately after a Flux EndOfTurn with no active turn" {
+    const io = testing.io;
+    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(l: *std.Io.net.Server, s_io: std.Io) !void {
+            var stream = try l.accept(s_io);
+            defer stream.close(s_io);
+            var r_buf: [4096]u8 = undefined;
+            var w_buf: [4096]u8 = undefined;
+            var sr = stream.reader(s_io, &r_buf);
+            var sw = stream.writer(s_io, &w_buf);
+            var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
+            var req = try http_srv.receiveHead();
+            var conn = try ws.Conn.accept(testing.allocator, s_io, stream, &req, 1024 * 1024);
+            defer conn.deinit();
+
+            var pcm_msg = try conn.readMessage();
+            defer pcm_msg.deinit(testing.allocator);
+            try conn.writeText("{\"type\":\"Connected\"}");
+            try conn.writeText("{\"type\":\"TurnInfo\",\"event\":\"StartOfTurn\",\"transcript\":\"hi\"}");
+            try conn.writeText("{\"type\":\"TurnInfo\",\"event\":\"EndOfTurn\",\"transcript\":\"hi there\"}");
+            try conn.writeText("{\"type\":\"TurnInfo\",\"event\":\"Update\",\"transcript\":\"\"}");
+
+            var close_cmd = try conn.readMessage();
+            defer close_cmd.deinit(testing.allocator);
+            try testing.expectEqualStrings("{\"type\":\"CloseStream\"}", close_cmd.text);
+        }
+    };
+
+    var srv_task = try io.concurrent(Server.run, .{ &listener, io });
+    defer srv_task.cancel(io) catch {};
+
+    var client: http.Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "ws://127.0.0.1:{d}/v2/listen", .{port});
+    const conn = try ws.Conn.connect(testing.allocator, &client, try .parse(url), .{}, null);
+
+    var abort: Latch = .{};
+    const dg = try DeepgramStream.create(testing.allocator, io, conn, &abort);
+    const stream = dg.asStream();
+    defer stream.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try stream.sendAudio("\x01\x00\x02\x00");
+    try testing.expectEqualStrings("hi", (try stream.nextEvent(arena)).interim);
+    try testing.expectEqualStrings("hi there", (try stream.nextEvent(arena)).final);
+
+    try stream.finish();
     try testing.expect((try stream.nextEvent(arena)) == .done);
     try srv_task.await(io);
 }
