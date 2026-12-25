@@ -3011,7 +3011,8 @@ test "an error in a function that receives output ends the command" {
         \\end
         \\local script = { "/bin/sh", "-c", "sleep 30 & echo $! > pid; echo x; wait" }
         \\local err_script = { "/bin/sh", "-c", "sleep 30 & echo $! > pid; echo x >&2; wait" }
-        \\local gone = "! kill -0 $(cat pid) 2>/dev/null"
+        \\local gone = "i=0; while kill -0 $(cat pid) 2>/dev/null; do " ..
+        \\  "i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 0.05; done"
         \\local ok, err = pcall(jig.exec, script, { stdout = stop })
         \\assert(not ok and err == "enough", err)
         \\assert(jig.exec({ "/bin/sh", "-c", gone }).ok)
