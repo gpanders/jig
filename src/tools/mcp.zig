@@ -4580,11 +4580,22 @@ pub const TestEvents = struct {
     fake: FakeServer,
     servers: *Servers,
 
-    pub fn init(self: *TestEvents, io: Io) !void {
+    pub const Options = struct {
+        /// The first stream sends no event.
+        quiet: bool = false,
+        /// A stream that resumes from a cursor sends an event.
+        finish_on_resume: bool = false,
+    };
+
+    pub fn init(self: *TestEvents, io: Io, options: Options) !void {
         try self.fake.start(io);
         errdefer self.fake.deinit();
         self.fake.versions = .stateless;
-        self.fake.events = described_event;
+        self.fake.finish_on_resume = options.finish_on_resume;
+        self.fake.events = if (options.quiet)
+            "[{\"name\":\"work.quiet\",\"delivery\":[\"push\"]}]"
+        else
+            described_event;
         self.servers = try connected(io, &self.fake, null, .{});
     }
 
@@ -4596,7 +4607,8 @@ pub const TestEvents = struct {
 
     pub fn watch(self: *TestEvents) !Tool {
         const lookup = self.servers.dynamic().lookup orelse return error.MissingLookup;
-        const event = lookup(self.servers, "work__watch_work_done", .exact) orelse return error.MissingEvent;
+        const event = lookup(self.servers, "work__watch_work_done", .exact) orelse
+            lookup(self.servers, "work__watch_work_quiet", .exact) orelse return error.MissingEvent;
         var tool = event.*;
         tool.name = "watch";
         return tool;
@@ -4619,6 +4631,7 @@ const FakeServer = struct {
     repeat_cursor: bool = false,
     streams: std.atomic.Value(u32) = .init(0),
     resumed_streams: std.atomic.Value(u32) = .init(0),
+    finish_on_resume: bool = false,
     rotate_session: bool = false,
     live_session: u32 = 1,
     /// Guarded by `lock`. Answer 404 to a request with any other session.
@@ -5125,7 +5138,7 @@ const FakeServer = struct {
                 "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/error\"," ++
                 "\"params\":{\"error\":{\"code\":-32603,\"message\":\"busy\"}}}\n\n",
         );
-        if (!quiet) try body.writer.print(
+        if (!quiet or (!first and self.finish_on_resume)) try body.writer.print(
             "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/event\",\"params\":{s}}}\n\n",
             .{try eventOf(arena, headers, given, if (first) 1 else 2)},
         );

@@ -3579,41 +3579,55 @@ test "a wrapped MCP event remains in the outer job across coordinated restart" {
         }
     };
     const io = testing.io;
-    var events: mcp.TestEvents = undefined;
-    try events.init(io);
-    defer events.deinit();
-    var gate: DeliveryGate = .{};
-    var host: extension.TestHost = undefined;
-    try host.init(io, .{});
-    defer host.deinit();
-    try host.builder.register(try events.watch());
-    try host.builder.register(.{
-        .name = "barrier",
-        .parameters_json = "{}",
-        .description = "Waits for release.",
-        .ctx = &gate,
-        .execute = DeliveryGate.execute,
-    });
-    try host.loadClean(
-        \\jig.tool { name = "wrapped", step = function(ctx, args, state)
-        \\  if state == nil then return nil, nil, {phase = "waiting"} end
-        \\  local r, e, next = ctx.tools.watch.step({q = args.q}, state.inner)
-        \\  if e then return nil, e end
-        \\  if next then
-        \\    ctx.tools.barrier.execute({})
-        \\    return nil, nil, {phase = "ready", inner = next}
-        \\  end
-        \\  assert(state.phase == "ready" and r.data.q == args.q)
-        \\  return "delivered " .. r.eventId
-        \\end }
-    );
-    const registry = host.builder.registry();
-    try core_module.checkWrappedRestart(
-        host.dir.arena(),
-        io,
-        &registry,
-        &gate.entered,
-        &gate.release,
-    );
-    try testing.expectEqual(1, events.fake.streams.load(.acquire));
+    for (std.meta.tags(core_module.WrappedScenario)) |scenario| {
+        var events: mcp.TestEvents = undefined;
+        try events.init(io, .{ .quiet = scenario != .event, .finish_on_resume = scenario == .cursor });
+        defer events.deinit();
+        var gate: DeliveryGate = .{};
+        var host: extension.TestHost = undefined;
+        try host.init(io, .{});
+        defer host.deinit();
+        try host.builder.register(try events.watch());
+        try host.builder.register(.{
+            .name = "barrier",
+            .parameters_json = "{}",
+            .description = "Waits for release.",
+            .ctx = &gate,
+            .execute = DeliveryGate.execute,
+        });
+        try host.loadClean(
+            \\local starts, finishes = 0, 0
+            \\jig.tool { name = "totals", step = function() return starts .. "/" .. finishes end }
+            \\jig.tool { name = "wrapped", step = function(ctx, args, state)
+            \\  assert(args.q == "cats")
+            \\  if state == nil then
+            \\    starts = starts + 1
+            \\    return {id = 17}, nil, {phase = "waiting"}
+            \\  end
+            \\  local r, e, next = ctx.tools.watch.step({q = args.q}, state.inner)
+            \\  if e then return nil, e end
+            \\  if next then
+            \\    if next.result then ctx.tools.barrier.execute({}) end
+            \\    return nil, nil, {phase = "ready", inner = next}
+            \\  end
+            \\  assert(state.phase == "ready" and r.data.q == args.q)
+            \\  finishes = finishes + 1
+            \\  return "delivered " .. r.eventId
+            \\end }
+        );
+        const registry = host.builder.registry();
+        try core_module.checkWrappedRestart(
+            host.dir.arena(),
+            io,
+            &registry,
+            &gate.entered,
+            &gate.release,
+            scenario,
+        );
+        const resumed = scenario == .cursor or scenario == .immediate;
+        try testing.expectEqual(@as(u32, if (resumed) 2 else 1), events.fake.streams.load(.acquire));
+        try testing.expectEqual(@as(u32, @intFromBool(resumed)), events.fake.resumed_streams.load(.acquire));
+        const completed = scenario == .cursor or scenario == .event;
+        try testing.expectEqualStrings(if (completed) "1/1" else "1/0", host.call("totals", "{}").text);
+    }
 }
