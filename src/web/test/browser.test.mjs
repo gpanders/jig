@@ -1924,6 +1924,45 @@ test("on a phone the session list is a full screen, and back returns to it from 
   });
 });
 
+test("the session list marks idle sessions with jobs, and a phone lists loaded sessions first", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "$ sleep 31")`);
+  const background = `document.querySelector('.tool .actions button[aria-label="Run in background"]')`;
+  await until(background);
+  await evaluate(`${background}.click()`);
+  const busy = await evaluate(`location.hash.slice(1)`);
+  const side = (id) => `document.querySelector('aside .session[data-session=${JSON.stringify(id)}]')`;
+  await until(`${side(busy)}?.querySelector(".live.jobs .mark.background") && ${side(busy)}.textContent.includes("1 job running")`);
+  await evaluate(`document.querySelector('header button[aria-label="New tab"]').click()`);
+  await until(`document.querySelectorAll('[role="tablist"] .tab')[0]?.querySelector(".tab-dot.jobs .mark.background")`);
+  await evaluate(`document.querySelectorAll('[role="tablist"] .tab .close')[1].click()`);
+  await until(`!document.querySelector('[role="tablist"] .tab') && paneText(0).includes("sleep 31")`);
+
+  await evaluate(`location.hash = "new"`);
+  await until(`!paneText(0).includes("sleep 31")`);
+  await evaluate(`send(0, "unloaded session")`);
+  await until(`paneText(0).includes("unloaded session") && location.hash.length > 1`);
+  const unloaded = await evaluate(`location.hash.slice(1)`);
+  const unload = `${side(unloaded)}?.closest(".session-row").querySelector(".unload-session")`;
+  await until(unload);
+  await evaluate(`${unload}.click()`);
+  await until(`${side(unloaded)}?.closest(".session-row").classList.contains("unloaded")`);
+
+  await onPhone(async () => {
+    await load();
+    await evaluate(`document.querySelector('header button[aria-label="Back to sessions"]').click()`);
+    const row = (id) => `document.querySelector('.home [data-session=${JSON.stringify(id)}]')`;
+    await until(`${row(busy)}?.querySelector(".dot .mark.background")`);
+    await evaluate(`document.querySelectorAll(".home section .more").forEach((more) => more.click())`);
+    await until(row(unloaded));
+    assert.equal(await evaluate(`${row(busy)}.querySelector(".detail").textContent`), "1 job running");
+    assert.ok(await evaluate(`${row(busy)}.closest("section").querySelector(".project")`), "the session stays in its project");
+    assert.equal(await evaluate(`${row(busy)}.classList.contains("unloaded")`), false);
+    assert.equal(await evaluate(`${row(unloaded)}.classList.contains("unloaded")`), true);
+    assert.ok(await evaluate(`${row(busy)}.compareDocumentPosition(${row(unloaded)}) & Node.DOCUMENT_POSITION_FOLLOWING`));
+  });
+});
+
 test("on a phone a child agent is a screen after its session", { skip }, async () => {
   await onPhone(async () => {
     await load();

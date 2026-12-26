@@ -8,10 +8,16 @@ const entry = (id: string, mtime_ms: number, project = "/jig") => ({ id, mtime_m
 
 function shown(
   entries: SessionEntry[],
-  { states = {}, pinned = [], pinnedProjects = [] }: { states?: Record<string, ProgramState>; pinned?: string[]; pinnedProjects?: string[] } = {},
+  { states = {}, loaded = [], pinned = [], pinnedProjects = [] }: {
+    states?: Record<string, ProgramState>;
+    loaded?: string[];
+    pinned?: string[];
+    pinnedProjects?: string[];
+  } = {},
 ) {
   return homeSections(entries, {
     stateOf: (item) => states[item.id] ?? "idle",
+    isLoaded: (item) => loaded.includes(item.id),
     projectOf: (item) => item.cwd,
     pinned: new Set(pinned),
     pinnedProjects: new Set(pinnedProjects),
@@ -45,4 +51,13 @@ test("a working session counts as its project's latest change", () => {
 
 test("pinned projects come before other projects", () => {
   assert.deepEqual(shown([entry("a", 1), entry("b", 2, "/cf")], { pinnedProjects: ["/jig"] }), [["/jig", ["a"]], ["/cf", ["b"]]]);
+});
+
+test("loaded sessions come first in their section, and projects keep their order", () => {
+  const entries = [entry("a", 1), entry("b", 2), entry("c", 3), entry("d", 9, "/cf"), entry("e", 4), entry("f", 5)];
+  assert.deepEqual(shown(entries, { states: { a: "jobs" }, loaded: ["a", "b", "e"], pinned: ["e", "f"] }), [
+    ["Pinned", ["e", "f"]],
+    ["/cf", ["d"]],
+    ["/jig", ["b", "a", "c"]],
+  ]);
 });

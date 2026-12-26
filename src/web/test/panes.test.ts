@@ -471,6 +471,7 @@ test("sessionProject groups by configured session var and falls back to cwd", ()
     locked: false,
     live: null,
     activity: null,
+    jobs: 0,
     older_core: false,
   };
 
@@ -568,13 +569,14 @@ test("groupProgramState and reconcileStatusUnread track unread replies without s
     locked: live != null,
     live,
     activity: null,
+    jobs: 0,
     older_core: false,
   });
 
   // Idle loaded sessions do not produce a collapsed project dot; unread replies do.
   const entries = [mk("s1", "idle"), mk("s2", null)];
-  assert.equal(groupProgramState(entries, { s1: { state: "idle", activity: null } }, {}, new Set()), null);
-  assert.equal(groupProgramState(entries, { s1: { state: "idle", activity: null } }, {}, new Set(["s1"])), "done");
+  assert.equal(groupProgramState(entries, { s1: { state: "idle", activity: null, jobs: 0 } }, {}, new Set()), null);
+  assert.equal(groupProgramState(entries, { s1: { state: "idle", activity: null, jobs: 0 } }, {}, new Set(["s1"])), "done");
   assert.equal(
     groupProgramState(entries, { s1: { state: "working", activity: "Thinking" } }, {}, new Set(["s2"])),
     "working",
@@ -593,14 +595,14 @@ test("groupProgramState and reconcileStatusUnread track unread replies without s
   const unread = new Set<string>();
   reconcileStatusUnread(
     { s1: { state: "working", activity: "Run" }, s2: { state: "working", activity: "Run" } },
-    { s1: { state: "idle", activity: null }, s2: { state: "idle", activity: null } },
+    { s1: { state: "idle", activity: null, jobs: 0 }, s2: { state: "idle", activity: null, jobs: 0 } },
     unread,
     (id) => id === "s1",
   );
   assert.deepEqual([...unread], ["s2"]);
 
   reconcileStatusUnread(
-    { s2: { state: "idle", activity: null } },
+    { s2: { state: "idle", activity: null, jobs: 0 } },
     { s2: { state: "working", activity: "Again" } },
     unread,
     () => false,
@@ -612,7 +614,7 @@ test("a run that finishes in view stays read when its status arrives later", (t)
   Object.assign(globalThis, { document: { hidden: false } });
   t.after(() => Reflect.deleteProperty(globalThis, "document"));
   const working = { s9: { state: "working" as const, activity: "Run" } };
-  const idle = { s9: { state: "idle" as const, activity: null } };
+  const idle = { s9: { state: "idle" as const, activity: null, jobs: 0 } };
 
   applyStatus(working);
   markSeen("s9");

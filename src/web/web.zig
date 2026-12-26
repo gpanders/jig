@@ -2512,7 +2512,7 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
     defer live_core.cancel(io);
     var status = try readSseEventData(arena, &sse_r.interface, "status");
     if (std.mem.eql(u8, status, "{}")) status = try readSseEventData(arena, &sse_r.interface, "status");
-    try testing.expectEqualStrings("{\"s1\":{\"state\":\"working\",\"activity\":\"Testing\"}}", status);
+    try testing.expectEqualStrings("{\"s1\":{\"state\":\"working\",\"activity\":\"Testing\",\"jobs\":2}}", status);
 
     const rel = try rawHttp(arena, io, port, "POST", "/reload?token=tok123", host, "");
     try testing.expectEqual(@as(u16, 204), rel.status);
@@ -2894,7 +2894,8 @@ fn serveStatus(io: Io, server: *Io.net.Server) void {
         var writer = stream.writer(io, &out);
         _ = reader.interface.takeDelimiterInclusive('\n') catch continue;
         writer.interface.writeAll(
-            "{\"id\":0,\"result\":{\"session\":{\"id\":\"s1\",\"state\":\"running\",\"activity\":\"Testing\"}}}\n",
+            "{\"id\":0,\"result\":{\"session\":{\"id\":\"s1\",\"state\":\"running\"," ++
+                "\"activity\":\"Testing\",\"jobs\":2}}}\n",
         ) catch continue;
         writer.interface.flush() catch continue;
     }

@@ -3,9 +3,10 @@
   import Icon from "../Icon.svelte";
   import { rootId } from "../ids.ts";
   import { listen } from "../listen.ts";
-  import { agentState, liveOf, programStatusOf, programTitles, stateLabel, type ProgramState } from "../live.ts";
+  import { liveOf, programStatusOf, programTitles, type ProgramState } from "../live.ts";
   import type { SessionEntry } from "$proxy";
   import { app } from "../state.svelte.ts";
+  import StatusMark from "../StatusMark.svelte";
   import { MAX_FINISHED_AGENTS, partitionAgents, visibleFinishedAgents, type AgentRow } from "./agents.ts";
   import { SessionSearch } from "./search.svelte.ts";
   import {
@@ -157,7 +158,7 @@
     for (const entry of group.entries) {
       if (shown.includes(entry)) continue;
       const state = entryProgramStatus(entry, sidebar.live, sidebar.liveOverrides, sidebar.unread).state;
-      if (state === "blocked" || state === "done") shown.push(entry);
+      if (state === "blocked" || state === "done" || state === "jobs") shown.push(entry);
     }
     return { shown, hidden: group.entries.length - shown.length };
   }
@@ -240,12 +241,14 @@
   });
 </script>
 
+{#snippet dot(state: ProgramState)}
+  <span class="live {state}" title={titles[state]}>{#if state === "jobs"}<StatusMark state="background" />{/if}</span>
+{/snippet}
+
 {#snippet agentButton(row: AgentRow, info: SessionAgentInfo)}
   {@const key = rootId(row.agent.id)}
-  {@const run = info.runOf(row.agent.id)}
-  {@const live = liveOf(run)}
+  {@const live = liveOf(info.runOf(row.agent.id), info.busyAgents.get(key))}
   {@const program = programStatusOf(live, sidebar.unread.has(key))}
-  {@const hasJobs = info.busyAgents.has(key)}
   <button
     type="button"
     class="session agent"
@@ -268,15 +271,11 @@
       }
     }}
   >
-    <span
-      class="live {program.state}"
-      class:jobs={program.state === "idle" && hasJobs}
-      title={program.state === "done" ? titles.done : stateLabel(agentState(run, hasJobs))}
-    ></span>
+    {@render dot(program.state)}
     <span class="text">
       <span class="name">{row.agent.title || row.agent.name}</span>
-      {#if live.activity}
-        <span class="activity" class:error={live.state === "error"} class:blocked={live.state === "blocked"}>{live.activity}</span>
+      {#if program.activity}
+        <span class="activity" class:error={program.state === "error"} class:blocked={program.state === "blocked"}>{program.activity}</span>
       {/if}
     </span>
   </button>
@@ -368,7 +367,7 @@
           >
             <span class="twisty"><Icon name={!collapsed ? "chevron-down" : "chevron-right"} class="chevron" /></span>
             {#if collapsed && group.programState}
-              <span class="live {group.programState}" title={titles[group.programState]}></span>
+              {@render dot(group.programState)}
             {/if}
             <span class="project-name">{group.label}</span>
             {#if collapsed}
@@ -412,7 +411,7 @@
             {@const info = sidebar.sessionAgents[entry.id]}
             {@const hasChildren = Boolean(info && info.agents.some((agent) => agent.parent && (!agent.hidden || (current && agent.id === sidebar.viewing))))}
             {@const agentsOpen = hasChildren && !sidebar.agentsClosed.has(entry.id)}
-            {@const shownStatus = agentsOpen && info ? liveOf(info.runOf(entry.id)) : status}
+            {@const shownStatus = agentsOpen && info ? liveOf(info.runOf(entry.id), info.busyAgents.get(entry.id)) : status}
             {@const program = programStatusOf(shownStatus, sidebar.unread.has(entry.id))}
             {@const agentGroups = agentsOpen && info
               ? partitionAgents(info.agents, entry.id, current ? sidebar.viewing : null, info.busyAgents, info.runOf, sidebar.unread)
@@ -457,16 +456,13 @@
                     }
                   }}
                 >
-                  <span
-                    class="live {program.state === 'idle' ? 'none' : program.state}"
-                    title={program.state === "idle" ? undefined : titles[program.state]}
-                  ></span>
+                  {#if program.state === "idle"}<span class="live none"></span>{:else}{@render dot(program.state)}{/if}
                   <span class="text">
                     <span class="name" class:untitled={!entry.title && !entry.preview}
                       >{entry.title || entry.preview || "Untitled"}</span
                     >
-                    {#if shownStatus?.activity}
-                      <span class="activity" class:error={shownStatus.state === "error"} class:blocked={shownStatus.state === "blocked"}>{shownStatus.activity}</span>
+                    {#if program.activity}
+                      <span class="activity" class:error={program.state === "error"} class:blocked={program.state === "blocked"}>{program.activity}</span>
                     {/if}
                     {#if snippet}
                       <span class="snippet" title={snippet}>{snippet}</span>
@@ -775,6 +771,7 @@
   .live { width: 7px; height: 7px; border-radius: 50%; background: var(--added); flex-shrink: 0; }
   .live.none { background: transparent; }
   .live.done { background: var(--added); }
+  .live.jobs { display: grid; place-content: center; background: none; color: var(--muted); font-size: 14px; }
   .live.working { background: var(--accent); }
   .live.blocked {
     background: var(--warning-dot, var(--warning));
@@ -796,7 +793,7 @@
   .twisty { display: inline-flex; align-items: center; justify-content: center; width: 14px; flex-shrink: 0; color: var(--muted); }
   .session.agent { color: var(--muted); }
   .session.agent.current { color: var(--fg); }
-  .session.agent .live:not(.working, .blocked, .error, .done, .jobs) { background: var(--faint); }
+  .session.agent .live.idle { background: var(--faint); }
   .finished-toggle {
     display: flex; align-items: center; gap: 4px; width: 100%; text-align: left;
     border: 0; border-radius: 6px; padding: 4px 8px 4px 20px; color: var(--muted); font-size: var(--tiny);

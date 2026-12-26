@@ -821,6 +821,7 @@ pub const SessionJson = struct {
     locked: bool,
     live: ?Live.State,
     activity: ?[]const u8,
+    jobs: u32,
     older_core: bool,
 };
 
@@ -878,6 +879,7 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
             .locked = false,
             .live = st.state,
             .activity = activity,
+            .jobs = st.jobs,
             .older_core = false,
         });
         if (info.preview.len > 0 and info.cwd.len > 0) {
@@ -922,6 +924,7 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
                     .locked = summary.locked,
                     .live = null,
                     .activity = null,
+                    .jobs = 0,
                     .older_core = false,
                 });
             }
@@ -954,6 +957,8 @@ fn sessionNewer(_: void, a: SessionJson, b: SessionJson) bool {
 pub const Live = struct {
     state: State,
     activity: ?[]const u8,
+    /// Number of running background jobs.
+    jobs: u32,
 
     pub const State = enum { working, idle, blocked, @"error" };
 };
@@ -961,10 +966,10 @@ pub const Live = struct {
 fn liveOf(info: protocol.SessionInfo) Live {
     const text: ?[]const u8 = if (info.activity.len > 0) info.activity else null;
     return switch (info.state) {
-        .idle => .{ .state = .idle, .activity = null },
-        .running => .{ .state = .working, .activity = text },
-        .waiting => .{ .state = .blocked, .activity = text },
-        .failed => .{ .state = .@"error", .activity = text },
+        .idle => .{ .state = .idle, .activity = null, .jobs = info.jobs },
+        .running => .{ .state = .working, .activity = text, .jobs = info.jobs },
+        .waiting => .{ .state = .blocked, .activity = text, .jobs = info.jobs },
+        .failed => .{ .state = .@"error", .activity = text, .jobs = info.jobs },
     };
 }
 
@@ -1030,6 +1035,12 @@ test "web: a live session shows its activity while it runs or waits, and its err
     const waiting = liveOf(.{ .state = .waiting, .activity = "Waiting for review" });
     try testing.expectEqual(.blocked, waiting.state);
     try testing.expectEqualStrings("Waiting for review", waiting.activity.?);
+}
+
+test "web: a live session shows how many background jobs run" {
+    try testing.expectEqual(2, liveOf(.{ .state = .idle, .jobs = 2 }).jobs);
+    try testing.expectEqual(1, liveOf(.{ .state = .running, .jobs = 1 }).jobs);
+    try testing.expectEqual(0, liveOf(.{ .state = .idle }).jobs);
 }
 
 test "SpawnedCore.start cleans up across tripwire failure points" {

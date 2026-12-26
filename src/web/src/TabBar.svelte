@@ -5,6 +5,7 @@
   import { listen } from "./listen.ts";
   import { highestProgramState, liveOf, programStatusOf, programTitles, type ProgramState } from "./live.ts";
   import { sidebar } from "./sidebar/store.svelte.ts";
+  import StatusMark from "./StatusMark.svelte";
   import { workspace } from "./stream.ts";
 
   const DRAG_THRESHOLD = 5;
@@ -31,7 +32,7 @@
         return "blocked";
       }
       if (pane.feed?.running) return "working";
-      return programStatusOf(liveOf(run), Boolean(key && sidebar.unread.has(key))).state;
+      return programStatusOf(liveOf(run, pane.connection.runningJobs(key).length), Boolean(key && sidebar.unread.has(key))).state;
     });
     const state = highestProgramState(states);
     const title = state === "blocked" ? (blocked || programTitles.blocked) : programTitles[state];
@@ -209,7 +210,7 @@
           <span class="number">{index + 1}</span>
           <span class="label">{tab.label}</span>
           {#if tab.state !== "idle"}
-            <span class="tab-dot {tab.state}" title={tab.title}></span>
+            <span class="tab-dot {tab.state}" title={tab.title}>{#if tab.state === "jobs"}<StatusMark state="background" />{/if}</span>
           {/if}
         </button>
         <button class="close" title="Close tab" aria-label={`Close tab ${index + 1}`} onclick={() => workspace.closeTab(index)}>×</button>
@@ -264,6 +265,7 @@
   }
   .tab-dot.error { background: var(--error); }
   .tab-dot.done { background: var(--added); }
+  .tab-dot.jobs { display: grid; place-content: center; color: var(--muted); font-size: 14px; }
   .close { padding: 2px 6px; color: var(--muted); }
   .new-tab { padding: 3px; flex-shrink: 0; }
   .new-tab svg { width: 12px; height: 12px; }

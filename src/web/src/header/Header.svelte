@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { rootId } from "../ids.ts";
+  import { jobsRunning } from "../live.ts";
   import { hasBlockedSession, sidebar } from "../sidebar/store.svelte.ts";
   import { backToAgent } from "../screens.ts";
   import JobRows from "../footer/JobRows.svelte";
@@ -269,7 +270,7 @@
       {#if jobs.length > 0}
         <button class="subtitle jobs-line" aria-haspopup="dialog" aria-expanded={jobsOpen} onclick={() => (jobsOpen = true)}>
           <StatusMark state="background" />
-          <span>{jobs.length} {jobs.length === 1 ? "job" : "jobs"} running</span>
+          <span>{jobsRunning(jobs.length)}</span>
         </button>
       {:else}
         <span class="subtitle">{folder(cwd)}</span>

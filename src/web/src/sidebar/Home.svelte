@@ -3,8 +3,9 @@
   import type { SessionEntry } from "$proxy";
   import Icon from "../Icon.svelte";
   import { listen } from "../listen.ts";
-  import { programTitles } from "../live.ts";
+  import { programTitles, type ProgramState } from "../live.ts";
   import Sheet from "../Sheet.svelte";
+  import StatusMark from "../StatusMark.svelte";
   import { app } from "../state.svelte.ts";
   import Toast from "../Toast.svelte";
   import { homeSections, type HomeSection } from "./home.ts";
@@ -54,6 +55,7 @@
     (sidebar.showArchived || !sidebar.archived.has(entry.id)) && search.matches(entry, projectOf(entry), labelOf(entry))));
   const grouped = $derived(homeSections(found, {
     stateOf: (entry) => statusOf(entry).state,
+    isLoaded: (entry) => entryLive(entry) != null,
     projectOf,
     pinned: sidebar.pinnedSessions,
     pinnedProjects: sidebar.pinned,
@@ -78,7 +80,7 @@
     if (project == null || search.words.length > 0) return { shown: entries, collapsed: false, hidden: 0 };
     if (sidebar.collapsed.has(project)) return { shown: [], collapsed: true, hidden: 0 };
     if (sidebar.expanded.has(project)) return { shown: entries, collapsed: false, hidden: 0 };
-    const shown = entries.filter((entry, index) => index < MAX_PER_PROJECT || statusOf(entry).state === "done");
+    const shown = entries.filter((entry, index) => index < MAX_PER_PROJECT || ["done", "jobs"].includes(statusOf(entry).state));
     return { shown, collapsed: false, hidden: entries.length - shown.length };
   }
 
@@ -150,6 +152,10 @@
   }
 </script>
 
+{#snippet dot(state: ProgramState)}
+  <span class="dot" title={programTitles[state]}>{#if state === "jobs"}<StatusMark state="background" />{/if}</span>
+{/snippet}
+
 <div class="home">
   <header>
     <div class="bar">
@@ -187,7 +193,7 @@
               <Icon name={collapsed ? "chevron-right" : "chevron-down"} class="chevron" />
               <span class="project-name">{labels.get(project) ?? project}</span>
               {#if collapsed}
-                {#if state}<span class="{state} state"><span class="dot" title={programTitles[state]}></span></span>{/if}
+                {#if state}<span class="{state} state">{@render dot(state)}</span>{/if}
                 <span class="count">{section.entries.length}</span>
               {/if}
             </button>
@@ -240,6 +246,7 @@
             <button
               type="button"
               class="session {status.state}"
+              class:unloaded={!entryLive(entry)}
               class:dragging={drag?.id === entry.id}
               class:opening={opening === entry.id}
               data-session={entry.id}
@@ -247,7 +254,7 @@
               {@attach listen("pointerdown", (event) => swipe(event, entry.id))}
               onclick={() => tap(entry)}
             >
-              <span class="dot" title={programTitles[status.state]}></span>
+              {@render dot(status.state)}
               <span class="text">
                 <span class="name">{entry.title || entry.preview || "Untitled"}</span>
                 {#if status.activity || snippet || detail}
@@ -376,19 +383,22 @@
   .session.dragging { transition: none; }
   .session:active, .session.opening { background: var(--soft); }
   .session.blocked { background: color-mix(in srgb, var(--warning-dot) 12%, var(--bg)); }
-  .dot { display: block; width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+  .dot { display: grid; place-content: center; width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
   .blocked .dot { background: var(--warning-dot); }
   .working .dot { background: var(--accent); }
   .error .dot { background: var(--error); }
   .done .dot { background: var(--added); }
+  .jobs .dot { color: var(--muted); font-size: 14px; }
   .session, .session.error { color: var(--fg); }
   .text { flex: 1; min-width: 0; }
   .name, .detail { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .name { font-size: 1rem; font-weight: 600; }
+  .unloaded .name { color: var(--muted); font-weight: 500; }
   .detail { color: var(--muted); font-size: var(--small); }
   .blocked .detail { color: var(--warning); }
   .error .detail { color: var(--error); }
   .when { flex-shrink: 0; color: var(--muted); font-size: var(--smaller); }
+  .unloaded .when { color: var(--faint); }
   .empty { padding: 24px 16px; color: var(--muted); text-align: center; }
   .more { display: block; width: 100%; min-height: 48px; border: 0; color: var(--accent); }
   .foot { position: fixed; right: 0; bottom: 0; left: 0; z-index: 3; pointer-events: none; }

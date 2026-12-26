@@ -15,7 +15,7 @@ function isSelfActive(
   agent: Agent,
   run: AgentRun,
   viewing: string | null,
-  busyAgents: ReadonlySet<string>,
+  busyAgents: Pick<ReadonlySet<string>, "has">,
   unread: ReadonlySet<string>,
 ): boolean {
   const key = rootId(agent.id);
@@ -40,7 +40,7 @@ export function partitionAgents(
   agents: readonly Agent[],
   currentSession: string,
   viewing: string | null,
-  busyAgents: ReadonlySet<string>,
+  busyAgents: Pick<ReadonlySet<string>, "has">,
   runOf: (agent: string) => AgentRun,
   unread: ReadonlySet<string> = EMPTY_SET,
 ): { active: AgentRow[]; finished: AgentRow[] } {
@@ -106,7 +106,7 @@ function pickerTier(
   agent: Agent,
   run: AgentRun,
   viewing: string | null,
-  busyAgents: ReadonlySet<string>,
+  busyAgents: Pick<ReadonlySet<string>, "has">,
   rootSession: string,
 ): number {
   if (run.waiting !== null) return 0;
@@ -125,7 +125,7 @@ export function partitionPickerAgents(
   agents: readonly Agent[],
   currentSession: string,
   viewing: string | null,
-  busyAgents: ReadonlySet<string>,
+  busyAgents: Pick<ReadonlySet<string>, "has">,
   runOf: (agent: string) => AgentRun,
 ): { active: Agent[]; finished: Agent[] } {
   const root = agents.find((agent) => rootId(agent.id) === currentSession) ?? null;

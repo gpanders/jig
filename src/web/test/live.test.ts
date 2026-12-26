@@ -6,10 +6,10 @@ const running = { ...idleRun, started_ms: 1 };
 const reading = { ...running, activity: { text: "Reading", progress: null } };
 
 test("an agent's run gives its sidebar state and activity", () => {
-  assert.deepEqual(liveOf(idleRun), { state: "idle", activity: null });
-  assert.deepEqual(liveOf(reading), { state: "working", activity: "Reading" });
-  assert.deepEqual(liveOf({ ...reading, waiting: "Waiting for review" }), { state: "blocked", activity: "Waiting for review" });
-  assert.deepEqual(liveOf({ ...idleRun, failure: "overloaded" }), { state: "error", activity: "overloaded" });
+  assert.deepEqual(liveOf(idleRun), { state: "idle", activity: null, jobs: 0 });
+  assert.deepEqual(liveOf(reading, 2), { state: "working", activity: "Reading", jobs: 2 });
+  assert.deepEqual(liveOf({ ...reading, waiting: "Waiting for review" }), { state: "blocked", activity: "Waiting for review", jobs: 0 });
+  assert.deepEqual(liveOf({ ...idleRun, failure: "overloaded" }), { state: "error", activity: "overloaded", jobs: 0 });
 });
 
 test("an agent's state is waiting, running, failed, jobs, or idle", () => {
@@ -33,14 +33,16 @@ test("an agent's hint names it and shows its state and activity", () => {
   assert.equal(agentHint(agent, reading), "s/1 · running · Reading");
 });
 
-test("programStatusOf maps live state and unread replies with blocked > working > error > done > idle", () => {
+test("programStatusOf maps live state and unread replies with blocked > working > error > done > jobs > idle", () => {
   assert.deepEqual(programStatusOf(null, false), { state: "idle", activity: null });
-  assert.deepEqual(programStatusOf({ state: "idle", activity: null }, false), { state: "idle", activity: null });
-  assert.deepEqual(programStatusOf({ state: "idle", activity: null }, true), { state: "done", activity: null });
+  assert.deepEqual(programStatusOf({ state: "idle", activity: null, jobs: 0 }, false), { state: "idle", activity: null });
+  assert.deepEqual(programStatusOf({ state: "idle", activity: null, jobs: 0 }, true), { state: "done", activity: null });
   assert.deepEqual(programStatusOf(null, true), { state: "done", activity: null });
-  assert.deepEqual(programStatusOf({ state: "error", activity: "boom" }, true), { state: "error", activity: "boom" });
-  assert.deepEqual(programStatusOf({ state: "working", activity: "Reading" }, true), { state: "working", activity: "Reading" });
-  assert.deepEqual(programStatusOf({ state: "blocked", activity: "Review" }, true), { state: "blocked", activity: "Review" });
+  assert.deepEqual(programStatusOf({ state: "error", activity: "boom", jobs: 1 }, true), { state: "error", activity: "boom" });
+  assert.deepEqual(programStatusOf({ state: "working", activity: "Reading", jobs: 1 }, true), { state: "working", activity: "Reading" });
+  assert.deepEqual(programStatusOf({ state: "blocked", activity: "Review", jobs: 1 }, true), { state: "blocked", activity: "Review" });
+  assert.deepEqual(programStatusOf({ state: "idle", activity: null, jobs: 1 }, false), { state: "jobs", activity: "1 job running" });
+  assert.deepEqual(programStatusOf({ state: "idle", activity: null, jobs: 2 }, true), { state: "done", activity: "2 jobs running" });
 
   assert.equal(highestProgramState(["idle", "idle"]), "idle");
   assert.equal(highestProgramState(["idle", "done"]), "done");

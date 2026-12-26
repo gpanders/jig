@@ -66,7 +66,8 @@ function saveSet(key: string, values: SvelteSet<string>) {
 
 export interface SessionAgentInfo {
   agents: Agent[];
-  busyAgents: Set<string>;
+  /** Each busy agent's running job count. */
+  busyAgents: ReadonlyMap<string, number>;
   runOf: (agent: string) => AgentRun;
 }
 
@@ -177,7 +178,7 @@ export async function unloadSessionApi(id: string): Promise<string | null> {
   }
   clearSessionUnread(id);
   sidebar.list = sidebar.list.map((entry) =>
-    entry.id === id ? { ...entry, locked: false, live: null, activity: null } : entry,
+    entry.id === id ? { ...entry, locked: false, live: null, activity: null, jobs: 0 } : entry,
   );
   listSessions();
   return null;
@@ -406,7 +407,7 @@ export function entryLive(
   liveMap = sidebar.live,
   overrides = sidebar.liveOverrides,
 ): LiveStatus | null {
-  return overrides[entry.id] ?? liveMap[entry.id] ?? (entry.live ? { state: entry.live, activity: entry.activity } : null);
+  return overrides[entry.id] ?? liveMap[entry.id] ?? (entry.live ? { state: entry.live, activity: entry.activity, jobs: entry.jobs } : null);
 }
 
 function hasSessionUnread(sessionId: string, unread: ReadonlySet<string>): boolean {

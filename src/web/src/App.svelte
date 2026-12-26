@@ -68,12 +68,15 @@
     const bySession: Record<string, SessionAgentInfo> = {};
     for (const [id, connection] of workspace.connections) {
       if (!id) continue;
+      const busyAgents = new Map<string, number>();
+      for (const job of connection.jobs.values()) {
+        const agent = rootId(job.agent);
+        if (!job.status) busyAgents.set(agent, (busyAgents.get(agent) ?? 0) + 1);
+      }
       bySession[id] = {
         agents: [...connection.agents.values()],
         runOf: (agent) => connection.run(agent),
-        busyAgents: new Set(
-          [...connection.jobs.values()].filter((job) => !job.status).map((job) => rootId(job.agent)),
-        ),
+        busyAgents,
       };
     }
     sidebar.sessionAgents = bySession;
@@ -84,7 +87,7 @@
     for (const [id, connection] of workspace.connections) {
       if (!id) continue;
       const dialog = connection.dialogs[0];
-      if (dialog) overrides[id] = { state: "blocked", activity: dialog.activity };
+      if (dialog) overrides[id] = { state: "blocked", activity: dialog.activity, jobs: 0 };
     }
     sidebar.liveOverrides = overrides;
   });

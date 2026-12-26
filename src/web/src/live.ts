@@ -10,7 +10,7 @@ export const liveTitles: Record<LiveState, string> = {
 };
 
 /** Unified session/tab indicator state, mirroring the TUI's program status. */
-export type ProgramState = "blocked" | "working" | "error" | "done" | "idle";
+export type ProgramState = "blocked" | "working" | "error" | "done" | "jobs" | "idle";
 
 export interface ProgramStatus {
   state: ProgramState;
@@ -22,22 +22,30 @@ export const programTitles: Record<ProgramState, string> = {
   working: "Working",
   error: "The last run failed",
   done: "Unread reply",
+  jobs: "Idle with jobs running",
   idle: "Idle",
 };
 
 export const PROGRAM_PRIORITY: Record<ProgramState, number> = {
-  blocked: 4,
-  working: 3,
-  error: 2,
-  done: 1,
+  blocked: 5,
+  working: 4,
+  error: 3,
+  done: 2,
+  jobs: 1,
   idle: 0,
 };
+
+export function jobsRunning(count: number): string {
+  return `${count} ${count === 1 ? "job" : "jobs"} running`;
+}
 
 export function programStatusOf(live: LiveStatus | null, unread: boolean): ProgramStatus {
   if (live?.state === "blocked") return { state: "blocked", activity: live.activity };
   if (live?.state === "working") return { state: "working", activity: live.activity };
   if (live?.state === "error") return { state: "error", activity: live.activity };
-  if (unread) return { state: "done", activity: null };
+  const jobs = live != null && live.jobs > 0 ? jobsRunning(live.jobs) : null;
+  if (unread) return { state: "done", activity: jobs };
+  if (jobs) return { state: "jobs", activity: jobs };
   return { state: "idle", activity: null };
 }
 
@@ -68,11 +76,11 @@ export interface AgentRun {
 
 export const idleRun: AgentRun = { started_ms: null, activity: null, retry: null, failure: null, waiting: null };
 
-export function liveOf(run: AgentRun): LiveStatus {
-  if (run.waiting) return { state: "blocked", activity: run.waiting };
-  if (run.started_ms != null) return { state: "working", activity: run.activity?.text ?? null };
-  if (run.failure) return { state: "error", activity: run.failure };
-  return { state: "idle", activity: null };
+export function liveOf(run: AgentRun, jobs = 0): LiveStatus {
+  if (run.waiting) return { state: "blocked", activity: run.waiting, jobs };
+  if (run.started_ms != null) return { state: "working", activity: run.activity?.text ?? null, jobs };
+  if (run.failure) return { state: "error", activity: run.failure, jobs };
+  return { state: "idle", activity: null, jobs };
 }
 
 export type AgentStatus = "waiting" | "running" | "failed" | "jobs" | "idle";
