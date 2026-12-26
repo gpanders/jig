@@ -3425,7 +3425,7 @@ const Subscription = struct {
     source: Source,
     options: Options,
     mode: Mode,
-    task: Io.Future(void),
+    task: ?Io.Future(void) = null,
     queue: Locked(Queue) = .init(.{}),
     /// Set when the queue or the caller's abort signal changes.
     wake: Io.Event = .unset,
@@ -3694,15 +3694,17 @@ const Subscription = struct {
             .source = source,
             .options = options,
             .mode = mode,
-            .task = undefined,
         };
         self.task = try io.concurrent(run, .{self});
     }
 
-    /// Ends the subscription and drops the queued items. No task may wait in
-    /// `next`: set its abort signal and join it first.
+    fn joinProducer(self: *Subscription) void {
+        if (self.task) |*task| task.cancel(self.io);
+        self.task = null;
+    }
+
     fn stop(self: *Subscription) void {
-        self.task.cancel(self.io);
+        self.joinProducer();
         self.queue.inner.clear(self.gpa);
         self.queue.inner.items.deinit(self.gpa);
         if (self.queue.inner.ended) |why| self.gpa.free(why);
@@ -3729,7 +3731,11 @@ const Subscription = struct {
             self.wake.reset();
             if (abort.isSet()) return error.Aborted;
             if (try self.take(arena)) |item| return item;
-            if (restart) |latch| if (latch.isSet()) return error.Restarting;
+            if (restart) |latch| if (latch.isSet()) {
+                self.joinProducer();
+                if (abort.isSet()) return error.Aborted;
+                return try self.take(arena) orelse error.Restarting;
+            };
             try self.wake.wait(self.io);
         }
     }
@@ -7966,7 +7972,6 @@ test "a cancel ends the wait for MCP stream activity while a message arrives" {
         .source = script.source(),
         .options = .{},
         .mode = .push,
-        .task = undefined,
         .silence_ms = .init(60_000),
     };
     const began = Io.Clock.awake.now(io);
@@ -7975,6 +7980,63 @@ test "a cancel ends the wait for MCP stream activity while a message arrives" {
     @atomicStore(Io.Event, &subscription.activity, .is_set, .release);
     waiter.cancel(io);
     try testing.expectEqual(1, began.durationTo(Io.Clock.awake.now(io)).toSeconds());
+}
+
+test "an MCP subscription drains the final delivery on restart before cleanup" {
+    const Producer = struct {
+        const Outcome = enum { event, truncated, failed, empty };
+        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+
+        fn run(sub: *Subscription, ready: *Io.Event, outcome: Outcome) void {
+            var gate: Io.Event = .unset;
+            ready.set(sub.io);
+            gate.waitTimeout(sub.io, timeout) catch |err| {
+                if (err != error.Canceled) return;
+                switch (outcome) {
+                    .event => sub.push(.{ .event = sub.gpa.dupe(u8, "last") catch unreachable }) catch unreachable,
+                    .truncated => sub.push(.{ .active = .{ .truncated = true } }) catch unreachable,
+                    .failed => {
+                        const guard = sub.queue.lock(sub.io);
+                        defer guard.unlock(sub.io);
+                        guard.value.ended = sub.gpa.dupe(u8, "closed") catch unreachable;
+                    },
+                    .empty => {},
+                }
+            };
+        }
+    };
+    const io = testing.io;
+    for (std.meta.tags(Producer.Outcome)) |outcome| {
+        var ready: Io.Event = .unset;
+        var abort: Latch = .{};
+        var pending: Latch = .{};
+        const result = blk: {
+            var sub: Subscription = .{
+                .gpa = testing.allocator,
+                .io = io,
+                .source = undefined,
+                .options = .{},
+                .mode = .push,
+            };
+            sub.task = try io.concurrent(Producer.run, .{ &sub, &ready, outcome });
+            defer sub.stop();
+            try ready.waitTimeout(io, Producer.timeout);
+            pending.set(io);
+            break :blk sub.next(testing.allocator, &abort, &pending);
+        };
+        if (outcome == .empty) {
+            try testing.expectError(error.Restarting, result);
+            continue;
+        }
+        const item = try result;
+        defer item.deinit(testing.allocator);
+        switch (outcome) {
+            .event => try testing.expectEqualStrings("last", item.event),
+            .truncated => try testing.expect(item.active.truncated),
+            .failed => try testing.expectEqualStrings("closed", item.ended),
+            .empty => unreachable,
+        }
+    }
 }
 
 test "an MCP subscription keeps its cursor when heartbeats and events omit cursor" {
