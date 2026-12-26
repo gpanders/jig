@@ -4347,10 +4347,11 @@ const EventWait = struct {
     fn keepPosition(ctx: *anyopaque, position: Subscription.Position) void {
         const self: *EventWait = @ptrCast(@alignCast(ctx));
         self.clearPosition();
-        self.position = .{ .cursor = if (position.cursor) |cursor| self.gpa.dupe(u8, cursor) catch {
+        const saved = if (position.cursor) |cursor| self.gpa.dupe(u8, cursor) catch {
             self.failed = true;
             return;
-        } else null };
+        } else null;
+        self.position = .{ .cursor = saved };
         self.failed = false;
     }
 
@@ -5800,6 +5801,7 @@ test "an MCP event wait can save a newer position after allocation fails" {
     defer wait.clearPosition();
     EventWait.keepPosition(&wait, .{ .cursor = "first" });
     try testing.expect(wait.failed);
+    try testing.expect(wait.position == null);
     failing.fail_index = std.math.maxInt(usize);
     EventWait.keepPosition(&wait, .{ .cursor = "second" });
     try testing.expect(!wait.failed);
