@@ -57,7 +57,7 @@ Each core listens on a socket in a private runtime directory keyed by its sessio
 - On Linux: `$XDG_RUNTIME_DIR/jig/<session-id>/sock`, or `/tmp/jig-<uid>/<session-id>/sock` without `XDG_RUNTIME_DIR`.
 - On macOS: `$TMPDIR/jig/<session-id>/sock` (or `$TMPDIR/jig-<uid>/<session-id>/sock` if `TMPDIR` resolves to `/tmp`).
 
-The `pid` file next to the socket holds the core's process id. Multiple UIs can connect to the same core through the socket. Commands in the sandbox cannot reach the socket.
+The `pid` file next to the socket holds the core's process id. A core removes its directory when it exits. After a crash, the directory stays until the session starts again. Multiple UIs can connect to the same core through the socket. Commands in the sandbox cannot reach the socket.
 
 Clients interact with a core through `attach`, `subscribe`, and `replay`:
 

@@ -62,7 +62,6 @@ pub const Runtime = struct {
         if (!isSafeName(id)) return error.InvalidName;
         const parent = try runtimeParent(arena, io, env);
         try ensurePrivateParent(io, parent);
-        removeStale(gpa, io, parent);
         const root = try Io.Dir.path.join(arena, &.{ parent, id });
         const sock = try Io.Dir.path.join(arena, &.{ root, socket_name });
         if (socketAccepts(io, sock)) return error.AddressInUse;
@@ -353,16 +352,10 @@ pub fn rootPath(arena: Allocator, io: Io, env: *const std.process.Environ.Map, i
 
 const remove_batch_max = 256;
 
-pub fn removeStale(gpa: Allocator, io: Io, parent: []const u8) void {
-    removeMatching(gpa, io, parent, .stale);
-}
-
+/// Removes the session directories in `parent` whose stored process id is this
+/// process. Ignores `ui-*` directories.
 pub fn removeOwned(gpa: Allocator, io: Io, parent: []const u8) void {
     const self_pid = std.math.cast(u32, std.c.getpid()) orelse return;
-    removeMatching(gpa, io, parent, .{ .owned = self_pid });
-}
-
-fn removeMatching(gpa: Allocator, io: Io, parent: []const u8, filter: union(enum) { stale, owned: u32 }) void {
     var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return;
     defer dir.close(io);
     var names: std.ArrayList([]const u8) = .empty;
@@ -374,13 +367,10 @@ fn removeMatching(gpa: Allocator, io: Io, parent: []const u8, filter: union(enum
     while (names.items.len < remove_batch_max) {
         const entry = (entries.next(io) catch null) orelse break;
         if (entry.kind != .directory and entry.kind != .unknown) continue;
+        if (std.mem.startsWith(u8, entry.name, "ui-")) continue;
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         const sub = std.mem.print(&dir_buf, "{s}/{s}", .{ parent, entry.name }) catch continue;
-        const remove = switch (filter) {
-            .stale => !isLiveRuntimeDir(io, sub),
-            .owned => |pid| !std.mem.startsWith(u8, entry.name, "ui-") and readPid(io, sub) == pid,
-        };
-        if (!remove) continue;
+        if (readPid(io, sub) != self_pid) continue;
         const copy = gpa.dupe(u8, entry.name) catch return;
         names.append(gpa, copy) catch {
             gpa.free(copy);
@@ -389,15 +379,6 @@ fn removeMatching(gpa: Allocator, io: Io, parent: []const u8, filter: union(enum
     }
     // ziglint-ignore: Z026
     for (names.items) |name| dir.deleteTree(io, name) catch {};
-}
-
-fn isLiveRuntimeDir(io: Io, dir_path: []const u8) bool {
-    var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock = std.mem.print(&sock_buf, "{s}/{s}", .{ dir_path, socket_name }) catch return true;
-    if (Io.Dir.cwd().access(io, sock, .{})) |_| {
-        return socketAccepts(io, sock);
-    } else |_| {}
-    return processRuns(io, dir_path);
 }
 
 /// Whether the process whose id is stored in `root` runs.
@@ -654,19 +635,6 @@ test "a live core's socket is found directly by its session id and requires a li
     try testing.expectEqual(null, try liveSocket(arena, io, parent, "other"));
     try testing.expectEqual(null, try liveSocket(arena, io, parent, "../escape"));
     try testing.expectEqual(@as(?u32, @intCast(std.c.getpid())), readPid(io, live_dir));
-
-    const ui_dir = try Io.Dir.path.join(arena, &.{ parent, "ui-live" });
-    try Io.Dir.cwd().createDirPath(io, ui_dir);
-    try writePid(io, ui_dir, std.c.getpid());
-    const dead_ui_dir = try Io.Dir.path.join(arena, &.{ parent, "ui-dead" });
-    try Io.Dir.cwd().createDirPath(io, dead_ui_dir);
-    try writePid(io, dead_ui_dir, 2147483646);
-
-    removeStale(testing.allocator, io, parent);
-    try Io.Dir.cwd().access(io, live_dir, .{});
-    try Io.Dir.cwd().access(io, ui_dir, .{});
-    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, stale_dir, .{}));
-    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, dead_ui_dir, .{}));
 }
 
 test "runtimeParent uses jig under per-user dirs and jig-<uid> under /tmp" {

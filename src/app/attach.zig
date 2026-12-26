@@ -365,7 +365,7 @@ pub fn runUi(
 
     const kept_slots = takeKeptSlots(arena, init.environ_map);
 
-    const own_log = if (parsed.log_file == null) logPath(gpa, arena, io, init.environ_map, adopted == null) else null;
+    const own_log = if (parsed.log_file == null) logPath(arena, io, init.environ_map, adopted == null) else null;
     defer if (own_log) |path| runtime.removeRoot(io, std.Io.Dir.path.dirname(path).?);
     const args = if (own_log) |path| try std.mem.concat(
         arena,
@@ -628,7 +628,6 @@ pub fn runUi(
 }
 
 fn logPath(
-    gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
@@ -638,9 +637,6 @@ fn logPath(
     const pid = std.c.getpid();
     const root = arena.print("{s}/ui-{d}", .{ parent, pid }) catch return null;
     runtime.ensurePrivateParent(io, parent) catch return null;
-    if (fresh) {
-        runtime.removeStale(gpa, io, parent);
-    }
     const cwd: std.Io.Dir = .cwd();
     if (fresh) {
         cwd.deleteTree(io, root) catch return null;
@@ -976,14 +972,14 @@ test "logPath wipes the process directory when fresh and keeps it when reused" {
     try env.put("TMPDIR", root);
     try env.put("XDG_RUNTIME_DIR", root);
 
-    const first = logPath(testing.allocator, arena, testing.io, &env, true).?;
+    const first = logPath(arena, testing.io, &env, true).?;
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = first, .data = "old" });
-    const reused = logPath(testing.allocator, arena, testing.io, &env, false).?;
+    const reused = logPath(arena, testing.io, &env, false).?;
     try testing.expectEqualStrings(first, reused);
     const kept_data = try std.Io.Dir.cwd().readFileAlloc(testing.io, reused, arena, .limited(64));
     try testing.expectEqualStrings("old", kept_data);
 
-    const reset = logPath(testing.allocator, arena, testing.io, &env, true).?;
+    const reset = logPath(arena, testing.io, &env, true).?;
     try testing.expectEqualStrings(first, reset);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, reset, .{}));
 }
