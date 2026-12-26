@@ -117,6 +117,7 @@
       view.scrollTop = view.scrollHeight;
       lastTop = view.scrollTop;
       savedTop = null;
+      measure();
     } else if (savedTop !== null) {
       view.scrollTop = savedTop;
       lastTop = view.scrollTop;

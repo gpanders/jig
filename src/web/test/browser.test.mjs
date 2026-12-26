@@ -756,6 +756,26 @@ test("the pill and its keys jump between user prompts", { skip }, async () => {
   await until(`!document.querySelector(".pill")`);
 });
 
+test("a jump to the bottom hides the pill", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, ${JSON.stringify("line\n".repeat(120))})`);
+  await until(`document.querySelectorAll(".list > .user:not(.queued)").length === 1 && document.querySelector("footer .status")?.textContent.trim() === "Ready"`);
+  await until(`!document.querySelector(".pill")`);
+  const frames = () => evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve))))`);
+  for (const button of [".jump", '[aria-label="Next prompt"]']) {
+    await evaluate(`document.querySelector("#transcript").scrollTop = 200`);
+    await until(`document.querySelector(".pill")`);
+    await frames();
+    await evaluate(`document.querySelector(${JSON.stringify(".pill " + button)}).click()`);
+    await until(`(() => {
+      const view = document.querySelector("#transcript");
+      return view.scrollHeight - view.scrollTop - view.clientHeight < 2;
+    })()`);
+    await frames();
+    assert.equal(await evaluate(`document.querySelector(".pill") === null`), true, button);
+  }
+});
+
 test("a jump to the previous prompt loads older history until it finds one", { skip }, async () => {
   await load();
   const ready = `document.querySelector("footer .status")?.textContent.trim() === "Ready"`;
