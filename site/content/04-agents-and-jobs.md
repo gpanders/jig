@@ -34,7 +34,7 @@ Stopping a job that waits for a recipient stops the recipient.
 
 A child agent does not end when it finishes. It becomes idle and keeps its place and its ID. A later message starts a new run of the same conversation. A parent can send the same child more work later, such as one more test.
 
-A quiescent child can release its conversation from memory. Jig reloads it from the journal (section 7) when the next message arrives. A large tree of quiescent children uses little memory.
+A quiescent child can release its conversation from memory once no history query reads it. Jig reloads it from the journal (section 7) when the next message arrives. A large tree of quiescent children uses little memory.
 
 The core numbers agents in the order they start. An agent's ID never changes.
 

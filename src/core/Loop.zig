@@ -2005,6 +2005,7 @@ pub fn main(core: *Core, root: *Session) void {
                     self.syncIdleCompress(agent);
                 }
             },
+            .history_released => self.unload_pending = true,
             .surfaces_changed => {
                 self.flushSurfaces();
                 self.syncIdleCompress(self.rootAgent());
@@ -7875,6 +7876,10 @@ fn onIdleCompressFired(self: *Loop, generation: u64) void {
         if (agent.idle_compress_due_ns == 0 or agent.idle_compress_due_ns > now_ns) continue;
         agent.idle_compress_due_ns = 0;
         if (!self.canIdleCompress(agent)) continue;
+        if (agent.session.require().readingHistory()) {
+            agent.idle_compress_due_ns = now_ns + @as(i96, self.core.idle_compress_s) * std.time.ns_per_s;
+            continue;
+        }
         if (self.compressAgentJournal(agent)) compressed_any = true;
     }
     if (compressed_any and self.allQuiescent()) {

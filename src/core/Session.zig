@@ -98,6 +98,11 @@ core: *Core,
 history: Journal.History = .empty,
 /// Guards mutations and cross-task snapshots of `history`.
 history_lock: Locked(void) = .init({}),
+/// Running history queries. While it is above zero, the history stays loaded
+/// and the session is not freed. Guarded by `Core.status_lock`.
+history_readers: u32 = 0,
+/// `unload` found running queries. Guarded by `Core.status_lock`.
+unload_deferred: bool = false,
 /// Append-only line index of `journal` for incremental history queries.
 history_index: Locked(Journal.HistoryIndex) = .init(.{}),
 /// Whether `history` holds the history. Guarded by `history_lock`.
@@ -318,6 +323,13 @@ pub fn isLoaded(self: *Session) bool {
     return self.loaded;
 }
 
+/// Whether a history query runs. Callable from any task.
+pub fn readingHistory(self: *const Session) bool {
+    const status_guard = self.core.status_lock.lock(self.core.io);
+    defer status_guard.unlock(self.core.io);
+    return self.history_readers > 0;
+}
+
 /// Whether `unload` can free the history: the session of a child agent
 /// whose file holds its history.
 pub fn canUnload(self: *const Session) bool {
@@ -326,7 +338,9 @@ pub fn canUnload(self: *const Session) bool {
         self.core.session_dir != null;
 }
 
-/// Frees the history and closes the file. `load` reads them again.
+/// Frees the history and closes the file. `load` reads them again. While
+/// history queries run, it keeps both, and the loop receives
+/// `history_released` when the last query ends.
 pub fn unload(self: *Session) void {
     assert(self.canUnload());
     assert(self.run_context == null);
@@ -334,6 +348,10 @@ pub fn unload(self: *Session) void {
     const io = self.core.io;
     const status_guard = self.core.status_lock.lock(io);
     defer status_guard.unlock(io);
+    if (self.history_readers > 0) {
+        self.unload_deferred = true;
+        return;
+    }
     const history_guard = self.history_lock.lock(io);
     defer history_guard.unlock(io);
     Journal.deinitHistory(self.core.gpa, &self.history);
@@ -381,8 +399,8 @@ pub fn load(self: *Session) !void {
     self.flushVars();
 }
 
-/// Takes a session that `create` started out of the core's sessions and
-/// frees it.
+/// Takes a session that `create` started out of the core's sessions, waits
+/// for its running history queries, and frees it.
 pub fn destroy(self: *Session) void {
     const core = self.core;
     {
@@ -390,6 +408,7 @@ pub fn destroy(self: *Session) void {
         defer status_guard.unlock(core.io);
         const index = std.mem.findScalar(*Session, core.sessions.items, self).?;
         _ = core.sessions.orderedRemove(index);
+        while (self.history_readers > 0) status_guard.waitUncancelable(core.io);
     }
     self.deinit();
     core.gpa.destroy(self);
@@ -917,7 +936,7 @@ fn readUnrecorded(
 
 /// Copies conversation entries on the branch ending at `at` (or the current
 /// position when null) into `arena` without raw image bytes. Safe from any task
-/// while the caller keeps `self` alive.
+/// while the caller keeps `self` loaded and allocated.
 pub fn snapshotHistory(
     self: *Session,
     arena: std.mem.Allocator,
@@ -929,7 +948,8 @@ pub fn snapshotHistory(
 }
 
 /// Queries conversation entries on the branch described by `query` into `arena`
-/// without raw image bytes. Safe from any task while the caller keeps `self` alive.
+/// without raw image bytes. Safe from any task while the caller keeps `self`
+/// loaded and allocated.
 pub fn snapshotHistoryQuery(
     self: *Session,
     arena: std.mem.Allocator,
@@ -977,26 +997,31 @@ fn snapshotUnloadedEntries(
     at: ?u32,
     context: bool,
 ) ![]const Journal.Snapshot {
-    const dir = self.core.session_dir orelse return &.{};
-    var path_buf: [Journal.id_len + 36]u8 = undefined;
-    const path = std.mem.print(&path_buf, "{s}/agents/{d}.jsonl", .{ self.core.id, self.number }) catch return &.{};
-    const text = if (dir.openFile(self.core.io, path, .{ .mode = .read_only })) |file| blk: {
-        defer file.close(self.core.io);
-        break :blk try Journal.readFileSnapshot(scratch, self.core.io, file, 1 << 30);
-    } else |err| switch (err) {
-        error.FileNotFound => blk: {
-            const gz_path = std.mem.print(
-                &path_buf,
-                "{s}/agents/{d}.jsonl.gz",
-                .{ self.core.id, self.number },
-            ) catch return &.{};
-            const gz_file = dir.openFile(self.core.io, gz_path, .{ .mode = .read_only }) catch return &.{};
-            defer gz_file.close(self.core.io);
-            break :blk Journal.readGzipFile(scratch, self.core.io, gz_file) catch return &.{};
-        },
-        else => return &.{},
-    };
+    const text = try self.readUnloadedFile(scratch) orelse return &.{};
     return Journal.branchSnapshots(scratch, text, at, context, self.artifactSource());
+}
+
+/// The text of the unloaded session's file, plain or compressed. Null when
+/// neither can be opened. `load` can replace the compressed file with a plain
+/// one during the call, so it looks for both files twice.
+fn readUnloadedFile(self: *const Session, scratch: std.mem.Allocator) !?[]const u8 {
+    const io = self.core.io;
+    const dir = self.core.session_dir orelse return null;
+    var path_buf: [Journal.id_len + 36]u8 = undefined;
+    var gz_buf: [Journal.id_len + 36]u8 = undefined;
+    const path = std.mem.print(&path_buf, "{s}/agents/{d}.jsonl", .{ self.core.id, self.number }) catch return null;
+    const gz_path = std.mem.print(&gz_buf, "{s}.gz", .{path}) catch return null;
+    for (0..2) |_| {
+        if (dir.openFile(io, path, .{ .mode = .read_only })) |file| {
+            defer file.close(io);
+            return try Journal.readFileSnapshot(scratch, io, file, 1 << 30);
+        } else |err| if (err != error.FileNotFound) return null;
+        if (dir.openFile(io, gz_path, .{ .mode = .read_only })) |file| {
+            defer file.close(io);
+            return Journal.readGzipFile(scratch, io, file) catch null;
+        } else |err| if (err != error.FileNotFound) return null;
+    }
+    return null;
 }
 
 fn snapshotJournalEntries(

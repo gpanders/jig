@@ -370,6 +370,9 @@ pub const Core = struct {
         agent_published: []const u8,
         /// Session surfaces changed and should be journaled and broadcast.
         surfaces_changed,
+        /// The last history query of a session whose unload waited for it
+        /// ended.
+        history_released,
         /// Resumes interrupted or paused runs after startup finishes. Payload
         /// indicates whether the root agent's journal asked to resume.
         resume_run: bool,
@@ -1632,13 +1635,36 @@ pub const Core = struct {
         agent: []const u8,
         query: Journal.HistoryQuery,
     ) HistoryError!?Journal.HistoryPage {
-        const status_guard = self.status_lock.lock(self.io);
-        defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return null;
+        const session = self.beginHistoryRead(agent) orelse return null;
+        defer self.endHistoryRead(session);
         return session.snapshotHistoryQuery(arena, query) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.ReadFailed,
         };
+    }
+
+    /// The session of `agent`, which stays loaded and allocated until
+    /// `endHistoryRead`. Null when `agent` does not exist.
+    fn beginHistoryRead(self: *Core, agent: []const u8) ?*Session {
+        const status_guard = self.status_lock.lock(self.io);
+        defer status_guard.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return null;
+        session.history_readers += 1;
+        return session;
+    }
+
+    fn endHistoryRead(self: *Core, session: *Session) void {
+        const deferred = deferred: {
+            const status_guard = self.status_lock.lock(self.io);
+            defer status_guard.unlock(self.io);
+            session.history_readers -= 1;
+            if (session.history_readers > 0) return;
+            status_guard.broadcast(self.io);
+            const deferred = session.unload_deferred;
+            session.unload_deferred = false;
+            break :deferred deferred;
+        };
+        if (deferred) _ = self.postEvent(.history_released);
     }
 
     pub const ChooseError = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
@@ -2763,6 +2789,7 @@ pub const Core = struct {
             .actions_changed,
             .published,
             .surfaces_changed,
+            .history_released,
             .surface_view_done,
             .resume_run,
             .started,
@@ -21769,6 +21796,107 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
         try harness.waitQuiescent(child_id);
         try testing.expect(try harness.waitUnloaded(child_id, true));
         try testing.expect(!harness.core.sessionWith(child_id).?.unrecorded.load(.acquire));
+    }
+}
+
+test "other tasks can use the core while a history query runs" {
+    const io = testing.io;
+    var harness: Harness = undefined;
+    try harness.init(io, &.{});
+    defer harness.deinit();
+    const core = harness.core;
+
+    const Reader = struct {
+        fn run(target: *Core) !usize {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const entries = try target.readHistory(arena_state.allocator(), "", null, false);
+            return entries.?.len;
+        }
+    };
+    const history_guard = core.root.history_lock.lock(io);
+    var reader = io.concurrent(Reader.run, .{core}) catch |err| {
+        history_guard.unlock(io);
+        return err;
+    };
+    defer _ = reader.cancel(io) catch 0;
+
+    const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(5));
+    const available = while (std.Io.Clock.awake.now(io).compare(.lt, deadline)) {
+        if (core.status_lock.tryLock()) |status_guard| {
+            defer status_guard.unlock(io);
+            if (core.root.history_readers == 1) break true;
+        }
+        io.sleep(.fromMilliseconds(1), .awake) catch break false;
+    } else false;
+    history_guard.unlock(io);
+    try testing.expect(available);
+    try testing.expectEqual(@as(usize, 0), try reader.await(io));
+    try testing.expectEqual(@as(u32, 0), core.root.history_readers);
+}
+
+test "a child agent unloads after its history query ends, and shutdown waits for a query" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var jobs: Jobs = .init(testing.allocator, io);
+        defer jobs.deinit();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.jobs = &jobs;
+        var store: UnloadDir = try .init(io, &options, .immediately);
+        defer store.deinit();
+
+        const Reader = struct {
+            fn run(core: *Core, session: *Session) !usize {
+                defer core.endHistoryRead(session);
+                try core.io.sleep(.fromMilliseconds(20), .awake);
+                var reader_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer reader_arena.deinit();
+                return (try session.snapshotHistory(reader_arena.allocator(), null, false)).len;
+            }
+        };
+        var gate: std.Io.Event = .unset;
+        var reader: ?std.Io.Future(@typeInfo(@TypeOf(Reader.run)).@"fn".return_type.?) = null;
+        defer if (reader) |*running| {
+            _ = running.cancel(io) catch 0;
+        };
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"hello\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+            .{ .text = &.{"child reply"}, .gate = &gate, .prompt = "hello" },
+            .{ .text = &.{"noted"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+        defer gate.set(io);
+        harness.log.skip = protocol_testing.isActionState;
+
+        const child_id = UnloadDir.sid ++ "/1";
+        try harness.submit("go");
+        try harness.script.waitForStep(1);
+        const child = harness.core.beginHistoryRead(child_id).?;
+        gate.set(io);
+        try harness.script.waitForCount(4);
+        try harness.waitIdle(harness.core.id);
+        try harness.waitQuiescent(child_id);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .status = .{} }));
+        try testing.expect(child.isLoaded());
+        try testing.expectEqual(@as(usize, 2), (try child.snapshotHistory(arena, null, false)).len);
+        harness.core.endHistoryRead(child);
+        try testing.expect(try harness.waitUnloaded(child_id, true));
+
+        reader = try io.concurrent(Reader.run, .{ harness.core, harness.core.beginHistoryRead(child_id).? });
     }
 }
 

@@ -26,7 +26,7 @@ To replay, jig scans the journal once and records where each record of the activ
 
 A quiescent child agent can release its conversation from memory (section 4). The journal holds it, and jig reads it back when the child receives more work.
 
-After an agent remains quiescent for 5 minutes (and is not cache-warming), jig trims obsolete provider state and compresses its journal to `.jsonl.gz` in place while keeping the exclusive session lock. Replays read the compressed file directly, and the next write inflates it on demand. When a core exits, it also compresses spilled output files and any remaining plain journals for cold storage.
+After an agent remains quiescent for 5 minutes (and is not cache-warming), jig trims obsolete provider state and compresses its journal to `.jsonl.gz` in place while keeping the exclusive session lock. Replays read the compressed file directly, and the next write inflates it on demand. If a history query is reading the journal, compression waits for another interval. When a core exits, it also compresses spilled output files and any remaining plain journals for cold storage.
 
 ## Restart
 
