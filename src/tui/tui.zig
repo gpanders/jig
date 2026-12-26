@@ -518,7 +518,7 @@ pub const Tui = struct {
     };
 
     pub const Outcome = enum {
-        /// The user quit. Connections close without sending `stop`.
+        /// The user quit or detached. Connections close without sending `stop`.
         quit,
         /// The core restarts on the same connection, so the TUI starts again
         /// too and attaches to it.
@@ -7354,7 +7354,7 @@ pub const Tui = struct {
             else => return .passed,
         };
         switch (action) {
-            .quit => return .quit,
+            .quit, .detach => return .quit,
             .clear_prompt => {
                 if (self.pane.editor.isEmpty()) return .passed;
                 self.pane.editor.clear();
@@ -8670,6 +8670,22 @@ test "ctrl c interrupts a run, else clears the prompt, else quits" {
     try testing.expect(tui.pane.editor.isEmpty());
     try testing.expect(!try tui.handle(ctrl('c')));
     try testing.expectEqual(Tui.Outcome.quit, tui.outcome);
+}
+
+test "detach closes the TUI during a run without a request to the core" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.startRun();
+    try harness.allow(&.{"interrupt"});
+    try tui.pane.editor.insert("draft");
+    const sent = harness.sent.requests.items.len;
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expect(!try tui.handle(.{ .key_press = .{ .codepoint = 'd' } }));
+    try testing.expectEqual(Tui.Outcome.quit, tui.outcome);
+    try testing.expectEqual(sent, harness.sent.requests.items.len);
 }
 
 test "esc interrupts active run and otherwise goes to editor" {
@@ -15259,13 +15275,14 @@ test "pressing ? shows active bindings in exclusive modes and pending prefixes, 
     try testing.expect(tui.keymap.hints_visible);
     try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
     try testing.expectEqualStrings("ctrl+s", tui.screen.key_hints_prefix);
-    try testing.expectEqual(@as(usize, 6), tui.screen.key_hints.len);
+    try testing.expectEqual(@as(usize, 7), tui.screen.key_hints.len);
     try testing.expectEqualStrings("c", tui.screen.key_hints[0].key);
     try testing.expectEqualStrings("s", tui.screen.key_hints[1].key);
     try testing.expectEqualStrings("v", tui.screen.key_hints[2].key);
     try testing.expectEqualStrings("b", tui.screen.key_hints[3].key);
     try testing.expectEqualStrings("t", tui.screen.key_hints[4].key);
     try testing.expectEqualStrings("e", tui.screen.key_hints[5].key);
+    try testing.expectEqualStrings("d", tui.screen.key_hints[6].key);
 
     // Completing the sequence enters transcript mode and closes the popup.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));

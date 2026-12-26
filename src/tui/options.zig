@@ -169,6 +169,7 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "ctrl+shift+p", .action = "tui.command_palette" },
     .{ .key = "ctrl+shift+r", .action = "tui.restart" },
     .{ .key = "ctrl+z", .action = "tui.suspend" },
+    .{ .key = "ctrl+s>d", .action = "tui.detach" },
     .{ .key = "ctrl+s>e", .action = "tui.open_editor" },
     .{ .key = "ctrl+v", .action = "tui.paste_image" },
     .{ .key = "ctrl+y", .action = "tui.copy_to_prompt" },

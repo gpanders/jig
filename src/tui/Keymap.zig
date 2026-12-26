@@ -114,6 +114,7 @@ pub const ActiveMode = struct {
 
 pub const UiAction = enum {
     quit,
+    detach,
     clear_prompt,
     submit,
     submit_now,
@@ -329,6 +330,12 @@ pub const tui_actions = [_]TuiActionSpec{
         .hint = "Cancel restart",
         .description = "Cancel a pending core restart",
         .when = .restart_pending,
+    },
+    .{
+        .action = .detach,
+        .label = "Detach",
+        .hint = "Detach",
+        .description = "Close the TUI and leave the session to other UIs",
     },
     .{ .action = .@"suspend", .label = "Suspend", .description = "Background jig" },
     .{

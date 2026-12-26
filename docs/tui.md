@@ -10,7 +10,9 @@ Open the command palette (`ctrl+shift+p`) to start a new session or switch to an
 
 The session picker lists saved sessions and live cores with their state (`running`, `idle`, or `waiting on a dialog`). A saved session locked by an older core without a socket is marked `held by an older core`. The picker defaults to the current working directory. Press `alt+a` inside the picker to toggle between the current directory and all directories.
 
-Quitting the TUI closes its core connections without sending `stop`. Any core with another connected client stays running. Any core started with `--stdio` and no remaining clients exits. Its session file stays on disk. When the TUI closes a saved session, it prints the `jig attach <id>` command to resume it.
+To close the TUI while another UI, such as the web UI, continues with the session, press `ctrl+s>d` to detach. An active run continues. `ctrl+c` interrupts the run instead.
+
+Quitting and detaching both close the TUI's core connections without sending `stop`. Any core with another connected UI stays running. Any core started with `--stdio` and no remaining UIs exits, which ends its run. Its session file stays on disk. When the TUI closes a saved session, it prints the `jig attach <id>` command to resume it.
 
 If the core stops unexpectedly during a saved session, the TUI starts a new core and resumes from the session file. If the core stops twice in quick succession, or stops under `--no-session`, Jig exits.
 
@@ -50,6 +52,7 @@ When a run is active, Jig waits for the agents to pause before it restarts. Pres
 | `ctrl+s>c` | Open a new tab on the focused pane's agent. |
 | `alt+tab`, `alt+1` to `alt+9`, `ctrl+s>n/p/1-9` | Switch to the next tab, previous tab, or numbered tab. |
 | `ctrl+s>x` | Close the current tab. |
+| `ctrl+s>d` | Close the TUI and leave the session to other connected UIs, even during a run. |
 | `pageup`, `pagedown` | Scroll the transcript. |
 | `ctrl+y` | Quote the selected transcript text in the prompt. |
 
