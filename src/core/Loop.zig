@@ -94,6 +94,10 @@ change_dir_abort: Latch = .{},
 transcribe_abort: Latch = .{},
 /// Active in-flight transcription worker count, bounded by `max_transcribe_workers`.
 transcribe_workers: u32 = 0,
+/// Stops the searches that run.
+search_abort: Latch = .{},
+/// The searches that run, at most `max_search_workers`.
+search_workers: u32 = 0,
 /// Separate latch for `agent_quiescent` hooks, set only after the shutdown grace
 /// period expires.
 quiescent_abort: Latch = .{},
@@ -1963,6 +1967,12 @@ pub fn main(core: *Core, root: *Session) void {
                         self.failMessage(done.reply, .action_failed, msg);
                     },
                 }
+            },
+            .search_done => |done| {
+                self.workers.ended();
+                assert(self.search_workers > 0);
+                self.search_workers -= 1;
+                self.respond(done.reply, done.outcome);
             },
             .delivered => self.deliveries -= 1,
             .moved => |id| {
@@ -4132,6 +4142,10 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         .replay => |*req| {
             defer self.core.gpa.free(req.agent);
             self.handleReplay(reply, req);
+        },
+        .search => |req| {
+            defer deep.deinit(self.core.gpa, req);
+            self.startSearch(reply, req);
         },
         .status => |req| {
             defer if (req.agent) |id| self.core.gpa.free(id);
@@ -7535,6 +7549,7 @@ fn stop(self: *Loop) void {
     self.disarmWorkTimer();
     self.change_dir_abort.set(core.io);
     self.transcribe_abort.set(core.io);
+    self.search_abort.set(core.io);
     self.surface_view_abort.set(core.io);
     if (!self.quiescent_workers.idle()) self.armQuiescentGrace();
     self.abortAll();
@@ -7992,6 +8007,66 @@ fn handleReplay(self: *Loop, reply: Reply, req: *const protocol.ReplayRequest) v
         break :blk null;
     };
     self.send(.{ .replay_ended = .{ .cursor = cursor } });
+}
+
+const max_search_workers: u32 = 4;
+
+fn startSearch(self: *Loop, reply: Reply, req: protocol.SearchRequest) void {
+    const core = self.core;
+    if (req.limit == 0 or req.limit > protocol.SearchRequest.max_limit) return self.fail(reply, .invalid);
+    if (req.text.len > protocol.SearchRequest.max_text_bytes) return self.fail(reply, .invalid);
+    if (req.kinds) |kinds| if (kinds.len == 0) return self.fail(reply, .invalid);
+    if (req.agent) |id| if (!self.hasTranscript(id)) return self.fail(reply, .unknown_agent);
+    if (self.search_workers >= max_search_workers) return self.fail(reply, .busy);
+    const task = self.createSearchTask(reply, req) catch |err| return switch (err) {
+        error.Invalid => self.fail(reply, .invalid),
+        error.OutOfMemory => self.fail(reply, .busy),
+    };
+    self.workers.start(core.io, Core.runSearch, .{ core, task }) catch {
+        task.deinit(core.gpa);
+        return self.fail(reply, .busy);
+    };
+    self.search_workers += 1;
+}
+
+fn createSearchTask(
+    self: *Loop,
+    reply: Reply,
+    req: protocol.SearchRequest,
+) error{ Invalid, OutOfMemory }!*Core.SearchTask {
+    const gpa = self.core.gpa;
+    const task = try gpa.create(Core.SearchTask);
+    task.* = .{ .arena = .init(gpa), .reply = reply, .limit = req.limit, .abort = &self.search_abort };
+    errdefer task.deinit(gpa);
+    const arena = task.arena.allocator();
+    task.query = .{
+        .kinds = if (req.kinds) |kinds| .initMany(kinds) else .full,
+        .text = try arena.dupe(u8, req.text),
+        .tool = if (req.tool) |tool| try arena.dupe(u8, tool) else null,
+        .since = req.since,
+        .until = req.until,
+    };
+    if (req.before) |cursor| task.cursor = try .parse(arena, cursor);
+    if (req.agent) |id| {
+        task.numbers = try arena.dupe(u32, &.{parseTreeNumber(self.core.id, id) orelse 0});
+        return task;
+    }
+    task.every_agent = true;
+    self.tree.lockPointers();
+    defer self.tree.unlockPointers();
+    var numbers: std.ArrayList(u32) = .empty;
+    var all = self.tree.iterate();
+    while (all.next()) |agent| try numbers.append(arena, agent.number);
+    task.numbers = numbers.items;
+    return task;
+}
+
+/// Whether the agent `id` runs or left a file.
+fn hasTranscript(self: *Loop, id: []const u8) bool {
+    if (self.agentWith(id) != null) return true;
+    const file = self.agentFile(id) orelse self.agentGzipFile(id) orelse return false;
+    file.close(self.core.io);
+    return true;
 }
 
 /// A new handle to the file of the child agent `id` of this tree. Null when

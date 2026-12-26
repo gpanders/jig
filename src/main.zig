@@ -773,6 +773,7 @@ test {
     _ = @import("session/crash_test.zig");
     _ = @import("session/dirs.zig");
     _ = @import("session/list.zig");
+    _ = @import("session/search.zig");
     _ = @import("web/web.zig");
     _ = @import("web/Bridge.zig");
     _ = @import("web/web_push.zig");

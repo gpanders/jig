@@ -3725,6 +3725,40 @@ pub fn readAgentParent(
     return parseAgentParentLine(arena, line_out.written());
 }
 
+/// An open session file.
+pub const Saved = struct {
+    file: Io.File,
+    form: Form,
+
+    pub const Form = enum { plain, gzip };
+};
+
+/// Opens the file of agent `number` for reading, where 0 is the root. The
+/// caller closes it. Null when the agent has no file. Safe while another task
+/// compresses or decompresses the file.
+pub fn openSaved(io: Io, dir: Io.Dir, session_id: []const u8, number: u32) !?Saved {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const name = fileName(&name_buffer, session_id) catch return null;
+    var path_buffer: [id_len + 40]u8 = undefined;
+    const path = if (number == 0)
+        std.mem.print(&path_buffer, "{s}.gz", .{name}) catch unreachable
+    else
+        std.mem.print(&path_buffer, "{s}/agents/{d}{s}", .{
+            name[0..id_len],
+            number,
+            compressed_extension,
+        }) catch unreachable;
+    const plain = path[0 .. path.len - ".gz".len];
+    for ([_]Saved.Form{ .plain, .gzip, .plain }) |form| {
+        const file = dir.openFile(io, if (form == .plain) plain else path, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        return .{ .file = file, .form = form };
+    }
+    return null;
+}
+
 /// Returns sorted child agent numbers saved in `<session_id>/agents/`.
 pub fn agentNumbers(gpa: Allocator, io: Io, dir: Io.Dir, session_id: []const u8) Allocator.Error![]u32 {
     var name_buffer: [id_len + extension.len]u8 = undefined;

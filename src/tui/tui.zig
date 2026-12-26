@@ -2024,6 +2024,7 @@ pub const Tui = struct {
                     .unknown_agent,
                     .unknown_model,
                     .unknown_job,
+                    .search_failed,
                     .unsupported,
                     .detached,
                     .not_attached,
@@ -2080,6 +2081,7 @@ pub const Tui = struct {
                 },
                 .action_run => |json| if (json.text.len > 0) self.gpa.free(json.text),
                 .content_read => |found| owned.deinit(self.gpa, found),
+                .search => |page| owned.deinit(self.gpa, page),
                 .action_options => |opts| {
                     defer opts.deinit(self.gpa);
                     try self.handleActionOptions(response.id, opts);

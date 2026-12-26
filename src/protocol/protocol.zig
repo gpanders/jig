@@ -596,6 +596,8 @@ pub const Response = struct {
         unsubscribe,
         /// The core accepted the replay. Wait for `replay_ended` before using the transcript.
         replay,
+        /// One page of matching entries.
+        search: SearchResult,
         /// The core accepted the prompt. It can still be queued.
         prompt_send,
         /// The core delivered the post to every target agent.
@@ -682,9 +684,11 @@ pub const Response = struct {
             /// raised an error or was interrupted.
             action_failed,
             /// To `subscribe`, `unsubscribe`, `replay`, `prompt_send`,
-            /// `post`, `interrupt`, `action_run`, `action_options`,
+            /// `search`, `post`, `interrupt`, `action_run`, `action_options`,
             /// `agent_update` and `status`: no agent of the session has this id.
             unknown_agent,
+            /// To `search`: a transcript cannot be read.
+            search_failed,
             /// To `job_stop`: no job of this session has this id.
             unknown_job,
             /// The method is not offered here.
@@ -693,7 +697,8 @@ pub const Response = struct {
             /// is not a directory. To `surface_remove`: `id` is empty. To
             /// `surface_view`: `surface` is empty, too many views, or a view has
             /// invalid dimensions. To `content_read`: no content has this ID, or
-            /// `options` is too large.
+            /// `options` is too large. To `search`: `kinds` is empty, `text` is too
+            /// long, `limit` is out of range, or `before` is not a cursor.
             invalid,
             /// The client could not read the result. The core never sends it.
             unreadable,
@@ -721,6 +726,87 @@ pub const ReplayRequest = struct {
     /// `tool_call` and `tool_progress` messages. Each finished reply comes as
     /// one `reply` in either case.
     stream: bool = true,
+};
+
+/// Parameters for `search`. An entry matches when it passes every filter.
+pub const SearchRequest = struct {
+    /// Agent id (`<session id>/<n>`, or `<session id>` for the root). Null
+    /// searches every agent of the session, including agents that ended.
+    agent: ?[]const u8 = null,
+    /// The kinds of entries to find. Null finds all of them.
+    kinds: ?[]const Kind = null,
+    /// Text that an entry must contain, as one phrase. ASCII letters match in
+    /// either case. Empty matches every entry. At most `max_text_bytes` bytes.
+    text: []const u8 = "",
+    /// Finds only the calls and results of the tool with this name, such as
+    /// `bash` or `agent.spawn`.
+    tool: ?[]const u8 = null,
+    /// Finds entries at or after this time, in Unix milliseconds.
+    since: ?i64 = null,
+    /// Finds entries before this time, in Unix milliseconds.
+    until: ?i64 = null,
+    /// The most hits to return, from 1 to `max_limit`.
+    limit: u32 = 50,
+    /// Cursor from an earlier result with the same filters, to get the next
+    /// page.
+    before: ?[]const u8 = null,
+
+    pub const max_text_bytes = 1024;
+    pub const max_limit = 500;
+
+    /// The kind of a transcript entry.
+    pub const Kind = enum {
+        /// A prompt from the user.
+        user_message,
+        /// The text of a reply.
+        reply,
+        /// The reasoning text of a reply.
+        thinking,
+        /// A tool call, with the arguments as UIs show them.
+        tool_call,
+        /// The result of a tool call, as UIs show it.
+        tool_result,
+        /// Text whose sender is neither the user nor the model.
+        post,
+        /// A compaction. It has no text.
+        compaction,
+    };
+};
+
+/// Result of `search`.
+pub const SearchResult = struct {
+    /// The matches, latest first. An entry has a hit for each match in it.
+    hits: []const Hit = &.{},
+    /// Pass as `before` to get the next page, or null when no hits remain.
+    cursor: ?[]const u8 = null,
+
+    /// One match in an entry of a transcript.
+    pub const Hit = struct {
+        /// The id of the agent whose transcript holds the entry.
+        agent: []const u8,
+        /// The kind of the entry.
+        kind: SearchRequest.Kind,
+        /// When the session recorded the entry, in Unix milliseconds.
+        time: i64,
+        /// The tool call's id for `tool_call` and `tool_result`, or empty.
+        call_id: []const u8 = "",
+        /// The text around the match.
+        snippet: Snippet = .{},
+        /// Pass as `before` to `replay` for a page that ends with the record
+        /// that holds the entry.
+        replay_before: u64,
+    };
+
+    /// An excerpt. `…` marks where `before` or `after` leaves text out.
+    pub const Snippet = struct {
+        /// Text before the match, on one line.
+        before: []const u8 = "",
+        /// The match as the entry spells it, or empty for a search without
+        /// text.
+        match: []const u8 = "",
+        /// Text after the match, on one line.
+        after: []const u8 = "",
+    };
 };
 
 /// The messages that `subscribe` can select in `events`. Each has the name of
@@ -1390,6 +1476,9 @@ pub const Request = struct {
         /// `subscribe` before `replay` so the client misses no live events
         /// between the snapshot and the subscription.
         replay: ReplayRequest,
+        /// Finds entries in the transcripts of this session's agents. It finds
+        /// only entries that UIs show.
+        search: SearchRequest,
         /// The user submitted a prompt to the agent with this id. An agent
         /// without a run starts one with its history. When `interrupt` is
         /// true and the agent is busy, interrupts the current turn without a

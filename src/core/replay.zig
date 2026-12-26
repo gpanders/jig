@@ -256,7 +256,7 @@ fn emitRecord(
                 } });
                 return;
             }
-            const ui_body = try filterUiParts(arena, result.parts, 0);
+            const ui_body = try content.uiBody(arena, result.parts);
             sink.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
                 .call_id = wire_id,
                 .is_error = result.is_error,
@@ -368,22 +368,6 @@ fn isTurnBoundary(comptime T: type, item: T) bool {
         .unknown,
         => false,
     };
-}
-
-fn filterUiParts(arena: Allocator, parts: content.Body, depth: usize) Allocator.Error!content.Body {
-    if (parts.len == 0 or depth >= content.max_depth) return &.{};
-    var kept: std.ArrayList(content.Part) = .empty;
-    for (parts) |part| {
-        if (!part.audience.ui()) continue;
-        var shown = part;
-        shown.audience = .both;
-        shown.parts = if (part.parts.len > 0)
-            try filterUiParts(arena, part.parts, depth + 1)
-        else
-            &.{};
-        try kept.append(arena, shown);
-    }
-    return kept.items;
 }
 
 fn artifactWireBytes(mime: []const u8, bytes: u64) usize {

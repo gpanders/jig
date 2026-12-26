@@ -7,6 +7,7 @@ const Locked = @import("../base/locked.zig").Locked;
 const owned_mem = @import("../base/owned.zig");
 const Pending = @import("../base/pending.zig").Pending;
 const RefCounted = @import("../base/ref_counted.zig").RefCounted;
+const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
 const agents = @import("../prompt/agents.zig");
 const FileCache = @import("../prompt/FileCache.zig");
@@ -32,6 +33,7 @@ const sandbox = @import("../sandbox/sandbox.zig");
 const Sandbox = sandbox.Sandbox;
 const session_dirs = @import("../session/dirs.zig");
 const Journal = @import("../session/Journal.zig");
+const search = @import("../session/search.zig");
 const Store = @import("../session/Store.zig");
 const helpers = @import("../testing.zig");
 const HookCall = @import("../tools/registry.zig").Call;
@@ -447,6 +449,7 @@ pub const Core = struct {
         action_ended: ActionEnded,
         /// A `prompt_send.audio` transcription worker finished.
         transcribe_prompt_done: TranscribePromptDone,
+        search_done: SearchDone,
         /// The agent with this id changed its working directory. The loop owns the id.
         moved: []const u8,
         /// A worker with nothing to hand back ended.
@@ -642,6 +645,30 @@ pub const Core = struct {
                 .err => |msg| if (msg.len > 0) gpa.free(msg),
             }
         }
+    };
+
+    pub const SearchTask = struct {
+        /// Holds the query, the cursor and the numbers.
+        arena: std.heap.ArenaAllocator,
+        reply: Loop.Reply,
+        query: search.Query = .{},
+        cursor: ?search.Cursor = null,
+        limit: u32,
+        /// The numbers of the agents to search.
+        numbers: []const u32 = &.{},
+        /// Whether to also search the agents that left a file.
+        every_agent: bool = false,
+        abort: *const Latch,
+
+        pub fn deinit(self: *SearchTask, gpa: std.mem.Allocator) void {
+            self.arena.deinit();
+            gpa.destroy(self);
+        }
+    };
+
+    pub const SearchDone = struct {
+        reply: Loop.Reply,
+        outcome: protocol.Response.Outcome,
     };
 
     pub const AgentsSnapshot = struct {
@@ -2946,6 +2973,7 @@ pub const Core = struct {
             .action_ended => |ended| ended.outcome.deinit(self.gpa),
             .content_ready => |job| job.destroy(self.gpa),
             .transcribe_prompt_done => |done| done.deinit(self.gpa),
+            .search_done => |done| owned_mem.deinit(self.gpa, done.outcome),
             .delivered,
             .stale,
             .marked,
@@ -4035,6 +4063,72 @@ pub const Core = struct {
         }
         const json = std.json.Stringify.valueAlloc(arena, res, .{}) catch "";
         task.done.call(.{ .ok = json });
+    }
+
+    /// Runs a search on a worker task and posts its page to the loop.
+    pub fn runSearch(self: *Core, task: *SearchTask) void {
+        defer task.deinit(self.gpa);
+        const outcome: protocol.Response.Outcome = if (self.searchPage(task)) |page|
+            .{ .result = .{ .search = page } }
+        else |err|
+            .{ .err = .{ .code = if (err == error.OutOfMemory) .busy else .search_failed } };
+        self.events.putUncancelable(self.io, .{ .search_done = .{
+            .reply = task.reply,
+            .outcome = outcome,
+        } }) catch unreachable;
+    }
+
+    fn searchPage(self: *Core, task: *SearchTask) !protocol.SearchResult {
+        const span = trace.begin("session.search");
+        defer span.end();
+        const arena = task.arena.allocator();
+        var numbers: std.ArrayList(u32) = .empty;
+        try numbers.appendSlice(arena, task.numbers);
+        if (task.every_agent) if (self.session_dir) |dir| {
+            for (try Journal.agentNumbers(arena, self.io, dir, self.id)) |number| {
+                if (std.mem.findScalar(u32, numbers.items, number) == null) try numbers.append(arena, number);
+            }
+        };
+        var pages: search.Pages = .{ .arena = arena, .limit = task.limit };
+        for (numbers.items) |number| {
+            const before = if (task.cursor) |cursor| cursor.of(number) orelse continue else null;
+            const id = if (number == 0) self.id else try arena.print("{s}/{d}", .{ self.id, number });
+            try pages.add(number, try self.searchAgent(arena, number, &task.query, .{
+                .agent = id,
+                .child = number > 0,
+                .before = before,
+                .limit = task.limit + 1,
+                .abort = task.abort,
+            }));
+        }
+        return wire.own(protocol.SearchResult, self.gpa, try pages.result());
+    }
+
+    fn searchAgent(
+        self: *Core,
+        arena: std.mem.Allocator,
+        number: u32,
+        query: *const search.Query,
+        scope: search.Scope,
+    ) !search.Found {
+        if (self.session_dir) |dir| {
+            if (try Journal.openSaved(self.io, dir, self.id, number)) |saved| {
+                defer saved.file.close(self.io);
+                if (saved.form == .plain) {
+                    return search.scanFile(self.gpa, arena, self.io, saved.file, query, scope);
+                }
+                const text = try Journal.readGzipFile(self.gpa, self.io, saved.file);
+                defer self.gpa.free(text);
+                return search.scanText(self.gpa, arena, text, query, scope);
+            }
+        }
+        const session = self.beginHistoryRead(scope.agent) orelse return .{};
+        defer self.endHistoryRead(session);
+        const journal = session.journal orelse return .{};
+        const text = try journal.snapshot(self.gpa);
+        defer self.gpa.free(text);
+        if (text.len == 0) return .{};
+        return search.scanText(self.gpa, arena, text, query, scope);
     }
 
     /// Transcribes `prompt_send.audio` on a worker task and posts the resulting voice prompt back to the loop.
@@ -6587,6 +6681,7 @@ const Answered = enum {
     restart_failed,
     unknown_action,
     action_failed,
+    search_failed,
     unsupported,
     unreadable,
     invalid,
@@ -6853,6 +6948,15 @@ const Harness = struct {
     /// Sends a request and returns whether it was done, or why it failed.
     fn roundTrip(self: *Harness, method: Request.Method) !Answered {
         return self.roundTripFrom(self.log.deliveries(), method);
+    }
+
+    /// The page that the core returns for `wanted` from the client of `log`,
+    /// which owns it.
+    fn searchFrom(self: *Harness, log: *EventLog, wanted: protocol.SearchRequest) !protocol.SearchResult {
+        const owned = try owned_mem.dupe(testing.allocator, wanted);
+        try testing.expectEqual(.ok, try self.roundTripOn(log, .{ .search = owned }));
+        const answered = log.events.last() orelse return error.NoResponse;
+        return answered.response.outcome.result.search;
     }
 
     /// `roundTrip` from `from`, whose responses reach the log.
@@ -10224,6 +10328,60 @@ test "a session without a file replays its conversation" {
             .reply => |reply| try testing.expectEqualStrings("done", reply.text),
             else => {},
         };
+    }
+}
+
+test "a search finds entries of a session without a file, without attaching" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        const journal = try testing.allocator.create(Journal);
+        try journal.createMemory(testing.allocator, io, "/work");
+        var options = testOptions(&.{});
+        options.journal = journal;
+        var probe: EventLog = .{ .io = io };
+        defer probe.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{.{ .text = &.{"all is done"} }}, options);
+        defer harness.deinit();
+        try harness.run("get it done");
+
+        const page = try harness.searchFrom(&probe, .{ .text = "DONE", .limit = 1 });
+        try testing.expectEqual(1, page.hits.len);
+        try testing.expectEqual(.reply, page.hits[0].kind);
+        try testing.expectEqualStrings(harness.core.id, page.hits[0].agent);
+        try testing.expectEqualStrings("all is ", page.hits[0].snippet.before);
+        try testing.expectEqualStrings("done", page.hits[0].snippet.match);
+
+        const next = try harness.searchFrom(&probe, .{ .text = "DONE", .limit = 1, .before = page.cursor });
+        try testing.expectEqual(1, next.hits.len);
+        try testing.expectEqual(.user_message, next.hits[0].kind);
+        try testing.expectEqual(null, next.cursor);
+    }
+}
+
+test "a search with bad params is refused" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var harness: Harness = undefined;
+        try harness.init(io, &.{});
+        defer harness.deinit();
+        const long: [protocol.SearchRequest.max_text_bytes + 1]u8 = @splat('x');
+        for ([_]protocol.SearchRequest{
+            .{ .limit = 0 },
+            .{ .limit = protocol.SearchRequest.max_limit + 1 },
+            .{ .kinds = &.{} },
+            .{ .text = &long },
+            .{ .before = "later" },
+        }) |request| {
+            const owned = try owned_mem.dupe(testing.allocator, request);
+            try testing.expectEqual(.invalid, try harness.roundTrip(.{ .search = owned }));
+        }
+        const unknown = try owned_mem.dupe(testing.allocator, protocol.SearchRequest{ .agent = "nobody" });
+        try testing.expectEqual(.unknown_agent, try harness.roundTrip(.{ .search = unknown }));
     }
 }
 
@@ -24099,6 +24257,18 @@ test "after a restart, the child agents of the session's files are in the tree, 
 
         try harness.sendFrom(listing.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try listing.waitFor(.response, 1);
+        const replies = try harness.searchFrom(&listing, .{ .kinds = &.{.reply} });
+        var found: [2]u32 = @splat(0);
+        for (replies.hits) |hit| {
+            const from_first = std.mem.eql(u8, first_id, hit.agent);
+            if (!from_first) try testing.expectEqualStrings(second_id, hit.agent);
+            found[@intFromBool(!from_first)] += 1;
+        }
+        try testing.expectEqual([2]u32{ 2, 1 }, found);
+        const deep_hits = try harness.searchFrom(&listing, .{ .agent = second_id, .text = "deep" });
+        try testing.expectEqual(1, deep_hits.hits.len);
+        const spawns = try harness.searchFrom(&listing, .{ .agent = first_id, .tool = "agent.spawn" });
+        try testing.expectEqualStrings(first_id ++ "/b", spawns.hits[0].call_id);
         const listed = try attachedAgents(arena, &listing);
         for (listed, 0..) |*agent, idx| {
             if (idx > 0) try testing.expect(attachedRun(&listing, agent.id).?.active_ms > 0);
@@ -32233,6 +32403,12 @@ fn testIdleCompressRootAndChild(io: std.Io, unload: Core.Unload) !void {
     const child_hist = (try harness.core.readHistory(arena, child_id, null, false)) orelse
         return error.TestUnexpectedResult;
     try testing.expectEqual(@as(usize, 2), child_hist.len);
+
+    var searches: EventLog = .{ .io = io };
+    defer searches.deinit();
+    const page = try harness.searchFrom(&searches, .{ .text = "child done", .kinds = &.{.reply} });
+    try testing.expectEqual(1, page.hits.len);
+    try testing.expectEqualStrings(child_id, page.hits[0].agent);
 
     var root_replay: EventLog = .{ .io = io };
     defer root_replay.deinit();

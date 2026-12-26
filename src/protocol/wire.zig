@@ -747,6 +747,17 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 5, .method = .{ .unsubscribe = null } },
         .{ .id = 6, .method = .{ .replay = .{ .agent = "20260102T030405-0123abcd" } } },
         .{ .id = 7, .method = .{ .replay = .{ .agent = "20260102T030405-0123abcd", .before = 120, .limit = 50 } } },
+        .{ .id = 7, .method = .{ .search = .{} } },
+        .{ .id = 7, .method = .{ .search = .{
+            .agent = "20260102T030405-0123abcd",
+            .kinds = &.{ .tool_call, .tool_result },
+            .text = tricky,
+            .tool = "bash",
+            .since = 1,
+            .until = 2,
+            .limit = 5,
+            .before = "0:3.1",
+        } } },
         .{ .id = 15, .method = .{ .agent_update = .{ .agent = "", .level = .high } } },
         .{ .id = 23, .method = .{ .agent_update = .{ .agent = "20260102T030405-0123abcd", .title = tricky } } },
         .{
@@ -1113,6 +1124,7 @@ test "any line reads as a delivery or fails with Invalid" {
                 .sandbox_run => "{\"deny\":\"no\"}",
                 .restart => "{\"pending\":\"busy\"}",
                 .status => "{\"session\":{}}",
+                .search => "{\"hits\":[],\"cursor\":null}",
                 else => if (@FieldType(Result, @tagName(method)) == void) "null" else @compileError(@tagName(method)),
             };
             lines[id] = std.fmt.comptimePrint("{{\"id\":{d},\"result\":{s}}}", .{ id, result });

@@ -107,6 +107,24 @@ An attached UI reports its active views of a surface with `surface_view`:
 
 Each view entry carries positive paired dimensions: `cols`/`rows` (character cells), `width`/`height` (pixels), or both. Send an empty `views` array when no view displays that surface. The core clears a connection's views automatically on `detach` or disconnect.
 
+## Search the transcripts
+
+Send `search` to find entries in the transcripts of the session, including history that the client has not loaded. A client can search without attaching or subscribing:
+
+```json
+{"id":9,"method":"search","params":{"text":"timeout","kinds":["user_message","reply"],"limit":20}}
+```
+
+An entry must pass every filter. Without `agent`, the search covers every agent of the session. `text` matches one phrase, and ASCII letters match in either case. Use `tool` to find the calls and results of one tool, and `since` and `until` to select a time range. The search covers only entries that UIs show.
+
+The result holds the latest hits first:
+
+```json
+{"id":9,"result":{"hits":[{"agent":"abc","kind":"reply","time":1700000000000,"call_id":"","snippet":{"before":"The ","match":"timeout","after":" is too short"},"replay_before":42}],"cursor":"0:41.0.0"}}
+```
+
+When `cursor` is set, more hits remain. Send the same filters with `before` set to that cursor to get the next page. Do not parse the cursor. To show the history around a hit, pass its `agent` and `replay_before` to `replay` as `agent` and `before`.
+
 ## Custom MIME types
 
 Content parts form a recursive tree via `parts` (nested up to 16 levels deep) and carry a `bundle` map of MIME types to payloads plus an optional `layout` (`"stack"` by default, omitted on the wire when `"stack"`, or `"tabs"` for interactive tab bars). Declare supported MIME types in `attach.accept` so the core delivers matching entries and falls back to `text/plain` for unsupported types.

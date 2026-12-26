@@ -1181,6 +1181,24 @@ fn splitPartsForModel(
     return parts;
 }
 
+/// The parts of `body` that UIs show. The result shares its text with `body`.
+pub fn uiBody(arena: std.mem.Allocator, body: Body) std.mem.Allocator.Error!Body {
+    return uiBodyDepth(arena, body, 0);
+}
+
+fn uiBodyDepth(arena: std.mem.Allocator, parts: Body, depth: usize) std.mem.Allocator.Error!Body {
+    if (parts.len == 0 or depth >= max_depth) return &.{};
+    var kept: std.ArrayList(Part) = .empty;
+    for (parts) |part| {
+        if (!part.audience.ui()) continue;
+        var shown = part;
+        shown.audience = .both;
+        shown.parts = if (part.parts.len > 0) try uiBodyDepth(arena, part.parts, depth + 1) else &.{};
+        try kept.append(arena, shown);
+    }
+    return kept.items;
+}
+
 pub fn bodyText(arena: std.mem.Allocator, body: Body) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try bodyTextDepth(arena, body, &out, 0);
