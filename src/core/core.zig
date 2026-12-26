@@ -426,6 +426,8 @@ pub const Core = struct {
         quiescent_hooks_ran,
         /// The shutdown grace period for `agent_quiescent` hooks expired.
         quiescent_grace_expired: u64,
+        /// The earliest time limit of an agent's work passed.
+        work_time_expired: u64,
         /// The loop ends once its work ended.
         end,
         /// The function of an action ended.
@@ -2817,6 +2819,7 @@ pub const Core = struct {
             .worked,
             .quiescent_hooks_ran,
             .quiescent_grace_expired,
+            .work_time_expired,
             .warm_fired,
             .idle_compress_fired,
             => {},
@@ -4282,6 +4285,17 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .quiescent_grace_expired = generation }) catch unreachable;
     }
 
+    /// Posts `work_time_expired` after `wait_ns` unless `cancel` is set first.
+    pub fn workTimeWorker(self: *Core, generation: u64, wait_ns: u64, cancel: *WarmCancel) void {
+        defer cancel.release(self.gpa);
+        const timeout: std.Io.Timeout = .{ .duration = .{
+            .raw = .fromNanoseconds(@intCast(@min(wait_ns, std.math.maxInt(i64)))),
+            .clock = .awake,
+        } };
+        if (cancel.abort.wait(self.io, timeout)) return;
+        self.events.putUncancelable(self.io, .{ .work_time_expired = generation }) catch unreachable;
+    }
+
     const WarmUsageCapture = struct {
         usage: ?provider.Usage = null,
 
@@ -4886,6 +4900,7 @@ pub const Core = struct {
         status: Jobs.Status = .completed,
         header: []const u8 = "",
         text: []const u8 = "",
+        outcome: WorkOutcome = .{},
 
         pub fn create(gpa: std.mem.Allocator, io: std.Io, agent_id: []const u8) std.mem.Allocator.Error!*Reply {
             const self = try gpa.create(Reply);
@@ -4905,14 +4920,23 @@ pub const Core = struct {
             gpa.free(self.agent_id);
             if (self.header.len > 0) gpa.free(self.header);
             if (self.text.len > 0) gpa.free(self.text);
+            self.outcome.deinit(gpa);
             self.* = undefined;
             gpa.destroy(self);
         }
 
-        /// Sets the result and wakes the waiters. Takes `header` and `text`.
-        pub fn resolve(self: *Reply, status: Jobs.Status, header: []const u8, text: []const u8) void {
+        /// Sets the result and wakes the waiters. Takes `header`, `text` and
+        /// `outcome`.
+        pub fn resolve(
+            self: *Reply,
+            status: Jobs.Status,
+            header: []const u8,
+            text: []const u8,
+            outcome: WorkOutcome,
+        ) void {
             std.debug.assert(!self.done.isSet());
             self.status = status;
+            self.outcome = outcome;
             self.header = header;
             self.text = text;
             self.done.set(self.io);
@@ -4943,6 +4967,33 @@ pub const Core = struct {
         }
     };
 
+    /// How an agent's work ended, with its last reply.
+    pub const WorkOutcome = struct {
+        end: agents.WorkEnd = .stopped,
+        /// The agent's last reply. Empty when it has none.
+        text: []const u8 = "",
+        /// Why the work did not complete. Empty when it completed.
+        problem: []const u8 = "",
+
+        pub fn dupe(self: WorkOutcome, gpa: std.mem.Allocator) std.mem.Allocator.Error!WorkOutcome {
+            const text = if (self.text.len > 0) try gpa.dupe(u8, self.text) else "";
+            errdefer if (text.len > 0) gpa.free(text);
+            const problem = if (self.problem.len > 0) try gpa.dupe(u8, self.problem) else "";
+            return .{ .end = self.end, .text = text, .problem = problem };
+        }
+
+        pub fn deinit(self: WorkOutcome, gpa: std.mem.Allocator) void {
+            if (self.text.len > 0) gpa.free(self.text);
+            if (self.problem.len > 0) gpa.free(self.problem);
+        }
+    };
+
+    pub const WaitResult = union(enum) {
+        ended: WorkOutcome,
+        /// Why the wait itself failed.
+        err: []const u8,
+    };
+
     pub const Spawned = struct {
         agent: []const u8,
         number: u32,
@@ -4966,6 +5017,13 @@ pub const Core = struct {
         /// Variables that the agent has before its first run. Its journal
         /// saves them.
         vars: []const InitialVar = &.{},
+        /// `provider/name`. Null for the model of its definition, or of the
+        /// caller.
+        model: ?[]const u8 = null,
+        /// Null for the level of its definition, or of the caller.
+        thinking: ?protocol.Level = null,
+        /// Each field that is set replaces that limit of its definition.
+        limits: agents.WorkLimits = .{},
     };
 
     pub const InitialVar = struct { name: []const u8, json: []const u8 };
@@ -5182,12 +5240,17 @@ pub const Core = struct {
             .err => |msg| return .{ .err = msg },
         };
 
+        var changed = definition.*;
+        if (request.model) |model| changed.model = model;
+        if (request.thinking) |level| changed.thinking = level;
+        changed.limits = changed.limits.with(request.limits);
+
         const session = switch (self.createChildSession(arena, .{
             .caller_id = caller,
             .depth = snap.depth,
             .title = request.title,
             .parent = snap.metadata,
-            .definition = definition,
+            .definition = &changed,
             .place = target_place,
             .vars = request.vars,
         })) {
@@ -5410,22 +5473,11 @@ pub const Core = struct {
         number: u32,
         abort: *const Latch,
     ) tools.Result {
-        return self.waitFromCancelable(arena, caller, number, abort, null);
-    }
-
-    pub fn waitFromCancelable(
-        self: *Core,
-        arena: std.mem.Allocator,
-        caller: ?[]const u8,
-        number: u32,
-        abort: *const Latch,
-        cancel: ?*const Latch,
-    ) tools.Result {
         var operation: Operation = .{ .kind = .wait, .caller = caller, .number = number, .arena = arena };
         self.operate(&operation);
         const reply = operation.reply orelse return tools.plainResult(arena, operation.text, operation.is_error);
         defer reply.release();
-        if (!reply.waitDone(abort, cancel)) {
+        if (!reply.waitDone(abort, null)) {
             const text = arena.print("the wait ended before agent {d} was quiescent", .{number}) catch
                 "the wait ended before the agent was quiescent";
             return tools.plainResult(arena, text, true);
@@ -5433,6 +5485,30 @@ pub const Core = struct {
         const text = workText(arena, reply.header, reply.text) catch
             return tools.plainResult(arena, "out of memory", true);
         return tools.plainResult(arena, text, reply.status != .completed);
+    }
+
+    /// Waits until the agent `number` is quiescent, as `caller`, and returns
+    /// how its work ended, in `arena`. Setting `abort` or `cancel` ends only
+    /// the wait. Callable from any task but the loop's.
+    pub fn waitOutcome(
+        self: *Core,
+        arena: std.mem.Allocator,
+        caller: ?[]const u8,
+        number: u32,
+        abort: *const Latch,
+        cancel: ?*const Latch,
+    ) WaitResult {
+        var operation: Operation = .{ .kind = .wait, .caller = caller, .number = number, .arena = arena };
+        self.operate(&operation);
+        const reply = operation.reply orelse
+            return if (operation.outcome) |outcome| .{ .ended = outcome } else .{ .err = operation.text };
+        defer reply.release();
+        if (!reply.waitDone(abort, cancel)) {
+            const text = arena.print("the wait ended before agent {d} was quiescent", .{number}) catch
+                "the wait ended before the agent was quiescent";
+            return .{ .err = text };
+        }
+        return .{ .ended = reply.outcome.dupe(arena) catch return .{ .err = "out of memory" } };
     }
 
     /// Waits until the agent `number` is quiescent, as `caller`, and returns
@@ -5554,6 +5630,8 @@ pub const Core = struct {
         text: []const u8 = "",
         /// For a wait on an agent that already finished: its reply text.
         reply_text: []const u8 = "",
+        /// For a wait on an agent that already finished: how its work ended.
+        outcome: ?WorkOutcome = null,
         is_error: bool = false,
         /// For a wait on an agent that is not quiescent: its reply. The
         /// operation holds a reference.
@@ -5711,7 +5789,8 @@ pub const Core = struct {
         const arena = arena_state.allocator();
         const place = parent.place;
         const name = loaded.meta.agent orelse agents.default.name;
-        const inherited = try resolveRestoredAgent(arena, parent, place, name);
+        var inherited = try resolveRestoredAgent(arena, parent, place, name);
+        if (loaded.meta.limits) |saved| inherited.limits = .{ .turns = saved.turns, .time = saved.time };
         const selection = self.restoredSelection(&inherited, caller, parent.selection, loaded.selection);
         const jobs = try owned_mem.dupe(gpa, loaded.restart_jobs);
         errdefer owned_mem.deinit(gpa, jobs);
@@ -14702,13 +14781,30 @@ test "a request that the provider refused for its size compacts once and goes ag
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
+        const Turns = struct {
+            seen: [8]u32 = undefined,
+            len: usize = 0,
+
+            const Self = @This();
+
+            fn started(ctx: ?*anyopaque, _: std.mem.Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
+                const self: *Self = @ptrCast(@alignCast(ctx orelse return));
+                self.seen[self.len] = prompt.turn;
+                self.len += 1;
+            }
+        };
+        var turns: Turns = .{};
+        const hooks = [_]Hook{.{ .name = "turns", .ctx = &turns, .turn_start = Turns.started }};
+        const registry: Registry = .{ .tools = .empty, .hooks = &hooks };
+        var options = compactingOptions();
+        options.registry = &registry;
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{ .text = &.{"answer"} },
             .{ .fail = error.ContextOverflow, .detail = "HTTP 400: prompt is too long" },
             .{ .text = &.{"the summary"} },
             .{ .text = &.{"done"} },
-        }, compactingOptions());
+        }, options);
         defer harness.deinit();
 
         try harness.run("first");
@@ -14719,6 +14815,7 @@ test "a request that the provider refused for its size compacts once and goes ag
             .{ .summary = "the summary" },
             .{ .user = .{ .text = "second" } },
         }, harness.request(3).messages);
+        try testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, turns.seen[0..turns.len]);
     }
 }
 
@@ -20797,6 +20894,7 @@ const LifecycleHooks = struct {
     fn quiesced(
         ctx: ?*anyopaque,
         run: tools.Context.Metadata,
+        _: agents.WorkEnd,
         abort: ?*const Latch,
         _: *Diagnostics,
     ) anyerror!void {
@@ -20841,7 +20939,96 @@ const LifecycleHooks = struct {
     }
 };
 
-test "a spawned agent has its initial variables before its first run and keeps them in its journal" {
+test "an agent stops when it would pass its turn limit" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"one"}, .calls = &.{toolCall("a", "echo", "{}")}, .finish = .tool_calls },
+            .{ .text = &.{"two"}, .calls = &.{toolCall("b", "echo", "{}")}, .finish = .tool_calls },
+        }, options);
+        defer harness.deinit();
+        const core = harness.core;
+        var never: Latch = .{};
+        const limited = core.spawnFrom(arena, core.id, .{ .title = "a", .prompt = "go", .limits = .{ .turns = 2 } });
+        const ended = core.waitOutcome(arena, null, limited.ok.number, &never, null).ended;
+        try testing.expectEqual(agents.WorkEnd{ .limit = .turns }, ended.end);
+        try testing.expectEqualStrings("two", ended.text);
+        try testing.expectEqual(2, harness.script.count());
+    }
+}
+
+test "an agent stops at its time limit" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"slow"}, .wait_for_abort = true },
+        }, options);
+        defer harness.deinit();
+        const core = harness.core;
+        var never: Latch = .{};
+        const limited = core.spawnFrom(arena, core.id, .{ .title = "a", .prompt = "go", .limits = .{ .time = 0.05 } });
+        const ended = core.waitOutcome(arena, null, limited.ok.number, &never, null).ended;
+        try testing.expectEqual(agents.WorkEnd{ .limit = .time }, ended.end);
+    }
+}
+
+test "an agent that ends within its limits completes" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"enough"} },
+        }, options);
+        defer harness.deinit();
+        const core = harness.core;
+        var never: Latch = .{};
+        const limited = core.spawnFrom(arena, core.id, .{
+            .title = "a",
+            .prompt = "go",
+            .limits = .{ .turns = 1, .time = 60 },
+        });
+        const ended = core.waitOutcome(arena, null, limited.ok.number, &never, null).ended;
+        try testing.expectEqual(agents.WorkEnd.completed, ended.end);
+        try testing.expectEqualStrings("enough", ended.text);
+
+        const missing = core.spawnFrom(arena, core.id, .{ .title = "b", .prompt = "go", .model = "nowhere/none" });
+        try testing.expectEqualStrings(
+            "not run: the model nowhere/none of the agent default is not available",
+            missing.err,
+        );
+    }
+}
+
+test "a spawned agent has its variables before its first run and keeps them and its limits when resumed" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -20889,6 +21076,7 @@ test "a spawned agent has its initial variables before its first run and keeps t
                 .title = "triage",
                 .prompt = "go",
                 .vars = &.{ .{ .name = "triage.event", .json = "7" }, .{ .name = "route", .json = "\"wake\"" } },
+                .limits = .{ .turns = 3, .time = 60 },
             });
             try testing.expectEqual(1, spawned.ok.number);
             try harness.waitQuiescent(UnloadDir.sid ++ "/1");
@@ -20896,11 +21084,19 @@ test "a spawned agent has its initial variables before its first run and keeps t
         const wanted = "{\"triage.event\":7,\"route\":\"wake\"}";
         try testing.expectEqualStrings(wanted, probe.seen[0..probe.len]);
 
-        var file: Journal = undefined;
-        var loaded = try file.openAgent(testing.allocator, io, store.sessions, UnloadDir.sid, 1, null);
-        defer file.close();
-        defer loaded.deinit(testing.allocator);
-        try testing.expectEqualStrings(wanted, loaded.agent_vars);
+        options.journal = null;
+        var resumed: Harness = undefined;
+        try resumed.initOptions(io, &.{}, options);
+        defer resumed.deinit();
+        const child = UnloadDir.sid ++ "/1";
+        try resumed.waitQuiescent(child);
+        const vars = try resumed.core.agentVars(testing.allocator, child);
+        defer testing.allocator.free(vars);
+        try testing.expectEqualStrings(wanted, vars);
+        const seen = (try resumed.core.enterSessionSnapshot(arena, child)) orelse return error.TestUnexpectedResult;
+        defer resumed.core.leave(seen.place);
+        const definition = seen.metadata.agent orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(agents.WorkLimits{ .turns = 3, .time = 60 }, definition.limits);
     }
 }
 
@@ -30526,7 +30722,7 @@ test "a reply returns the same result to every waiter" {
     const reply = try Core.Reply.create(testing.allocator, testing.io, "agent");
     reply.retain();
     reply.retain();
-    reply.resolve(.completed, try testing.allocator.dupe(u8, "header"), try testing.allocator.dupe(u8, "text"));
+    reply.resolve(.completed, try testing.allocator.dupe(u8, "header"), try testing.allocator.dupe(u8, "text"), .{});
     for (0..2) |_| {
         try testing.expect(reply.waitDone(null, null));
         try testing.expectEqual(Jobs.Status.completed, reply.status);

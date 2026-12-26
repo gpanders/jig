@@ -214,12 +214,12 @@ Most callbacks belong to an agent: agent lifecycle and tool hooks, tool calls, a
 | `ctx.post(options)` | All callbacks | Posts a session entry to one or more agents. `name` is a namespaced entry name (`namespace.name`, lowercase letters, digits, and underscores, with `jig` reserved). `text` is non-empty presentation text. `data` is any JSON value. An entry needs at least one of `name`, `text`, or `data`. `options.to` is an agent number, a list of numbers, or omitted to target `ctx`'s own agent (the root agent when `ctx` has no agent). Optional `visibility` is `"both"` (default), `"user"`, or `"agent"`, requires `text`, and controls whether the user and the model receive `text`. Data is never serialized into model context or shown to the user. Optional `delivery` sets how the model receives `text`. `"queue"` (default) delivers it before the recipient's next request and starts an idle recipient. `"defer"` waits for the recipient's next run. `"interrupt"` ends the recipient's current turn. An agent may interrupt only itself or agents below it. Setting `delivery` on an entry whose text the model does not receive raises an error. Such an entry never starts or interrupts a run. The model receives the text in `<message>` tags. The tags carry `name` when the entry has one and `from-agent="N"` when an agent posted it. The tags are not a security boundary, because a post's text can contain tags of its own. Jig records the entry in the session journal or keeps it in memory when persistence is disabled. Raises on invalid options. Returns `true` on delivery, or `nil` and an error string when delivery is refused. A script in the `lua` tool posts with `jig.post(options)`, which takes the same options. Its entries come from the script's agent (`from-agent="N"`), its default recipient is that agent, and it may not interrupt that agent. |
 | `ctx.usage(options?)` | All callbacks | Returns token, cost, and context usage for this agent's tree in the same shape as `jig.usage()`, or `nil` when `ctx` has no agent. Pass `{ include_children = false }` to exclude descendants. In the `lua` tool, `jig.usage(options?)` accepts the same option for the calling agent. |
 | `ctx.compact(options?)` | All callbacks | Queues a compaction of this agent's tree. Optional `options` table accepts `{ instructions = "..." }` appended to the compaction prompt, and raises on invalid options. Returns `true` if compaction was scheduled, or `false` when the tree is busy, no usable model is selected, or `ctx` has no agent. |
-| `ctx.spawn(options)` | All callbacks | Starts a child agent under `ctx`'s agent with an initial prompt and returns `{ number, agent }`, or `nil` and an error string. It opens no job. Use `ctx.wait` to wait for the agent. `options` has `title` (non-empty), `prompt` (non-empty), optional `agent` (definition name, defaulting to `"default"`), optional `cwd` (existing directory, absolute or relative to the caller's working directory), and optional `vars` (a table of [agent variables](#callback-context) that the child agent has before its first run, saved in its journal). Refuses when `depth` or `agents` in `jig.limits` would be exceeded or when `ctx` has no agent. |
-| `ctx.wait(number)` | Yieldable callbacks | Waits until agent `number` becomes quiescent and returns its result text, or `nil` and an error string. Yields only the calling callback without blocking the core loop; raises an error if called outside a yieldable callback. The target must be below `ctx`'s agent (a `ctx` with no agent acts as the user and may wait on any agent). |
+| `ctx.spawn(options)` | All callbacks | Starts a child agent under `ctx`'s agent with an initial prompt and returns `{ number, agent }`, or `nil` and an error string. It opens no job. Use `ctx.wait` to wait for the agent. `options` has `title` (non-empty), `prompt` (non-empty), optional `agent` (definition name, defaulting to `"default"`), optional `cwd` (existing directory, absolute or relative to the caller's working directory), and optional `vars` (a table of [agent variables](#callback-context) that the child agent has before its first run, saved in its journal). Optional `model` and `thinking` replace the model and level of the definition. Optional `limits` sets [limits on its work](configuration.md#work-limits). Refuses when the model is not available, when `depth` or `agents` in `jig.limits` would be exceeded or when `ctx` has no agent. |
+| `ctx.wait(number)` | Yieldable callbacks | Waits until agent `number` becomes quiescent and returns how its work ended, or `nil` and an error string when it cannot wait. The result has `reason` (`"completed"`, `"failed"`, `"stopped"`, or `"limit"`), `text` (the last reply, which can be incomplete), `error` (why the work did not complete), and `limit` (`"turns"` or `"time"` when `reason` is `"limit"`). Yields only the calling callback without blocking the core loop; raises an error if called outside a yieldable callback. The target must be below `ctx`'s agent (a `ctx` with no agent acts as the user and may wait on any agent). |
 | `ctx.interrupt(options?)` | All callbacks | Ends the current run of `options.agent` (defaulting to `ctx`'s agent), leaving jobs running, and returns the result text (including any prompts taken out of its queue), or `nil` and an error string. Optional `options.reason` sets a custom warning notice and history marker instead of `"interrupted"`. `ctx` may act on itself and its descendants (or any agent when `ctx` has no agent). |
 | `ctx.stop(options?)` | All callbacks | Stops `options.agent` (defaulting to `ctx`'s agent), every busy agent below it, and their jobs, returning the result text (including any returned queued prompts), or `nil` and an error string. `ctx` may act on itself and its descendants (or any agent when `ctx` has no agent). |
 | `ctx.jobs` | All callbacks | Read-only view of background jobs started by `ctx`'s agent. `ctx.jobs.list()` returns a list of `{ id, tool, label, progress, running, status, code?, signal?, elapsed }` tables (`status` is `"running"`, `"exited"`, `"signal"`, `"completed"`, `"failed"`, or `"stopped"`). `ctx.jobs.get(id)` returns one job table plus its buffered `output`, or `nil` if unknown. Without an agent, `list()` returns `{}` and `get(id)` returns `nil`. |
-| `ctx.agent` | Callbacks with an agent | The callback's agent: `id` (the session ID for the root, `<session ID>/<number>` for a child agent), `parent` (`nil` for the root), `name`, `description`, and `tools`, `model`, and `thinking` from its definition or parent. When `tools` is `nil`, the agent may use the session tools except those in `without`. `nil` in callbacks without an agent. Changes to the table have no effect. |
+| `ctx.agent` | Callbacks with an agent | The callback's agent: `id` (the session ID for the root, `<session ID>/<number>` for a child agent), `parent` (`nil` for the root), `name`, `description`, `tools`, `model`, and `thinking` from its definition or parent, and `limits`, its [work limits](configuration.md#work-limits). When `tools` is `nil`, the agent may use the session tools except those in `without`. `nil` in callbacks without an agent. Changes to the table have no effect. |
 | `ctx.vars` | Callbacks with an agent | The agent's variables, with the same functions as `jig.vars`. `ctx.vars.set(name, value, options?)` sets a JSON-encodable value, or removes it when `value` is `nil`. Pass `{ persist = true }` to save the value in the agent's journal and restore it when the session is resumed. `ctx.vars.get(name)` returns the agent's value or `nil`, even if the session has a variable with that name. `ctx.vars.list()` returns all of the agent's variables by name. An agent keeps its variables between runs and when the configuration is reloaded. UIs show an agent's value in place of the session's value with the same name. `nil` in callbacks without an agent. |
 | `ctx.after(seconds, fn)` | Callbacks with `ctx.agent` | Schedules `fn(ctx)` once after `seconds` (a finite number >= 0) with a context for the same agent. Returns a `jig.Timer` handle with `cancel()`. Absent (`nil`) when `ctx.agent` is `nil`. |
 | `ctx.async` | All callbacks | Runs functions concurrently (`all`, `race`, `timeout`), starts tasks that continue after the callback returns (`start`), and waits for them (`waitany`). See [Structured concurrency](library.md#structured-concurrency). |
@@ -358,13 +358,13 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | --- | --- | --- |
 | `agent_spawn` | Empty | None. |
 | `run_start` | Empty | None. |
-| `turn_start` | `prompt`, `tools`, `messages` | Change `prompt`, `tools`, or `messages`. |
+| `turn_start` | `turn`, `prompt`, `tools`, `messages` | Change `prompt`, `tools`, or `messages`. |
 | `tool_call` | `id`, `origin`, `name`, `args` | Return a reason or a dialog. |
 | `tool_result` | `call`, `details`, `output`, `is_error` | Change `output`, `details`, or `is_error`. |
 | `turn_end` | `usage` when available | None. |
 | `before_run_end` | Empty | Return a prompt to continue the run. |
 | `run_end` | Empty | None. |
-| `agent_quiescent` | Empty | None. |
+| `agent_quiescent` | `reason`, `limit` | None. |
 | `ui_attach` | `name`, `options` | Change `options`. |
 | `change_directory` | `old`, `new` | None. |
 | `surface_view` | `id`, `views` | None. |
@@ -375,7 +375,7 @@ Tool hooks expose `id` when available and `origin` (`model`, `script`, or `exten
 
 A turn is one model request, its reply, and any tool calls in that reply. These hooks run for turns in every agent, including child agents. Compaction requests are not turns and do not run turn hooks.
 
-`turn_start` runs before each turn's model request. `event.prompt` maps section names to section values. Edits apply to that turn only.
+`turn_start` runs before each turn's model request. `event.prompt` maps section names to section values. Edits apply to that turn only. `event.turn` is the number of the current turn. The first turn after the agent was quiescent is 1.
 
 A section is a string or a table. In a table, array elements are the section lines and string keys are nested subsections. Top-level sections render as `<section name="...">` tags. Shared `jig` subsections render first in order from most static to most dynamic (`docs`, `sandbox`, `skills`, `context`, `tools`, `agents`), followed by custom `jig` subsections sorted by name, then other top-level sections sorted by name, and finally a trailing `jig` section with `jig`'s lines and `directory`. This places the shared prefix before per-agent instructions and directory so child agents reuse the prompt cache. Other nested subsections render as Markdown headings sorted by name, one heading level deeper per level. Empty sections are omitted.
 
@@ -415,6 +415,16 @@ end)
 ```lua
 jig.on("turn_start", function(_, event)
   table.insert(event.messages, { name = "reminder.brief", text = "Keep your reply brief." })
+end)
+```
+
+This hook shows the model how many turns it has left:
+
+```lua
+jig.on("turn_start", function(ctx, event)
+  local limit = ctx.agent.limits.turns
+  if not limit then return end
+  table.insert(event.messages, ("You have %d turns remaining after this one."):format(limit - event.turn))
 end)
 ```
 
@@ -471,10 +481,10 @@ end)
 
 ### `agent_spawn` and `agent_quiescent`
 
-These hooks run for every agent, child agents too. `ctx.agent.parent` is `nil` for the root agent. `event` is empty.
+These hooks run for every agent, child agents too. `ctx.agent.parent` is `nil` for the root agent. The event of `agent_spawn` is empty.
 
 - `agent_spawn` runs once for each new agent, when its first run starts and before `run_start`. It does not run when a session is resumed, unless the agent has no reply yet. If the hook starts another agent, check `ctx.agent.parent` so that the new agent does not start one too.
-- `agent_quiescent` runs each time an agent becomes [quiescent](configuration.md#child-agents): its run ended, its background jobs ended, and no input would start a run. An agent that ends a run while a job still runs is not quiescent, so only `run_end` runs then. Agents below it can still run.
+- `agent_quiescent` runs each time an agent becomes [quiescent](configuration.md#child-agents): its run ended, its background jobs ended, and no input would start a run. An agent that ends a run while a job still runs is not quiescent, so only `run_end` runs then. Agents below it can still run. `event.reason` and `event.limit` are the same as in the result of `ctx.wait`.
 
 An agent does not wait for its `agent_quiescent` hooks. A new prompt can start a run while they run. A hook that wakes the agent, for example with `ctx.post`, makes it become quiescent again later, so the hook runs again. Such a hook needs a stop condition.
 

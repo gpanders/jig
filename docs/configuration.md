@@ -480,6 +480,25 @@ jig.agents.reviewer = {
 }
 ```
 
+#### Work limits
+
+`limits` in `jig.agents.<name>` or `ctx.spawn` limits an agent's work:
+
+| Field in `limits` | Description |
+| --- | --- |
+| `turns` | Maximum number of turns. A turn is one model request with its reply and tool calls. Retried requests and compaction do not count. |
+| `time` | Maximum time in seconds. |
+
+```lua
+jig.agents.scout = { description = "Find code.", limits = { turns = 20, time = 300 } }
+```
+
+Both limits apply from the time the agent becomes busy until it is quiescent. The next prompt starts the count again. So does a restart of the core. A turn that is in progress at the turn limit completes. When the agent reaches a limit, it stops as if by `ctx.stop`: its run, its jobs, and the busy agents below it stop.
+
+A field that `ctx.spawn` sets replaces that field of the definition. Agents below an agent do not inherit its limits. Limits on `default` also apply to the root agent.
+
+#### Tree limits
+
 | Field in `jig.limits` | Default | Description |
 | --- | --- | --- |
 | `depth` | `2` | How many levels of child agents the root agent can have below it. An agent at this depth does not get the `agent__spawn` tool. `0` turns off all `agent__*` tools; `nil` removes the limit. |

@@ -8,6 +8,7 @@ const builtin_mod = @import("builtin");
 const Latch = @import("../base/Latch.zig");
 const Locked = @import("../base/locked.zig").Locked;
 const trace = @import("../base/trace.zig");
+const agents = @import("../prompt/agents.zig");
 const system_prompt = @import("../prompt/prompt.zig");
 const provider = @import("../providers/provider.zig");
 const tools = @import("tools.zig");
@@ -77,6 +78,9 @@ pub const Prompt = struct {
     /// conversation history or sent to UIs.
     messages: []const provider.Posted = &.{},
     run: tools.Context.Metadata = .{},
+    /// The turn that the request belongs to. The first turn after the agent
+    /// was quiescent is 1.
+    turn: u32 = 0,
     /// Stops the hooks when the agent of the turn stops. Null leaves them to
     /// the host's latch.
     abort: ?*const Latch = null,
@@ -193,6 +197,7 @@ pub const Hook = struct {
     agent_quiescent: ?*const fn (
         ctx: ?*anyopaque,
         run: tools.Context.Metadata,
+        end: agents.WorkEnd,
         abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
@@ -869,10 +874,11 @@ pub const Registry = struct {
     pub fn agentQuiescent(
         self: *const Registry,
         about: tools.Context.Metadata,
+        end: agents.WorkEnd,
         abort: ?*const Latch,
         notify: ?tools.Notify,
     ) void {
-        self.dispatchVoid("agent_quiescent", .{ about, abort }, notify);
+        self.dispatchVoid("agent_quiescent", .{ about, end, abort }, notify);
     }
 
     pub fn hasRunStart(self: *const Registry) bool {

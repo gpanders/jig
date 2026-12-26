@@ -16,6 +16,20 @@ jig = {}
 ---@field cwd? string Optional working directory for the child agent, absolute or relative to the caller's working directory.
 ---@field vars? table<string, any> Agent variables that the child agent has before its first run, by name. Values must be JSON-encodable. The agent's journal saves them.
 
+---@field model? string Model as `provider/name`. Omit to use the model of the agent definition, or of this context's agent.
+---@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level. Omit to use the level of the agent definition, or of this context's agent.
+---@field limits? jig.WorkLimits Limits on the child agent's work. A field here replaces that field of the agent definition's `limits`.
+
+---@class jig.WorkLimits Limits on one period of an agent's work, from when it becomes busy until it is quiescent. When it reaches a limit, the agent stops as if by `ctx.stop`. Agents below it do not inherit the limits.
+---@field turns? integer Most turns. A turn is one model request with its reply and tool calls. Retried requests and compaction do not count.
+---@field time? number Most seconds.
+
+---@class jig.WorkResult How an agent's work ended.
+---@field reason "completed"|"failed"|"stopped"|"limit"
+---@field limit? "turns"|"time" The limit that ended the work. Set when `reason` is `"limit"`.
+---@field text string The agent's last reply, or an empty string. It can be incomplete when `reason` is not `"completed"`.
+---@field error? string Why the work did not complete.
+
 ---@class jig.Spawned Result returned by `ctx.spawn`.
 ---@field number integer Agent number of the spawned child agent.
 ---@field agent string Agent ID of the spawned child agent.
@@ -54,7 +68,7 @@ jig = {}
 ---@field usage fun(options?: jig.UsageOptions): jig.Usage? Returns token, cost, and context usage for this agent (including descendants by default; pass `{ include_children = false }` to exclude them), or nil outside an agent.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
 ---@field spawn fun(options: jig.SpawnOptions): jig.Spawned?, string? Spawns a child agent under this context's agent with its initial prompt and returns `{ number, agent }`, or nil and an error string. It opens no job. Use `ctx.wait` to wait for the agent.
----@field wait fun(agent: integer): string?, string? Waits until `agent` becomes quiescent and returns its result text, or nil and an error string. Raises an error outside a yieldable callback.
+---@field wait fun(agent: integer): jig.WorkResult?, string? Waits until `agent` becomes quiescent and returns how its work ended, or nil and an error string when it cannot wait. Raises an error outside a yieldable callback.
 ---@field interrupt fun(options?: jig.InterruptOptions): string?, string? Ends the current run of `options.agent` (defaulting to this context's agent) and returns the result text (including any returned queued prompts), or nil and an error string.
 ---@field stop fun(options?: jig.StopOptions): string?, string? Stops `options.agent` (defaulting to this context's agent), every busy agent below it, and their jobs, returning the result text (including any returned queued prompts), or nil and an error string.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
@@ -131,6 +145,7 @@ jig = {}
 ---@field without string[] The session tools that it may not use when `tools` is nil.
 ---@field model? string The model that its definition sets or takes from its parent agent.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" The thinking level that its definition sets or takes from its parent agent.
+---@field limits jig.WorkLimits The limits on its work. Empty when it has none.
 
 ---@class jig.RenderContext: jig.Context
 ---@field tools table<string, jig.ToolMethods|table<string, jig.ToolMethods>> Tools callable in this scope, by name. Unavailable tools are nil. The tool's own name refers to the tool it replaced.
@@ -241,6 +256,7 @@ jig.tool.namespaces = {}
 ---@field text string Text sent to the model.
 
 ---@class jig.event.TurnStart
+---@field turn integer The current turn. The first turn after the agent was quiescent is 1. `ctx.agent.limits.turns` holds the turn limit, if any.
 ---@field prompt table<string, jig.Section> System prompt sections for the turn. `jig` contains Jig's own sections: lines are the base prompt and subsections are `agents`, `context`, `directory`, `docs`, `sandbox` and `skills`. After hooks run, Jig adds `tools` to `jig`.
 ---@field tools table<string, jig.event.Tool> Offered tools keyed by name. Set a tool to nil to omit it from the turn. Hooks cannot add new tools.
 ---@field messages (string|jig.event.TurnMessage)[] Messages appended at the tail of this turn only. Never stored in history or shown in UIs. A string is a message without a name.
@@ -265,6 +281,8 @@ jig.tool.namespaces = {}
 ---@class jig.event.AgentSpawn
 
 ---@class jig.event.AgentQuiescent
+---@field reason "completed"|"failed"|"stopped"|"limit" How the agent's work ended.
+---@field limit? "turns"|"time" The limit that ended the work. Set when `reason` is `"limit"`.
 
 ---@class jig.event.RunStart
 
@@ -554,6 +572,7 @@ jig.resources.skills = {}
 ---@field tools? string[] Registered tool names. A list of only `"+name"` and `"-name"` entries adds and removes tools from the parent agent's tools. Omit to use the parent agent's tools.
 ---@field model? string Model as `provider/name`. Omit to use the model that the parent agent runs with.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level. Omit to use the level that the parent agent runs with.
+---@field limits? jig.WorkLimits Limits on the agent's work.
 ---@field prompt? string System prompt in place of Jig's base prompt. Omit to use the parent agent's prompt.
 
 ---@class jig.Agent: jig.DefaultAgent

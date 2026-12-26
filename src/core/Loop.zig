@@ -115,6 +115,10 @@ catalog: Core.CatalogState = .idle,
 warmer: CacheWarmer = .{},
 idle_timer: IdleTimer = .{},
 quiescent_grace: GraceTimer = .{},
+/// Fires at the earliest time limit of an agent's work.
+work_timer: GraceTimer = .{},
+/// Whether an agent waits to be stopped because it used its last turn.
+turn_limit_reached: bool = false,
 /// When the loop started, in Unix milliseconds.
 started_ms: i64 = 0,
 
@@ -1360,8 +1364,23 @@ pub const Node = struct {
     /// The reply of the agent's current work while a caller waits for it.
     /// The loop holds a reference.
     reply: ?*Core.Reply = null,
+    /// Its current period of work, or the last one while it is quiescent.
+    work: Work = .{},
 
     const State = enum { idle, running };
+
+    /// The time from when an agent becomes busy until it is quiescent.
+    const Work = struct {
+        active: bool = false,
+        /// Turns started. The first is 1.
+        turn: u32 = 0,
+        /// Awake timestamp of its time limit.
+        due_ns: ?i96 = null,
+        /// Whether the next turn would pass the turn limit.
+        out_of_turns: bool = false,
+        /// The limit that ended it.
+        limit: ?agents.WorkLimits.Kind = null,
+    };
 
     const Ended = struct { reason: protocol.AgentState.Ended.Reason, time: i64 };
 
@@ -1731,6 +1750,7 @@ pub fn main(core: *Core, root: *Session) void {
     self.publish();
     self.syncAllIdleCompress();
     while (self.shouldContinue()) {
+        self.stopOutOfTurns();
         self.unloadQuiescent();
         self.maybeReclaimReload();
         const queues = .{ .requests = &core.inbox, .events = &core.events };
@@ -1952,6 +1972,7 @@ pub fn main(core: *Core, root: *Session) void {
                     if (!self.quiescent_workers.idle()) self.quiescent_abort.set(core.io);
                 }
             },
+            .work_time_expired => |generation| if (generation == self.work_timer.generation) self.stopOverdue(),
             .stale => |serial| self.recover(serial),
             .marked => |serial| if (self.removeRestartMark(serial) and self.restarting_marks.items.len == 0) {
                 self.restarting_requester = null;
@@ -2112,6 +2133,7 @@ pub fn main(core: *Core, root: *Session) void {
     }
     self.disarmCacheWarm();
     self.disarmIdleCompress();
+    self.disarmWorkTimer();
     self.disarmQuiescentGrace();
     self.warm_workers.await(core.io);
     self.idle_group.await(core.io) catch |err| switch (err) {
@@ -2125,7 +2147,7 @@ pub fn main(core: *Core, root: *Session) void {
     var all = self.tree.iterate();
     while (all.next()) |agent| if (agent.reply) |reply| {
         agent.reply = null;
-        reply.resolve(.stopped, "", "");
+        reply.resolve(.stopped, "", "", .{});
         reply.release();
     };
     all = self.tree.iterateChildren();
@@ -4524,11 +4546,13 @@ fn restart(self: *Loop) void {
     }
     self.disarmCacheWarm();
     self.disarmIdleCompress();
+    self.disarmWorkTimer();
     self.warm_workers.await(self.core.io);
     self.idle_group.await(self.core.io) catch |err| switch (err) {
         error.Canceled => unreachable,
     };
     const err = replace.run(replace.ctx, kept, model, current.wanted);
+    self.syncWorkTimer();
     self.clearRestartState(false);
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
 }
@@ -5719,6 +5743,7 @@ fn startWait(self: *Loop, operation: *Core.Operation, target: *Node) void {
             if (outcome.header.len > 0) self.core.gpa.free(outcome.header);
             if (outcome.reply.len > 0) self.core.gpa.free(outcome.reply);
         }
+        operation.outcome = endOfWork(target).dupe(arena) catch return refuse(operation, "out of memory");
         operation.text = Core.workText(arena, outcome.header, outcome.reply) catch
             return refuse(operation, "out of memory");
         operation.is_error = outcome.status != .completed;
@@ -6083,12 +6108,116 @@ fn setFact(agent: *Node, event: Agent.Event) void {
     assert(out.items.len == 0);
 }
 
+/// Whether the run of `agent` sends the request of its current turn again,
+/// after a compaction made it shorter.
+fn repeatsTurn(agent: *const Node) bool {
+    return switch (agent.machine().state) {
+        .running => |run| run.overflowed,
+        .idle, .starting, .before_end, .ending => false,
+    };
+}
+
+fn beginWork(self: *Loop, agent: *Node) void {
+    agent.work = .{ .active = true };
+    const seconds = agent.session.require().agentDefinition().limits.time orelse return;
+    const wait_ns = std.math.lossyCast(i64, seconds * std.time.ns_per_s);
+    agent.work.due_ns = std.Io.Clock.awake.now(self.core.io).nanoseconds +| wait_ns;
+    self.syncWorkTimer();
+}
+
+fn endWork(self: *Loop, agent: *Node) void {
+    agent.work.active = false;
+    agent.work.out_of_turns = false;
+    if (agent.work.due_ns == null) return;
+    agent.work.due_ns = null;
+    self.syncWorkTimer();
+}
+
+/// Stops `agent` and the agents below it because its work reached `limit`.
+fn stopAtLimit(self: *Loop, agent: *Node, limit: agents.WorkLimits.Kind) void {
+    agent.work.limit = limit;
+    if (agent.machine().busy()) {
+        const gpa = self.core.gpa;
+        if (agent.stop_reason) |old| gpa.free(old);
+        agent.stop_reason = gpa.dupe(u8, limitText(limit)) catch null;
+    }
+    self.stopAgent(agent);
+}
+
+fn limitText(limit: agents.WorkLimits.Kind) []const u8 {
+    return switch (limit) {
+        .turns => "the agent reached its turn limit",
+        .time => "the agent reached its time limit",
+    };
+}
+
+fn stopOutOfTurns(self: *Loop) void {
+    if (!self.turn_limit_reached) return;
+    self.turn_limit_reached = false;
+    var all = self.tree.iterate();
+    while (all.next()) |agent| {
+        if (!agent.work.out_of_turns) continue;
+        agent.work.out_of_turns = false;
+        self.stopAtLimit(agent, .turns);
+    }
+}
+
+fn stopOverdue(self: *Loop) void {
+    self.disarmWorkTimer();
+    const now = std.Io.Clock.awake.now(self.core.io).nanoseconds;
+    var all = self.tree.iterate();
+    while (all.next()) |agent| {
+        const due = agent.work.due_ns orelse continue;
+        if (due > now) continue;
+        agent.work.due_ns = null;
+        self.stopAtLimit(agent, .time);
+    }
+    self.syncWorkTimer();
+}
+
+fn disarmWorkTimer(self: *Loop) void {
+    self.work_timer.generation +%= 1;
+    const cancel = self.work_timer.cancel orelse return;
+    cancel.cancel(self.core.io);
+    cancel.release(self.core.gpa);
+    self.work_timer.cancel = null;
+}
+
+/// Sets the timer to the earliest time limit, or clears it when there is none.
+fn syncWorkTimer(self: *Loop) void {
+    self.disarmWorkTimer();
+    if (self.ending) return;
+    var earliest: ?i96 = null;
+    var all = self.tree.iterate();
+    while (all.next()) |agent| {
+        const due = agent.work.due_ns orelse continue;
+        earliest = @min(earliest orelse due, due);
+    }
+    const due = earliest orelse return;
+    const core = self.core;
+    const wait_ns: u64 = @intCast(@max(0, due - std.Io.Clock.awake.now(core.io).nanoseconds));
+    const failed = "Cannot start a timer; the time limits of agents do not apply";
+    const cancel = Core.WarmCancel.create(core.gpa) catch return self.sendNotice(.err, failed);
+    self.idle_group.concurrent(core.io, Core.workTimeWorker, .{
+        core,
+        self.work_timer.generation,
+        wait_ns,
+        cancel,
+    }) catch {
+        cancel.release(core.gpa);
+        cancel.release(core.gpa);
+        return self.sendNotice(.err, failed);
+    };
+    self.work_timer.cancel = cancel;
+}
+
 /// Resolves the reply of `agent`, which is quiescent.
 fn finishWork(self: *Loop, agent: *Node) void {
     const reply = agent.reply orelse return;
     agent.reply = null;
     const outcome = workOutcome(self.core.gpa, agent);
-    reply.resolve(outcome.status, outcome.header, outcome.reply);
+    const ended = endOfWork(agent);
+    reply.resolve(outcome.status, outcome.header, outcome.reply, ended.dupe(self.core.gpa) catch .{ .end = ended.end });
     reply.release();
 }
 
@@ -6136,26 +6265,43 @@ const WorkOutcome = struct {
     reply: []const u8,
 };
 
-/// The result of the work on `agent`: a header, then its last reply or why
-/// its run ended.
-fn workOutcome(gpa: Allocator, agent: *const Node) WorkOutcome {
+/// How the last work of `agent` ended. Borrows from its session.
+fn endOfWork(agent: *const Node) Core.WorkOutcome {
     const oom = agent.machine().out_of_memory;
     const session = agent.session.require();
-    const reply = lastText(session);
-    const ending: []const u8 = if (oom)
-        "the child agent ran out of memory"
-    else if (session.restart_interrupted.load(.acquire))
-        Session.restart_aborted
+    const end: agents.WorkEnd = if (agent.work.limit) |limit|
+        .{ .limit = limit }
     else if (session.abort.isSet())
-        "the child agent was stopped"
-    else
-        session.problem.items;
-    const job_status: tools.Jobs.Status = if (session.abort.isSet())
         .stopped
     else if (oom or session.problem.items.len > 0)
         .failed
     else
         .completed;
+    const problem: []const u8 = if (oom)
+        "the child agent ran out of memory"
+    else if (session.restart_interrupted.load(.acquire))
+        Session.restart_aborted
+    else if (agent.work.limit) |limit|
+        limitText(limit)
+    else if (session.abort.isSet())
+        "the child agent was stopped"
+    else
+        session.problem.items;
+    return .{ .end = end, .text = lastText(session), .problem = problem };
+}
+
+/// The result of the work on `agent`: a header, then its last reply or why
+/// its run ended.
+fn workOutcome(gpa: Allocator, agent: *const Node) WorkOutcome {
+    const ended = endOfWork(agent);
+    const reply = ended.text;
+    const ending = ended.problem;
+    const session = agent.session.require();
+    const job_status: tools.Jobs.Status = switch (ended.end) {
+        .completed => .completed,
+        .failed => .failed,
+        .stopped, .limit => .stopped,
+    };
     const number = session.number;
     const header = gpa.print("agent {d} finished", .{number}) catch "";
     const body = if (reply.len > 0 and ending.len > 0)
@@ -6222,6 +6368,7 @@ fn runAgentSteps(self: *Loop, agent: *Node, initial: Agent.Event) void {
         self.tree.handle(agent.number, event, &out);
         if (!was_busy and agent.machine().busy()) {
             if (agent.parent() == null) self.disarmCacheWarm();
+            if (!agent.work.active) self.beginWork(agent);
             self.startActivity(agent);
         }
         next = self.executeAgent(agent, out.items);
@@ -6325,6 +6472,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
         .stop_jobs => self.stopJobs(agent),
         .quiesced => {
             _ = ensureFreshPlace(agent);
+            self.endWork(agent);
             self.finishWork(agent);
             if (agent.parent() != null) self.unload_pending = true;
             self.runQuiescentHooks(agent);
@@ -6345,6 +6493,7 @@ fn runQuiescentHooks(self: *Loop, agent: *Node) void {
     self.quiescent_workers.start(core.io, workQuiescent, .{
         core,
         agent.id,
+        endOfWork(agent).end,
         agent.session.require().notifier(),
         &self.quiescent_abort,
     }) catch {
@@ -6419,7 +6568,11 @@ fn executeRun(
 ) ?Agent.Event {
     switch (command) {
         .compact, .wait_tools, .prepare, .stream, .wait_retry => {
-            if (command == .prepare) _ = ensureFreshPlace(agent);
+            if (command == .prepare) {
+                _ = ensureFreshPlace(agent);
+                if (!repeatsTurn(agent)) agent.work.turn += 1;
+                agent.session.require().turn = agent.work.turn;
+            }
             if (self.runCommand(agent, command)) |event| return .{ .run = event };
             return null;
         },
@@ -6453,6 +6606,18 @@ fn executeRun(
             }
         },
         .add_events => self.addEvents(agent) catch return self.runOutOfMemory(agent, remaining),
+        .check_model => {
+            const session = agent.session.require();
+            if (!repeatsTurn(agent)) if (session.agentDefinition().limits.turns) |most| {
+                if (agent.work.turn >= most) {
+                    agent.work.out_of_turns = true;
+                    self.turn_limit_reached = true;
+                    return null;
+                }
+            };
+            const event = session.execute(command) catch return self.runOutOfMemory(agent, remaining);
+            if (event) |answered| return .{ .run = answered };
+        },
         .drop_shown => {
             self.clients.dropping = true;
             defer self.clients.dropping = false;
@@ -6597,7 +6762,13 @@ fn workStart(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context
     core.events.putUncancelable(core.io, .{ .started = agent }) catch unreachable;
 }
 
-fn workQuiescent(core: *Core, agent_id: []const u8, notify: tools.Notify, abort: *const Latch) void {
+fn workQuiescent(
+    core: *Core,
+    agent_id: []const u8,
+    end: agents.WorkEnd,
+    notify: tools.Notify,
+    abort: *const Latch,
+) void {
     defer core.events.putUncancelable(core.io, .quiescent_hooks_ran) catch unreachable;
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
@@ -6605,7 +6776,7 @@ fn workQuiescent(core: *Core, agent_id: []const u8, notify: tools.Notify, abort:
         return notify.send(notify.ctx, .err, "out of memory; the agent_quiescent hooks did not run");
     const seen = entered orelse return;
     defer core.leave(seen.place);
-    core.currentRegistry().agentQuiescent(seen.metadata, abort, notify);
+    core.currentRegistry().agentQuiescent(seen.metadata, end, abort, notify);
 }
 
 fn workBeforeEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata) void {

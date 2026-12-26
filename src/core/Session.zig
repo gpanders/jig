@@ -160,6 +160,8 @@ caller: ?[]const u8 = null,
 call_id: []const u8 = "",
 /// How many agents sit above the session's agent. The root session is at 0.
 depth: u32 = 0,
+/// The current turn of the agent's work, from 1. 0 before the first turn.
+turn: u32 = 0,
 /// Unix milliseconds when this session was last active, loaded from its journal.
 last_active_ms: i64 = 0,
 /// A child agent session's last problem, for its result.
@@ -532,6 +534,7 @@ fn record(self: *Session) u32 {
         .title = self.title,
         .depth = self.depth,
         .call = self.call_id,
+        .limits = if (self.agent) |def| .{ .turns = def.limits.turns, .time = def.limits.time } else null,
     };
     for (0..max_taken_ids) |_| {
         file.createAgent(core.io, dir, core.id, id, self.place.cwd, meta) catch |err| switch (err) {
@@ -1073,7 +1076,7 @@ pub fn addPrompts(self: *Session, prompts: []const provider.Prompt, time: i64) !
     }
 }
 
-fn agentDefinition(self: *const Session) *const agents.Definition {
+pub fn agentDefinition(self: *const Session) *const agents.Definition {
     if (self.agent) |agent| return agent;
     const set = self.place.agents orelse return &agents.default;
     return set.root();
@@ -1159,6 +1162,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
         .sections = sections,
         .tools = try self.toolSet(arena),
         .run = run,
+        .turn = self.turn,
         .abort = &self.abort,
     };
     const initial_names: []const []const u8 = if (run_hooks)

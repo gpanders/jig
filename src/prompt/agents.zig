@@ -18,6 +18,32 @@ pub const Limits = struct {
     jobs: ?u32 = 64,
 };
 
+/// Limits on one period of an agent's work, from when it becomes busy until it
+/// is quiescent. Null means unlimited.
+pub const WorkLimits = struct {
+    /// Model requests with their replies and tool calls. A retried request
+    /// counts once.
+    turns: ?u32 = null,
+    /// Seconds.
+    time: ?f64 = null,
+
+    pub const Kind = enum { turns, time };
+
+    /// These limits with each field that `over` sets.
+    pub fn with(self: WorkLimits, over: WorkLimits) WorkLimits {
+        return .{ .turns = over.turns orelse self.turns, .time = over.time orelse self.time };
+    }
+};
+
+/// How a period of an agent's work ended.
+pub const WorkEnd = union(enum) {
+    completed,
+    failed,
+    stopped,
+    /// The agent was stopped because it reached this limit.
+    limit: WorkLimits.Kind,
+};
+
 /// Agent definition: system prompt, allowed tools and model selection.
 pub const Definition = struct {
     name: []const u8,
@@ -31,6 +57,8 @@ pub const Definition = struct {
     /// Null for the model of the parent, or of the session at the root.
     model: ?[]const u8 = null,
     thinking: ?protocol.Level = null,
+    /// Agents below it do not inherit them.
+    limits: WorkLimits = .{},
     /// System prompt in place of Jig's base prompt. Empty takes the prompt of
     /// the parent, or the base prompt at the root.
     prompt: []const u8 = "",
@@ -48,6 +76,7 @@ pub const Definition = struct {
                 .without => try dupeAll(arena, self.without),
                 .model => if (self.model) |m| try arena.dupe(u8, m) else null,
                 .thinking => self.thinking,
+                .limits => self.limits,
             };
         }
         return out;
@@ -148,6 +177,7 @@ pub const Settings = struct {
     tools: ?[]const []const u8 = null,
     model: ?[]const u8 = null,
     thinking: ?protocol.Level = null,
+    limits: ?WorkLimits = null,
     prompt: ?[]const u8 = null,
 };
 
@@ -174,6 +204,7 @@ pub fn resolve(arena: Allocator, found: Found, set: []const Named) Allocator.Err
         if (settings.tools) |names| definition.tools = try layerTools(arena, definition.tools, names);
         if (settings.model) |id| definition.model = id;
         if (settings.thinking) |level| definition.thinking = level;
+        if (settings.limits) |given| definition.limits = definition.limits.with(given);
         if (settings.prompt) |text| definition.prompt = text;
     }
     var kept: usize = 0;
@@ -369,6 +400,21 @@ fn editTools(
     definition.without = without.items;
 }
 const testing = std.testing;
+
+test "jig.agents limits apply to the named agent and are not inherited" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const found: Found = .{ .definitions = &.{default}, .notices = &.{} };
+    const resolved = try resolve(arena, found, &.{
+        .{ .name = "default", .settings = .{ .limits = .{ .turns = 8, .time = 60 } } },
+        .{ .name = "scout", .settings = .{ .description = "Looks.", .limits = .{ .turns = 3 } } },
+    });
+    try testing.expectEqual(WorkLimits{ .turns = 8, .time = 60 }, resolved.root.limits);
+    const scout = try inherit(arena, resolved.definitions[1], resolved.root);
+    try testing.expectEqual(WorkLimits{ .turns = 3 }, scout.limits);
+    try testing.expectEqual(WorkLimits{ .turns = 3, .time = 5 }, scout.limits.with(.{ .time = 5 }));
+}
 
 test "an agent file gives its name, description, tools, model, level and prompt" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

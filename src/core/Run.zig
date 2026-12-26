@@ -474,6 +474,7 @@ fn onInterrupted(self: *Run, out: *Commands) void {
         .steer => {
             self.interrupted = null;
             self.truncations = 0;
+            self.overflowed = false;
             out.appendAssumeCapacity(.reset_abort);
             self.requestModel(out);
         },
@@ -806,6 +807,21 @@ test "an interrupt ends the turn after the worker answers" {
         .{ .{ .interrupt = .stop }, &.{} },
         .{ .turn_ended, &interrupted },
     });
+}
+
+test "a steer during overflow compaction starts a new turn" {
+    var run: Run = .{};
+    const overflow: Event = .{ .streamed = .{ .failed = .{ .overflow = true } } };
+    try expectSteps(&run, &to_stream ++ [_]Step{
+        .{ overflow, &.{ .record_usage, .drop_shown, .end_turn } },
+        .{ .turn_ended, &.{.{ .compact = .overflow }} },
+    });
+    try testing.expect(run.overflowed);
+    var buffer: [max_commands]Command = undefined;
+    var out: Commands = .initBuffer(&buffer);
+    run.handle(.{ .interrupt = .steer }, &out);
+    run.handle(.{ .compacted = .ok }, &out);
+    try testing.expect(!run.overflowed);
 }
 
 test "a steer interrupt resets abort and requests the model again without a notice" {

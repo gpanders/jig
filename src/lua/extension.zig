@@ -521,7 +521,7 @@ pub const Host = struct {
             number: u32,
             abort: *const Latch,
             cancel: ?*const Latch,
-        ) tools.Result = null,
+        ) Core.WaitResult = null,
         interrupt: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
@@ -756,8 +756,8 @@ pub const Host = struct {
             number: u32,
             abort: *const Latch,
             cancel: ?*const Latch,
-        ) tools.Result {
-            return coreOf(ctx).waitFromCancelable(arena, agent, number, abort, cancel);
+        ) Core.WaitResult {
+            return coreOf(ctx).waitOutcome(arena, agent, number, abort, cancel);
         }
 
         fn runInterrupt(
@@ -1562,6 +1562,14 @@ pub const Host = struct {
             const agent = c.lua_gettop(state);
             // An empty table encodes as a JSON object, not as an empty list.
             var settings = readAt(state, agents.Settings, arena, copyWithout(state, agent, "tools"), who);
+            switch (c.lua_getfield(state, agent, "limits")) {
+                c.LUA_TNIL => {},
+                else => {
+                    const inner = arena.print("{s}.limits", .{who}) catch outOfMemory(state);
+                    settings.limits = readWorkLimits(state, arena, c.lua_gettop(state), inner);
+                },
+            }
+            c.lua_pop(state, 1);
             const kind = c.lua_getfield(state, agent, "tools");
             if (kind != c.LUA_TNIL) settings.tools = readList(state, arena, c.lua_gettop(state), kind) orelse
                 lua.raise(state, "{s}.tools must be a list of strings", .{who});
@@ -4069,7 +4077,30 @@ fn parseSpawn(state: State, arena: Allocator) Core.SpawnRequest {
         .agent = spawnText(state, arena, "agent"),
         .cwd = spawnText(state, arena, "cwd"),
         .vars = spawnVars(state, arena),
+        .model = spawnText(state, arena, "model"),
+        .thinking = if (spawnText(state, arena, "thinking")) |name|
+            std.meta.stringToEnum(protocol.Level, name) orelse
+                lua.raise(state, "ctx.spawn: thinking must be one of off, low, medium, high, max", .{})
+        else
+            null,
+        .limits = spawnLimits(state, arena),
     };
+}
+
+fn spawnLimits(state: State, arena: Allocator) agents.WorkLimits {
+    defer c.lua_pop(state, 1);
+    return switch (c.lua_getfield(state, 1, "limits")) {
+        c.LUA_TNIL => .{},
+        c.LUA_TTABLE => readWorkLimits(state, arena, c.lua_absindex(state, -1), "ctx.spawn: limits"),
+        else => lua.raise(state, "ctx.spawn: limits must be a table", .{}),
+    };
+}
+
+fn readWorkLimits(state: State, arena: Allocator, index: c_int, who: []const u8) agents.WorkLimits {
+    const limits = readAt(state, agents.WorkLimits, arena, index, who);
+    if (limits.turns) |turns| if (turns == 0) lua.raise(state, "{s}.turns must be at least 1", .{who});
+    if (limits.time) |time| if (!(time > 0)) lua.raise(state, "{s}.time must be more than 0", .{who});
+    return limits;
 }
 
 fn spawnText(state: State, arena: Allocator, name: [:0]const u8) ?[]const u8 {
@@ -4109,7 +4140,7 @@ fn spawnVars(state: State, arena: Allocator) []const Core.InitialVar {
 }
 
 /// `ctx.wait(number)`: waits until agent `number` becomes quiescent and
-/// returns its result text, or nil and the error. Yields the calling coroutine.
+/// returns how its work ended, or nil and the error. Yields the calling coroutine.
 fn ctxWait(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
@@ -4168,14 +4199,14 @@ const AgentWaitRun = struct {
         number: u32,
         abort: *const Latch,
         cancel: ?*const Latch,
-    ) tools.Result,
+    ) Core.WaitResult,
     arena: Allocator,
     caller: ?[]const u8,
     number: u32,
     abort: *const Latch,
     cancel: ?*const Latch,
     fallback_abort: Latch = .{},
-    result: tools.Result = undefined,
+    result: Core.WaitResult = undefined,
     wait: LuaActor.Wait,
 
     fn run(raw: *anyopaque, _: Io) void {
@@ -4184,11 +4215,27 @@ const AgentWaitRun = struct {
     }
 
     fn push(self: *const AgentWaitRun, state: State) c_int {
-        if (self.result.is_error) return pushFailure(state, self.result.text);
-        lua.pushString(state, self.result.text);
+        const outcome = switch (self.result) {
+            .ended => |outcome| outcome,
+            .err => |text| return pushFailure(state, text),
+        };
+        c.lua_createtable(state, 0, 4);
+        setWorkEnd(state, outcome.end);
+        setString(state, "text", outcome.text);
+        if (outcome.problem.len > 0) setString(state, "error", outcome.problem);
         return 1;
     }
 };
+
+/// Sets `reason`, and `limit` when a limit ended the work, on the table on
+/// top of the stack.
+fn setWorkEnd(state: State, end: agents.WorkEnd) void {
+    setString(state, "reason", @tagName(end));
+    switch (end) {
+        .limit => |kind| setString(state, "limit", @tagName(kind)),
+        .completed, .failed, .stopped => {},
+    }
+}
 
 /// `ctx.interrupt(options?)`: ends the current run of `options.agent`
 /// (defaulting to this context's agent), optionally with `options.reason`, and
@@ -4669,6 +4716,7 @@ fn pushAgent(state: State, arena: Allocator, agent: *const agents.Definition, ru
         .without = lua.dottedToolNames(arena, agent.without) catch outOfMemory(state),
         .model = agent.model,
         .thinking = agent.thinking,
+        .limits = agent.limits,
     });
 }
 
@@ -7631,6 +7679,7 @@ const HookRun = struct {
     converter_input: ?registry.Converter.Input = null,
     converter_output: ?registry.Converter.Output = null,
     reason: ?[]const u8 = null,
+    work_end: agents.WorkEnd = .completed,
     wait: ?u32 = null,
     answered: Io.Event = .unset,
     before: ?BeforeState = null,
@@ -7648,7 +7697,9 @@ const HookRun = struct {
     fn beforeStart(self: *HookRun, state: State) u16 {
         self.before = .{ .arena = self.arena, .prompt = self.prompt.? };
         const before = &self.before.?;
-        c.lua_createtable(state, 0, 0);
+        c.lua_createtable(state, 0, 1);
+        c.lua_pushinteger(state, before.prompt.turn);
+        c.lua_setfield(state, -2, "turn");
         _ = c.luaL_getmetatable(state, before_event_meta);
         _ = c.lua_setmetatable(state, -2);
         const raw = c.lua_newuserdatauv(state, @sizeOf(BeforeBox), 0);
@@ -7990,6 +8041,12 @@ const HookRun = struct {
         self.function(state);
         c.lua_createtable(state, 0, 0);
         return 2;
+    }
+
+    fn quiescentStart(self: *HookRun, state: State) u16 {
+        const count = self.emptyStart(state);
+        setWorkEnd(state, self.work_end);
+        return count;
     }
 
     fn turnEndStart(self: *HookRun, state: State) u16 {
@@ -8411,10 +8468,20 @@ fn runEnd(
 fn agentQuiescent(
     ctx: ?*anyopaque,
     about: tools.Context.Metadata,
+    end: agents.WorkEnd,
     abort: ?*const Latch,
     diagnostics: *registry.Diagnostics,
 ) anyerror!void {
-    try observe(ctx, about, abort, diagnostics, false);
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(ctx orelse return)),
+        .diagnostics = diagnostics,
+        .about = about,
+        .run_abort = abort,
+        .interruptible = abort != null,
+        .blocks_agent = false,
+        .work_end = end,
+    };
+    try run.run(HookRun.quiescentStart, HookRun.emptyFinish);
 }
 
 /// Runs a hook with an empty event. When `abort` is null, interrupts do not stop it.
@@ -10914,8 +10981,7 @@ test "Lua agent_spawn and agent_quiescent hooks receive ctx.agent" {
             \\seen = {}
             \\for _, name in ipairs({ "agent_spawn", "agent_quiescent" }) do
             \\  jig.on(name, function(ctx, event)
-            \\    assert(next(event) == nil)
-            \\    seen[#seen + 1] = name .. " " .. ctx.agent.id
+            \\    seen[#seen + 1] = table.concat({ name, ctx.agent.id, event.reason, event.limit }, " ")
             \\  end)
             \\end
             \\jig.tool { name = "seen", execute = function() return table.concat(seen, ", ") end }
@@ -10924,8 +10990,8 @@ test "Lua agent_spawn and agent_quiescent hooks receive ctx.agent" {
         const def: agents.Definition = .{ .name = "default", .description = "" };
         const run: tools.Context.Metadata = .{ .session = "s1", .agent = &def, .agent_id = "s1/2" };
         made.agentSpawn(run, null, null);
-        made.agentQuiescent(run, null, null);
-        try testing.expectEqualStrings("agent_spawn s1/2, agent_quiescent s1/2", t.call("seen", "{}").text);
+        made.agentQuiescent(run, .{ .limit = .turns }, null, null);
+        try testing.expectEqualStrings("agent_spawn s1/2, agent_quiescent s1/2 limit turns", t.call("seen", "{}").text);
     }
 }
 
@@ -16804,7 +16870,7 @@ test "a dialog opened by an agent_quiescent hook has no waiting agent" {
         const made = t.builder.registry();
         made.runEnd(.{ .agent_id = "s1/2" }, null);
         try testing.expectEqualStrings("s1/2", fake.last().agent);
-        made.agentQuiescent(.{ .agent_id = "s1/2" }, null, null);
+        made.agentQuiescent(.{ .agent_id = "s1/2" }, .completed, null, null);
         try testing.expectEqualStrings("", fake.last().agent);
     }
 }
@@ -20469,6 +20535,11 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
                     if (!std.mem.eql(u8, item.name, "triage")) return .{ .err = "bad var name" };
                     if (!std.mem.eql(u8, item.json, "{\"event\":7}")) return .{ .err = "bad var value" };
                 }
+                if (request.model) |model| {
+                    if (!std.mem.eql(u8, model, "fake/small")) return .{ .err = "bad model" };
+                    if (request.thinking != .low) return .{ .err = "bad thinking" };
+                    if (!std.meta.eql(request.limits, .{ .turns = 8, .time = 1.5 })) return .{ .err = "bad limits" };
+                }
                 self.spawn_calls += 1;
                 const num: u32 = @intCast(self.spawn_calls);
                 const id = arena.print("s/{d}", .{num}) catch "s/1";
@@ -20497,12 +20568,12 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
                 number: u32,
                 _: *const Latch,
                 _: ?*const Latch,
-            ) tools.Result {
+            ) Core.WaitResult {
                 const self: *Self = @ptrCast(@alignCast(raw));
                 self.waiting.set(self.io);
                 self.gate.waitUncancelable(self.io);
-                const txt = arena.print("agent {d} finished\n\ndone", .{number}) catch "done";
-                return tools.plainResult(arena, txt, false);
+                const text = arena.print("partial {d}", .{number}) catch "partial";
+                return .{ .ended = .{ .end = .{ .limit = .time }, .text = text, .problem = "too slow" } };
             }
 
             fn stop(raw: *anyopaque, arena: Allocator, _: ?[]const u8, number: u32) tools.Result {
@@ -20546,7 +20617,8 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\    local s1 = assert(ctx.spawn({ title = "task", prompt = "go" }))
             \\    assert(s1.number == 1 and s1.agent == "s/1" and s1.job == nil)
             \\    local s2 = assert(ctx.spawn({ title = "task", agent = "scout", prompt = "go", cwd = "../other",
-            \\      vars = { triage = { event = 7 } } }))
+            \\      vars = { triage = { event = 7 } }, model = "fake/small", thinking = "low",
+            \\      limits = { turns = 8, time = 1.5 } }))
             \\    assert(s2.number == 2 and s2.agent == "s/2" and s2.job == nil)
             \\    ctx.post({ text = "self prompt", delivery = "interrupt" })
             \\    assert(not pcall(ctx.spawn, "bad"))
@@ -20559,12 +20631,17 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", vars = { "x" } }))
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", vars = { f = print } }))
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", bogus = 1 }))
+            \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", thinking = "lots" }))
+            \\    for _, limits in ipairs({ 3, { turns = 0 }, { time = 0 }, { time = -1 }, { tokens = 1 } }) do
+            \\      assert(not pcall(ctx.spawn, { title = "task", prompt = "go", limits = limits }))
+            \\    end
             \\    assert(not pcall(ctx.post, { name = "bad", text = "x" }))
             \\    assert(not pcall(ctx.wait, "1"))
             \\    assert(not pcall(ctx.wait, -1))
             \\    assert(not pcall(ctx.stop, 42))
             \\    assert(not pcall(ctx.stop, { agent = "1" }))
-            \\    return assert(ctx.wait(2))
+            \\    local ended = assert(ctx.wait(2))
+            \\    return table.concat({ ended.reason, ended.limit, ended.text, ended.error }, "|")
             \\  end,
             \\})
             \\jig.tool({
@@ -20608,7 +20685,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
         box.gate.set(io);
         task.await(io);
         joined = true;
-        try testing.expectEqualStrings("agent 2 finished\n\ndone", out);
+        try testing.expectEqualStrings("limit|time|partial 2|too slow", out);
     }
 }
 
@@ -20634,7 +20711,7 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
                     \\  execute = function(ctx)
                     \\    local child = assert(ctx.spawn({ title = "work", prompt = "do it" }))
                     \\    assert(child.number == 1 and child.agent == "s/1" and child.job == nil)
-                    \\    return assert(ctx.wait(child.number))
+                    \\    return assert(ctx.wait(child.number)).text
                     \\  end,
                     \\})
                 );
@@ -20750,7 +20827,7 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
 
         const via_spawn = try Runner.run(.compose_spawn, arena, io);
         const via_agent = try Runner.run(.agent_start, arena, io);
-        try testing.expectEqualStrings("agent 1 finished\n\nchild answer", via_spawn);
+        try testing.expectEqualStrings("child answer", via_spawn);
         try testing.expectStringEndsWith(via_agent, "\n\n" ++ "agent 1 finished\n\nchild answer");
     }
 }
@@ -20780,7 +20857,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\    local w0 = assert(ctx.wait(0))
             \\    local w1 = assert(ctx.wait(1))
             \\    local w3 = assert(ctx.wait(3))
-            \\    assert(w0:find("agent 0", 1, true) and w1:find("agent 1", 1, true) and w3:find("agent 3", 1, true))
+            \\    assert(w0.reason and w1.reason and w3.reason)
             \\    local ok, werr = pcall(table.sort, { 2, 1 }, function() ctx.wait(0) return false end)
             \\    assert(not ok and werr:find("cannot wait here", 1, true), tostring(werr))
             \\    assert(ctx.interrupt({ agent = 0 }) == "agent 0 has no run")
@@ -20826,13 +20903,13 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\        assert(ok == nil and de:find(want, 1, true), tostring(de))
             \\      end
             \\      -- Grandchild 3 is below 1: wait/interrupt/stop allowed.
-            \\      assert(ctx.wait(3) == "agent 3 finished\n\ng3 ready")
+            \\      assert(ctx.wait(3).text == "g3 ready")
             \\      assert(ctx.interrupt({ agent = 3 }) == "agent 3 has no run")
             \\      assert(ctx.stop({ agent = 3 }) ~= nil)
             \\      -- Depth limit 2: spawning from depth 1 succeeds (agent 4 at depth 2).
             \\      local s4 = assert(ctx.spawn({ title = "leaf", prompt = "init-4" }))
             \\      assert(s4.number == 4 and s4.agent == "s/4" and s4.job == nil)
-            \\      assert(ctx.wait(4) == "agent 4 finished\n\nleaf ready")
+            \\      assert(ctx.wait(4).text == "leaf ready")
             \\      return "child-ok"
             \\    end
             \\  end,
@@ -21672,12 +21749,12 @@ test "extension ctx.async cancels in-flight ctx.tools, jig.models.text, ctx.wait
 
             fn wait(
                 self: *Self,
-                arena: Allocator,
+                _: Allocator,
                 _: ?[]const u8,
                 _: u32,
                 abort: *const Latch,
                 cancel: ?*const Latch,
-            ) tools.Result {
+            ) Core.WaitResult {
                 var wake: Io.Event = .unset;
                 var l1: Latch.Listener = .{ .event = &wake };
                 var l2: Latch.Listener = .{ .event = &wake };
@@ -21693,7 +21770,7 @@ test "extension ctx.async cancels in-flight ctx.tools, jig.models.text, ctx.wait
                 };
                 if (cancel) |c_latch| if (c_latch.isSet()) self.canceled.store(true, .release);
                 self.finished.set(self.io);
-                return tools.plainResult(arena, "canceled", true);
+                return .{ .err = "canceled" };
             }
         };
         const SlowModel = struct {
@@ -21730,7 +21807,7 @@ test "extension ctx.async cancels in-flight ctx.tools, jig.models.text, ctx.wait
                 num: u32,
                 abort: *const Latch,
                 cancel: ?*const Latch,
-            ) tools.Result {
+            ) Core.WaitResult {
                 const self: *Self = @ptrCast(@alignCast(raw));
                 return self.wait_stub.wait(arena, from, num, abort, cancel);
             }

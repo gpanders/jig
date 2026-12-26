@@ -151,6 +151,13 @@ pub const compressed_extension = extension ++ ".gz";
 /// call had one. The call may have run.
 pub const result_unknown = "result unknown: the core stopped";
 
+/// The limits on each period of a child agent's work. Null means unlimited.
+pub const WorkLimits = struct {
+    turns: ?u32 = null,
+    /// Seconds.
+    time: ?f64 = null,
+};
+
 pub const AgentMeta = struct {
     /// Agent id of the caller that started this child agent.
     parent: ?[]const u8 = null,
@@ -162,6 +169,8 @@ pub const AgentMeta = struct {
     depth: ?u32 = null,
     /// The wire id of the call that started the child agent.
     call: ?[]const u8 = null,
+    /// The limits that the child agent was started with.
+    limits: ?WorkLimits = null,
 };
 
 pub const Header = struct {
@@ -176,6 +185,7 @@ pub const Header = struct {
     title: ?[]const u8 = null,
     depth: ?u32 = null,
     call: ?[]const u8 = null,
+    limits: ?WorkLimits = null,
     /// Set in a file that `trim` wrote. A listing reads it in place of the records.
     sealed: ?Sealed = null,
 };
@@ -2623,6 +2633,7 @@ fn readLines(
             .title = head.title,
             .depth = head.depth,
             .call = head.call,
+            .limits = head.limits,
         },
         .path = path.items,
         .used = used,
@@ -2881,6 +2892,7 @@ fn parseLinearReader(
                     .title = head.title,
                     .depth = head.depth,
                     .call = head.call,
+                    .limits = head.limits,
                 });
             }
             continue;
@@ -3575,6 +3587,7 @@ pub fn createAgent(
         .title = meta.title,
         .depth = meta.depth,
         .call = meta.call,
+        .limits = meta.limits,
     });
     try syncParents(io, dir, path.items);
 }

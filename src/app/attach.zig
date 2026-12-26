@@ -1282,7 +1282,7 @@ test "examples/tui/editor.lua formats elapsed time on ticks and clears on run_en
         made.runStart(run, null, null);
         const again = (try state.vars.get(testing.allocator, "elapsed")).?;
         testing.allocator.free(again);
-        made.agentQuiescent(run, null, null);
+        made.agentQuiescent(run, .completed, null, null);
         try testing.expectEqual(null, try state.vars.get(testing.allocator, "elapsed"));
     }
 }
