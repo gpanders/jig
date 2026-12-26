@@ -880,7 +880,11 @@ fn formatClientUpgradeRequest(
         const port_text = std.mem.print(&port_buf, ":{d}", .{port}) catch unreachable;
         try out.appendSlice(gpa, port_text);
     }
-    try out.appendSlice(gpa, "\r\nUser-Agent: jig\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
+    try out.appendSlice(gpa, "\r\n");
+    if (!http.hasHeader(options.extra_headers, "user-agent")) {
+        try out.appendSlice(gpa, "User-Agent: jig\r\n");
+    }
+    try out.appendSlice(gpa, "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
     try out.appendSlice(gpa, ws_key);
     try out.appendSlice(gpa, "\r\nSec-WebSocket-Version: 13\r\n");
     if (options.subprotocol) |sp| {
@@ -1460,4 +1464,20 @@ test "ws.Conn.connect returns promptly on bodyless HTTP/1.1 keep-alive 401 rejec
     );
     try testing.expectEqual(@as(?std.http.Status, .unauthorized), fail.status);
     try testing.expectEqualStrings("", fail.body);
+}
+
+test "ws upgrade replaces default User-Agent when extra_headers provides one" {
+    const uri: Uri = try .parse("ws://example.test/socket");
+    var default_req: std.ArrayList(u8) = .empty;
+    defer default_req.deinit(testing.allocator);
+    try formatClientUpgradeRequest(&default_req, testing.allocator, uri, "example.test", 80, "key==", .{});
+    try testing.expect(std.mem.find(u8, default_req.items, "\r\nUser-Agent: jig\r\n") != null);
+
+    var custom_req: std.ArrayList(u8) = .empty;
+    defer custom_req.deinit(testing.allocator);
+    try formatClientUpgradeRequest(&custom_req, testing.allocator, uri, "example.test", 80, "key==", .{
+        .extra_headers = &.{.{ .name = "user-agent", .value = "custom-agent/1.0" }},
+    });
+    try testing.expect(std.mem.find(u8, custom_req.items, "User-Agent: jig") == null);
+    try testing.expect(std.mem.find(u8, custom_req.items, "\r\nuser-agent: custom-agent/1.0\r\n") != null);
 }

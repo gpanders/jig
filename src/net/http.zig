@@ -919,7 +919,11 @@ pub const Request = struct {
         try w.writeAll(host_bytes);
         if (ipv6) try w.writeByte(']');
         if (self.uri.port) |port| try w.print(":{d}", .{port});
-        try w.writeAll("\r\nuser-agent: jig\r\nconnection: keep-alive\r\naccept-encoding: identity\r\n");
+        try w.writeAll("\r\n");
+        if (!hasHeader(self.extra_headers, "user-agent")) {
+            try w.writeAll("user-agent: jig\r\n");
+        }
+        try w.writeAll("connection: keep-alive\r\naccept-encoding: identity\r\n");
         if (self.content_type) |value| {
             var vecs: [3][]const u8 = .{ "content-type: ", value, "\r\n" };
             try w.writeVecAll(&vecs);
@@ -979,6 +983,14 @@ pub fn isValidUriComponent(component: Uri.Component) bool {
         if (byte < 0x21 or byte == 0x7f) return false;
     }
     return true;
+}
+
+/// Whether `headers` contains a header matching `name` case-insensitively.
+pub fn hasHeader(headers: []const Header, name: []const u8) bool {
+    for (headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, name)) return true;
+    }
+    return false;
 }
 
 fn isManagedHeader(name: []const u8) bool {
@@ -1483,6 +1495,80 @@ test "http.Client rejects CRLF in URI path/query and invalid or managed headers"
         error.UnsupportedUriScheme,
         client.request(.GET, try Uri.parse("ftp://127.0.0.1/file"), .{}),
     );
+}
+
+test "http.Client replaces default User-Agent when extra_headers provides one" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(l: *Io.net.Server, s_io: Io) !void {
+            var conn = try l.accept(s_io);
+            defer conn.close(s_io);
+            var r_buf: [2048]u8 = undefined;
+            var w_buf: [1024]u8 = undefined;
+            var sr = conn.reader(s_io, &r_buf);
+            var sw = conn.writer(s_io, &w_buf);
+            var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
+
+            var req1 = try http_srv.receiveHead();
+            var ua_count1: usize = 0;
+            var it1 = req1.iterateHeaders();
+            while (it1.next()) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
+                    ua_count1 += 1;
+                    try testing.expectEqualStrings("jig", h.value);
+                }
+            }
+            try testing.expectEqual(@as(usize, 1), ua_count1);
+            try req1.respond("ok", .{ .status = .ok });
+
+            var req2 = try http_srv.receiveHead();
+            var ua_count2: usize = 0;
+            var it2 = req2.iterateHeaders();
+            while (it2.next()) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
+                    ua_count2 += 1;
+                    try testing.expectEqualStrings("custom-agent/1.0", h.value);
+                }
+            }
+            try testing.expectEqual(@as(usize, 1), ua_count2);
+            try req2.respond("ok", .{ .status = .ok, .keep_alive = false });
+        }
+    };
+
+    var task = try io.concurrent(Server.run, .{ &listener, io });
+    defer task.cancel(io) catch {};
+
+    var client: Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const uri: Uri = try .parse(try std.mem.print(&url_buf, "http://127.0.0.1:{d}/ua", .{port}));
+    {
+        var req = try client.request(.GET, uri, .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        var body: [2]u8 = undefined;
+        try resp.reader(&transfer).readSliceAll(&body);
+    }
+    {
+        var req = try client.request(.GET, uri, .{
+            .extra_headers = &.{.{ .name = "User-Agent", .value = "custom-agent/1.0" }},
+        });
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        var body: [2]u8 = undefined;
+        try resp.reader(&transfer).readSliceAll(&body);
+    }
+    try task.await(io);
 }
 
 test "http.Client detects truncated Content-Length and does not block in Request.deinit" {
