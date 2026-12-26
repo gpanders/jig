@@ -1,6 +1,6 @@
-//! TUI-native Mermaid diagram widget combining a Kitty `z_index = -1` z2d
-//! vector underlay with selectable per-node terminal text regions, falling back
-//! cleanly to Unicode box-drawing when Kitty graphics are unavailable.
+//! Mermaid diagram widget. Draws the shapes as a Kitty image behind the text,
+//! or with box-drawing characters when Kitty graphics are unavailable. Each
+//! text of the diagram is a separate selection region.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -8,10 +8,11 @@ const Allocator = std.mem.Allocator;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
-const Role = @import("../../protocol/content.zig").Role;
+const mermaid = @import("../../mermaid/mermaid.zig");
+const Drawing = mermaid.Drawing;
+const Text = mermaid.drawing.Text;
 const canvas = @import("../mermaid/canvas.zig");
-const layout_mod = @import("../mermaid/layout.zig");
-const parser = @import("../mermaid/parser.zig");
+const line_art = @import("../mermaid/line_art.zig");
 const selections = @import("selection.zig");
 const themes = @import("theme.zig");
 const Theme = themes.Theme;
@@ -22,10 +23,10 @@ pub const Resources = struct {
     palette: *const vaxis.Palette = &.{},
 };
 
-/// Widget rendering a parsed Mermaid flowchart with isolated selection regions.
+/// Widget rendering a parsed Mermaid diagram with isolated selection regions.
 pub const Diagram = struct {
     source: []const u8,
-    graph: parser.Graph,
+    parsed: mermaid.Diagram,
     theme: *const Theme,
     resources: Resources = .{},
 
@@ -40,10 +41,10 @@ pub const Diagram = struct {
     fn typeErasedMeasureFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Size {
         const self: *const Diagram = @ptrCast(@alignCast(ptr));
         const max_cols = ctx.max.width orelse 100;
-        const laid = try layout_mod.compute(ctx.arena, &self.graph, max_cols, ctx.widthMethod());
+        const drawn = try self.parsed.layout(ctx.arena, max_cols, measureOf(ctx.widthMethod()));
         return .{
-            .width = @min(max_cols, laid.cols),
-            .height = @min(ctx.max.height orelse laid.rows, laid.rows),
+            .width = @min(max_cols, drawn.cols),
+            .height = @min(ctx.max.height orelse drawn.rows, drawn.rows),
         };
     }
 
@@ -54,9 +55,9 @@ pub const Diagram = struct {
 
     pub fn draw(self: *const Diagram, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
         const max_cols = ctx.max.width orelse 100;
-        const laid = try layout_mod.compute(ctx.arena, &self.graph, max_cols, ctx.widthMethod());
-        const surf_w: u16 = @min(max_cols, laid.cols);
-        const surf_h: u16 = @min(ctx.max.height orelse laid.rows, laid.rows);
+        const drawn = try self.parsed.layout(ctx.arena, max_cols, measureOf(ctx.widthMethod()));
+        const surf_w: u16 = @min(max_cols, drawn.cols);
+        const surf_h: u16 = @min(ctx.max.height orelse drawn.rows, drawn.rows);
         var surface = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = surf_w, .height = surf_h });
         if (surf_w == 0 or surf_h == 0) return surface;
 
@@ -69,7 +70,7 @@ pub const Diagram = struct {
         if (use_glass) {
             if (self.resources.cache) |cache| {
                 const colors: canvas.Colors = .fromTheme(self.theme, self.resources.palette);
-                if (try cache.resolve(self.source, &laid, colors, ctx.cell_size)) |placed| {
+                if (try cache.resolve(self.source, &drawn, colors, ctx.cell_size)) |placed| {
                     try surface.addImage(ctx.arena, .{
                         .img_id = placed.id,
                         .row = 0,
@@ -87,142 +88,91 @@ pub const Diagram = struct {
         }
 
         if (!placed_glass) {
-            drawUnicodeUnderlay(&surface, &laid, self.theme);
+            try line_art.draw(ctx.arena, &surface, &drawn, self.theme);
         }
 
-        surface.children = try buildTextChildren(ctx, &laid, self.theme, surf_w, surf_h, placed_glass);
+        surface.children = try buildTextChildren(ctx, &drawn, self.theme, surf_w, surf_h);
         return surface;
     }
 };
 
-/// Parses `source` as a Mermaid flowchart and returns a `Diagram` widget, or
-/// null when `source` is not a supported diagram.
+/// Parses `source` as a Mermaid diagram and returns a `Diagram` widget, or null
+/// when `source` is not a supported diagram.
 pub fn parseWidget(
     arena: Allocator,
     source: []const u8,
     theme: *const Theme,
     resources: Resources,
 ) Allocator.Error!?vxfw.Widget {
-    const graph = (try parser.parse(arena, source)) orelse return null;
+    const parsed = (try mermaid.parse(arena, source)) orelse return null;
     const diag = try arena.create(Diagram);
     diag.* = .{
         .source = source,
-        .graph = graph,
+        .parsed = parsed,
         .theme = theme,
         .resources = resources,
     };
     return diag.widget();
 }
 
-const PlacedText = struct {
-    row: u16,
-    col: u16,
-    width: u16,
-    height: u16,
-    source: []const u8,
-    lines: []const []const u8,
-    first_style: vaxis.Style,
-    rest_style: vaxis.Style,
+fn measureOf(method: vaxis.gwidth.Method) mermaid.Measure {
+    return switch (method) {
+        inline else => |known| &struct {
+            fn measure(text: []const u8) u16 {
+                return vaxis.gwidth.gwidth(text, known);
+            }
+        }.measure,
+    };
+}
 
-    fn lessThan(_: void, a: PlacedText, b: PlacedText) bool {
-        return a.row < b.row or (a.row == b.row and a.col < b.col);
-    }
-};
+fn textBefore(_: void, a: Text, b: Text) bool {
+    return a.rect.row < b.rect.row or (a.rect.row == b.rect.row and a.rect.col < b.rect.col);
+}
+
+fn toneStyle(theme: *const Theme, tone: mermaid.drawing.Tone) vaxis.Style {
+    return switch (tone) {
+        .heading => transparentBg(theme.heading),
+        .strong => |role| boldStyle(transparentBg(theme.roles.get(role))),
+        .plain => |role| transparentBg(theme.roles.get(role)),
+    };
+}
 
 fn buildTextChildren(
     ctx: vxfw.DrawContext,
-    laid: *const layout_mod.Layout,
+    drawn: *const Drawing,
     theme: *const Theme,
     surf_w: u16,
     surf_h: u16,
-    has_glass: bool,
 ) Allocator.Error![]vxfw.SubSurface {
-    var specs: std.ArrayList(PlacedText) = .empty;
-
-    for (laid.groups) |grp| {
-        const col = grp.col +| 2;
-        const row = if (has_glass) grp.row +| 1 else grp.row;
-        if (row >= surf_h or col >= surf_w) continue;
-        const avail_w = @min(grp.width -| 4, surf_w -| col);
-        if (avail_w == 0) continue;
-        const role_style = transparentBg(if (grp.role == .muted)
-            theme.heading
-        else
-            boldStyle(theme.roles.get(grp.role)));
-        const lines = try ctx.arena.dupe([]const u8, &.{grp.title});
-        try specs.append(ctx.arena, .{
-            .row = row,
-            .col = col,
-            .width = avail_w,
-            .height = 1,
-            .source = grp.title,
-            .lines = lines,
-            .first_style = role_style,
-            .rest_style = role_style,
-        });
+    var specs: std.ArrayList(Text) = try .initCapacity(ctx.arena, drawn.texts.len);
+    for (drawn.texts) |text| {
+        if (text.rect.row >= surf_h or text.rect.col >= surf_w) continue;
+        var shown = text;
+        shown.rect.width = @min(text.rect.width, surf_w - text.rect.col);
+        shown.rect.height = @min(text.rect.height, surf_h - text.rect.row);
+        if (shown.rect.width == 0 or shown.rect.height == 0) continue;
+        specs.appendAssumeCapacity(shown);
     }
-
-    for (laid.nodes) |node| {
-        const col = node.col +| 2;
-        const row = node.row +| 1;
-        if (row >= surf_h or col >= surf_w or node.lines.len == 0) continue;
-        const avail_w = @min(node.width -| 4, surf_w -| col);
-        const avail_h: u16 = @min(@as(u16, @intCast(node.lines.len)), surf_h -| row);
-        if (avail_w == 0 or avail_h == 0) continue;
-        const head_style = transparentBg(boldStyle(theme.roles.get(node.role)));
-        const body_style = transparentBg(theme.roles.get(.muted));
-        try specs.append(ctx.arena, .{
-            .row = row,
-            .col = col,
-            .width = avail_w,
-            .height = avail_h,
-            .source = node.plain_text,
-            .lines = node.lines[0..avail_h],
-            .first_style = head_style,
-            .rest_style = body_style,
-        });
-    }
-
-    for (laid.edges) |edge| {
-        if (!edge.has_label or edge.label.len == 0) continue;
-        if (edge.label_row >= surf_h or edge.label_col >= surf_w) continue;
-        const raw_w = vaxis.gwidth.gwidth(edge.label, ctx.widthMethod());
-        const label_w: u16 = @intCast(@min(surf_w -| edge.label_col, raw_w));
-        if (label_w == 0) continue;
-        const style = transparentBg(theme.roles.get(.muted));
-        const lines = try ctx.arena.dupe([]const u8, &.{edge.label});
-        try specs.append(ctx.arena, .{
-            .row = edge.label_row,
-            .col = edge.label_col,
-            .width = label_w,
-            .height = 1,
-            .source = edge.label,
-            .lines = lines,
-            .first_style = style,
-            .rest_style = style,
-        });
-    }
-
-    std.sort.insertion(PlacedText, specs.items, {}, PlacedText.lessThan);
+    std.mem.sort(Text, specs.items, {}, textBefore);
 
     var children = try ctx.arena.alloc(vxfw.SubSurface, specs.items.len);
     for (specs.items, 0..) |spec, i| {
         const text_box = try ctx.arena.create(LinesBox);
         text_box.* = .{
-            .width = spec.width,
-            .height = spec.height,
+            .width = spec.rect.width,
+            .height = spec.rect.height,
             .lines = spec.lines,
-            .first_style = spec.first_style,
-            .rest_style = spec.rest_style,
+            .first_style = toneStyle(theme, spec.first),
+            .rest_style = toneStyle(theme, spec.rest),
         };
         const region_widget = try selections.region(ctx.arena, spec.source, text_box.widget(), null);
         const child_ctx = ctx.withConstraints(
-            .{ .width = spec.width, .height = spec.height },
-            .{ .width = spec.width, .height = spec.height },
+            .{ .width = spec.rect.width, .height = spec.rect.height },
+            .{ .width = spec.rect.width, .height = spec.rect.height },
         );
         const child_surf = try region_widget.draw(child_ctx);
         children[i] = .{
-            .origin = .{ .row = spec.row, .col = spec.col },
+            .origin = .{ .row = spec.rect.row, .col = spec.rect.col },
             .surface = child_surf,
         };
     }
@@ -271,93 +221,6 @@ const LinesBox = struct {
         return surf;
     }
 };
-
-fn drawUnicodeUnderlay(surface: *vxfw.Surface, laid: *const layout_mod.Layout, theme: *const Theme) void {
-    for (laid.groups) |grp| {
-        const style = transparentBg(theme.roles.get(grp.role));
-        drawBox(surface, grp.col, grp.row, grp.width, grp.height, style);
-    }
-    for (laid.edges) |edge| {
-        drawUnicodeEdge(surface, laid.nodes, edge, transparentBg(theme.decoration));
-    }
-    for (laid.nodes) |node| {
-        const style = transparentBg(if (node.role == .normal) theme.border else theme.roles.get(node.role));
-        drawBox(surface, node.col, node.row, node.width, node.height, style);
-    }
-}
-
-fn drawBox(surface: *vxfw.Surface, col: u16, row: u16, width: u16, height: u16, style: vaxis.Style) void {
-    if (width < 2 or height < 2) return;
-    const right = col + width - 1;
-    const bottom = row + height - 1;
-    putGlyph(surface, col, row, "╭", style);
-    putGlyph(surface, right, row, "╮", style);
-    putGlyph(surface, col, bottom, "╰", style);
-    putGlyph(surface, right, bottom, "╯", style);
-    var x: u16 = col + 1;
-    while (x < right) : (x += 1) {
-        putGlyph(surface, x, row, "─", style);
-        putGlyph(surface, x, bottom, "─", style);
-    }
-    var y: u16 = row + 1;
-    while (y < bottom) : (y += 1) {
-        putGlyph(surface, col, y, "│", style);
-        putGlyph(surface, right, y, "│", style);
-    }
-}
-
-fn drawUnicodeEdge(
-    surface: *vxfw.Surface,
-    nodes: []const layout_mod.NodeBox,
-    edge: layout_mod.EdgeRoute,
-    style: vaxis.Style,
-) void {
-    const src = nodes[edge.source];
-    const dst = nodes[edge.target];
-    const h_glyph: []const u8 = if (edge.style == .dashed) "┄" else if (edge.style == .thick) "━" else "─";
-    const v_glyph: []const u8 = if (edge.style == .dashed) "┆" else if (edge.style == .thick) "┃" else "│";
-
-    if (edge.orientation == .horizontal) {
-        const y = src.row + src.height / 2;
-        if (dst.col >= src.col + src.width) {
-            const x1 = src.col + src.width;
-            const x2 = dst.col;
-            var x = x1;
-            while (x + 1 < x2) : (x += 1) putGlyph(surface, x, y, h_glyph, style);
-            if (x2 > x1) putGlyph(surface, x2 - 1, y, "▶", style);
-        } else if (src.col >= dst.col + dst.width) {
-            const x1 = dst.col + dst.width;
-            const x2 = src.col;
-            if (x2 > x1) putGlyph(surface, x1, y, "◀", style);
-            var x = x1 + 1;
-            while (x < x2) : (x += 1) putGlyph(surface, x, y, h_glyph, style);
-        }
-        return;
-    }
-
-    const x = src.col + src.width / 2;
-    if (dst.row >= src.row + src.height) {
-        const y1 = src.row + src.height;
-        const y2 = dst.row;
-        var y = y1;
-        while (y + 1 < y2) : (y += 1) putGlyph(surface, x, y, v_glyph, style);
-        if (y2 > y1) putGlyph(surface, x, y2 - 1, "▼", style);
-    } else if (src.row >= dst.row + dst.height) {
-        const y1 = dst.row + dst.height;
-        const y2 = src.row;
-        if (y2 > y1) putGlyph(surface, x, y1, "▲", style);
-        var y = y1 + 1;
-        while (y < y2) : (y += 1) putGlyph(surface, x, y, v_glyph, style);
-    }
-}
-
-fn putGlyph(surface: *vxfw.Surface, col: u16, row: u16, glyph: []const u8, style: vaxis.Style) void {
-    if (col >= surface.size.width or row >= surface.size.height) return;
-    surface.writeCell(col, row, .{
-        .char = .{ .grapheme = glyph, .width = 1 },
-        .style = style,
-    });
-}
 
 fn transparentBg(style: vaxis.Style) vaxis.Style {
     var out = style;
@@ -433,12 +296,34 @@ test "Diagram falls back to Unicode box drawing when image_placeholders is activ
     });
 
     try testing.expectEqual(@as(usize, 0), surf.images.items.len);
-    var saw_corner = false;
-    for (surf.buffer) |cell| {
-        if (std.mem.eql(u8, cell.char.grapheme, "╭")) {
-            saw_corner = true;
-            break;
+    try testing.expectEqualStrings("╭", surf.readCell(1, 0).char.grapheme);
+}
+
+test "each type of diagram has its texts as selection regions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "flowchart TB\n  A[One] -->|go| B[Two]", &.{ "One", "go", "Two" } },
+        .{ "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Busy: start", &.{ "Idle", "start", "Busy" } },
+        .{ "sequenceDiagram\n  A->>B: hello", &.{ "A", "B", "hello" } },
+    }) |case| {
+        const source, const expected = case;
+        const widget = (try parseWidget(arena.allocator(), source, &themes.default, .{})).?;
+        const surf = try widget.draw(.{
+            .arena = arena.allocator(),
+            .min = .{},
+            .max = .{ .width = 60 },
+            .cell_size = .{},
+            .now = .{ .nanoseconds = 0 },
+        });
+        try testing.expectEqual(expected.len, surf.children.len);
+        for (expected, surf.children) |text, child| {
+            var shown: std.ArrayList(u8) = .empty;
+            for (child.surface.buffer) |cell| try shown.appendSlice(arena.allocator(), cell.char.grapheme);
+            const inner = if (child.surface.children.len > 0) child.surface.children[0].surface.buffer else &.{};
+            for (inner) |cell| try shown.appendSlice(arena.allocator(), cell.char.grapheme);
+            try testing.expect(std.mem.find(u8, shown.items, text) != null);
         }
     }
-    try testing.expect(saw_corner);
 }

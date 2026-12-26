@@ -1,0 +1,345 @@
+//! The graph that a Mermaid flowchart or state diagram describes, and the
+//! builder that its parsers share.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const Role = @import("../protocol/content.zig").Role;
+const lex = @import("lex.zig");
+
+pub const node_count_max: u16 = 128;
+pub const edge_count_max: u16 = 256;
+pub const group_count_max: u16 = 32;
+pub const group_depth_max: u8 = 8;
+
+/// The axis along which the edges of a graph run.
+pub const Direction = enum {
+    top_down,
+    left_right,
+
+    /// Parses `TB`, `TD`, `BT`, `LR`, or `RL`.
+    pub fn parse(name: []const u8) ?Direction {
+        const names: std.StaticStringMap(Direction) = comptime .initComptime(.{
+            .{ "TB", .top_down },
+            .{ "TD", .top_down },
+            .{ "BT", .top_down },
+            .{ "LR", .left_right },
+            .{ "RL", .left_right },
+        });
+        return names.get(name);
+    }
+};
+
+pub const Shape = enum {
+    rect,
+    rounded,
+    stadium,
+    diamond,
+    circle,
+    cylinder,
+    subroutine,
+    /// A comment attached to another node.
+    note,
+    /// The entry point of a state machine.
+    start,
+    /// The final state of a state machine.
+    stop,
+    /// A small diamond without text.
+    choice,
+    /// A bar that splits or joins transitions.
+    bar,
+
+    /// Reports whether the shape shows text.
+    pub fn hasText(self: Shape) bool {
+        return switch (self) {
+            .start, .stop, .choice, .bar => false,
+            .rect, .rounded, .stadium, .diamond, .circle, .cylinder, .subroutine, .note => true,
+        };
+    }
+};
+
+pub const Stroke = enum {
+    solid,
+    dashed,
+    thick,
+};
+
+/// The ends of an edge that have an arrowhead.
+pub const Heads = enum {
+    none,
+    target,
+    both,
+};
+
+pub const Node = struct {
+    id: []const u8,
+    lines: []const []const u8,
+    shape: Shape = .rect,
+    role: Role = .normal,
+    group: ?u16 = null,
+    link: ?[]const u8 = null,
+};
+
+/// A node or a group, by index.
+pub const End = union(enum) {
+    node: u16,
+    group: u16,
+};
+
+pub const Edge = struct {
+    source: End,
+    target: End,
+    label: []const u8 = "",
+    stroke: Stroke = .solid,
+    heads: Heads = .target,
+};
+
+/// A container for nodes and other groups.
+pub const Group = struct {
+    id: []const u8,
+    title: []const u8,
+    parent: ?u16 = null,
+    role: Role = .muted,
+    /// The direction inside the group. Null means the direction of its parent.
+    direction: ?Direction = null,
+    kind: Kind = .cluster,
+
+    pub const Kind = enum {
+        cluster,
+        /// One of the concurrent parts of a composite state. It has no title.
+        region,
+    };
+};
+
+pub const Graph = struct {
+    direction: Direction = .top_down,
+    nodes: []const Node = &.{},
+    edges: []const Edge = &.{},
+    groups: []const Group = &.{},
+};
+
+/// Collects the statements of a diagram. Sets `overflowed` and drops the
+/// statement when the diagram exceeds a limit.
+pub const Builder = struct {
+    arena: Allocator,
+    direction: Direction = .top_down,
+    nodes: std.ArrayList(Node) = .empty,
+    edges: std.ArrayList(Edge) = .empty,
+    groups: std.ArrayList(Group) = .empty,
+    classes: std.ArrayList(Class) = .empty,
+    stack: [group_depth_max]Open = undefined,
+    depth: u8 = 0,
+    overflowed: bool = false,
+
+    const Class = struct { name: []const u8, role: Role };
+    const Open = struct { group: u16, region: ?u16 = null };
+
+    pub const NodeSpec = struct {
+        id: []const u8,
+        lines: ?[]const []const u8 = null,
+        shape: Shape = .rect,
+        class: ?[]const u8 = null,
+    };
+
+    pub fn currentGroup(self: *const Builder) ?u16 {
+        if (self.depth == 0) return null;
+        const open = self.stack[self.depth - 1];
+        return open.region orelse open.group;
+    }
+
+    pub fn findNode(self: *const Builder, id: []const u8) ?u16 {
+        for (self.nodes.items, 0..) |node, i| {
+            if (std.mem.eql(u8, node.id, id)) return @intCast(i);
+        }
+        return null;
+    }
+
+    pub fn findGroup(self: *const Builder, id: []const u8) ?u16 {
+        for (self.groups.items, 0..) |group, i| {
+            if (group.kind == .cluster and std.mem.eql(u8, group.id, id)) return @intCast(i);
+        }
+        return null;
+    }
+
+    fn resolveClass(self: *const Builder, name: []const u8) ?Role {
+        if (lex.roleFromName(name)) |role| return role;
+        for (self.classes.items) |class| {
+            if (std.mem.eql(u8, class.name, name)) return class.role;
+        }
+        return null;
+    }
+
+    /// Returns the node that `spec` names. Creates it in the current group
+    /// when it does not exist.
+    pub fn ensureNode(self: *Builder, spec: NodeSpec) Allocator.Error!?u16 {
+        const role: ?Role = if (spec.class) |class| self.resolveClass(class) else null;
+        if (self.findNode(spec.id)) |index| {
+            const node = &self.nodes.items[index];
+            if (spec.lines) |lines| {
+                node.lines = lines;
+                node.shape = spec.shape;
+            }
+            if (role) |value| node.role = value;
+            if (node.group == null) node.group = self.currentGroup();
+            return index;
+        }
+        if (self.nodes.items.len >= node_count_max) {
+            self.overflowed = true;
+            return null;
+        }
+        try self.nodes.append(self.arena, .{
+            .id = spec.id,
+            .lines = spec.lines orelse try self.arena.dupe([]const u8, &.{spec.id}),
+            .shape = spec.shape,
+            .role = role orelse .normal,
+            .group = self.currentGroup(),
+        });
+        return @intCast(self.nodes.items.len - 1);
+    }
+
+    pub fn addEdge(self: *Builder, edge: Edge) Allocator.Error!void {
+        if (self.edges.items.len >= edge_count_max) {
+            self.overflowed = true;
+            return;
+        }
+        try self.edges.append(self.arena, edge);
+    }
+
+    /// Opens the group `id`. Statements add nodes to it until `closeGroup`.
+    pub fn openGroup(self: *Builder, id: []const u8, title: []const u8) Allocator.Error!void {
+        if (self.depth >= group_depth_max) {
+            self.overflowed = true;
+            return;
+        }
+        const index = self.findGroup(id) orelse
+            (try self.addGroup(.{ .id = id, .title = title, .parent = self.currentGroup() })) orelse return;
+        self.stack[self.depth] = .{ .group = index };
+        self.depth += 1;
+    }
+
+    pub fn closeGroup(self: *Builder) void {
+        self.depth -|= 1;
+    }
+
+    /// Ends the current concurrent region of the open group and starts the
+    /// next one. The first call moves the group's members into a region.
+    pub fn splitRegion(self: *Builder) Allocator.Error!void {
+        if (self.depth == 0) return;
+        const open = &self.stack[self.depth - 1];
+        if (open.region == null) {
+            const first = (try self.addRegion(open.group)) orelse return;
+            for (self.nodes.items) |*node| {
+                if (node.group == open.group) node.group = first;
+            }
+            for (self.groups.items, 0..) |*group, i| {
+                if (i != first and group.parent == open.group) group.parent = first;
+            }
+        }
+        open.region = (try self.addRegion(open.group)) orelse return;
+    }
+
+    fn addRegion(self: *Builder, parent: u16) Allocator.Error!?u16 {
+        return self.addGroup(.{ .id = "", .title = "", .parent = parent, .kind = .region });
+    }
+
+    fn addGroup(self: *Builder, group: Group) Allocator.Error!?u16 {
+        if (self.groups.items.len >= group_count_max) {
+            self.overflowed = true;
+            return null;
+        }
+        try self.groups.append(self.arena, group);
+        return @intCast(self.groups.items.len - 1);
+    }
+
+    /// Sets the direction of the open group, or of the graph when no group is open.
+    pub fn setDirection(self: *Builder, name: []const u8) void {
+        const direction = Direction.parse(name) orelse return;
+        if (self.currentGroup()) |group| {
+            self.groups.items[group].direction = direction;
+        } else {
+            self.direction = direction;
+        }
+    }
+
+    /// Handles a statement that both diagram types share: `direction`,
+    /// `classDef`, `class`, `click`, and the styling statements. Returns false
+    /// for any other statement.
+    pub fn commonStatement(self: *Builder, statement: []const u8) Allocator.Error!bool {
+        if (lex.consumeKeyword(statement, "direction")) |rest| {
+            self.setDirection(lex.firstWord(lex.trimSpace(rest)));
+        } else if (lex.consumeKeyword(statement, "classDef")) |rest| {
+            try self.defineClass(lex.trimSpace(rest));
+        } else if (lex.consumeKeyword(statement, "class")) |rest| {
+            self.assignClass(lex.trimSpace(rest));
+        } else if (lex.consumeKeyword(statement, "click")) |rest| {
+            self.setLink(lex.trimSpace(rest));
+        } else {
+            return lex.consumeKeyword(statement, "style") != null or
+                lex.consumeKeyword(statement, "linkStyle") != null;
+        }
+        return true;
+    }
+
+    fn defineClass(self: *Builder, rest: []const u8) Allocator.Error!void {
+        const name = lex.firstWord(rest);
+        if (name.len == 0) return;
+        const role = lex.roleFromName(name) orelse lex.inferRoleFromStyle(rest[name.len..]) orelse .accent;
+        try self.classes.append(self.arena, .{ .name = name, .role = role });
+    }
+
+    fn assignClass(self: *Builder, rest: []const u8) void {
+        const split = std.mem.findLastAny(u8, rest, " \t") orelse return;
+        const role = self.resolveClass(rest[split + 1 ..]) orelse return;
+        var ids = std.mem.splitScalar(u8, rest[0..split], ',');
+        while (ids.next()) |raw| {
+            const id = lex.trimSpace(raw);
+            if (self.findNode(id)) |node| {
+                self.nodes.items[node].role = role;
+            } else if (self.findGroup(id)) |group| {
+                self.groups.items[group].role = role;
+            }
+        }
+    }
+
+    fn setLink(self: *Builder, rest: []const u8) void {
+        const id = lex.firstWord(rest);
+        const node = self.findNode(id) orelse return;
+        var quoted = std.mem.splitScalar(u8, rest[id.len..], '"');
+        _ = quoted.next();
+        const link = quoted.next() orelse return;
+        if (link.len > 0 and quoted.next() != null) self.nodes.items[node].link = link;
+    }
+
+    /// Returns the graph, or null when it is empty or exceeds a limit. An edge
+    /// that names a group connects to the group, wherever the group is defined.
+    pub fn finish(self: *Builder) Allocator.Error!?Graph {
+        if (self.overflowed or self.nodes.items.len == 0) return null;
+        const ends = try self.arena.alloc(End, self.nodes.items.len);
+        var kept: u16 = 0;
+        for (self.nodes.items, ends) |node, *end| {
+            if (self.findGroup(node.id)) |index| {
+                const group = &self.groups.items[index];
+                if (node.role != .normal) group.role = node.role;
+                if (std.mem.eql(u8, group.title, group.id)) {
+                    group.title = try std.mem.join(self.arena, " ", node.lines);
+                }
+                end.* = .{ .group = index };
+            } else {
+                self.nodes.items[kept] = node;
+                end.* = .{ .node = kept };
+                kept += 1;
+            }
+        }
+        self.nodes.shrinkRetainingCapacity(kept);
+        for (self.edges.items) |*edge| {
+            edge.source = ends[edge.source.node];
+            edge.target = ends[edge.target.node];
+        }
+        return .{
+            .direction = self.direction,
+            .nodes = self.nodes.items,
+            .edges = self.edges.items,
+            .groups = self.groups.items,
+        };
+    }
+};

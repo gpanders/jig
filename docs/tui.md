@@ -84,7 +84,7 @@ Press `alt+enter` with a prompt in the editor to interrupt the current turn and 
 - The scrollbar has a mark for each of your prompts, in the `user_mark` color of the [theme](#themes). Click a mark to scroll to its prompt. The thumb covers the marks beneath it. Prompts in older history that is not loaded have no mark.
 - When you scroll up, a "Jump to bottom" pill appears at the bottom of the transcript. It changes to "New output" when output arrives. Click the arrows at its ends to jump to your previous or next prompt. A narrow pane leaves out the arrows.
 - Double-click to copy a word. Triple-click to copy a paragraph, code block, table cell, or diagram node.
-- Fenced `mermaid` flowchart blocks in Markdown and `text/vnd.mermaid` bundles render natively in the TUI with per-node selection regions. Terminals with Kitty graphics support draw anti-aliased borders and connectors beneath the terminal text; other terminals and placeholder modes draw Unicode box characters. Unsupported Mermaid diagram types fall back to the raw code block.
+- Fenced `mermaid` blocks in Markdown and `text/vnd.mermaid` bundles render as diagrams. Jig supports `flowchart` (or `graph`), `stateDiagram-v2` (or `stateDiagram`), and `sequenceDiagram`. Other Mermaid diagram types show as a code block. Each text of a diagram is a separate selection region. Terminals with Kitty graphics support draw anti-aliased shapes beneath the terminal text. Other terminals and placeholder modes draw Unicode box characters.
 
 ## Terminal status
 

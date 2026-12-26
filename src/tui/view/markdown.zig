@@ -1836,7 +1836,7 @@ test "blockquote bar and horizontal rule emit vector placements when icons are a
     try testing.expectEqualStrings("\u{2500}", rule_cell.char.grapheme);
 }
 
-test "fenced mermaid flowchart renders as Glass Layer diagram and unsupported types fall back" {
+test "fenced mermaid diagram renders as Glass Layer diagram and unsupported types fall back" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

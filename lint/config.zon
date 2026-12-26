@@ -5,6 +5,7 @@
         .modules = .{
             .{ .name = "base" },
             .{ .name = "protocol", .may_import = .{"base"} },
+            .{ .name = "mermaid", .may_import = .{"protocol"} },
             .{ .name = "net", .may_import = .{"base"} },
             .{ .name = "runtime", .may_import = .{ "base", "protocol" } },
             .{ .name = "providers", .may_import = .{ "base", "protocol", "net", "runtime" } },
@@ -15,7 +16,7 @@
             .{ .name = "core", .may_import = .{ "base", "protocol", "runtime", "providers", "sandbox", "session", "prompt", "tools" } },
             .{ .name = "lua", .may_import = .{ "base", "protocol", "runtime", "providers", "sandbox", "session", "prompt", "tools", "core" } },
             .{ .name = "app", .may_import = .{ "base", "protocol", "net", "runtime", "providers", "sandbox", "session", "prompt", "tools", "core", "lua", "tui", "web" } },
-            .{ .name = "tui", .may_import = .{ "base", "protocol", "runtime", "session/list.zig", "session/dirs.zig" } },
+            .{ .name = "tui", .may_import = .{ "base", "protocol", "mermaid", "runtime", "session/list.zig", "session/dirs.zig" } },
             .{ .name = "web", .may_import = .{ "base", "protocol", "runtime", "net/http.zig", "session/list.zig", "session/dirs.zig" } },
             .{ .name = "wasm", .may_import = .{ "core", "protocol", "session" } },
         },
