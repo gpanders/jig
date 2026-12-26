@@ -553,7 +553,12 @@ fn defaultLevels(shape: models.Shape) config.Levels {
         .anthropic_messages => .{ .low = "low", .medium = "medium", .high = "high", .max = "max" },
         .openai_responses => .{ .low = "low", .medium = "medium", .high = "high", .max = "xhigh" },
         .gemini => .{ .low = "low", .medium = "medium", .high = "high" },
-        .chat_completions, .openai_transcriptions, .deepgram_listen => .{},
+        .chat_completions,
+        .openai_transcriptions,
+        .deepgram_listen,
+        .system_one,
+        .gemini_decisions,
+        => .{},
     };
 }
 

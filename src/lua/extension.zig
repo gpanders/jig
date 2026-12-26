@@ -107,6 +107,7 @@ pub const json_functions = lua.json_functions;
 pub const models_functions = .{
     .{ "text", modelsText },
     .{ "transcribe", modelsTranscribe },
+    .{ "classify", modelsClassify },
     .{ "list", modelsList },
 };
 
@@ -465,6 +466,11 @@ pub const Host = struct {
             arena: Allocator,
             req: provider.TranscribeRequest,
         ) provider.TranscribeOutcome = null,
+        classify: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            req: provider.ClassifyRequest,
+        ) provider.ClassifyOutcome = null,
         list_models: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const models.Info = null,
         read_history: ?*const fn (
             ctx: *anyopaque,
@@ -590,6 +596,7 @@ pub const Host = struct {
                 .agent_vars = getAgentVars,
                 .chat = runChat,
                 .transcribe = runTranscribe,
+                .classify = runClassify,
                 .list_models = runListModels,
                 .read_history = readHistory,
                 .list_actions = listActions,
@@ -675,6 +682,14 @@ pub const Host = struct {
             req: provider.TranscribeRequest,
         ) provider.TranscribeOutcome {
             return coreOf(ctx).transcribe(arena, req);
+        }
+
+        fn runClassify(
+            ctx: *anyopaque,
+            arena: Allocator,
+            req: provider.ClassifyRequest,
+        ) provider.ClassifyOutcome {
+            return coreOf(ctx).classify(arena, req);
         }
 
         fn runListModels(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const models.Info {
@@ -1243,7 +1258,9 @@ pub const Host = struct {
         /// Where metadata for missing model fields comes from. Null disables it.
         catalog: ?config.Catalog = config.default_models_catalog,
         /// Default transcription model selection (`nil` = auto, `false` = disabled, string = model name).
-        transcription: models.TranscriptionDefault = .auto,
+        transcription: models.DefaultModel = .auto,
+        /// Default classifier model selection (`nil` = auto, `false` = disabled, string = model name).
+        classifier: models.DefaultModel = .auto,
     };
 
     /// Puts `defaults` on `jig`, so that `init.lua` can read and change them.
@@ -1284,12 +1301,8 @@ pub const Host = struct {
                     c.lua_pushnil(state);
                     c.lua_setfield(state, -2, "catalog");
                 }
-                switch (self.settings.models.transcription) {
-                    .auto => c.lua_pushnil(state),
-                    .disabled => c.lua_pushboolean(state, 0),
-                    .named => |name| lua.pushString(state, name),
-                }
-                c.lua_setfield(state, -2, "transcription");
+                pushDefaultModel(state, "transcription", self.settings.models.transcription);
+                pushDefaultModel(state, "classifier", self.settings.models.classifier);
             }
             c.lua_settop(state, -2);
             lua.push(state, self.settings.compaction);
@@ -1475,11 +1488,16 @@ pub const Host = struct {
                     else
                         readSources(state, self.arena, index),
                     ModelsSettings => field.* = switch (kind) {
-                        c.LUA_TNIL => .{ .catalog = null, .transcription = .auto },
+                        c.LUA_TNIL => .{ .catalog = null },
                         c.LUA_TTABLE => blk: {
-                            const transcription = readTranscriptionDefault(state, self.arena, index, who);
+                            const transcription = readDefaultModel(state, self.arena, index, who, "transcription");
+                            const classifier = readDefaultModel(state, self.arena, index, who, "classifier");
                             const catalog = readCatalog(state, self.arena, index, who);
-                            break :blk .{ .catalog = catalog, .transcription = transcription };
+                            break :blk .{
+                                .catalog = catalog,
+                                .transcription = transcription,
+                                .classifier = classifier,
+                            };
                         },
                         else => lua.raise(state, who ++ " must be a table", .{}),
                     },
@@ -1935,29 +1953,31 @@ pub const Host = struct {
         };
     }
 
-    fn readTranscriptionDefault(
+    fn readDefaultModel(
         state: State,
         arena: Allocator,
         owner: c_int,
         owner_who: []const u8,
-    ) models.TranscriptionDefault {
-        const kind = c.lua_getfield(state, owner, "transcription");
+        name: [:0]const u8,
+    ) models.DefaultModel {
+        const kind = c.lua_getfield(state, owner, name);
         defer c.lua_settop(state, -2);
-        return switch (kind) {
-            c.LUA_TNIL => .auto,
-            c.LUA_TBOOLEAN => if (c.lua_toboolean(state, -1) == 0)
-                .disabled
-            else
-                lua.raise(state, "{s}.transcription must be a non-empty string, false, or nil", .{owner_who}),
-            c.LUA_TSTRING => blk: {
-                const raw = lua.string(state, -1) orelse "";
-                if (raw.len == 0) {
-                    lua.raise(state, "{s}.transcription must be a non-empty string, false, or nil", .{owner_who});
-                }
-                break :blk .{ .named = arena.dupe(u8, raw) catch outOfMemory(state) };
-            },
-            else => lua.raise(state, "{s}.transcription must be a non-empty string, false, or nil", .{owner_who}),
-        };
+        if (kind == c.LUA_TNIL) return .auto;
+        if (kind == c.LUA_TBOOLEAN and c.lua_toboolean(state, -1) == 0) return .disabled;
+        const text = if (kind == c.LUA_TSTRING) lua.string(state, -1) orelse "" else "";
+        if (text.len == 0) {
+            lua.raise(state, "{s}.{s} must be a non-empty string, false, or nil", .{ owner_who, name });
+        }
+        return .{ .named = arena.dupe(u8, text) catch outOfMemory(state) };
+    }
+
+    fn pushDefaultModel(state: State, name: [:0]const u8, value: models.DefaultModel) void {
+        switch (value) {
+            .auto => c.lua_pushnil(state),
+            .disabled => c.lua_pushboolean(state, 0),
+            .named => |text| lua.pushString(state, text),
+        }
+        c.lua_setfield(state, -2, name);
     }
 
     fn headersOf(state: State, arena: Allocator, given: ?std.json.ArrayHashMap([]const u8)) []const config.Header {
@@ -4477,6 +4497,67 @@ fn modelsTranscribe(state_or_null: ?State) callconv(.c) c_int {
     run.outcome = transcribe_fn(host.core.ctx, arena, run.req);
     return run.push(state);
 }
+
+/// `jig.models.classify(req)`: answers questions about an input on a classifier
+/// model. Raises on bad arguments; returns `reply` or `nil, err`.
+fn modelsClassify(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    const host = Host.of(state);
+    const arena = host.jobArena();
+    const query = library.parseModelClassifyRequest(state, 1, arena);
+    const classify_fn = host.core.classify orelse {
+        c.lua_pushnil(state);
+        lua.pushString(state, "no session runs");
+        return 2;
+    };
+    const run = arena.create(ModelClassifyRun) catch outOfMemory(state);
+    run.* = .{
+        .ctx = host.core.ctx,
+        .classify = classify_fn,
+        .arena = arena,
+        .req = .{
+            .query = query,
+            .agent = if (host.job()) |work| work.agent else null,
+            .abort = host.vm.abort,
+            .cancel = host.vm.cancel,
+        },
+        .wait = .{ .ctx = run, .run = ModelClassifyRun.run },
+    };
+    if (host.lua_actor.canWait(state)) {
+        return host.lua_actor.wait(state, &run.wait, finishedModelClassify, @intCast(@intFromPtr(run)));
+    }
+    run.outcome = classify_fn(host.core.ctx, arena, run.req);
+    return run.push(state);
+}
+
+fn finishedModelClassify(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    const run: *ModelClassifyRun = @ptrFromInt(@as(usize, @intCast(context)));
+    return run.push(state);
+}
+
+const ModelClassifyRun = struct {
+    ctx: *anyopaque,
+    classify: *const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        req: provider.ClassifyRequest,
+    ) provider.ClassifyOutcome,
+    arena: Allocator,
+    req: provider.ClassifyRequest,
+    outcome: provider.ClassifyOutcome = undefined,
+    wait: LuaActor.Wait,
+
+    fn run(ctx: *anyopaque, _: Io) void {
+        const self: *ModelClassifyRun = @ptrCast(@alignCast(ctx));
+        self.outcome = self.classify(self.ctx, self.arena, self.req);
+    }
+
+    fn push(self: *const ModelClassifyRun, state: State) c_int {
+        library.pushClassifyOutcomePair(state, self.outcome);
+        return 2;
+    }
+};
 
 fn finishedModelTranscribe(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
     const state = state_or_null orelse return 0;
@@ -12138,7 +12219,7 @@ test "jig.models.transcription round-trips auto, disabled, named, and validates 
 
         try t.loadClean("assert(jig.models.transcription == nil and type(jig.models.transcribe) == 'function')");
         const default_read = try t.host.readSettings(arena, .{});
-        try testing.expectEqual(models.TranscriptionDefault.auto, default_read.models.transcription);
+        try testing.expectEqual(models.DefaultModel.auto, default_read.models.transcription);
 
         try t.loadClean("jig.models.transcription = 'openai/gpt-4o-transcribe'");
         const named_read = try t.host.readSettings(arena, .{});
@@ -12149,7 +12230,7 @@ test "jig.models.transcription round-trips auto, disabled, named, and validates 
 
         try t.loadClean("jig.models.transcription = false");
         const off_read = try t.host.readSettings(arena, .{});
-        try testing.expectEqual(models.TranscriptionDefault.disabled, off_read.models.transcription);
+        try testing.expectEqual(models.DefaultModel.disabled, off_read.models.transcription);
 
         try t.host.setSettings(off_read);
         try t.loadClean("assert(jig.models.transcription == false)");
@@ -12158,7 +12239,93 @@ test "jig.models.transcription round-trips auto, disabled, named, and validates 
         try t.loadClean("jig.models.transcription = true");
         const bad = try t.host.readSettings(arena, .{});
         try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.models.transcription") != null);
-        try testing.expectEqual(models.TranscriptionDefault.auto, bad.models.transcription);
+        try testing.expectEqual(models.DefaultModel.auto, bad.models.transcription);
+    }
+}
+
+const test_classify_script =
+    \\local questions = {
+    \\  urgent = { prompt = "Urgent?", yes = "Today" },
+    \\  route = { prompt = "Where?", options = { wake = "Act now", drop = "Noise" } },
+    \\  impact = { prompt = "How severe?", levels = { "None", "Major" } },
+    \\}
+    \\local reply = assert(jig.models.classify({ input = { a = 1 }, questions = questions }))
+    \\assert(reply.model == "fake/clef" and reply.usage.input == 7)
+    \\assert(reply.answers.urgent.probability == 0.9)
+    \\assert(reply.answers.route.choice == "wake" and reply.answers.route.probabilities.drop == 0.25)
+    \\assert(reply.answers.route.confidence == 0.5)
+    \\assert(reply.answers.impact.score == 1.75 and reply.answers.impact.probabilities[2] == 0.75)
+    \\local short = { route = { prompt = "Where?", options = { "wake", "drop" } } }
+    \\local none, err = jig.models.classify({ input = "x", questions = short, model = "gone" })
+    \\assert(none == nil and err == "unknown model", err)
+    \\for _, bad in ipairs({
+    \\  {}, { input = "x" }, { input = "x", questions = {} }, { input = 1, questions = short },
+    \\  { input = "x", questions = { "a" } }, { input = "x", questions = { a = {} } },
+    \\  { input = "x", questions = { a = { prompt = "?", options = { "one" } } } },
+    \\  { input = "x", questions = { a = { prompt = "?", options = { "one", "one" } } } },
+    \\  { input = "x", questions = { a = { prompt = "?", options = { "a", "b" }, levels = { "a", "b" } } } },
+    \\  { input = "x", questions = { a = { prompt = "?", options = { "a", "b", c = "C" } } } },
+    \\  { input = "x", questions = { a = { prompt = "?", levels = { "a", "b" }, yes = "y" } } },
+    \\  { input = "x", questions = short, timeout = 0 },
+    \\}) do assert(not pcall(jig.models.classify, bad)) end
+;
+
+const ClassifyStub = struct {
+    fn classify(_: *anyopaque, _: Allocator, req: provider.ClassifyRequest) provider.ClassifyOutcome {
+        const query = req.query;
+        if (query.model != null) return .{ .err = "unknown model" };
+        const valid = std.mem.eql(u8, query.input, "{\"a\":1}") and query.questions.len == 3 and
+            std.mem.eql(u8, query.questions[0].name, "impact") and
+            std.mem.eql(u8, query.questions[0].kind.rating[1], "Major") and
+            std.mem.eql(u8, query.questions[1].kind.choice[1].description orelse "", "Act now") and
+            std.mem.eql(u8, query.questions[2].kind.yesno.yes orelse "", "Today");
+        if (!valid) return .{ .err = "wrong request" };
+        return .{ .ok = .{ .model = "fake/clef", .usage = .{ .input = 7 }, .answers = &.{
+            .{ .name = "impact", .value = .{ .rating = .{
+                .score = 1.75,
+                .probabilities = &.{ 0.25, 0.75 },
+                .confidence = 0.5,
+            } } },
+            .{ .name = "route", .value = .{ .choice = .{
+                .name = "wake",
+                .probabilities = &.{ .{ .name = "drop", .value = 0.25 }, .{ .name = "wake", .value = 0.75 } },
+                .confidence = 0.5,
+            } } },
+            .{ .name = "urgent", .value = .{ .yesno = 0.9 } },
+        } } };
+    }
+};
+
+test "jig.models.classify validates its questions and returns typed answers" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var stub: ClassifyStub = .{};
+        t.host.core = .{ .ctx = &stub, .classify = ClassifyStub.classify };
+        try t.loadClean(test_classify_script);
+    }
+}
+
+test "jig.models.classifier sets the default classifier model" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        try t.loadClean("jig.models.classifier = 'workers-ai/clef-flash'");
+        const named = try t.host.readSettings(arena, .{});
+        try testing.expectEqualStrings("workers-ai/clef-flash", named.models.classifier.named);
+        try t.host.setSettings(named);
+        try t.loadClean("assert(jig.models.classifier == 'workers-ai/clef-flash') jig.models.classifier = false");
+        const off = try t.host.readSettings(arena, .{});
+        try testing.expectEqual(models.DefaultModel.disabled, off.models.classifier);
     }
 }
 

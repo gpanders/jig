@@ -14,25 +14,28 @@ pub const Shape = enum {
     gemini,
     openai_transcriptions,
     deepgram_listen,
+    system_one,
+    gemini_decisions,
 
     /// The capability category of an API shape.
-    pub const Kind = enum { chat, transcription };
+    pub const Kind = enum { chat, transcription, classifier };
 
     pub fn kind(self: Shape) Kind {
         return switch (self) {
             .openai_transcriptions, .deepgram_listen => .transcription,
+            .system_one, .gemini_decisions => .classifier,
             .chat_completions, .anthropic_messages, .openai_responses, .gemini => .chat,
         };
     }
 };
 
-/// Default transcription model selection configured via `jig.models.transcription`.
-pub const TranscriptionDefault = union(enum) {
-    /// Select the first usable transcription model.
+/// Which model a call uses when it does not specify one.
+pub const DefaultModel = union(enum) {
+    /// Select a usable model of the kind that the call needs.
     auto,
-    /// Disable automatic default transcription (`jig.models.transcription = false`).
+    /// Reject calls that do not specify a model.
     disabled,
-    /// Use one explicitly named transcription model.
+    /// Use this model.
     named: []const u8,
 };
 
@@ -48,11 +51,12 @@ pub const CredentialHeader = struct {
 pub fn defaultCredentialHeader(shape: Shape) CredentialHeader {
     return switch (shape) {
         .anthropic_messages => .{ .name = "x-api-key" },
-        .gemini => .{ .name = "x-goog-api-key" },
+        .gemini, .gemini_decisions => .{ .name = "x-goog-api-key" },
         .deepgram_listen => .{ .name = "authorization", .scheme = "Token" },
         .chat_completions,
         .openai_responses,
         .openai_transcriptions,
+        .system_one,
         => .{ .name = "authorization", .scheme = "Bearer" },
     };
 }

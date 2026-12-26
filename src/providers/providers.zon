@@ -89,6 +89,30 @@
                 .images = true,
             },
             .{
+                .name = "clef-2",
+                .id = "@cf/cloudflare/clef-2",
+                .url = "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/cloudflare/clef-2",
+                .shape = .system_one,
+                .context_window = 65_536,
+                .cost = .{ .input = 0.24 },
+            },
+            .{
+                .name = "clef",
+                .id = "@cf/cloudflare/clef",
+                .url = "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/cloudflare/clef",
+                .shape = .system_one,
+                .context_window = 64_000,
+                .cost = .{ .input = 0.24 },
+            },
+            .{
+                .name = "clef-flash",
+                .id = "@cf/cloudflare/clef-flash",
+                .url = "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/cloudflare/clef-flash",
+                .shape = .system_one,
+                .context_window = 24_000,
+                .cost = .{ .input = 0.038 },
+            },
+            .{
                 .name = "nova-3",
                 .id = "@cf/deepgram/nova-3",
                 .url = "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/deepgram/nova-3?smart_format=true",
@@ -173,6 +197,20 @@
         .url = "https://generativelanguage.googleapis.com/v1beta/models/",
         .cache_ttl = 1200,
         .catalog = .{ .url = "?pageSize=1000" },
+        .models = .{
+            .{
+                .name = "gemini-decision-2",
+                .id = "gemini-decision-2",
+                .url = "https://generativelanguage.googleapis.com/v1beta/decisions",
+                .shape = .gemini_decisions,
+            },
+            .{
+                .name = "gemini-decision-1",
+                .id = "gemini-decision-1",
+                .url = "https://generativelanguage.googleapis.com/v1beta/decisions",
+                .shape = .gemini_decisions,
+            },
+        },
     },
     .{
         .name = "deepgram",

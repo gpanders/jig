@@ -162,7 +162,7 @@ if reply then print(reply.text) end
 - When `model` is omitted, the calling agent's model answers and its usage totals include the reply without changing its context window.
 - A callback without an agent, such as a `ui_attach` hook, must specify `model`. Its usage is not counted toward any agent.
 - Invalid argument types or values raise. Runtime and provider failures (such as no model, unknown or unavailable model, HTTP error, timeout, or abort) return `nil, err`.
-- In extensions, `jig.models.text` and `jig.models.transcribe` yield while waiting so other Lua hooks and tasks keep running. In the `lua` tool, calls run concurrently inside `jig.async` tasks and are capped by `jig.lua.model_calls` (default 50).
+- In extensions, `jig.models.text`, `jig.models.classify`, and `jig.models.transcribe` yield while waiting so other Lua hooks and tasks keep running. In the `lua` tool, calls run concurrently inside `jig.async` tasks and are capped by `jig.lua.model_calls` (default 50).
 - `jig.models.transcribe(req)` transcribes raw audio bytes (`data`, `media_type`, optional `model`, `language`, `prompt`, `timeout`) with a configured transcription model and returns `{ text, model }` or `nil, err`. When `model` is omitted, Jig uses `jig.models.transcription` (`nil` uses `gpt-4o-transcribe` if it is usable, and otherwise the first usable transcription model, `false` disables default transcription, or a model name selects that model).
 - `jig.models.list()` returns read-only metadata for all available models (`name`, `provider`, `full_name`, `kind`, `context_window`, `max_output`, `images`, `thinking`, and optional `cost`).
 
@@ -190,6 +190,39 @@ if reply and reply.data.route == "wake" then wake(reply.data.reason) end
 - The call returns `nil, err` when the provider cannot enforce the schema. Every provider except `gemini` rejects keywords such as `oneOf` and `$ref`, and objects that allow additional properties.
 - The call returns `nil, err` when the reply reached the output limit, was refused, or is not a JSON object. A model that reasons counts its reasoning toward `max_output`.
 - Jig does not check the reply against the schema. Check a field before you use it if the model's provider might ignore `schema`.
+
+#### Classification
+
+`jig.models.classify` asks a classifier model questions about an input. The model returns probabilities instead of text, which is faster and cheaper than a chat model:
+
+```lua
+local reply, err = jig.models.classify({
+  input = event, -- a string or a table
+  questions = {
+    urgent = { prompt = "Is this urgent?" },
+    route = {
+      prompt = "What should happen?",
+      options = { wake = "Needs action now", digest = "Can wait", drop = "Noise" },
+    },
+    impact = { prompt = "How severe is it?", levels = { "None", "Minor", "Major" } },
+  },
+})
+if reply and reply.answers.urgent.probability > 0.8 then wake(event) end
+```
+
+The fields of a question determine its type:
+
+| Type | Question | Answer |
+| --- | --- | --- |
+| Yes/no | Optional `yes` and `no` descriptions of the answers | `{ probability }`, the probability of yes |
+| Choice | `options`: descriptions by name, or a list of names | `{ choice, probabilities, confidence }`, with `probabilities` by name |
+| Rating | `levels`: descriptions from the lowest to the highest | `{ score, probabilities, confidence }`, with `probabilities` in the order of `levels` |
+
+- A score is the average level, weighted by probability. The lowest level is 1.
+- On success, returns `{ answers, model, usage }`, with `answers` by question name. Runtime and provider failures return `nil, err`. Invalid arguments raise.
+- When `model` is omitted, Jig uses [`jig.models.classifier`](configuration.md#classifier-model). Chat models cannot classify.
+- Usage counts toward the calling agent, as for `jig.models.text`.
+- Test a cutoff on your own data before you depend on it.
 
 ## Timers
 

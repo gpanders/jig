@@ -91,7 +91,7 @@ Only `url` is required. Define `models`, `catalog`, or both to expose models.
 | Field | Description |
 | --- | --- |
 | `url` | HTTP, HTTPS, WS, or WSS endpoint URL. |
-| `shape` | Request API: `chat_completions` (default), `anthropic_messages`, `openai_responses`, `gemini` (the `streamGenerateContent?alt=sse` endpoint), `openai_transcriptions` (the multipart audio transcriptions endpoint), or `deepgram_listen` (Deepgram's recorded audio endpoint, or a Deepgram transcription model on Workers AI). |
+| `shape` | Request API: `chat_completions` (default), `anthropic_messages`, `openai_responses`, `gemini` (the `streamGenerateContent?alt=sse` endpoint), `openai_transcriptions` (the multipart audio transcriptions endpoint), `system_one` (the API of Clef and Jev classifiers), `gemini_decisions` (Gemini's decisions endpoint), or `deepgram_listen` (Deepgram's recorded audio endpoint, or a Deepgram transcription model on Workers AI). |
 | `headers` | Table of HTTP header names and string values. |
 | `credential_header` | `{ name = "...", scheme = "..." }`. Omit `scheme` to send the credential without a prefix. |
 | `session_header` | Header name that carries the session ID. |
@@ -107,7 +107,7 @@ URLs and header values expand variables:
 - `${NAME}` expands to the value of the environment variable `NAME` (which may be empty). If `NAME` is unset, Jig uses the value that `jig auth login` stored for the provider. If neither is set, the entry is unavailable.
 - `${NAME:-fallback}` expands to `fallback` when Jig finds no value for `NAME`, or when the value is empty.
 
-By default, Jig sends the provider credential in `Authorization: Bearer <credential>`, in `x-api-key: <credential>` for `anthropic_messages`, in `x-goog-api-key: <credential>` for `gemini`, or in `Authorization: Token <credential>` for `deepgram_listen`. An explicit entry in `headers` with the same name (case-insensitive) takes precedence.
+By default, Jig sends the provider credential in `Authorization: Bearer <credential>`, in `x-api-key: <credential>` for `anthropic_messages`, in `x-goog-api-key: <credential>` for `gemini` and `gemini_decisions`, or in `Authorization: Token <credential>` for `deepgram_listen`. An explicit entry in `headers` with the same name (case-insensitive) takes precedence.
 
 Jig automatically retries transient provider failures up to 3 times per request with exponential backoff and jitter (honoring numeric `Retry-After` headers and error-body retry delays up to 60 seconds). Retried failures include HTTP 408, 429, 500, 502-504, 520-524, and 529, transient transport or stream truncations (such as `HttpChunkTruncated`), idle timeouts, premature SSE stream endings, and transient SSE error events.
 
@@ -217,6 +217,18 @@ jig.models.transcription = false -- reject voice prompts
 When `jig.models.transcription` is `nil`, Jig uses `gpt-4o-transcribe` if it is available, and otherwise the first available transcription model. The built-in transcription models are `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, and `whisper-1` of `openai`, and `nova-3` of `workers-ai` and `deepgram`. A model is available when its provider has a credential. When `jig.models.transcription` is `false`, the core rejects prompts that have audio.
 
 The `set_transcription_model` action ("Switch transcription model") selects another available transcription model for the session. The session file records the selection, which replaces `jig.models.transcription` when the session is resumed, unless that is `false`. If the selected model becomes unavailable, Jig rejects prompts that have audio until you select another model.
+
+### Classifier model
+
+`jig.models.classifier` configures the model of [`jig.models.classify`](library.md#classification) calls that do not specify a `model`:
+
+```lua
+jig.models.classifier = nil -- automatic (default)
+jig.models.classifier = "workers-ai/clef-flash" -- pin a specific model
+jig.models.classifier = false -- require a model in each call
+```
+
+When `jig.models.classifier` is `nil`, Jig uses `clef-2` if it is available, and otherwise the first available classifier model. The built-in classifier models are `clef-2`, `clef`, and `clef-flash` of `workers-ai` and `cloudflare-ai-gateway`, and `gemini-decision-2` and `gemini-decision-1` of `google`.
 
 ## Provider credentials
 

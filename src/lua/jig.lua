@@ -471,6 +471,8 @@ function jig.every(seconds, fn) end
 ---| "openai_responses" # The OpenAI Responses API.
 ---| "gemini" # The Google Gemini API of Google AI Studio. The URL is the `streamGenerateContent?alt=sse` endpoint of the model. The credential goes in an `x-goog-api-key` header by default.
 ---| "openai_transcriptions" # The OpenAI Audio Transcriptions API. The credential goes in an `Authorization: Bearer` header by default.
+---| "system_one" # The System One API of Clef and Jev classifiers. The credential goes in an `Authorization: Bearer` header by default.
+---| "gemini_decisions" # The Google Gemini Decisions API. The credential goes in an `x-goog-api-key` header by default.
 ---| "deepgram_listen" # Deepgram's recorded audio API. The credential goes in an `Authorization: Token` header by default.
 
 ---@class jig.Provider
@@ -1266,11 +1268,36 @@ function jig.fs.path.temp() end
 ---@field text string Transcribed text.
 ---@field model string Resolved `"provider/name"` used for the request.
 
+---@class jig.ModelQuestion A yes/no question, a choice when it has `options`, or a rating when it has `levels`.
+---@field prompt string The question.
+---@field options? table<string, string>|string[] The options to choose from: descriptions by name, or a list of names. At least 2.
+---@field levels? string[] Descriptions of the levels of a rating, from the lowest to the highest. At least 2.
+---@field yes? string When the answer to a yes/no question is yes.
+---@field no? string When the answer to a yes/no question is no.
+
+---@class jig.ModelClassifyRequest Input table for `jig.models.classify`.
+---@field input string|table The input that the questions are about.
+---@field questions table<string, jig.ModelQuestion> Questions by name.
+---@field model? string `"provider/name"` or unique classifier model name. Omit to use the default classifier model (`jig.models.classifier`).
+---@field timeout? number Request timeout in seconds. Defaults to `60`.
+
+---@class jig.ModelAnswer
+---@field probability? number The probability of yes. Only for a yes/no question.
+---@field choice? string The most probable option. Only for a choice.
+---@field score? number The average level, weighted by probability. The lowest level is 1. Only for a rating.
+---@field probabilities? table<string, number>|number[] The probability of each option by name, or of each level in order.
+---@field confidence? number The provider's confidence in the answer, from 0 to 1. Not set for a yes/no question.
+
+---@class jig.ModelClassifyReply Result of a `jig.models.classify` call.
+---@field answers table<string, jig.ModelAnswer> Answers by question name.
+---@field model string Resolved `"provider/name"` used for the request.
+---@field usage jig.ModelUsage
+
 ---@class jig.ModelInfo Read-only metadata for one available model.
 ---@field name string Short model name.
 ---@field provider string Provider name.
 ---@field full_name string Full `provider/name`.
----@field kind "chat"|"transcription" Capability category of the model.
+---@field kind "chat"|"transcription"|"classifier" Capability category of the model.
 ---@field context_window integer Context window size in tokens (0 when unknown).
 ---@field max_output integer Maximum output tokens per reply.
 ---@field images boolean Whether the model accepts images in tool results.
@@ -1293,6 +1320,12 @@ jig.models.catalog = { url = "https://models.dev/api.json" }
 ---@type string|false|nil
 jig.models.transcription = nil
 
+---Default classifier model (`"provider/name"` or unique model name), `false` to require
+---a `model` in each call, or `nil` (default) to use `clef-2` if it is usable, and otherwise
+---the first usable classifier model.
+---@type string|false|nil
+jig.models.classifier = nil
+
 ---Runs a one-shot text completion without tools, agent history, or hooks.
 ---Yields while waiting so other Lua hooks and tasks keep running.
 ---Usage counts toward the calling agent's usage without changing its context window.
@@ -1307,6 +1340,14 @@ function jig.models.text(req) end
 ---@param req jig.ModelTranscribeRequest
 ---@return jig.ModelTranscribeReply?, string?
 function jig.models.transcribe(req) end
+
+---Answers questions about an input with a classifier model, which returns probabilities
+---instead of text. Yields while waiting so other Lua hooks and tasks keep running.
+---Usage counts toward the calling agent's usage without changing its context window.
+---Raises on invalid arguments; returns `nil, err` on runtime or provider errors.
+---@param req jig.ModelClassifyRequest
+---@return jig.ModelClassifyReply?, string?
+function jig.models.classify(req) end
 
 ---Returns read-only metadata for all available models.
 ---@return jig.ModelInfo[]

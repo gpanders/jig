@@ -602,7 +602,7 @@ local root = resolved.root or resolved.dir
 
 ### Hook errors and interrupts
 
-A hook has 10 seconds of Lua execution time. Time spent waiting on yielding calls such as `jig.exec`, `jig.models.text`, `jig.models.transcribe`, `ctx.wait`, `jig.time.sleep`, or `jig.ui.dialog` does not count. A hook that runs longer stops with the error "timed out". A hook that raises an error emits a notice:
+A hook has 10 seconds of Lua execution time. Time spent waiting on yielding calls such as `jig.exec`, `jig.models.text`, `jig.models.classify`, `jig.models.transcribe`, `ctx.wait`, `jig.time.sleep`, or `jig.ui.dialog` does not count. A hook that runs longer stops with the error "timed out". A hook that raises an error emits a notice:
 
 - A failing `tool_call` hook blocks the call.
 - A failing `tool_result` hook withholds the result.

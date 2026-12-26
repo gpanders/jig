@@ -656,6 +656,7 @@ pub fn main(init: std.process.Init) !void {
         .models = entries,
         .model = started.model,
         .transcription_model = settings.models.transcription,
+        .classifier_model = settings.models.classifier,
         .level = level,
         .providers = table.items,
         .registry = &registry,

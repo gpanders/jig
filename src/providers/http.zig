@@ -18,6 +18,7 @@ const anthropic_messages = @import("anthropic_messages.zig");
 const auth = @import("auth.zig");
 const chaining = @import("chain.zig");
 const chat_completions = @import("chat_completions.zig");
+const decisions = @import("decisions.zig");
 const deepgram_listen = @import("deepgram_listen.zig");
 const gemini = @import("gemini.zig");
 const models = @import("models.zig");
@@ -120,7 +121,7 @@ pub const Http = struct {
     }
 
     pub fn asProvider(self: *Http) provider.Provider {
-        return .{ .ctx = self, .streamFn = stream, .transcribeFn = transcribe };
+        return .{ .ctx = self, .streamFn = stream, .transcribeFn = transcribe, .classifyFn = classify };
     }
 
     fn transcribe(
@@ -230,6 +231,57 @@ pub const Http = struct {
                 "transcription response was not valid JSON with text",
                 .{},
             ),
+        };
+    }
+
+    fn classify(
+        ctx: *anyopaque,
+        arena: Allocator,
+        request: provider.ClassifyApiRequest,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) provider.StreamError!provider.Classification {
+        const self: *Http = @ptrCast(@alignCast(ctx));
+        return self.supervise(provider.Classification, classifyOnce, .{ self, arena, request }, abort, diagnostics);
+    }
+
+    fn classifyOnce(
+        self: *Http,
+        arena: Allocator,
+        request: provider.ClassifyApiRequest,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+        progress: *Progress,
+    ) provider.StreamError!provider.Classification {
+        if (request.model.shape.kind() != .classifier) return diagnostics.fail(
+            "the model {s} does not support classification",
+            .{request.model.name},
+        );
+        var prep = try self.prepareRequest(
+            request.model,
+            "",
+            "application/json",
+            &.{},
+            models.defaultCredentialHeader(request.model.shape),
+            abort,
+            diagnostics,
+        );
+        defer prep.deinit(self.gpa);
+        var body: std.Io.Writer.Allocating = .init(arena);
+        decisions.writeBody(&body.writer, request) catch return error.OutOfMemory;
+        const raw = try self.exchange(
+            arena,
+            &prep,
+            request.model,
+            body.written(),
+            "application/json",
+            abort,
+            diagnostics,
+            progress,
+        );
+        return decisions.parseResponse(arena, request.questions, raw) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidResponse => diagnostics.fail("the response does not answer every question", .{}),
         };
     }
 
@@ -393,6 +445,10 @@ pub const Http = struct {
         return switch (request.model.shape) {
             .openai_transcriptions, .deepgram_listen => diagnostics.fail(
                 "the model {s} is a transcription model, not a chat model",
+                .{request.model.name},
+            ),
+            .system_one, .gemini_decisions => diagnostics.fail(
+                "the model {s} is a classifier model, not a chat model",
                 .{request.model.name},
             ),
             inline .chat_completions, .anthropic_messages, .openai_responses, .gemini => |shape| {
@@ -1675,7 +1731,11 @@ fn Api(comptime shape: models.Shape) type {
         .anthropic_messages => anthropic_messages,
         .openai_responses => openai_responses,
         .gemini => gemini,
-        .openai_transcriptions, .deepgram_listen => comptime unreachable,
+        .openai_transcriptions,
+        .deepgram_listen,
+        .system_one,
+        .gemini_decisions,
+        => comptime unreachable,
     };
 }
 
@@ -2375,7 +2435,7 @@ test "credential header uses provider override, shape default or winning extra h
                 "\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
             .openai_responses => "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
             .gemini => "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n",
-            .openai_transcriptions, .deepgram_listen => unreachable,
+            .openai_transcriptions, .deepgram_listen, .system_one, .gemini_decisions => unreachable,
         }, false);
         defer server.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
@@ -3960,6 +4020,44 @@ test "http transcribe posts raw audio to Deepgram and returns the transcript" {
     try testing.expect(std.mem.find(u8, sent, "authorization: Token secret-key\r\n") != null);
     try testing.expect(std.mem.find(u8, sent, "content-type: audio/webm\r\n") != null);
     try testing.expectStringEndsWith(sent, "\r\n\r\n\x1a\x45\xdf\xa3audio");
+}
+
+test "http classify posts the questions and returns the answers" {
+    var server: TestServer = undefined;
+    try server.start(
+        testing.io,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" ++
+            "{\"result\":{\"answers\":{\"urgent\":{\"noul\":0.9}},\"usage\":{\"input_tokens\":7}}}",
+        false,
+    );
+    defer server.deinit();
+    var client: Http = try .init(testing.allocator, testing.io, .{ .url = server.url(), .token = "secret-key" });
+    defer client.deinit();
+    const model: models.Entry = .{
+        .name = "clef-2",
+        .id = "clef-2",
+        .provider = "p",
+        .shape = .system_one,
+        .max_output = 0,
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var abort: Latch = .{};
+    var diag: Diagnostics = .{};
+    const result = try client.asProvider().classify(arena_state.allocator(), .{
+        .model = &model,
+        .input = "\"down\"",
+        .questions = &.{.{ .name = "urgent", .prompt = "Urgent?", .kind = .{ .yesno = .{} } }},
+    }, &abort, &diag);
+    try testing.expectEqual(0.9, result.answers[0].value.yesno);
+    try testing.expectEqual(7, result.usage.input);
+    const sent = try server.received();
+    try testing.expect(std.mem.find(u8, sent, "authorization: Bearer secret-key\r\n") != null);
+    try testing.expectStringEndsWith(
+        sent,
+        "{\"model\":\"clef-2\",\"state\":\"down\"," ++
+            "\"questions\":{\"urgent\":{\"type\":\"noul\",\"instructions\":\"Urgent?\"}}}",
+    );
 }
 
 test "http transcribe surfaces provider HTTP errors" {

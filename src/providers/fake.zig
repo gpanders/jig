@@ -24,9 +24,22 @@ pub const Fake = struct {
     slow_delay: std.Io.Duration = .fromSeconds(1),
     /// Fixed text returned by `transcribe`. Null formats media type and byte count.
     transcript: ?[]const u8 = null,
+    /// Answers returned by `classify`.
+    classification: provider.Classification = .{ .answers = &.{} },
 
     pub fn asProvider(self: *Fake) provider.Provider {
-        return .{ .ctx = self, .streamFn = stream, .transcribeFn = transcribe };
+        return .{ .ctx = self, .streamFn = stream, .transcribeFn = transcribe, .classifyFn = classify };
+    }
+
+    fn classify(
+        ctx: *anyopaque,
+        _: std.mem.Allocator,
+        _: provider.ClassifyApiRequest,
+        abort: *Latch,
+        _: *provider.Diagnostics,
+    ) provider.StreamError!provider.Classification {
+        const self: *Fake = @ptrCast(@alignCast(ctx));
+        return if (abort.isSet()) error.Aborted else self.classification;
     }
 
     fn transcribe(

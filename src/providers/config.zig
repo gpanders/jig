@@ -88,7 +88,7 @@ pub const Catalog = struct {
 };
 
 /// The providers and models that jig has without an `init.lua`.
-/// The AI Gateway provider also has the chat models of Workers AI. The gateway
+/// The AI Gateway provider also has the models of Workers AI. The gateway
 /// rejects raw audio, so it has none of the transcription models.
 pub const builtin_providers: []const ProviderEntry = blk: {
     const listed: []const ProviderEntry = @import("providers.zon");
@@ -96,14 +96,14 @@ pub const builtin_providers: []const ProviderEntry = blk: {
     const workers_ai = for (listed) |entry| {
         if (std.mem.eql(u8, entry.name, "workers-ai")) break entry;
     } else unreachable;
-    var chat: []const Model = &.{};
+    var shared: []const Model = &.{};
     for (workers_ai.models) |model| {
         const shape = model.shape orelse workers_ai.shape;
-        if (shape.kind() == .chat) chat = chat ++ .{model};
+        if (shape.kind() != .transcription) shared = shared ++ .{model};
     }
     for (&all) |*entry| {
         if (std.mem.eql(u8, entry.name, "cloudflare-ai-gateway")) {
-            entry.models = chat ++ entry.models;
+            entry.models = shared ++ entry.models;
         }
     }
     const built = all;
@@ -827,6 +827,22 @@ test "built-in config provides Workers AI models" {
     try testing.expectEqualStrings("Bearer", provider.credential_header.?.scheme.?);
 }
 
+test "Workers AI and AI Gateway provide the Clef classifiers" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&builtin_env);
+    defer fixture.deinit();
+    const built = try fixture.build(.{ .credentials = &builtin_credentials });
+    for ([_][]const u8{ "workers-ai/clef-2", "cloudflare-ai-gateway/clef-2" }) |name| {
+        const clef = built.models[models.indexOf(built.models, name).?];
+        try testing.expectEqual(models.Shape.Kind.classifier, clef.shape.kind());
+        try testing.expectEqual(0, clef.max_output);
+        try testing.expectEqualStrings(
+            "https://api.cloudflare.com/client/v4/accounts/acct/ai/run/@cf/cloudflare/clef-2",
+            clef.url,
+        );
+    }
+}
+
 test "Workers AI provides Deepgram Nova-3 for transcription and AI Gateway does not" {
     var fixture: Fixture = undefined;
     try fixture.init(&builtin_env);
@@ -1518,7 +1534,7 @@ test "built-in providers set explicit cache ttl and resolved catalog urls" {
             .shape = .gemini,
             .cache_ttl = 1200,
             .catalog = "https://generativelanguage.googleapis.com/v1beta/models/?pageSize=1000",
-            .models = 0,
+            .models = 2,
         },
     };
     for (expected) |want| {

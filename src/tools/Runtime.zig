@@ -103,6 +103,11 @@ pub const VTable = struct {
         arena: Allocator,
         req: provider.TranscribeRequest,
     ) provider.TranscribeOutcome = null,
+    model_classify: ?*const fn (
+        ptr: *anyopaque,
+        arena: Allocator,
+        req: provider.ClassifyRequest,
+    ) provider.ClassifyOutcome = null,
     model_list: ?*const fn (
         ptr: *anyopaque,
         arena: Allocator,
@@ -364,6 +369,15 @@ pub fn modelTranscribe(
     req: provider.TranscribeRequest,
 ) provider.TranscribeOutcome {
     const func = self.vtable.model_transcribe orelse return .{ .err = "transcription is not available here" };
+    return func(self.ptr, arena, req);
+}
+
+pub fn modelClassify(
+    self: Runtime,
+    arena: Allocator,
+    req: provider.ClassifyRequest,
+) provider.ClassifyOutcome {
+    const func = self.vtable.model_classify orelse return .{ .err = "classification is not available here" };
     return func(self.ptr, arena, req);
 }
 

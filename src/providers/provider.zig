@@ -375,6 +375,84 @@ pub const TranscribeOutcome = union(enum) {
     oom,
 };
 
+/// A question that a classifier model answers.
+pub const Question = struct {
+    name: []const u8,
+    prompt: []const u8,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        /// The descriptions of the two answers are optional.
+        yesno: struct { yes: ?[]const u8 = null, no: ?[]const u8 = null },
+        choice: []const Option,
+        /// Descriptions of the levels, from the lowest to the highest.
+        rating: []const []const u8,
+    };
+
+    pub const Option = struct { name: []const u8, description: ?[]const u8 = null };
+};
+
+pub const Answer = struct {
+    /// The name of the question.
+    name: []const u8,
+    value: Value,
+
+    pub const Value = union(enum) {
+        /// The probability of yes.
+        yesno: f64,
+        choice: struct { name: []const u8, probabilities: []const Probability, confidence: f64 },
+        /// `score` is the average level, weighted by probability. Levels start at 1.
+        rating: struct { score: f64, probabilities: []const f64, confidence: f64 },
+    };
+
+    pub const Probability = struct { name: []const u8, value: f64 };
+};
+
+/// The answers to a list of questions, in the same order.
+pub const Classification = struct {
+    answers: []const Answer,
+    usage: Usage = .{},
+};
+
+/// Provider-level classification request.
+pub const ClassifyApiRequest = struct {
+    model: *const models.Entry,
+    /// The input as JSON: a string, an object, or an array.
+    input: []const u8,
+    questions: []const Question,
+};
+
+/// One-shot classification request.
+pub const ClassifyRequest = struct {
+    query: Query,
+    /// The agent whose usage includes the call. Null counts it toward no agent.
+    agent: ?[]const u8 = null,
+    abort: ?*const Latch = null,
+    cancel: ?*const Latch = null,
+
+    pub const Query = struct {
+        /// Explicit model name, or null to use the default classifier model.
+        model: ?[]const u8 = null,
+        /// The input as JSON: a string, an object, or an array.
+        input: []const u8,
+        questions: []const Question,
+        /// Timeout in nanoseconds; 0 disables the timeout.
+        timeout_ns: i96 = 60 * std.time.ns_per_s,
+    };
+};
+
+pub const ClassifyReply = struct {
+    answers: []const Answer,
+    model: []const u8,
+    usage: Usage,
+};
+
+pub const ClassifyOutcome = union(enum) {
+    ok: ClassifyReply,
+    err: []const u8,
+    oom,
+};
+
 pub const Usage = meter.Usage;
 
 pub const Finish = enum {
@@ -458,6 +536,13 @@ pub const Provider = struct {
         abort: *Latch,
         diagnostics: *Diagnostics,
     ) StreamError![]const u8 = null,
+    classifyFn: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        request: ClassifyApiRequest,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) StreamError!Classification = null,
 
     /// Streams one reply to `out` and returns how it ended. Once `abort` is
     /// set, it should return `error.Aborted` soon; `out` may already have
@@ -483,6 +568,19 @@ pub const Provider = struct {
     ) StreamError![]const u8 {
         const func = self.transcribeFn orelse
             return diagnostics.fail("provider does not support transcription", .{});
+        return func(self.ctx, arena, request, abort, diagnostics);
+    }
+
+    /// Answers the questions of `request`. `arena` owns the answers.
+    pub fn classify(
+        self: Provider,
+        arena: std.mem.Allocator,
+        request: ClassifyApiRequest,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) StreamError!Classification {
+        const func = self.classifyFn orelse
+            return diagnostics.fail("provider does not support classification", .{});
         return func(self.ctx, arena, request, abort, diagnostics);
     }
 };

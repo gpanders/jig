@@ -1940,6 +1940,236 @@ pub fn pushTranscribeOutcomePair(state: State, outcome: provider.TranscribeOutco
     }
 }
 
+const who_classify = "jig.models.classify";
+
+/// Parses and validates a `jig.models.classify(req)` input table at `index` into `arena`.
+pub fn parseModelClassifyRequest(
+    state: State,
+    index: c_int,
+    arena: std.mem.Allocator,
+) provider.ClassifyRequest.Query {
+    const abs = c.lua_absindex(state, index);
+    if (c.lua_type(state, abs) != c.LUA_TTABLE) lua.raise(state, who_classify ++ " takes a table", .{});
+    const model = textField(state, arena, abs, "model", "model");
+    const input: []const u8 = switch (c.lua_getfield(state, abs, "input")) {
+        c.LUA_TSTRING, c.LUA_TTABLE => input: {
+            var problem: []const u8 = "";
+            break :input lua.toJson(arena, state, c.lua_absindex(state, -1), &problem) catch |err| switch (err) {
+                error.OutOfMemory => outOfMemory(state),
+                error.Unsupported => lua.raise(state, who_classify ++ ": input: {s}", .{problem}),
+            };
+        },
+        else => lua.raise(state, who_classify ++ ": input must be a string or a table", .{}),
+    };
+    c.lua_pop(state, 1);
+
+    if (c.lua_getfield(state, abs, "questions") != c.LUA_TTABLE) {
+        lua.raise(state, who_classify ++ ": questions must be a table", .{});
+    }
+    const questions = c.lua_absindex(state, -1);
+    var list: std.ArrayList(provider.Question) = .empty;
+    c.lua_pushnil(state);
+    while (c.lua_next(state, questions) != 0) {
+        if (c.lua_type(state, -2) != c.LUA_TSTRING) {
+            lua.raise(state, who_classify ++ ": questions must map names to questions", .{});
+        }
+        const name = arena.dupe(u8, lua.string(state, -2) orelse "") catch outOfMemory(state);
+        list.append(arena, parseQuestion(state, arena, c.lua_absindex(state, -1), name)) catch outOfMemory(state);
+        c.lua_pop(state, 1);
+    }
+    c.lua_pop(state, 1);
+    if (list.items.len == 0) lua.raise(state, who_classify ++ ": questions must not be empty", .{});
+    std.mem.sort(provider.Question, list.items, {}, orderByName(provider.Question));
+
+    var timeout_seconds: f64 = default_model_text_timeout;
+    const timeout_kind = c.lua_getfield(state, abs, "timeout");
+    if (timeout_kind != c.LUA_TNIL) {
+        if (timeout_kind == c.LUA_TNUMBER) timeout_seconds = c.lua_tonumberx(state, -1, null);
+        const valid = timeout_kind == c.LUA_TNUMBER and std.math.isFinite(timeout_seconds) and
+            timeout_seconds > 0 and timeout_seconds <= max_model_text_timeout;
+        if (!valid) lua.raise(state, who_classify ++ ": timeout must be a positive finite number", .{});
+    }
+    c.lua_pop(state, 1);
+    return .{
+        .model = model,
+        .input = input,
+        .questions = list.items,
+        .timeout_ns = @intFromFloat(timeout_seconds * @as(f64, @floatFromInt(std.time.ns_per_s))),
+    };
+}
+
+fn orderByName(comptime T: type) fn (void, T, T) bool {
+    return struct {
+        fn lessThan(_: void, a: T, b: T) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lessThan;
+}
+
+/// Reads an optional non-empty string field of the table at `abs`. Errors
+/// refer to the field as `label`.
+fn textField(
+    state: State,
+    arena: std.mem.Allocator,
+    abs: c_int,
+    name: [:0]const u8,
+    label: []const u8,
+) ?[]const u8 {
+    const kind = c.lua_getfield(state, abs, name);
+    defer c.lua_settop(state, -2);
+    if (kind == c.LUA_TNIL) return null;
+    const text = if (kind == c.LUA_TSTRING) lua.string(state, -1) orelse "" else "";
+    if (text.len == 0) lua.raise(state, who_classify ++ ": {s} must be a non-empty string", .{label});
+    return arena.dupe(u8, text) catch outOfMemory(state);
+}
+
+fn parseQuestion(state: State, arena: std.mem.Allocator, abs: c_int, name: []const u8) provider.Question {
+    if (c.lua_type(state, abs) != c.LUA_TTABLE) {
+        lua.raise(state, who_classify ++ ": the question {s} must be a table", .{name});
+    }
+    const prompt = textField(state, arena, abs, "prompt", "prompt") orelse
+        lua.raise(state, who_classify ++ ": the question {s} needs a prompt", .{name});
+    const yes = textField(state, arena, abs, "yes", "yes");
+    const no = textField(state, arena, abs, "no", "no");
+    const options = parseOptions(state, arena, abs, name);
+    const levels = parseLevels(state, arena, abs, name);
+    const given = @as(u8, @intFromBool(options != null)) + @intFromBool(levels != null) +
+        @intFromBool(yes != null or no != null);
+    if (given > 1) lua.raise(
+        state,
+        who_classify ++ ": the question {s} can have only one of options, levels, or yes and no",
+        .{name},
+    );
+    return .{ .name = name, .prompt = prompt, .kind = if (options) |list|
+        .{ .choice = list }
+    else if (levels) |list|
+        .{ .rating = list }
+    else
+        .{ .yesno = .{ .yes = yes, .no = no } } };
+}
+
+fn parseLevels(state: State, arena: std.mem.Allocator, abs: c_int, name: []const u8) ?[]const []const u8 {
+    const kind = c.lua_getfield(state, abs, "levels");
+    defer c.lua_settop(state, -2);
+    if (kind == c.LUA_TNIL) return null;
+    if (kind != c.LUA_TTABLE) lua.raise(state, who_classify ++ ": levels of {s} must be a list", .{name});
+    return readNames(state, arena, name, "levels");
+}
+
+fn parseOptions(
+    state: State,
+    arena: std.mem.Allocator,
+    abs: c_int,
+    name: []const u8,
+) ?[]const provider.Question.Option {
+    const Option = provider.Question.Option;
+    const kind = c.lua_getfield(state, abs, "options");
+    defer c.lua_settop(state, -2);
+    if (kind == c.LUA_TNIL) return null;
+    if (kind != c.LUA_TTABLE) lua.raise(state, who_classify ++ ": options of {s} must be a table", .{name});
+    if (c.lua_rawlen(state, -1) > 0) {
+        const names = readNames(state, arena, name, "options");
+        const list = arena.alloc(Option, names.len) catch outOfMemory(state);
+        for (names, list, 0..) |text, *slot, at| {
+            for (names[0..at]) |earlier| if (std.mem.eql(u8, earlier, text)) {
+                lua.raise(state, who_classify ++ ": options of {s} has {s} twice", .{ name, text });
+            };
+            slot.* = .{ .name = text };
+        }
+        return list;
+    }
+    const table = c.lua_absindex(state, -1);
+    var list: std.ArrayList(Option) = .empty;
+    c.lua_pushnil(state);
+    while (c.lua_next(state, table) != 0) {
+        if (c.lua_type(state, -2) != c.LUA_TSTRING or c.lua_type(state, -1) != c.LUA_TSTRING) {
+            lua.raise(state, who_classify ++ ": options of {s} must map names to descriptions", .{name});
+        }
+        list.append(arena, .{
+            .name = arena.dupe(u8, lua.string(state, -2) orelse "") catch outOfMemory(state),
+            .description = arena.dupe(u8, lua.string(state, -1) orelse "") catch outOfMemory(state),
+        }) catch outOfMemory(state);
+        c.lua_pop(state, 1);
+    }
+    if (list.items.len < 2) lua.raise(state, who_classify ++ ": options of {s} needs at least 2 entries", .{name});
+    std.mem.sort(Option, list.items, {}, orderByName(Option));
+    return list.items;
+}
+
+/// Reads the list of non-empty strings on top of the stack.
+fn readNames(state: State, arena: std.mem.Allocator, name: []const u8, field: []const u8) []const []const u8 {
+    const table = c.lua_absindex(state, -1);
+    const len: usize = @intCast(c.lua_rawlen(state, table));
+    if (len < 2) lua.raise(state, who_classify ++ ": {s} of {s} needs at least 2 entries", .{ field, name });
+    const list = arena.alloc([]const u8, len) catch outOfMemory(state);
+    for (list, 1..) |*slot, at| {
+        const kind = c.lua_rawgeti(state, table, @intCast(at));
+        const text = if (kind == c.LUA_TSTRING) lua.string(state, -1) orelse "" else "";
+        if (text.len == 0) {
+            lua.raise(state, who_classify ++ ": {s} of {s} must hold non-empty strings", .{ field, name });
+        }
+        slot.* = arena.dupe(u8, text) catch outOfMemory(state);
+        c.lua_pop(state, 1);
+    }
+    var entries: usize = 0;
+    c.lua_pushnil(state);
+    while (c.lua_next(state, table) != 0) : (entries += 1) c.lua_pop(state, 1);
+    if (entries != len) lua.raise(state, who_classify ++ ": {s} of {s} mixes a list and names", .{ field, name });
+    return list;
+}
+
+/// Pushes a `jig.models.classify` result as `reply, nil` on success or `nil, err` on failure.
+pub fn pushClassifyOutcomePair(state: State, outcome: provider.ClassifyOutcome) void {
+    switch (outcome) {
+        .ok => |reply| {
+            lua.push(state, .{ .model = reply.model, .usage = .{
+                .input = reply.usage.input,
+                .output = reply.usage.output,
+                .cache_read = reply.usage.cache_read,
+                .cache_write = reply.usage.cache_write,
+            } });
+            c.lua_createtable(state, 0, @intCast(reply.answers.len));
+            for (reply.answers) |answer| {
+                lua.pushString(state, answer.name);
+                pushAnswer(state, answer.value);
+                c.lua_rawset(state, -3);
+            }
+            c.lua_setfield(state, -2, "answers");
+            c.lua_pushnil(state);
+        },
+        .err => |message| {
+            c.lua_pushnil(state);
+            lua.pushString(state, message);
+        },
+        .oom => outOfMemory(state),
+    }
+}
+
+fn pushAnswer(state: State, value: provider.Answer.Value) void {
+    switch (value) {
+        .yesno => |probability| lua.push(state, .{ .probability = probability }),
+        .choice => |choice| {
+            lua.push(state, .{ .choice = choice.name, .confidence = choice.confidence });
+            c.lua_createtable(state, 0, @intCast(choice.probabilities.len));
+            for (choice.probabilities) |probability| {
+                lua.pushString(state, probability.name);
+                c.lua_pushnumber(state, probability.value);
+                c.lua_rawset(state, -3);
+            }
+            c.lua_setfield(state, -2, "probabilities");
+        },
+        .rating => |rating| {
+            lua.push(state, .{ .score = rating.score, .confidence = rating.confidence });
+            lua.createArray(state, rating.probabilities.len);
+            for (rating.probabilities, 1..) |probability, at| {
+                c.lua_pushnumber(state, probability);
+                c.lua_rawseti(state, -2, @intCast(at));
+            }
+            c.lua_setfield(state, -2, "probabilities");
+        },
+    }
+}
+
 /// Pushes a 1-indexed Lua array of `jig.ModelInfo` tables for `jig.models.list()`.
 pub fn pushModelList(state: State, items: []const models.Info) void {
     lua.createArray(state, items.len);

@@ -107,9 +107,11 @@ pub const Core = struct {
     /// The names of the models that the core started with, which it frees.
     own_names: []const []const u8,
     /// Default transcription model selection. Written only by the loop, under `status_lock`.
-    transcription_model: models.TranscriptionDefault = .auto,
+    transcription_model: models.DefaultModel = .auto,
     /// Whether the session file lacks the current `transcription_model`.
     transcription_model_dirty: bool = false,
+    /// Default classifier model selection. Does not change after `init`.
+    classifier_model: models.DefaultModel = .auto,
     /// The sessions that run or can run, the root first. Guarded by
     /// `status_lock`.
     sessions: std.ArrayList(*Session) = .empty,
@@ -829,7 +831,9 @@ pub const Core = struct {
         /// prompts until a new list of models brings one.
         model: ?usize,
         /// Default transcription model selection (`jig.models.transcription`).
-        transcription_model: models.TranscriptionDefault = .auto,
+        transcription_model: models.DefaultModel = .auto,
+        /// Default classifier model selection (`jig.models.classifier`).
+        classifier_model: models.DefaultModel = .auto,
         /// The transcription model that the user chose in an earlier run of the
         /// session, empty for automatic. Replaces `transcription_model` unless
         /// that disables transcription.
@@ -1074,7 +1078,7 @@ pub const Core = struct {
     /// Makes `choice` the active transcription model and saves it with the
     /// session. Called only by the loop, and not while transcription is disabled.
     pub fn setTranscriptionModel(self: *Core, choice: union(enum) { auto, named: []const u8 }) error{OutOfMemory}!void {
-        const next: models.TranscriptionDefault = switch (choice) {
+        const next: models.DefaultModel = switch (choice) {
             .auto => .auto,
             .named => |name| .{ .named = try self.gpa.dupe(u8, name) },
         };
@@ -1137,13 +1141,13 @@ pub const Core = struct {
             made += 1;
         }
         const configured = options.transcription_model;
-        const wanted_transcription: models.TranscriptionDefault = if (configured == .disabled)
+        const wanted_transcription: models.DefaultModel = if (configured == .disabled)
             .disabled
         else if (options.chosen_transcription_model) |name|
             if (name.len == 0) .auto else .{ .named = name }
         else
             configured;
-        const owned_transcription: models.TranscriptionDefault = switch (wanted_transcription) {
+        const owned_transcription: models.DefaultModel = switch (wanted_transcription) {
             .auto => .auto,
             .disabled => .disabled,
             .named => |name| .{ .named = try gpa.dupe(u8, name) },
@@ -1152,6 +1156,8 @@ pub const Core = struct {
             .named => |name| gpa.free(name),
             else => {},
         };
+        const classifier_model = try owned_mem.dupe(gpa, options.classifier_model);
+        errdefer owned_mem.deinit(gpa, classifier_model);
         const self = try gpa.create(Core);
         errdefer gpa.destroy(self);
         var used = try meter.cloneUsed(gpa, options.used);
@@ -1214,6 +1220,7 @@ pub const Core = struct {
             .full_names = full_names,
             .own_names = full_names,
             .transcription_model = owned_transcription,
+            .classifier_model = classifier_model,
             .id = sid,
             .session_dir = options.session_dir,
             .spill = options.spill,
@@ -1975,7 +1982,7 @@ pub const Core = struct {
     ) provider.TranscribeOutcome {
         if (req.data.len == 0) return .{ .err = "audio data must not be empty" };
         if (req.data.len > 16 * 1024 * 1024) return .{ .err = "audio exceeds 16 MiB limit" };
-        const resolved = self.resolveTranscriptionModel(arena, req.model) catch |err| return switch (err) {
+        const resolved = self.resolveModel(arena, req.model, .transcription) catch |err| return switch (err) {
             error.OutOfMemory => .oom,
         };
         const target = switch (resolved) {
@@ -2010,18 +2017,25 @@ pub const Core = struct {
         return .{ .ok = .{ .text = text, .model = target.full_name } };
     }
 
-    const ResolvedTranscription = union(enum) {
+    const ResolvedModel = union(enum) {
         ok: struct { entry: models.Entry, prov: provider.Provider, full_name: []const u8 },
         err: []const u8,
     };
 
-    fn resolveTranscriptionModel(
+    /// Resolves the model `explicit`, or else the default model of `kind`.
+    fn resolveModel(
         self: *Core,
         arena: std.mem.Allocator,
         explicit: ?[]const u8,
-    ) std.mem.Allocator.Error!ResolvedTranscription {
+        kind: enum { transcription, classifier },
+    ) std.mem.Allocator.Error!ResolvedModel {
+        const noun = @tagName(kind);
         const status_guard = self.status_lock.lock(self.io);
         defer status_guard.unlock(self.io);
+        const default = switch (kind) {
+            .transcription => self.defaultTranscriptionModelLocked(),
+            .classifier => self.defaultClassifierModelLocked(),
+        };
         const index: usize = if (explicit) |name| blk: {
             const found = models.indexOf(self.models, name) orelse {
                 const msg = if (models.count(self.models, name) > 1)
@@ -2037,18 +2051,28 @@ pub const Core = struct {
                 return .{ .err = try arena.print("unknown model {s}", .{name}) };
             }
             break :blk found;
-        } else self.defaultTranscriptionModelLocked() orelse {
-            const msg = switch (self.transcription_model) {
-                .disabled => "transcription is disabled",
-                .named => |name| try arena.print("the transcription model {s} is not available", .{name}),
-                .auto => "no transcription model is available",
+        } else default orelse {
+            const configured = switch (kind) {
+                .transcription => self.transcription_model,
+                .classifier => self.classifier_model,
             };
-            return .{ .err = msg };
+            return .{ .err = switch (configured) {
+                .disabled => switch (kind) {
+                    .transcription => "transcription is disabled",
+                    .classifier => "name a model, since jig.models.classifier is false",
+                },
+                .named => |name| try arena.print("the {s} model {s} is not available", .{ noun, name }),
+                .auto => try arena.print("no {s} model is available", .{noun}),
+            } };
         };
         const entry = self.models[index];
-        if (entry.shape.kind() != .transcription) {
-            return .{ .err = try arena.print("the model {s} is not a transcription model", .{self.full_names[index]}) };
-        }
+        const wanted: models.Shape.Kind = switch (kind) {
+            .transcription => .transcription,
+            .classifier => .classifier,
+        };
+        if (entry.shape.kind() != wanted) return .{
+            .err = try arena.print("the model {s} is not a {s} model", .{ self.full_names[index], noun }),
+        };
         const prov = self.providerOf(&entry) orelse {
             const name = explicit orelse self.full_names[index];
             return .{ .err = try arena.print("the provider of {s} is not available", .{name}) };
@@ -2058,6 +2082,62 @@ pub const Core = struct {
             .prov = prov,
             .full_name = try arena.dupe(u8, self.full_names[index]),
         } };
+    }
+
+    fn defaultClassifierModelLocked(self: *const Core) ?usize {
+        switch (self.classifier_model) {
+            .disabled => return null,
+            .named => |name| {
+                const found = models.indexOf(self.models, name) orelse return null;
+                return if (self.usableClassifier(&self.models[found])) found else null;
+            },
+            .auto => {},
+        }
+        var fallback: ?usize = null;
+        for (self.models, 0..) |*entry, index| {
+            if (!self.usableClassifier(entry)) continue;
+            if (std.mem.eql(u8, entry.name, "clef-2")) return index;
+            if (fallback == null) fallback = index;
+        }
+        return fallback;
+    }
+
+    fn usableClassifier(self: *const Core, model: *const models.Entry) bool {
+        return model.shape.kind() == .classifier and !model.pending and self.providerOf(model) != null;
+    }
+
+    /// Answers the questions of `req` on its model or else the default
+    /// classifier model. Records token usage into the usage of `req.agent`, if
+    /// any, without changing its context window size. Safe from any task.
+    pub fn classify(
+        self: *Core,
+        arena: std.mem.Allocator,
+        req: provider.ClassifyRequest,
+    ) provider.ClassifyOutcome {
+        const target = switch (self.resolveModel(arena, req.query.model, .classifier) catch return .oom) {
+            .ok => |found| found,
+            .err => |msg| return .{ .err = msg },
+        };
+        if (self.ending.isSet()) return .{ .err = "request aborted" };
+        if (req.abort) |latch| if (latch.isSet()) return .{ .err = "request aborted" };
+        if (req.cancel) |latch| if (latch.isSet()) return .{ .err = "request aborted" };
+        var call_stop: CallStop = undefined;
+        call_stop.start(self.io, req.abort, req.cancel, req.query.timeout_ns);
+        defer call_stop.finish();
+        var diag: provider.Diagnostics = .{};
+        const reply = target.prov.classify(
+            arena,
+            .{ .model = &target.entry, .input = req.query.input, .questions = req.query.questions },
+            &call_stop.latch,
+            &diag,
+        ) catch |err| return switch (err) {
+            error.OutOfMemory => .oom,
+            else => |failure| .{ .err = call_stop.problem(arena, failure, &diag) catch return .oom },
+        };
+        if (req.agent) |agent| {
+            if (reply.usage.total() > 0) self.chatUsage(agent, &target.entry, target.full_name, reply.usage);
+        }
+        return .{ .ok = .{ .answers = reply.answers, .model = target.full_name, .usage = reply.usage } };
     }
 
     fn chatUsage(
@@ -2965,6 +3045,7 @@ pub const Core = struct {
         self.sessions.deinit(self.gpa);
         self.gpa.free(self.providers);
         owned_mem.deinit(self.gpa, self.own_names);
+        owned_mem.deinit(self.gpa, self.classifier_model);
         switch (self.transcription_model) {
             .named => |name| self.gpa.free(name),
             else => {},
@@ -32687,6 +32768,63 @@ test "Core.transcribe resolves default and explicit transcription models and blo
     try testing.expectEqualStrings("transcription is disabled", disabled_res.err);
 }
 
+test "Core.classify resolves its model, records usage, and returns errors" {
+    const FakeProvider = @import("../providers/fake.zig").Fake;
+    var fake: FakeProvider = .{ .io = testing.io, .classification = .{
+        .answers = &.{.{ .name = "urgent", .value = .{ .yesno = 0.9 } }},
+        .usage = .{ .input = 12 },
+    } };
+    const entries = [_]models.Entry{
+        .{ .name = "chat", .id = "chat", .provider = "fake", .max_output = 1024 },
+        .{ .name = "other", .id = "other", .provider = "fake", .shape = .gemini_decisions, .max_output = 0 },
+        .{ .name = "clef-2", .id = "clef-2", .provider = "fake", .shape = .system_one, .max_output = 0 },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Registry.Builder = try .init(arena);
+    const reg = builder.registry();
+    const request: provider.ClassifyRequest = .{ .query = .{
+        .input = "\"down\"",
+        .questions = &.{.{ .name = "urgent", .prompt = "Urgent?", .kind = .{ .yesno = .{} } }},
+    } };
+    for ([_]struct { default: models.DefaultModel, explicit: ?[]const u8 = null, expected: []const u8 }{
+        .{ .default = .auto, .expected = "fake/clef-2" },
+        .{ .default = .{ .named = "other" }, .expected = "fake/other" },
+        .{ .default = .disabled, .explicit = "other", .expected = "fake/other" },
+        .{ .default = .disabled, .expected = "name a model, since jig.models.classifier is false" },
+        .{ .default = .{ .named = "gone" }, .expected = "the classifier model gone is not available" },
+        .{ .default = .auto, .explicit = "chat", .expected = "the model fake/chat is not a classifier model" },
+        .{ .default = .auto, .explicit = "gone", .expected = "unknown model gone" },
+    }) |case| {
+        const core = try Core.init(testing.allocator, testing.io, .{
+            .environ = .empty,
+            .providers = &.{.{ .name = "fake", .provider = fake.asProvider() }},
+            .base_prompt = "sys",
+            .registry = &reg,
+            .models = &entries,
+            .model = 0,
+            .classifier_model = case.default,
+            .cwd = ".",
+        });
+        defer core.deinit();
+        try testing.expect(!core.usable(&entries[2]));
+        var asked = request;
+        asked.query.model = case.explicit;
+        asked.agent = core.id;
+        switch (core.classify(arena, asked)) {
+            .ok => |reply| {
+                try testing.expectEqualStrings(case.expected, reply.model);
+                try testing.expectEqual(0.9, reply.answers[0].value.yesno);
+                try testing.expectEqual(12, reply.usage.input);
+                try testing.expectEqual(12, meter.totalOf(core.root.used).input);
+            },
+            .err => |problem| try testing.expectEqualStrings(case.expected, problem),
+            .oom => return error.OutOfMemory,
+        }
+    }
+}
+
 test "prompt_send.audio, voice medium, and transcription choices" {
     const FakeProvider = @import("../providers/fake.zig").Fake;
     const io = testing.io;
@@ -33275,7 +33413,7 @@ fn defaultChoice(list: []const protocol.Session.Choice) ?[]const u8 {
 
 test "set_transcription_model is available when another model can be selected" {
     const io = testing.io;
-    const cases = [_]struct { count: usize, config: models.TranscriptionDefault, action: bool }{
+    const cases = [_]struct { count: usize, config: models.DefaultModel, action: bool }{
         .{ .count = 1, .config = .auto, .action = false },
         .{ .count = 2, .config = .auto, .action = false },
         .{ .count = 3, .config = .auto, .action = true },

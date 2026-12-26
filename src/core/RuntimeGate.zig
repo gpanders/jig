@@ -120,6 +120,7 @@ const vtable: tools.Runtime.VTable = .{
     .notify_bundle = notifyBundleFn,
     .model_text = modelTextFn,
     .model_transcribe = modelTranscribeFn,
+    .model_classify = modelClassifyFn,
     .model_list = modelListFn,
     .agents_list = agentsListFn,
     .agents_defs = agentsDefsFn,
@@ -211,6 +212,17 @@ fn modelTranscribeFn(
     const core = self.enter() orelse return .{ .err = "transcription is not available here" };
     defer self.leave();
     return core.transcribe(arena, req);
+}
+
+fn modelClassifyFn(
+    ptr: *anyopaque,
+    arena: Allocator,
+    req: provider.ClassifyRequest,
+) provider.ClassifyOutcome {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return .{ .err = "classification is not available here" };
+    defer self.leave();
+    return core.classify(arena, req);
 }
 
 fn modelListFn(ptr: *anyopaque, arena: Allocator) Allocator.Error![]const models.Info {
