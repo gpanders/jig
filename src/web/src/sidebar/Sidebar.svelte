@@ -798,7 +798,7 @@
   .live.none { background: transparent; }
   .live.done { background: var(--added); }
   .live.jobs { display: grid; place-content: center; background: none; color: var(--muted); --ring-size: 8px; --ring-stroke: 2.2; }
-  .live.working { background: var(--accent); }
+  .live.working { background: var(--accent); animation: pulse 1.6s ease-in-out infinite; }
   .live.blocked {
     background: var(--warning-dot, var(--warning));
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning-dot, var(--warning)) 32%, transparent);

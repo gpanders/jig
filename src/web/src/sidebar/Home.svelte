@@ -385,7 +385,7 @@
   .session.blocked { background: color-mix(in srgb, var(--warning-dot) 12%, var(--bg)); }
   .dot { display: grid; place-content: center; width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
   .blocked .dot { background: var(--warning-dot); }
-  .working .dot { background: var(--accent); }
+  .working .dot { background: var(--accent); animation: pulse 1.6s ease-in-out infinite; }
   .error .dot { background: var(--error); }
   .done .dot { background: var(--added); }
   .jobs .dot { color: var(--muted); --ring-size: 10px; --ring-stroke: 2; }

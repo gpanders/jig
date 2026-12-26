@@ -363,6 +363,8 @@ test("a connected page gets the status of a running session without requests", {
     .flatMap((animation) => animation.effect.getKeyframes())
     .flatMap((frame) => Object.keys(frame).filter((key) => !["offset", "computedOffset", "easing", "composite"].includes(key))))]`), ["transform"]);
   await until(`document.querySelector(".session .live.working")`);
+  assert.deepEqual(await evaluate(`document.querySelector(".session .live.working").getAnimations()
+    .flatMap((animation) => animation.effect.getKeyframes().map((frame) => frame.opacity))`), ["1", "0.35", "1"]);
   const requests = await evaluate(`performance.getEntriesByType("resource").filter((entry) => entry.name.includes("/status")).length`);
   assert.equal(requests, 0);
 });
