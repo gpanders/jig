@@ -497,7 +497,7 @@ fn run(init: std.process.Init, restart_id: ?u64) !void {
             arena,
             .{
                 .source = .models,
-                .text = "no model can be used; give a provider its key, or add a provider in init.lua",
+                .text = "No models available.",
             },
         );
     }

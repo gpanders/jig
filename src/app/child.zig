@@ -1436,7 +1436,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
     try subscribeRoot(core, &messages);
     try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.snapshot.session.model);
     try testing.expectEqualStrings(
-        "no model can be used; give a provider its key, or add a provider in init.lua",
+        "No models available.",
         messages.events.items[2].notice.text(),
     );
     try testing.expectEqualStrings(
