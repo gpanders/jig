@@ -791,7 +791,10 @@
     display: block; width: 100%; margin-top: 10px; text-align: left; border: 0; border-radius: 6px;
     padding: 5px 8px; color: var(--muted); font-size: var(--tiny);
   }
-  .live { width: 7px; height: 7px; border-radius: 50%; background: var(--added); flex-shrink: 0; }
+  .live {
+    align-self: flex-start; width: 7px; height: 7px; margin-top: calc((1lh - 7px) / 2);
+    border-radius: 50%; background: var(--added); flex-shrink: 0;
+  }
   .live.none { background: transparent; }
   .live.done { background: var(--added); }
   .live.jobs { display: grid; place-content: center; background: none; color: var(--muted); --ring-size: 8px; --ring-stroke: 2.2; }

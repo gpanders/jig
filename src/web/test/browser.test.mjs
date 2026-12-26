@@ -2128,6 +2128,14 @@ test("the session list marks idle sessions with jobs, and a phone lists loaded s
   const side = (id) => `document.querySelector('aside .session[data-session=${JSON.stringify(id)}]')`;
   await until(`${side(busy)}?.querySelector(".live.jobs .mark.background") && ${side(busy)}.textContent.includes("1 job running")`);
   assert.equal(await evaluate(`Math.round(${side(busy)}.querySelector(".live.jobs .ring").getBoundingClientRect().width)`), 8);
+  const offCenter = await evaluate(`(() => {
+    const middle = (part) => {
+      const box = ${side(busy)}.querySelector(part).getBoundingClientRect();
+      return box.top + box.height / 2;
+    };
+    return Math.abs(middle(".live.jobs .ring") - middle(".name"));
+  })()`);
+  assert.ok(offCenter <= 1, `the ring is ${offCenter}px from the middle of the name`);
   await evaluate(`document.querySelector('header button[aria-label="New tab"]').click()`);
   await until(`document.querySelectorAll('[role="tablist"] .tab')[0]?.querySelector(".tab-dot.jobs .mark.background")`);
   assert.equal(
