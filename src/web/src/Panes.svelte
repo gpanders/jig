@@ -1,5 +1,7 @@
 <script lang="ts">
-  import type { Divider, Frame, Tab } from "./layout.ts";
+  import { untrack } from "svelte";
+  import { drag } from "./drag.svelte.ts";
+  import type { Divider, Frame, Place, Tab } from "./layout.ts";
   import { frames, panesOf, placesOf, resetSplit, resizeSplit, weightsOf } from "./layout.ts";
   import { listen } from "./listen.ts";
   import PaneView from "./PaneView.svelte";
@@ -12,15 +14,49 @@
   const tabs = $derived(new Map<number, Tab>(
     workspace.layout.tabs.flatMap((tab) => panesOf(tab.root).map((id) => [id, tab] as const)),
   ));
-  const places = $derived(placesOf(workspace.layout, small.current));
+  const places = $derived(placesOf(drag.preview ?? workspace.layout, small.current));
   const dividers = $derived.by(() => {
     const { tab } = workspace;
-    return !tab || tab.zoomed || small.current ? [] : frames(tab.root).dividers;
+    return !tab || tab.zoomed || small.current || drag.preview ? [] : frames(tab.root).dividers;
   });
 
   const percent = (share: number) => `${share * 100}%`;
   const at = ({ x, y, w, h }: Frame) =>
     `left: ${percent(x)}; top: ${percent(y)}; width: ${percent(w)}; height: ${percent(h)}`;
+
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  const SLIDE: KeyframeAnimationOptions = { duration: 180, easing: "cubic-bezier(.2, 0, 0, 1)" };
+
+  /** Slides an element from its last place to each new one during a drag. */
+  function slides(place: () => Place) {
+    let last: DOMRect | null = null;
+    let animation: Animation | null = null;
+    return (element: HTMLElement) => {
+      $effect.pre(() => {
+        const { visible } = place();
+        void place().frame;
+        last = visible && untrack(() => drag.item) && !reducedMotion.matches ? element.getBoundingClientRect() : null;
+      });
+      $effect(() => {
+        const { visible } = place();
+        if (!last || !visible) return;
+        animation?.cancel();
+        const next = element.getBoundingClientRect();
+        const dx = last.left - next.left;
+        const dy = last.top - next.top;
+        const right = Math.max(0, next.width - last.width);
+        const bottom = Math.max(0, next.height - last.height);
+        if (!dx && !dy && !right && !bottom) return;
+        animation = element.animate(
+          [
+            { transform: `translate(${dx}px, ${dy}px)`, clipPath: `inset(0 ${right}px ${bottom}px 0)` },
+            { transform: "none", clipPath: "inset(0)" },
+          ],
+          SLIDE,
+        );
+      });
+    };
+  }
 
   function startResize({ node, index, frame }: Divider, at: number, event: PointerEvent) {
     if (event.button !== 0 || !area) return;
@@ -59,12 +95,12 @@
   }
 </script>
 
-<div class="area" bind:this={area}>
+<div class="area" bind:this={() => area, (element) => (drag.area = area = element)}>
   {#each workspace.panes.values() as pane (pane.id)}
     {@const tab = tabs.get(pane.id)}
     {@const place = places.get(pane.id)}
     {#if tab && place}
-      <div class="cell" style={at(place.frame)} inert={!place.visible}>
+      <div class="cell" style={at(place.frame)} inert={!place.visible} {@attach slides(() => place)}>
         <PaneView {pane} {tab} header={!place.alone && !small.current} />
       </div>
     {/if}
@@ -88,12 +124,28 @@
       }}
     ></div>
   {/each}
+  {#if drag.hole}<div class="hole" style={at(drag.hole)}></div>{/if}
 </div>
+{#if drag.item}<div class="label" style:left={`${drag.x}px`} style:top={`${drag.y}px`}>{drag.item.label}</div>{/if}
 
 <style>
   .area { position: absolute; inset: 0; overflow: hidden; }
   .cell { position: absolute; display: flex; }
   .cell[inert] { visibility: hidden; }
+  .hole {
+    position: absolute; z-index: 3; pointer-events: none; border: 2px solid var(--accent); border-radius: 6px;
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .hole { transition: .18s cubic-bezier(.2, 0, 0, 1); transition-property: left, top, width, height; }
+  }
+  .label {
+    position: fixed; z-index: 20; pointer-events: none; transform: translate(10px, 10px);
+    max-width: 32ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    padding: 4px 10px; border: 1px solid var(--accent); border-radius: 6px; background: var(--bg);
+    font-size: var(--smaller); box-shadow: 0 6px 18px rgb(0 0 0 / 25%);
+  }
+  :global(body.moving-pane), :global(body.moving-pane *) { cursor: grabbing !important; user-select: none !important; }
   .divider {
     background: var(--line);
     position: absolute;
@@ -120,5 +172,5 @@
   .divider.column.dragging::before { inset: -1px 0; }
   :global(body.resizing-row), :global(body.resizing-row *) { cursor: col-resize !important; user-select: none !important; }
   :global(body.resizing-column), :global(body.resizing-column *) { cursor: row-resize !important; user-select: none !important; }
-  :global(body.resizing-row iframe), :global(body.resizing-column iframe) { pointer-events: none !important; }
+  :global(body.resizing-row iframe), :global(body.resizing-column iframe), :global(body.moving-pane iframe) { pointer-events: none !important; }
 </style>

@@ -6,9 +6,12 @@
   import { highestProgramState, liveOf, programStatusOf, programTitles, type ProgramState } from "./live.ts";
   import { sidebar } from "./sidebar/store.svelte.ts";
   import StatusMark from "./StatusMark.svelte";
+  import { drag } from "./drag.svelte.ts";
   import { workspace } from "./stream.ts";
 
   const DRAG_THRESHOLD = 5;
+  /** How far below the tab bar a tab leaves it, in pixels. */
+  const LEAVE_PX = 12;
   const SLIDE_EASING = "transform 160ms cubic-bezier(0.2, 0, 0, 1)";
 
   let tablist = $state<HTMLElement | null>(null);
@@ -47,6 +50,8 @@
     };
   }));
 
+  const insertAt = $derived(drag.target && "tab" in drag.target ? drag.target.tab : -1);
+
   function tabElements(list: HTMLElement): HTMLElement[] {
     return [...list.querySelectorAll<HTMLElement>(":scope > .tab")];
   }
@@ -71,6 +76,12 @@
     const onMove = (move: PointerEvent) => {
       const list = tablist;
       if (!list) return;
+      if (move.clientY > list.getBoundingClientRect().bottom + LEAVE_PX) {
+        onEnd();
+        const index = workspace.layout.tabs.indexOf(ref);
+        if (index >= 0) drag.start(move, { source: { tabOf: ref.focused }, label: tabs[index].label });
+        return;
+      }
       if (!active) {
         if (Math.abs(move.clientX - startX) < DRAG_THRESHOLD) return;
         active = true;
@@ -186,15 +197,17 @@
   });
 </script>
 
-{#if tabs.length > 1}
-  <div class="tabs" class:dragging={draggingTab !== null} role="tablist" bind:this={tablist}>
+{#if tabs.length > 1 || drag.item}
+  <div class="tabs" class:dragging={draggingTab !== null} role="tablist" bind:this={() => tablist, (element) => (drag.bar = tablist = element)}>
     {#each tabs as tab, index (tab.ref)}
+      {#if insertAt === index}<div class="slot between"></div>{/if}
       <div
         class="tab"
         class:current={index === workspace.layout.current}
         class:blocked={tab.state === "blocked"}
         class:dragging={draggingTab === tab.ref}
         class:settling={settlingTab === tab.ref}
+        class:moving={drag.tab === index}
         style:transform={draggingTab === tab.ref ? `translateX(${dragOffset}px)` : undefined}
       >
         <button
@@ -216,6 +229,7 @@
         <button class="close" title="Close tab" aria-label={`Close tab ${index + 1}`} onclick={() => workspace.closeTab(index)}>×</button>
       </div>
     {/each}
+    {#if insertAt === tabs.length}<div class="slot">{drag.item?.label}</div>{/if}
     <button
       type="button"
       class="icon-button new-tab"
@@ -251,6 +265,13 @@
     transition: none;
   }
   .tab.settling { z-index: 2; }
+  .tab.moving { opacity: .4; }
+  .slot {
+    border: 1px dashed var(--accent); border-radius: 6px 6px 0 0; padding: 4px 10px; white-space: nowrap;
+    max-width: 24ch; overflow: hidden; text-overflow: ellipsis; color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+  .slot.between { align-self: stretch; width: 0; margin-right: -2px; padding: 0; border: 0; border-radius: 0; box-shadow: 0 0 0 1px var(--accent); }
   .tab button { border: 0; border-radius: 4px; padding: 4px 6px; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
   .tabs.dragging .tab button { cursor: grabbing; }
   .grip { color: var(--faint); font-size: 10px; letter-spacing: -2px; opacity: 0; transition: opacity .12s; margin-right: -2px; }

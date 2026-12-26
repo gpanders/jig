@@ -1,5 +1,7 @@
 <script lang="ts">
   import { usePane } from "./context.ts";
+  import { drag } from "./drag.svelte.ts";
+  import { listen } from "./listen.ts";
   import { agentState, stateLabel } from "./live.ts";
   import { small } from "./state.svelte.ts";
   import StatusMark from "./StatusMark.svelte";
@@ -26,6 +28,13 @@
     confirmingDelete = false;
   });
 
+  const movable = $derived(!small.current);
+
+  function press(event: PointerEvent) {
+    if ((event.target as Element).closest("button, select")) return;
+    drag.press(event, { source: { pane: pane.id }, label: title || info?.name || "Untitled" });
+  }
+
   function confirmDeleteSurface() {
     const id = pane.surface;
     confirmingDelete = false;
@@ -41,7 +50,7 @@
   }
 </script>
 
-<div class="header" class:focused bind:this={headerEl}>
+<div class="header" class:focused class:movable bind:this={headerEl} {@attach movable && listen("pointerdown", press)}>
   {#if pane.surface != null}
     <span class="surface-badge">surface</span>
     {#if surfaceList.length > 1}
@@ -126,6 +135,7 @@
     border-bottom: 1px solid var(--line); font-size: var(--smaller); color: var(--muted); background: var(--panel);
   }
   .header.focused { color: var(--fg); background: var(--soft); }
+  .header.movable { cursor: grab; user-select: none; touch-action: none; }
   .header > * { white-space: nowrap; }
   .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   .surface-badge {

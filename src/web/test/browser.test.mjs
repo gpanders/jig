@@ -1430,6 +1430,156 @@ test("a split keeps the panes that are already open", { skip }, async () => {
   assert.equal(await evaluate(`paneAt(0).kept`), true);
 });
 
+/** The visible panes of the page, as "surface" or "agent" and the frame in percent of the area. */
+const shownPanes = `[...document.querySelectorAll(".area .cell")].filter((cell) => !cell.inert).map((cell) => {
+  const area = cell.parentElement.getBoundingClientRect();
+  const pane = cell.getBoundingClientRect();
+  const part = (value, whole) => Math.round((value / whole) * 100);
+  return [
+    cell.querySelector(".surface-view") ? "surface" : "agent",
+    part(pane.x - area.x, area.width), part(pane.y - area.y, area.height),
+    part(pane.width, area.width), part(pane.height, area.height),
+  ].join(" ");
+})`;
+
+async function mouse(type, [x, y]) {
+  await devtools.send("Input.dispatchMouseEvent", {
+    type, x, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1,
+  }, session);
+}
+
+const pointIn = (selector, u, v) => evaluate(`(() => {
+  const rect = (${selector}).getBoundingClientRect();
+  return [rect.x + rect.width * ${u}, rect.y + rect.height * ${v}];
+})()`);
+
+/** Presses at `from` and moves to the point that `to` returns once the drag started. */
+async function dragTo(from, to) {
+  await mouse("mousePressed", from);
+  await mouse("mouseMoved", [from[0] + 6, from[1] + 6]);
+  await mouse("mouseMoved", [from[0] + 10, from[1] + 50]);
+  const point = await to();
+  await mouse("mouseMoved", [point[0] - 2, point[1]]);
+  await mouse("mouseMoved", point);
+  return point;
+}
+
+const inArea = (u, v) => () => pointIn(`document.querySelector(".area")`, u, v);
+const inTabs = (u) => () => pointIn(`document.querySelector('[role="tablist"]')`, u, 0.5);
+const paneHeader = (kind) => pointIn(
+  `[...document.querySelectorAll(".area .cell")].find((cell) => !cell.inert && Boolean(cell.querySelector(".surface-view")) === ${kind === "surface"}).querySelector(".header")`,
+  0.02, 0.2,
+);
+
+const untilPanes = (expected) => until(`${shownPanes}.join() === ${JSON.stringify(expected.join())}`);
+
+test("panes and tabs move by drag, and Escape cancels the move", { skip }, async () => {
+  await load();
+  await evaluate(`document.querySelector('header button[aria-label="Split right"]').click()`);
+  await until(`document.querySelectorAll(".pane").length === 2`);
+  await evaluate(`draft(0, "kept draft")`);
+  const split = ["agent 0 0 50 100", "agent 50 0 50 100"];
+  await untilPanes(split);
+
+  let at = await dragTo(await pointIn(`paneAt(1).querySelector(".header")`, 0.05, 0.5), inArea(0.2, 0.95));
+  await until(`document.querySelector(".hole")`);
+  await untilPanes(["agent 0 0 100 50", "agent 0 50 100 50"]);
+  await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, session);
+  await mouse("mouseReleased", at);
+  await until(`!document.querySelector(".hole")`);
+  await untilPanes(split);
+
+  at = await dragTo(await pointIn(`paneAt(0).querySelector(".header")`, 0.05, 0.5), inTabs(0.8));
+  await until(`document.querySelector(".tabs .slot")`);
+  await mouse("mouseReleased", at);
+  await until(`document.querySelectorAll('[role="tablist"] .tab').length === 2`);
+  await untilPanes(["agent 0 0 100 100"]);
+  assert.equal(await evaluate(`composer(0).value`), "kept draft");
+
+  at = await dragTo(await pointIn(`document.querySelectorAll('[role="tablist"] .tab')[1]`, 0.4, 0.5), inArea(0.5, 0.05));
+  await mouse("mouseReleased", at);
+  await until(`!document.querySelector('[role="tablist"]')`);
+  await untilPanes(["agent 0 0 100 50", "agent 0 50 100 50"]);
+  assert.equal(await evaluate(`composer(0).value`), "kept draft");
+});
+
+test("a tab opens while a dragged pane stays over it", { skip }, async () => {
+  await load();
+  await evaluate(`document.querySelector('header button[aria-label="Split right"]').click()`);
+  await until(`document.querySelectorAll(".pane").length === 2`);
+  await evaluate(`press(1, "Split right")`);
+  await until(`document.querySelectorAll(".pane").length === 3`);
+  let at = await dragTo(await pointIn(`paneAt(0).querySelector(".header")`, 0.05, 0.5), inTabs(0.8));
+  await mouse("mouseReleased", at);
+  await until(`document.querySelectorAll('[role="tablist"] .tab').length === 2`);
+  await until(`(() => {
+    const tab = document.querySelectorAll('[role="tablist"] [role="tab"]')[0];
+    tab.click();
+    return tab.getAttribute("aria-selected") === "true";
+  })()`);
+  await untilPanes(["agent 0 0 50 100", "agent 50 0 50 100"]);
+
+  await dragTo(await pointIn(`[...document.querySelectorAll(".area .cell")].find((cell) => !cell.inert).querySelector(".header")`, 0.05, 0.5),
+    () => pointIn(`document.querySelectorAll('[role="tablist"] .tab')[1]`, 0.4, 0.5));
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]')[1].getAttribute("aria-selected") === "true"`);
+  at = await inArea(0.95, 0.5)();
+  await mouse("mouseMoved", at);
+  await mouse("mouseReleased", at);
+  await untilPanes(["agent 0 0 50 100", "agent 50 0 50 100"]);
+  assert.equal(await evaluate(`document.querySelectorAll('[role="tablist"] [role="tab"]')[1].getAttribute("aria-selected")`), "true");
+  await until(`(() => {
+    const tab = document.querySelectorAll('[role="tablist"] [role="tab"]')[0];
+    tab.click();
+    return tab.getAttribute("aria-selected") === "true";
+  })()`);
+  await untilPanes(["agent 0 0 100 100"]);
+});
+
+test("a surface moves by drag without loading again", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, ${JSON.stringify(
+    'lua jig.ui.surfaces.set("moved", { title = "Moved", body = { { bundle = { ["text/html"] = "<p>frame</p>", ["text/plain"] = "frame" } } } })',
+  )})`);
+  await until(`document.querySelector(".surface-pill")`);
+  await evaluate(`document.querySelector(".surface-pill").click()`);
+  await until(`document.querySelector(".surface-item")`);
+  let at = await dragTo(await pointIn(`document.querySelector(".surface-item")`, 0.2, 0.5), inArea(0.95, 0.5));
+  assert.equal(await evaluate(`document.querySelector(".surface-menu")`), null);
+  await mouse("mouseReleased", at);
+  await until(`document.querySelector(".surface-view iframe")`);
+  await untilPanes(["agent 0 0 50 100", "surface 50 0 50 100"]);
+  await new Promise((done) => setTimeout(done, 200));
+  await evaluate(`(window.loads = 0, document.querySelector(".surface-view iframe").addEventListener("load", () => loads++), true)`);
+
+  at = await dragTo(await paneHeader("surface"), inArea(0.25, 0.5));
+  await mouse("mouseReleased", at);
+  await untilPanes(["agent 50 0 50 100", "surface 0 0 50 100"]);
+
+  at = await dragTo(await paneHeader("surface"), inTabs(0.8));
+  await mouse("mouseReleased", at);
+  await untilPanes(["surface 0 0 100 100"]);
+
+  at = await dragTo(await pointIn(`document.querySelectorAll('[role="tablist"] .tab')[1]`, 0.4, 0.5), inArea(0.5, 0.95));
+  await mouse("mouseReleased", at);
+  await untilPanes(["agent 0 0 100 50", "surface 0 50 100 50"]);
+  assert.equal(await evaluate(`loads`), 0);
+});
+
+test("a surface removed during its drag does not open", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, ${JSON.stringify('lua jig.ui.surfaces.set("gone", { title = "Gone", body = "text" })')})`);
+  await until(`document.querySelector(".surface-pill")`);
+  await evaluate(`document.querySelector(".surface-pill").click()`);
+  await until(`document.querySelector(".surface-item")`);
+  const at = await dragTo(await pointIn(`document.querySelector(".surface-item")`, 0.2, 0.5), inArea(0.95, 0.5));
+  await until(`document.querySelector(".hole")`);
+  await evaluate(`send(0, ${JSON.stringify('lua jig.ui.surfaces.set("gone", nil)')})`);
+  await until(`!document.querySelector(".hole")`);
+  await mouse("mouseReleased", at);
+  await until(`!document.body.classList.contains("moving-pane")`);
+  await untilPanes(["agent 0 0 100 100"]);
+});
+
 test("mobile header keeps title readable, surfaces menu in viewport, and pane header actions reachable", { skip }, async () => {
   await load();
   await evaluate(`send(0, ${JSON.stringify('lua jig.ui.surfaces.set("surf-a", { title = "Long Surface Title Alpha With Extra Words", body = "alpha" }, { persist = true }); jig.ui.surfaces.set("surf-b", { title = "Long Surface Title Beta With Extra Words", body = "beta" }, { persist = true })')})`);
@@ -1997,8 +2147,9 @@ test("the session list marks idle sessions with jobs, and a phone lists loaded s
     await evaluate(`document.querySelector('header button[aria-label="Back to sessions"]').click()`);
     const row = (id) => `document.querySelector('.home [data-session=${JSON.stringify(id)}]')`;
     await until(`${row(busy)}?.querySelector(".dot .mark.background")`);
-    await evaluate(`document.querySelectorAll(".home section .more").forEach((more) => more.click())`);
-    await until(row(unloaded));
+    await until(`${row(unloaded)} || (document.querySelectorAll(".home .more").forEach((more) => {
+      if (more.textContent !== "Show less") more.click();
+    }), false)`);
     assert.equal(await evaluate(`${row(busy)}.querySelector(".detail").textContent`), "1 job running");
     assert.ok(await evaluate(`${row(busy)}.closest("section").querySelector(".project")`), "the session stays in its project");
     assert.equal(await evaluate(`${row(busy)}.classList.contains("unloaded")`), false);

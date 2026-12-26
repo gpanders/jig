@@ -40,7 +40,12 @@ The page shows one pane at first. A pane shows one agent: its transcript, its qu
 - Panes in a split start with equal sizes; drag a divider to resize panes or double-click it to equalize them. Splits in the other direction nest.
 - Zoom shows the focused pane over the whole tab, until you zoom again or split.
 - Closing a tab's last pane closes the tab. The last pane of the last tab does not close.
-- Each tab has its own panes and focused pane. A tab bar shows while there is more than one tab: each tab's number, its focused pane's agent, a program-status dot (orange when waiting for you, blue while working, red after a failed run, or green for an unread reply) or a gray ring while its idle agent has background jobs running, and a `+` button to open another tab. Drag tabs to reorder them.
+- Each tab has its own panes and focused pane. A tab bar shows while there is more than one tab: each tab's number, its focused pane's agent, a program-status dot (orange when waiting for you, blue while working, red after a failed run, or green for an unread reply) or a gray ring while its idle agent has background jobs running, and a `+` button to open another tab. Drag a tab along the bar to reorder it.
+- To move a pane, drag its header. To move a surface, drag its pane or its entry in the `Surfaces` menu. To move a tab into a split, drag it down out of the tab bar. Over a pane, the panes show the layout after the drop. Over the tab bar, a mark shows where the new tab goes. Press `Escape` to cancel the move.
+  - Drop it on the tab bar to put it in a separate tab.
+  - Drop it near an edge of a pane to split that pane. A tab moves with all of its panes.
+  - Drop a pane in the middle of another pane of the same tab to swap them.
+  - Hold a pane over a tab to open that tab.
 - The command palette (`ctrl+k` / `cmd+k`) lists available core actions (such as `Stop` while an agent runs or has jobs) and extension actions. It also splits right or down or opens a new tab on the focused pane's agent, switches the focused pane's agent (showing each agent's state and current activity), and moves focus, closes, zooms, and switches panes and tabs.
 - The layout and unsent prompt text stay after a reload of the browser tab.
 - The page keeps one event stream for each session that a pane shows. It closes the stream when the last pane on that session closes.

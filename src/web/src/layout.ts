@@ -3,6 +3,13 @@ export type SplitNode = { split: Direction; children: Node[]; sizes?: number[] }
 export type Node = { pane: number } | SplitNode;
 
 export type Direction = "row" | "column";
+export type Side = "left" | "right" | "top" | "bottom";
+
+/** A pane, which may not have a tab yet, or the tab at an index. */
+export type Source = { pane: number } | { tab: number };
+
+/** Before the tab at an index, beside a pane, or in exchange for a pane. */
+export type Target = { tab: number } | { pane: number; side: Side } | { swap: number };
 
 /** A part of a tab, in fractions of the tab's size. */
 export interface Frame {
@@ -65,25 +72,123 @@ export function split(layout: Layout, pane: number, direction: Direction, added:
   const index = tabOf(layout, pane);
   if (index < 0) return;
   const tab = layout.tabs[index];
-  tab.root = insert(tab.root, pane, direction, added);
+  tab.root = insert(tab.root, pane, direction === "row" ? "right" : "bottom", { pane: added });
   tab.focused = added;
   tab.zoomed = false;
   layout.current = index;
 }
 
-function insert(node: Node, pane: number, direction: Direction, added: number): Node {
-  if ("pane" in node) return node.pane === pane ? { split: direction, children: [node, { pane: added }] } : node;
+function insert(node: Node, pane: number, side: Side, added: Node): Node {
+  const direction = side === "left" || side === "right" ? "row" : "column";
+  const before = side === "left" || side === "top";
+  if ("pane" in node) {
+    if (node.pane !== pane) return node;
+    return joined({ split: direction, children: before ? [added, node] : [node, added] });
+  }
   const at = node.children.findIndex((child) => "pane" in child && child.pane === pane);
   if (at >= 0 && node.split === direction) {
-    node.children.splice(at + 1, 0, { pane: added });
+    node.children.splice(before ? at : at + 1, 0, added);
     if (node.sizes && node.sizes.length === node.children.length - 1) {
       const half = node.sizes[at] / 2;
       node.sizes.splice(at, 1, half, half);
     }
-    return node;
+    return joined(node);
   }
-  node.children = node.children.map((child) => insert(child, pane, direction, added));
+  node.children = node.children.map((child) => insert(child, pane, side, added));
   return node;
+}
+
+/** Replaces each child that splits in the direction of `node` by the child's children. */
+function joined(node: SplitNode): SplitNode {
+  if (!node.children.some((child) => "split" in child && child.split === node.split)) return node;
+  const weights = weightsOf(node);
+  const children: Node[] = [];
+  const sizes: number[] = [];
+  let custom = node.sizes != null;
+  node.children.forEach((child, i) => {
+    if (!("split" in child) || child.split !== node.split) {
+      children.push(child);
+      sizes.push(weights[i]);
+      return;
+    }
+    if (child.sizes) custom = true;
+    const inner = weightsOf(child);
+    const total = inner.reduce((a, b) => a + b, 0);
+    children.push(...child.children);
+    sizes.push(...inner.map((weight) => (weight / total) * weights[i]));
+  });
+  node.children = children;
+  if (custom) node.sizes = sizes;
+  return node;
+}
+
+/**
+ * Moves `source` to `target`, focuses it, and shows its tab. A tab that loses
+ * its last pane closes. Returns false, and changes nothing, if `source` or
+ * `target` is missing or `target` is part of `source`.
+ */
+export function move(layout: Layout, source: Source, target: Target): boolean {
+  if ("tab" in source) {
+    const tab = layout.tabs[source.tab];
+    if (!tab || "swap" in target) return false;
+    if ("tab" in target) {
+      layout.tabs.splice(source.tab, 1);
+      layout.tabs.splice(target.tab > source.tab ? target.tab - 1 : target.tab, 0, tab);
+      layout.current = layout.tabs.indexOf(tab);
+      return true;
+    }
+    const into = layout.tabs[tabOf(layout, target.pane)];
+    if (!into || into === tab) return false;
+    layout.tabs.splice(source.tab, 1);
+    put(layout, into, target, tab.root, tab.focused);
+    return true;
+  }
+  const { pane } = source;
+  const from = layout.tabs[tabOf(layout, pane)];
+  if ("swap" in target) {
+    const into = layout.tabs[tabOf(layout, target.swap)];
+    if (!from || from !== into || target.swap === pane) return false;
+    from.root = swapped(from.root, pane, target.swap);
+    from.focused = pane;
+    return true;
+  }
+  const into = "pane" in target ? layout.tabs[tabOf(layout, target.pane)] : null;
+  if ("pane" in target && (!into || target.pane === pane)) return false;
+  let added: Tab | undefined;
+  if ("tab" in target) {
+    const at = Math.min(target.tab, layout.tabs.length);
+    layout.tabs.splice(at, 0, { root: { pane }, focused: pane, zoomed: false });
+    added = layout.tabs[at];
+  }
+  if (from) {
+    const order = panesOf(from.root);
+    const at = order.indexOf(pane);
+    const root = without(from.root, pane);
+    if (root) {
+      from.root = root;
+      if (from.focused === pane) {
+        from.focused = order[at - 1] ?? order[at + 1];
+        from.zoomed = false;
+      }
+    } else {
+      layout.tabs.splice(layout.tabs.indexOf(from), 1);
+    }
+  }
+  if (into && "pane" in target) put(layout, into, target, { pane }, pane);
+  else if (added) layout.current = layout.tabs.indexOf(added);
+  return true;
+}
+
+function put(layout: Layout, tab: Tab, target: { pane: number; side: Side }, added: Node, focused: number) {
+  tab.root = insert(tab.root, target.pane, target.side, added);
+  tab.focused = focused;
+  tab.zoomed = false;
+  layout.current = layout.tabs.indexOf(tab);
+}
+
+function swapped(node: Node, a: number, b: number): Node {
+  if ("pane" in node) return { pane: node.pane === a ? b : node.pane === b ? a : node.pane };
+  return { ...node, children: node.children.map((child) => swapped(child, a, b)) };
 }
 
 /** Where a tree's panes and dividers go. */

@@ -7,6 +7,7 @@ import {
   focusNext,
   frames,
   isLayout,
+  move,
   moveTab,
   newTab,
   nextTab,
@@ -292,6 +293,7 @@ test("moveTab reorders tabs and keeps current pointing to the same tab", () => {
   assert.equal(moveTab(layout, 0, 9), false);
 });
 
+/** Tab 1 shows pane 1 beside 2 over 3, tab 2 shows 4 beside 5, and tab 3 shows 6. */
 function threeTabs(): Layout {
   const layout = single(1);
   split(layout, 1, "row", 2);
@@ -302,6 +304,113 @@ function threeTabs(): Layout {
   layout.current = 0;
   return layout;
 }
+
+test("a pane moves to any side of another pane", () => {
+  for (const [side, expected] of [
+    ["left", { split: "row", children: [{ pane: 3 }, { pane: 1 }, { pane: 2 }] }],
+    ["right", { split: "row", children: [{ pane: 1 }, { pane: 3 }, { pane: 2 }] }],
+    ["top", { split: "row", children: [{ split: "column", children: [{ pane: 3 }, { pane: 1 }] }, { pane: 2 }] }],
+    ["bottom", { split: "row", children: [{ split: "column", children: [{ pane: 1 }, { pane: 3 }] }, { pane: 2 }] }],
+  ] as const) {
+    const layout = threeTabs();
+    assert.equal(move(layout, { pane: 3 }, { pane: 1, side }), true);
+    assert.deepEqual(layout.tabs[0].root, expected);
+    assert.equal(layout.tabs[0].focused, 3);
+    assert.equal(layout.tabs.length, 3);
+  }
+});
+
+test("a pane moved to the tab bar gets a tab there", () => {
+  const layout = threeTabs();
+  move(layout, { pane: 2 }, { tab: 2 });
+  assert.deepEqual(layout.tabs.map((tab) => panesOf(tab.root)), [[1, 3], [4, 5], [2], [6]]);
+  assert.equal(layout.current, 2);
+  assert.equal(layout.tabs[0].focused, 3);
+});
+
+test("a tab closes when its last pane moves away", () => {
+  const layout = threeTabs();
+  move(layout, { pane: 6 }, { pane: 5, side: "right" });
+  assert.deepEqual(layout.tabs.map((tab) => panesOf(tab.root)), [[1, 2, 3], [4, 5, 6]]);
+  assert.equal(layout.current, 1);
+});
+
+test("a tab moves beside a pane with its splits", () => {
+  const layout = threeTabs();
+  const [first] = layout.tabs;
+  move(layout, { tab: 1 }, { pane: 1, side: "bottom" });
+  assert.equal(layout.tabs[0], first);
+  assert.deepEqual(first.root, {
+    split: "row",
+    children: [
+      { split: "column", children: [{ pane: 1 }, { split: "row", children: [{ pane: 4 }, { pane: 5 }] }] },
+      { split: "column", children: [{ pane: 2 }, { pane: 3 }] },
+    ],
+  });
+  assert.equal(first.focused, 5);
+  assert.equal(layout.tabs.length, 2);
+  move(layout, { tab: 0 }, { pane: 6, side: "left" });
+  assert.deepEqual(layout.tabs.map((tab) => panesOf(tab.root)), [[1, 4, 5, 2, 3, 6]]);
+  assert.equal(layout.current, 0);
+});
+
+test("a tab moved in its split's direction joins the split", () => {
+  const layout = threeTabs();
+  move(layout, { tab: 1 }, { pane: 1, side: "right" });
+  assert.deepEqual(layout.tabs[0].root, {
+    split: "row",
+    children: [{ pane: 1 }, { pane: 4 }, { pane: 5 }, { split: "column", children: [{ pane: 2 }, { pane: 3 }] }],
+  });
+});
+
+test("a tab moves along the tab bar", () => {
+  const layout = threeTabs();
+  const [first, second, third] = layout.tabs;
+  move(layout, { tab: 0 }, { tab: 3 });
+  assert.deepEqual(layout.tabs, [second, third, first]);
+  assert.equal(layout.current, 2);
+  move(layout, { tab: 1 }, { tab: 0 });
+  assert.deepEqual(layout.tabs, [third, second, first]);
+  assert.equal(layout.current, 0);
+});
+
+test("two panes swap places and keep their sizes", () => {
+  const layout = threeTabs();
+  const root = layout.tabs[0].root as SplitNode;
+  root.sizes = [3, 1];
+  move(layout, { pane: 1 }, { swap: 3 });
+  assert.deepEqual(layout.tabs[0].root, {
+    split: "row",
+    children: [{ pane: 3 }, { split: "column", children: [{ pane: 2 }, { pane: 1 }] }],
+    sizes: [3, 1],
+  });
+  assert.equal(layout.tabs[0].focused, 1);
+});
+
+test("a move beside a pane keeps custom sizes", () => {
+  const layout = threeTabs();
+  (layout.tabs[0].root as SplitNode).sizes = [3, 1];
+  move(layout, { pane: 6 }, { pane: 1, side: "left" });
+  assert.deepEqual((layout.tabs[0].root as SplitNode).sizes, [1.5, 1.5, 1]);
+});
+
+test("a pane that no tab shows can move in", () => {
+  const layout = threeTabs();
+  move(layout, { pane: 9 }, { pane: 6, side: "top" });
+  assert.deepEqual(layout.tabs.map((tab) => panesOf(tab.root)), [[1, 2, 3], [4, 5], [9, 6]]);
+  assert.equal(layout.current, 2);
+});
+
+test("a move onto itself or a missing pane changes nothing", () => {
+  const layout = threeTabs();
+  const before = structuredClone(layout);
+  assert.equal(move(layout, { pane: 1 }, { pane: 1, side: "left" }), false);
+  assert.equal(move(layout, { pane: 1 }, { swap: 1 }), false);
+  assert.equal(move(layout, { pane: 1 }, { pane: 42, side: "left" }), false);
+  assert.equal(move(layout, { tab: 0 }, { pane: 2, side: "left" }), false);
+  assert.equal(move(layout, { tab: 9 }, { tab: 0 }), false);
+  assert.deepEqual(layout, before);
+});
 
 test("frames place panes and dividers by weight", () => {
   const layout = threeTabs();
@@ -329,4 +438,23 @@ test("places hide other tabs and the panes behind a zoomed one", () => {
   zoom(layout);
   assert.deepEqual(visible(), [3]);
   assert.deepEqual(placesOf(layout).get(3)!.frame, { x: 0, y: 0, w: 1, h: 1 });
+});
+
+test("a move past the last tab goes to the end and shows the new tab", () => {
+  const layout = single(1);
+  split(layout, 1, "row", 2);
+  assert.equal(move(layout, { pane: 1 }, { tab: 5 }), true);
+  assert.deepEqual(layout.tabs.map((tab) => panesOf(tab.root)), [[2], [1]]);
+  assert.equal(layout.current, 1);
+});
+
+test("a tab stays zoomed when a pane behind the zoomed one moves away", () => {
+  const layout = single(1);
+  split(layout, 1, "row", 2);
+  split(layout, 2, "row", 3);
+  zoom(layout);
+  move(layout, { pane: 1 }, { tab: 1 });
+  assert.equal(layout.tabs[0].zoomed, true);
+  move(layout, { pane: 3 }, { tab: 2 });
+  assert.equal(layout.tabs[0].zoomed, false);
 });

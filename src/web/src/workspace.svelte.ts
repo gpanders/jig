@@ -2,7 +2,7 @@ import { SvelteMap } from "svelte/reactivity";
 import type { Connection, PaneHost } from "./connection.svelte.ts";
 import { rootId, sessionOf } from "./ids.ts";
 import * as model from "./layout.ts";
-import type { Direction, Layout } from "./layout.ts";
+import type { Direction, Layout, Source, Target } from "./layout.ts";
 import { Pane } from "./pane.svelte.ts";
 
 const STORAGE_KEY = "jig.web.layout";
@@ -239,6 +239,25 @@ export class Workspace {
 
   moveTab(from: number, to: number): boolean {
     return model.moveTab(this.layout, from, to);
+  }
+
+  /** Moves a pane or a tab, and returns false if it cannot go to `target`. */
+  move(source: Source, target: Target): boolean {
+    return model.move(this.layout, source, target);
+  }
+
+  /** The pane that shows `surfaceId` of `sessionId`. */
+  surfacePane(sessionId: string, surfaceId: string): Pane | undefined {
+    const connection = this.connections.get(rootId(sessionId));
+    return [...this.panes.values()].find((pane) => pane.connection === connection && pane.surface === surfaceId);
+  }
+
+  /** Moves `surfaceId` of `sessionId` like `move`, in a new pane if none shows it. */
+  moveSurface(sessionId: string, surfaceId: string, target: Target): boolean {
+    const pane = this.surfacePane(sessionId, surfaceId) ?? this.#open(rootId(sessionId), surfaceId);
+    if (this.move({ pane: pane.id }, target)) return true;
+    if (model.tabOf(this.layout, pane.id) < 0) this.#dispose([pane.id]);
+    return false;
   }
 
   zoom() {

@@ -1,6 +1,9 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import type { Surface } from "$protocol";
+  import { drag } from "../drag.svelte.ts";
   import { rootId } from "../ids.ts";
+  import { listen } from "../listen.ts";
   import { jobsRunning } from "../live.ts";
   import { hasBlockedSession, sidebar } from "../sidebar/store.svelte.ts";
   import { backToAgent } from "../screens.ts";
@@ -125,6 +128,12 @@
     workspace.showSurface(connection.root || agent, id);
   }
 
+  function dragSurface(event: PointerEvent, { id, title }: Surface) {
+    if (!connection) return;
+    const source = { session: connection.root || agent, surface: id };
+    drag.press(event, { source, label: title || id }, () => (surfacesOpen = false));
+  }
+
   function splitSurface(id: string) {
     if (!connection) return;
     surfacesOpen = false;
@@ -191,6 +200,7 @@
           class="surface-item"
           class:current={itemCurrent}
           onclick={() => pickSurface(item.id)}
+          {@attach !small.current && listen("pointerdown", (event) => dragSurface(event, item))}
         >
           <span class="surface-item-head">
             <span class="surface-item-title">{item.title || item.id}</span>
