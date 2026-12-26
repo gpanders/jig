@@ -40,7 +40,7 @@ test("separates active children from quiescent finished children", () => {
   assert.deepEqual(finished.map((r) => r.agent.id), ["s1/3", "s1/1"]);
 });
 
-test("leaves out hidden agents unless one is viewed", () => {
+test("separates hidden agents unless one is viewed", () => {
   const agents = [
     makeAgent(1),
     { ...makeAgent(2), hidden: true },
@@ -51,8 +51,10 @@ test("leaves out hidden agents unless one is viewed", () => {
   const unviewed = partitionAgents(agents, "s1", null, new Set(), runs);
   assert.deepEqual(unviewed.active, []);
   assert.deepEqual(unviewed.finished.map((row) => row.agent.id), ["s1/1"]);
+  assert.deepEqual(unviewed.hidden.map((row) => [row.agent.id, row.depth]), [["s1/4", 1], ["s1/2", 1], ["s1/3", 2]]);
   const viewed = partitionAgents(agents, "s1", "s1/3", new Set(), runs);
   assert.deepEqual(viewed.active.map((row) => row.agent.id), ["s1/2", "s1/3"]);
+  assert.deepEqual(viewed.hidden.map((row) => row.agent.id), ["s1/4"]);
 });
 
 test("treats busy, blocked, retrying, failed, and currently viewed children as active", () => {
@@ -127,12 +129,20 @@ test("partitionPickerAgents orders urgent active agents and root ahead of newest
     model: "test/m",
     level: null,
   };
-  const agents = [root, makeAgent(1, "s1"), makeAgent(2, "s1"), makeAgent(3, "s1"), makeAgent(4, "s1")];
+  const agents = [
+    root,
+    makeAgent(1),
+    makeAgent(2),
+    makeAgent(3),
+    makeAgent(4),
+    { ...makeAgent(5), hidden: true },
+  ];
   const runs = runsOf({
     "s1/2": { ...idleRun, started_ms: 200 },
     "s1/3": { ...idleRun, waiting: "Allow?" },
   });
-  const { active, finished } = partitionPickerAgents(agents, "s1", "s1", new Set(), runs);
+  const { active, finished, hidden } = partitionPickerAgents(agents, "s1", "s1", new Set(), runs);
   assert.deepEqual(active.map((a) => a.id), ["s1/3", "s1/2", "s1"]);
   assert.deepEqual(finished.map((a) => a.id), ["s1/4", "s1/1"]);
+  assert.deepEqual(hidden.map((a) => a.id), ["s1/5"]);
 });

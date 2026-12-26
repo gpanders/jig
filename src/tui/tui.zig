@@ -339,8 +339,8 @@ pub const Tui = struct {
     jobs_selected: usize = 0,
     /// Milliseconds a running job must last before appearing in the automatic strip.
     jobs_delay_ms: i64 = 200,
-    /// The ids of the agents that the open agent picker shows. Owned.
-    agent_choices: [][]const u8 = &.{},
+    /// The choices that the open agent picker shows. Owned.
+    agent_choices: []const AgentChoice = &.{},
     /// Active multi-step parameter collection flow for a core, extension, or UI action.
     action_flow: ?ActionFlow = null,
     sessions_all: bool = false,
@@ -4864,22 +4864,20 @@ pub const Tui = struct {
             .agent_picker => {
                 self.dialogs.pop();
                 var chosen_id: ?[]u8 = null;
-                var show_all_finished = false;
+                var next_view: ?AgentPickerView = null;
                 if (answered.reply.answer.first()) |choice| {
                     const index = choice.index;
                     if (index < self.agent_choices.len) {
-                        const id = self.agent_choices[index];
-                        if (id.len == 0) {
-                            show_all_finished = true;
-                        } else {
-                            chosen_id = try self.gpa.dupe(u8, id);
+                        switch (self.agent_choices[index]) {
+                            .agent => |id| chosen_id = try self.gpa.dupe(u8, id),
+                            .view => |view| next_view = view,
                         }
                     }
                 }
                 const target_split = self.agent_picker_split;
                 self.clearAgentChoices();
-                if (show_all_finished) {
-                    try self.openAgentPickerView(.all_finished);
+                if (next_view) |view| {
+                    try self.openAgentPickerView(view);
                 } else {
                     self.agent_picker_split = null;
                     if (chosen_id) |id| {
@@ -5385,8 +5383,7 @@ pub const Tui = struct {
     }
 
     fn clearAgentChoices(self: *Tui) void {
-        for (self.agent_choices) |id| self.gpa.free(id);
-        self.gpa.free(self.agent_choices);
+        owned.deinit(self.gpa, self.agent_choices);
         self.agent_choices = &.{};
     }
 
@@ -6096,7 +6093,12 @@ pub const Tui = struct {
 
     const max_visible_finished_agents: usize = 5;
 
-    const AgentPickerView = enum { active_and_recent, all_finished };
+    const AgentPickerView = enum { active_and_recent, all_finished, hidden };
+
+    const AgentChoice = union(enum) {
+        agent: []const u8,
+        view: AgentPickerView,
+    };
 
     fn openAgentPicker(self: *Tui) !void {
         self.agent_picker_split = null;
@@ -6136,10 +6138,13 @@ pub const Tui = struct {
 
         var entries: std.ArrayList(Entry) = try .initCapacity(arena, self.agents.items.len);
         var finished_total: usize = 0;
+        var hidden_total: usize = 0;
         for (self.agents.items, 0..) |agent, order| {
             const agent_run = self.runOf(agent.id);
             const is_current = std.mem.eql(u8, agent.id, current_agent);
-            if (agent.hidden and !is_current) continue;
+            const is_hidden = agent.hidden and !is_current;
+            if (is_hidden) hidden_total += 1;
+            if (is_hidden != (mode == .hidden)) continue;
             const is_root = agent.parent.len == 0 or std.mem.eql(u8, agent.id, session_id);
             const tier: u8 = if (self.waitingOn(agent.id) != null)
                 0
@@ -6160,7 +6165,7 @@ pub const Tui = struct {
         }
         std.sort.heap(Entry, entries.items, {}, lessThan);
 
-        var ids_buf: std.ArrayList([]const u8) = .empty;
+        var choices: std.ArrayList(AgentChoice) = .empty;
         var items: std.ArrayList(dialog_view.Option) = .empty;
         var finished_shown: usize = 0;
         for (entries.items) |entry| {
@@ -6170,7 +6175,7 @@ pub const Tui = struct {
                 finished_shown += 1;
             }
             const agent = entry.agent;
-            try ids_buf.append(arena, agent.id);
+            try choices.append(arena, .{ .agent = agent.id });
             const short_id = try shortAgentId(arena, session_id, agent.id);
             const is_current = std.mem.eql(u8, agent.id, current_agent);
             const agent_run = self.runOf(agent.id);
@@ -6214,29 +6219,37 @@ pub const Tui = struct {
             try items.append(arena, .{ .label = label, .detail = detail.written(), .hint = hint });
         }
         if (mode == .active_and_recent and finished_total > finished_shown) {
-            const hidden = finished_total - finished_shown;
-            try ids_buf.append(arena, "");
+            try choices.append(arena, .{ .view = .all_finished });
             try items.append(arena, .{
                 .label = try arena.print("Show all {d} finished agents\u{2026}", .{finished_total}),
-                .detail = try arena.print("{d} more quiescent child agents", .{hidden}),
+                .detail = try arena.print("{d} more quiescent child agents", .{finished_total - finished_shown}),
                 .hint = "all",
             });
         }
-        const ids = try owned.dupe(self.gpa, ids_buf.items);
-        errdefer owned.deinit(self.gpa, ids);
-        const header = if (mode == .all_finished)
-            "Finished agents"
-        else if (self.agent_picker_split == .tab)
-            "New tab"
-        else
-            "Switch agent";
+        if (mode == .active_and_recent and hidden_total > 0) {
+            try choices.append(arena, .{ .view = .hidden });
+            try items.append(arena, .{
+                .label = try arena.print("Show {d} hidden agent{s}\u{2026}", .{
+                    hidden_total,
+                    if (hidden_total == 1) "" else "s",
+                }),
+                .hint = "hidden",
+            });
+        }
+        const agent_choices = try owned.dupe(self.gpa, choices.items);
+        errdefer owned.deinit(self.gpa, agent_choices);
+        const header = switch (mode) {
+            .all_finished => "Finished agents",
+            .hidden => "Hidden agents",
+            .active_and_recent => if (self.agent_picker_split == .tab) "New tab" else "Switch agent",
+        };
         self.dialogs.close(.agent_picker, 0);
         try self.showDialog(
             .{ .id = 0, .questions = &.{.{ .header = header, .options = items.items }} },
             .agent_picker,
         );
         self.clearAgentChoices();
-        self.agent_choices = ids;
+        self.agent_choices = agent_choices;
     }
 
     fn clearSessionChoices(self: *Tui) void {
@@ -16178,7 +16191,7 @@ test "openAgentPicker falls back to agent name when title is empty" {
     try testing.expectEqualStrings("researcher", open.dialog.questions[0].options[0].label);
 }
 
-test "openAgentPicker leaves out hidden agents and removed agents" {
+test "openAgentPicker lists hidden agents on demand and leaves out removed agents" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -16201,10 +16214,52 @@ test "openAgentPicker leaves out hidden agents and removed agents" {
     try testing.expectEqual(3, tui.agents.items.len);
     try testing.expect(!tui.runs.contains("s/3"));
     try tui.openAgentPicker();
-    const open = tui.dialogs.open.items[tui.dialogs.open.items.len - 1];
-    const options = open.dialog.questions[0].options;
-    try testing.expectEqual(2, options.len);
-    for (options) |option| try testing.expect(!std.mem.eql(u8, option.label, "s/2"));
+    const first = tui.dialogs.top().?.dialog.questions[0].options;
+    try testing.expectEqual(3, first.len);
+    try testing.expectEqualStrings("s", first[0].label);
+    try testing.expectEqualStrings("s/1", first[1].label);
+    try testing.expectEqualStrings("Show 1 hidden agent\u{2026}", first[2].label);
+
+    try typeFilter(tui, "hidden");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(dialog_view.Source.agent_picker, tui.dialogs.focused().?.source);
+    const expanded = tui.dialogs.top().?.dialog.questions[0];
+    try testing.expectEqualStrings("Hidden agents", expanded.header);
+    try testing.expectEqual(1, expanded.options.len);
+    try testing.expectEqualStrings("s/2", expanded.options[0].label);
+
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqualStrings("s/2", tui.agentOf(tui.pane.feed));
+    try tui.openAgentPicker();
+    const viewed = tui.dialogs.top().?.dialog.questions[0].options;
+    try testing.expectEqual(3, viewed.len);
+    for (viewed) |option| try testing.expect(std.mem.find(u8, option.label, "hidden") == null);
+}
+
+test "a hidden agent chosen from the new tab picker opens in a new tab" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s", "/tmp");
+    try harness.apply(.{ .agent_started = .{
+        .agent = .{
+            .id = try dupe("s/1"),
+            .parent = try dupe("s"),
+            .call_id = try dupe(""),
+            .name = try dupe("default"),
+            .title = try dupe("triage"),
+            .cwd = try dupe("/tmp"),
+            .hidden = true,
+        },
+    } });
+    try testing.expectEqual(1, tui.workspace.tabs.items.len);
+    try tui.openNewTabPicker();
+    try typeFilter(tui, "hidden");
+    try harness.key(vaxis.Key.enter);
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(2, tui.workspace.tabs.items.len);
+    try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
 }
 
 test "openAgentPicker caps finished child agents and expands them on selection" {

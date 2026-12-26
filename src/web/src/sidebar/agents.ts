@@ -33,8 +33,8 @@ function isSelfActive(
 /**
  * Splits a session's descendant agents into active rows (depth-first,
  * oldest first) and quiescent finished rows (newest first by agent number,
- * keeping nested grandchildren beneath their parent). Leaves out hidden
- * agents, except the viewed one and the agents above it.
+ * keeping nested grandchildren beneath their parent). Hidden agents are in
+ * hidden rows, except the viewed one and the agents above it.
  */
 export function partitionAgents(
   agents: readonly Agent[],
@@ -43,7 +43,7 @@ export function partitionAgents(
   busyAgents: Pick<ReadonlySet<string>, "has">,
   runOf: (agent: string) => AgentRun,
   unread: ReadonlySet<string> = EMPTY_SET,
-): { active: AgentRow[]; finished: AgentRow[] } {
+): { active: AgentRow[]; finished: AgentRow[]; hidden: AgentRow[] } {
   const children = new Map<string, Agent[]>();
   for (const agent of agents) {
     if (!agent.parent) continue;
@@ -77,16 +77,17 @@ export function partitionAgents(
   addActive(currentSession, 1);
 
   const finished: AgentRow[] = [];
-  const addFinished = (parent: string, depth: number) => {
+  const hidden: AgentRow[] = [];
+  const addInactive = (parent: string, depth: number) => {
     const list = [...(children.get(parent) ?? [])].sort((a, b) => agentNumber(b.id) - agentNumber(a.id));
     for (const agent of list) {
-      if (!activeIds.has(agent.id) && !agent.hidden) finished.push({ agent, depth });
-      addFinished(rootId(agent.id), depth + 1);
+      if (!activeIds.has(agent.id)) (agent.hidden ? hidden : finished).push({ agent, depth });
+      addInactive(rootId(agent.id), depth + 1);
     }
   };
-  addFinished(currentSession, 1);
+  addInactive(currentSession, 1);
 
-  return { active, finished };
+  return { active, finished, hidden };
 }
 
 export function visibleFinishedAgents(
@@ -118,8 +119,8 @@ function pickerTier(
 
 /**
  * Splits a session's agents (including the root agent) for the Switch agent
- * picker into active/root agents ordered by urgency and quiescent finished
- * children ordered newest first.
+ * picker into active/root agents ordered by urgency, quiescent finished
+ * children ordered newest first, and hidden agents ordered newest first.
  */
 export function partitionPickerAgents(
   agents: readonly Agent[],
@@ -127,9 +128,9 @@ export function partitionPickerAgents(
   viewing: string | null,
   busyAgents: Pick<ReadonlySet<string>, "has">,
   runOf: (agent: string) => AgentRun,
-): { active: Agent[]; finished: Agent[] } {
+): { active: Agent[]; finished: Agent[]; hidden: Agent[] } {
   const root = agents.find((agent) => rootId(agent.id) === currentSession) ?? null;
-  const { active: activeRows, finished: finishedRows } = partitionAgents(
+  const { active: activeRows, finished: finishedRows, hidden: hiddenRows } = partitionAgents(
     agents,
     currentSession,
     viewing,
@@ -148,5 +149,9 @@ export function partitionPickerAgents(
     if (activeA !== activeB) return activeB - activeA;
     return agentNumber(a.id) - agentNumber(b.id);
   });
-  return { active, finished: finishedRows.map((row) => row.agent) };
+  return {
+    active,
+    finished: finishedRows.map((row) => row.agent),
+    hidden: hiddenRows.map((row) => row.agent),
+  };
 }

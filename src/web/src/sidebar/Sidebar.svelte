@@ -92,6 +92,7 @@
 
   const finishedOpen = new SvelteSet<string>();
   const finishedExpanded = new SvelteSet<string>();
+  const hiddenOpen = new SvelteSet<string>();
 
   function toggleFinishedOpen(sessionId: string) {
     if (finishedOpen.has(sessionId)) finishedOpen.delete(sessionId);
@@ -101,6 +102,11 @@
   function toggleFinishedExpanded(sessionId: string) {
     if (finishedExpanded.has(sessionId)) finishedExpanded.delete(sessionId);
     else finishedExpanded.add(sessionId);
+  }
+
+  function toggleHiddenOpen(sessionId: string) {
+    if (hiddenOpen.has(sessionId)) hiddenOpen.delete(sessionId);
+    else hiddenOpen.add(sessionId);
   }
 
   const search = new SessionSearch();
@@ -409,7 +415,7 @@
             {@const current = entry.id === sidebar.current}
             {@const status = entryLive(entry, sidebar.live, sidebar.liveOverrides)}
             {@const info = sidebar.sessionAgents[entry.id]}
-            {@const hasChildren = Boolean(info && info.agents.some((agent) => agent.parent && (!agent.hidden || (current && agent.id === sidebar.viewing))))}
+            {@const hasChildren = Boolean(info && info.agents.some((agent) => agent.parent))}
             {@const agentsOpen = hasChildren && !sidebar.agentsClosed.has(entry.id)}
             {@const shownStatus = agentsOpen && info ? liveOf(info.runOf(entry.id), info.busyAgents.get(entry.id)) : status}
             {@const program = programStatusOf(shownStatus, sidebar.unread.has(entry.id))}
@@ -627,6 +633,23 @@
                       Show less
                     </button>
                   {/if}
+                {/if}
+              {/if}
+              {#if agentGroups.hidden.length > 0}
+                {@const isHiddenOpen = hiddenOpen.has(entry.id)}
+                <button
+                  type="button"
+                  class="finished-toggle"
+                  aria-expanded={isHiddenOpen}
+                  onclick={() => toggleHiddenOpen(entry.id)}
+                >
+                  <span class="twisty"><Icon name={isHiddenOpen ? "chevron-down" : "chevron-right"} class="chevron" /></span>
+                  <span>{agentGroups.hidden.length} hidden</span>
+                </button>
+                {#if isHiddenOpen}
+                  {#each agentGroups.hidden as row (row.agent.id)}
+                    {@render agentButton(row, info)}
+                  {/each}
                 {/if}
               {/if}
             {/if}

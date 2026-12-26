@@ -526,7 +526,7 @@ Jig removes an `ephemeral` agent, and the agents below it, when all of these are
 
 Jig does not save their conversations, so they do not resume with the session. Their usage counts toward the nearest agent above them that is not ephemeral. Their numbers are not used again. A restart waits for their work to end. A forced restart ends it.
 
-A `hidden` agent, and the agents below it, run as usual but do not appear in the lists of agents in the TUI and the web UI. Hidden agents that are not ephemeral stay hidden when the session resumes.
+A `hidden` agent, and the agents below it, run as usual but do not appear among the other agents in the TUI and the web UI. To see them, select "Show N hidden agents…" at the end of the agent picker, or "N hidden" under the session in the web UI's sidebar. Hidden agents that are not ephemeral stay hidden when the session resumes.
 
 #### Tree limits
 

@@ -307,7 +307,7 @@
     for (const agent of known) {
       if (connection.hasRunningJobs(agent.id)) busy.add(rootId(agent.id));
     }
-    const { active, finished } = partitionPickerAgents(
+    const { active, finished, hidden } = partitionPickerAgents(
       known,
       connection.root,
       pane.agent,
@@ -327,16 +327,22 @@
     const items = active.map(toCommand);
     if (filtering || finished.length <= MAX_FINISHED_AGENTS) {
       for (const agent of finished) items.push(toCommand(agent));
-      return items;
+    } else {
+      for (const agent of finished.slice(0, MAX_FINISHED_AGENTS)) items.push(toCommand(agent));
+      items.push({
+        label: `Show all ${finished.length} finished agents…`,
+        hint: `${finished.length - MAX_FINISHED_AGENTS} more`,
+        placeholder: "Filter finished agents",
+        list: () => finished.map(toCommand),
+      });
     }
-    for (const agent of finished.slice(0, MAX_FINISHED_AGENTS)) items.push(toCommand(agent));
-    const hidden = finished.length - MAX_FINISHED_AGENTS;
-    items.push({
-      label: `Show all ${finished.length} finished agents…`,
-      hint: `${hidden} more`,
-      placeholder: "Filter finished agents",
-      list: () => finished.map(toCommand),
-    });
+    if (hidden.length > 0) {
+      items.push({
+        label: `Show ${hidden.length} hidden agent${hidden.length === 1 ? "" : "s"}…`,
+        placeholder: "Filter hidden agents",
+        list: () => hidden.map(toCommand),
+      });
+    }
     return items;
   }
 

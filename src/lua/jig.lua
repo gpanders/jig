@@ -19,7 +19,7 @@ jig = {}
 ---@field model? string Model as `provider/name`. Omit to use the model of the agent definition, or of this context's agent.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level. Omit to use the level of the agent definition, or of this context's agent.
 ---@field ephemeral? boolean Whether the child agent leaves the session once its work ends. It stays until this callback ends, and while a UI shows it. Neither it nor the agents below it have a journal, so they do not resume with the session. Defaults to `false`.
----@field hidden? boolean Whether UIs leave the child agent, and the agents below it, out of their lists of agents. Defaults to `false`.
+---@field hidden? boolean Whether UIs list the child agent, and the agents below it, only on demand. Defaults to `false`.
 ---@field limits? jig.WorkLimits Limits on the child agent's work. A field here replaces that field of the agent definition's `limits`.
 
 ---@class jig.WorkLimits Limits on one period of an agent's work, from when it becomes busy until it is quiescent. When it reaches a limit, the agent stops as if by `ctx.stop`. Agents below it do not inherit the limits.
