@@ -468,9 +468,10 @@ fn waitAgentFn(
     call: tools.Call,
     arena: Allocator,
     number: u32,
-) tools.Result {
+) tools.agent.WaitResult {
     const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
-    const core = self.enter() orelse return tools.plainResult(arena, "agents cannot be waited on here", true);
+    const core = self.enter() orelse
+        return .{ .result = tools.plainResult(arena, "agents cannot be waited on here", true) };
     defer self.leave();
     const caller = if (agent_id.len > 0) agent_id else core.id;
     const job = if (call.job) |handle| handle.id() else 0;

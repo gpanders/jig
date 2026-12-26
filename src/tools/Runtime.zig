@@ -239,7 +239,7 @@ pub const VTable = struct {
         call: tool_mod.Call,
         arena: Allocator,
         number: u32,
-    ) tool_mod.Result = null,
+    ) agent.WaitResult = null,
     acquire_jobs: ?*const fn (ptr: *anyopaque) ?JobsLease = null,
 };
 
@@ -543,9 +543,9 @@ pub fn interruptAgent(self: Runtime, arena: Allocator, number: u32) tool_mod.Res
 /// Waits until the agent identified by `number` is quiescent and returns its
 /// last reply. When `call.abort` is set, stops the agent and waits for it,
 /// unless jig is stopping.
-pub fn waitAgent(self: Runtime, call: tool_mod.Call, arena: Allocator, number: u32) tool_mod.Result {
+pub fn waitAgent(self: Runtime, call: tool_mod.Call, arena: Allocator, number: u32) agent.WaitResult {
     const func = self.vtable.wait_agent orelse
-        return tool_mod.plainResult(arena, "agents cannot be waited on here", true);
+        return .{ .result = tool_mod.plainResult(arena, "agents cannot be waited on here", true) };
     return func(self.ptr, self.agent_id, call, arena, number);
 }
 

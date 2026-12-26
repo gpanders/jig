@@ -153,22 +153,21 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
 
     try out.print(
         arena,
-        "Lua 5.5 sandbox. `print` streams live. Keeps printed text and non-nil " ++
-            "returns. Stdlib: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, " ++
-            "text-only `load`, `jig` (no `io`, `os`, `require`, `debug`).\n" ++
-            "`local result, err = jig.tools.<name>(args, callback?)`: fields or text. " ++
-            "`callback(value)` streams text or events until it returns non-nil. " ++
-            "`background = true` starts a job. `background = false` always waits. " ++
-            "`jig.async` runs up to 16 concurrent ops (`jig.tools.*`, `jig.time.sleep`, `jig.models.text`, " ++
-            "`jig.models.transcribe`, `jig.models.classify`). " ++
-            "Tasks cancel and join on exit. `jig.post` posts to agents (default: self; no self-interrupt).\n" ++
-            "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
-            "`sleep`, `date`), `jig.crypto` (`randomuuid`, `randombytes`, `sha256`), `jig.platform` (`os`, `arch`), " ++
-            "`jig.store` (`get`, `set`, `delete`, `keys`, `clear`; JSON values), " ++
-            "`jig.vars` (`get`, `set(name, value, opts?)`, `list`; `{{ persist = true }}`), " ++
-            "`jig.ui.surfaces` (`set`, `get`, `list`), `jig.ui.dialog`, `jig.models.list()`.\n" ++
-            "Introspection: `jig.agent`, `jig.agents.list()`, `jig.agents.definitions()`, `jig.jobs()`, " ++
-            "`jig.history(opts?)`, `jig.usage(opts?)`, `jig.limits`.\n" ++
+        "Lua 5.5 sandbox. Streams print and keeps non-nil returns. " ++
+            "string, table, math, utf8, coroutine, print, text-only load, jig. No io, os, require or debug.\n" ++
+            "local result, err = jig.tools.<name>(args, callback?). " ++
+            "callback(value) receives text or events until it returns non-nil. " ++
+            "background = true returns {{job=id}}. background = false waits. " ++
+            "Omit the flag for {{job=id,result=initial}} when a step returns a result and state. " ++
+            "Jobs outlive scripts. `jig.async` cancels tasks on exit (16 concurrent tools, sleeps or model calls). " ++
+            "`jig.post` defaults to self without interrupting.\n" ++
+            "Built-ins: `jig.json` (encode, decode, array, null), `jig.time` (now, monotonic, " ++
+            "sleep, date), `jig.crypto` (randomuuid, randombytes, sha256), `jig.platform` (os, arch), " ++
+            "`jig.store` (get, set, delete, keys, clear; JSON values), " ++
+            "`jig.vars` (get, set(name, value, opts?), list; {{ persist = true }}), " ++
+            "`jig.ui.surfaces` (set, get, list), `jig.ui.dialog`, `jig.models.list`().\n" ++
+            "`jig.agent`, `jig.agents.list`(), `jig.agents.definitions`(), `jig.jobs`(), " ++
+            "`jig.history`(opts?), `jig.usage`(opts?), `jig.limits`.\n" ++
             "Limits: {s} mem, {d} tool calls, {d} model calls, {s} store, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
             "function jig.progress(text) end\n" ++
@@ -360,6 +359,8 @@ fn appendToolSignature(
     if (result_type) |rt| {
         if (std.mem.eql(u8, rt, "any") or std.mem.eql(u8, rt, "nil")) {
             try out.print(arena, "---@return {s} result, string? err\n", .{rt});
+        } else if (def.background) {
+            try out.print(arena, "---@return ({s}|{{ job: integer, result?: any }})? result, string? err\n", .{rt});
         } else if (rt.len > 0 and rt[0] != '{' and std.mem.findScalar(u8, rt, '|') != null) {
             try out.print(arena, "---@return ({s})? result, string? err\n", .{rt});
         } else {
@@ -3705,7 +3706,10 @@ fn executeNestedCall(
 
 fn pushResult(state: lua.State, arena: Allocator, result: tools.Result) void {
     const text = if (result.is_error) result.failure() else result.text;
-    lua.pushToolResult(state, arena, text, result.details_json, result.is_error);
+    if (!result.has_result and !result.is_error) {
+        lua.c.lua_pushnil(state);
+        lua.c.lua_pushnil(state);
+    } else lua.pushToolResult(state, arena, text, result.details_json, result.is_error);
 }
 
 /// Pushes the results of `next_step` for `step` and returns how many.
@@ -4804,11 +4808,12 @@ test "the lua tool's description lists the result fields of a tool with a result
         if (std.mem.eql(u8, tool.name, "bash")) break tool;
     } else unreachable;
     try appendToolSignature(arena, "bash", try bash_tool.definition(arena), &out, null);
-    try testing.expect(std.mem.find(u8, out.items, "---@return { output?: string, code?: integer, ") != null);
+    try testing.expect(std.mem.find(u8, out.items, "|{ job: integer, result?: any }") != null);
+    try testing.expect(std.mem.find(u8, out.items, "---@return ({ output?: string, code?: integer, ") != null);
     try testing.expect(std.mem.find(u8, out.items, "elapsed?: number") != null);
     try testing.expect(std.mem.find(u8, out.items, "\"timed_out\"|\"aborted\"|\"stopped\"") != null);
     try testing.expect(std.mem.find(u8, out.items, "\"none\"") == null);
-    try testing.expect(std.mem.find(u8, out.items, "}? result, string? err\n") != null);
+    try testing.expect(std.mem.find(u8, out.items, "})? result, string? err\n") != null);
 
     var prim_out: std.ArrayList(u8) = .empty;
     try appendToolSignature(arena, "label", .{

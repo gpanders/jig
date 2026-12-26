@@ -50,10 +50,11 @@ jig.tool {
   },
 
   -- The model reads the output. Lua callers and renderresult get the result.
-  execute = function(ctx, args)
+  step = function(ctx, args)
     local text, err = run(args)
-    if text then ctx.output(text) end
-    return { open = open() }, err
+    if err then return nil, err end
+    ctx.output(text)
+    return { open = open() }
   end,
 
   -- What the UI shows after the name of the tool, instead of the raw JSON.

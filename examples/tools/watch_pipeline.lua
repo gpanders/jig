@@ -13,7 +13,7 @@ jig.tool {
     },
     required = { "id" },
   },
-  execute = function(ctx, args)
+  step = function(ctx, args)
     local ci = ctx.tools.ci
     local status, err = ci.watch_pipeline_changed.execute({ id = args.id }, function(event)
       local pipeline = event.data

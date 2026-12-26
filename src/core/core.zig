@@ -5660,7 +5660,7 @@ pub const Core = struct {
         job: u32,
         abort: *const Latch,
         restart: ?*tools.Context.RestartPoint,
-    ) tools.Result {
+    ) tools.agent.WaitResult {
         var operation: Operation = .{
             .kind = .wait,
             .caller = caller,
@@ -5674,7 +5674,7 @@ pub const Core = struct {
             if (!operation.is_error and operation.reply_text.len > 0) {
                 result.body = tools.content.markdownBody(arena, operation.reply_text) catch &.{};
             }
-            return result;
+            return .{ .result = result, .reply = operation.reply_text };
         };
         defer reply.release();
         const resolved = blk: {
@@ -5687,22 +5687,24 @@ pub const Core = struct {
             if (self.runtime_gate) |gate| if (gate.isClosed()) {
                 const text = arena.print("stopped waiting for agent {d}: jig is stopping", .{number}) catch
                     "stopped waiting: jig is stopping";
-                return tools.plainResult(arena, text, true);
+                return .{ .result = tools.plainResult(arena, text, true) };
             };
             if (!abort.isSet()) if (restart) |rp| if (rp.isPending()) {
                 rp.markYielded(self.io, "agent__wait");
-                return tools.plainResult(arena, "stopped waiting because jig restarts", true);
+                return .{ .result = tools.plainResult(arena, "stopped waiting because jig restarts", true) };
             };
             self.stopAgent(reply.agent_id);
             _ = reply.waitDone(null, null);
         }
         const text = workText(arena, reply.header, reply.text) catch
-            return tools.plainResult(arena, "out of memory", true);
+            return .{ .result = tools.plainResult(arena, "out of memory", true) };
         var result = tools.plainResult(arena, text, reply.status != .completed);
         if (reply.status == .completed and reply.text.len > 0) {
             result.body = tools.content.markdownBody(arena, reply.text) catch &.{};
         }
-        return result;
+        const body = arena.dupe(u8, reply.text) catch
+            return .{ .result = tools.plainResult(arena, "out of memory", true) };
+        return .{ .result = result, .reply = body };
     }
 
     /// Ends the run of the agent `number` as `caller` (an agent id, or null
@@ -19253,14 +19255,19 @@ test "a lua script with background = false runs agent__spawn and agent__message 
 
         const lua_script =
             \\local reply1, reply2
-            \\local info1, err1 = jig.tools.agent.spawn({
+            \\local first = table.pack(jig.tools.agent.spawn({
             \\  title = "step one", prompt = "first", background = false,
-            \\}, function(text) reply1 = text end)
+            \\}, function(text) reply1 = text end))
+            \\assert(first.n == 2 and first[1].reply == "one")
+            \\local info1, err1 = first[1], first[2]
             \\assert(err1 == nil, tostring(err1))
             \\assert(info1.number == 1 and info1.job == nil)
-            \\local _, err2 = jig.tools.agent.message({
+            \\local second = table.pack(jig.tools.agent.message({
             \\  to = info1.number, text = "second", background = false,
-            \\}, function(text) reply2 = text end)
+            \\}, function(text) reply2 = text end))
+            \\assert(second.n == 2 and second[1].recipients[1].reply == "two")
+            \\assert(second[1].recipients[1].number == info1.number)
+            \\local err2 = second[2]
             \\assert(err2 == nil, tostring(err2))
             \\return reply1 .. "|" .. reply2
         ;
@@ -19281,7 +19288,7 @@ test "a lua script with background = false runs agent__spawn and agent__message 
 
         harness.log.skip = protocol_testing.isActionState;
         try harness.submit("go");
-        try harness.script.waitForCount(4);
+        try harness.script.waitForStep(3);
         try harness.waitIdle(harness.core.id);
 
         const again = harness.script.answered(2).?.messages;
@@ -19343,6 +19350,61 @@ test "a lua script call of agent__spawn starts a parent-owned job that wakes the
 
         const woken = harness.script.answered(3).?.messages;
         try testing.expect(jobEventEndsWith(woken[woken.len - 1], "agent 1 finished\n\nfound"));
+    }
+}
+
+test "two agent jobs outlive the Lua script and accept a message before completion" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        const script =
+            \\local prompt = "shared"
+            \\local jobs = {}
+            \\for i = 1, 2 do
+            \\  local t = table.pack(jig.tools.agent.spawn({title = "child " .. i, prompt = prompt}))
+            \\  assert(t.n == 2 and not t[2], tostring(t[2]))
+            \\  local started = t[1]
+            \\  assert(started.job == i and started.result.number == i)
+            \\  jobs[i] = started
+            \\end
+            \\local r = assert(jig.tools.agent.message({to = jobs[1].result.number, text = "follow"}))
+            \\assert(r.job == nil and r.recipients[1].job == jobs[1].job)
+            \\return "both started"
+        ;
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+        var gate: std.Io.Event = .unset;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .calls = &.{toolCall("l", "lua", args)}, .finish = .tool_calls, .prompt = "go" },
+            .{ .text = &.{"ready"}, .prompt = "go" },
+            .{ .text = &.{"first"}, .gate = &gate, .prompt = "shared" },
+            .{ .text = &.{"second"}, .gate = &gate, .prompt = "shared" },
+            .{ .text = &.{"followed"}, .prompt = "shared" },
+            .{ .text = &.{"one done"}, .prompt = "go" },
+            .{ .text = &.{"both done"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+        defer gate.set(io);
+        try harness.submit("go");
+        try harness.log.waitForRunEnds(1);
+        try harness.script.waitForStep(3);
+        try testing.expectEqualStrings("both started", resultText(harness.script.answered(1).?.messages, "l"));
+        try testing.expectEqual(2, harness.core.jobs.running());
+        gate.set(io);
+        try harness.log.waitFor(.job_ended, 2);
+        try harness.waitQuiescent(harness.core.id);
+        try testing.expectEqual(2, harness.log.count(.job_started));
+        for (harness.log.events.items) |event| if (event == .job_ended) {
+            try testing.expectEqual(protocol.Job.Status.completed, event.job_ended.status);
+        };
     }
 }
 
@@ -23660,7 +23722,7 @@ test "waitAgent returns a markdown body even when the agent is already quiescent
     try testing.expect(harness.inspect(child_id).quiescent);
 
     var abort: Latch = .{};
-    const waited = harness.core.waitAgent(arena, harness.core.id, 1, 0, &abort, null);
+    const waited = harness.core.waitAgent(arena, harness.core.id, 1, 0, &abort, null).result;
     try testing.expect(!waited.is_error);
     try testing.expectEqual(@as(usize, 1), waited.body.len);
     const markdown = waited.body[0].bundle.markdown() orelse return error.MissingMarkdown;

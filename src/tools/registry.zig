@@ -371,7 +371,18 @@ pub const Registry = struct {
         return self.run(ctx, arena, tool.name, tool, args_json, .nested);
     }
 
-    const Mode = enum { launch, nested };
+    pub fn callStep(
+        self: *const Registry,
+        ctx: tools.Context,
+        arena: Allocator,
+        tool: *const Tool,
+        args: []const u8,
+        saved: ?[]const u8,
+    ) tools.Result {
+        return self.run(ctx, arena, tool.name, tool, args, .{ .step = saved });
+    }
+
+    const Mode = union(enum) { launch, nested, step: ?[]const u8 };
 
     fn run(
         self: *const Registry,
@@ -484,6 +495,7 @@ pub const Registry = struct {
             }
             return Forward.run(ctx, arena, tool, run_args);
         }
+        if (mode == .step) return tool.evaluate(ctx, arena, run_args, mode.step);
         if (mode == .nested) return tool.run(ctx, arena, run_args);
         if (split.background) return launch(ctx, arena, tool, run_args, null);
         const automatic = !split.chosen and tool.background and tool.hasSteps();

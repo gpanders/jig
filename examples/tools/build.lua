@@ -10,7 +10,7 @@ jig.tool {
     },
     required = { "target" },
   },
-  execute = function(ctx, args)
+  step = function(ctx, args)
     local res, err = ctx.exec({ "make", args.target })
     if not res then return nil, err end
     if res.code ~= 0 then return nil, res.stdout end

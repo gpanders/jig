@@ -608,7 +608,11 @@ const json_depth_max = 64;
 /// objects are omitted; null array elements push `jig.json.null`. Raises on OOM
 /// or nesting deeper than `json_depth_max`.
 pub fn pushJson(state: State, value: std.json.Value) void {
-    pushJsonDepth(state, value, 0);
+    pushJsonDepth(state, value, 0, false);
+}
+
+pub fn pushToolValue(state: State, value: std.json.Value) void {
+    pushJsonDepth(state, value, 0, true);
 }
 
 /// Decodes a JSON text slice onto the Lua stack.
@@ -658,16 +662,16 @@ pub fn pushToolResult(
             error.OutOfMemory => outOfMemory(state),
             else => std.json.Value{ .string = text },
         };
-        pushJson(state, value);
+        pushToolValue(state, value);
     }
     if (is_error) pushString(state, text) else c.lua_pushnil(state);
 }
 
-fn pushJsonDepth(state: State, value: std.json.Value, depth: u8) void {
+fn pushJsonDepth(state: State, value: std.json.Value, depth: u8, preserve_null: bool) void {
     if (depth >= json_depth_max) raise(state, "the JSON value is nested too deep", .{});
     c.luaL_checkstack(state, 4, "the JSON value is nested too deep");
     switch (value) {
-        .null => c.lua_pushnil(state),
+        .null => if (preserve_null) pushNull(state) else c.lua_pushnil(state),
         .bool => |flag| c.lua_pushboolean(state, @intFromBool(flag)),
         .integer => |number| c.lua_pushinteger(state, number),
         .float => |number| c.lua_pushnumber(state, number),
@@ -677,7 +681,7 @@ fn pushJsonDepth(state: State, value: std.json.Value, depth: u8) void {
             c.lua_createtable(state, @intCast(@min(array.items.len, std.math.maxInt(c_int))), 0);
             markArray(state, -1);
             for (array.items, 1..) |item, position| {
-                if (item == .null) pushNull(state) else pushJsonDepth(state, item, depth + 1);
+                if (item == .null) pushNull(state) else pushJsonDepth(state, item, depth + 1, preserve_null);
                 c.lua_rawseti(state, -2, @intCast(position));
             }
         },
@@ -685,11 +689,11 @@ fn pushJsonDepth(state: State, value: std.json.Value, depth: u8) void {
             c.lua_createtable(state, 0, @intCast(@min(object.count(), std.math.maxInt(c_int))));
             var entries = object.iterator();
             while (entries.next()) |entry| {
-                if (entry.value_ptr.* == .null) {
+                if (!preserve_null and entry.value_ptr.* == .null) {
                     continue;
                 }
                 pushString(state, entry.key_ptr.*);
-                pushJsonDepth(state, entry.value_ptr.*, depth + 1);
+                pushJsonDepth(state, entry.value_ptr.*, depth + 1, preserve_null);
                 c.lua_rawset(state, -3);
             }
         },

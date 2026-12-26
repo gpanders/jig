@@ -114,7 +114,7 @@ While a dialog from an agent's tool or hook is open, UIs show that agent as wait
 `jig.ui.dialog` returns a handle:
 
 - `handle:close()` closes the dialog without an answer.
-- `handle:wait()` waits for the user and returns the answer that `execute` receives. It returns `nil` if the dialog is cancelled or closed. A tool's `execute` function can wait. A stop of the run stops the wait and closes the dialog.
+- `handle:wait()` waits for the user and returns the answer that `execute` receives. It returns `nil` if the dialog is cancelled or closed. A tool's `step` function can wait. A stop of the run stops the wait and closes the dialog.
 
 [examples/tools/question.lua](../examples/tools/question.lua) is a tool that asks the user questions and waits for the answers.
 

@@ -110,7 +110,6 @@ pub const SpawnResult = struct {
     number: u32,
     reply: ?[]const u8 = null,
     @"error": ?[]const u8 = null,
-    job: ?u32 = null,
 };
 
 pub const RecipientResult = struct {
@@ -124,7 +123,6 @@ pub const RecipientResult = struct {
 
 pub const MessageResult = struct {
     recipients: []const RecipientResult,
-    job: ?u32 = null,
 };
 
 /// The state of the continue step of `agent__spawn` and `agent__message`.
@@ -170,6 +168,11 @@ pub fn waitingFor(arena: Allocator, name: []const u8, state_json: []const u8) []
     return state.agents;
 }
 
+pub const WaitResult = struct {
+    result: tools.Result,
+    reply: []const u8 = "",
+};
+
 fn waitStep(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, state_json: []const u8) tools.Result {
     const state = std.json.parseFromSliceLeaky(WaitState, arena, state_json, .{ .ignore_unknown_fields = true }) catch
         return tools.fail(arena, "invalid state: {s}", .{state_json});
@@ -178,13 +181,19 @@ fn waitStep(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, state_js
     var answer: tools.Result = .{ .text = "" };
     var any_error = false;
     for (state.agents, 0..) |number, index| {
-        const reply = rt.waitAgent(ctx.call, arena, number);
+        const waited = rt.waitAgent(ctx.call, arena, number);
+        const reply = waited.result;
         if (ctx.call.restart) |rp| if (rp.didYield()) return reply;
         if (state.recipients) |recipients_list| {
             for (recipients_list) |*recipient| {
                 if (recipient.number != number) continue;
-                if (reply.is_error) recipient.@"error" = reply.failure() else recipient.reply = reply.text;
+                if (reply.is_error) recipient.@"error" = reply.failure() else recipient.reply = waited.reply;
             }
+        }
+        if (state.spawn) |started| {
+            var child = started;
+            if (reply.is_error) child.@"error" = reply.failure() else child.reply = waited.reply;
+            return withDetails(arena, reply, child);
         }
         if (state.agents.len == 1) {
             answer = reply;
@@ -196,11 +205,6 @@ fn waitStep(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, state_js
             return tools.fail(arena, "out of memory", .{});
     }
     if (state.agents.len != 1) answer = tools.plainResult(arena, out.written(), any_error);
-    if (state.spawn) |started| {
-        var child = started;
-        if (answer.is_error) child.@"error" = answer.failure() else child.reply = answer.text;
-        return withDetails(arena, answer, child);
-    }
     if (state.recipients) |items| return withDetails(arena, answer, MessageResult{ .recipients = items });
     return answer;
 }
@@ -254,7 +258,8 @@ pub const lua_guideline =
     "For multi-agent loops in Lua, pass `background = false` to `jig.tools.agent.spawn` and " ++
     "`jig.tools.agent.message` to wait. Read `result.reply` for spawn and " ++
     "`result.recipients[i].reply` for messages. " ++
-    "Address the child with `to = result.number` from spawn. Otherwise wait on `result.job` with " ++
+    "Address the child with `to = result.number` after waiting. Without a flag, spawn returns " ++
+    "`started.result.number` and `started.job`. Wait on `started.job` with " ++
     "`jig.tools.job.wait`.";
 
 pub const message_tool_name = "agent__message";
@@ -667,13 +672,13 @@ test "agent__interrupt validates agent number, calls runtime.interruptAgent, and
 test "agent__spawn and agent__message declare structured result schemas" {
     try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"agent\":{\"type\":\"string\"}") != null);
     try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"number\":{\"type\":\"integer\"}") != null);
-    try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"job\":{\"type\":\"integer\"}") != null);
+    try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"job\":{\"type\":\"integer\"}") == null);
     try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"required\":[\"agent\",\"number\"]") != null);
 
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"recipients\":{\"type\":\"array\"") != null);
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"sent\":{\"type\":\"boolean\"}") != null);
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"error\":{\"type\":\"string\"}") != null);
-    try testing.expect(std.mem.find(u8, message_tool.result_json, "},\"job\":{\"type\":\"integer\"}") != null);
+    try testing.expect(std.mem.find(u8, message_tool.result_json, "\"reply\":{\"type\":\"string\"}") != null);
 }
 
 /// The agents that the last continue step waited for.
@@ -681,12 +686,12 @@ const Waited = struct {
     numbers: [4]u32 = undefined,
     count: usize = 0,
 
-    fn wait(ctx: *anyopaque, _: []const u8, _: tools.Call, arena: Allocator, number: u32) tools.Result {
+    fn wait(ctx: *anyopaque, _: []const u8, _: tools.Call, arena: Allocator, number: u32) WaitResult {
         const self: *Waited = @ptrCast(@alignCast(ctx));
         self.numbers[self.count] = number;
         self.count += 1;
         const text = arena.print("reply of {d}", .{number}) catch "";
-        return tools.plainResult(arena, text, number == 3);
+        return .{ .result = tools.plainResult(arena, text, number == 3), .reply = text };
     }
 };
 

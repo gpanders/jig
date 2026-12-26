@@ -3305,7 +3305,7 @@ test "loadSettings skips MCP namespaces that conflict with registered tools" {
         \\jig.mcp.good = server
         \\jig.mcp["bad__name"] = server
         \\jig.mcp["good_"] = server
-        \\jig.tool { name = "local_docs", execute = function() end }
+        \\jig.tool { name = "local_docs", step = function() end }
     );
     var env: std.process.Environ.Map = .init(arena);
     try env.put("XDG_CONFIG_HOME", try std.Io.Dir.path.join(arena, &.{ temp.root, "cfg" }));

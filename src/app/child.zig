@@ -1812,10 +1812,10 @@ test "the built jig freezes Lua tool and hook registration after init" {
     defer tc.deinit();
     try tc.writeInit(
         \\local runs = 0
-        \\jig.tool { name = "bash", execute = function() return "original " .. runs end }
+        \\jig.tool { name = "bash", step = function() return "original " .. runs end }
         \\jig.on("turn_start", function()
         \\  local added, hook_err = pcall(jig.on, "run_end", function() end)
-        \\  local replaced, tool_err = pcall(jig.tool, { name = "bash", execute = function() return "late replacement"
+        \\  local replaced, tool_err = pcall(jig.tool, { name = "bash", step = function() return "late replacement"
         \\    end })
         \\  assert(not added and hook_err:find("jig.on", 1, true))
         \\  assert(not replaced and tool_err:find("jig.tool", 1, true))
