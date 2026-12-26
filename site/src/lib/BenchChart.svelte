@@ -1,6 +1,6 @@
 <script lang="ts" generics="T extends { name: string }">
   import type { Point, Series } from "#lib/bench.ts";
-  import { day } from "#lib/bench.ts";
+  import { day, step as stepOf } from "#lib/bench.ts";
   import { commitAt } from "#lib/links.ts";
 
   type NumericKey<U> = { [K in keyof U]: U[K] extends number | undefined ? K : never }[keyof U];
@@ -53,11 +53,7 @@
 
   const path = $derived(values.map((v, i) => `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(""));
 
-  const change = (index: number) => {
-    if (index === 0) return 0;
-    const before = values[index - 1];
-    return before === 0 ? (values[index] === 0 ? 0 : 1) : (values[index] - before) / before;
-  };
+  const change = (index: number) => stepOf(values, index);
 
   const ticks = $derived(
     [0, 1, 2, 3]

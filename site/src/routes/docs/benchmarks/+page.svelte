@@ -1,6 +1,6 @@
 <script lang="ts">
   import BenchChart from "#lib/BenchChart.svelte";
-  import { day, groups, largest, series, within, type Change, type Range } from "#lib/bench.ts";
+  import { day, groups, marked, series, within, type Change, type Range } from "#lib/bench.ts";
   import { commitAt } from "#lib/links.ts";
 
   let { data } = $props();
@@ -66,31 +66,22 @@
 
   const changeCount = 10;
   const byName = (name: string | null) => (s: { name: string }) => name === null || s.name === name;
-  const each = (name: string | null) => ({ each: name === null });
-  const biggest = (lists: Change<unknown>[][]) =>
-    lists
-      .flat()
-      .sort((a, b) => Math.abs(b.change) - Math.abs(a.change))
-      .slice(0, changeCount);
+  const newest = (changes: Change<unknown>[]) =>
+    changes.sort((a, b) => Date.parse(b.point.time) - Date.parse(a.point.time)).slice(0, changeCount);
 
   let chosenProgram: string | null = $state(null);
   let chosenPart: string | null = $state(null);
-  let marked: { name: string; commit: string } | null = $state(null);
+  let hovered: { name: string; commit: string } | null = $state(null);
   const programChanges = $derived(
-    biggest([
-      largest(programs.filter(byName(chosenProgram)), programMetric.key, changeCount, each(chosenProgram)),
-      largest(sizes.filter(byName(chosenProgram)), "size", changeCount, each(chosenProgram)),
-    ] as Change<unknown>[][]),
+    newest([
+      ...marked(programs.filter(byName(chosenProgram)), programMetric.key, programMetric.threshold),
+      ...marked(sizes.filter(byName(chosenProgram)), "size", 0.01),
+    ] as Change<unknown>[]),
   );
   const partChanges = $derived(
-    largest(
-      parts.flatMap((g) => g.series).filter(byName(chosenPart)),
-      metric.key,
-      changeCount,
-      each(chosenPart),
-    ),
+    newest(marked(parts.flatMap((g) => g.series).filter(byName(chosenPart)), metric.key, 0.01) as Change<unknown>[]),
   );
-  const markOf = (name: string) => (marked?.name === name ? marked.commit : undefined);
+  const markOf = (name: string) => (hovered?.name === name ? hovered.commit : undefined);
 </script>
 
 <svelte:head>
@@ -127,33 +118,39 @@
   {#snippet changesTable(changes: Change<unknown>[], chosen: string | null, clear: () => void)}
     <div class="changes-head">
       {#if chosen}
-        <h3>Largest changes in {chosen}</h3>
+        <h3>Marked changes in {chosen}</h3>
+        <span class="hint">Newest first.</span>
         <button class="link" onclick={clear}>Show all</button>
       {:else}
-        <h3>Largest change in each benchmark</h3>
-        <span class="hint">Click a chart to see its largest changes.</span>
+        <h3>Marked changes</h3>
+        <span class="hint">Newest first. Click a chart to list only its changes.</span>
       {/if}
     </div>
     {#if changes.length === 0}
-      <p class="hint">No changes in this range.</p>
+      <p class="hint">No marked changes in this range.</p>
     {:else}
-      <table class="changes" class:chosen>
+      <table class="changes">
         <thead>
-          <tr>{#if !chosen}<th>Benchmark</th>{/if}<th>Change</th><th>Commit</th><th>Subject</th></tr>
+          <tr>
+            {#if !chosen}<th class="name">Benchmark</th>{/if}<th class="date">Date</th><th class="change">Change</th><th
+              class="commit">Commit</th
+            ><th>Subject</th>
+          </tr>
         </thead>
         <tbody>
           {#each changes as c (c.name + c.point.commit)}
             <tr
-              onpointerenter={() => (marked = { name: c.name, commit: c.point.commit })}
-              onpointerleave={() => (marked = null)}
+              onpointerenter={() => (hovered = { name: c.name, commit: c.point.commit })}
+              onpointerleave={() => (hovered = null)}
             >
               {#if !chosen}<td>{c.name}</td>{/if}
+              <td>{day(c.point.time)}</td>
               <td class:worse={c.change > 0} class:better={c.change < 0}>{percent(c.change)}</td>
               <td>
                 <a
                   href={commitAt(c.point.commit)}
-                  onfocus={() => (marked = { name: c.name, commit: c.point.commit })}
-                  onblur={() => (marked = null)}><code>{c.point.commit.slice(0, 8)}</code></a
+                  onfocus={() => (hovered = { name: c.name, commit: c.point.commit })}
+                  onblur={() => (hovered = null)}><code>{c.point.commit.slice(0, 8)}</code></a
                 >
               </td>
               <td class="subject">{c.point.subject}</td>
@@ -505,18 +502,17 @@
     text-align: left;
   }
 
-  .changes th:first-child {
-    width: 28%;
+  .changes th.name {
+    width: 24%;
   }
 
-  .changes th:nth-child(2),
-  .changes th:nth-child(3),
-  .changes.chosen th:first-child {
+  .changes th.date {
+    width: 5rem;
+  }
+
+  .changes th.change,
+  .changes th.commit {
     width: 7rem;
-  }
-
-  .changes.chosen th:nth-child(3) {
-    width: auto;
   }
 
   .changes td {

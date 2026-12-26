@@ -37,7 +37,11 @@ export type Record = {
   size_without_debug?: number;
 };
 
-export type Point<T> = Omit<T, "name"> & { commit: string; time: string; subject: string };
+export type Point<T> = Omit<T, "name"> & {
+  commit: string;
+  time: string;
+  subject: string;
+};
 
 /** One benchmark's history, oldest first. */
 export type Series<T> = { name: string; points: Point<T>[] };
@@ -46,7 +50,9 @@ export type Series<T> = { name: string; points: Point<T>[] };
 export function merge(history: Record[], records: Record[]): Record[] {
   const byCommit = new Map(history.map((r) => [r.commit, r]));
   for (const r of records) byCommit.set(r.commit, r);
-  return [...byCommit.values()].sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+  return [...byCommit.values()].sort(
+    (a, b) => Date.parse(a.time) - Date.parse(b.time),
+  );
 }
 
 /** Splits `history` into one series for each item that `items` returns, in order of first appearance. */
@@ -76,7 +82,9 @@ export type Group = Family & { series: Series<Benchmark>[] };
 export function groups(history: Record[]): Group[] {
   const latest = history.at(-1)?.families ?? [];
   const all = series(history, (r) => r.benchmarks);
-  const byFamily = new Map<string, Group>(latest.map((f) => [f.name, { ...f, series: [] }]));
+  const byFamily = new Map<string, Group>(
+    latest.map((f) => [f.name, { ...f, series: [] }]),
+  );
   const other: Group = { name: "", description: "", series: [] };
   for (const s of all) {
     const family = s.points.at(-1)?.family;
@@ -89,7 +97,8 @@ export function groups(history: Record[]): Group[] {
  * A part of the history: the records within `days` days of the latest record, the records with commit times from
  * `from` to `to`, or all records.
  */
-export type Range = { days: number } | { from: string; to: string } | { all: true };
+export type Range =
+  { days: number } | { from: string; to: string } | { all: true };
 
 /** Returns the records of `history` in `range`, oldest first. */
 export function within(history: Record[], range: Range): Record[] {
@@ -102,42 +111,49 @@ export function within(history: Record[], range: Range): Record[] {
   if ("from" in range) {
     const start = Date.parse(range.from);
     const end = Date.parse(range.to);
-    return history.filter((r) => Date.parse(r.time) >= start && Date.parse(r.time) <= end);
+    return history.filter(
+      (r) => Date.parse(r.time) >= start && Date.parse(r.time) <= end,
+    );
   }
   return history;
 }
 
 /** Returns the UTC day of an ISO 8601 time, such as "Dec 25". */
 export function day(time: string): string {
-  return new Date(time).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  return new Date(time).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  });
 }
 
 /** A step in one benchmark's series: `change` is the ratio of the step to the value before it. */
 export type Change<T> = { name: string; change: number; point: Point<T> };
 
-/**
- * Returns the `count` largest steps between consecutive points of `all` in `metric`, largest first by size. Steps
- * from zero and steps of no change are left out. With `each`, only the largest step of each series is kept.
- */
-export function largest<T>(
+/** Returns the ratio of the step into `values[index]` to the value before it. A step from zero counts as 1. */
+export function step(values: number[], index: number): number {
+  if (index === 0) return 0;
+  const before = values[index - 1];
+  if (before === 0) return values[index] === 0 ? 0 : 1;
+  return (values[index] - before) / before;
+}
+
+/** Returns the steps of `all` in `metric` that are at least `threshold` in size, newest first. */
+export function marked<T>(
   all: Series<T>[],
   metric: keyof Point<T>,
-  count: number,
-  options: { each?: boolean } = {},
+  threshold: number,
 ): Change<T>[] {
   const changes: Change<T>[] = [];
   for (const { name, points } of all) {
-    const start = changes.length;
-    for (let i = 1; i < points.length; i++) {
-      const before = Number(points[i - 1][metric]);
-      const after = Number(points[i][metric]);
-      if (!before || before === after || Number.isNaN(after)) continue;
-      changes.push({ name, change: (after - before) / before, point: points[i] });
-    }
-    if (options.each && changes.length > start) {
-      const own = changes.splice(start);
-      changes.push(own.reduce((a, b) => (Math.abs(b.change) > Math.abs(a.change) ? b : a)));
+    const values = points.map((p) => Number(p[metric]));
+    for (let i = 1; i < values.length; i++) {
+      const change = step(values, i);
+      if (Math.abs(change) >= threshold)
+        changes.push({ name, change, point: points[i] });
     }
   }
-  return changes.sort((a, b) => Math.abs(b.change) - Math.abs(a.change)).slice(0, count);
+  return changes.sort(
+    (a, b) => Date.parse(b.point.time) - Date.parse(a.point.time),
+  );
 }
