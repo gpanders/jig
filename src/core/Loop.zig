@@ -6587,7 +6587,11 @@ fn workBatch(agent: *Node, ref: Borrowed(*Session).Ref) void {
 fn workStart(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata, spawned: bool) void {
     const registry = core.currentRegistry();
     if (spawned) registry.agentSpawn(run, agent.abort, notify);
-    if (!agent.abort.isSet()) registry.runStart(run, agent.abort, notify);
+    if (!agent.abort.isSet()) {
+        const hooks = trace.begin("agent.run_start");
+        defer hooks.end();
+        registry.runStart(run, agent.abort, notify);
+    }
     core.events.putUncancelable(core.io, .{ .started = agent }) catch unreachable;
 }
 
@@ -6624,7 +6628,11 @@ fn workBeforeEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Con
 }
 
 fn workEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata) void {
-    core.currentRegistry().runEnd(run, notify);
+    {
+        const hooks = trace.begin("agent.run_end");
+        defer hooks.end();
+        core.currentRegistry().runEnd(run, notify);
+    }
     core.events.putUncancelable(core.io, .{ .done = agent }) catch unreachable;
 }
 

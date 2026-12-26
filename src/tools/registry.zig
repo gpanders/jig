@@ -7,6 +7,7 @@ const builtin_mod = @import("builtin");
 
 const Latch = @import("../base/Latch.zig");
 const Locked = @import("../base/locked.zig").Locked;
+const trace = @import("../base/trace.zig");
 const system_prompt = @import("../prompt/prompt.zig");
 const provider = @import("../providers/provider.zig");
 const tools = @import("tools.zig");
@@ -417,6 +418,8 @@ pub const Registry = struct {
             if (made.abort) |abort| {
                 if (abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
             }
+            const span = beginHook("tool_call", hook);
+            defer span.end();
             const reason = allow(hook.ctx, arena, made) catch |err| {
                 if (err == error.Interrupted) {
                     return tools.plainResult(arena, "not run: aborted by user", true);
@@ -707,6 +710,8 @@ pub const Registry = struct {
         var current = result;
         for (self.hooks) |hook| {
             const edit = hook.tool_result orelse continue;
+            const span = beginHook("tool_result", hook);
+            defer span.end();
             var changed = current;
             if (edit(hook.ctx, arena, made, &changed)) {
                 current = changed;
@@ -777,6 +782,8 @@ pub const Registry = struct {
         var current = initial;
         for (self.hooks) |hook| {
             const change = @field(hook, field) orelse continue;
+            const span = beginHook(field, hook);
+            defer span.end();
             var changed = current;
             var diagnostics: Diagnostics = .{};
             if (change(hook.ctx, arena, &changed, &diagnostics)) {
@@ -796,6 +803,8 @@ pub const Registry = struct {
     ) void {
         for (self.hooks) |hook| {
             const callback = @field(hook, field) orelse continue;
+            const span = beginHook(field, hook);
+            defer span.end();
             var diagnostics: Diagnostics = .{};
             @call(.auto, callback, .{hook.ctx} ++ args ++ .{&diagnostics}) catch |err| {
                 failed(notify, hook, field, err, &diagnostics);
@@ -885,6 +894,8 @@ pub const Registry = struct {
     ) Allocator.Error!void {
         for (self.hooks) |hook| {
             const before_end = hook.before_run_end orelse continue;
+            const span = beginHook("before_run_end", hook);
+            defer span.end();
             var diagnostics: Diagnostics = .{};
             const prompt = before_end(hook.ctx, arena, about, abort, &diagnostics) catch |err| {
                 failed(notify, hook, "before_run_end", err, &diagnostics);
@@ -1083,6 +1094,10 @@ pub const Registry = struct {
         const nl = std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len;
         const line = std.mem.trimEnd(u8, trimmed[0..nl], " \t\r");
         return line[0..@min(line.len, 80)];
+    }
+
+    fn beginHook(comptime event: []const u8, hook: Hook) trace.Span {
+        return trace.beginWith("hook." ++ event, hook.name);
     }
 
     fn failed(

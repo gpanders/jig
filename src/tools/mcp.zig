@@ -12,6 +12,7 @@ const Locked = @import("../base/locked.zig").Locked;
 const owned = @import("../base/owned.zig");
 const Pending = @import("../base/pending.zig").Pending;
 const Signals = @import("../base/Signals.zig");
+const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
 const http_client = @import("../net/http.zig");
 const oauth = @import("../net/oauth.zig");
@@ -1907,6 +1908,8 @@ const Connection = struct {
         challenge_arena: Allocator,
         challenge_out: *?oauth.Challenge,
     ) !registry.Dynamic.RefreshResult {
+        const span = trace.beginWith("mcp.handshake", self.name);
+        defer span.end();
         const arena = self.arena_state.allocator();
         var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer scratch_state.deinit();

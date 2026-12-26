@@ -2021,6 +2021,8 @@ fn syncHistoryIndexFromFile(
     file: Io.File,
     index: *HistoryIndex,
 ) !void {
+    const span = trace.begin("history.index");
+    defer span.end();
     const stat = try file.stat(io);
     const file_size = stat.size;
     if (index.source_kind != .open or index.inode != stat.inode or file_size < index.synced_bytes) {

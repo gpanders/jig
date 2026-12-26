@@ -935,6 +935,8 @@ pub fn snapshotHistoryQuery(
     arena: std.mem.Allocator,
     query: Journal.HistoryQuery,
 ) !Journal.HistoryPage {
+    const span = trace.begin("history.query");
+    defer span.end();
     var loaded = true;
     {
         const history_guard = self.history_lock.lock(self.core.io);
@@ -1113,6 +1115,8 @@ fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
 /// The prompt of a request about `run`. When `run_hooks` is true, applies
 /// `turn_start` hooks. In `arena`.
 fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Context.Metadata, run_hooks: bool) !Prompt {
+    const span = trace.begin("agent.build_prompt");
+    defer span.end();
     const core = self.core;
     const own = self.agentDefinition().prompt;
     const base = if (own.len > 0) own else core.base_prompt;
@@ -1137,10 +1141,11 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
     else
         &.{};
     const reg = core.currentRegistry();
-    const shown = if (run_hooks)
-        reg.turnStart(arena, initial, self.notifier())
-    else
-        initial;
+    const shown = if (run_hooks) blk: {
+        const hooks = trace.begin("agent.turn_start");
+        defer hooks.end();
+        break :blk reg.turnStart(arena, initial, self.notifier());
+    } else initial;
     var removed: std.ArrayList([]const u8) = .empty;
     for (initial_names) |name| {
         if (!shown.tools.contains(name)) try removed.append(arena, name);
@@ -1270,6 +1275,8 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
         .record_summary => self.keepSummary(ctx),
         .wait_tools => {
             // Wait for still-connecting MCP servers to list their tools.
+            const span = trace.begin("agent.wait_tools");
+            defer span.end();
             core.currentRegistry().settle(&self.abort, tools_wait);
             return .tools_ready;
         },
@@ -1377,8 +1384,6 @@ fn prepare(self: *Session, ctx: *RunContext) !void {
     ctx.request_usage = null;
     ctx.prompt = .{};
     _ = ctx.prompt_arena.reset(.{ .retain_with_limit = 64 * 1024 });
-    const hooks = trace.begin("agent.turn_start");
-    defer hooks.end();
     const run = self.metadataWith(.{ .entry = now.entry, .name = now.name, .level = now.selection.level });
     ctx.prompt = try self.buildPrompt(ctx.prompt_arena.allocator(), run, true);
 }
@@ -2366,6 +2371,8 @@ fn checkCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call
         .abort = ctx.call.abort,
     };
     const notice_sink: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
+    const hooks = trace.begin("agent.tool_call");
+    defer hooks.end();
     if (self.core.currentRegistry().checkCall(notice_sink, arena, made)) |blocked| return .{ .done = blocked };
     return .allowed;
 }
@@ -2514,6 +2521,8 @@ fn changeResult(
         .abort = ctx.call.abort,
     };
     const notice_sink: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
+    const hooks = trace.begin("agent.tool_result");
+    defer hooks.end();
     return .{ .done = self.core.currentRegistry().changeResult(notice_sink, arena, made, result) };
 }
 

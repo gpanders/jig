@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Summarizes an Instruments recording of jig.
 
-  profile.py spans TRACE              each signpost span: count, total, p50, p95, max
+  profile.py spans TRACE              each signpost span and its text: count, total, p50, p95, max
   profile.py frames TRACE [MS]        the TUI frames over MS (default 8), and the spans in the worst five
   profile.py samples TRACE [N]        the N functions with the most samples
   profile.py callers TRACE NAME...    who calls each function whose name holds NAME
@@ -48,7 +48,9 @@ def signposts(trace):
         at, process = int(cells["time"].text), cells["process"].attrib.get("fmt")
         ident = (process, cells["identifier"].text)
         if kind == "Begin":
-            begun[ident] = (name, at)
+            message = cells.get("message")
+            text = message.attrib.get("fmt") if message is not None and message.tag != "sentinel" else None
+            begun[ident] = (f"{name} {text}" if text else name, at)
         elif kind == "End" and ident in begun:
             name, start = begun.pop(ident)
             done.append((name, start, at, process))
@@ -63,14 +65,15 @@ def spans(trace):
     took_by_name = collections.defaultdict(list)
     for name, start, end, _ in done:
         took_by_name[name].append(end - start)
-    print(f"{'span':24} {'count':>7} {'total ms':>10} {'p50 ms':>9} {'p95 ms':>9} {'max ms':>9}")
+    width = max([24, *map(len, took_by_name), *map(len, marks)])
+    print(f"{'span':{width}} {'count':>7} {'total ms':>10} {'p50 ms':>9} {'p95 ms':>9} {'max ms':>9}")
     for name, took in sorted(took_by_name.items(), key=lambda kv: -sum(kv[1])):
         took.sort()
         ms = lambda ns: f"{ns / 1e6:9.3f}"
-        print(f"{name:24} {len(took):7d} {sum(took) / 1e6:10.3f} {ms(took[len(took) // 2])} {ms(took[int(len(took) * 0.95)])} {ms(took[-1])}")
+        print(f"{name:{width}} {len(took):7d} {sum(took) / 1e6:10.3f} {ms(took[len(took) // 2])} {ms(took[int(len(took) * 0.95)])} {ms(took[-1])}")
     for name, values in sorted(marks.items()):
         shown = ", ".join(v for v in values[:5] if v)
-        print(f"{name:24} {len(values):7d} marks {shown}")
+        print(f"{name:{width}} {len(values):7d} marks {shown}")
 
 
 def slow_frames(done, budget_ns, worst=5):

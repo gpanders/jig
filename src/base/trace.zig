@@ -31,6 +31,10 @@ pub const init = Impl.init;
 /// Begins a span named `name`. End it with `Span.end`.
 pub const begin = Impl.begin;
 
+/// Begins a span named `name` with text, such as a callback's file and line.
+/// End it with `Span.end`.
+pub const beginWith = Impl.beginWith;
+
 /// Marks one moment named `name`.
 pub const mark = Impl.mark;
 
@@ -47,6 +51,10 @@ const Off = struct {
     inline fn init() void {}
 
     inline fn begin(comptime _: [:0]const u8) Off.Span {
+        return .{};
+    }
+
+    inline fn beginWith(comptime _: [:0]const u8, _: []const u8) Off.Span {
         return .{};
     }
 
@@ -109,13 +117,29 @@ const Signposts = struct {
     }
 
     fn begin(comptime name: [:0]const u8) Signposts.Span {
+        return start(name, "", &no_arguments);
+    }
+
+    fn beginWith(comptime name: [:0]const u8, text: []const u8) Signposts.Span {
+        return start(name, "%{public}.*s", &textArguments(text));
+    }
+
+    fn start(name: [:0]const u8, comptime format: [:0]const u8, arguments: []const u8) Signposts.Span {
         std.debug.assert(initialized);
         if (!c.os_signpost_enabled(log)) {
             return .{ .name = name, .id = .none };
         }
         const id = os_signpost_id_generate(log);
-        emit(.begin, id, name, "", &no_arguments);
+        emit(.begin, id, name, format, arguments);
         return .{ .name = name, .id = id };
+    }
+
+    /// The arguments of `%{public}.*s` as clang lays them out: a summary byte,
+    /// two arguments, a length of 4 bytes, then a public string's address.
+    fn textArguments(text: []const u8) [18]u8 {
+        const len: c_int = std.math.lossyCast(c_int, text.len);
+        return [_]u8{ 2, 2, 0x10, @sizeOf(c_int) } ++ std.mem.toBytes(len) ++
+            [_]u8{ 0x22, @sizeOf(usize) } ++ std.mem.toBytes(@intFromPtr(text.ptr));
     }
 
     fn mark(comptime name: [:0]const u8) void {
@@ -161,5 +185,7 @@ test "signposts can be emitted" {
     const span = Signposts.begin("trace.test");
     Signposts.mark("trace.mark");
     Signposts.count("trace.count", 42);
+    const described = Signposts.beginWith("trace.text", "init.lua:1");
+    described.end();
     span.end();
 }
