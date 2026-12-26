@@ -20,6 +20,9 @@ pub const Transformed = struct {
 /// `strict: true` tools in a single request at 24.
 pub const anthropic_max_optional_params: usize = 24;
 
+/// Anthropic rejects a request with more `strict: true` tools than this.
+pub const anthropic_max_strict_tools: usize = 20;
+
 const max_depth: usize = 32;
 
 const unsupported_keywords = [_][]const u8{
@@ -64,10 +67,10 @@ pub fn transform(arena: Allocator, raw_schema_json: []const u8, mode: Mode) Allo
     };
 }
 
-/// Selects strict schemas for Anthropic within `anthropic_max_optional_params`,
-/// prioritizing tools with the fewest optional parameters (ties broken by input
-/// order). Returned entries are parallel to `schemas`. A null entry keeps the
-/// tool non-strict.
+/// Selects strict schemas for Anthropic within `anthropic_max_optional_params`
+/// and `anthropic_max_strict_tools`, prioritizing tools with the fewest
+/// optional parameters (ties broken by input order). Returned entries are
+/// parallel to `schemas`. A null entry keeps the tool non-strict.
 pub fn selectAnthropic(
     arena: Allocator,
     schemas: []const []const u8,
@@ -95,10 +98,13 @@ pub fn selectAnthropic(
         }
     }.lessThan);
     var used: usize = 0;
+    var strict_count: usize = 0;
     for (candidates.items) |cand| {
+        if (strict_count == anthropic_max_strict_tools) break;
         if (used + cand.optional_params > anthropic_max_optional_params) continue;
         used += cand.optional_params;
         chosen[cand.index] = cand.json;
+        strict_count += 1;
     }
     return chosen;
 }
@@ -531,6 +537,25 @@ test "selectAnthropic caps total optional parameters across strict tools at 24" 
     try testing.expect(selected[1] != null);
     try testing.expect(selected[2] != null);
     try testing.expect(selected[3] != null);
+}
+
+test "selectAnthropic makes at most 20 tools strict, those with the fewest optional parameters" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const optional =
+        \\{"type":"object","properties":{"path":{"type":"string"}}}
+    ;
+    const required =
+        \\{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}
+    ;
+    var schemas: [25][]const u8 = @splat(required);
+    schemas[0] = optional;
+    const selected = try selectAnthropic(arena, &schemas);
+    try testing.expect(selected[0] == null);
+    for (selected[1..21]) |schema| try testing.expect(schema != null);
+    for (selected[21..]) |schema| try testing.expect(schema == null);
 }
 
 test "stripNulls removes synthesized nulls while keeping explicitly nullable fields" {
