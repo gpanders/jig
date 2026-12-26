@@ -67,6 +67,7 @@ The settings (the gear icon) choose the theme, the fonts, the column width, the 
 - The copy buttons in the card copy the input or the output as plain text. Markdown copies as its source.
 - Hover over the text of a tool call to see the tool's full name.
 - Inline `display` items render `text/html` and `image/svg+xml` in sandboxed iframes (`sandbox="allow-scripts"` without `allow-same-origin`) with synced theme variables, auto-sizing height (`Expand` / `Fit`), and `Open` in a sandboxed browser tab. Tool call and result boxes continue highlighting HTML as source code.
+- Fenced `mermaid` blocks in Markdown and `text/vnd.mermaid` bundles render as diagrams. The web UI supports the same diagram types as the [TUI](tui.md) and shows other types as code. A diagram that is wider than its pane scrolls sideways.
 - Each browser tab is a separate UI client, so several tabs can be open at once on the same or different sessions.
 - When the core restarts, each browser tab reconnects and attaches to the new core. A page that lost its connection also reconnects when it becomes visible or the network returns.
 - `Reload` in Settings or `Restart` in the command palette reloads configuration and extensions in place when the binary is unchanged, or restarts the active core and `jig web` at the next safe point (use `Cancel restart` or `Force restart` while pending; see [Sessions and restarts](getting-started.md#sessions-and-restarts)).

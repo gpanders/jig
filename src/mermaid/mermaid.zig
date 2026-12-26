@@ -15,6 +15,7 @@ pub const drawing = @import("drawing.zig");
 pub const Drawing = drawing.Drawing;
 pub const Measure = drawing.Measure;
 pub const scene = @import("scene.zig");
+pub const svg = @import("svg.zig");
 
 pub const Diagram = union(enum) {
     graph: graph.Graph,
@@ -83,7 +84,8 @@ test "fuzz: any text parses, lays out, and draws" {
             for ([_]u16{ 20, 80 }) |cols| {
                 const drawn = try diagram.layout(arena.allocator(), cols, &measureBytes);
                 try drawn.check();
-                _ = try scene.build(arena.allocator(), &drawn, .{ .width = 8, .height = 18 });
+                var out: std.Io.Writer.Discarding = .init(&.{});
+                try svg.write(arena.allocator(), &out.writer, &drawn, .{ .width = 8, .height = 18 });
             }
         }
     };

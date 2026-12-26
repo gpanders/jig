@@ -66,7 +66,8 @@
   .user {
     align-self: flex-end;
     max-width: 80%;
-    background: var(--soft);
+    --section-bg: var(--soft);
+    background: var(--section-bg);
     padding: 8px 13px;
     border-radius: 14px;
     overflow-wrap: anywhere;
@@ -82,6 +83,7 @@
     overflow-wrap: anywhere;
     --md-block-gap: .45em;
   }
+  .user-text :global(jig-diagram) { width: 100vw; max-width: 100%; }
   .prompt-image {
     max-width: 100%;
     max-height: 40vh;

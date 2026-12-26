@@ -10,6 +10,8 @@ interface MarkdownToken {
   /** The first line of a block and the line after its last. */
   map?: [number, number] | null;
   content: string;
+  /** The text after the opening marker of a fenced code block. */
+  info: string;
   attrGet(name: string): string | null;
   attrSet(name: string, value: string): void;
 }

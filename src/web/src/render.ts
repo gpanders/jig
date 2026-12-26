@@ -1,4 +1,5 @@
 import type { Block, File, FileHighlight } from "$protocol";
+import "./diagram.ts";
 
 const LANGUAGE_ALIASES: Record<string, string> = {
   sh: "bash", shell: "bash", zsh: "bash", bash: "bash",
@@ -358,6 +359,9 @@ export function bundleView(bundle: Record<string, unknown>, interactive = false,
   if (!file && typeof bundle["text/markdown"] === "string") {
     return { markdown: bundle["text/markdown"] };
   }
+  if (!file && typeof bundle["text/vnd.mermaid"] === "string") {
+    return { html: `<jig-diagram><pre class="block code">${escapeHtml(bundle["text/vnd.mermaid"])}</pre></jig-diagram>` };
+  }
   for (const [mime, value] of Object.entries(bundle)) {
     if (mime === "text/plain" || typeof value !== "string") continue;
     const lang = languageAlias(mime) ?? resolveLanguage(mime);
@@ -485,6 +489,12 @@ function createMarkdown(breaks: boolean): MarkdownIt {
     tokens[index].attrSet("target", "_blank");
     tokens[index].attrSet("rel", "noopener noreferrer");
     return self.renderToken(tokens, index, options);
+  };
+  const fence = md.renderer.rules.fence;
+  md.renderer.rules.fence = (tokens, index, options, env, self) => {
+    const html = fence(tokens, index, options, env, self);
+    const mermaid = tokens[index].info.trim().toLowerCase() === "mermaid";
+    return mermaid ? `<jig-diagram>${html}</jig-diagram>` : html;
   };
   return md;
 }

@@ -813,6 +813,7 @@ test {
     _ = @import("mermaid/sequence.zig");
     _ = @import("mermaid/sequence_layout.zig");
     _ = @import("mermaid/state.zig");
+    _ = @import("mermaid/svg.zig");
     _ = @import("tui/mermaid/canvas.zig");
     _ = @import("tui/mermaid/line_art.zig");
     _ = @import("tui/view/diagram.zig");

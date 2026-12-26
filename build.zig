@@ -383,35 +383,41 @@ pub fn build(b: *std.Build) void {
     const wasm_step = b.step("wasm", "Build the WebAssembly modules of the review site");
     const modules = b.addUpdateSourceFiles();
     wasm_step.dependOn(&modules.step);
-    const WasmModule = enum { agent, journal, outbox, tree };
     for ([_]WasmModule{ .agent, .journal, .outbox, .tree }) |module| {
-        const wasm_target = b.resolveTargetQuery(.{
-            .cpu_arch = .wasm32,
-            .os_tag = if (module == .journal) .wasi else .freestanding,
-        });
-        const wasm_options = b.addOptions();
-        wasm_options.addOption(WasmModule, "module", module);
-        const root = b.createModule(.{
-            .root_source_file = b.path("src/wasm.zig"),
-            .target = wasm_target,
-            .optimize = .ReleaseSafe,
-            .strip = true,
-        });
-        root.addImport("wasm_options", wasm_options.createModule());
-        root.addImport("build_options", build_options_mod);
-        if (module == .journal) root.addImport("marionette", b.dependency("marionette", .{
-            .target = wasm_target,
-            .optimize = .ReleaseSafe,
-        }).module("marionette"));
-        const wasm = b.addExecutable(.{ .name = @tagName(module), .root_module = root });
-        wasm.entry = .disabled;
-        wasm.rdynamic = true;
+        const wasm = addWasm(b, module);
+        wasm.root_module.addImport("build_options", build_options_mod);
         modules.addCopyFileToSource(wasm.getEmittedBin(), b.fmt("site/generated/{t}.wasm", .{module}));
         const name = b.fmt("review/{t}.wasm", .{module});
         wasm_step.dependOn(&b.addInstallFileWithDir(wasm.getEmittedBin(), .prefix, name).step);
     }
     const review_tests = b.addTest(.{ .root_module = review_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(review_tests).step);
+}
+
+const WasmModule = enum { agent, journal, mermaid, outbox, tree };
+
+fn addWasm(b: *std.Build, module: WasmModule) *std.Build.Step.Compile {
+    const target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = if (module == .journal) .wasi else .freestanding,
+    });
+    const options = b.addOptions();
+    options.addOption(WasmModule, "module", module);
+    const root = b.createModule(.{
+        .root_source_file = b.path("src/wasm.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+        .strip = true,
+    });
+    root.addImport("wasm_options", options.createModule());
+    if (module == .journal) root.addImport("marionette", b.dependency("marionette", .{
+        .target = target,
+        .optimize = .ReleaseSafe,
+    }).module("marionette"));
+    const wasm = b.addExecutable(.{ .name = @tagName(module), .root_module = root });
+    wasm.entry = .disabled;
+    wasm.rdynamic = true;
+    return wasm;
 }
 
 fn configureTestRun(
@@ -476,13 +482,21 @@ fn addProtocol(b: *std.Build) ProtocolBuild {
 
 /// Builds the web UI with Vite and returns its manifest. Node.js must be on PATH.
 fn addWebUi(b: *std.Build, protocol: ProtocolBuild) std.Build.LazyPath {
+    const mermaid = addWasm(b, .mermaid).getEmittedBin();
+    const generated = b.addUpdateSourceFiles();
+    generated.addCopyFileToSource(mermaid, "src/web/generated/mermaid.wasm");
+    const sources = b.step("web-sources", "Generate the declarations and the WebAssembly module of the web UI");
+    sources.dependOn(protocol.step);
+    sources.dependOn(&generated.step);
+
     const run = b.addSystemCommand(&.{"node"});
-    run.step.dependOn(protocol.step);
+    run.step.dependOn(sources);
     run.addFileArg(b.path("src/web/build.mjs"));
     const out = run.addOutputDirectoryArg2("web-ui", .{});
     for ([_][]const u8{ "src/web/src", "src/web/public" }) |dir| addFileInputs(b, run, dir);
     run.addFileInput(protocol.protocol_ts);
     run.addFileInput(protocol.proxy_ts);
+    run.addFileInput(mermaid);
     for ([_][]const u8{
         "index.html",     "docs.html",        "package.json",  "pnpm-lock.yaml",
         "vite.config.js", "svelte.config.js", "tsconfig.json",

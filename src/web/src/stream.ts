@@ -18,7 +18,7 @@ const ATTACH: Requests["attach"] = {
   options: defaults,
   accept: [
     "text/x-diff", "text/html", "image/svg+xml", "application/vnd.jig.segments+json",
-    "application/vnd.jig.input+json",
+    "application/vnd.jig.input+json", "text/vnd.mermaid",
     "text/*",
     "application/json", "application/javascript", "application/x-javascript", "application/ecmascript",
     "application/x-sh", "application/x-shellscript", "application/x-lua", "application/x-python",

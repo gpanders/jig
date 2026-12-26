@@ -64,7 +64,8 @@
   .body {
     margin-top: 6px;
     padding: 10px 14px;
-    background: var(--soft);
+    --section-bg: var(--soft);
+    background: var(--section-bg);
     border: 1px solid var(--line);
     border-left: 3px solid var(--accent);
     border-radius: 8px;

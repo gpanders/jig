@@ -2826,6 +2826,29 @@ test("streamed words fade in and end as plain text", { skip }, async () => {
   await until(`window.faded > 1 && !document.querySelector(".reply span")`);
 });
 
+test("a mermaid block in a streamed reply draws as a diagram that fits its pane", { skip }, async () => {
+  await load();
+  await evaluate(`tapSend("ping")`);
+  await until(`paneText(0).includes("pong")`);
+  await evaluate(`(() => {
+    const [stream] = window.streams;
+    const agent = decodeURIComponent(location.hash.slice(1));
+    window.say = (method, params) => stream.onmessage({ data: JSON.stringify({ method, agent, params }) });
+    say("reply_started", { time: Date.now() });
+    say("text_delta", "\`\`\`mermaid\\nsequenceDiagram\\n  Alice->>Bob: hello\\n");
+    window.diagram = () => document.querySelector(".reply jig-diagram");
+    window.shown = () => [...diagram().shadowRoot.querySelectorAll("text")].map((text) => text.textContent);
+  })()`);
+  await until(`diagram() && shown().join() === "Alice,Bob,hello"`);
+  await evaluate(`say("text_delta", "  Bob-->>Alice: a longer reply\\n\`\`\`\\n\\ndone")`);
+  await until(`shown().join() === "Alice,Bob,hello,a longer reply"`);
+  const size = `(({ clientWidth, scrollWidth }) => ({ clientWidth, scrollWidth }))(diagram().shadowRoot.querySelector(".diagram"))`;
+  const { clientWidth, scrollWidth } = await evaluate(size);
+  assert.ok(scrollWidth <= clientWidth);
+  await evaluate(`say("text_delta", "\\n\\n\`\`\`mermaid\\npie\\n  \\"Dogs\\" : 10\\n\`\`\`\\n")`);
+  await until(`paneText(0).includes('"Dogs" : 10')`);
+});
+
 test("a selection in a streamed reply outlasts the fade", { skip }, async () => {
   await load();
   await evaluate(`tapSend("ping")`);

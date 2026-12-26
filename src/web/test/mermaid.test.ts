@@ -1,0 +1,50 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { runInThisContext } from "node:vm";
+
+runInThisContext(readFileSync(new URL("../public/vendor/markdown-it.min.js", import.meta.url), "utf8"));
+const { Mermaid } = await import("../src/mermaid.ts");
+const { bundleView, renderMarkdownBlocks } = await import("../src/render.ts");
+
+const wasm = readFileSync(new URL("../generated/mermaid.wasm", import.meta.url));
+const mermaid = new Mermaid(new WebAssembly.Module(wasm));
+const render = (source: string, cols = 80, measure = (text: string) => text.length) =>
+  mermaid.render(source, cols, { width: 8, height: 18 }, measure);
+
+test("each supported type of diagram renders as SVG", () => {
+  for (const source of [
+    "flowchart LR\n  A[Parse] -->|ok| B[Layout]",
+    "stateDiagram-v2\n  [*] --> Parse\n  Parse --> Layout: ok",
+    "sequenceDiagram\n  Parse->>Layout: ok",
+  ]) {
+    const svg = render(source);
+    assert.ok(svg?.startsWith("<svg") && svg.endsWith("</svg>"));
+    for (const text of ["Parse", "Layout", "ok"]) assert.match(svg, new RegExp(`>${text}<`));
+  }
+});
+
+test("an unsupported diagram has no SVG", () => {
+  assert.equal(render("pie title Pets\n  \"Dogs\" : 10"), null);
+  assert.equal(render(""), null);
+});
+
+test("the text of a diagram cannot add markup", () => {
+  const svg = render('flowchart LR\n  A["<img src=x onerror=alert(1)>"] --> B');
+  assert.doesNotMatch(svg!, /<img/);
+});
+
+test("boxes grow with the measured width of their text", () => {
+  const width = (svg: string | null) => Number(/width="([\d.]+)"/.exec(svg!)![1]);
+  const source = "flowchart LR\n  A[漢字漢字漢字] --> B";
+  assert.ok(width(render(source, 80, (text) => text.length * 2)) > width(render(source)));
+});
+
+test("a fenced mermaid block and a mermaid bundle contain their source", () => {
+  const source = "flowchart LR\n  A --> B";
+  const [block] = renderMarkdownBlocks(`\`\`\`mermaid\n${source}\n\`\`\``);
+  assert.match(block, /^<jig-diagram><pre>.*A --&gt; B\n<\/code><\/pre>\s*<\/jig-diagram>$/s);
+  assert.doesNotMatch(renderMarkdownBlocks("```js\nmermaid\n```")[0], /jig-diagram/);
+  const view = bundleView({ "text/vnd.mermaid": source, "text/plain": "a diagram" });
+  assert.deepEqual(view, { html: "<jig-diagram><pre class=\"block code\">flowchart LR\n  A --&gt; B</pre></jig-diagram>" });
+});
