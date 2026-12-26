@@ -1346,6 +1346,40 @@ test("surface pane reports viewport pixels and monospace cols/rows via surface_v
   await until(`paneText(0).includes("AFTER_CLOSE:0")`);
 });
 
+test("a transcript keeps its place when its pane changes width", { skip }, async () => {
+  await load();
+  const words = Array.from({ length: 60 }, (_, i) => `- Line ${i} ${"has words that wrap ".repeat(12)}`).join("\\n");
+  await evaluate(`send(0, "${words}")`);
+  await until(`paneAt(0).querySelectorAll("main li").length === 120`);
+  const first = `(() => {
+    const view = paneAt(0).querySelector("main").getBoundingClientRect();
+    const shown = [...paneAt(0).querySelectorAll("main li")].find((line) => line.getBoundingClientRect().bottom > view.top + 4);
+    return Number(shown.textContent.split(" ")[1]);
+  })()`;
+  await evaluate(`paneAt(0).querySelectorAll("main li")[100].scrollIntoView({ block: "start" })`);
+  await until(`${first} >= 39 && ${first} <= 41`);
+  await new Promise((done) => setTimeout(done, 100));
+  await evaluate(`document.querySelector('header button[aria-label="Split right"]').click()`);
+  await until(`document.querySelectorAll(".pane").length === 2`);
+  await until(`${first} >= 38 && ${first} <= 42`);
+  await evaluate(`press(1, "Close pane")`);
+  await until(`document.querySelectorAll(".pane").length === 1`);
+  await until(`${first} >= 38 && ${first} <= 42`);
+
+  await evaluate(`send(0, "$ seq 1 100")`);
+  const all = `[...paneAt(0).querySelectorAll("button")].find((button) => button.textContent.trim() === "Show all")`;
+  await until(`paneText(0).includes("done") && paneAt(0).querySelector(".tool .toggle")`);
+  await evaluate(`paneAt(0).querySelector(".tool .toggle").click()`);
+  await until(all);
+  await evaluate(`${all}.click()`);
+  await new Promise((done) => setTimeout(done, 100));
+  const line = await evaluate(first);
+  await evaluate(`document.querySelector('header button[aria-label="Split right"]').click()`);
+  await until(`document.querySelectorAll(".pane").length === 2`);
+  await new Promise((done) => setTimeout(done, 200));
+  assert.ok(Math.abs(await evaluate(first) - line) <= 1);
+});
+
 test("split dividers resize panes with mouse drag, persist across reload, and equalize on double-click", { skip }, async () => {
   await load();
   await until(`document.querySelector('header button[aria-label="Split right"]')`);

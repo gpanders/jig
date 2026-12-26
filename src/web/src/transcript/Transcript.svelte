@@ -16,6 +16,9 @@
   let edge = $state<HTMLElement>();
   let atEnd = $state(true);
   let lastTop = 0;
+  let lastWidth = 0;
+  /** The item at the top of an unpinned view. `share` is the part of its height above the view. */
+  let anchor: { item: Element; share: number } | null = null;
   let building = false;
 
   function measure() {
@@ -23,24 +26,48 @@
     if (atEnd) pane.unseen = false;
   }
 
-  // Scrolling up unpins the view, and reaching the end pins it again.
+  /** Unpins the view after it scrolls up. Pins it again at the end. */
   function scrolled() {
     const top = view.scrollTop;
+    if (top === lastTop || view.clientWidth !== lastWidth) return;
     measure();
     if (atEnd) pane.pinned = true;
     else if (top < lastTop) pane.pinned = false;
     lastTop = top;
+    anchor = pane.pinned ? null : topItem();
   }
 
-  // The list grows as output streams, and the view shrinks as the footer
-  // grows. Either way a pinned view keeps the end in sight.
-  function resized() {
-    if (pane.pinned) {
-      view.scrollTop = view.scrollHeight;
-      lastTop = view.scrollTop;
+  function topItem() {
+    const { top } = view.getBoundingClientRect();
+    const items = list.children;
+    let low = 0;
+    let high = items.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (items[middle].getBoundingClientRect().bottom > top) high = middle;
+      else low = middle + 1;
     }
+    const item = items[low];
+    if (!item) return null;
+    const rect = item.getBoundingClientRect();
+    return rect.height > 0 ? { item, share: (top - rect.top) / rect.height } : null;
+  }
+
+  /** Keeps the end in sight in a pinned view. Any other view keeps its place in the text. */
+  function resized() {
+    const width = view.clientWidth;
+    const wrapped = width !== lastWidth;
+    lastWidth = width;
+    if (wrapped && !pane.pinned && anchor?.item.isConnected) {
+      const rect = anchor.item.getBoundingClientRect();
+      view.scrollTop += rect.top + anchor.share * rect.height - view.getBoundingClientRect().top;
+    } else if (pane.pinned) {
+      view.scrollTop = view.scrollHeight;
+    }
+    lastTop = view.scrollTop;
     measure();
     if (atEnd) pane.pinned = true;
+    if (!wrapped) anchor = pane.pinned ? null : topItem();
   }
 
   // A transcript that starts again shows its end.
