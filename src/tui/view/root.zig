@@ -92,6 +92,7 @@ const Prompt = struct {
 
 const testing = std.testing;
 
+const prompt_mark = "\u{2501}";
 const scrollbar_thumb = "\u{2590}";
 const scrollbar_hover = "\u{2588}";
 /// How soon a press after another at the same place counts as a double or
@@ -283,6 +284,10 @@ pub const View = struct {
     row_cache: vxfw.ScrollView.RowCache,
     /// Each item's layout as of the last frame, to find items whose rows may differ.
     item_layouts: std.ArrayList(ItemLayout) = .empty,
+    /// The scrollbar's marks, one for each user prompt.
+    prompt_marks: std.ArrayList(vxfw.ScrollBars.Mark) = .empty,
+    /// The scroll position after the last draw.
+    drawn_place: Place = .{},
     /// The settings that the cached rows match.
     rows_match: RowsMatch = .{},
     /// The transcript generation that the cached rows match.
@@ -461,6 +466,7 @@ pub const View = struct {
         self.memo.deinit();
         self.checkRows();
         self.item_layouts.deinit(self.row_cache.gpa);
+        self.prompt_marks.deinit(self.row_cache.gpa);
         self.row_cache.deinit();
         self.layout_arena.deinit();
         self.arena.deinit();
@@ -769,6 +775,7 @@ pub const View = struct {
                 wide,
             );
         };
+        self.drawn_place = self.scrollPlace();
         const list = bars.children[0].surface;
         // New output does not move text that a selection or focus cursor holds.
         const at_bottom = self.atBottom(list, list_rows);
@@ -1372,10 +1379,18 @@ pub const View = struct {
         };
     }
 
-    /// Keeps the place that a scrollbar thumb drag or upward track click chose.
+    const Place = struct { top: u32 = 0, offset: i17 = 0 };
+
+    fn scrollPlace(self: *const View) Place {
+        const scroll = &self.bars.scroll_view.scroll;
+        return .{ .top = scroll.top, .offset = scroll.vertical_offset };
+    }
+
+    /// Keeps the place that a scrollbar thumb drag, mark click, or upward track click chose.
     /// The view follows new output again once it is back at the bottom.
     pub fn afterMouse(self: *View) void {
-        if (self.bars.is_dragging_vertical_thumb or self.bars.scroll_view.scroll.pending_lines < 0) {
+        const moved = !std.meta.eql(self.scrollPlace(), self.drawn_place);
+        if (moved or self.bars.is_dragging_vertical_thumb or self.bars.scroll_view.scroll.pending_lines < 0) {
             self.follow = false;
         }
     }
@@ -1607,7 +1622,7 @@ pub const View = struct {
     }
 
     /// Clears the rows of each item that changed since the last frame, or
-    /// whose layout changed.
+    /// whose layout changed. Updates the scrollbar's marks.
     fn invalidateRows(self: *View) !void {
         const transcript = self.builder.transcript;
         const seen = self.rows_generation;
@@ -1623,9 +1638,16 @@ pub const View = struct {
 
         const known = self.item_layouts.items.len;
         try self.item_layouts.resize(self.row_cache.gpa, count);
+        self.bars.marks = &.{};
+        self.prompt_marks.clearRetainingCapacity();
+        defer self.bars.marks = self.prompt_marks.items;
         const dividers = self.builder.dividers;
         var above_tool: ?bool = null;
         for (self.item_layouts.items, transcript.items.items, 0..) |*layout, *item, index| {
+            if (isUserPrompt(item)) try self.prompt_marks.append(self.row_cache.gpa, .{
+                .item = @intCast(index),
+                .cell = .{ .char = .{ .grapheme = prompt_mark, .width = 1 }, .style = self.theme.user_mark },
+            });
             const place = self.builder.placeOf(index);
             const is_tool = item.* == .tool;
             const new: ItemLayout = .{
@@ -2056,6 +2078,7 @@ pub const View = struct {
         self.dismissed = false;
         self.focus = null;
         self.seeking_prompt = false;
+        self.drawn_place = self.scrollPlace();
         self.bars.scroll_view.scroll.pending_lines = 0;
         self.follow = true;
         self.unseen_below = false;
@@ -2874,6 +2897,46 @@ test "a scrollbar at the right shows where the view is once the transcript is ta
     try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "  one");
     try testing.expectEqualStrings(thumb, draw_state.fixture.win.readCell(19, 0).?.char.grapheme);
     try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, track - 1).?.char.grapheme));
+}
+
+test "the scrollbar marks the user prompts outside the thumb" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 14, 20);
+    defer draw_state.deinit();
+    for (&[_][]const u8{ "one", "two", "three" }) |msg| {
+        draw_state.user(msg);
+        for (0..10) |_| draw_state.assistant("reply");
+        try draw_state.transcript.appendItem(.{ .user = .{
+            .prompt = .{ .text = try testing.allocator.dupe(u8, "note"), .time = 0 },
+            .from = try testing.allocator.dupe(u8, "agent-2"),
+        } });
+    }
+    try draw_state.redraw();
+    const bottom = markRows(&draw_state);
+    try testing.expectEqual(3, bottom.count());
+    try testing.expect(bottom.isSet(0));
+    const row: u16 = @intCast(bottom.findFirstSet() orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(themes.default.user_mark.fg, draw_state.fixture.style(19, row).fg);
+
+    draw_state.view.scrollUp(1000);
+    try draw_state.redraw();
+    const top = markRows(&draw_state);
+    try testing.expectEqual(2, top.count());
+    try testing.expect(!top.isSet(0));
+
+    draw_state.user("four");
+    try draw_state.redraw();
+    try testing.expectEqual(3, markRows(&draw_state).count());
+}
+
+/// The rows of the scrollbar's track that show a mark.
+fn markRows(draw_state: *Draw) std.bit_set.Static(64) {
+    var rows: std.bit_set.Static(64) = .empty;
+    for (0..draw_state.view.bars.last_frame_size.height) |row| {
+        const cell = draw_state.fixture.win.readCell(19, @intCast(row)) orelse continue;
+        if (std.mem.eql(u8, prompt_mark, cell.char.grapheme)) rows.set(row);
+    }
+    return rows;
 }
 
 fn thumbRows(draw_state: *Draw) usize {

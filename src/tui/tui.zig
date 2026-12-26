@@ -13864,6 +13864,47 @@ test "a drag of the scrollbar's thumb scrolls the transcript and stops it follow
     try testing.expectStringStartsWith(try screen.row(0, arena), "  reply 0");
 }
 
+test "a click on a scrollbar mark scrolls to its prompt and stops following" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const view = &tui.pane.view;
+    for (&[_][]const u8{ "one", "two", "three" }) |msg| {
+        try harness.apply(.{ .user_message = .{ .text = try dupe(msg), .time = 1 } });
+        try harness.apply(.{ .reply_started = .{ .time = 1 } });
+        try harness.apply(.{ .text_delta = try dupe("a\n\nb\n\nc\n\nd\n\ne\n\nf\n\ng\n\nh\n\ni\n\nj") });
+    }
+    var screen: Fixture = undefined;
+    try screen.init(16, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+    try testing.expect(view.follow);
+
+    var marks: [3]i16 = undefined;
+    var found: usize = 0;
+    for (0..view.bars.last_frame_size.height) |row| {
+        if (!std.mem.eql(u8, "\u{2501}", screen.win.readCell(39, @intCast(row)).?.char.grapheme)) continue;
+        try testing.expect(found < marks.len);
+        marks[found] = @intCast(row);
+        found += 1;
+    }
+    try testing.expectEqual(marks.len, found);
+
+    try click(tui, marks[1], 39);
+    try testing.expect(tui.dirty);
+    try tui.draw(screen.win);
+    const scroll = &view.bars.scroll_view.scroll;
+    const items = tui.pane.feed.transcript.items.items;
+    try testing.expect(!view.follow);
+    try testing.expectEqualStrings("two", items[scroll.top].user.prompt.text);
+    try testing.expectEqual(0, scroll.vertical_offset);
+
+    try click(tui, marks[0], 39);
+    try tui.draw(screen.win);
+    try testing.expectEqualStrings("one", items[scroll.top].user.prompt.text);
+}
+
 test "clicking the scrollbar track pages up from follow and pages down back to follow" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
