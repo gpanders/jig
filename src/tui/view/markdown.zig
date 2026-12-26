@@ -1175,21 +1175,28 @@ pub const Parse = struct {
         self.* = undefined;
     }
 
+    fn restart(self: *Parse) void {
+        _ = self.arena.reset(.retain_capacity);
+        self.stable_text = .empty;
+        self.stable = .empty;
+        self.number = next();
+    }
+
     /// The blocks of `text`. The blocks of its last part go to `frame`.
     pub fn blocks(self: *Parse, frame: Allocator, text: []const u8) Allocator.Error![]const Block {
         const kept = self.stable_text.items.len;
         if (kept > text.len or !std.mem.eql(u8, self.stable_text.items, text[0..kept])) {
-            // Another text: start again.
-            _ = self.arena.reset(.retain_capacity);
-            self.stable_text = .empty;
-            self.stable = .empty;
-            self.number = next();
+            self.restart();
         }
         self.known = self.stable.items.len;
         const arena = self.arena.allocator();
         const done = self.stable_text.items.len;
         const rest = text[done..];
         const parsed = try markdown.parse(frame, rest, .{ .sources = false });
+        if (parsed.has_definitions and done > 0) {
+            self.restart();
+            return self.blocks(frame, text);
+        }
         const cut = try stableCut(frame, rest, parsed);
         if (cut > 0) {
             std.debug.assert(cut < rest.len);
@@ -1208,7 +1215,7 @@ pub const Parse = struct {
 /// Offset in `rest` where finished blocks end. Blocks before this point cannot
 /// change as more bytes stream in.
 fn stableCut(frame: Allocator, rest: []const u8, parsed: markdown.Document) Allocator.Error!usize {
-    if (parsed.starts.len <= 1) return 0;
+    if (parsed.starts.len <= 1 or parsed.has_definitions) return 0;
     const complete = if (std.mem.findScalarLast(u8, rest, '\n')) |nl| nl + 1 else 0;
     if (complete == 0) return 0;
     if (complete == rest.len) return parsed.starts[parsed.starts.len - 1];

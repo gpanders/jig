@@ -1,5 +1,5 @@
 //! CommonMark + GFM (tables and strikethrough) parser for model output. Omits
-//! raw HTML, link reference definitions and images; unrecognized syntax stays
+//! raw HTML and images; unrecognized syntax stays
 //! as plain text so no content is dropped.
 
 const std = @import("std");
@@ -63,12 +63,16 @@ pub const Document = struct {
     starts: []const usize,
     /// Inner constructs appear before their enclosing constructs.
     nodes: []const Node,
+    /// The text defines a link target, which can change a block anywhere in it.
+    has_definitions: bool,
 };
 
 pub const Options = struct {
     /// Record source spans for shown text and constructs. When false, text has
     /// no pieces, break spans are empty, and `Document.nodes` is empty.
     sources: bool = true,
+    /// Turn text that starts with `http://`, `https://`, or `www.` into a link.
+    bare_links: bool = false,
 };
 
 /// Parses `text` into blocks. Returned slices point into `text` or `arena`,
@@ -77,7 +81,7 @@ pub fn parse(arena: Allocator, text: []const u8, options: Options) Allocator.Err
     const trace_span = trace.begin("markdown.parse");
     defer trace_span.end();
     std.debug.assert(text.len <= std.math.maxInt(u32) / 4);
-    var parser: Parser = .{ .arena = arena, .buffer = text, .sources = options.sources };
+    var parser: Parser = .{ .arena = arena, .buffer = text, .options = options };
     const expanded = indentHasTab(text);
     if (expanded) {
         const tabs = try expandTabs(arena, text, options.sources);
@@ -93,14 +97,25 @@ pub fn parse(arena: Allocator, text: []const u8, options: Options) Allocator.Err
         rest = rest[@min(end + 1, rest.len)..];
     }
     var starts: std.ArrayList(usize) = .empty;
-    const parsed = try parseBlocks(&parser, lines.items, &starts);
+    var parsed = try parseBlocks(&parser, lines.items, &starts);
+    const has_definitions = parser.definitions.count() > 0;
+    if (has_definitions) {
+        starts.clearRetainingCapacity();
+        parser.nodes.clearRetainingCapacity();
+        parsed = try parseBlocks(&parser, lines.items, &starts);
+    }
     std.debug.assert(parsed.blocks.len == starts.items.len);
     if (expanded) {
         mapLinesToOffsets(text, starts.items);
     } else {
         for (starts.items) |*at| at.* = parser.offset(lines.items[at.*].ptr);
     }
-    return .{ .blocks = parsed.blocks, .starts = starts.items, .nodes = parser.nodes.items };
+    return .{
+        .blocks = parsed.blocks,
+        .starts = starts.items,
+        .nodes = parser.nodes.items,
+        .has_definitions = has_definitions,
+    };
 }
 
 fn mapLinesToOffsets(text: []const u8, starts: []usize) void {
@@ -165,13 +180,14 @@ const Parser = struct {
     buffer: []const u8,
     /// Maps `buffer` bytes back to the input when `buffer` was tab-expanded.
     map: ?[]const Piece = null,
-    sources: bool,
+    options: Options,
     depth: u8 = 0,
+    definitions: std.StringHashMapUnmanaged(Target) = .empty,
     nodes: std.ArrayList(Node) = .empty,
     inline_tokens: std.ArrayList(Token) = .empty,
 
     fn builder(self: *const Parser) Builder {
-        return .{ .keep = self.sources };
+        return .{ .keep = self.options.sources };
     }
 
     fn offset(self: *const Parser, ptr: [*]const u8) usize {
@@ -206,7 +222,7 @@ const Parser = struct {
 
     /// Wraps a `buffer` slice with its source pieces.
     fn text(self: *Parser, bytes: []const u8) Allocator.Error!Text {
-        if (!self.sources or bytes.len == 0) return .{ .text = bytes, .pieces = &.{} };
+        if (!self.options.sources or bytes.len == 0) return .{ .text = bytes, .pieces = &.{} };
         if (self.map == null) {
             const start = self.startOf(bytes.ptr);
             const len: u32 = @intCast(bytes.len);
@@ -228,7 +244,7 @@ const Parser = struct {
     }
 
     fn addPieces(self: *Parser, out: *Builder, bytes: []const u8, at: u32) Allocator.Error!void {
-        if (!self.sources) return;
+        if (!self.options.sources) return;
         if (self.map) |map| {
             const start = self.offset(bytes.ptr);
             try out.addPieces(self.arena, map, start, start + bytes.len, at);
@@ -238,7 +254,7 @@ const Parser = struct {
     }
 
     fn node(self: *Parser, outer: Span, inner: Span) Allocator.Error!void {
-        if (!self.sources or inner.len() == 0) return;
+        if (!self.options.sources or inner.len() == 0) return;
         std.debug.assert(outer.start <= inner.start);
         std.debug.assert(inner.end <= outer.end);
         try self.nodes.append(self.arena, .{ .outer = outer, .inner = inner });
@@ -399,6 +415,7 @@ fn interruptsParagraph(line: []const u8) bool {
 fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(usize)) Allocator.Error!Parsed {
     const arena = p.arena;
     var blocks: std.ArrayList(Block) = .empty;
+    var definitions: ?Span = null;
     var extent: ?Span = null;
     var gap = false;
     var blank_before = false;
@@ -447,7 +464,7 @@ fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(us
             const unescaped = try unescape(arena, info);
             const info_text: Text = if (unescaped.ptr == info.ptr) try p.text(info) else .{
                 .text = unescaped,
-                .pieces = if (p.sources) try arena.dupe(
+                .pieces = if (p.options.sources) try arena.dupe(
                     Piece,
                     &.{.{ .at = 0, .len = @intCast(unescaped.len), .src = p.span(info) }},
                 ) else &.{},
@@ -545,10 +562,20 @@ fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(us
                 '|',
             ) != null and end + 1 < lines.len and isDelimiterRow(lines[end + 1])) break;
         }
-        const input = if (end == index + 1)
+        var input = if (end == index + 1)
             try p.text(std.mem.trimEnd(u8, std.mem.trimStart(u8, line, " "), " \t"))
         else
             try paragraphText(p, lines[index..end]);
+        const defined = try parseDefinitions(p, input.text);
+        if (defined > 0) {
+            definitions = join(definitions, .{ .start = input.startOf(0), .end = input.endOf(defined) });
+            if (defined == input.text.len) {
+                if (starts) |list| _ = list.pop();
+                index = end;
+                continue;
+            }
+            input = try input.slice(arena, defined, input.text.len);
+        }
         const content = try p.inlines(input);
         const inner: Span = .{ .start = input.startOf(0), .end = input.endOf(input.text.len) };
         if (level) |found| {
@@ -563,6 +590,11 @@ fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(us
             index = end;
         }
     }
+    if (definitions) |defined| if (extent) |shown| {
+        const outer: Span = .{ .start = @min(shown.start, defined.start), .end = @max(shown.end, defined.end) };
+        try p.node(outer, shown);
+        extent = outer;
+    };
     return .{ .blocks = blocks.items, .gap = gap, .extent = extent };
 }
 
@@ -594,6 +626,78 @@ fn paragraphText(p: *Parser, lines: []const []const u8) Allocator.Error!Text {
     }
     text.truncate(std.mem.trimEnd(u8, text.text.items, " \t").len);
     return text.finish();
+}
+
+/// Records the link definitions at the start of a paragraph and returns the
+/// length of their text. The first definition of a label is used.
+fn parseDefinitions(p: *Parser, text: []const u8) Allocator.Error!usize {
+    var at: usize = 0;
+    while (at < text.len and text[at] == '[') {
+        const close = labelEnd(text, at) orelse break;
+        if (close + 1 >= text.len or text[close + 1] != ':') break;
+        const target = try linkTarget(p.arena, text, skipSpace(text, close + 2)) orelse break;
+        const label = try normalizeLabel(p.arena, text[at + 1 .. close]);
+        const entry = try p.definitions.getOrPut(p.arena, label);
+        if (!entry.found_existing) entry.value_ptr.* = target.target;
+        at = target.end;
+    }
+    return at;
+}
+
+const LineTarget = struct { target: Target, end: usize };
+
+/// Parses the target of a definition. Only spaces may follow it on its line.
+fn linkTarget(arena: Allocator, text: []const u8, start: usize) Allocator.Error!?LineTarget {
+    const url = linkUrl(text, start) orelse return null;
+    if (url.end == start) return null;
+    var target: Target = .{ .url = try encodeUrl(arena, try unescape(arena, url.text)) };
+    if (linkTitle(text, url.end)) |title| {
+        if (lineRest(text, title.end)) |end| {
+            target.title = try unescape(arena, title.text);
+            return .{ .target = target, .end = end };
+        }
+    }
+    const end = lineRest(text, url.end) orelse return null;
+    return .{ .target = target, .end = end };
+}
+
+/// The start of the next line when only spaces are left on this one.
+fn lineRest(text: []const u8, from: usize) ?usize {
+    const at = std.mem.findNonePos(u8, text, from, " \t") orelse return text.len;
+    return if (text[at] == '\n') at + 1 else null;
+}
+
+/// The index of the `]` that ends the link label at `start`.
+fn labelEnd(text: []const u8, start: usize) ?usize {
+    std.debug.assert(text[start] == '[');
+    const length_max = 999;
+    var index = start + 1;
+    var blank = true;
+    while (index < text.len and index - start <= length_max + 1) : (index += 1) {
+        switch (text[index]) {
+            '[' => return null,
+            ']' => return if (blank) null else index,
+            '\\' => {
+                blank = false;
+                if (index + 1 < text.len and isPunctuation(text[index + 1])) index += 1;
+            },
+            else => |char| if (!isSpace(char)) {
+                blank = false;
+            },
+        }
+    }
+    return null;
+}
+
+/// `label` in lower case with each run of spaces as one space.
+fn normalizeLabel(arena: Allocator, label: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = try .initCapacity(arena, label.len);
+    var words = std.mem.tokenizeAny(u8, label, " \t\r\n");
+    while (words.next()) |word| {
+        if (out.items.len > 0) out.appendAssumeCapacity(' ');
+        for (word) |char| out.appendAssumeCapacity(std.ascii.toLower(char));
+    }
+    return out.items;
 }
 
 const ParsedList = struct { list: Block.List, end: usize, extent: Span };
@@ -838,6 +942,8 @@ const Token = union(enum) {
     replaced: struct { text: []const u8, range: Range },
     node: Inline,
     delimiter: Delimiter,
+    /// A URL without markup. It is text inside another link.
+    bare_link: struct { range: Range, url: []const u8 },
     /// A `[` that may start a link.
     bracket: struct { at: u32, active: bool },
 };
@@ -946,12 +1052,24 @@ const Inlines = struct {
         const arena = self.parser.arena;
         const text = self.input.text;
         if (text.len == 0) return &.{};
-        if (nextSpecial(text, 0) == text.len) {
+        var bare = try self.nextBareLink(0);
+        if (bare == null and nextSpecial(text, 0) == text.len) {
             return arena.dupe(Inline, &.{.{ .text = self.input }});
         }
         var plain_start: usize = 0;
         var index: usize = 0;
         while (index < text.len) {
+            while (bare) |link| {
+                if (link.range.start >= index) break;
+                bare = try self.nextBareLink(index);
+            }
+            if (bare) |link| if (link.range.start == index) {
+                try self.flush(plain_start, index);
+                try self.tokens.append(arena, .{ .bare_link = .{ .range = link.range, .url = link.url } });
+                index = link.range.end;
+                plain_start = index;
+                continue;
+            };
             const char = text[index];
             switch (char) {
                 '\\' => {
@@ -1088,10 +1206,41 @@ const Inlines = struct {
                 else => {},
             }
             index = nextSpecial(text, index + 1);
+            if (bare) |link| index = @min(index, @max(link.range.start, plain_start));
         }
         try self.flush(plain_start, text.len);
+        try self.linkBare();
         try self.processEmphasis(0);
         return self.toInlines(self.tokens.items);
+    }
+
+    const BareLink = struct { range: Range, url: []const u8 };
+
+    /// The first URL without markup that starts at or after `from`.
+    fn nextBareLink(self: *Inlines, from: usize) Allocator.Error!?BareLink {
+        if (!self.parser.options.bare_links) return null;
+        const text = self.input.text;
+        const found = findBareLink(text, from) orelse return null;
+        const shown = text[found.start..found.end];
+        const arena = self.parser.arena;
+        const url = if (std.ascii.startsWithIgnoreCase(shown, "www."))
+            try std.mem.concat(arena, u8, &.{ "http://", shown })
+        else
+            shown;
+        return .{ .range = found, .url = try encodeUrl(arena, url) };
+    }
+
+    /// Makes a link of each URL without markup.
+    fn linkBare(self: *Inlines) Allocator.Error!void {
+        const arena = self.parser.arena;
+        for (self.tokens.items) |*token| switch (token.*) {
+            .bare_link => |bare| {
+                const shown = try self.input.slice(arena, bare.range.start, bare.range.end);
+                const content = try arena.dupe(Inline, &.{.{ .text = shown }});
+                token.* = .{ .node = .{ .link = .{ .url = bare.url, .content = content } } };
+            },
+            else => {},
+        };
     }
 
     fn range(start: usize, end: usize) Range {
@@ -1121,7 +1270,7 @@ const Inlines = struct {
         inner_start: usize,
         inner_end: usize,
     ) Allocator.Error!void {
-        if (!self.parser.sources) return;
+        if (!self.parser.options.sources) return;
         const inner = self.input.text[inner_start..inner_end];
         const first = std.mem.findNone(u8, inner, " \t\n") orelse return;
         const last = std.mem.findLastNone(u8, inner, " \t\n").? + 1;
@@ -1147,25 +1296,59 @@ const Inlines = struct {
             return index + 1;
         };
         const bracket = tokens.items[open].bracket;
-        const destination = if (bracket.active) try linkDestination(arena, self.input.text, index + 1) else null;
+        const destination = if (!bracket.active)
+            null
+        else
+            try linkDestination(arena, self.input.text, index + 1) orelse try self.reference(bracket.at, index);
         const found = destination orelse {
             tokens.items[open] = .{ .text = range(bracket.at, bracket.at + 1) };
             try tokens.append(arena, .{ .text = range(index, index + 1) });
             return index + 1;
         };
+        for (tokens.items[open + 1 ..]) |*token| {
+            switch (token.*) {
+                .bare_link => |bare| token.* = .{ .text = bare.range },
+                else => {},
+            }
+        }
         try self.processEmphasis(open + 1);
         const content = try self.toInlines(tokens.items[open + 1 ..]);
         try self.node(bracket.at, found.end, bracket.at + 1, index);
         tokens.shrinkRetainingCapacity(open);
         try tokens.append(
             arena,
-            .{ .node = .{ .link = .{ .url = found.url, .title = found.title, .content = content } } },
+            .{ .node = .{ .link = .{
+                .url = found.target.url,
+                .title = found.target.title,
+                .content = content,
+            } } },
         );
         // A link holds no other link.
         for (tokens.items[0..open]) |*token| {
             if (token.* == .bracket) token.bracket.active = false;
         }
         return found.end;
+    }
+
+    /// The target of a reference link whose text is between the brackets at
+    /// `start` and `close`.
+    fn reference(self: *Inlines, start: usize, close: usize) Allocator.Error!?Destination {
+        const definitions = &self.parser.definitions;
+        if (definitions.count() == 0) return null;
+        const text = self.input.text;
+        var label = text[start + 1 .. close];
+        var end = close + 1;
+        if (end < text.len and text[end] == '[') {
+            if (labelEnd(text, end)) |label_end| {
+                label = text[end + 1 .. label_end];
+                end = label_end + 1;
+            } else if (std.mem.startsWith(u8, text[end..], "[]")) {
+                end += 2;
+            }
+        }
+        if (label.ptr == text[start + 1 ..].ptr and labelEnd(text, start) != close) return null;
+        const target = definitions.get(try normalizeLabel(self.parser.arena, label)) orelse return null;
+        return .{ .target = target, .end = end };
     }
 
     /// Pairs the delimiter runs from `bottom` on into emphasis, strong and
@@ -1275,7 +1458,7 @@ const Inlines = struct {
                     .replaced => |replaced| replaced.text.len,
                     .delimiter => |delimiter| delimiter.len,
                     .bracket => 1,
-                    .node => unreachable,
+                    .node, .bare_link => unreachable,
                 };
             }
             out[out_idx] = .{ .text = try self.joinText(tokens[start..i], len) };
@@ -1303,7 +1486,7 @@ const Inlines = struct {
             ),
             .delimiter => |delimiter| try out.appendFrom(arena, self.input, delimiter.at, delimiter.at + delimiter.len),
             .bracket => |bracket| try out.appendFrom(arena, self.input, bracket.at, bracket.at + 1),
-            .node => unreachable,
+            .node, .bare_link => unreachable,
         };
         return out.finish();
     }
@@ -1386,60 +1569,119 @@ fn entity(arena: Allocator, text: []const u8) Allocator.Error!?Entity {
     return .{ .text = value, .len = semicolon + 1 };
 }
 
-const Destination = struct { url: []const u8, title: []const u8, end: usize };
+/// Finds a URL without markup that starts at or after `from`, after a
+/// character that is not a letter or a digit.
+fn findBareLink(text: []const u8, from: usize) ?Range {
+    var at = from;
+    while (std.mem.findAnyPos(u8, text, at, "hHwW")) |start| {
+        at = start + 1;
+        if (start > 0 and (classBefore(text, start) == .other)) continue;
+        const prefix_len = for ([_][]const u8{ "https://", "http://", "www." }) |prefix| {
+            if (std.ascii.startsWithIgnoreCase(text[start..], prefix)) break prefix.len;
+        } else continue;
+        const end = bareLinkEnd(text, start + prefix_len);
+        if (end > start + prefix_len) return .{ .start = @intCast(start), .end = @intCast(end) };
+    }
+    return null;
+}
+
+/// The end of a URL without markup. The URL excludes a bracket that it does
+/// not open, and punctuation at its end.
+fn bareLinkEnd(text: []const u8, start: usize) usize {
+    if (classAt(text, start) != .other) return start;
+    var parens: u32 = 0;
+    var brackets: u32 = 0;
+    var end = start;
+    while (end < text.len) {
+        const char = text[end];
+        switch (char) {
+            '<', '>', '`', '"' => break,
+            '(' => parens += 1,
+            '[' => brackets += 1,
+            ')' => {
+                if (parens == 0) break;
+                parens -= 1;
+            },
+            ']' => {
+                if (brackets == 0) break;
+                brackets -= 1;
+            },
+            else => {
+                if (char < 0x20 or char == ' ' or char == 0x7f) break;
+                if (char >= 0x80 and classAt(text, end) != .other) break;
+            },
+        }
+        end += if (char < 0x80) 1 else std.unicode.utf8ByteSequenceLength(char) catch 1;
+    }
+    return start + std.mem.trimEnd(u8, text[start..@min(end, text.len)], "?!.,:;*_~'([|\\").len;
+}
+
+const Target = struct { url: []const u8, title: []const u8 = "" };
+const Destination = struct { target: Target, end: usize };
+/// Text as it is in the source, and the index after its markup.
+const Part = struct { text: []const u8, end: usize };
 
 fn linkDestination(arena: Allocator, text: []const u8, start: usize) Allocator.Error!?Destination {
     if (start >= text.len or text[start] != '(') return null;
-    var index = start + 1;
-    index = skipSpace(text, index);
-    var url: []const u8 = "";
-    if (index < text.len and text[index] == '<') {
-        var close = index + 1;
-        while (close < text.len and text[close] != '>') : (close += 1) {
-            if (text[close] == '\n' or text[close] == '<') return null;
-            if (text[close] == '\\') close += 1;
-        }
-        if (close >= text.len) return null;
-        url = text[index + 1 .. close];
-        index = close + 1;
-    } else {
-        const begin = index;
-        var depth: usize = 0;
-        while (index < text.len) : (index += 1) {
-            const char = text[index];
-            if (char == '\\' and index + 1 < text.len and isPunctuation(text[index + 1])) {
-                index += 1;
-            } else if (char == '(') {
-                depth += 1;
-            } else if (char == ')') {
-                if (depth == 0) break;
-                depth -= 1;
-            } else if (isSpace(char) or char < 0x20) break;
-        }
-        if (depth != 0) return null;
-        url = text[begin..index];
-    }
+    const url = linkUrl(text, skipSpace(text, start + 1)) orelse return null;
+    var end = skipSpace(text, url.end);
     var title: []const u8 = "";
-    const before_title = index;
-    index = skipSpace(text, index);
-    if (index < text.len and
-        index > before_title and (text[index] == '"' or text[index] == '\'' or text[index] == '('))
-    {
-        const close_char: u8 = if (text[index] == '(') ')' else text[index];
-        var end = index + 1;
-        while (end < text.len and text[end] != close_char) : (end += 1) {
-            if (text[end] == '\\') end += 1;
-        }
-        if (end >= text.len) return null;
-        title = text[index + 1 .. end];
-        index = skipSpace(text, end + 1);
+    if (linkTitle(text, url.end)) |found| {
+        title = found.text;
+        end = skipSpace(text, found.end);
     }
-    if (index >= text.len or text[index] != ')') return null;
+    if (end >= text.len or text[end] != ')') return null;
     return .{
-        .url = try encodeUrl(arena, try unescape(arena, url)),
-        .title = try unescape(arena, title),
-        .end = index + 1,
+        .target = .{
+            .url = try encodeUrl(arena, try unescape(arena, url.text)),
+            .title = try unescape(arena, title),
+        },
+        .end = end + 1,
     };
+}
+
+fn linkUrl(text: []const u8, start: usize) ?Part {
+    var index = start;
+    if (index < text.len and text[index] == '<') {
+        index += 1;
+        while (index < text.len and text[index] != '>') : (index += 1) {
+            if (text[index] == '\n' or text[index] == '<') return null;
+            if (text[index] == '\\') index += 1;
+        }
+        if (index >= text.len) return null;
+        return .{ .text = text[start + 1 .. index], .end = index + 1 };
+    }
+    var depth: usize = 0;
+    while (index < text.len) : (index += 1) {
+        const char = text[index];
+        if (char == '\\' and index + 1 < text.len and isPunctuation(text[index + 1])) {
+            index += 1;
+        } else if (char == '(') {
+            depth += 1;
+        } else if (char == ')') {
+            if (depth == 0) break;
+            depth -= 1;
+        } else if (isSpace(char) or char < 0x20) break;
+    }
+    if (depth != 0) return null;
+    return .{ .text = text[start..index], .end = index };
+}
+
+/// The title of a link after the spaces at `from`.
+fn linkTitle(text: []const u8, from: usize) ?Part {
+    const start = skipSpace(text, from);
+    if (start >= text.len or start == from) return null;
+    const close: u8 = switch (text[start]) {
+        '"', '\'' => |char| char,
+        '(' => ')',
+        else => return null,
+    };
+    var end = start + 1;
+    while (end < text.len and text[end] != close) : (end += 1) {
+        if (text[end] == '\\') end += 1;
+    }
+    if (end >= text.len) return null;
+    return .{ .text = text[start + 1 .. end], .end = end + 1 };
 }
 
 /// `url` with each byte that may not stand in a URL written as %XX, so that
@@ -1607,6 +1849,10 @@ fn htmlInlines(arena: Allocator, out: *std.ArrayList(u8), inlines: []const Inlin
         .strong => |inner| try wrap(arena, out, "strong", inner),
         .strike => |inner| try wrap(arena, out, "del", inner),
         .link => |link| {
+            if (!isSafe(link.url)) {
+                try htmlInlines(arena, out, link.content);
+                continue;
+            }
             try out.appendSlice(arena, "<a href=\"");
             try escape(arena, out, link.url);
             try out.append(arena, '"');
@@ -1622,6 +1868,15 @@ fn htmlInlines(arena: Allocator, out: *std.ArrayList(u8), inlines: []const Inlin
         .soft_break => try out.append(arena, '\n'),
         .hard_break => try out.appendSlice(arena, "<br />\n"),
     };
+}
+
+/// Whether a browser can open `url` without running a script from it or
+/// reading a local file.
+fn isSafe(url: []const u8) bool {
+    for ([_][]const u8{ "javascript:", "vbscript:", "file:", "data:" }) |scheme| {
+        if (std.ascii.startsWithIgnoreCase(url, scheme)) return false;
+    }
+    return true;
 }
 
 fn wrap(arena: Allocator, out: *std.ArrayList(u8), tag: []const u8, inner: []const Inline) Allocator.Error!void {
@@ -1711,6 +1966,49 @@ test "the parse matches CommonMark and GFM for each supported construct" {
     try testing.expectEqual(0, failed);
 }
 
+test "a URL without markup is a link up to the punctuation at its end" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]Case{
+        .{ "see https://a.com.", "<p>see <a href=\"https://a.com\">https://a.com</a>.</p>\n" },
+        .{
+            "http://localhost:80/a_b_c",
+            "<p><a href=\"http://localhost:80/a_b_c\">http://localhost:80/a_b_c</a></p>\n",
+        },
+        .{ "WWW.a.com, x", "<p><a href=\"http://WWW.a.com\">WWW.a.com</a>, x</p>\n" },
+        .{ "(https://a.com/b_(c))", "<p>(<a href=\"https://a.com/b_(c)\">https://a.com/b_(c)</a>)</p>\n" },
+        .{ "**https://a.com**", "<p><strong><a href=\"https://a.com\">https://a.com</a></strong></p>\n" },
+        .{ "[https://a.com](/b)", "<p><a href=\"/b\">https://a.com</a></p>\n" },
+        .{ "[see https://a.com]", "<p>[see <a href=\"https://a.com\">https://a.com</a>]</p>\n" },
+        .{ "<https://a.com>", "<p><a href=\"https://a.com\">https://a.com</a></p>\n" },
+        .{ "https://a.com/漢。字", "<p><a href=\"https://a.com/%E6%BC%A2\">https://a.com/漢</a>。字</p>\n" },
+        .{ "`https://a.com`", "<p><code>https://a.com</code></p>\n" },
+        .{ "xhttps://a.com https:// www. a.com", "<p>xhttps://a.com https:// www. a.com</p>\n" },
+    };
+    for (cases) |case| {
+        const document = try parse(arena, case[0], .{ .bare_links = true });
+        try testing.expectEqualStrings(case[1], try toHtml(arena, document.blocks));
+        try expectMapped(case[0], document);
+    }
+}
+
+test "a link that could run a script has no target in HTML" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "[a](javascript:alert(1))",        "[a](JavaScript:x)",     "[a](<vbscript:x>)",
+        "[a](&#106;avascript:x)",          "[a](data:text/html,x)", "[a](file:///etc/passwd)",
+        "[a]\n\n[a]: javascript:alert(1)",
+    }) |text| {
+        const html = try toHtml(arena, (try parse(arena, text, .{ .bare_links = true })).blocks);
+        try testing.expect(std.mem.find(u8, html, "script:") == null);
+        try testing.expect(std.mem.find(u8, html, "href=\"file:") == null);
+        try testing.expect(std.mem.find(u8, html, "href=\"data:") == null);
+    }
+}
+
 test "text without markup is one paragraph of the same words" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1752,8 +2050,8 @@ test "document starts record the input offset of each top-level block" {
 
 /// Why an example of the CommonMark spec does not pass.
 const Missing = enum {
-    /// `[text][label]` and `[label]: url`.
-    reference_link,
+    /// Labels match without regard to case only for ASCII letters.
+    label_case,
     /// HTML written inline or as a block shows as text.
     raw_html,
     /// Only common named entities are known; the full list has over 2000.
@@ -1769,25 +2067,22 @@ const Missing = enum {
 const missing_sections = [_]struct { []const u8, Missing }{
     .{ "HTML blocks", .raw_html },
     .{ "Raw HTML", .raw_html },
-    .{ "Link reference definitions", .reference_link },
     .{ "Images", .image },
 };
 
 /// Examples in the other sections that need one of those constructs.
 const missing_examples = [_]struct { why: Missing, examples: []const u32 }{
-    .{ .why = .reference_link, .examples = &.{
-        23,  33,  317, 527, 528, 529, 530, 531, 532, 533, 534, 535, 536, 537, 538, 539, 540, 541,
-        542, 543, 544, 545, 549, 550, 553, 554, 555, 556, 557, 558, 559, 560, 561, 562, 563, 564,
-        565, 566, 567, 568, 569, 570, 571,
+    .{ .why = .label_case, .examples = &.{
+        206, 540,
     } },
     .{ .why = .raw_html, .examples = &.{
-        21, 308, 309, 344, 475, 476, 477, 491, 494, 524, 642, 643,
+        21, 201, 308, 309, 344, 475, 476, 477, 491, 494, 524, 536, 642, 643,
     } },
     .{ .why = .entity, .examples = &.{
-        25, 31, 32, 34, 503,
+        25, 31, 32, 33, 34, 503,
     } },
     .{ .why = .image, .examples = &.{
-        517, 520,
+        517, 520, 531,
     } },
     .{ .why = .tab_after_marker, .examples = &.{
         6, 7,
@@ -1840,8 +2135,7 @@ test "the parse matches every example of the CommonMark spec that needs only wha
         } else if (matches) passed += 1;
     }
     try testing.expectEqual(0, wrong);
-    // Of 652 examples, 113 are in the missing sections and 65 are listed.
-    try testing.expectEqual(474, passed);
+    try testing.expectEqual(538, passed);
 }
 
 const Mapper = struct {
@@ -1999,6 +2293,7 @@ test "any text parses to blocks and constructs within the text" {
         "# Title\n\nSome *em* and **strong** `code` [link](http://a \"t\") ~~gone~~\n",
         "- one\n  - two\n\t- three\n1. first\n2) second\n> quote\n> > nested\n",
         "```zig\nconst a = 1;\n```\n\n| a | b |\n|:--|--:|\n| 1 | 2 |\n",
+        "[a] [b][a] [www.a.com][]\n\n[a]: <u>\n 't'\n[www.a.com]: b\n> see https://a.com/(b).\n",
     });
 }
 
@@ -2059,6 +2354,9 @@ fn parseAnyText(text: []const u8) anyerror!void {
         try testing.expect(node.outer.end <= text.len);
     }
     try checkBlockSpans(document.blocks, text.len);
+
+    const linked = try parse(arena_state.allocator(), text, .{ .bare_links = true });
+    try checkBlockSpans(linked.blocks, text.len);
 
     const plain = try parse(arena_state.allocator(), text, .{ .sources = false });
     try testing.expectEqualSlices(usize, document.starts, plain.starts);

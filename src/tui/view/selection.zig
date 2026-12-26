@@ -864,7 +864,7 @@ const unreachable_ends = [_]struct { why: enum { rule, nothing_shown, tab_after_
     },
     .{
         .why = .nothing_shown,
-        .examples = &.{ 40, 79, 126, 129, 130, 138, 237, 239, 240, 280, 284, 334, 484, 487, 581 },
+        .examples = &.{ 40, 79, 126, 129, 130, 138, 207, 218, 237, 239, 240, 280, 284, 334, 484, 487, 581 },
     },
     .{ .why = .tab_after_marker, .examples = &.{6} },
 };
