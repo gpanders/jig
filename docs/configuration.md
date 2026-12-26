@@ -509,6 +509,25 @@ Both limits apply from the time the agent becomes busy until it is quiescent. Th
 
 A field that `ctx.spawn` sets replaces that field of the definition. Agents below an agent do not inherit its limits. Limits on `default` also apply to the root agent.
 
+#### Ephemeral and hidden agents
+
+`ctx.spawn` has two options for agents that do background work:
+
+```lua
+local child = assert(ctx.spawn({ title = "Triage", prompt = text, ephemeral = true, hidden = true }))
+local ended = assert(ctx.wait(child.number))
+```
+
+Jig removes an `ephemeral` agent, and the agents below it, when all of these are true:
+
+- They are quiescent and their `agent_quiescent` hooks have ended.
+- The callback that called `ctx.spawn` has ended. Until then, `ctx.wait` returns the result.
+- No UI shows them.
+
+Jig does not save their conversations, so they do not resume with the session. Their usage counts toward the nearest agent above them that is not ephemeral. Their numbers are not used again. A restart waits for their work to end. A forced restart ends it.
+
+A `hidden` agent, and the agents below it, run as usual but do not appear in the lists of agents in the TUI and the web UI. Hidden agents that are not ephemeral stay hidden when the session resumes.
+
 #### Tree limits
 
 | Field in `jig.limits` | Default | Description |

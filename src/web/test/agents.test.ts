@@ -21,6 +21,7 @@ function makeAgent(num: number, parent = "s1"): Agent {
     cwd: "/work",
     model: "test/m",
     level: null,
+    hidden: false,
   };
 }
 
@@ -37,6 +38,21 @@ test("separates active children from quiescent finished children", () => {
   const { active, finished } = partitionAgents(agents, "s1", null, new Set(), runsOf({ "s1/2": running }));
   assert.deepEqual(active.map((r) => r.agent.id), ["s1/2"]);
   assert.deepEqual(finished.map((r) => r.agent.id), ["s1/3", "s1/1"]);
+});
+
+test("leaves out hidden agents unless one is viewed", () => {
+  const agents = [
+    makeAgent(1),
+    { ...makeAgent(2), hidden: true },
+    { ...makeAgent(3, "s1/2"), hidden: true },
+    { ...makeAgent(4), hidden: true },
+  ];
+  const runs = runsOf({ "s1/4": running });
+  const unviewed = partitionAgents(agents, "s1", null, new Set(), runs);
+  assert.deepEqual(unviewed.active, []);
+  assert.deepEqual(unviewed.finished.map((row) => row.agent.id), ["s1/1"]);
+  const viewed = partitionAgents(agents, "s1", "s1/3", new Set(), runs);
+  assert.deepEqual(viewed.active.map((row) => row.agent.id), ["s1/2", "s1/3"]);
 });
 
 test("treats busy, blocked, retrying, failed, and currently viewed children as active", () => {

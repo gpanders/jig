@@ -512,6 +512,8 @@ pub const Host = struct {
             caller: ?[]const u8,
             request: Core.SpawnRequest,
         ) Core.SpawnResult = null,
+        /// Lets the agent that `spawn` started leave the tree once its work ends.
+        release: ?*const fn (ctx: *anyopaque, number: u32) void = null,
         send: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
@@ -608,6 +610,7 @@ pub const Host = struct {
                 .list_uis = listUis,
                 .compact = runCompact,
                 .spawn = runSpawn,
+                .release = runRelease,
                 .send = runSend,
                 .wait = runWait,
                 .interrupt = runInterrupt,
@@ -751,6 +754,10 @@ pub const Host = struct {
             request: Core.SpawnRequest,
         ) Core.SpawnResult {
             return coreOf(ctx).spawnFrom(arena, agent, request);
+        }
+
+        fn runRelease(ctx: *anyopaque, number: u32) void {
+            coreOf(ctx).releaseAgent(number);
         }
 
         fn runSend(
@@ -4057,6 +4064,19 @@ fn parseCompactInstructions(state: State, arena: Allocator) []const u8 {
     return instructions;
 }
 
+/// Keeps an agent in the tree until the callback that spawned it ends.
+const SpawnHold = struct {
+    owned: Host.Job.Owned = .{ .end = end },
+    host: *Host,
+    number: u32,
+
+    fn end(ptr: *Host.Job.Owned, _: Io) void {
+        const self: *SpawnHold = @fieldParentPtr("owned", ptr);
+        const release = self.host.core.release orelse return;
+        release(self.host.core.ctx, self.number);
+    }
+};
+
 /// `ctx.spawn(options)`: spawns a child agent under this context's agent,
 /// returning `{ number, agent }`, or nil and the error.
 fn ctxSpawn(state_or_null: ?State) callconv(.c) c_int {
@@ -4067,8 +4087,11 @@ fn ctxSpawn(state_or_null: ?State) callconv(.c) c_int {
     const request = parseSpawn(state, arena);
     const caller = lua.string(state, c.lua_upvalueindex(2));
     const spawn_fn = host.core.spawn orelse return pushFailure(state, "not spawned: no agent runs");
+    const hold = arena.create(SpawnHold) catch outOfMemory(state);
     return switch (spawn_fn(host.core.ctx, arena, caller, request)) {
         .ok => |started| {
+            hold.* = .{ .host = host, .number = started.number };
+            host.own(&hold.owned);
             c.lua_createtable(state, 0, 2);
             c.lua_pushinteger(state, @intCast(started.number));
             c.lua_setfield(state, -2, "number");
@@ -4104,6 +4127,17 @@ fn parseSpawn(state: State, arena: Allocator) Core.SpawnRequest {
         else
             null,
         .limits = spawnLimits(state, arena),
+        .ephemeral = spawnFlag(state, "ephemeral"),
+        .hidden = spawnFlag(state, "hidden"),
+    };
+}
+
+fn spawnFlag(state: State, name: [:0]const u8) bool {
+    defer c.lua_pop(state, 1);
+    return switch (c.lua_getfield(state, 1, name)) {
+        c.LUA_TNIL => false,
+        c.LUA_TBOOLEAN => c.lua_toboolean(state, -1) != 0,
+        else => lua.raise(state, "ctx.spawn: {s} must be a boolean", .{name}),
     };
 }
 
@@ -20716,6 +20750,8 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             gate: Io.Event = .unset,
             waiting: Io.Event = .unset,
             spawn_calls: usize = 0,
+            /// Spawned agents that were not released.
+            held: std.atomic.Value(u32) = .init(0),
             stop_calls: usize = 0,
             last_stop_target: u32 = 99,
             last_send_agentless: bool = false,
@@ -20746,10 +20782,17 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
                     if (request.thinking != .low) return .{ .err = "bad thinking" };
                     if (!std.meta.eql(request.limits, .{ .turns = 8, .time = 1.5 })) return .{ .err = "bad limits" };
                 }
+                if (request.ephemeral != request.hidden) return .{ .err = "bad flags" };
                 self.spawn_calls += 1;
+                _ = self.held.fetchAdd(1, .monotonic);
                 const num: u32 = @intCast(self.spawn_calls);
                 const id = arena.print("s/{d}", .{num}) catch "s/1";
                 return .{ .ok = .{ .agent = id, .number = num } };
+            }
+
+            fn release(raw: *anyopaque, _: u32) void {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                _ = self.held.fetchSub(1, .monotonic);
             }
 
             fn send(
@@ -20794,6 +20837,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
         t.host.core = .{
             .ctx = &box,
             .spawn = StateBox.spawn,
+            .release = StateBox.release,
             .send = StateBox.send,
             .wait = StateBox.wait,
             .stop = StateBox.stop,
@@ -20837,6 +20881,8 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", vars = { "x" } }))
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", vars = { f = print } }))
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", bogus = 1 }))
+            \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", hidden = 1 }))
+            \\    assert(ctx.spawn({ title = "task", prompt = "go", ephemeral = true, hidden = true }))
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", thinking = "lots" }))
             \\    for _, limits in ipairs({ 3, { turns = 0 }, { time = 0 }, { time = -1 }, { tokens = 1 } }) do
             \\      assert(not pcall(ctx.spawn, { title = "task", prompt = "go", limits = limits }))
@@ -20884,6 +20930,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
         };
 
         try box.waiting.wait(io);
+        try testing.expectEqual(3, box.held.load(.monotonic));
         const ping = made.call(t.dir.context(), t.dir.arena(), "ping", "{}");
         try testing.expect(!ping.is_error);
         try testing.expectEqualStrings("pong", ping.text);
@@ -20891,6 +20938,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
         box.gate.set(io);
         task.await(io);
         joined = true;
+        try testing.expectEqual(0, box.held.load(.monotonic));
         try testing.expectEqualStrings("limit|time|partial 2|too slow", out);
     }
 }

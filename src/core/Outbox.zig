@@ -407,6 +407,7 @@ fn canDrop(tag: std.meta.Tag(Message)) bool {
         .dialog_closed,
         .surface_removed,
         .agent_started,
+        .agent_removed,
         .ui_options,
         .restart_pending,
         .restarting,
@@ -565,6 +566,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     outbox.put(null, .{ .dialog_closed = 3 }, .limited);
     outbox.put(null, .{ .job_removed = dupe("dropped-job") }, .limited);
     outbox.put(null, .{ .surface_removed = dupe("gone") }, .limited);
+    outbox.put(null, .{ .agent_removed = dupe("s/1") }, .limited);
     outbox.put(null, .{ .restart_pending = .{ .waiting = dupe("busy") } }, .limited);
     outbox.put(null, .{ .text_delta = dupe("after") }, .limited);
     var writer = try testing.io.concurrent(write, .{outbox});
@@ -583,14 +585,15 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
 
     log.collect();
     const events = log.events.items;
-    try testing.expectEqual(7, events.len);
+    try testing.expectEqual(8, events.len);
     try testing.expect(events[0] == .response);
     try testing.expectEqualStrings("hi", events[1].prompts_returned.text);
     try testing.expectEqual(3, events[2].dialog_closed);
     try testing.expectEqualStrings("gone", events[3].surface_removed);
-    try testing.expectEqualStrings("busy", events[4].restart_pending.waiting);
-    try testing.expect(events[5] == .messages_dropped);
-    try testing.expectEqual(128, events[6].text_delta.len);
+    try testing.expectEqualStrings("s/1", events[4].agent_removed);
+    try testing.expectEqualStrings("busy", events[5].restart_pending.waiting);
+    try testing.expect(events[6] == .messages_dropped);
+    try testing.expectEqual(128, events[7].text_delta.len);
     try testing.expectEqualSlices(News, &.{.stale}, reports.items());
 }
 

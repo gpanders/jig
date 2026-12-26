@@ -168,6 +168,12 @@ last_active_ms: i64 = 0,
 problem: std.ArrayList(u8) = .empty,
 /// Whether the UI shows nothing of the session.
 quiet: bool = false,
+/// Whether UIs leave the agent out of their lists of agents.
+hidden: bool = false,
+lifetime: Lifetime = .session,
+/// Usage that no journal on disk holds yet. Empty when `lifetime` is
+/// `.session`. Guarded by the core's `usage_lock`.
+unsaved_used: meter.Used = .{},
 /// The title of the agent, for the user. Guarded by `core.status_lock`,
 /// owned by `core.gpa`.
 title: []u8 = &.{},
@@ -190,6 +196,16 @@ place: *Place,
 /// The places that a cd left, which the session uses until it ends.
 left: std.ArrayList(*Place) = .empty,
 
+/// How long an agent stays in the tree.
+pub const Lifetime = enum {
+    /// As long as the session. Its journal is on disk.
+    session,
+    /// Until its work ends.
+    work,
+    /// As long as the agent above it, which does not last for the session.
+    parent,
+};
+
 pub const Options = struct {
     /// The id of the agent whose call starts the session.
     caller: []const u8,
@@ -198,6 +214,8 @@ pub const Options = struct {
     /// How many agents sit above the session's agent.
     depth: u32,
     quiet: bool,
+    hidden: bool,
+    lifetime: Lifetime,
     title: []const u8,
     agent: agents.Definition,
     selection: Core.Selection,
@@ -212,6 +230,7 @@ pub const RestoreOptions = struct {
     call_id: []const u8,
     depth: u32,
     quiet: bool,
+    hidden: bool,
     title: []const u8,
     agent: agents.Definition,
     selection: Core.Selection,
@@ -234,6 +253,7 @@ fn initChild(core: *Core, options: anytype) error{OutOfMemory}!*Session {
         .selection = options.selection,
         .depth = options.depth,
         .quiet = options.quiet,
+        .hidden = options.hidden,
         .vars = .init(gpa, core.io),
         .memory = .init(gpa),
         .place = options.place,
@@ -267,6 +287,7 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
         self.deinit();
         gpa.destroy(self);
     }
+    self.lifetime = options.lifetime;
     try self.assignId();
     const status_guard = core.status_lock.lock(core.io);
     defer status_guard.unlock(core.io);
@@ -425,6 +446,7 @@ pub fn deinit(self: *Session) void {
     self.problem.deinit(gpa);
     meter.freeUsed(gpa, &self.used);
     meter.freeUsed(gpa, &self.agent_used);
+    meter.freeUsed(gpa, &self.unsaved_used);
     if (self.last) |last| gpa.free(last.model);
     if (self.journaled_cwd) |cwd| gpa.free(cwd);
     gpa.free(self.title);
@@ -528,6 +550,14 @@ fn record(self: *Session) u32 {
         core.sendNotice(.err, failed);
         return id;
     };
+    if (self.lifetime != .session) {
+        file.createMemory(core.gpa, core.io, self.place.cwd) catch {
+            core.gpa.destroy(file);
+            return id;
+        };
+        self.useFile(file);
+        return id;
+    }
     const meta: Journal.AgentMeta = .{
         .parent = self.caller.?,
         .agent = if (self.agent) |def| def.name else null,
@@ -535,6 +565,7 @@ fn record(self: *Session) u32 {
         .depth = self.depth,
         .call = self.call_id,
         .limits = if (self.agent) |def| .{ .turns = def.limits.turns, .time = def.limits.time } else null,
+        .hidden = if (self.hidden) true else null,
     };
     for (0..max_taken_ids) |_| {
         file.createAgent(core.io, dir, core.id, id, self.place.cwd, meta) catch |err| switch (err) {

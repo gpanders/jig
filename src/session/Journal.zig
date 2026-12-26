@@ -171,6 +171,8 @@ pub const AgentMeta = struct {
     call: ?[]const u8 = null,
     /// The limits that the child agent was started with.
     limits: ?WorkLimits = null,
+    /// Whether UIs leave the agent out of their lists of agents.
+    hidden: ?bool = null,
 };
 
 pub const Header = struct {
@@ -186,6 +188,7 @@ pub const Header = struct {
     depth: ?u32 = null,
     call: ?[]const u8 = null,
     limits: ?WorkLimits = null,
+    hidden: ?bool = null,
     /// Set in a file that `trim` wrote. A listing reads it in place of the records.
     sealed: ?Sealed = null,
 };
@@ -2634,6 +2637,7 @@ fn readLines(
             .depth = head.depth,
             .call = head.call,
             .limits = head.limits,
+            .hidden = head.hidden,
         },
         .path = path.items,
         .used = used,
@@ -2893,6 +2897,7 @@ fn parseLinearReader(
                     .depth = head.depth,
                     .call = head.call,
                     .limits = head.limits,
+                    .hidden = head.hidden,
                 });
             }
             continue;
@@ -3588,6 +3593,7 @@ pub fn createAgent(
         .depth = meta.depth,
         .call = meta.call,
         .limits = meta.limits,
+        .hidden = meta.hidden,
     });
     try syncParents(io, dir, path.items);
 }
@@ -3711,8 +3717,35 @@ pub fn agentNumbers(gpa: Allocator, io: Io, dir: Io.Dir, session_id: []const u8)
     return numbers.toOwnedSlice(gpa);
 }
 
-/// Returns the highest numeric child agent journal in `<session_id>/agents/`, or
-/// 0 when no child agent journals exist.
+const last_number_name = "last";
+
+/// Saves `number` as an agent number that the session used, for an agent
+/// without a journal. Replaces the number that was saved before.
+pub fn saveAgentNumber(io: Io, dir: Io.Dir, session_id: []const u8, number: u32) !void {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const session = (try fileName(&name_buffer, session_id))[0..id_len];
+    var path_buffer: [id_len + "/agents/".len + last_number_name.len]u8 = undefined;
+    const path = try std.mem.print(&path_buffer, "{s}/agents/{s}", .{ session, last_number_name });
+    var file = try dir.createFileAtomic(io, path, .{
+        .permissions = private_file,
+        .make_path = true,
+        .replace = true,
+    });
+    defer file.deinit(io);
+    var text_buffer: [16]u8 = undefined;
+    const text = std.mem.print(&text_buffer, "{d}", .{number}) catch unreachable;
+    try file.file.writeStreamingAll(io, text);
+    try file.replace(io);
+}
+
+fn savedAgentNumber(io: Io, agents_dir: Io.Dir) u32 {
+    var buffer: [16]u8 = undefined;
+    const text = agents_dir.readFile(io, last_number_name, &buffer) catch return 0;
+    return std.fmt.parseInt(u32, text, 10) catch 0;
+}
+
+/// Returns the highest agent number that the session used, or 0 when it has
+/// had no child agents.
 pub fn maxAgentNumber(io: Io, dir: Io.Dir, session_id: []const u8) u32 {
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const session = (fileName(&name_buffer, session_id) catch return 0)[0..id_len];
@@ -3720,7 +3753,7 @@ pub fn maxAgentNumber(io: Io, dir: Io.Dir, session_id: []const u8) u32 {
     const path = std.mem.print(&path_buffer, "{s}/agents", .{session}) catch return 0;
     var sub = dir.openDir(io, path, .{ .iterate = true }) catch return 0;
     defer sub.close(io);
-    var highest: u32 = 0;
+    var highest = savedAgentNumber(io, sub);
     var iter = sub.iterate();
     while (iter.next(io) catch null) |entry| {
         if (entry.kind != .file) continue;

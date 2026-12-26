@@ -979,6 +979,7 @@ pub const Transcript = struct {
             .surface_removed,
             .agent_started,
             .agent_updated,
+            .agent_removed,
             .job_started,
             .job_ended,
             .job_removed,

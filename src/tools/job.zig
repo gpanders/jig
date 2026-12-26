@@ -1047,6 +1047,25 @@ pub const Jobs = struct {
         return self.entries.fetchOrderedRemove(victim).?.value;
     }
 
+    /// Removes the ended jobs of `agent_id` without calling `on_remove`. Skips a
+    /// job that is waited on or whose end event is in flight.
+    pub fn removeFor(self: *Jobs, agent_id: []const u8) void {
+        while (true) {
+            const victim = removed: {
+                const guard = self.mutex.lock(self.io);
+                defer guard.unlock(self.io);
+                for (self.entries.keys(), self.entries.values()) |id, job| {
+                    if (job.status == null or !std.mem.eql(u8, job.agent_id, agent_id)) continue;
+                    if (!job.settled or job.waiters > 0 or job.notifying) continue;
+                    const entry = self.entries.fetchOrderedRemove(id) orelse unreachable;
+                    break :removed entry.value;
+                }
+                return;
+            };
+            victim.awaitAndDeinit(self.gpa, self.io);
+        }
+    }
+
     fn evictAgent(self: *Jobs, agent_id: []const u8, settle: ?*Job) void {
         while (true) {
             var listener: ?Ended = null;

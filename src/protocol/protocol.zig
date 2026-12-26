@@ -389,6 +389,9 @@ pub const Agent = struct {
     model: []const u8 = "",
     /// Its reasoning level. Null when its model does not reason.
     level: ?Level = null,
+    /// Whether UIs leave it out of their lists of agents. The agents below a
+    /// hidden agent are hidden too.
+    hidden: bool = false,
 
     pub fn deinit(self: Agent, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
@@ -745,6 +748,7 @@ pub const Event = enum {
     dialog_closed,
     agent_started,
     agent_updated,
+    agent_removed,
     job_started,
     job_ended,
     job_removed,
@@ -1207,6 +1211,10 @@ pub const Message = union(enum) {
     /// An agent's metadata or run state changed. Sent to each subscriber.
     /// The update that starts a run comes before the run's `prompt_started`.
     agent_updated: AgentSnapshot,
+    /// The agent with this id left the session, and its jobs with it. Sent to
+    /// each subscriber. Its id is never used again. Kept across
+    /// outbox overflows when the core drops other updates.
+    agent_removed: []const u8,
     /// Replace the entire job record by ID. During recovery, the core also
     /// sends completed jobs.
     job_started: Job,
@@ -1667,7 +1675,9 @@ test "an agent snapshot pairs metadata with run state" {
     const text = try std.json.Stringify.valueAlloc(testing.allocator, snapshot, options);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\{"agent":{"id":"s/1","parent":"s","call_id":"c","name":"n","title":"t","cwd":"/w","model":""},"state":{
+        \\{"agent":{"id":"s/1","parent":"s","call_id":"c","name":"n","title":"t","cwd":"/w","model":"","hidden":false},
+    ++
+        \\"state":{
     ++
         \\"ended":{"reason":"failed","time":7,"error":"boom"},"activity":{"text":"Reading"},"calls":2,"active_ms":0}}
     , text);

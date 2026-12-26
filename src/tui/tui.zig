@@ -1779,6 +1779,7 @@ pub const Tui = struct {
                     .surface_updated => |surf| try self.onSurfaceUpdate(surf),
                     .surface_removed => |rem| try self.onSurfaceRemove(rem),
                     .agent_started, .agent_updated => |snapshot| try self.useAgent(snapshot),
+                    .agent_removed => |id| self.onAgentRemove(id),
                     .job_started => |job| try self.onJobStart(job),
                     .job_ended => |ended| self.onJobEnd(ended),
                     .job_removed => |id| self.onJobRemove(id),
@@ -1886,6 +1887,7 @@ pub const Tui = struct {
                     .models,
                     .vars,
                     .agent_updated,
+                    .agent_removed,
                     .job_started,
                     .job_ended,
                     .job_removed,
@@ -3983,6 +3985,25 @@ pub const Tui = struct {
             updated = true;
         }
         return updated;
+    }
+
+    fn onAgentRemove(self: *Tui, id: []const u8) void {
+        defer self.gpa.free(id);
+        for (self.agents.items, 0..) |agent, index| {
+            if (!std.mem.eql(u8, agent.id, id)) continue;
+            self.agents.orderedRemove(index).deinit(self.gpa);
+            break;
+        }
+        if (self.runs.fetchOrderedRemove(id)) |removed| {
+            self.gpa.free(removed.key);
+            removed.value.deinit(self.gpa);
+        }
+        var index: usize = 0;
+        while (index < self.jobs.items.len) {
+            if (std.mem.eql(u8, self.jobs.items[index].agent, id)) {
+                self.jobs.orderedRemove(index).deinit(self.gpa);
+            } else index += 1;
+        }
     }
 
     fn onJobRemove(self: *Tui, id: []const u8) void {
@@ -6113,11 +6134,12 @@ pub const Tui = struct {
             }
         }.call;
 
-        const entries = try arena.alloc(Entry, self.agents.items.len);
+        var entries: std.ArrayList(Entry) = try .initCapacity(arena, self.agents.items.len);
         var finished_total: usize = 0;
-        for (self.agents.items, entries, 0..) |agent, *dst, order| {
+        for (self.agents.items, 0..) |agent, order| {
             const agent_run = self.runOf(agent.id);
             const is_current = std.mem.eql(u8, agent.id, current_agent);
+            if (agent.hidden and !is_current) continue;
             const is_root = agent.parent.len == 0 or std.mem.eql(u8, agent.id, session_id);
             const tier: u8 = if (self.waitingOn(agent.id) != null)
                 0
@@ -6134,14 +6156,14 @@ pub const Tui = struct {
                 agent_run.active_ms
             else
                 agent_run.started_ms orelse 0;
-            dst.* = .{ .agent = agent, .tier = tier, .active_ms = active_ms, .order = order };
+            entries.appendAssumeCapacity(.{ .agent = agent, .tier = tier, .active_ms = active_ms, .order = order });
         }
-        std.sort.heap(Entry, entries, {}, lessThan);
+        std.sort.heap(Entry, entries.items, {}, lessThan);
 
         var ids_buf: std.ArrayList([]const u8) = .empty;
         var items: std.ArrayList(dialog_view.Option) = .empty;
         var finished_shown: usize = 0;
-        for (entries) |entry| {
+        for (entries.items) |entry| {
             if (mode == .all_finished and entry.tier != 4) continue;
             if (mode == .active_and_recent and entry.tier == 4) {
                 if (finished_shown >= max_visible_finished_agents) continue;
@@ -16154,6 +16176,35 @@ test "openAgentPicker falls back to agent name when title is empty" {
     try tui.openAgentPicker();
     const open = tui.dialogs.open.items[tui.dialogs.open.items.len - 1];
     try testing.expectEqualStrings("researcher", open.dialog.questions[0].options[0].label);
+}
+
+test "openAgentPicker leaves out hidden agents and removed agents" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s", "/tmp");
+    for ([_][]const u8{ "s", "s/1", "s/2", "s/3" }) |id| {
+        try harness.apply(.{ .agent_started = .{
+            .agent = .{
+                .id = try dupe(id),
+                .parent = try dupe(if (id.len > 1) "s" else ""),
+                .call_id = try dupe(""),
+                .name = try dupe("default"),
+                .title = try dupe(id),
+                .cwd = try dupe("/tmp"),
+                .hidden = std.mem.eql(u8, id, "s/2"),
+            },
+        } });
+    }
+    try harness.apply(.{ .agent_removed = try dupe("s/3") });
+    try testing.expectEqual(3, tui.agents.items.len);
+    try testing.expect(!tui.runs.contains("s/3"));
+    try tui.openAgentPicker();
+    const open = tui.dialogs.open.items[tui.dialogs.open.items.len - 1];
+    const options = open.dialog.questions[0].options;
+    try testing.expectEqual(2, options.len);
+    for (options) |option| try testing.expect(!std.mem.eql(u8, option.label, "s/2"));
 }
 
 test "openAgentPicker caps finished child agents and expands them on selection" {

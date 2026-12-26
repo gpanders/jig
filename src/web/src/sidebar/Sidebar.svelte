@@ -410,7 +410,7 @@
             {@const current = entry.id === sidebar.current}
             {@const status = entryLive(entry, sidebar.live, sidebar.liveOverrides)}
             {@const info = sidebar.sessionAgents[entry.id]}
-            {@const hasChildren = Boolean(info && info.agents.some((agent) => agent.parent))}
+            {@const hasChildren = Boolean(info && info.agents.some((agent) => agent.parent && (!agent.hidden || (current && agent.id === sidebar.viewing))))}
             {@const agentsOpen = hasChildren && !sidebar.agentsClosed.has(entry.id)}
             {@const shownStatus = agentsOpen && info ? liveOf(info.runOf(entry.id)) : status}
             {@const program = programStatusOf(shownStatus, sidebar.unread.has(entry.id))}

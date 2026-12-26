@@ -208,6 +208,17 @@ test("an agent update sets the agent's run, its activity and how it ended", () =
   assert.equal(main.feed.running, false);
 });
 
+test("a removed agent takes its run and jobs with it", () => {
+  const { connection, attach } = setup();
+  attach();
+  const job = { id: "s/7", agent: "s/1", tool: "bash", label: "sleep", started_ms: 1, status: null };
+  connection.handle({ method: "job_started", params: job });
+  connection.handle({ method: "agent_removed", params: "s/1" });
+  assert.equal(connection.known("s/1"), false);
+  assert.equal(connection.runs.has("s/1"), false);
+  assert.equal(connection.jobs.size, 0);
+});
+
 test("a dialog names the agent that asks when the session has child agents", () => {
   const { connection, attach } = setup();
   attach();

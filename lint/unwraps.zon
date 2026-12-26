@@ -9,7 +9,7 @@
         .{ .path = "base/cli.zig", .unwraps = 2 },
         .{ .path = "base/owned.zig", .unwraps = 2 },
         .{ .path = "base/tripwire.zig", .unwraps = 1 },
-        .{ .path = "core/Loop.zig", .unwraps = 26 },
+        .{ .path = "core/Loop.zig", .unwraps = 24 },
         .{ .path = "core/Outbox.zig", .unwraps = 4 },
         .{ .path = "core/Session.zig", .unwraps = 19 },
         .{ .path = "core/Surfaces.zig", .unwraps = 3 },

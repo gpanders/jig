@@ -432,6 +432,13 @@ export class Connection {
         if (feed) feed.selection = this.#selectionOf(key);
         break;
       }
+      case "agent_removed": {
+        const key = rootId(message.params);
+        this.agents.delete(key);
+        this.runs.delete(key);
+        for (const job of [...this.jobs.values()]) if (rootId(job.agent) === key) this.jobs.delete(job.id);
+        break;
+      }
       case "job_started": this.jobs.set(message.params.id, { ...message.params }); break;
       case "job_ended": {
         const job = this.jobs.get(message.params.id);

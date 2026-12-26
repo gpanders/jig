@@ -38,6 +38,8 @@ A quiescent child can release its conversation from memory once no history query
 
 The core numbers agents in the order they start. An agent's ID never changes.
 
+An extension can start an ephemeral agent for work whose conversation nobody needs later. Jig removes it from the tree when its work ends, along with the agents below it. It has no journal. The nearest agent above it that has a journal records its usage, so the session's cost stays complete. The core saves the highest number it assigned, so no later agent gets the ID of a removed one.
+
 ## Interrupt, send now, and stop
 
 Three operations end work early. They differ in what continues afterwards.

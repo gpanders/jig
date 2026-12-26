@@ -1,6 +1,6 @@
 //! The agents of one core. Each agent has a number, a parent and a state
 //! machine. The root is agent 0. The user is above the root, so every agent is
-//! below the user. Agents stay in the tree until the core ends.
+//! below the user.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -109,6 +109,14 @@ pub fn Tree(comptime Node: type) type {
         /// without checking limits. Needs the room that `reserve` makes.
         pub fn restore(self: *Self, number: u32, above: u32, held: Node, max_retries: u8) void {
             self.add(number, above, held, max_retries);
+        }
+
+        /// Removes agent `number`, which is quiescent and has no agents below it.
+        pub fn remove(self: *Self, number: u32) void {
+            assert(self.agent(number).quiescent());
+            for (self.children.items) |*child| assert(child.parent != number);
+            const at = self.find(number) orelse unreachable;
+            _ = self.children.orderedRemove(at);
         }
 
         /// Whether as many children as `limits` allow are busy.
@@ -548,6 +556,22 @@ test "stopping an idle agent with held or pausing input succeeds and leaves stop
         try testing.expectEqualDeep(&[_]Agent.Command{ .stop_jobs, .quiesced }, out.items);
         try testing.expect(tree.agent(number).quiescent());
     }
+}
+
+test "a removed agent leaves the tree and the others keep their parents" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    for ([_]u32{ 0, 1, 0 }, 1..) |above, number| {
+        try tree.reserve(testing.allocator);
+        try testing.expectEqual(.started, tree.spawn(@intCast(number), above, @intCast(number), .{}, 3));
+    }
+    tree.remove(2);
+    tree.remove(1);
+    try testing.expectEqual(1, tree.count());
+    try testing.expectEqual(null, tree.get(1));
+    try testing.expectEqual(null, tree.get(2));
+    try testing.expectEqual(3, tree.get(3));
+    try testing.expectEqual(0, tree.parent(3));
 }
 
 test "a spawn below a stopping parent or after shutdown is refused" {

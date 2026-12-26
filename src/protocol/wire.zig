@@ -598,6 +598,7 @@ test "every message is one line and reads back as the same message" {
             .ended_ms = 1_700_000_002_000,
         } },
         .{ .job_removed = "s/1" },
+        .{ .agent_removed = "20260102T030405-0123abcd/1" },
         .{ .stream_discarded = .{ .text = 12, .thinking = 7, .calls = &.{"call-1"} } },
         .{ .reply = .{ .time = 1767225600000, .thinking = "hm", .text = "done" } },
         .{ .prompt_started = .{ .id = 0, .time = -1 } },

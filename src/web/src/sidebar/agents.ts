@@ -33,7 +33,8 @@ function isSelfActive(
 /**
  * Splits a session's descendant agents into active rows (depth-first,
  * oldest first) and quiescent finished rows (newest first by agent number,
- * keeping nested grandchildren beneath their parent).
+ * keeping nested grandchildren beneath their parent). Leaves out hidden
+ * agents, except the viewed one and the agents above it.
  */
 export function partitionAgents(
   agents: readonly Agent[],
@@ -54,7 +55,9 @@ export function partitionAgents(
 
   const activeIds = new Set<string>();
   const markActive = (agent: Agent): boolean => {
-    let anyActive = isSelfActive(agent, runOf(agent.id), viewing, busyAgents, unread);
+    let anyActive = agent.hidden
+      ? agent.id === viewing
+      : isSelfActive(agent, runOf(agent.id), viewing, busyAgents, unread);
     for (const child of children.get(rootId(agent.id)) ?? []) {
       if (markActive(child)) anyActive = true;
     }
@@ -77,7 +80,7 @@ export function partitionAgents(
   const addFinished = (parent: string, depth: number) => {
     const list = [...(children.get(parent) ?? [])].sort((a, b) => agentNumber(b.id) - agentNumber(a.id));
     for (const agent of list) {
-      if (!activeIds.has(agent.id)) finished.push({ agent, depth });
+      if (!activeIds.has(agent.id) && !agent.hidden) finished.push({ agent, depth });
       addFinished(rootId(agent.id), depth + 1);
     }
   };

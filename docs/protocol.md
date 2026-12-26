@@ -95,6 +95,8 @@ To cancel, use `{"cancel":{}}` as the answer. Available actions in `actions_avai
 
 Track jobs by job ID separately from agents. Replace the job record on `job_started`, including completed jobs during recovery. Apply `job_ended` to that record. Remove entries on `job_removed`. Jobs can continue after the agent stops. To stop a job, send `job_stop` with its ID as `params`.
 
+On `agent_removed`, remove the agent with that ID and its jobs. The core sends no `job_removed` for those jobs. It does not remove an agent while a client subscribes to that agent by ID. Leave agents with `hidden` set out of lists of agents, unless the user asks for them.
+
 The core sends `messages_dropped` after it drops messages, followed by the current state. It does not send transcripts. Clear transcripts, queues, and partial replies for subscribed agents, and send `replay` for each transcript that the client shows. Attached UIs must clear published variables, including those from `agent_vars`, before applying new values. They also receive agent, surface, job and session updates. Keep the current UI options. Re-send active `surface_view` requests for any open surface panes. To refresh the open dialogs, send `status` with `{"dialogs":true}` as its params. Keep outstanding request IDs until their responses arrive or the connection closes.
 
 An attached UI reports its active views of a surface with `surface_view`:

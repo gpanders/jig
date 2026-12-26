@@ -117,6 +117,10 @@ idle_timer: IdleTimer = .{},
 quiescent_grace: GraceTimer = .{},
 /// Fires at the earliest time limit of an agent's work.
 work_timer: GraceTimer = .{},
+/// How many agents in the tree leave it when their work ends.
+ephemeral_agents: u32 = 0,
+/// The highest agent number that `Journal.saveAgentNumber` saved.
+saved_number: u32 = 0,
 /// Whether an agent waits to be stopped because it used its last turn.
 turn_limit_reached: bool = false,
 /// When the loop started, in Unix milliseconds.
@@ -940,6 +944,15 @@ const Clients = struct {
         return false;
     }
 
+    /// Whether a client subscribes to `agent` by its id.
+    fn views(self: *const Clients, agent: []const u8) bool {
+        for (self.subscriptions.items) |subscription| {
+            const viewed = subscription.agent orelse continue;
+            if (std.mem.eql(u8, viewed, agent)) return true;
+        }
+        return false;
+    }
+
     fn hasTranscript(self: *const Clients, agent: []const u8) bool {
         for (self.subscriptions.items) |subscription| if (subscription.covers(agent)) return true;
         return false;
@@ -1366,6 +1379,12 @@ pub const Node = struct {
     reply: ?*Core.Reply = null,
     /// Its current period of work, or the last one while it is quiescent.
     work: Work = .{},
+    lifetime: Session.Lifetime = .session,
+    hidden: bool = false,
+    /// Whether the caller that spawned it did not release it yet.
+    held: bool = false,
+    /// Tasks that run its `agent_quiescent` hooks.
+    quiescent_hooks: u32 = 0,
 
     const State = enum { idle, running };
 
@@ -1465,6 +1484,8 @@ pub const Node = struct {
             .journal = if (session.number == 0) null else session.journal,
             .unrecorded = &session.unrecorded,
             .active_ms = session.last_active_ms,
+            .lifetime = session.lifetime,
+            .hidden = session.hidden,
         };
     }
 
@@ -1493,6 +1514,7 @@ pub const Node = struct {
             .name = self.name,
             .title = self.title,
             .cwd = self.cwd,
+            .hidden = self.hidden,
         };
         const core = self.loop.core;
         const selected = core.selectionWith(self.id) orelse return agent;
@@ -1752,6 +1774,7 @@ pub fn main(core: *Core, root: *Session) void {
     while (self.shouldContinue()) {
         self.stopOutOfTurns();
         self.unloadQuiescent();
+        self.removeEphemeral();
         self.maybeReclaimReload();
         const queues = .{ .requests = &core.inbox, .events = &core.events };
         const taken = core.doorbell.select(core.io, queues) catch |err| switch (err) {
@@ -1791,20 +1814,7 @@ pub fn main(core: *Core, root: *Session) void {
                     used.deinit(core.gpa);
                     continue;
                 };
-                switch (target.session.state) {
-                    .owned => |session| {
-                        defer used.deinit(core.gpa);
-                        if (self.load(target)) {
-                            session.recordAuxiliaryUsage(used);
-                            if (target.parent() != null and target.machine().quiescent()) self.unload_pending = true;
-                            self.syncIdleCompress(target);
-                        }
-                    },
-                    .borrowed => target.pending_records.append(core.gpa, .{
-                        .time = used.time,
-                        .kind = .{ .usage = used },
-                    }) catch used.deinit(core.gpa),
-                }
+                self.recordUsage(target, used);
             },
             .tool_call => |call| self.recordToolCall(call),
             .tool_result => |result| self.recordToolResult(result),
@@ -1962,7 +1972,11 @@ pub fn main(core: *Core, root: *Session) void {
                 self.surface_view_busy = false;
                 self.pumpSurfaceViewHooks();
             },
-            .quiescent_hooks_ran => {
+            .release_agent => |number| if (self.agentNumbered(number)) |agent| {
+                agent.held = false;
+            },
+            .quiescent_hooks_ran => |agent| {
+                agent.quiescent_hooks -= 1;
                 self.quiescent_workers.ended();
                 if (self.quiescent_workers.idle()) self.disarmQuiescentGrace();
             },
@@ -2142,6 +2156,7 @@ pub fn main(core: *Core, root: *Session) void {
     self.workers.await(core.io);
     self.quiescent_workers.await(core.io);
     self.flushAllVars();
+    self.saveAllUsage();
     self.flushSurfaces();
     assert(!self.anyRuns());
     var all = self.tree.iterate();
@@ -4113,7 +4128,18 @@ fn atSafePoint(self: *const Loop) bool {
 }
 
 fn atRestartSafePoint(self: *const Loop, all_jobs: bool) bool {
+    if (!all_jobs and self.unsavedWorkRuns()) return false;
     return self.atSafePointWith(all_jobs) and self.warm_workers.idle();
+}
+
+/// Whether an agent works that a restart cannot resume, since it has no
+/// journal on disk.
+fn unsavedWorkRuns(self: *const Loop) bool {
+    var all = self.tree.iterateChildren();
+    while (all.next()) |agent| {
+        if (agent.lifetime != .session and !agent.machine().quiescent()) return true;
+    }
+    return false;
 }
 
 fn atSafePointWith(self: *const Loop, all_jobs: bool) bool {
@@ -4184,7 +4210,7 @@ fn handleRestartExec(self: *Loop, reply: Reply, force: bool) void {
         defer self.tree.unlockPointers();
         var all = self.tree.iterate();
         while (all.next()) |agent| {
-            self.advanceAgent(agent, .pause_for_restart);
+            if (agent.lifetime == .session) self.advanceAgent(agent, .pause_for_restart);
         }
         self.core.jobs.setWatchSafeWait(true);
         self.maybeSignalRestartYield();
@@ -4405,7 +4431,7 @@ fn forceForRestart(self: *Loop) void {
 
 fn maybeSignalRestartYield(self: *Loop) void {
     if (!self.restart_pending or self.restart_forced or self.isRestarting() or self.tree.stopping) return;
-    if (self.anyRuns() or self.anyCompacting()) return;
+    if (self.anyRuns() or self.anyCompacting() or self.unsavedWorkRuns()) return;
     if (self.core.jobs.runningNonYieldable() > 0) return;
     self.core.jobs.setRestartYield(true);
 }
@@ -4542,6 +4568,7 @@ fn restart(self: *Loop) void {
     if (kept.len > 0) {
         self.flushPendingForRestart();
         self.flushAllVars();
+        self.saveAllUsage();
         self.recordRestartJournals();
     }
     self.disarmCacheWarm();
@@ -5804,7 +5831,7 @@ fn lastText(session: *const Session) []const u8 {
 /// Whether input for `agent` waits without starting a run.
 fn holdsInput(self: *Loop, agent: *const Node) bool {
     if (self.tree.stopping or self.isRestarting() or self.selectionOf(agent).isNone()) return true;
-    return self.moving == agent or self.restart_pending;
+    return self.moving == agent or (self.restart_pending and agent.lifetime == .session);
 }
 
 /// Starts a run for each agent whose input waits, when it is free. Input
@@ -5873,7 +5900,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     if (self.tree.stopping) return answerSpawn(core, spawn, .stopping);
     const session = spawn.session;
     if (self.agentWith(session.id) != null) return answerSpawn(core, spawn, .already_running);
-    const parent = self.agentWith(session.caller.?).?;
+    const parent = self.agentWith(session.caller orelse "") orelse return answerSpawn(core, spawn, .no_parent);
     if (parent.machine().stopping) return answerSpawn(core, spawn, .stopping);
     const child = self.createChild(session) catch return answerSpawn(core, spawn, .out_of_memory);
     child.active_ms = std.Io.Clock.real.now(core.io).toMilliseconds();
@@ -5893,7 +5920,10 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     }
     session.out = child.directSink();
     assert(session.depth == self.tree.depth(child.number));
-    if (self.restart_pending) setFact(child, .pause_for_restart);
+    child.held = spawn.held;
+    if (child.lifetime == .work) self.ephemeral_agents += 1;
+    if (child.lifetime != .session) self.saveNumber(child.number);
+    if (self.restart_pending and child.lifetime == .session) setFact(child, .pause_for_restart);
     self.send(.{ .agent_started = added });
     if (self.clients.hasTranscript(child.id)) self.sendState(child);
     const sending: Core.Sending = .{
@@ -5904,6 +5934,111 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     };
     spawn.send_outcome = self.sendOne(parent, child.number, &sending);
     answerSpawn(core, spawn, .started);
+}
+
+/// Saves the number of an agent without a journal, so that no later agent of
+/// the session gets it.
+fn saveNumber(self: *Loop, number: u32) void {
+    if (number <= self.saved_number) return;
+    const core = self.core;
+    const dir = core.session_dir orelse return;
+    Journal.saveAgentNumber(core.io, dir, core.id, number) catch |err| {
+        var buffer: [128]u8 = undefined;
+        const text = std.mem.print(&buffer, "cannot save the number of agent {d}: {t}", .{ number, err }) catch
+            "cannot save an agent number";
+        return self.sendNotice(.err, text);
+    };
+    self.saved_number = number;
+}
+
+/// Removes each ephemeral agent whose work ended, with the agents below it.
+fn removeEphemeral(self: *Loop) void {
+    if (self.tree.stopping) return;
+    while (self.ephemeral_agents > 0) {
+        const top = self.removableAgent() orelse return;
+        const number = top.number;
+        while (self.tree.get(number) != null) self.removeAgent(self.lastAtOrBelow(top));
+    }
+}
+
+fn removableAgent(self: *Loop) ?*Node {
+    var all = self.tree.iterateChildren();
+    while (all.next()) |agent| {
+        if (agent.lifetime == .work and self.mayRemove(agent)) return agent;
+    }
+    return null;
+}
+
+/// Whether no agent at or below `top` works, is viewed, or is in use by a task.
+fn mayRemove(self: *Loop, top: *const Node) bool {
+    var all = self.tree.iterateChildren();
+    while (all.next()) |agent| {
+        if (agent != top and !self.tree.isBelow(agent.number, top.number)) continue;
+        if (!agent.machine().quiescent() or !agent.session.isOwned()) return false;
+        if (agent.held or agent.quiescent_hooks > 0 or self.moving == agent) return false;
+        if (self.clients.views(agent.id)) return false;
+    }
+    return true;
+}
+
+/// The agent with the highest number among `top` and the agents below it. No
+/// agent is below it, since a child has a higher number than its parent.
+fn lastAtOrBelow(self: *Loop, top: *Node) *Node {
+    var last = top;
+    var all = self.tree.iterateChildren();
+    while (all.next()) |agent| {
+        if (self.tree.isBelow(agent.number, top.number)) last = agent;
+    }
+    return last;
+}
+
+fn removeAgent(self: *Loop, agent: *Node) void {
+    const core = self.core;
+    assert(agent.lifetime != .session);
+    self.saveUsage(agent);
+    core.currentRegistry().agentStop(agent.id);
+    core.jobs.removeFor(agent.id);
+    if (core.gpa.dupe(u8, agent.id)) |id| {
+        self.send(.{ .agent_removed = id });
+    } else |_| self.lose(self.rootAgent(), .agent_removed);
+    if (agent.lifetime == .work) self.ephemeral_agents -= 1;
+    const number = agent.number;
+    self.freeChild(agent);
+    self.tree.remove(number);
+}
+
+fn saveAllUsage(self: *Loop) void {
+    var all = self.tree.iterateChildren();
+    while (all.next()) |agent| self.saveUsage(agent);
+}
+
+/// Records the usage of `agent`, when it has no journal on disk, in the journal
+/// of the nearest agent above it that has one.
+fn saveUsage(self: *Loop, agent: *Node) void {
+    if (agent.lifetime == .session) return;
+    var above = agent.parent() orelse return;
+    while (above.lifetime != .session) above = above.parent() orelse return;
+    const records = self.core.takeUnsavedUsage(agent.id, above.id) catch return;
+    defer self.core.gpa.free(records);
+    for (records) |used| self.recordUsage(above, used);
+}
+
+/// Records `used` in the journal of `target`. Takes ownership of `used`.
+fn recordUsage(self: *Loop, target: *Node, used: Core.AuxiliaryUsage) void {
+    const gpa = self.core.gpa;
+    switch (target.session.state) {
+        .owned => |session| {
+            defer used.deinit(gpa);
+            if (!self.load(target)) return;
+            session.recordAuxiliaryUsage(used);
+            if (target.parent() != null and target.machine().quiescent()) self.unload_pending = true;
+            self.syncIdleCompress(target);
+        },
+        .borrowed => target.pending_records.append(gpa, .{
+            .time = used.time,
+            .kind = .{ .usage = used },
+        }) catch used.deinit(gpa),
+    }
 }
 
 /// Adds the child agents that the files of the session hold to the tree,
@@ -6474,6 +6609,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             _ = ensureFreshPlace(agent);
             self.endWork(agent);
             self.finishWork(agent);
+            self.saveUsage(agent);
             if (agent.parent() != null) self.unload_pending = true;
             self.runQuiescentHooks(agent);
         },
@@ -6490,13 +6626,15 @@ fn runQuiescentHooks(self: *Loop, agent: *Node) void {
     if (self.ending or self.tree.stopping or self.restart_forced) return;
     const core = self.core;
     if (!core.currentRegistry().hasAgentQuiescent()) return;
+    agent.quiescent_hooks += 1;
     self.quiescent_workers.start(core.io, workQuiescent, .{
         core,
-        agent.id,
+        agent,
         endOfWork(agent).end,
         agent.session.require().notifier(),
         &self.quiescent_abort,
     }) catch {
+        agent.quiescent_hooks -= 1;
         self.sendNoticeTo(agent, .err, "Cannot run the agent_quiescent hooks");
     };
 }
@@ -6764,15 +6902,15 @@ fn workStart(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context
 
 fn workQuiescent(
     core: *Core,
-    agent_id: []const u8,
+    agent: *Node,
     end: agents.WorkEnd,
     notify: tools.Notify,
     abort: *const Latch,
 ) void {
-    defer core.events.putUncancelable(core.io, .quiescent_hooks_ran) catch unreachable;
+    defer core.events.putUncancelable(core.io, .{ .quiescent_hooks_ran = agent }) catch unreachable;
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
-    const entered = core.enterSessionSnapshot(arena_state.allocator(), agent_id) catch
+    const entered = core.enterSessionSnapshot(arena_state.allocator(), agent.id) catch
         return notify.send(notify.ctx, .err, "out of memory; the agent_quiescent hooks did not run");
     const seen = entered orelse return;
     defer core.leave(seen.place);

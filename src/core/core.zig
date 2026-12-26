@@ -426,7 +426,10 @@ pub const Core = struct {
         /// The ui_attach hooks ran. The loop owns it.
         attached: Attached,
         /// The `agent_quiescent` hooks ran.
-        quiescent_hooks_ran,
+        /// A caller of `spawnFrom` released the agent with this number.
+        release_agent: u32,
+        /// The `agent_quiescent` hooks of this agent ran.
+        quiescent_hooks_ran: *Loop.Node,
         /// The shutdown grace period for `agent_quiescent` hooks expired.
         quiescent_grace_expired: u64,
         /// The earliest time limit of an agent's work passed.
@@ -1481,6 +1484,10 @@ pub const Core = struct {
         const usage_guard = self.usage_lock.lock(self.io);
         defer usage_guard.unlock(self.io);
         meter.addUsed(self.gpa, &session.agent_used, name, usage) catch return null;
+        if (session.lifetime != .session) {
+            // ziglint-ignore: Z026 -- the usage still counts in memory
+            meter.addUsed(self.gpa, &session.unsaved_used, name, usage) catch {};
+        }
         var each: ?*Session = session;
         while (each) |above| : (each = if (above.caller) |caller| self.sessionWith(caller) else null) {
             // ziglint-ignore: Z026
@@ -1488,6 +1495,44 @@ pub const Core = struct {
         }
         session.keepLast(name, usage, context);
         return self.usageReportLocked(session, entries);
+    }
+
+    /// Takes the usage of `agent` that no journal on disk holds, as records for
+    /// the agent `owner`. The caller owns the result.
+    pub fn takeUnsavedUsage(
+        self: *Core,
+        agent: []const u8,
+        owner: []const u8,
+    ) std.mem.Allocator.Error![]AuxiliaryUsage {
+        const now = std.Io.Clock.real.now(self.io).toMilliseconds();
+        const status_guard = self.status_lock.lock(self.io);
+        defer status_guard.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return &.{};
+        const usage_guard = self.usage_lock.lock(self.io);
+        defer usage_guard.unlock(self.io);
+        const unsaved = &session.unsaved_used;
+        const records = try self.gpa.alloc(AuxiliaryUsage, unsaved.map.count());
+        var made: usize = 0;
+        errdefer {
+            for (records[0..made]) |record| record.deinit(self.gpa);
+            self.gpa.free(records);
+        }
+        for (records, unsaved.map.keys(), unsaved.map.values()) |*record, name, usage| {
+            const prices = if (models.indexOf(self.models, name)) |index| self.models[index].cost else null;
+            const model = try self.gpa.dupe(u8, name);
+            errdefer self.gpa.free(model);
+            record.* = .{
+                .agent = try self.gpa.dupe(u8, owner),
+                .model = model,
+                .usage = usage,
+                .cost_usd = if (prices) |known| meter.cost(known, usage) else null,
+                .time = now,
+            };
+            made += 1;
+        }
+        meter.freeUsed(self.gpa, unsaved);
+        unsaved.* = .{};
+        return records;
     }
 
     pub const Current = struct {
@@ -2929,6 +2974,7 @@ pub const Core = struct {
             .marked,
             .worked,
             .quiescent_hooks_ran,
+            .release_agent,
             .quiescent_grace_expired,
             .work_time_expired,
             .warm_fired,
@@ -5136,9 +5182,17 @@ pub const Core = struct {
         thinking: ?protocol.Level = null,
         /// Each field that is set replaces that limit of its definition.
         limits: agents.WorkLimits = .{},
+        /// Whether the agent leaves the tree once its work ends. It has no
+        /// journal on disk, and neither do the agents below it.
+        ephemeral: bool = false,
+        /// Whether UIs leave the agent, and the agents below it, out of their
+        /// lists of agents.
+        hidden: bool = false,
     };
 
     pub const InitialVar = struct { name: []const u8, json: []const u8 };
+
+    const no_caller = "not run: the agent does not run any more";
 
     const ChildSession = union(enum) {
         ok: *Session,
@@ -5155,6 +5209,8 @@ pub const Core = struct {
         definition: *const agents.Definition,
         place: *Place,
         vars: []const InitialVar = &.{},
+        ephemeral: bool = false,
+        hidden: bool = false,
     };
 
     fn createChildSession(self: *Core, arena: std.mem.Allocator, opts: ChildSessionOptions) ChildSession {
@@ -5176,11 +5232,22 @@ pub const Core = struct {
                 "not run: no model is selected";
             return .{ .err = text };
         };
+        const above_lifetime, const above_hidden = above: {
+            const status_guard = self.status_lock.lock(self.io);
+            defer status_guard.unlock(self.io);
+            const parent = self.sessionWith(opts.caller_id) orelse return .{ .err = no_caller };
+            break :above .{ parent.lifetime, parent.hidden };
+        };
+        const lifetime: Session.Lifetime = if (opts.ephemeral)
+            .work
+        else if (above_lifetime == .session) .session else .parent;
         const session = Session.create(self, .{
             .caller = opts.caller_id,
             .call_id = opts.call_id,
             .depth = opts.depth + 1,
             .quiet = opts.quiet,
+            .hidden = opts.hidden or above_hidden,
+            .lifetime = lifetime,
             .title = opts.title,
             .agent = inherited,
             .selection = selection,
@@ -5208,6 +5275,10 @@ pub const Core = struct {
             .stopping => {
                 session.destroy();
                 return "not run: jig is stopping";
+            },
+            .no_parent => {
+                session.destroy();
+                return no_caller;
             },
             .agent_limit => {
                 session.destroy();
@@ -5325,7 +5396,8 @@ pub const Core = struct {
     }
 
     /// Spawns a child agent under `caller_id` as `request` describes, returning
-    /// its `{ agent, number }` or an error. It opens no job.
+    /// its `{ agent, number }` or an error. It opens no job. An ephemeral agent
+    /// stays in the tree until the caller passes its number to `releaseAgent`.
     pub fn spawnFrom(
         self: *Core,
         arena: std.mem.Allocator,
@@ -5365,11 +5437,20 @@ pub const Core = struct {
             .definition = &changed,
             .place = target_place,
             .vars = request.vars,
+            .ephemeral = request.ephemeral,
+            .hidden = request.hidden,
         })) {
             .ok => |s| s,
             .err => |msg| return .{ .err = msg },
         };
-        return self.launchChild(arena, session, request.prompt);
+        return self.launchChild(arena, session, request.prompt, true);
+    }
+
+    /// Lets the ephemeral agent `number` leave the tree once its work ends. Call
+    /// it once for each agent that `spawnFrom` returned, from any task but the
+    /// loop's.
+    pub fn releaseAgent(self: *Core, number: u32) void {
+        _ = self.postEvent(.{ .release_agent = number });
     }
 
     pub fn spawnAgent(
@@ -5419,7 +5500,7 @@ pub const Core = struct {
             .ok => |s| s,
             .err => |msg| return tools.plainResult(arena, msg, true),
         };
-        return switch (self.launchChild(arena, session, req.task)) {
+        return switch (self.launchChild(arena, session, req.task, false)) {
             .ok => |started| tools.agent.waitFor(arena, startedResult(arena, started.agent, started.number), &.{
                 started.number,
             }),
@@ -5828,8 +5909,15 @@ pub const Core = struct {
     };
 
     /// Adds the child agent of `session` to the tree, then sends it `task`
-    /// from its caller.
-    fn launchChild(self: *Core, arena: std.mem.Allocator, session: *Session, task: []const u8) SpawnResult {
+    /// from its caller. With `held`, the agent stays in the tree until
+    /// `releaseAgent`, unless this returns an error.
+    fn launchChild(
+        self: *Core,
+        arena: std.mem.Allocator,
+        session: *Session,
+        task: []const u8,
+        held: bool,
+    ) SpawnResult {
         const out_of_memory = "the child agent ran out of memory";
         const number = session.number;
         const agent_id = arena.dupe(u8, session.id) catch {
@@ -5840,11 +5928,15 @@ pub const Core = struct {
             .session = session,
             .task = task,
             .arena = arena,
+            .held = held,
         };
         if (self.registerChild(arena, &spawned)) |err| return .{ .err = err };
         return switch (spawned.send_outcome) {
             .sent, .below, .held => .{ .ok = .{ .agent = agent_id, .number = number } },
-            .failed => |reason| .{ .err = reason },
+            .failed => |reason| {
+                if (held) self.releaseAgent(number);
+                return .{ .err = reason };
+            },
         };
     }
 
@@ -5913,6 +6005,7 @@ pub const Core = struct {
             .call_id = loaded.meta.call orelse "",
             .depth = loaded.meta.depth orelse parent.depth + 1,
             .quiet = false,
+            .hidden = loaded.meta.hidden orelse false,
             .title = loaded.title orelse loaded.meta.title orelse name,
             .agent = inherited,
             .selection = selection,
@@ -6005,6 +6098,8 @@ pub const Core = struct {
         session: *Session,
         task: []const u8,
         arena: std.mem.Allocator,
+        /// Whether the agent stays in the tree until `releaseAgent`.
+        held: bool = false,
         outcome: Outcome = .stopping,
         send_outcome: Sending.Outcome = .{ .failed = "not run: jig is stopping" },
         answered: std.Io.Event = .unset,
@@ -6016,6 +6111,8 @@ pub const Core = struct {
             already_running,
             agent_limit,
             depth_limit,
+            /// The agent that starts it left the tree.
+            no_parent,
             stopping,
         };
     };
@@ -21122,6 +21219,201 @@ test "an agent stops when it would pass its turn limit" {
     }
 }
 
+fn waitForAgents(harness: *Harness, count: usize) !void {
+    const deadline = std.Io.Clock.awake.now(harness.io).addDuration(.fromSeconds(10));
+    while (true) {
+        const now = now: {
+            const status_guard = harness.core.status_lock.lock(harness.io);
+            defer status_guard.unlock(harness.io);
+            break :now harness.core.sessions.items.len;
+        };
+        if (now == count) return;
+        if (!std.Io.Clock.awake.now(harness.io).compare(.lt, deadline)) return error.Timeout;
+        try harness.io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+test "an ephemeral agent leaves the tree after its work and its usage stays with its parent" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var store: UnloadDir = try .init(io, &options, .immediately);
+        defer store.deinit();
+        var never: Latch = .{};
+        {
+            const journal = try testing.allocator.create(Journal);
+            try journal.create(io, store.sessions, UnloadDir.sid, "/work");
+            options.journal = journal;
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{
+                .{ .text = &.{"done"}, .usage = .{ .input = 30, .output = 4 } },
+                .{ .text = &.{"kept"} },
+            }, options);
+            defer harness.deinit();
+            const core = harness.core;
+            const spawned = core.spawnFrom(arena, UnloadDir.sid, .{
+                .title = "triage",
+                .prompt = "go",
+                .ephemeral = true,
+            }).ok;
+            try testing.expectEqualStrings("done", core.waitOutcome(arena, null, 1, &never, null).ended.text);
+            try testing.expectEqualStrings("done", core.waitOutcome(arena, null, 1, &never, null).ended.text);
+            core.releaseAgent(spawned.number);
+            try harness.log.waitFor(.agent_removed, 1);
+            try waitForAgents(&harness, 1);
+            const gone = core.waitOutcome(arena, null, 1, &never, null);
+            try testing.expectEqualStrings("there is no agent 1", gone.err);
+            try testing.expectEqual(30, meter.totalOf(core.root.used).input);
+
+            const orphan = core.spawnFrom(arena, UnloadDir.sid ++ "/1", .{ .title = "late", .prompt = "go" });
+            try testing.expectEqualStrings("not spawned: the agent does not run any more", orphan.err);
+        }
+        const agents_dir = UnloadDir.sid ++ "/agents/";
+        try testing.expectError(error.FileNotFound, store.sessions.access(io, agents_dir ++ "1.jsonl", .{}));
+
+        const journal = try testing.allocator.create(Journal);
+        var loaded = try journal.open(testing.allocator, io, store.sessions, UnloadDir.sid, null);
+        defer loaded.deinit(testing.allocator);
+        try testing.expectEqual(30, meter.totalOf(loaded.used).input);
+        try testing.expectEqual(4, meter.totalOf(loaded.used).output);
+        options.journal = journal;
+        var resumed: Harness = undefined;
+        try resumed.initOptions(io, &.{.{ .text = &.{"next"} }}, options);
+        defer resumed.deinit();
+        const next = resumed.core.spawnFrom(arena, UnloadDir.sid, .{ .title = "next", .prompt = "go" }).ok;
+        try testing.expectEqual(2, next.number);
+        try resumed.waitQuiescent(UnloadDir.sid ++ "/2");
+    }
+}
+
+test "an ephemeral agent stays while a client views it or an agent below it works" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"top"}, .prompt = "top" },
+            .{ .text = &.{"below"}, .prompt = "below", .hold = true },
+        }, options);
+        defer harness.deinit();
+        const core = harness.core;
+        const top = core.spawnFrom(arena, core.id, .{
+            .title = "top",
+            .prompt = "top",
+            .ephemeral = true,
+            .hidden = true,
+        }).ok;
+        const below = core.spawnFrom(arena, top.agent, .{ .title = "below", .prompt = "below" }).ok;
+        core.releaseAgent(top.number);
+        core.releaseAgent(below.number);
+        try harness.waitQuiescent(top.agent);
+        try testing.expectEqual(2, core.sessions.items.len - 1);
+        try testing.expect(core.sessionWith(below.agent).?.hidden);
+        try testing.expectEqual(Session.Lifetime.parent, core.sessionWith(below.agent).?.lifetime);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{
+            .subscribe = .{ .agent = try testing.allocator.dupe(u8, top.agent) },
+        }));
+        harness.script.release();
+        try harness.waitQuiescent(below.agent);
+        try testing.expectEqual(3, core.sessions.items.len);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{
+            .unsubscribe = try testing.allocator.dupe(u8, top.agent),
+        }));
+        try waitForAgents(&harness, 1);
+        try harness.log.waitFor(.agent_removed, 2);
+    }
+}
+
+test "a restart waits for an ephemeral agent to end its work" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.restart = restart.hook();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .calls = &.{toolCall("a", "echo", "{\"text\":\"x\"}")}, .finish = .tool_calls, .hold = true },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        var exec: std.Io.Event = .unset;
+        restart.release = &exec;
+        defer exec.set(io);
+        const spawned = harness.core.spawnFrom(arena, harness.core.id, .{
+            .title = "a",
+            .prompt = "go",
+            .ephemeral = true,
+        }).ok;
+        harness.core.releaseAgent(spawned.number);
+        try harness.script.waitForCount(1);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try harness.log.waitFor(.restart_pending, 1);
+        harness.script.release();
+        try restart.called.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        try testing.expectEqual(2, harness.script.count());
+    }
+}
+
+test "a hidden agent is still hidden when the session resumes" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var store: UnloadDir = try .init(io, &options, .immediately);
+        defer store.deinit();
+        const child = UnloadDir.sid ++ "/1";
+        {
+            const journal = try testing.allocator.create(Journal);
+            try journal.create(io, store.sessions, UnloadDir.sid, "/work");
+            options.journal = journal;
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
+            defer harness.deinit();
+            _ = harness.core.spawnFrom(arena, UnloadDir.sid, .{ .title = "a", .prompt = "go", .hidden = true }).ok;
+            try harness.waitQuiescent(child);
+        }
+        options.journal = null;
+        var resumed: Harness = undefined;
+        try resumed.initOptions(io, &.{}, options);
+        defer resumed.deinit();
+        try resumed.waitQuiescent(child);
+        try testing.expect(resumed.core.sessionWith(child).?.hidden);
+    }
+}
+
 test "an agent stops at its time limit" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
@@ -29761,6 +30053,8 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
                 .call_id = "c1",
                 .depth = 1,
                 .quiet = false,
+                .hidden = false,
+                .lifetime = .session,
                 .title = "Helper",
                 .agent = .{ .name = "helper", .description = "Helper", .prompt = "Help" },
                 .selection = harness.core.root.selection,
