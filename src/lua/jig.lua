@@ -1232,6 +1232,7 @@ function jig.fs.path.temp() end
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level (clamped to model support). Defaults to `"off"`.
 ---@field max_output? integer Maximum output tokens for this request.
 ---@field timeout? number Request timeout in seconds. Defaults to `60`.
+---@field schema? table JSON Schema that the reply must match. Its `type` must be `"object"`. The call returns nil and an error string when the provider cannot enforce the schema or the reply is incomplete.
 
 ---@class jig.ModelUsage Token counts for one `jig.models.text` reply.
 ---@field input integer Uncached prompt tokens.
@@ -1240,7 +1241,8 @@ function jig.fs.path.temp() end
 ---@field cache_write integer Prompt tokens written to cache.
 
 ---@class jig.ModelTextReply Result of a `jig.models.text` call.
----@field text string Reply text.
+---@field text string Reply text. The JSON of `data` when the request has a `schema`.
+---@field data? table The decoded reply. Set when the request has a `schema`.
 ---@field thinking string Reasoning trace, or `""` when absent.
 ---@field finish "stop"|"length"|"tool_calls"|"filtered"|"other" Why the reply ended.
 ---@field model string Resolved `"provider/name"` used for the request.

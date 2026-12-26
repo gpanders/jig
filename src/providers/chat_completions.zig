@@ -98,6 +98,23 @@ pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.R
         try json.write(max_output);
     }
 
+    if (request.output_schema) |schema| {
+        try json.objectField("response_format");
+        try json.beginObject();
+        try json.objectField("type");
+        try json.write("json_schema");
+        try json.objectField("json_schema");
+        try json.beginObject();
+        try json.objectField("name");
+        try json.write("reply");
+        try json.objectField("strict");
+        try json.write(true);
+        try json.objectField("schema");
+        try json.print("{s}", .{schema});
+        try json.endObject();
+        try json.endObject();
+    }
+
     try json.objectField("messages");
     try json.beginArray();
     try json.write(.{ .role = "system", .content = request.system });
@@ -402,6 +419,23 @@ const test_model: models.Entry = .{
     .levels = .init(.{ .off = "none", .low = "low", .medium = null, .high = "high", .max = "max" }),
     .max_output = 4096,
 };
+
+test "an output schema goes into the request body" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{},
+        .tools = .empty,
+        .model = &test_model,
+        .level = .low,
+        .output_schema = "{\"type\":\"object\"}",
+    });
+    try http.expectJson(
+        \\{"type":"json_schema","json_schema":{"name":"reply","strict":true,"schema":{"type":"object"}}}
+    , body.get("response_format").?);
+}
 
 test "a request without tools has no tools field" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

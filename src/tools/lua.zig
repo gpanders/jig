@@ -183,8 +183,9 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "race: (fun(...): integer, boolean, ...), timeout: (fun(s: number, fn): boolean, ...) }}\n" ++
             "jig.async = {{}}\n" ++
             "---@param req {{ model?: string, system?: string, prompt?: string, messages?: table[], " ++
-            "thinking?: string, max_output?: integer, timeout?: number }}\n" ++
-            "---@return {{ text: string, thinking?: string, finish: string, model: string, usage: table }}? " ++
+            "thinking?: string, max_output?: integer, timeout?: number, schema?: table }}\n" ++
+            "---@return {{ text: string, data?: table, thinking?: string, finish: string, model: string, " ++
+            "usage: table }}? " ++
             "reply, string? err\n" ++
             "function jig.models.text(req) end\n" ++
             "---@param req {{ data: string, media_type: string, model?: string, language?: string, " ++
@@ -773,6 +774,7 @@ fn dupeChatRequest(arena: Allocator, req: provider.ChatRequest) Allocator.Error!
         .messages = messages,
         .thinking = req.thinking,
         .max_output = req.max_output,
+        .schema = if (req.schema) |raw| try arena.dupe(u8, raw) else null,
         .timeout_ns = req.timeout_ns,
         .agent = req.agent,
         .abort = req.abort,
@@ -784,6 +786,7 @@ fn dupeChatOutcome(arena: Allocator, outcome: provider.ChatOutcome) Allocator.Er
     return switch (outcome) {
         .ok => |reply| .{ .ok = .{
             .text = try arena.dupe(u8, reply.text),
+            .data = if (reply.data != null) try parseReplyData(arena, reply.text) else null,
             .thinking = try arena.dupe(u8, reply.thinking),
             .finish = reply.finish,
             .model = try arena.dupe(u8, reply.model),
@@ -792,6 +795,15 @@ fn dupeChatOutcome(arena: Allocator, outcome: provider.ChatOutcome) Allocator.Er
         .err => |msg| .{ .err = try arena.dupe(u8, msg) },
         .oom => .oom,
     };
+}
+
+/// Decodes the text of a reply that was valid JSON when it was received.
+fn parseReplyData(arena: Allocator, text: []const u8) Allocator.Error!std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{ .allocate = .alloc_always }) catch |err|
+        switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => unreachable,
+        };
 }
 
 fn dupeTranscribeRequest(
@@ -7371,6 +7383,42 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
     try testing.expectEqualStrings("echo:default:par:a|echo:default:par:b", out.text);
     try testing.expectEqual(@as(u32, 4), fake.calls.load(.acquire));
     try testing.expect(fake.peak_active.load(.acquire) >= 2);
+}
+
+test "lua tool sends a schema with jig.models.text and returns the reply's data" {
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+    const FakeModel = struct {
+        fn text(_: *anyopaque, a: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
+            const sent = req.schema orelse return .{ .err = "no schema" };
+            if (!std.mem.eql(u8, sent, "{\"type\":\"object\"}")) return .{ .err = "wrong schema" };
+            const reply = a.dupe(u8, "{\"route\":\"wake\",\"ids\":[4,5]}") catch return .oom;
+            return .{ .ok = .{
+                .text = reply,
+                .data = std.json.parseFromSliceLeaky(std.json.Value, a, reply, .{}) catch return .oom,
+                .thinking = "",
+                .finish = .stop,
+                .model = "fake/default",
+                .usage = .{},
+            } };
+        }
+    };
+    var fake: FakeModel = .{};
+    var ctx = dir.context();
+    ctx.env.gpa = testing.allocator;
+    ctx.runtime = .{ .ptr = &fake, .vtable = &.{ .model_text = FakeModel.text } };
+    const out = try execute(ctx, arena, .{ .script = .{ .value =
+        \\local function ask()
+        \\  local reply, err = jig.models.text({ prompt = "hi", schema = { type = "object" } })
+        \\  assert(reply, err)
+        \\  return reply.data.route .. reply.data.ids[2]
+        \\end
+        \\local results = jig.async.all(ask, ask)
+        \\return ask() .. results[1] .. results[2]
+    } });
+    try testing.expectEqualStrings("wake5wake5wake5", out.text);
+    try testing.expect(!out.is_error);
 }
 
 test "lua tool exposes read-only introspection and withholds host capabilities" {

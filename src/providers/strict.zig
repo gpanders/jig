@@ -67,6 +67,14 @@ pub fn transform(arena: Allocator, raw_schema_json: []const u8, mode: Mode) Allo
     };
 }
 
+/// Returns `raw_schema_json` in the form that a provider with `mode` enforces
+/// on a reply's text, or null when the provider cannot enforce it.
+pub fn outputSchema(arena: Allocator, raw_schema_json: []const u8, mode: Mode) Allocator.Error!?[]const u8 {
+    const result = try transform(arena, raw_schema_json, mode) orelse return null;
+    if (mode == .anthropic and result.optional_params > anthropic_max_optional_params) return null;
+    return result.json;
+}
+
 /// Selects strict schemas for Anthropic within `anthropic_max_optional_params`
 /// and `anthropic_max_strict_tools`, prioritizing tools with the fewest
 /// optional parameters (ties broken by input order). Returned entries are

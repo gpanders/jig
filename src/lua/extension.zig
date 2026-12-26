@@ -17365,6 +17365,43 @@ test "jig.models.text asks for the agent of the callback that calls it" {
     }
 }
 
+test "jig.models.text sends its schema and returns the reply's data" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool { name = "route", execute = function()
+            \\  local schema = { type = "object", properties = { ids = { type = "array" } } }
+            \\  local reply = assert(jig.models.text({ prompt = "hi", schema = schema }))
+            \\  return reply.data.route .. #reply.data.ids .. reply.text
+            \\end }
+        );
+        const FakeModel = struct {
+            fn chat(_: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
+                const sent = req.schema orelse return .{ .err = "no schema" };
+                if (std.mem.find(u8, sent, "\"ids\":{\"type\":\"array\"}") == null) return .{ .err = sent };
+                const text = "{\"route\":\"wake\",\"ids\":[4,5]}";
+                const data = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return .oom;
+                return .{ .ok = .{
+                    .text = text,
+                    .data = data,
+                    .thinking = "",
+                    .finish = .stop,
+                    .model = "m",
+                    .usage = .{},
+                } };
+            }
+        };
+        var fake: FakeModel = .{};
+        t.host.core = .{ .ctx = &fake, .chat = FakeModel.chat };
+        try testing.expectEqualStrings("wake2{\"route\":\"wake\",\"ids\":[4,5]}", t.call("route", "{}").text);
+    }
+}
+
 test "jig.models.text validates args, returns reply or nil+err, and yields for other hooks" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
@@ -17386,6 +17423,8 @@ test "jig.models.text validates args, returns reply or nil+err, and yields for o
             \\assert(not pcall(jig.models.text, { prompt = "a", thinking = "ultra" }))
             \\assert(not pcall(jig.models.text, { prompt = "a", max_output = 0 }))
             \\assert(not pcall(jig.models.text, { prompt = "a", timeout = -1 }))
+            \\assert(not pcall(jig.models.text, { prompt = "a", schema = "object" }))
+            \\assert(not pcall(jig.models.text, { prompt = "a", schema = { type = "array" } }))
             \\jig.tool { name = "ask", execute = function(_, args)
             \\  local reply, e = jig.models.text({
             \\    model = args.model,

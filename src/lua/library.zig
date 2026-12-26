@@ -1781,9 +1781,31 @@ pub fn parseModelTextRequest(state: State, index: c_int, arena: std.mem.Allocato
     }
     c.lua_pop(state, 1);
 
+    const schema: ?[]const u8 = switch (c.lua_getfield(state, abs, "schema")) {
+        c.LUA_TNIL => null,
+        c.LUA_TTABLE => blk: {
+            if (c.lua_getfield(state, -1, "type") != c.LUA_TSTRING or
+                !std.mem.eql(u8, lua.string(state, -1) orelse "", "object"))
+            {
+                lua.raise(state, "jig.models.text: schema.type must be \"object\"", .{});
+            }
+            c.lua_pop(state, 1);
+            break :blk json: {
+                var problem: []const u8 = "";
+                break :json lua.toJson(arena, state, c.lua_absindex(state, -1), &problem) catch |err| switch (err) {
+                    error.OutOfMemory => outOfMemory(state),
+                    error.Unsupported => lua.raise(state, "jig.models.text: schema: {s}", .{problem}),
+                };
+            };
+        },
+        else => lua.raise(state, "jig.models.text: schema must be a table", .{}),
+    };
+    c.lua_pop(state, 1);
+
     return .{
         .model = model_name,
         .system = system,
+        .schema = schema,
         .messages = messages_list.items,
         .thinking = thinking,
         .max_output = max_output,
@@ -1807,6 +1829,10 @@ pub fn pushChatOutcomePair(state: State, outcome: provider.ChatOutcome) void {
                     .cache_write = reply.usage.cache_write,
                 },
             });
+            if (reply.data) |data| {
+                lua.pushJson(state, data);
+                c.lua_setfield(state, -2, "data");
+            }
             c.lua_pushnil(state);
         },
         .err => |message| {

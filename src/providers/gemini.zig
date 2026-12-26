@@ -102,12 +102,18 @@ fn writeTools(json: *std.json.Stringify, set: provider.ToolSet) std.Io.Writer.Er
 fn writeGenerationConfig(json: *std.json.Stringify, request: provider.Request) std.Io.Writer.Error!void {
     const level = request.model.levels.get(request.level);
     const max_output = request.maxOutput();
-    if (max_output == 0 and level == null) return;
+    if (max_output == 0 and level == null and request.output_schema == null) return;
     try json.objectField("generationConfig");
     try json.beginObject();
     if (max_output > 0) {
         try json.objectField("maxOutputTokens");
         try json.write(max_output);
+    }
+    if (request.output_schema) |schema| {
+        try json.objectField("responseMimeType");
+        try json.write("application/json");
+        try json.objectField("responseJsonSchema");
+        try json.print("{s}", .{schema});
     }
     if (level) |value| {
         try json.objectField("thinkingConfig");
@@ -468,6 +474,23 @@ const test_model: models.Entry = .{
     .levels = .init(.{ .off = null, .low = "low", .medium = "medium", .high = "high", .max = "xhigh" }),
     .max_output = 65536,
 };
+
+test "an output schema goes into the request body" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{},
+        .tools = .empty,
+        .model = &test_model,
+        .level = .low,
+        .output_schema = "{\"type\":\"object\"}",
+    });
+    const config = body.get("generationConfig").?.object;
+    try testing.expectEqualStrings("application/json", config.get("responseMimeType").?.string);
+    try http.expectJson("{\"type\":\"object\"}", config.get("responseJsonSchema").?);
+}
 
 test "the body holds the system prompt, the contents by role, the tools and the thinking level" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

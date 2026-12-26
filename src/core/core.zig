@@ -26,6 +26,7 @@ const chat_completions = @import("../providers/chat_completions.zig");
 const http = @import("../providers/http.zig");
 const models = @import("../providers/models.zig");
 const provider = @import("../providers/provider.zig");
+const strict = @import("../providers/strict.zig");
 const provider_testing = @import("../providers/testing.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const Sandbox = sandbox.Sandbox;
@@ -1840,6 +1841,13 @@ pub const Core = struct {
 
         const entry = resolved.entry;
         const level = models.clamp(&entry, req.thinking);
+        const output_schema: ?[]const u8 = if (req.schema) |raw| schema: {
+            const enforced = outputSchemaFor(arena, &entry, raw) catch return .oom;
+            break :schema enforced orelse return .{ .err = arena.print(
+                "the model {s} cannot enforce this schema",
+                .{resolved.full_name},
+            ) catch return .oom };
+        } else null;
 
         var call_abort: Latch = .{};
         var stop_event: std.Io.Event = .unset;
@@ -1918,6 +1926,7 @@ pub const Core = struct {
                 .model = &entry,
                 .level = level,
                 .max_output = req.max_output,
+                .output_schema = output_schema,
             },
             sink,
             &call_abort,
@@ -1941,15 +1950,49 @@ pub const Core = struct {
             if (collector.usage.total() > 0) self.chatUsage(agent, &entry, resolved.full_name, collector.usage);
         }
         if (collector.oom) return .oom;
-        const text = arena.dupe(u8, collector.text.items) catch return .oom;
+        var text: []const u8 = arena.dupe(u8, collector.text.items) catch return .oom;
+        var data: ?std.json.Value = null;
+        if (req.schema) |raw| {
+            if (finish != .stop) return .{ .err = arena.print(
+                "the reply is incomplete: {s}",
+                .{switch (finish) {
+                    .length => "it reached the output limit",
+                    .filtered => "the provider refused or filtered it",
+                    .tool_calls, .other, .stop => "it ended early",
+                }},
+            ) catch return .oom };
+            text = strict.stripNulls(arena, raw, text) catch return .oom;
+            const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return .oom,
+                else => return .{ .err = "the reply is not valid JSON" },
+            };
+            if (value != .object) return .{ .err = "the reply is not a JSON object" };
+            data = value;
+        }
         const thinking = arena.dupe(u8, collector.thinking.items) catch return .oom;
         return .{ .ok = .{
             .text = text,
+            .data = data,
             .thinking = thinking,
             .finish = finish,
             .model = resolved.full_name,
             .usage = collector.usage,
         } };
+    }
+
+    /// Returns `raw` in the form that the provider of `entry` enforces, or null
+    /// when it cannot enforce it.
+    fn outputSchemaFor(
+        arena: std.mem.Allocator,
+        entry: *const models.Entry,
+        raw: []const u8,
+    ) std.mem.Allocator.Error!?[]const u8 {
+        return switch (entry.shape) {
+            .chat_completions, .openai_responses => strict.outputSchema(arena, raw, .openai),
+            .anthropic_messages => strict.outputSchema(arena, raw, .anthropic),
+            .gemini => raw,
+            else => null,
+        };
     }
 
     /// Runs a one-shot audio transcription on `req.model` or else the default
@@ -7543,6 +7586,49 @@ test "the agent records the conversation, the usage and the selection in its jou
         try testing.expectEqual(1, std.mem.count(u8, text, "\"type\":\"selection\""));
         try testing.expectEqual(1, std.mem.count(u8, text, "\"type\":\"tool_result\""));
         try testing.expect(std.mem.find(u8, text, "\"summary\":{\"text\":\"") != null);
+    }
+}
+
+test "a chat request with a schema returns the decoded object or an error" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{ "{\"route\":", "\"wake\",\"note\":null}" } },
+            .{ .text = &.{"{\"route\":\"wa"}, .finish = .length },
+            .{ .text = &.{"I cannot help"}, .finish = .filtered },
+            .{ .text = &.{"I cannot help"} },
+            .{ .text = &.{"[1]"} },
+        }, testOptions(&.{}));
+        defer harness.deinit();
+        const schema =
+            \\{"type":"object","properties":{"route":{"type":"string"},"note":{"type":"string"}},"required":["route"]}
+        ;
+        const request: provider.ChatRequest = .{
+            .agent = harness.core.root.agentId(),
+            .messages = &.{.{ .user = .{ .text = "hi" } }},
+            .schema = schema,
+        };
+        const reply = harness.core.chat(arena, request).ok;
+        try testing.expectEqualStrings("{\"route\":\"wake\"}", reply.text);
+        const data = reply.data orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("wake", data.object.get("route").?.string);
+        for ([_][]const u8{
+            "the reply is incomplete: it reached the output limit",
+            "the reply is incomplete: the provider refused or filtered it",
+            "the reply is not valid JSON",
+            "the reply is not a JSON object",
+        }) |problem| try testing.expectEqualStrings(problem, harness.core.chat(arena, request).err);
+
+        var open = request;
+        open.schema = "{\"type\":\"object\",\"properties\":{\"any\":{\"oneOf\":[]}}}";
+        try testing.expectStringEndsWith(harness.core.chat(arena, open).err, " cannot enforce this schema");
+        try testing.expectEqual(5, harness.script.count());
     }
 }
 

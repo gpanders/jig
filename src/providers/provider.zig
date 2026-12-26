@@ -288,6 +288,9 @@ pub const Request = struct {
     level: protocol.Level = .off,
     /// Overrides `model.max_output` for this request when non-null.
     max_output: ?u32 = null,
+    /// JSON Schema of the reply's text, in the form that `strict.outputSchema`
+    /// returns for the model's shape. Null for free text.
+    output_schema: ?[]const u8 = null,
     /// Session affinity identifier for providers that declare `session_header`.
     session_id: []const u8 = "",
     /// Cache-warming ping: avoid writing a tail cache breakpoint or mutating
@@ -310,6 +313,8 @@ pub const ChatRequest = struct {
     messages: []const Message,
     thinking: protocol.Level = .off,
     max_output: ?u32 = null,
+    /// JSON Schema that the reply must match. Its root must be an object.
+    schema: ?[]const u8 = null,
     /// Timeout in nanoseconds; 0 disables the timeout.
     timeout_ns: i96 = 60 * std.time.ns_per_s,
     abort: ?*const Latch = null,
@@ -318,6 +323,8 @@ pub const ChatRequest = struct {
 
 pub const ChatReply = struct {
     text: []const u8,
+    /// The value of `text` when the request had a schema. Always an object.
+    data: ?std.json.Value = null,
     thinking: []const u8,
     finish: Finish,
     model: []const u8,

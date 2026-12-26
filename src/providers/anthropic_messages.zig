@@ -132,18 +132,35 @@ fn writeRequest(
     try json.objectField("max_tokens");
     const max_output = request.maxOutput();
     try json.write(if (max_output > 0) max_output else default_max_tokens);
-    switch (thinkingOf(request)) {
+    const thinking = thinkingOf(request);
+    switch (thinking) {
         .none => {},
         .off => |kind| {
             try json.objectField("thinking");
             try json.write(.{ .type = kind });
         },
-        .adaptive => |effort| {
+        .adaptive => {
             try json.objectField("thinking");
             try json.write(.{ .type = "adaptive" });
-            try json.objectField("output_config");
-            try json.write(.{ .effort = effort });
         },
+    }
+    if (thinking == .adaptive or request.output_schema != null) {
+        try json.objectField("output_config");
+        try json.beginObject();
+        if (thinking == .adaptive) {
+            try json.objectField("effort");
+            try json.write(thinking.adaptive);
+        }
+        if (request.output_schema) |schema| {
+            try json.objectField("format");
+            try json.beginObject();
+            try json.objectField("type");
+            try json.write("json_schema");
+            try json.objectField("schema");
+            try json.print("{s}", .{schema});
+            try json.endObject();
+        }
+        try json.endObject();
     }
     if (thread.on) {
         try json.objectField("thread");
@@ -1111,6 +1128,23 @@ const test_model: models.Entry = .{
 };
 
 const expectJson = http.expectJson;
+
+test "an output schema goes into the request body" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{},
+        .tools = .empty,
+        .model = &test_model,
+        .level = .low,
+        .output_schema = "{\"type\":\"object\"}",
+    });
+    try expectJson(
+        \\{"effort":"low","format":{"type":"json_schema","schema":{"type":"object"}}}
+    , body.get("output_config").?);
+}
 
 test "a prompt's images come before its text for vision models or become a note otherwise" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
