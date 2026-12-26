@@ -3,10 +3,6 @@ import { test } from "node:test";
 import { Display, Transcript, type TranscriptMessage } from "../src/transcript/model.svelte.ts";
 
 Object.assign(globalThis, {
-  markdownit: () => {
-    const md = { disable: () => md, render: (s: string) => s, renderer: { rules: {} } };
-    return md;
-  },
   hljs: {
     getLanguage: (lang: string) => (lang === "xml" ? {} : undefined),
     highlight: (code: string) => ({ value: code }),

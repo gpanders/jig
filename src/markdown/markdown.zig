@@ -5,7 +5,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const trace = @import("../base/trace.zig");
 const helpers = @import("../testing.zig");
 const source = @import("source.zig");
 const Builder = source.Builder;
@@ -73,20 +72,22 @@ pub const Options = struct {
     sources: bool = true,
     /// Turn text that starts with `http://`, `https://`, or `www.` into a link.
     bare_links: bool = false,
+    /// Keep the tabs in the indentation of code. When false, each tab is
+    /// spaces up to the next multiple of four columns.
+    keep_tabs: bool = false,
 };
 
 /// Parses `text` into blocks. Returned slices point into `text` or `arena`,
 /// and spans are byte offsets into `text`.
 pub fn parse(arena: Allocator, text: []const u8, options: Options) Allocator.Error!Document {
-    const trace_span = trace.begin("markdown.parse");
-    defer trace_span.end();
     std.debug.assert(text.len <= std.math.maxInt(u32) / 4);
-    var parser: Parser = .{ .arena = arena, .buffer = text, .options = options };
+    var parser: Parser = .{ .arena = arena, .text_input = text, .buffer = text, .options = options };
     const expanded = indentHasTab(text);
     if (expanded) {
-        const tabs = try expandTabs(arena, text, options.sources);
+        const keep_map = options.sources or options.keep_tabs;
+        const tabs = try expandTabs(arena, text, keep_map);
         parser.buffer = tabs.text;
-        if (options.sources) parser.map = tabs.pieces;
+        if (keep_map) parser.map = tabs.pieces;
     }
     const line_cap = if (parser.buffer.len > 0) std.mem.count(u8, parser.buffer, "\n") + 1 else 0;
     var lines: std.ArrayList([]const u8) = try .initCapacity(arena, line_cap);
@@ -116,6 +117,29 @@ pub fn parse(arena: Allocator, text: []const u8, options: Options) Allocator.Err
         .nodes = parser.nodes.items,
         .has_definitions = has_definitions,
     };
+}
+
+/// The length of the part of `text` whose blocks cannot change when more text
+/// is added at its end. `document` is the parse of `text`.
+pub fn finishedLength(arena: Allocator, text: []const u8, document: Document) Allocator.Error!usize {
+    if (document.starts.len <= 1 or document.has_definitions) return 0;
+    const complete = if (std.mem.findScalarLast(u8, text, '\n')) |nl| nl + 1 else 0;
+    if (complete == 0) return 0;
+    if (complete == text.len) return document.starts[document.starts.len - 1];
+    const last = document.starts[document.starts.len - 1];
+    const may_continue = document.blocks[document.blocks.len - 2] == .list;
+    if (last == complete and endsWithBlankLine(text[0..complete]) and !may_continue) return last;
+    if (document.starts[1] >= complete) return 0;
+    const finished = try parse(arena, text[0..complete], .{ .sources = false });
+    return if (finished.starts.len > 1) finished.starts[finished.starts.len - 1] else 0;
+}
+
+fn endsWithBlankLine(text: []const u8) bool {
+    std.debug.assert(text.len > 0);
+    std.debug.assert(text[text.len - 1] == '\n');
+    const body = text[0 .. text.len - 1];
+    const line_start = if (std.mem.findScalarLast(u8, body, '\n')) |nl| nl + 1 else 0;
+    return std.mem.findNone(u8, body[line_start..], " \t\r") == null;
 }
 
 fn mapLinesToOffsets(text: []const u8, starts: []usize) void {
@@ -177,6 +201,8 @@ const block_depth_max: u8 = 64;
 
 const Parser = struct {
     arena: Allocator,
+    text_input: []const u8,
+    /// The input with the tabs in its indentation as spaces.
     buffer: []const u8,
     /// Maps `buffer` bytes back to the input when `buffer` was tab-expanded.
     map: ?[]const Piece = null,
@@ -241,6 +267,27 @@ const Parser = struct {
         const at = out.len();
         try out.text.appendSlice(self.arena, bytes);
         try self.addPieces(out, bytes, at);
+    }
+
+    /// Appends a line of code. `bytes` is the part of the line after the
+    /// indentation of the blocks that hold the code.
+    fn appendCode(self: *Parser, out: *Builder, bytes: []const u8) Allocator.Error!void {
+        const map = if (self.options.keep_tabs) self.map else null;
+        const pieces = map orelse return self.append(out, bytes);
+        if (bytes.len == 0) return;
+        const piece = source.pieceAt(pieces, self.offset(bytes.ptr)) orelse return self.append(out, bytes);
+        const indent = self.text_input[piece.src.start..piece.src.end];
+        if (piece.len == indent.len or std.mem.findNone(u8, indent, " \t") != null) return self.append(out, bytes);
+        const from = self.offset(bytes.ptr) - piece.at;
+        var columns: usize = 0;
+        for (indent) |char| {
+            const next = columns + if (char == '\t') 4 - columns % 4 else 1;
+            defer columns = next;
+            if (next <= from) continue;
+            const kept = if (columns >= from) &[_]u8{char} else "    "[0 .. next - from];
+            try out.append(self.arena, kept, piece.src);
+        }
+        try self.append(out, bytes[@min(piece.len - from, bytes.len)..]);
     }
 
     fn addPieces(self: *Parser, out: *Builder, bytes: []const u8, at: u32) Allocator.Error!void {
@@ -442,7 +489,7 @@ fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(us
             const code_lines = lines[index .. last + 1];
             var text = p.builder();
             for (code_lines, 0..) |code_line, at| {
-                if (code_line.len >= 4) try p.append(&text, code_line[4..]);
+                if (code_line.len >= 4) try p.appendCode(&text, code_line[4..]);
                 try text.append(arena, "\n", .{ .start = p.lineEnd(code_line), .end = nextStart(p, code_lines, at) });
             }
             const code = text.finish();
@@ -457,7 +504,7 @@ fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(us
             var text = p.builder();
             var end = index + 1;
             while (end < lines.len and !closesFence(lines[end], fence)) : (end += 1) {
-                try p.append(&text, dedent(lines[end], fence.indent));
+                try p.appendCode(&text, dedent(lines[end], fence.indent));
                 try text.append(arena, "\n", .{ .start = p.lineEnd(lines[end]), .end = nextStart(p, lines, end) });
             }
             const info = std.mem.sliceTo(fence.info, ' ');
@@ -1733,11 +1780,21 @@ fn unescape(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
-/// The blocks as an HTML fragment with no document wrapper, in the form of
-/// the CommonMark reference renderer.
-pub fn toHtml(arena: Allocator, blocks: []const Block) Allocator.Error![]const u8 {
+pub const HtmlOptions = struct {
+    /// Show each line end in a paragraph as a line break.
+    breaks: bool = false,
+    /// Attributes for the tag of each link, after a space.
+    link_attributes: []const u8 = "",
+    /// Appends the HTML of a code block.
+    code: *const fn (Allocator, *std.ArrayList(u8), Block.Code) Allocator.Error!void = &htmlCode,
+};
+
+/// The blocks as an HTML fragment with no document wrapper. With the default
+/// options, it has the form of the CommonMark reference renderer. Link targets
+/// that could run a script are left out.
+pub fn toHtml(arena: Allocator, blocks: []const Block, options: HtmlOptions) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try htmlBlocks(arena, &out, blocks, false);
+    try (Html{ .arena = arena, .out = &out, .options = options }).writeBlocks(blocks, false);
     return out.items;
 }
 
@@ -1745,130 +1802,154 @@ fn newline(arena: Allocator, out: *std.ArrayList(u8)) Allocator.Error!void {
     if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(arena, '\n');
 }
 
-fn htmlBlocks(arena: Allocator, out: *std.ArrayList(u8), blocks: []const Block, tight: bool) Allocator.Error!void {
-    for (blocks) |block| switch (block) {
-        .paragraph => |content| {
-            if (tight) {
-                try htmlInlines(arena, out, content);
-            } else {
-                try newline(arena, out);
-                try out.appendSlice(arena, "<p>");
-                try htmlInlines(arena, out, content);
-                try out.appendSlice(arena, "</p>\n");
-            }
-        },
-        .heading => |heading| {
-            try newline(arena, out);
-            try out.print(arena, "<h{d}>", .{heading.level});
-            try htmlInlines(arena, out, heading.content);
-            try out.print(arena, "</h{d}>\n", .{heading.level});
-        },
-        .code => |code| {
-            try newline(arena, out);
-            if (code.info.text.len > 0) {
-                try out.appendSlice(arena, "<pre><code class=\"language-");
-                try escape(arena, out, code.info.text);
-                try out.appendSlice(arena, "\">");
-            } else {
-                try out.appendSlice(arena, "<pre><code>");
-            }
-            try escape(arena, out, code.text.text);
-            try out.appendSlice(arena, "</code></pre>\n");
-        },
-        .quote => |inner| {
-            try newline(arena, out);
-            try out.appendSlice(arena, "<blockquote>\n");
-            try htmlBlocks(arena, out, inner, false);
-            try newline(arena, out);
-            try out.appendSlice(arena, "</blockquote>\n");
-        },
-        .list => |list| {
-            try newline(arena, out);
-            const tag = if (list.ordered) "ol" else "ul";
-            if (list.ordered and list.start != 1) {
-                try out.print(arena, "<ol start=\"{d}\">\n", .{list.start});
-            } else {
-                try out.print(arena, "<{s}>\n", .{tag});
-            }
-            for (list.items) |item| {
-                try out.appendSlice(arena, "<li>");
-                try htmlBlocks(arena, out, item, list.tight);
-                if (item.len > 0 and !(list.tight and item[item.len - 1] == .paragraph)) try newline(arena, out);
-                try out.appendSlice(arena, "</li>\n");
-            }
-            try out.print(arena, "</{s}>\n", .{tag});
-        },
-        .rule => {
-            try newline(arena, out);
-            try out.appendSlice(arena, "<hr />\n");
-        },
-        .table => |table| {
-            try newline(arena, out);
-            try out.appendSlice(arena, "<table>\n<thead>\n<tr>\n");
-            for (table.head, table.aligns) |cell, alignment| try htmlCell(arena, out, "th", cell, alignment);
-            try out.appendSlice(arena, "</tr>\n</thead>\n");
-            if (table.rows.len > 0) {
-                try out.appendSlice(arena, "<tbody>\n");
-                for (table.rows) |row| {
-                    try out.appendSlice(arena, "<tr>\n");
-                    for (row, table.aligns) |cell, alignment| try htmlCell(arena, out, "td", cell, alignment);
-                    try out.appendSlice(arena, "</tr>\n");
-                }
-                try out.appendSlice(arena, "</tbody>\n");
-            }
-            try out.appendSlice(arena, "</table>\n");
-        },
-    };
+fn htmlCode(arena: Allocator, out: *std.ArrayList(u8), code: Block.Code) Allocator.Error!void {
+    if (code.info.text.len > 0) {
+        try out.appendSlice(arena, "<pre><code class=\"language-");
+        try escape(arena, out, code.info.text);
+        try out.appendSlice(arena, "\">");
+    } else {
+        try out.appendSlice(arena, "<pre><code>");
+    }
+    try escape(arena, out, code.text.text);
+    try out.appendSlice(arena, "</code></pre>\n");
 }
 
-fn htmlCell(
+const Html = struct {
     arena: Allocator,
     out: *std.ArrayList(u8),
-    tag: []const u8,
-    cell: []const Inline,
-    alignment: Align,
-) Allocator.Error!void {
-    if (alignment == .none) {
-        try out.print(arena, "<{s}>", .{tag});
-    } else {
-        try out.print(arena, "<{s} align=\"{t}\">", .{ tag, alignment });
-    }
-    try htmlInlines(arena, out, cell);
-    try out.print(arena, "</{s}>\n", .{tag});
-}
+    options: HtmlOptions,
 
-fn htmlInlines(arena: Allocator, out: *std.ArrayList(u8), inlines: []const Inline) Allocator.Error!void {
-    for (inlines) |piece| switch (piece) {
-        .text => |text| try escape(arena, out, text.text),
-        .code => |code| {
-            try out.appendSlice(arena, "<code>");
-            try escape(arena, out, code.text);
-            try out.appendSlice(arena, "</code>");
-        },
-        .emphasis => |inner| try wrap(arena, out, "em", inner),
-        .strong => |inner| try wrap(arena, out, "strong", inner),
-        .strike => |inner| try wrap(arena, out, "del", inner),
-        .link => |link| {
-            if (!isSafe(link.url)) {
-                try htmlInlines(arena, out, link.content);
-                continue;
-            }
-            try out.appendSlice(arena, "<a href=\"");
-            try escape(arena, out, link.url);
-            try out.append(arena, '"');
-            if (link.title.len > 0) {
-                try out.appendSlice(arena, " title=\"");
-                try escape(arena, out, link.title);
+    fn writeBlocks(self: Html, blocks: []const Block, tight: bool) Allocator.Error!void {
+        const arena = self.arena;
+        const out = self.out;
+        for (blocks) |block| switch (block) {
+            .paragraph => |content| {
+                if (tight) {
+                    try self.writeInlines(content);
+                } else {
+                    try newline(arena, out);
+                    try out.appendSlice(arena, "<p>");
+                    try self.writeInlines(content);
+                    try out.appendSlice(arena, "</p>\n");
+                }
+            },
+            .heading => |heading| {
+                try newline(arena, out);
+                try out.print(arena, "<h{d}>", .{heading.level});
+                try self.writeInlines(heading.content);
+                try out.print(arena, "</h{d}>\n", .{heading.level});
+            },
+            .code => |code| {
+                try newline(arena, out);
+                try self.options.code(arena, out, code);
+            },
+            .quote => |inner| {
+                try newline(arena, out);
+                try out.appendSlice(arena, "<blockquote>\n");
+                try self.writeBlocks(inner, false);
+                try newline(arena, out);
+                try out.appendSlice(arena, "</blockquote>\n");
+            },
+            .list => |list| {
+                try newline(arena, out);
+                const tag = if (list.ordered) "ol" else "ul";
+                if (list.ordered and list.start != 1) {
+                    try out.print(arena, "<ol start=\"{d}\">\n", .{list.start});
+                } else {
+                    try out.print(arena, "<{s}>\n", .{tag});
+                }
+                for (list.items) |item| {
+                    try out.appendSlice(arena, "<li>");
+                    try self.writeBlocks(item, list.tight);
+                    if (item.len > 0 and !(list.tight and item[item.len - 1] == .paragraph)) try newline(arena, out);
+                    try out.appendSlice(arena, "</li>\n");
+                }
+                try out.print(arena, "</{s}>\n", .{tag});
+            },
+            .rule => {
+                try newline(arena, out);
+                try out.appendSlice(arena, "<hr />\n");
+            },
+            .table => |table| {
+                try newline(arena, out);
+                try out.appendSlice(arena, "<table>\n<thead>\n<tr>\n");
+                for (table.head, table.aligns) |cell, alignment| try self.writeCell("th", cell, alignment);
+                try out.appendSlice(arena, "</tr>\n</thead>\n");
+                if (table.rows.len > 0) {
+                    try out.appendSlice(arena, "<tbody>\n");
+                    for (table.rows) |row| {
+                        try out.appendSlice(arena, "<tr>\n");
+                        for (row, table.aligns) |cell, alignment| try self.writeCell("td", cell, alignment);
+                        try out.appendSlice(arena, "</tr>\n");
+                    }
+                    try out.appendSlice(arena, "</tbody>\n");
+                }
+                try out.appendSlice(arena, "</table>\n");
+            },
+        };
+    }
+
+    fn writeCell(
+        self: Html,
+        tag: []const u8,
+        cell: []const Inline,
+        alignment: Align,
+    ) Allocator.Error!void {
+        const arena = self.arena;
+        const out = self.out;
+        if (alignment == .none) {
+            try out.print(arena, "<{s}>", .{tag});
+        } else {
+            try out.print(arena, "<{s} align=\"{t}\">", .{ tag, alignment });
+        }
+        try self.writeInlines(cell);
+        try out.print(arena, "</{s}>\n", .{tag});
+    }
+
+    fn writeInlines(self: Html, inlines: []const Inline) Allocator.Error!void {
+        const arena = self.arena;
+        const out = self.out;
+        for (inlines) |piece| switch (piece) {
+            .text => |text| try escape(arena, out, text.text),
+            .code => |code| {
+                try out.appendSlice(arena, "<code>");
+                try escape(arena, out, code.text);
+                try out.appendSlice(arena, "</code>");
+            },
+            .emphasis => |inner| try self.wrap("em", inner),
+            .strong => |inner| try self.wrap("strong", inner),
+            .strike => |inner| try self.wrap("del", inner),
+            .link => |link| {
+                if (!isSafe(link.url)) {
+                    try self.writeInlines(link.content);
+                    continue;
+                }
+                try out.appendSlice(arena, "<a href=\"");
+                try escape(arena, out, link.url);
                 try out.append(arena, '"');
-            }
-            try out.append(arena, '>');
-            try htmlInlines(arena, out, link.content);
-            try out.appendSlice(arena, "</a>");
-        },
-        .soft_break => try out.append(arena, '\n'),
-        .hard_break => try out.appendSlice(arena, "<br />\n"),
-    };
-}
+                if (link.title.len > 0) {
+                    try out.appendSlice(arena, " title=\"");
+                    try escape(arena, out, link.title);
+                    try out.append(arena, '"');
+                }
+                try out.appendSlice(arena, self.options.link_attributes);
+                try out.append(arena, '>');
+                try self.writeInlines(link.content);
+                try out.appendSlice(arena, "</a>");
+            },
+            .soft_break => try out.appendSlice(arena, if (self.options.breaks) "<br />\n" else "\n"),
+            .hard_break => try out.appendSlice(arena, "<br />\n"),
+        };
+    }
+
+    fn wrap(self: Html, tag: []const u8, inner: []const Inline) Allocator.Error!void {
+        const arena = self.arena;
+        const out = self.out;
+        try out.print(arena, "<{s}>", .{tag});
+        try self.writeInlines(inner);
+        try out.print(arena, "</{s}>", .{tag});
+    }
+};
 
 /// Whether a browser can open `url` without running a script from it or
 /// reading a local file.
@@ -1877,12 +1958,6 @@ fn isSafe(url: []const u8) bool {
         if (std.ascii.startsWithIgnoreCase(url, scheme)) return false;
     }
     return true;
-}
-
-fn wrap(arena: Allocator, out: *std.ArrayList(u8), tag: []const u8, inner: []const Inline) Allocator.Error!void {
-    try out.print(arena, "<{s}>", .{tag});
-    try htmlInlines(arena, out, inner);
-    try out.print(arena, "</{s}>", .{tag});
 }
 
 fn escape(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
@@ -1954,9 +2029,9 @@ test "the parse matches CommonMark and GFM for each supported construct" {
 
     var failed: usize = 0;
     for (conformance) |case| {
-        const html = try toHtml(arena, (try parse(arena, case[0], .{})).blocks);
+        const html = try toHtml(arena, (try parse(arena, case[0], .{})).blocks, .{});
         const plain = try parse(arena, case[0], .{ .sources = false });
-        try testing.expectEqualStrings(html, try toHtml(arena, plain.blocks));
+        try testing.expectEqualStrings(html, try toHtml(arena, plain.blocks, .{}));
         try testing.expectEqual(0, plain.nodes.len);
         if (!std.mem.eql(u8, case[1], html)) {
             failed += 1;
@@ -1988,7 +2063,7 @@ test "a URL without markup is a link up to the punctuation at its end" {
     };
     for (cases) |case| {
         const document = try parse(arena, case[0], .{ .bare_links = true });
-        try testing.expectEqualStrings(case[1], try toHtml(arena, document.blocks));
+        try testing.expectEqualStrings(case[1], try toHtml(arena, document.blocks, .{}));
         try expectMapped(case[0], document);
     }
 }
@@ -2002,10 +2077,25 @@ test "a link that could run a script has no target in HTML" {
         "[a](&#106;avascript:x)",          "[a](data:text/html,x)", "[a](file:///etc/passwd)",
         "[a]\n\n[a]: javascript:alert(1)",
     }) |text| {
-        const html = try toHtml(arena, (try parse(arena, text, .{ .bare_links = true })).blocks);
+        const html = try toHtml(arena, (try parse(arena, text, .{ .bare_links = true })).blocks, .{});
         try testing.expect(std.mem.find(u8, html, "script:") == null);
         try testing.expect(std.mem.find(u8, html, "href=\"file:") == null);
         try testing.expect(std.mem.find(u8, html, "href=\"data:") == null);
+    }
+}
+
+test "code keeps the tabs after the indentation of its block" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "```\n\ta\n\t\tb\n \tc\n```", "\ta\n\t\tb\n \tc\n" },
+        .{ "\ta\n\t\tb\n      \tc", "a\n\tb\n  \tc\n" },
+        .{ "- x\n\n  ```\n  \ta\n\tb\n  ```", "\ta\n  b\n" },
+    }) |case| {
+        const blocks = (try parse(arena, case[0], .{ .sources = false, .keep_tabs = true })).blocks;
+        const code = if (blocks[0] == .list) blocks[0].list.items[0][1].code else blocks[0].code;
+        try testing.expectEqualStrings(case[1], code.text.text);
     }
 }
 
@@ -2117,9 +2207,9 @@ test "the parse matches every example of the CommonMark spec that needs only wha
         for (missing_sections) |section| {
             if (std.mem.eql(u8, section[0], example.section)) continue :next;
         }
-        const html = try toHtml(arena, (try parse(arena, example.markdown, .{})).blocks);
+        const html = try toHtml(arena, (try parse(arena, example.markdown, .{})).blocks, .{});
         const plain = try parse(arena, example.markdown, .{ .sources = false });
-        try testing.expectEqualStrings(html, try toHtml(arena, plain.blocks));
+        try testing.expectEqualStrings(html, try toHtml(arena, plain.blocks, .{}));
         try testing.expectEqual(0, plain.nodes.len);
         const matches = std.mem.eql(u8, html, example.html);
         const why = missing(example.example);
@@ -2355,7 +2445,7 @@ fn parseAnyText(text: []const u8) anyerror!void {
     }
     try checkBlockSpans(document.blocks, text.len);
 
-    const linked = try parse(arena_state.allocator(), text, .{ .bare_links = true });
+    const linked = try parse(arena_state.allocator(), text, .{ .bare_links = true, .keep_tabs = true });
     try checkBlockSpans(linked.blocks, text.len);
 
     const plain = try parse(arena_state.allocator(), text, .{ .sources = false });

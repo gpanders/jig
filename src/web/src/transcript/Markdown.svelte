@@ -40,6 +40,8 @@
   .md :global(hr) { border: 0; border-top: 1px solid var(--line); margin: 1em 0; }
   .md :global(table) { border-collapse: collapse; font-size: .92em; display: block; overflow-x: auto; overflow-wrap: normal; }
   .md :global(:is(th, td)) { border: 1px solid var(--line); padding: 4px 9px; text-align: left; }
+  .md :global([align="center"]) { text-align: center; }
+  .md :global([align="right"]) { text-align: right; }
   .md :global(th) { background: var(--soft); font-weight: 600; }
   .md :global(:not(pre) > code) {
     font-family: var(--mono); font-size: .86em; color: var(--code); background: var(--code-bg);

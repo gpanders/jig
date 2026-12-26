@@ -177,6 +177,13 @@ fn firstAt(pieces: []const Piece, at: usize) usize {
     return low;
 }
 
+/// The piece that holds the shown byte at `at`.
+pub fn pieceAt(pieces: []const Piece, at: usize) ?Piece {
+    const index = firstAt(pieces, at);
+    if (index == pieces.len or at < pieces[index].at) return null;
+    return pieces[index];
+}
+
 /// Source offset where the shown byte at `at` starts, or where the last piece
 /// ends when `at` is past every piece.
 pub fn startIn(pieces: []const Piece, at: usize) u32 {

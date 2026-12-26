@@ -8,6 +8,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const CountingAllocator = @import("../../base/CountingAllocator.zig");
+const trace = @import("../../base/trace.zig");
 const markdown = @import("../../markdown/markdown.zig");
 const Block = markdown.Block;
 const Inline = markdown.Inline;
@@ -1188,6 +1189,8 @@ pub const Parse = struct {
         if (kept > text.len or !std.mem.eql(u8, self.stable_text.items, text[0..kept])) {
             self.restart();
         }
+        const trace_span = trace.begin("markdown.parse");
+        defer trace_span.end();
         self.known = self.stable.items.len;
         const arena = self.arena.allocator();
         const done = self.stable_text.items.len;
@@ -1197,7 +1200,7 @@ pub const Parse = struct {
             self.restart();
             return self.blocks(frame, text);
         }
-        const cut = try stableCut(frame, rest, parsed);
+        const cut = try markdown.finishedLength(frame, rest, parsed);
         if (cut > 0) {
             std.debug.assert(cut < rest.len);
             const start = self.stable_text.items.len;
@@ -1211,32 +1214,6 @@ pub const Parse = struct {
         return std.mem.concat(frame, Block, &.{ self.stable.items, parsed.blocks });
     }
 };
-
-/// Offset in `rest` where finished blocks end. Blocks before this point cannot
-/// change as more bytes stream in.
-fn stableCut(frame: Allocator, rest: []const u8, parsed: markdown.Document) Allocator.Error!usize {
-    if (parsed.starts.len <= 1 or parsed.has_definitions) return 0;
-    const complete = if (std.mem.findScalarLast(u8, rest, '\n')) |nl| nl + 1 else 0;
-    if (complete == 0) return 0;
-    if (complete == rest.len) return parsed.starts[parsed.starts.len - 1];
-    const last = parsed.starts[parsed.starts.len - 1];
-    // An incomplete line after a blank line closes any block before it except
-    // a list, which the line could still continue once more bytes arrive.
-    if (last == complete and endsWithBlankLine(rest[0..complete]) and parsed.blocks[parsed.blocks.len - 2] != .list) {
-        return last;
-    }
-    if (parsed.starts[1] >= complete) return 0;
-    const finished = try markdown.parse(frame, rest[0..complete], .{ .sources = false });
-    return if (finished.starts.len > 1) finished.starts[finished.starts.len - 1] else 0;
-}
-
-fn endsWithBlankLine(text: []const u8) bool {
-    std.debug.assert(text.len > 0);
-    std.debug.assert(text[text.len - 1] == '\n');
-    const body = text[0 .. text.len - 1];
-    const line_start = if (std.mem.findScalarLast(u8, body, '\n')) |nl| nl + 1 else 0;
-    return std.mem.findNone(u8, body[line_start..], " \t\r") == null;
-}
 
 fn testContext(arena: Allocator, width: u16) vxfw.DrawContext {
     return .{ .arena = arena, .min = .{}, .max = .{ .width = width, .height = null }, .now = .zero, .cell_size = .{} };
@@ -1652,7 +1629,7 @@ test "a growing reply parses its finished blocks once and its last block each ti
     try testing.expectEqualStrings("# One\n\nparagraph\n\n", parse.stable_text.items);
     try testing.expectEqualStrings("One", second[0].heading.content[0].text.text);
     try testing.expectEqualStrings("paragraph", second[1].paragraph[0].text.text);
-    try testing.expectEqualStrings(try toHtmlOf(arena, moved.items), try markdown.toHtml(arena, second));
+    try testing.expectEqualStrings(try toHtmlOf(arena, moved.items), try markdown.toHtml(arena, second, .{}));
 
     // Another text starts again.
     const other = try parse.blocks(arena, "plain");
@@ -1754,7 +1731,7 @@ test "a streamed reply parses to the same blocks as all of it" {
             errdefer std.debug.print("at {d}, stable {d}:\n{s}\n", .{ end, parse.stable_text.items.len, prefix });
             try testing.expectEqualStrings(
                 try toHtmlOf(frame, prefix),
-                try markdown.toHtml(frame, try parse.blocks(frame, prefix)),
+                try markdown.toHtml(frame, try parse.blocks(frame, prefix), .{}),
             );
         }
     }
@@ -1783,7 +1760,7 @@ test "a streamed reply finishes each block once the next one starts" {
 }
 
 fn toHtmlOf(arena: Allocator, text: []const u8) ![]const u8 {
-    return markdown.toHtml(arena, (try markdown.parse(arena, text, .{})).blocks);
+    return markdown.toHtml(arena, (try markdown.parse(arena, text, .{})).blocks, .{});
 }
 
 test "fenced lua block highlights keywords and unknown info string stays plain" {

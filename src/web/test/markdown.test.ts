@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { runInThisContext } from "node:vm";
 
-runInThisContext(readFileSync(new URL("../public/vendor/markdown-it.min.js", import.meta.url), "utf8"));
-const { createBlockRenderer, renderMarkdownBlocks } = await import("../src/render.ts");
+const { createBlockRenderer, renderMarkdownBlocks, useMarkdown } = await import("../src/render.ts");
+useMarkdown(new WebAssembly.Module(readFileSync(new URL("../generated/markdown.wasm", import.meta.url))));
 
 const texts = [
   "One\n\nTwo\nthree\n\nFour",
@@ -18,6 +17,7 @@ const texts = [
   "text\n\n    code\n\n    more\n\nend\n\n\tcode\n\n\tmore",
   "see [a] and [b]\n\nmore\n\n[a]: https://example.com\n\nlast [a]\n\n[b]: https://example.org\n",
   "one\r\n\r\ntwo\r\n\r\nthree",
+  "😀 é\n\n漢 https://a.example/b\n\n😀\n\nend",
   "<div>\n\n*a*\n\n</div>\n\n# H\n\n#nope\n\n  \n\nend",
 ];
 
@@ -54,4 +54,23 @@ test("a text that is replaced renders again", () => {
   render("one\n\ntwo\n\nthree\nfour");
   assert.deepEqual(render("one\n\n2"), renderMarkdownBlocks("one\n\n2"));
   assert.deepEqual(render("one\n\n2\n3", true), renderMarkdownBlocks("one\n\n2\n3", true));
+});
+
+test("a reply renders as HTML that cannot run a script or load a file", () => {
+  const [html] = renderMarkdownBlocks("<img src=x onerror=alert(1)> [a](javascript:alert(1)) [b](https://b.example/?q=\"x\")");
+  assert.equal(
+    html,
+    '<p>&lt;img src=x onerror=alert(1)&gt; a <a href="https://b.example/?q=%22x%22" target="_blank" rel="noopener noreferrer">b</a></p>\n',
+  );
+  const [code] = renderMarkdownBlocks('```"><script>\n</code><script>\n```');
+  assert.equal(code, "<pre><code>&lt;/code&gt;&lt;script&gt;\n</code></pre>");
+});
+
+test("a line end in a prompt is a line break", () => {
+  assert.deepEqual(renderMarkdownBlocks("a\nb"), ["<p>a\nb</p>\n"]);
+  assert.deepEqual(renderMarkdownBlocks("a\nb", true), ["<p>a<br />\nb</p>\n"]);
+});
+
+test("a URL without markup is a link", () => {
+  assert.match(renderMarkdownBlocks("see https://example.com/漢.")[0], /<a href="https:\/\/example.com\/%E6%BC%A2"[^>]*>https:\/\/example.com\/漢<\/a>\./);
 });

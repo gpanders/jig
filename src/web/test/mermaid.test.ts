@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { runInThisContext } from "node:vm";
 
-runInThisContext(readFileSync(new URL("../public/vendor/markdown-it.min.js", import.meta.url), "utf8"));
 const { Mermaid } = await import("../src/mermaid.ts");
-const { bundleView, renderMarkdownBlocks } = await import("../src/render.ts");
+const { bundleView, renderMarkdownBlocks, useMarkdown } = await import("../src/render.ts");
+useMarkdown(new WebAssembly.Module(readFileSync(new URL("../generated/markdown.wasm", import.meta.url))));
 
 const wasm = readFileSync(new URL("../generated/mermaid.wasm", import.meta.url));
 const mermaid = new Mermaid(new WebAssembly.Module(wasm));
@@ -43,7 +42,7 @@ test("boxes grow with the measured width of their text", () => {
 test("a fenced mermaid block and a mermaid bundle contain their source", () => {
   const source = "flowchart LR\n  A --> B";
   const [block] = renderMarkdownBlocks(`\`\`\`mermaid\n${source}\n\`\`\``);
-  assert.match(block, /^<jig-diagram><pre>.*A --&gt; B\n<\/code><\/pre>\s*<\/jig-diagram>$/s);
+  assert.match(block, /^<jig-diagram><pre>.*A --&gt; B\n<\/code><\/pre><\/jig-diagram>$/s);
   assert.doesNotMatch(renderMarkdownBlocks("```js\nmermaid\n```")[0], /jig-diagram/);
   const view = bundleView({ "text/vnd.mermaid": source, "text/plain": "a diagram" });
   assert.deepEqual(view, { html: "<jig-diagram><pre class=\"block code\">flowchart LR\n  A --&gt; B</pre></jig-diagram>" });

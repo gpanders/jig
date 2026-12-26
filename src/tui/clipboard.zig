@@ -111,7 +111,7 @@ pub fn html(arena: Allocator, copied: selections.Copied) Allocator.Error![]const
     for (copied.markdown) |span| {
         try appendCode(arena, &out, copied.text[at..span.start]);
         const document = try markdown.parse(arena, copied.text[span.start..span.end], .{ .sources = false });
-        try out.appendSlice(arena, try markdown.toHtml(arena, document.blocks));
+        try out.appendSlice(arena, try markdown.toHtml(arena, document.blocks, .{}));
         at = span.end;
     }
     try appendCode(arena, &out, copied.text[at..]);
@@ -124,7 +124,7 @@ fn appendCode(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Alloc
     const block: markdown.Block = .{ .code = .{
         .text = .{ .text = try std.mem.concat(arena, u8, &.{ code, "\n" }), .pieces = &.{} },
     } };
-    try out.appendSlice(arena, try markdown.toHtml(arena, &.{block}));
+    try out.appendSlice(arena, try markdown.toHtml(arena, &.{block}, .{}));
 }
 
 fn freeImage(image: Image) void {

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { escapeHtml, highlightLines } from "../render.ts";
+  import { escapeHtml, highlightLines, renderMarkdownBlocks } from "../render.ts";
   import Markdown from "../transcript/Markdown.svelte";
   import { docLink, exactHeading, headingId, pagesOf, search, sectionsOf, type Page, type Section } from "./docs.ts";
 
@@ -17,30 +17,19 @@
   const hits = $derived(search(sections, query));
   const headings = $derived(sections.filter((s) => s.page === slug).slice(1));
 
-  const md = markdownit({
-    html: false,
-    linkify: true,
-    highlight(code, lang) {
-      const lines = highlightLines(code.replace(/\n$/, ""), lang);
-      return lines ? `<pre class="block code">${lines.join("\n")}</pre>` : "";
-    },
-  });
-  md.renderer.rules.heading_open = (tokens, index, options, env, self) => {
-    const used = (env as { used: Map<string, number> }).used;
-    tokens[index].attrSet("id", headingId(tokens[index + 1].content, used));
-    return self.renderToken(tokens, index, options);
-  };
-  md.renderer.rules.link_open = (tokens, index, options, _env, self) => {
-    const token = tokens[index];
-    const href = docLink(token.attrGet("href") ?? "");
-    token.attrSet("href", href);
-    if (/^[a-z]+:/i.test(href)) token.attrSet("target", "_blank");
-    return self.renderToken(tokens, index, options);
-  };
-
   function render(text: string) {
-    const env = { used: new Map<string, number>() };
-    return md.renderer.render(md.parse(text, env), md.options, env);
+    const page = document.createElement("template");
+    page.innerHTML = renderMarkdownBlocks(text).join("");
+    const used = new Map<string, number>();
+    for (const heading of page.content.querySelectorAll("h1, h2, h3, h4, h5, h6")) {
+      heading.id = headingId(heading.textContent, used);
+    }
+    for (const link of page.content.querySelectorAll("a")) {
+      const href = docLink(link.getAttribute("href") ?? "");
+      link.setAttribute("href", href);
+      if (!/^[a-z]+:/i.test(href)) link.removeAttribute("target");
+    }
+    return page.innerHTML;
   }
 
   async function fetchText(path: string) {

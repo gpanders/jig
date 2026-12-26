@@ -1,5 +1,6 @@
 import type { Block, File, FileHighlight } from "$protocol";
 import "./diagram.ts";
+import { Markdown, type Rendered } from "./markdown.ts";
 
 const LANGUAGE_ALIASES: Record<string, string> = {
   sh: "bash", shell: "bash", zsh: "bash", bash: "bash",
@@ -475,83 +476,39 @@ export function wrapStandaloneTabDocument(
     `</head><body><iframe sandbox="allow-scripts" title="${safeTitle}" srcdoc="${escapeAttr(inner)}"></iframe></body></html>`;
 }
 
-function createMarkdown(breaks: boolean): MarkdownIt {
-  const md = markdownit({
-    html: false,
-    linkify: true,
-    breaks,
-    highlight(code, lang) {
-      const lines = highlightLines(code.replace(/\n$/, ""), lang);
-      return lines ? `<pre class="block code reply-code">${lines.join("\n")}</pre>` : "";
-    },
-  }).disable("image");
-  md.renderer.rules.link_open = (tokens, index, options, _env, self) => {
-    tokens[index].attrSet("target", "_blank");
-    tokens[index].attrSet("rel", "noopener noreferrer");
-    return self.renderToken(tokens, index, options);
-  };
-  const fence = md.renderer.rules.fence;
-  md.renderer.rules.fence = (tokens, index, options, env, self) => {
-    const html = fence(tokens, index, options, env, self);
-    const mermaid = tokens[index].info.trim().toLowerCase() === "mermaid";
-    return mermaid ? `<jig-diagram>${html}</jig-diagram>` : html;
-  };
-  return md;
+/** Returns the HTML of a fenced or indented code block. */
+function codeBlockHtml(language: string, text: string): string {
+  const lines = highlightLines(text.replace(/\n$/, ""), language);
+  const html = lines
+    ? `<pre class="block code">${lines.join("\n")}</pre>`
+    : `<pre><code>${escapeHtml(text)}</code></pre>`;
+  return language.toLowerCase() === "mermaid" ? `<jig-diagram>${html}</jig-diagram>` : html;
 }
 
-// Raw HTML in replies shows as text, and images stay off so a reply cannot
-// load anything from the network.
-export const markdown = createMarkdown(false);
-const markdownBreaks = createMarkdown(true);
+let markdown: Markdown | null = null;
+
+/** Loads the Markdown renderer. Texts show as their source when it cannot load. */
+export async function loadMarkdown() {
+  try {
+    useMarkdown(await WebAssembly.compileStreaming(fetch(new URL("../generated/markdown.wasm", import.meta.url))));
+  } catch (error) {
+    console.error("cannot load the Markdown renderer", error);
+  }
+}
+
+/** Renders Markdown with the compiled `markdown.wasm`. */
+export function useMarkdown(module: WebAssembly.Module) {
+  markdown = new Markdown(module, codeBlockHtml);
+}
+
+function renderBlocks(text: string, breaks: boolean): Rendered {
+  const rendered = markdown?.render(text, breaks);
+  return rendered ?? { blocks: [`<pre>${escapeHtml(text)}</pre>`], finishedBlocks: 0, finishedLength: 0, hasDefinitions: false };
+}
 
 /** The HTML of each top-level block of a Markdown text. */
 export function renderMarkdownBlocks(text: string, breaks = false): string[] {
   return renderBlocks(text, breaks).blocks;
-}
-
-function renderBlocks(text: string, breaks: boolean) {
-  const engine = breaks ? markdownBreaks : markdown;
-  const env: { references?: object } = {};
-  const tokens = engine.parse(text, env);
-  const blocks: string[] = [];
-  const lines: number[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < tokens.length; i++) {
-    depth += tokens[i].nesting;
-    if (depth === 0) {
-      blocks.push(engine.renderer.render(tokens.slice(start, i + 1), engine.options, env));
-      lines.push(tokens[start].map?.[0] ?? 0);
-      start = i + 1;
-    }
-  }
-  if (start < tokens.length) {
-    blocks.push(engine.renderer.render(tokens.slice(start), engine.options, env));
-  }
-  const references = Object.keys(env.references ?? {}).length > 0;
-  return { blocks, references, settled: references ? null : findSettled(text, lines) };
-}
-
-/**
- * Finds the last block that starts after a blank line and whose first line is
- * complete. Text added at the end cannot change the blocks before it.
- */
-function findSettled(text: string, lines: number[]): Settled | null {
-  if (lines.length < 2 || text.includes("\r")) return null;
-  const starts = [0];
-  for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1)) starts.push(at + 1);
-  for (let index = lines.length - 1; index > 0; index--) {
-    const line = lines[index];
-    if (line === 0 || line + 1 >= starts.length) continue;
-    if (text.slice(starts[line - 1], starts[line]).trim() === "") return { offset: starts[line], blocks: index };
-  }
-  return null;
-}
-
-/** The blocks before `offset`, which appended text cannot change. */
-interface Settled {
-  offset: number;
-  blocks: number;
 }
 
 /**
@@ -560,25 +517,23 @@ interface Settled {
  */
 export function createBlockRenderer(): typeof renderMarkdownBlocks {
   let prefix = "";
-  let settled: string[] = [];
-  let settledBreaks = false;
+  let finished: string[] = [];
+  let finishedBreaks = false;
+  const restart = () => {
+    prefix = "";
+    finished = [];
+  };
   return (text, breaks = false) => {
-    if (breaks !== settledBreaks || !text.startsWith(prefix)) {
-      prefix = "";
-      settled = [];
-      settledBreaks = breaks;
-    }
+    if (breaks !== finishedBreaks || !text.startsWith(prefix)) restart();
+    finishedBreaks = breaks;
     let rendered = renderBlocks(text.slice(prefix.length), breaks);
-    if (rendered.references && prefix) {
-      prefix = "";
-      settled = [];
+    if (rendered.hasDefinitions && prefix) {
+      restart();
       rendered = renderBlocks(text, breaks);
     }
-    const blocks = settled.concat(rendered.blocks);
-    if (rendered.settled) {
-      settled = blocks.slice(0, settled.length + rendered.settled.blocks);
-      prefix = text.slice(0, prefix.length + rendered.settled.offset);
-    }
+    const blocks = finished.concat(rendered.blocks);
+    finished = blocks.slice(0, finished.length + rendered.finishedBlocks);
+    prefix = text.slice(0, prefix.length + rendered.finishedLength);
     return blocks;
   };
 }

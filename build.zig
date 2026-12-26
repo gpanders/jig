@@ -394,7 +394,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(review_tests).step);
 }
 
-const WasmModule = enum { agent, journal, mermaid, outbox, tree };
+const WasmModule = enum { agent, journal, markdown, mermaid, outbox, tree };
 
 fn addWasm(b: *std.Build, module: WasmModule) *std.Build.Step.Compile {
     const target = b.resolveTargetQuery(.{
@@ -482,10 +482,8 @@ fn addProtocol(b: *std.Build) ProtocolBuild {
 
 /// Builds the web UI with Vite and returns its manifest. Node.js must be on PATH.
 fn addWebUi(b: *std.Build, protocol: ProtocolBuild) std.Build.LazyPath {
-    const mermaid = addWasm(b, .mermaid).getEmittedBin();
     const generated = b.addUpdateSourceFiles();
-    generated.addCopyFileToSource(mermaid, "src/web/generated/mermaid.wasm");
-    const sources = b.step("web-sources", "Generate the declarations and the WebAssembly module of the web UI");
+    const sources = b.step("web-sources", "Generate the declarations and the WebAssembly modules of the web UI");
     sources.dependOn(protocol.step);
     sources.dependOn(&generated.step);
 
@@ -496,7 +494,11 @@ fn addWebUi(b: *std.Build, protocol: ProtocolBuild) std.Build.LazyPath {
     for ([_][]const u8{ "src/web/src", "src/web/public" }) |dir| addFileInputs(b, run, dir);
     run.addFileInput(protocol.protocol_ts);
     run.addFileInput(protocol.proxy_ts);
-    run.addFileInput(mermaid);
+    for ([_]WasmModule{ .markdown, .mermaid }) |module| {
+        const wasm = addWasm(b, module).getEmittedBin();
+        generated.addCopyFileToSource(wasm, b.fmt("src/web/generated/{t}.wasm", .{module}));
+        run.addFileInput(wasm);
+    }
     for ([_][]const u8{
         "index.html",     "docs.html",        "package.json",  "pnpm-lock.yaml",
         "vite.config.js", "svelte.config.js", "tsconfig.json",

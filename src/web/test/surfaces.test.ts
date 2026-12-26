@@ -3,10 +3,6 @@ import { afterEach, test } from "node:test";
 
 const storage = new Map<string, string>();
 Object.assign(globalThis, {
-  markdownit: () => {
-    const md = { disable: () => md, render: (s: string) => s, renderer: { rules: {} } };
-    return md;
-  },
   sessionStorage: {
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => void storage.set(key, value),

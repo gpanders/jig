@@ -1822,7 +1822,7 @@ test "web: embedded assets include every file of the UI build" {
     try testing.expect(std.mem.find(u8, app_js, "EventSource") != null);
     try testing.expect(embedded_assets.get("/vendor/highlight.min.js") != null);
     try testing.expect(embedded_assets.get("/vendor/zig.min.js") != null);
-    try testing.expect(embedded_assets.get("/vendor/markdown-it.min.js") != null);
+    try testing.expect(embedded_assets.get("/markdown.wasm") != null);
     try testing.expect(embedded_assets.get("/vendor/../web.zig") == null);
 }
 
