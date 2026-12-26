@@ -374,9 +374,7 @@
   }
   .rec-dot {
     width: 8px; height: 8px; border-radius: 50%; background: var(--error);
-    animation: voice-pulse 1.1s ease-in-out infinite;
   }
-  @keyframes voice-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
   .listening { flex: 1; min-width: 0; padding: 4px 0; outline: 0; }
   textarea {
     flex: 1; border: 0; outline: 0; resize: none; background: transparent; padding: 4px 0;
