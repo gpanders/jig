@@ -9,9 +9,9 @@
     <svg viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.9" fill="none" stroke="currentColor" stroke-width="1.2" /></svg>
   {:else if state === "background" || state === "running"}
     <span class="ring">
-      <svg viewBox="-.5 -.5 13 13" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="6" cy="6" r="5" opacity=".25" /></svg>
-      <span class="half right"><svg viewBox="-.5 -.5 13 13" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 1A5 5 0 0 1 6 11" /></svg></span>
-      <span class="half left"><svg viewBox="-.5 -.5 13 13" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 1A5 5 0 0 1 6 11" /></svg></span>
+      <svg viewBox="-.5 -.5 13 13" fill="none" stroke="currentColor"><circle cx="6" cy="6" r="5" opacity=".25" /></svg>
+      <span class="half right"><svg viewBox="-.5 -.5 13 13" fill="none" stroke="currentColor"><path d="M6 1A5 5 0 0 1 6 11" /></svg></span>
+      <span class="half left"><svg viewBox="-.5 -.5 13 13" fill="none" stroke="currentColor"><path d="M6 1A5 5 0 0 1 6 11" /></svg></span>
     </span>
   {:else if state === "done"}
     <svg viewBox="0 0 12 12"><path d="M1.8 6.4L4.5 9.2L10.2 2.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
@@ -22,8 +22,8 @@
 
 <style>
   /* An even width puts the seam between the halves on a whole pixel. */
-  .ring { position: relative; display: block; width: 14px; height: 14px; }
-  .ring svg { width: 14px; height: 14px; }
+  .ring { position: relative; display: block; width: var(--ring-size, 14px); height: var(--ring-size, 14px); }
+  .ring svg { width: var(--ring-size, 14px); height: var(--ring-size, 14px); stroke-width: var(--ring-stroke, 1.7); }
   .half { position: absolute; top: 0; width: 50%; height: 100%; overflow: hidden; }
   .right { right: 0; }
   .left { left: 0; }

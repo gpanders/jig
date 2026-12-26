@@ -388,7 +388,7 @@
   .working .dot { background: var(--accent); }
   .error .dot { background: var(--error); }
   .done .dot { background: var(--added); }
-  .jobs .dot { color: var(--muted); font-size: 14px; }
+  .jobs .dot { color: var(--muted); --ring-size: 10px; --ring-stroke: 2; }
   .session, .session.error { color: var(--fg); }
   .text { flex: 1; min-width: 0; }
   .name, .detail { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

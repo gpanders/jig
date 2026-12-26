@@ -794,7 +794,7 @@
   .live { width: 7px; height: 7px; border-radius: 50%; background: var(--added); flex-shrink: 0; }
   .live.none { background: transparent; }
   .live.done { background: var(--added); }
-  .live.jobs { display: grid; place-content: center; background: none; color: var(--muted); font-size: 14px; }
+  .live.jobs { display: grid; place-content: center; background: none; color: var(--muted); --ring-size: 8px; --ring-stroke: 2.2; }
   .live.working { background: var(--accent); }
   .live.blocked {
     background: var(--warning-dot, var(--warning));

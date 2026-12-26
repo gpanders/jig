@@ -2127,8 +2127,13 @@ test("the session list marks idle sessions with jobs, and a phone lists loaded s
   const busy = await evaluate(`location.hash.slice(1)`);
   const side = (id) => `document.querySelector('aside .session[data-session=${JSON.stringify(id)}]')`;
   await until(`${side(busy)}?.querySelector(".live.jobs .mark.background") && ${side(busy)}.textContent.includes("1 job running")`);
+  assert.equal(await evaluate(`Math.round(${side(busy)}.querySelector(".live.jobs .ring").getBoundingClientRect().width)`), 8);
   await evaluate(`document.querySelector('header button[aria-label="New tab"]').click()`);
   await until(`document.querySelectorAll('[role="tablist"] .tab')[0]?.querySelector(".tab-dot.jobs .mark.background")`);
+  assert.equal(
+    await evaluate(`Math.round(document.querySelectorAll('[role="tablist"] .tab')[0].querySelector(".tab-dot.jobs .ring").getBoundingClientRect().width)`),
+    8,
+  );
   await evaluate(`document.querySelectorAll('[role="tablist"] .tab .close')[1].click()`);
   await until(`!document.querySelector('[role="tablist"] .tab') && paneText(0).includes("sleep 31")`);
 
@@ -2147,6 +2152,7 @@ test("the session list marks idle sessions with jobs, and a phone lists loaded s
     await evaluate(`document.querySelector('header button[aria-label="Back to sessions"]').click()`);
     const row = (id) => `document.querySelector('.home [data-session=${JSON.stringify(id)}]')`;
     await until(`${row(busy)}?.querySelector(".dot .mark.background")`);
+    assert.equal(await evaluate(`Math.round(${row(busy)}.querySelector(".dot .ring").getBoundingClientRect().width)`), 10);
     await until(`${row(unloaded)} || (document.querySelectorAll(".home .more").forEach((more) => {
       if (more.textContent !== "Show less") more.click();
     }), false)`);

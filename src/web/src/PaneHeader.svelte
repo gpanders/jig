@@ -167,7 +167,7 @@
   }
   .mark { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex-shrink: 0; }
   .mark.running { background: var(--accent); }
-  .mark.jobs { display: grid; place-content: center; background: none; color: var(--muted); font-size: 14px; }
+  .mark.jobs { display: grid; place-content: center; background: none; color: var(--muted); --ring-size: 8px; --ring-stroke: 2.2; }
   .mark.waiting {
     background: var(--warning-dot, var(--warning));
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning-dot, var(--warning)) 30%, transparent);

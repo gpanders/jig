@@ -286,7 +286,7 @@
   }
   .tab-dot.error { background: var(--error); }
   .tab-dot.done { background: var(--added); }
-  .tab-dot.jobs { display: grid; place-content: center; color: var(--muted); font-size: 14px; }
+  .tab-dot.jobs { display: grid; place-content: center; color: var(--muted); --ring-size: 8px; --ring-stroke: 2.2; }
   .close { padding: 2px 6px; color: var(--muted); }
   .new-tab { padding: 3px; flex-shrink: 0; }
   .new-tab svg { width: 12px; height: 12px; }
