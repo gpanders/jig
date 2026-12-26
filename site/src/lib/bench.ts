@@ -84,3 +84,26 @@ export function groups(history: Record[]): Group[] {
   }
   return [...byFamily.values(), other].filter((g) => g.series.length > 0);
 }
+
+/**
+ * A part of the history: the latest `commits` records, the records within `days` days of the latest record, the
+ * records with commit times from `from` to `to`, or all records.
+ */
+export type Range = { commits: number } | { days: number } | { from: string; to: string } | { all: true };
+
+/** Returns the records of `history` in `range`, oldest first. */
+export function within(history: Record[], range: Range): Record[] {
+  if ("commits" in range) return history.slice(-range.commits);
+  if ("days" in range) {
+    const latest = history.at(-1);
+    if (!latest) return [];
+    const start = Date.parse(latest.time) - range.days * 86_400_000;
+    return history.filter((r) => Date.parse(r.time) >= start);
+  }
+  if ("from" in range) {
+    const start = Date.parse(range.from);
+    const end = Date.parse(range.to);
+    return history.filter((r) => Date.parse(r.time) >= start && Date.parse(r.time) <= end);
+  }
+  return history;
+}

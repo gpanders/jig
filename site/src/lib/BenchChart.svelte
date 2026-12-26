@@ -9,12 +9,15 @@
     metric,
     format,
     threshold = 0.01,
+    onzoom,
   }: {
     series: Series<T>;
     metric: NumericKey<Point<T>>;
     format: (n: number) => string;
     /** The smallest change from the previous commit that gets a dot. */
     threshold?: number;
+    /** Receives the first and last points of a range selected by dragging across the chart. */
+    onzoom?: (from: Point<T>, to: Point<T>) => void;
   } = $props();
 
   const width = 320;
@@ -46,7 +49,7 @@
   const jumps = $derived(values.map((_, i) => i).filter((i) => Math.abs(change(i)) >= threshold));
 
   let active: number | null = $state(null);
-  const shown = $derived(active ?? values.length - 1);
+  const shown = $derived(active !== null && active < values.length ? active : values.length - 1);
   const point: Point<T> = $derived(series.points[shown]);
 
   const first = $derived(values[0]);
@@ -55,13 +58,37 @@
 
   const percent = (ratio: number) => `${ratio > 0 ? "+" : ratio < 0 ? "−" : ""}${Math.abs(ratio * 100).toFixed(1)}%`;
 
-  function pick(event: PointerEvent) {
+  let drag: { start: number; end: number } | null = $state(null);
+
+  function nearest(event: PointerEvent): number {
     const svg = event.currentTarget as SVGSVGElement;
     const box = svg.getBoundingClientRect();
     const at = ((event.clientX - box.left) / box.width) * width;
     let best = 0;
     for (let i = 1; i < values.length; i++) if (Math.abs(x(i) - at) < Math.abs(x(best) - at)) best = i;
-    active = best;
+    return best;
+  }
+
+  function pick(event: PointerEvent) {
+    active = nearest(event);
+    if (drag) drag.end = active;
+  }
+
+  function startDrag(event: PointerEvent) {
+    if (!onzoom || event.button !== 0 || values.length < 2) return;
+    const index = nearest(event);
+    drag = { start: index, end: index };
+    (event.currentTarget as SVGSVGElement).setPointerCapture(event.pointerId);
+  }
+
+  function endDrag() {
+    if (!drag) return;
+    const from = Math.min(drag.start, drag.end);
+    const to = Math.max(drag.start, drag.end);
+    drag = null;
+    if (to <= from) return;
+    active = null;
+    onzoom?.(series.points[from], series.points[to]);
   }
 
   function step(event: KeyboardEvent) {
@@ -89,11 +116,18 @@
     aria-valuenow={shown}
     aria-valuetext="{format(values[shown])} at {point.commit.slice(0, 8)}, {point.subject}"
     tabindex="0"
+    onpointerdown={startDrag}
     onpointermove={pick}
+    onpointerup={endDrag}
+    onpointercancel={() => (drag = null)}
     onpointerleave={() => (active = null)}
     onkeydown={step}
     onblur={() => (active = null)}
   >
+    {#if drag && drag.end !== drag.start}
+      {@const left = x(Math.min(drag.start, drag.end))}
+      <rect class="selection" x={left} y={pad.top} width={x(Math.max(drag.start, drag.end)) - left} height={height - pad.top - pad.bottom} />
+    {/if}
     <line class="grid" x1={pad.left} x2={width - pad.right} y1={y(first)} y2={y(first)} />
     <path d={path} />
     {#each jumps as i (i)}
@@ -175,6 +209,11 @@
     stroke: var(--line);
     stroke-width: 1;
     vector-effect: non-scaling-stroke;
+  }
+
+  .selection {
+    fill: var(--accent);
+    opacity: 0.15;
   }
 
   .cross {

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { groups, merge, series, type Record } from "../src/lib/bench.ts";
+import { groups, merge, series, within, type Record } from "../src/lib/bench.ts";
 
 const record = (commit: string, time: string, instructions: number): Record => ({
   commit,
@@ -56,4 +56,27 @@ test("benchmarks are grouped by the latest record's families", () => {
       ["", "", ["old"]],
     ],
   );
+});
+
+const days = [1, 2, 10, 20, 21].map((day, i) => record(`c${i}`, `2026-12-${String(day).padStart(2, "0")}T12:00:00Z`, i));
+const commits = (history: Record[]) => history.map((r) => r.commit);
+
+test("a commit range keeps the latest records", () => {
+  assert.deepEqual(commits(within(days, { commits: 2 })), ["c3", "c4"]);
+  assert.deepEqual(commits(within(days, { commits: 9 })), commits(days));
+});
+
+test("a day range keeps the records within that many days of the latest record", () => {
+  assert.deepEqual(commits(within(days, { days: 11 })), ["c2", "c3", "c4"]);
+  assert.deepEqual(commits(within(days, { days: 1 })), ["c3", "c4"]);
+});
+
+test("a time range keeps the records from its start to its end", () => {
+  const range = { from: "2026-12-02T12:00:00Z", to: "2026-12-20T12:00:00Z" };
+  assert.deepEqual(commits(within(days, range)), ["c1", "c2", "c3"]);
+});
+
+test("the full range keeps every record", () => {
+  assert.deepEqual(commits(within(days, { all: true })), commits(days));
+  assert.deepEqual(within([], { days: 7 }), []);
 });

@@ -1,6 +1,6 @@
 <script lang="ts">
   import BenchChart from "#lib/BenchChart.svelte";
-  import { groups, series } from "#lib/bench.ts";
+  import { groups, series, within, type Range } from "#lib/bench.ts";
 
   let { data } = $props();
 
@@ -30,14 +30,29 @@
     { key: "wall_ns", label: "Wall time", format: time, threshold: 0.05, about: "Elapsed time. It varies with the load on the CI machine.", noisy: true },
   ] as const;
 
+  const ranges: { label: string; range: Range }[] = [
+    { label: "50 commits", range: { commits: 50 } },
+    { label: "200 commits", range: { commits: 200 } },
+    { label: "30 days", range: { days: 30 } },
+    { label: "90 days", range: { days: 90 } },
+    { label: "All", range: { all: true } },
+  ];
+
+  const day = (time: string) => new Date(time).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+
+  let preset = $state(ranges[0]);
+  let zoom: { from: string; to: string } | null = $state(null);
+  const history = $derived(within(data.history, zoom ?? preset.range));
+  const onzoom = (from: { time: string }, to: { time: string }) => (zoom = { from: from.time, to: to.time });
+
   let metric: (typeof metrics)[number] = $state(metrics[0]);
   let programMetric: (typeof programMetrics)[number] = $state(programMetrics[0]);
-  const parts = $derived(groups(data.history));
+  const parts = $derived(groups(history));
   const programs = $derived(
-    series(data.history, (r) => r.programs?.filter((p) => p[programMetric.key] !== undefined)),
+    series(history, (r) => r.programs?.filter((p) => p[programMetric.key] !== undefined)),
   );
   const sizes = $derived(
-    series(data.history, (r) =>
+    series(history, (r) =>
       [{ name: "Executable size", size: r.size_without_debug }].filter(
         (s): s is { name: string; size: number } => s.size !== undefined,
       ),
@@ -56,9 +71,21 @@
     <p>
       Each commit on master runs the benchmarks in <code>bench/</code> on a CI machine. Lower is better. A dot marks a
       notable change from the previous commit: orange for an increase, green for a decrease. Point at a chart to read
-      the value at each commit.
+      the value at each commit. Drag across a chart to zoom all charts to those commits.
     </p>
   </div>
+
+  {#if data.history.length > 0}
+    <div class="metrics range" role="group" aria-label="Range">
+      {#each ranges as r (r.label)}
+        <button aria-pressed={!zoom && preset === r} onclick={() => ((preset = r), (zoom = null))}>{r.label}</button>
+      {/each}
+      {#if zoom}
+        <span class="zoomed">{history.length} commits, {day(zoom.from)} to {day(zoom.to)}</span>
+        <button onclick={() => (zoom = null)}>Reset zoom</button>
+      {/if}
+    </div>
+  {/if}
 
   {#if data.history.length === 0}
     <p>No results yet.</p>
@@ -116,10 +143,11 @@
               metric={programMetric.key}
               format={programMetric.format}
               threshold={programMetric.threshold}
+              {onzoom}
             />
           {/each}
           {#each sizes as s (s.name)}
-            <BenchChart series={s} metric="size" format={bytes} />
+            <BenchChart series={s} metric="size" format={bytes} {onzoom} />
           {/each}
         </div>
       </section>
@@ -151,7 +179,7 @@
         </div>
         <div class="grid">
           {#each group.series as s (s.name)}
-            <BenchChart series={s} metric={metric.key} format={metric.format} />
+            <BenchChart series={s} metric={metric.key} format={metric.format} {onzoom} />
           {/each}
         </div>
       {/each}
@@ -252,6 +280,16 @@
     border-color: var(--accent);
     color: var(--accent);
     font-weight: 600;
+  }
+
+  .range {
+    align-items: baseline;
+  }
+
+  .zoomed {
+    margin-left: 0.4rem;
+    color: var(--muted);
+    font-size: 0.9rem;
   }
 
   .disclaimer {
