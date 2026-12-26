@@ -363,6 +363,10 @@ pub fn hasModelTranscribe(self: Runtime) bool {
     return self.vtable.model_transcribe != null;
 }
 
+pub fn hasModelClassify(self: Runtime) bool {
+    return self.vtable.model_classify != null;
+}
+
 pub fn modelTranscribe(
     self: Runtime,
     arena: Allocator,

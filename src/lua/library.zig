@@ -1950,7 +1950,9 @@ pub fn parseModelClassifyRequest(
 ) provider.ClassifyRequest.Query {
     const abs = c.lua_absindex(state, index);
     if (c.lua_type(state, abs) != c.LUA_TTABLE) lua.raise(state, who_classify ++ " takes a table", .{});
-    const model = textField(state, arena, abs, "model", "model");
+    checkClassifyFields(state, abs, &.{ "input", "questions", "model", "timeout" }, who_classify);
+    const model = textField(state, arena, abs, "model", "model") orelse
+        lua.raise(state, who_classify ++ ": model must be a non-empty string", .{});
     const input: []const u8 = switch (c.lua_getfield(state, abs, "input")) {
         c.LUA_TSTRING, c.LUA_TTABLE => input: {
             var problem: []const u8 = "";
@@ -1973,7 +1975,9 @@ pub fn parseModelClassifyRequest(
         if (c.lua_type(state, -2) != c.LUA_TSTRING) {
             lua.raise(state, who_classify ++ ": questions must map names to questions", .{});
         }
-        const name = arena.dupe(u8, lua.string(state, -2) orelse "") catch outOfMemory(state);
+        const raw_name = lua.string(state, -2) orelse "";
+        if (raw_name.len == 0) lua.raise(state, who_classify ++ ": question name must not be empty", .{});
+        const name = arena.dupe(u8, raw_name) catch outOfMemory(state);
         list.append(arena, parseQuestion(state, arena, c.lua_absindex(state, -1), name)) catch outOfMemory(state);
         c.lua_pop(state, 1);
     }
@@ -2023,10 +2027,30 @@ fn textField(
     return arena.dupe(u8, text) catch outOfMemory(state);
 }
 
+fn checkClassifyFields(state: State, abs: c_int, allowed: []const []const u8, label: []const u8) void {
+    c.lua_pushnil(state);
+    while (c.lua_next(state, abs) != 0) {
+        c.lua_pop(state, 1);
+        if (c.lua_type(state, -1) != c.LUA_TSTRING) {
+            lua.raise(state, "{s}: keys must be strings", .{label});
+        }
+        const key = lua.string(state, -1) orelse "";
+        var ok = false;
+        for (allowed) |known| {
+            if (std.mem.eql(u8, key, known)) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) lua.raise(state, "{s}: unknown field {s}", .{ label, key });
+    }
+}
+
 fn parseQuestion(state: State, arena: std.mem.Allocator, abs: c_int, name: []const u8) provider.Question {
     if (c.lua_type(state, abs) != c.LUA_TTABLE) {
         lua.raise(state, who_classify ++ ": the question {s} must be a table", .{name});
     }
+    checkClassifyFields(state, abs, &.{ "prompt", "options", "levels", "yes", "no" }, who_classify);
     const prompt = textField(state, arena, abs, "prompt", "prompt") orelse
         lua.raise(state, who_classify ++ ": the question {s} needs a prompt", .{name});
     const yes = textField(state, arena, abs, "yes", "yes");
@@ -2085,8 +2109,12 @@ fn parseOptions(
         if (c.lua_type(state, -2) != c.LUA_TSTRING or c.lua_type(state, -1) != c.LUA_TSTRING) {
             lua.raise(state, who_classify ++ ": options of {s} must map names to descriptions", .{name});
         }
+        const option_name = lua.string(state, -2) orelse "";
+        if (option_name.len == 0) {
+            lua.raise(state, who_classify ++ ": options of {s} must have non-empty names", .{name});
+        }
         list.append(arena, .{
-            .name = arena.dupe(u8, lua.string(state, -2) orelse "") catch outOfMemory(state),
+            .name = arena.dupe(u8, option_name) catch outOfMemory(state),
             .description = arena.dupe(u8, lua.string(state, -1) orelse "") catch outOfMemory(state),
         }) catch outOfMemory(state);
         c.lua_pop(state, 1);

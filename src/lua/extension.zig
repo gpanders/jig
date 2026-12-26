@@ -1266,8 +1266,6 @@ pub const Host = struct {
         catalog: ?config.Catalog = config.default_models_catalog,
         /// Default transcription model selection (`nil` = auto, `false` = disabled, string = model name).
         transcription: models.DefaultModel = .auto,
-        /// Default classifier model selection (`nil` = auto, `false` = disabled, string = model name).
-        classifier: models.DefaultModel = .auto,
     };
 
     /// Puts `defaults` on `jig`, so that `init.lua` can read and change them.
@@ -1309,7 +1307,6 @@ pub const Host = struct {
                     c.lua_setfield(state, -2, "catalog");
                 }
                 pushDefaultModel(state, "transcription", self.settings.models.transcription);
-                pushDefaultModel(state, "classifier", self.settings.models.classifier);
             }
             c.lua_settop(state, -2);
             lua.push(state, self.settings.compaction);
@@ -1498,12 +1495,10 @@ pub const Host = struct {
                         c.LUA_TNIL => .{ .catalog = null },
                         c.LUA_TTABLE => blk: {
                             const transcription = readDefaultModel(state, self.arena, index, who, "transcription");
-                            const classifier = readDefaultModel(state, self.arena, index, who, "classifier");
                             const catalog = readCatalog(state, self.arena, index, who);
                             break :blk .{
                                 .catalog = catalog,
                                 .transcription = transcription,
-                                .classifier = classifier,
                             };
                         },
                         else => lua.raise(state, who ++ " must be a table", .{}),
@@ -4184,6 +4179,10 @@ fn spawnVars(state: State, arena: Allocator) []const Core.InitialVar {
         if (c.lua_type(state, -2) != c.LUA_TSTRING) lua.raise(state, "{s}", .{invalid});
         const name = lua.string(state, -2).?;
         if (!std.unicode.utf8ValidateSlice(name)) lua.raise(state, "ctx.spawn: a name in vars is not valid UTF-8", .{});
+        if (lua.isNull(state, -1)) {
+            c.lua_pop(state, 1);
+            continue;
+        }
         vars.append(arena, .{
             .name = arena.dupe(u8, name) catch outOfMemory(state),
             .json = encode(state, arena, c.lua_absindex(state, -1), "ctx.spawn"),
@@ -12283,7 +12282,7 @@ const test_classify_script =
     \\  route = { prompt = "Where?", options = { wake = "Act now", drop = "Noise" } },
     \\  impact = { prompt = "How severe?", levels = { "None", "Major" } },
     \\}
-    \\local reply = assert(jig.models.classify({ input = { a = 1 }, questions = questions }))
+    \\local reply = assert(jig.models.classify({ model = "fake/clef", input = { a = 1 }, questions = questions }))
     \\assert(reply.model == "fake/clef" and reply.usage.input == 7)
     \\assert(reply.answers.urgent.probability == 0.9)
     \\assert(reply.answers.route.choice == "wake" and reply.answers.route.probabilities.drop == 0.25)
@@ -12293,21 +12292,28 @@ const test_classify_script =
     \\local none, err = jig.models.classify({ input = "x", questions = short, model = "gone" })
     \\assert(none == nil and err == "unknown model", err)
     \\for _, bad in ipairs({
-    \\  {}, { input = "x" }, { input = "x", questions = {} }, { input = 1, questions = short },
-    \\  { input = "x", questions = { "a" } }, { input = "x", questions = { a = {} } },
-    \\  { input = "x", questions = { a = { prompt = "?", options = { "one" } } } },
-    \\  { input = "x", questions = { a = { prompt = "?", options = { "one", "one" } } } },
-    \\  { input = "x", questions = { a = { prompt = "?", options = { "a", "b" }, levels = { "a", "b" } } } },
-    \\  { input = "x", questions = { a = { prompt = "?", options = { "a", "b", c = "C" } } } },
-    \\  { input = "x", questions = { a = { prompt = "?", levels = { "a", "b" }, yes = "y" } } },
-    \\  { input = "x", questions = short, timeout = 0 },
+    \\  {}, { input = "x", questions = short }, { model = "", input = "x", questions = short },
+    \\  { model = "m", input = "x" }, { model = "m", input = "x", questions = {} },
+    \\  { model = "m", input = 1, questions = short },
+    \\  { model = "m", input = "x", questions = { "a" } }, { model = "m", input = "x", questions = { a = {} } },
+    \\  { model = "m", input = "x", questions = { a = { prompt = "?", options = { "one" } } } },
+    \\  { model = "m", input = "x", questions = { a = { prompt = "?", options = { "one", "one" } } } },
+    \\  { model = "m", input = "x", questions = { a = { prompt = "?",
+    \\    options = { "a", "b" }, levels = { "a", "b" } } } },
+    \\  { model = "m", input = "x", questions = { a = { prompt = "?", options = { "a", "b", c = "C" } } } },
+    \\  { model = "m", input = "x", questions = { a = { prompt = "?", levels = { "a", "b" }, yes = "y" } } },
+    \\  { model = "m", input = "x", questions = { [""] = { prompt = "?" } } },
+    \\  { model = "m", input = "x", questions = { a = { prompt = "?", options = { [""] = "empty", b = "ok" } } } },
+    \\  { model = "m", input = "x", questions = { a = { prompt = "?", option = { "a", "b" } } } },
+    \\  { model = "m", input = "x", questions = short, bogus = 1 },
+    \\  { model = "m", input = "x", questions = short, timeout = 0 },
     \\}) do assert(not pcall(jig.models.classify, bad)) end
 ;
 
 const ClassifyStub = struct {
     fn classify(_: *anyopaque, _: Allocator, req: provider.ClassifyRequest) provider.ClassifyOutcome {
         const query = req.query;
-        if (query.model != null) return .{ .err = "unknown model" };
+        if (!std.mem.eql(u8, query.model, "fake/clef")) return .{ .err = "unknown model" };
         const valid = std.mem.eql(u8, query.input, "{\"a\":1}") and query.questions.len == 3 and
             std.mem.eql(u8, query.questions[0].name, "impact") and
             std.mem.eql(u8, query.questions[0].kind.rating[1], "Major") and
@@ -12341,25 +12347,6 @@ test "jig.models.classify validates its questions and returns typed answers" {
         var stub: ClassifyStub = .{};
         t.host.core = .{ .ctx = &stub, .classify = ClassifyStub.classify };
         try t.loadClean(test_classify_script);
-    }
-}
-
-test "jig.models.classifier sets the default classifier model" {
-    var seeds = helpers.Sim.seeds();
-    defer seeds.deinit();
-    while (try seeds.next()) |sim| {
-        const io = try sim.io(0);
-        var t: TestHost = undefined;
-        try t.init(io, .{});
-        defer t.deinit();
-        const arena = t.dir.arena();
-        try t.loadClean("jig.models.classifier = 'workers-ai/clef-flash'");
-        const named = try t.host.readSettings(arena, .{});
-        try testing.expectEqualStrings("workers-ai/clef-flash", named.models.classifier.named);
-        try t.host.setSettings(named);
-        try t.loadClean("assert(jig.models.classifier == 'workers-ai/clef-flash') jig.models.classifier = false");
-        const off = try t.host.readSettings(arena, .{});
-        try testing.expectEqual(models.DefaultModel.disabled, off.models.classifier);
     }
 }
 
@@ -20867,7 +20854,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\    local s1 = assert(ctx.spawn({ title = "task", prompt = "go" }))
             \\    assert(s1.number == 1 and s1.agent == "s/1" and s1.job == nil)
             \\    local s2 = assert(ctx.spawn({ title = "task", agent = "scout", prompt = "go", cwd = "../other",
-            \\      vars = { triage = { event = 7 } }, model = "fake/small", thinking = "low",
+            \\      vars = { triage = { event = 7 }, skip = jig.json.null }, model = "fake/small", thinking = "low",
             \\      limits = { turns = 8, time = 1.5 } }))
             \\    assert(s2.number == 2 and s2.agent == "s/2" and s2.job == nil)
             \\    ctx.post({ text = "self prompt", delivery = "interrupt" })

@@ -55,10 +55,10 @@ pub const Options = struct {
     ssl_cert_file: ?[]const u8 = null,
 };
 
-/// Streams replies over HTTP. The options must outlive the provider.
 /// The largest response body that `Http.exchange` reads.
 const max_response_bytes: usize = 1024 * 1024;
 
+/// Streams replies over HTTP. The options must outlive the provider.
 pub const Http = struct {
     gpa: Allocator,
     io: std.Io,

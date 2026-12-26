@@ -15,7 +15,6 @@ jig = {}
 ---@field agent? string Optional agent definition name (defaults to `"default"`).
 ---@field cwd? string Optional working directory for the child agent, absolute or relative to the caller's working directory.
 ---@field vars? table<string, any> Agent variables that the child agent has before its first run, by name. Values must be JSON-encodable. The agent's journal saves them.
-
 ---@field model? string Model as `provider/name`. Omit to use the model of the agent definition, or of this context's agent.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level. Omit to use the level of the agent definition, or of this context's agent.
 ---@field ephemeral? boolean Whether the child agent leaves the session once its work ends. It stays until this callback ends, and while a UI shows it. Neither it nor the agents below it have a journal, so they do not resume with the session. Defaults to `false`.
@@ -23,8 +22,8 @@ jig = {}
 ---@field limits? jig.WorkLimits Limits on the child agent's work. A field here replaces that field of the agent definition's `limits`.
 
 ---@class jig.WorkLimits Limits on one period of an agent's work, from when it becomes busy until it is quiescent. When it reaches a limit, the agent stops as if by `ctx.stop`. Agents below it do not inherit the limits.
----@field turns? integer Most turns. A turn is one model request with its reply and tool calls. Retried requests and compaction do not count.
----@field time? number Most seconds.
+---@field turns? integer Maximum number of turns. A turn is one model request with its reply and tool calls. Retried requests and compaction do not count.
+---@field time? number Maximum duration in seconds.
 
 ---@class jig.WorkResult How an agent's work ended.
 ---@field reason "completed"|"failed"|"stopped"|"limit"
@@ -473,7 +472,7 @@ function jig.every(seconds, fn) end
 ---| "openai_responses" # The OpenAI Responses API.
 ---| "gemini" # The Google Gemini API of Google AI Studio. The URL is the `streamGenerateContent?alt=sse` endpoint of the model. The credential goes in an `x-goog-api-key` header by default.
 ---| "openai_transcriptions" # The OpenAI Audio Transcriptions API. The credential goes in an `Authorization: Bearer` header by default.
----| "system_one" # The System One API of Clef and Jev classifiers. The credential goes in an `Authorization: Bearer` header by default.
+---| "system_one" # The System One API of Clef classifiers. The credential goes in an `Authorization: Bearer` header by default.
 ---| "gemini_decisions" # The Google Gemini Decisions API. The credential goes in an `x-goog-api-key` header by default.
 ---| "deepgram_listen" # Deepgram's recorded audio API. The credential goes in an `Authorization: Token` header by default.
 
@@ -1278,9 +1277,9 @@ function jig.fs.path.temp() end
 ---@field no? string When the answer to a yes/no question is no.
 
 ---@class jig.ModelClassifyRequest Input table for `jig.models.classify`.
+---@field model string `"provider/name"` or unique classifier model name.
 ---@field input string|table The input that the questions are about.
 ---@field questions table<string, jig.ModelQuestion> Questions by name.
----@field model? string `"provider/name"` or unique classifier model name. Omit to use the default classifier model (`jig.models.classifier`).
 ---@field timeout? number Request timeout in seconds. Defaults to `60`.
 
 ---@class jig.ModelAnswer
@@ -1321,12 +1320,6 @@ jig.models.catalog = { url = "https://models.dev/api.json" }
 ---usable transcription model.
 ---@type string|false|nil
 jig.models.transcription = nil
-
----Default classifier model (`"provider/name"` or unique model name), `false` to require
----a `model` in each call, or `nil` (default) to use `clef-2` if it is usable, and otherwise
----the first usable classifier model.
----@type string|false|nil
-jig.models.classifier = nil
 
 ---Runs a one-shot text completion without tools, agent history, or hooks.
 ---Yields while waiting so other Lua hooks and tasks keep running.

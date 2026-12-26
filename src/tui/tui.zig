@@ -3069,13 +3069,17 @@ pub const Tui = struct {
     }
 
     /// The title or name of the agent `id` when the session has more than
-    /// one agent, or else nothing.
+    /// one visible agent (or `id` is a hidden agent), or else nothing.
     fn askerLabel(self: *const Tui, id: []const u8) []const u8 {
-        if (self.agents.items.len < 2) return "";
+        var visible: usize = 0;
+        var found: ?protocol.Agent = null;
         for (self.agents.items) |agent| {
-            if (std.mem.eql(u8, agent.id, id)) return if (agent.title.len > 0) agent.title else agent.name;
+            if (!agent.hidden) visible += 1;
+            if (std.mem.eql(u8, agent.id, id)) found = agent;
         }
-        return "";
+        const asker = found orelse return "";
+        if (visible < 2 and !asker.hidden) return "";
+        return if (asker.title.len > 0) asker.title else asker.name;
     }
 
     /// The agent's title, or its name or id when it has none.
@@ -5793,16 +5797,25 @@ pub const Tui = struct {
         return "";
     }
 
-    /// The root agent's status, as the core sent it last.
     /// The state of the session, for the session list.
     pub fn liveState(self: *const Tui) session_list.LiveState {
         for (self.dialogs.open.items) |shown| {
             if (shown.source == .core) return .blocked;
         }
-        for (self.runs.values()) |agent_run| {
-            if (agent_run.started_ms != null) return .running;
+        var it = self.runs.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.started_ms == null) continue;
+            if (self.isHiddenAgent(entry.key_ptr.*)) continue;
+            return .running;
         }
         return .idle;
+    }
+
+    fn isHiddenAgent(self: *const Tui, id: []const u8) bool {
+        for (self.agents.items) |agent| {
+            if (std.mem.eql(u8, agent.id, id)) return agent.hidden;
+        }
+        return false;
     }
 
     fn hasChildren(self: *const Tui) bool {
@@ -16234,6 +16247,61 @@ test "openAgentPicker lists hidden agents on demand and leaves out removed agent
     const viewed = tui.dialogs.top().?.dialog.questions[0].options;
     try testing.expectEqual(3, viewed.len);
     for (viewed) |option| try testing.expect(std.mem.find(u8, option.label, "hidden") == null);
+}
+
+test "a running hidden agent does not make liveState running or label root dialogs" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s", "/tmp");
+    try harness.apply(.{ .agent_started = .{
+        .agent = .{
+            .id = try dupe("s"),
+            .parent = try dupe(""),
+            .call_id = try dupe(""),
+            .name = try dupe("default"),
+            .title = try dupe("s"),
+            .cwd = try dupe("/tmp"),
+        },
+    } });
+    try harness.apply(.{ .agent_started = .{
+        .agent = .{
+            .id = try dupe("s/1"),
+            .parent = try dupe("s"),
+            .call_id = try dupe(""),
+            .name = try dupe("default"),
+            .title = try dupe("triage"),
+            .cwd = try dupe("/tmp"),
+            .hidden = true,
+        },
+    } });
+    try testing.expect(tui.hasChildren());
+    try testing.expectEqualStrings("", tui.askerLabel("s"));
+    try testing.expectEqualStrings("triage", tui.askerLabel("s/1"));
+    try harness.apply(.{ .agent_updated = .{
+        .agent = .{
+            .id = try dupe("s/1"),
+            .parent = try dupe("s"),
+            .call_id = try dupe(""),
+            .name = try dupe("default"),
+            .title = try dupe("triage"),
+            .cwd = try dupe("/tmp"),
+            .hidden = true,
+        },
+        .state = .{ .started_ms = 1234 },
+    } });
+    try testing.expectEqual(session_list.LiveState.idle, tui.liveState());
+    try harness.apply(.{ .dialog_opened = try (protocol.Dialog{
+        .id = 7,
+        .agent = "s/1",
+        .activity = "Needs approval",
+        .questions = &.{.{
+            .header = "Approve",
+            .options = &.{.{ .label = "Yes" }},
+        }},
+    }).dupe(testing.allocator) });
+    try testing.expectEqual(session_list.LiveState.blocked, tui.liveState());
 }
 
 test "a hidden agent chosen from the new tab picker opens in a new tab" {

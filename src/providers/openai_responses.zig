@@ -647,6 +647,8 @@ pub const Parser = struct {
     /// recording chain digests and emitting completed calls.
     strict_tools: ?provider.ToolSet = null,
     strict_stripped: bool = false,
+    saw_output_text: bool = false,
+    saw_refusal: bool = false,
 
     const Stretch = struct { output_index: usize, start: usize, length: usize = 0 };
     const MessageText = struct { output_index: usize, hash: Sha256 = .init(.{}) };
@@ -707,7 +709,12 @@ pub const Parser = struct {
             @"error",
         };
         switch (std.meta.stringToEnum(Kind, event.type) orelse return false) {
-            .@"response.output_text.delta", .@"response.refusal.delta" => if (event.delta.len > 0) {
+            .@"response.output_text.delta", .@"response.refusal.delta" => |tag| if (event.delta.len > 0) {
+                switch (tag) {
+                    .@"response.output_text.delta" => self.saw_output_text = true,
+                    .@"response.refusal.delta" => self.saw_refusal = true,
+                    else => unreachable,
+                }
                 const items = self.stretches.items;
                 if (items.len == 0 or items[items.len - 1].output_index != event.output_index) {
                     if (items.len > 0) self.addText(separator, out);
@@ -809,7 +816,12 @@ pub const Parser = struct {
                 );
                 self.addUsage(response.usage);
                 if (std.mem.eql(u8, response.status, "completed")) {
-                    self.finish = if (self.calls.items.len > 0) .tool_calls else .stop;
+                    self.finish = if (self.calls.items.len > 0)
+                        .tool_calls
+                    else if (self.saw_refusal and !self.saw_output_text)
+                        .filtered
+                    else
+                        .stop;
                 } else {
                     const reason = if (response.incomplete_details) |details| details.reason else response.status;
                     self.finish = incomplete_reasons.get(reason) orelse other: {
@@ -1665,10 +1677,10 @@ test "reasoning summaries separate cleanly and multiple reasoning items preserve
     try testing.expectEqualStrings("call_A", input[4].object.get("call_id").?.string);
 }
 
-test "a refusal reaches the sink as text" {
+test "a refusal reaches the sink as text and ends filtered" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    try testing.expectEqual(provider.Finish.stop, try http.replay(Parser, &recorder,
+    try testing.expectEqual(provider.Finish.filtered, try http.replay(Parser, &recorder,
         \\data: {"type":"response.refusal.delta","output_index":0,"content_index":0,"delta":"I can't help with that."}
         \\
         \\data: {"type":"response.completed","response":{"status":"completed"}}

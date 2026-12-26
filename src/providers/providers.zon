@@ -101,7 +101,7 @@
                 .id = "@cf/cloudflare/clef",
                 .url = "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/cloudflare/clef",
                 .shape = .system_one,
-                .context_window = 64_000,
+                .context_window = 65_536,
                 .cost = .{ .input = 0.24 },
             },
             .{
@@ -109,7 +109,7 @@
                 .id = "@cf/cloudflare/clef-flash",
                 .url = "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/cloudflare/clef-flash",
                 .shape = .system_one,
-                .context_window = 24_000,
+                .context_window = 24_576,
                 .cost = .{ .input = 0.038 },
             },
             .{

@@ -1625,7 +1625,6 @@ pub const CoreSetup = struct {
     models: []const models.Entry,
     model: ?usize,
     transcription_model: models.DefaultModel = .auto,
-    classifier_model: models.DefaultModel = .auto,
     level: protocol.Level,
     providers: []const Core.NamedProvider,
     registry: *const Registry,
@@ -1671,7 +1670,6 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .models = options.models,
         .model = options.model,
         .transcription_model = options.transcription_model,
-        .classifier_model = options.classifier_model,
         .chosen_transcription_model = if (options.earlier.*) |loaded_session|
             loaded_session.transcription_model
         else

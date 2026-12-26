@@ -110,8 +110,6 @@ pub const Core = struct {
     transcription_model: models.DefaultModel = .auto,
     /// Whether the session file lacks the current `transcription_model`.
     transcription_model_dirty: bool = false,
-    /// Default classifier model selection. Does not change after `init`.
-    classifier_model: models.DefaultModel = .auto,
     /// The sessions that run or can run, the root first. Guarded by
     /// `status_lock`.
     sessions: std.ArrayList(*Session) = .empty,
@@ -425,7 +423,6 @@ pub const Core = struct {
         ui_reloaded: UiReloaded,
         /// The ui_attach hooks ran. The loop owns it.
         attached: Attached,
-        /// The `agent_quiescent` hooks ran.
         /// A caller of `spawnFrom` released the agent with this number.
         release_agent: u32,
         /// The `agent_quiescent` hooks of this agent ran.
@@ -835,8 +832,6 @@ pub const Core = struct {
         model: ?usize,
         /// Default transcription model selection (`jig.models.transcription`).
         transcription_model: models.DefaultModel = .auto,
-        /// Default classifier model selection (`jig.models.classifier`).
-        classifier_model: models.DefaultModel = .auto,
         /// The transcription model that the user chose in an earlier run of the
         /// session, empty for automatic. Replaces `transcription_model` unless
         /// that disables transcription.
@@ -1150,17 +1145,8 @@ pub const Core = struct {
             if (name.len == 0) .auto else .{ .named = name }
         else
             configured;
-        const owned_transcription: models.DefaultModel = switch (wanted_transcription) {
-            .auto => .auto,
-            .disabled => .disabled,
-            .named => |name| .{ .named = try gpa.dupe(u8, name) },
-        };
-        errdefer switch (owned_transcription) {
-            .named => |name| gpa.free(name),
-            else => {},
-        };
-        const classifier_model = try owned_mem.dupe(gpa, options.classifier_model);
-        errdefer owned_mem.deinit(gpa, classifier_model);
+        const owned_transcription = try owned_mem.dupe(gpa, wanted_transcription);
+        errdefer owned_mem.deinit(gpa, owned_transcription);
         const self = try gpa.create(Core);
         errdefer gpa.destroy(self);
         var used = try meter.cloneUsed(gpa, options.used);
@@ -1223,7 +1209,6 @@ pub const Core = struct {
             .full_names = full_names,
             .own_names = full_names,
             .transcription_model = owned_transcription,
-            .classifier_model = classifier_model,
             .id = sid,
             .session_dir = options.session_dir,
             .spill = options.spill,
@@ -1331,6 +1316,7 @@ pub const Core = struct {
             .on_progress = jobProgress,
             .on_end = jobFinished,
             .on_remove = jobRemoved,
+            .on_settle = jobSettled,
             .on_safe_wait = jobSafeWait,
             .nested = .{
                 .on_call = jobNestedCall,
@@ -1984,7 +1970,9 @@ pub const Core = struct {
                     .tool_calls, .other, .stop => "it ended early",
                 }},
             ) catch return .oom };
-            text = strict.stripNulls(arena, raw, text) catch return .oom;
+            if (entry.shape == .chat_completions or entry.shape == .openai_responses) {
+                text = strict.stripNulls(arena, raw, text) catch return .oom;
+            }
             const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return .oom,
                 else => return .{ .err = "the reply is not valid JSON" },
@@ -2067,7 +2055,8 @@ pub const Core = struct {
         err: []const u8,
     };
 
-    /// Resolves the model `explicit`, or else the default model of `kind`.
+    /// Resolves `explicit`, or else the default transcription model when `kind`
+    /// is `.transcription`.
     fn resolveModel(
         self: *Core,
         arena: std.mem.Allocator,
@@ -2077,10 +2066,6 @@ pub const Core = struct {
         const noun = @tagName(kind);
         const status_guard = self.status_lock.lock(self.io);
         defer status_guard.unlock(self.io);
-        const default = switch (kind) {
-            .transcription => self.defaultTranscriptionModelLocked(),
-            .classifier => self.defaultClassifierModelLocked(),
-        };
         const index: usize = if (explicit) |name| blk: {
             const found = models.indexOf(self.models, name) orelse {
                 const msg = if (models.count(self.models, name) > 1)
@@ -2096,19 +2081,15 @@ pub const Core = struct {
                 return .{ .err = try arena.print("unknown model {s}", .{name}) };
             }
             break :blk found;
-        } else default orelse {
-            const configured = switch (kind) {
-                .transcription => self.transcription_model,
-                .classifier => self.classifier_model,
-            };
-            return .{ .err = switch (configured) {
-                .disabled => switch (kind) {
-                    .transcription => "transcription is disabled",
-                    .classifier => "name a model, since jig.models.classifier is false",
+        } else blk: {
+            std.debug.assert(kind == .transcription);
+            break :blk self.defaultTranscriptionModelLocked() orelse return .{
+                .err = switch (self.transcription_model) {
+                    .disabled => "transcription is disabled",
+                    .named => |name| try arena.print("the transcription model {s} is not available", .{name}),
+                    .auto => "no transcription model is available",
                 },
-                .named => |name| try arena.print("the {s} model {s} is not available", .{ noun, name }),
-                .auto => try arena.print("no {s} model is available", .{noun}),
-            } };
+            };
         };
         const entry = self.models[index];
         const wanted: models.Shape.Kind = switch (kind) {
@@ -2129,36 +2110,17 @@ pub const Core = struct {
         } };
     }
 
-    fn defaultClassifierModelLocked(self: *const Core) ?usize {
-        switch (self.classifier_model) {
-            .disabled => return null,
-            .named => |name| {
-                const found = models.indexOf(self.models, name) orelse return null;
-                return if (self.usableClassifier(&self.models[found])) found else null;
-            },
-            .auto => {},
-        }
-        var fallback: ?usize = null;
-        for (self.models, 0..) |*entry, index| {
-            if (!self.usableClassifier(entry)) continue;
-            if (std.mem.eql(u8, entry.name, "clef-2")) return index;
-            if (fallback == null) fallback = index;
-        }
-        return fallback;
-    }
-
-    fn usableClassifier(self: *const Core, model: *const models.Entry) bool {
-        return model.shape.kind() == .classifier and !model.pending and self.providerOf(model) != null;
-    }
-
-    /// Answers the questions of `req` on its model or else the default
-    /// classifier model. Records token usage into the usage of `req.agent`, if
-    /// any, without changing its context window size. Safe from any task.
+    /// Answers `req`'s questions on `req.query.model`. Records token usage into
+    /// `req.agent`'s usage, if any, without changing its context window size.
+    /// Safe from any task.
     pub fn classify(
         self: *Core,
         arena: std.mem.Allocator,
         req: provider.ClassifyRequest,
     ) provider.ClassifyOutcome {
+        if (req.query.model.len == 0) return .{ .err = "model must not be empty" };
+        if (req.query.input.len == 0) return .{ .err = "input must not be empty" };
+        if (req.query.questions.len == 0) return .{ .err = "questions must not be empty" };
         const target = switch (self.resolveModel(arena, req.query.model, .classifier) catch return .oom) {
             .ok => |found| found,
             .err => |msg| return .{ .err = msg },
@@ -2675,6 +2637,11 @@ pub const Core = struct {
         _ = self.postEvent(.{ .message = .{ .job_removed = wire_id } });
     }
 
+    fn jobSettled(ctx: *anyopaque) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        _ = self.postEvent(.jobs_changed);
+    }
+
     fn jobSafeWait(ctx: *anyopaque) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         _ = self.postEvent(.job_safe_wait);
@@ -3091,11 +3058,7 @@ pub const Core = struct {
         self.sessions.deinit(self.gpa);
         self.gpa.free(self.providers);
         owned_mem.deinit(self.gpa, self.own_names);
-        owned_mem.deinit(self.gpa, self.classifier_model);
-        switch (self.transcription_model) {
-            .named => |name| self.gpa.free(name),
-            else => {},
-        }
+        owned_mem.deinit(self.gpa, self.transcription_model);
         if (self.owned_jobs) |owned| {
             owned.deinit();
             self.gpa.destroy(owned);
@@ -21326,6 +21289,13 @@ test "an ephemeral agent stays while a client views it or an agent below it work
         try testing.expectEqual(2, core.sessions.items.len - 1);
         try testing.expect(core.sessionWith(below.agent).?.hidden);
         try testing.expectEqual(Session.Lifetime.parent, core.sessionWith(below.agent).?.lifetime);
+        {
+            const count = harness.log.count(.response);
+            try harness.send(.{ .status = .{} });
+            try harness.log.waitFor(.response, count + 1);
+            const info = lastOf(&harness.log, .response).?.outcome.result.status.session;
+            try testing.expectEqual(protocol.SessionInfo.State.idle, info.state);
+        }
 
         try testing.expectEqual(.ok, try harness.roundTrip(.{
             .subscribe = .{ .agent = try testing.allocator.dupe(u8, top.agent) },
@@ -21339,6 +21309,65 @@ test "an ephemeral agent stays while a client views it or an agent below it work
         }));
         try waitForAgents(&harness, 1);
         try harness.log.waitFor(.agent_removed, 2);
+    }
+}
+
+test "an ephemeral agent waits for active history reads without blocking and drops its ended jobs" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .calls = &.{toolCall("j1", "echo", "{\"text\":\"bg\",\"background\":true}")}, .finish = .tool_calls },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        const core = harness.core;
+        const spawned = core.spawnFrom(arena, core.id, .{
+            .title = "worker",
+            .prompt = "run",
+            .ephemeral = true,
+        }).ok;
+        const reader_session = core.beginHistoryRead(spawned.agent).?;
+        core.releaseAgent(spawned.number);
+        try harness.waitQuiescent(spawned.agent);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{
+            .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) },
+        }));
+        try testing.expect(core.sessionWith(spawned.agent) != null);
+
+        core.endHistoryRead(reader_session);
+        try waitForAgents(&harness, 1);
+        try harness.log.waitFor(.agent_removed, 1);
+        try testing.expectEqual(0, core.jobs.entries.count());
+
+        const empty_model = core.classify(arena, .{ .query = .{
+            .model = "",
+            .input = "\"x\"",
+            .questions = &.{.{ .name = "q", .prompt = "?", .kind = .{ .yesno = .{} } }},
+        } });
+        try testing.expectEqualStrings("model must not be empty", empty_model.err);
+        const empty_input = core.classify(arena, .{ .query = .{
+            .model = "clef-2",
+            .input = "",
+            .questions = &.{.{ .name = "q", .prompt = "?", .kind = .{ .yesno = .{} } }},
+        } });
+        try testing.expectEqualStrings("input must not be empty", empty_input.err);
+        const empty_questions = core.classify(arena, .{ .query = .{
+            .model = "clef-2",
+            .input = "\"x\"",
+            .questions = &.{},
+        } });
+        try testing.expectEqualStrings("questions must not be empty", empty_questions.err);
     }
 }
 
@@ -21513,10 +21542,11 @@ test "a spawned agent has its variables before its first run and keeps them and 
         defer store.deinit();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, store.sessions, UnloadDir.sid, "/work");
+        const wanted = "{\"triage.event\":7,\"route\":\"wake\"}";
         options.journal = journal;
         {
             var harness: Harness = undefined;
-            try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
+            try harness.initOptions(io, &.{ .{ .text = &.{"done"} }, .{ .text = &.{"done"} } }, options);
             defer harness.deinit();
             probe.core = harness.core;
             const spawned = harness.core.spawnFrom(arena, UnloadDir.sid, .{
@@ -21527,10 +21557,17 @@ test "a spawned agent has its variables before its first run and keeps them and 
             });
             try testing.expectEqual(1, spawned.ok.number);
             try harness.waitQuiescent(UnloadDir.sid ++ "/1");
+            try testing.expectEqualStrings(wanted, probe.seen[0..probe.len]);
+            const unlimited = harness.core.spawnFrom(arena, UnloadDir.sid, .{
+                .title = "plain",
+                .prompt = "go",
+            });
+            try testing.expectEqual(2, unlimited.ok.number);
+            try harness.waitQuiescent(UnloadDir.sid ++ "/2");
         }
-        const wanted = "{\"triage.event\":7,\"route\":\"wake\"}";
-        try testing.expectEqualStrings(wanted, probe.seen[0..probe.len]);
 
+        kinds.definitions = &.{.{ .name = "default", .description = "", .limits = .{ .turns = 9 } }};
+        options.agents = &kinds;
         options.journal = null;
         var resumed: Harness = undefined;
         try resumed.initOptions(io, &.{}, options);
@@ -21544,6 +21581,13 @@ test "a spawned agent has its variables before its first run and keeps them and 
         defer resumed.core.leave(seen.place);
         const definition = seen.metadata.agent orelse return error.TestUnexpectedResult;
         try testing.expectEqual(agents.WorkLimits{ .turns = 3, .time = 60 }, definition.limits);
+        const plain = UnloadDir.sid ++ "/2";
+        try resumed.waitQuiescent(plain);
+        const plain_seen = (try resumed.core.enterSessionSnapshot(arena, plain)) orelse
+            return error.TestUnexpectedResult;
+        defer resumed.core.leave(plain_seen.place);
+        const plain_def = plain_seen.metadata.agent orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(agents.WorkLimits{ .turns = 9 }, plain_def.limits);
     }
 }
 
@@ -33079,17 +33123,15 @@ test "Core.classify resolves its model, records usage, and returns errors" {
     var builder: Registry.Builder = try .init(arena);
     const reg = builder.registry();
     const request: provider.ClassifyRequest = .{ .query = .{
+        .model = "clef-2",
         .input = "\"down\"",
         .questions = &.{.{ .name = "urgent", .prompt = "Urgent?", .kind = .{ .yesno = .{} } }},
     } };
-    for ([_]struct { default: models.DefaultModel, explicit: ?[]const u8 = null, expected: []const u8 }{
-        .{ .default = .auto, .expected = "fake/clef-2" },
-        .{ .default = .{ .named = "other" }, .expected = "fake/other" },
-        .{ .default = .disabled, .explicit = "other", .expected = "fake/other" },
-        .{ .default = .disabled, .expected = "name a model, since jig.models.classifier is false" },
-        .{ .default = .{ .named = "gone" }, .expected = "the classifier model gone is not available" },
-        .{ .default = .auto, .explicit = "chat", .expected = "the model fake/chat is not a classifier model" },
-        .{ .default = .auto, .explicit = "gone", .expected = "unknown model gone" },
+    for ([_]struct { model: []const u8, expected: []const u8 }{
+        .{ .model = "clef-2", .expected = "fake/clef-2" },
+        .{ .model = "other", .expected = "fake/other" },
+        .{ .model = "chat", .expected = "the model fake/chat is not a classifier model" },
+        .{ .model = "gone", .expected = "unknown model gone" },
     }) |case| {
         const core = try Core.init(testing.allocator, testing.io, .{
             .environ = .empty,
@@ -33098,13 +33140,12 @@ test "Core.classify resolves its model, records usage, and returns errors" {
             .registry = &reg,
             .models = &entries,
             .model = 0,
-            .classifier_model = case.default,
             .cwd = ".",
         });
         defer core.deinit();
         try testing.expect(!core.usable(&entries[2]));
         var asked = request;
-        asked.query.model = case.explicit;
+        asked.query.model = case.model;
         asked.agent = core.id;
         switch (core.classify(arena, asked)) {
             .ok => |reply| {

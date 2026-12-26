@@ -59,6 +59,7 @@ pub fn transform(arena: Allocator, raw_schema_json: []const u8, mode: Mode) Allo
         else => return null,
     };
     if (!isObjectSchema(root)) return null;
+    if (root.object.contains("anyOf")) return null;
     var optional_params: usize = 0;
     if (!try transformNode(arena, &root, mode, 0, &optional_params)) return null;
     return .{
@@ -590,4 +591,26 @@ test "stripNulls removes synthesized nulls while keeping explicitly nullable fie
     const edit = obj.get("edits").?.array.items[0].object;
     try testing.expectEqualStrings("x", edit.get("old").?.string);
     try testing.expect(edit.get("opt") == null);
+}
+
+test "outputSchema rejects root anyOf and Anthropic schemas past optional limit" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root_any_of =
+        \\{"type":"object","anyOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}]}
+    ;
+    try testing.expectEqual(null, try outputSchema(arena, root_any_of, .openai));
+    try testing.expectEqual(null, try outputSchema(arena, root_any_of, .anthropic));
+
+    var many_optional: std.Io.Writer.Allocating = .init(arena);
+    try many_optional.writer.writeAll("{\"type\":\"object\",\"properties\":{");
+    for (0..anthropic_max_optional_params + 1) |i| {
+        if (i > 0) try many_optional.writer.writeByte(',');
+        try many_optional.writer.print("\"p{d}\":{{\"type\":\"string\"}}", .{i});
+    }
+    try many_optional.writer.writeAll("}}");
+    try testing.expect(try outputSchema(arena, many_optional.written(), .openai) != null);
+    try testing.expectEqual(null, try outputSchema(arena, many_optional.written(), .anthropic));
 }

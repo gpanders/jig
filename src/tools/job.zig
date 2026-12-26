@@ -339,6 +339,8 @@ pub const Jobs = struct {
     ended: ?Ended = null,
     /// How many end reports are on their way to `ended`.
     sending: usize = 0,
+    /// Set when an ephemeral agent waits for its jobs to settle or lose waiters.
+    removal_waiting: bool = false,
     /// Set during graceful restart once non-yieldable work is clear so
     /// yieldable jobs unwind cleanly at their next leaf wait primitive.
     restart_yield: Latch = .{},
@@ -386,6 +388,7 @@ pub const Jobs = struct {
             ended_ms: i64,
         ) void = null,
         on_remove: ?*const fn (ctx: *anyopaque, id: u32) void = null,
+        on_settle: ?*const fn (ctx: *anyopaque) void = null,
         on_safe_wait: ?*const fn (ctx: *anyopaque) void = null,
         nested: ?NestedCallbacks = null,
     };
@@ -1047,34 +1050,78 @@ pub const Jobs = struct {
         return self.entries.fetchOrderedRemove(victim).?.value;
     }
 
-    /// Removes the ended jobs of `agent_id` without calling `on_remove`. Skips a
-    /// job that is waited on or whose end event is in flight.
-    pub fn removeFor(self: *Jobs, agent_id: []const u8) void {
+    /// Whether `agent_id` has any job that cannot yet be removed (running,
+    /// unsettled, notifying, or waited on). Marks the table so `on_settle`
+    /// fires once a job settles or drops its last waiter.
+    pub fn hasBusy(self: *Jobs, agent_id: []const u8) bool {
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
+        if (!self.hasBusyLocked(agent_id)) return false;
+        self.removal_waiting = true;
+        return true;
+    }
+
+    fn hasBusyLocked(self: *const Jobs, agent_id: []const u8) bool {
+        for (self.entries.values()) |job| {
+            if (!std.mem.eql(u8, job.agent_id, agent_id)) continue;
+            if (job.status == null or !job.settled or job.waiters > 0 or job.notifying) return true;
+        }
+        return false;
+    }
+
+    /// Removes all ended jobs of `agent_id` without calling `on_remove` when
+    /// none are running, unsettled, notifying, or waited on. Returns false and
+    /// arms `on_settle` without removing any job if any entry is still busy.
+    pub fn tryRemoveFor(self: *Jobs, agent_id: []const u8) bool {
         while (true) {
-            const victim = removed: {
+            var victims: [16]*Job = undefined;
+            var count: usize = 0;
+            {
                 const guard = self.mutex.lock(self.io);
                 defer guard.unlock(self.io);
-                for (self.entries.keys(), self.entries.values()) |id, job| {
-                    if (job.status == null or !std.mem.eql(u8, job.agent_id, agent_id)) continue;
-                    if (!job.settled or job.waiters > 0 or job.notifying) continue;
-                    const entry = self.entries.fetchOrderedRemove(id) orelse unreachable;
-                    break :removed entry.value;
+                if (self.hasBusyLocked(agent_id)) {
+                    self.removal_waiting = true;
+                    return false;
                 }
-                return;
-            };
-            victim.awaitAndDeinit(self.gpa, self.io);
+                while (count < victims.len) {
+                    var found: ?u32 = null;
+                    for (self.entries.keys(), self.entries.values()) |id, job| {
+                        if (!std.mem.eql(u8, job.agent_id, agent_id)) continue;
+                        found = id;
+                        break;
+                    }
+                    const id = found orelse break;
+                    const entry = self.entries.fetchOrderedRemove(id) orelse unreachable;
+                    victims[count] = entry.value;
+                    count += 1;
+                }
+            }
+            for (victims[0..count]) |victim| victim.awaitAndDeinit(self.gpa, self.io);
+            if (count < victims.len) return true;
         }
     }
 
     fn evictAgent(self: *Jobs, agent_id: []const u8, settle: ?*Job) void {
+        var settled_listener: ?Ended = null;
         while (true) {
             var listener: ?Ended = null;
             const victim = removed: {
                 const guard = self.mutex.lock(self.io);
                 defer guard.unlock(self.io);
                 const evicted = self.evictLocked(agent_id) orelse {
-                    if (settle) |job| job.settled = true;
-                    return;
+                    if (settle) |job| {
+                        job.settled = true;
+                        if (self.removal_waiting) {
+                            self.removal_waiting = false;
+                            if (self.ended) |ended| {
+                                if (ended.on_settle != null) {
+                                    self.sending += 1;
+                                    settled_listener = ended;
+                                }
+                            }
+                        }
+                    }
+                    break :removed null;
                 };
                 if (self.ended) |ended| {
                     if (ended.on_remove != null) {
@@ -1084,11 +1131,16 @@ pub const Jobs = struct {
                 }
                 break :removed evicted;
             };
+            const target = victim orelse break;
             if (listener) |ended| {
-                ended.on_remove.?(ended.ctx, victim.id);
+                if (ended.on_remove) |on_remove| on_remove(ended.ctx, target.id);
                 self.finishSending();
             }
-            victim.awaitAndDeinit(self.gpa, self.io);
+            target.awaitAndDeinit(self.gpa, self.io);
+        }
+        if (settled_listener) |ended| {
+            if (ended.on_settle) |on_settle| on_settle(ended.ctx);
+            self.finishSending();
         }
     }
 
@@ -1205,10 +1257,20 @@ pub const Jobs = struct {
             error.Canceled => false,
         };
 
+        var settled_listener: ?Ended = null;
         const result: WaitOutcome = blk: {
             const guard = self.mutex.lock(self.io);
             defer guard.unlock(self.io);
             job.waiters -= 1;
+            if (job.waiters == 0 and job.status != null and self.removal_waiting) {
+                self.removal_waiting = false;
+                if (self.ended) |ended| {
+                    if (ended.on_settle != null) {
+                        self.sending += 1;
+                        settled_listener = ended;
+                    }
+                }
+            }
             const report = try job.readLocked(arena, self.io);
             const restarted = report.status == null and !abort.isSet() and
                 if (restart) |rp| rp.isPending() else false;
@@ -1219,6 +1281,10 @@ pub const Jobs = struct {
                 .aborted = (abort.isSet() or restarted) and report.status == null,
             };
         };
+        if (settled_listener) |ended| {
+            if (ended.on_settle) |on_settle| on_settle(ended.ctx);
+            self.finishSending();
+        }
         if (result.report.status != null) self.evictAgent(agent_id, null);
         return result;
     }

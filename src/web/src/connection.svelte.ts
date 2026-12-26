@@ -23,6 +23,7 @@ export interface PaneHost {
   onSurfaceRemove?(id: string): void;
   onRunStarted?(agent: string): void;
   onRunCompleted?(agent: string): void;
+  onAgentRemoved?(agent: string): void;
 }
 
 /**
@@ -437,6 +438,7 @@ export class Connection {
         this.agents.delete(key);
         this.runs.delete(key);
         for (const job of [...this.jobs.values()]) if (rootId(job.agent) === key) this.jobs.delete(job.id);
+        this.host.onAgentRemoved?.(key);
         break;
       }
       case "job_started": this.jobs.set(message.params.id, { ...message.params }); break;

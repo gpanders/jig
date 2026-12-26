@@ -2185,6 +2185,7 @@ fn shouldContinue(self: *Loop) bool {
     self.failUiActions(true);
     if (self.warmer.cancel != null) self.disarmCacheWarm();
     if (self.idle_timer.cancel != null) self.disarmIdleCompress();
+    if (self.work_timer.cancel != null) self.disarmWorkTimer();
     if (!self.quiescent_workers.idle()) self.armQuiescentGrace();
     if (self.anyRuns() or self.functions > 0 or self.deliveries > 0 or
         !self.workers.idle() or !self.warm_workers.idle() or !self.quiescent_workers.idle())
@@ -2452,11 +2453,11 @@ fn showActivity(self: *Loop, agent: *Node) void {
     if (self.syncActivity(agent)) self.sendAgent(agent);
 }
 
-/// The first agent of the tree that runs, or the root when none runs.
+/// The first visible agent of the tree that runs, or the root when none runs.
 fn runningAgent(self: *Loop) *Node {
     var all = self.tree.iterate();
     while (all.next()) |agent| {
-        if (agent.run_started_ms != null) return agent;
+        if (!agent.hidden and agent.run_started_ms != null) return agent;
     }
     return self.rootAgent();
 }
@@ -2547,7 +2548,7 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
     var active_agents: u32 = 0;
     var all = self.tree.iterate();
     while (all.next()) |node| {
-        if (node.run_started_ms != null or self.open_dialogs.holds(node.id)) active_agents += 1;
+        if (self.open_dialogs.holds(node.id) or (!node.hidden and node.run_started_ms != null)) active_agents += 1;
     }
 
     var running_jobs: u32 = 0;
@@ -4391,7 +4392,7 @@ fn forceForRestart(self: *Loop) void {
     const root = self.rootAgent();
     const jobs_run = core.jobs.running() > 0;
     if (root.isActive() or root.queued.items.len > 0 or wakingEvents(root) > 0 or
-        self.tree.busyChildren() > 0 or jobs_run)
+        self.hasPersistentBusyChildren() or jobs_run)
     {
         root.resume_on_restart = true;
     }
@@ -4413,7 +4414,9 @@ fn forceForRestart(self: *Loop) void {
         defer self.tree.unlockPointers();
         var all = self.tree.iterate();
         while (all.next()) |agent| {
-            if (agent.isActive() or agent.queued.items.len > 0 or wakingEvents(agent) > 0) {
+            if (agent.lifetime == .session and
+                (agent.isActive() or agent.queued.items.len > 0 or wakingEvents(agent) > 0))
+            {
                 agent.resume_on_restart = true;
             }
             if (agent.stop_reason) |old| gpa.free(old);
@@ -4591,6 +4594,7 @@ fn recordRestartJournals(self: *Loop) void {
     defer self.tree.unlockPointers();
     var all = self.tree.iterate();
     while (all.next()) |agent| {
+        if (agent.lifetime != .session) continue;
         _ = arena_state.reset(.{ .retain_with_limit = 64 * 1024 });
         const jobs = self.continuingJobs(arena_state.allocator(), agent) catch &.{};
         if (agent.parent() != null and !agent.resume_on_restart and jobs.len == 0) continue;
@@ -5957,7 +5961,9 @@ fn removeEphemeral(self: *Loop) void {
     while (self.ephemeral_agents > 0) {
         const top = self.removableAgent() orelse return;
         const number = top.number;
-        while (self.tree.get(number) != null) self.removeAgent(self.lastAtOrBelow(top));
+        while (self.tree.get(number) != null) {
+            if (!self.removeAgent(self.lastAtOrBelow(top))) return;
+        }
     }
 }
 
@@ -5977,6 +5983,9 @@ fn mayRemove(self: *Loop, top: *const Node) bool {
         if (!agent.machine().quiescent() or !agent.session.isOwned()) return false;
         if (agent.held or agent.quiescent_hooks > 0 or self.moving == agent) return false;
         if (self.clients.views(agent.id)) return false;
+        if (self.open_dialogs.holds(agent.id)) return false;
+        if (self.core.jobs.hasBusy(agent.id)) return false;
+        if (agent.session.require().deferIfReadingHistory()) return false;
     }
     return true;
 }
@@ -5992,19 +6001,29 @@ fn lastAtOrBelow(self: *Loop, top: *Node) *Node {
     return last;
 }
 
-fn removeAgent(self: *Loop, agent: *Node) void {
+fn removeAgent(self: *Loop, agent: *Node) bool {
     const core = self.core;
     assert(agent.lifetime != .session);
+    if (!core.jobs.tryRemoveFor(agent.id)) return false;
     self.saveUsage(agent);
+    if (!agent.session.require().tryDetach()) return false;
     core.currentRegistry().agentStop(agent.id);
-    core.jobs.removeFor(agent.id);
     if (core.gpa.dupe(u8, agent.id)) |id| {
         self.send(.{ .agent_removed = id });
     } else |_| self.lose(self.rootAgent(), .agent_removed);
     if (agent.lifetime == .work) self.ephemeral_agents -= 1;
     const number = agent.number;
-    self.freeChild(agent);
     self.tree.remove(number);
+    self.freeChildWith(agent, true);
+    return true;
+}
+
+fn hasPersistentBusyChildren(self: *Loop) bool {
+    var all = self.tree.iterateChildren();
+    while (all.next()) |agent| {
+        if (agent.lifetime == .session and agent.isActive()) return true;
+    }
+    return false;
 }
 
 fn saveAllUsage(self: *Loop) void {
@@ -6206,11 +6225,19 @@ fn agentWith(self: *Loop, id: []const u8) ?*Node {
 }
 
 fn freeChild(self: *Loop, agent: *Node) void {
-    const gpa = self.core.gpa;
     assert(agent.parent() != null);
+    self.freeChildWith(agent, false);
+}
+
+fn freeChildWith(self: *Loop, agent: *Node, detached: bool) void {
+    const gpa = self.core.gpa;
     assert(agent.activity_text == null);
     assert(agent.retry == null);
     assert(agent.reply == null);
+    if (detached) {
+        assert(agent.work.due_ns == null);
+        assert(agent.quiescent_hooks == 0);
+    }
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
     for (agent.queued.items) |queued| queued.prompt.deinit(gpa);
@@ -6224,7 +6251,11 @@ fn freeChild(self: *Loop, agent: *Node) void {
     agent.clearRecords(gpa);
     gpa.free(agent.title);
     gpa.free(agent.cwd);
-    agent.session.require().destroy();
+    if (detached) {
+        agent.session.require().destroyDetached();
+    } else {
+        agent.session.require().destroy();
+    }
     gpa.destroy(agent);
 }
 
@@ -6243,8 +6274,8 @@ fn setFact(agent: *Node, event: Agent.Event) void {
     assert(out.items.len == 0);
 }
 
-/// Whether the run of `agent` sends the request of its current turn again,
-/// after a compaction made it shorter.
+/// Whether `agent`'s run repeats its current turn's request after a
+/// compaction made it shorter.
 fn repeatsTurn(agent: *const Node) bool {
     return switch (agent.machine().state) {
         .running => |run| run.overflowed,
@@ -6270,12 +6301,19 @@ fn endWork(self: *Loop, agent: *Node) void {
 
 /// Stops `agent` and the agents below it because its work reached `limit`.
 fn stopAtLimit(self: *Loop, agent: *Node, limit: agents.WorkLimits.Kind) void {
+    const had_due = agent.work.due_ns != null;
+    agent.work.due_ns = null;
+    if (agent.machine().stopping or agent.machine().quiescent()) {
+        if (had_due) self.syncWorkTimer();
+        return;
+    }
     agent.work.limit = limit;
     if (agent.machine().busy()) {
         const gpa = self.core.gpa;
         if (agent.stop_reason) |old| gpa.free(old);
         agent.stop_reason = gpa.dupe(u8, limitText(limit)) catch null;
     }
+    if (had_due) self.syncWorkTimer();
     self.stopAgent(agent);
 }
 
@@ -6300,13 +6338,18 @@ fn stopOutOfTurns(self: *Loop) void {
 fn stopOverdue(self: *Loop) void {
     self.disarmWorkTimer();
     const now = std.Io.Clock.awake.now(self.core.io).nanoseconds;
+    var overdue: std.ArrayList(*Node) = .empty;
+    defer overdue.deinit(self.core.gpa);
     var all = self.tree.iterate();
     while (all.next()) |agent| {
         const due = agent.work.due_ns orelse continue;
         if (due > now) continue;
         agent.work.due_ns = null;
-        self.stopAtLimit(agent, .time);
+        overdue.append(self.core.gpa, agent) catch {
+            self.stopAtLimit(agent, .time);
+        };
     }
+    for (overdue.items) |agent| self.stopAtLimit(agent, .time);
     self.syncWorkTimer();
 }
 
@@ -6331,7 +6374,7 @@ fn syncWorkTimer(self: *Loop) void {
     const due = earliest orelse return;
     const core = self.core;
     const wait_ns: u64 = @intCast(@max(0, due - std.Io.Clock.awake.now(core.io).nanoseconds));
-    const failed = "Cannot start a timer; the time limits of agents do not apply";
+    const failed = "Cannot start work timer: agent time limits do not apply";
     const cancel = Core.WarmCancel.create(core.gpa) catch return self.sendNotice(.err, failed);
     self.idle_group.concurrent(core.io, Core.workTimeWorker, .{
         core,
@@ -6404,22 +6447,27 @@ const WorkOutcome = struct {
 fn endOfWork(agent: *const Node) Core.WorkOutcome {
     const oom = agent.machine().out_of_memory;
     const session = agent.session.require();
-    const end: agents.WorkEnd = if (agent.work.limit) |limit|
+    const is_root = session.number == 0;
+    const end: agents.WorkEnd = if (oom)
+        .failed
+    else if (session.restart_interrupted.load(.acquire))
+        .stopped
+    else if (agent.work.limit) |limit|
         .{ .limit = limit }
     else if (session.abort.isSet())
         .stopped
-    else if (oom or session.problem.items.len > 0)
+    else if (session.problem.items.len > 0)
         .failed
     else
         .completed;
     const problem: []const u8 = if (oom)
-        "the child agent ran out of memory"
+        if (is_root) "the agent ran out of memory" else "the child agent ran out of memory"
     else if (session.restart_interrupted.load(.acquire))
         Session.restart_aborted
     else if (agent.work.limit) |limit|
         limitText(limit)
     else if (session.abort.isSet())
-        "the child agent was stopped"
+        if (is_root) "the agent was stopped" else "the child agent was stopped"
     else
         session.problem.items;
     return .{ .end = end, .text = lastText(session), .problem = problem };
@@ -7084,6 +7132,7 @@ fn checkModelAgain(self: *Loop) void {
         defer self.tree.unlockPointers();
         var all = self.tree.iterate();
         while (all.next()) |agent| {
+            if (agent.work.out_of_turns) continue;
             const run = agent.currentRunConst() orelse continue;
             if (run.state != .waiting_model) continue;
             self.advanceAgent(agent, .{ .run = .{ .model = agent.session.require().checkModel() } });
@@ -7214,6 +7263,7 @@ fn stop(self: *Loop) void {
     self.cancelDialogs();
     self.failUiActions(true);
     self.disarmCacheWarm();
+    self.disarmWorkTimer();
     self.change_dir_abort.set(core.io);
     self.transcribe_abort.set(core.io);
     self.surface_view_abort.set(core.io);

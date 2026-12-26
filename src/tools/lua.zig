@@ -192,8 +192,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "prompt?: string, timeout?: number }}\n" ++
             "---@return {{ text: string, model: string }}? reply, string? err\n" ++
             "function jig.models.transcribe(req) end\n" ++
-            "---@param req {{ input: string|table, questions: table<string, {{ prompt: string, " ++
-            "options?: string[], levels?: string[] }}>, model?: string, timeout?: number }}\n" ++
+            "---@param req {{ model: string, input: string|table, questions: table<string, {{ prompt: string, " ++
+            "options?: table|string[], levels?: string[] }}>, timeout?: number }}\n" ++
             "---@return {{ answers: table<string, {{ probability?: number, choice?: string, score?: number }}> }}? " ++
             "reply, string? err\n" ++
             "function jig.models.classify(req) end\n" ++
@@ -774,36 +774,46 @@ fn dupeChatRequest(arena: Allocator, req: provider.ChatRequest) Allocator.Error!
             else => unreachable,
         };
     }
-    return .{
-        .model = if (req.model) |m| try arena.dupe(u8, m) else null,
-        .system = try arena.dupe(u8, req.system),
-        .messages = messages,
-        .thinking = req.thinking,
-        .max_output = req.max_output,
-        .schema = if (req.schema) |raw| try arena.dupe(u8, raw) else null,
-        .timeout_ns = req.timeout_ns,
-        .agent = req.agent,
-        .abort = req.abort,
-        .cancel = req.cancel,
-    };
+    var copy: provider.ChatRequest = undefined;
+    inline for (comptime std.meta.tags(std.meta.FieldEnum(provider.ChatRequest))) |tag| {
+        @field(copy, @tagName(tag)) = switch (tag) {
+            .model => if (req.model) |m| try arena.dupe(u8, m) else null,
+            .system => try arena.dupe(u8, req.system),
+            .messages => messages,
+            .thinking => req.thinking,
+            .max_output => req.max_output,
+            .schema => if (req.schema) |raw| try arena.dupe(u8, raw) else null,
+            .timeout_ns => req.timeout_ns,
+            .agent => req.agent,
+            .abort => req.abort,
+            .cancel => req.cancel,
+        };
+    }
+    return copy;
 }
 
 fn dupeChatOutcome(arena: Allocator, outcome: provider.ChatOutcome) Allocator.Error!provider.ChatOutcome {
     return switch (outcome) {
-        .ok => |reply| .{ .ok = .{
-            .text = try arena.dupe(u8, reply.text),
-            .data = if (reply.data != null) try parseReplyData(arena, reply.text) else null,
-            .thinking = try arena.dupe(u8, reply.thinking),
-            .finish = reply.finish,
-            .model = try arena.dupe(u8, reply.model),
-            .usage = reply.usage,
-        } },
+        .ok => |reply| blk: {
+            var copy: provider.ChatReply = undefined;
+            inline for (comptime std.meta.tags(std.meta.FieldEnum(provider.ChatReply))) |tag| {
+                @field(copy, @tagName(tag)) = switch (tag) {
+                    .text => try arena.dupe(u8, reply.text),
+                    .data => if (reply.data != null) try parseReplyData(arena, reply.text) else null,
+                    .thinking => try arena.dupe(u8, reply.thinking),
+                    .finish => reply.finish,
+                    .model => try arena.dupe(u8, reply.model),
+                    .usage => reply.usage,
+                };
+            }
+            break :blk .{ .ok = copy };
+        },
         .err => |msg| .{ .err = try arena.dupe(u8, msg) },
         .oom => .oom,
     };
 }
 
-/// Decodes the text of a reply that was valid JSON when it was received.
+/// Decodes reply text that was valid JSON when received.
 fn parseReplyData(arena: Allocator, text: []const u8) Allocator.Error!std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{ .allocate = .alloc_always }) catch |err|
         switch (err) {
@@ -1150,18 +1160,6 @@ const ToolPool = struct {
                         });
                         continue;
                     }
-                    if (self.runner.model_calls_made >= self.runner.limits.model_calls) {
-                        self.queued_head += 1;
-                        const msg = try reply_arena.print(
-                            "model call limit reached ({d} calls per script)",
-                            .{self.runner.limits.model_calls},
-                        );
-                        try replies.append(reply_arena, .{
-                            .token = item.token,
-                            .payload = .{ .model = .{ .err = msg } },
-                        });
-                        continue;
-                    }
                     const gpa = self.gpa orelse {
                         self.queued_head += 1;
                         const outcome = try self.runner.runModelText(reply_arena, raw_req);
@@ -1169,10 +1167,15 @@ const ToolPool = struct {
                         break;
                     };
                     if (self.active >= max_concurrent_calls) break;
-
-                    const idx = self.findFreeSlot();
                     self.queued_head += 1;
-                    self.runner.model_calls_made += 1;
+                    if (try self.runner.countModelCall(reply_arena)) |msg| {
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .model = .{ .err = msg } },
+                        });
+                        continue;
+                    }
+                    const idx = self.findFreeSlot();
                     var slot_arena: std.heap.ArenaAllocator = .init(gpa);
                     errdefer slot_arena.deinit();
                     var req = try dupeChatRequest(slot_arena.allocator(), raw_req);
@@ -1209,18 +1212,6 @@ const ToolPool = struct {
                         });
                         continue;
                     }
-                    if (self.runner.model_calls_made >= self.runner.limits.model_calls) {
-                        self.queued_head += 1;
-                        const msg = try reply_arena.print(
-                            "model call limit reached ({d} calls per script)",
-                            .{self.runner.limits.model_calls},
-                        );
-                        try replies.append(reply_arena, .{
-                            .token = item.token,
-                            .payload = .{ .transcribe = .{ .err = msg } },
-                        });
-                        continue;
-                    }
                     const gpa = self.gpa orelse {
                         self.queued_head += 1;
                         const outcome = try self.runner.runModelTranscribe(reply_arena, raw_req);
@@ -1231,10 +1222,15 @@ const ToolPool = struct {
                         break;
                     };
                     if (self.active >= max_concurrent_calls) break;
-
-                    const idx = self.findFreeSlot();
                     self.queued_head += 1;
-                    self.runner.model_calls_made += 1;
+                    if (try self.runner.countModelCall(reply_arena)) |msg| {
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .transcribe = .{ .err = msg } },
+                        });
+                        continue;
+                    }
+                    const idx = self.findFreeSlot();
                     var slot_arena: std.heap.ArenaAllocator = .init(gpa);
                     errdefer slot_arena.deinit();
                     const req = try dupeTranscribeRequest(slot_arena.allocator(), raw_req);
@@ -1254,6 +1250,22 @@ const ToolPool = struct {
                         @call(.auto, runPoolSlot, task_args);
                 },
                 .classify => |query| {
+                    const rt = self.runner.ctx.runtime orelse {
+                        self.queued_head += 1;
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .classify = .{ .err = "classification is not available here" } },
+                        });
+                        continue;
+                    };
+                    if (!rt.hasModelClassify()) {
+                        self.queued_head += 1;
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .classify = .{ .err = "classification is not available here" } },
+                        });
+                        continue;
+                    }
                     if (self.gpa != null and self.active >= max_concurrent_calls) break;
                     self.queued_head += 1;
                     if (try self.runner.countModelCall(reply_arena)) |problem| {
@@ -7563,6 +7575,7 @@ test "lua tool answers jig.models.classify in parallel within the model call lim
     const out = try execute(ctx, arena, .{ .script = .{ .value =
         \\local function ask()
         \\  local reply = assert(jig.models.classify({
+        \\    model = "fake/clef",
         \\    input = "x",
         \\    questions = { route = { prompt = "?", options = { "drop", "wake" } } },
         \\  }))

@@ -10,11 +10,13 @@ const provider = @import("provider.zig");
 
 pub const ParseError = error{ InvalidResponse, OutOfMemory };
 
-/// Writes the JSON body of `request` in the shape of its model.
+/// Writes the JSON body of `request` in its model's shape.
 pub fn writeBody(
     writer: *std.Io.Writer,
     request: provider.ClassifyApiRequest,
 ) std.Io.Writer.Error!void {
+    std.debug.assert(request.input.len > 0);
+    std.debug.assert(request.model.shape.kind() == .classifier);
     const gemini = request.model.shape == .gemini_decisions;
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();

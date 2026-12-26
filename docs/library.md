@@ -185,9 +185,9 @@ local reply, err = jig.models.text({
 if reply and reply.data.route == "wake" then wake(reply.data.reason) end
 ```
 
-- The root of the schema must have `type = "object"`. Any other root raises.
-- `reply.text` holds the JSON of `reply.data`.
-- The call returns `nil, err` when the provider cannot enforce the schema. Every provider except `gemini` rejects keywords such as `oneOf` and `$ref`, and objects that allow additional properties.
+- The schema's root must have `type = "object"`. Any other root raises.
+- `reply.text` holds the JSON encoding of `reply.data`.
+- The call returns `nil, err` when the provider cannot enforce the schema. Every provider except `gemini` rejects keywords such as `oneOf` and `$ref`, objects without `properties` or allowing additional properties, arrays without `items`, and root `anyOf`. Anthropic also caps optional properties at 24.
 - The call returns `nil, err` when the reply reached the output limit, was refused, or is not a JSON object. A model that reasons counts its reasoning toward `max_output`.
 - Jig does not check the reply against the schema. Check a field before you use it if the model's provider might ignore `schema`.
 
@@ -197,6 +197,7 @@ if reply and reply.data.route == "wake" then wake(reply.data.reason) end
 
 ```lua
 local reply, err = jig.models.classify({
+  model = "workers-ai/clef-2",
   input = event, -- a string or a table
   questions = {
     urgent = { prompt = "Is this urgent?" },
@@ -210,17 +211,17 @@ local reply, err = jig.models.classify({
 if reply and reply.answers.urgent.probability > 0.8 then wake(event) end
 ```
 
-The fields of a question determine its type:
+A question's fields determine its type:
 
 | Type | Question | Answer |
 | --- | --- | --- |
-| Yes/no | Optional `yes` and `no` descriptions of the answers | `{ probability }`, the probability of yes |
+| Yes/no | Optional `yes` and `no` answer descriptions | `{ probability }`, the probability of yes |
 | Choice | `options`: descriptions by name, or a list of names | `{ choice, probabilities, confidence }`, with `probabilities` by name |
-| Rating | `levels`: descriptions from the lowest to the highest | `{ score, probabilities, confidence }`, with `probabilities` in the order of `levels` |
+| Rating | `levels`: descriptions from the lowest to the highest | `{ score, probabilities, confidence }`, with `probabilities` in `levels` order |
 
 - A score is the average level, weighted by probability. The lowest level is 1.
 - On success, returns `{ answers, model, usage }`, with `answers` by question name. Runtime and provider failures return `nil, err`. Invalid arguments raise.
-- When `model` is omitted, Jig uses [`jig.models.classifier`](configuration.md#classifier-model). Chat models cannot classify.
+- `model` is required (`"provider/name"` or a unique classifier model name). Chat models cannot classify. The built-in classifier models are `clef-2`, `clef`, and `clef-flash` under `workers-ai` and `cloudflare-ai-gateway`, and `gemini-decision-2` and `gemini-decision-1` under `google`.
 - Usage counts toward the calling agent, as for `jig.models.text`.
 - Test a cutoff on your own data before you depend on it.
 

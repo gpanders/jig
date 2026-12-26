@@ -14,6 +14,7 @@ export interface Link {
   close(connection: Connection): void;
   onRunStarted?(agent: string): void;
   onRunCompleted?(agent: string): void;
+  onAgentRemoved?(agent: string): void;
 }
 
 /**
@@ -77,6 +78,9 @@ export class Workspace {
       },
       onRunCompleted: (agent) => {
         if (agent) this.link.onRunCompleted?.(agent);
+      },
+      onAgentRemoved: (agent) => {
+        if (agent) this.link.onAgentRemoved?.(agent);
       },
     };
     const connection = this.link.open(id, host);

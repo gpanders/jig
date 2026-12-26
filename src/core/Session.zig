@@ -353,6 +353,46 @@ pub fn readingHistory(self: *const Session) bool {
     return self.history_readers > 0;
 }
 
+/// Returns true when a history query runs and marks the session so
+/// `endHistoryRead` posts `history_released` once the last query finishes.
+pub fn deferIfReadingHistory(self: *Session) bool {
+    const status_guard = self.core.status_lock.lock(self.core.io);
+    defer status_guard.unlock(self.core.io);
+    if (self.history_readers == 0) return false;
+    self.unload_deferred = true;
+    return true;
+}
+
+/// Removes `self` from the core's sessions when no history query runs.
+/// When a query runs, marks the session so `endHistoryRead` posts
+/// `history_released` once it finishes and returns false.
+pub fn tryDetach(self: *Session) bool {
+    const core = self.core;
+    const status_guard = core.status_lock.lock(core.io);
+    defer status_guard.unlock(core.io);
+    if (self.history_readers > 0) {
+        self.unload_deferred = true;
+        return false;
+    }
+    if (std.mem.findScalar(*Session, core.sessions.items, self)) |index| {
+        _ = core.sessions.orderedRemove(index);
+    }
+    return true;
+}
+
+/// Frees a session already detached by `tryDetach` without blocking.
+pub fn destroyDetached(self: *Session) void {
+    const core = self.core;
+    {
+        const status_guard = core.status_lock.lock(core.io);
+        defer status_guard.unlock(core.io);
+        assert(self.history_readers == 0);
+        assert(std.mem.findScalar(*Session, core.sessions.items, self) == null);
+    }
+    self.deinit();
+    core.gpa.destroy(self);
+}
+
 /// Whether `unload` can free the history: the session of a child agent
 /// whose file holds its history.
 pub fn canUnload(self: *const Session) bool {
@@ -564,7 +604,13 @@ fn record(self: *Session) u32 {
         .title = self.title,
         .depth = self.depth,
         .call = self.call_id,
-        .limits = if (self.agent) |def| .{ .turns = def.limits.turns, .time = def.limits.time } else null,
+        .limits = if (self.agent) |def|
+            if (def.limits.turns != null or def.limits.time != null)
+                .{ .turns = def.limits.turns, .time = def.limits.time }
+            else
+                null
+        else
+            null,
         .hidden = if (self.hidden) true else null,
     };
     for (0..max_taken_ids) |_| {

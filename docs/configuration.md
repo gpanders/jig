@@ -91,7 +91,7 @@ Only `url` is required. Define `models`, `catalog`, or both to expose models.
 | Field | Description |
 | --- | --- |
 | `url` | HTTP, HTTPS, WS, or WSS endpoint URL. |
-| `shape` | Request API: `chat_completions` (default), `anthropic_messages`, `openai_responses`, `gemini` (the `streamGenerateContent?alt=sse` endpoint), `openai_transcriptions` (the multipart audio transcriptions endpoint), `system_one` (the API of Clef and Jev classifiers), `gemini_decisions` (Gemini's decisions endpoint), or `deepgram_listen` (Deepgram's recorded audio endpoint, or a Deepgram transcription model on Workers AI). |
+| `shape` | Request API: `chat_completions` (default), `anthropic_messages`, `openai_responses`, `gemini` (the `streamGenerateContent?alt=sse` endpoint), `openai_transcriptions` (the multipart audio transcriptions endpoint), `system_one` (the API of Clef classifiers), `gemini_decisions` (Gemini's decisions endpoint), or `deepgram_listen` (Deepgram's recorded audio endpoint, or a Deepgram transcription model on Workers AI). |
 | `headers` | Table of HTTP header names and string values. |
 | `credential_header` | `{ name = "...", scheme = "..." }`. Omit `scheme` to send the credential without a prefix. |
 | `session_header` | Header name that carries the session ID. |
@@ -217,18 +217,6 @@ jig.models.transcription = false -- reject voice prompts
 When `jig.models.transcription` is `nil`, Jig uses `gpt-4o-transcribe` if it is available, and otherwise the first available transcription model. The built-in transcription models are `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, and `whisper-1` of `openai`, and `nova-3` of `workers-ai` and `deepgram`. A model is available when its provider has a credential. When `jig.models.transcription` is `false`, the core rejects prompts that have audio.
 
 The `set_transcription_model` action ("Switch transcription model") selects another available transcription model for the session. The session file records the selection, which replaces `jig.models.transcription` when the session is resumed, unless that is `false`. If the selected model becomes unavailable, Jig rejects prompts that have audio until you select another model.
-
-### Classifier model
-
-`jig.models.classifier` configures the model of [`jig.models.classify`](library.md#classification) calls that do not specify a `model`:
-
-```lua
-jig.models.classifier = nil -- automatic (default)
-jig.models.classifier = "workers-ai/clef-flash" -- pin a specific model
-jig.models.classifier = false -- require a model in each call
-```
-
-When `jig.models.classifier` is `nil`, Jig uses `clef-2` if it is available, and otherwise the first available classifier model. The built-in classifier models are `clef-2`, `clef`, and `clef-flash` of `workers-ai` and `cloudflare-ai-gateway`, and `gemini-decision-2` and `gemini-decision-1` of `google`.
 
 ## Provider credentials
 
@@ -505,9 +493,9 @@ jig.agents.reviewer = {
 jig.agents.scout = { description = "Find code.", limits = { turns = 20, time = 300 } }
 ```
 
-Both limits apply from the time the agent becomes busy until it is quiescent. The next prompt starts the count again. So does a restart of the core. A turn that is in progress at the turn limit completes. When the agent reaches a limit, it stops as if by `ctx.stop`: its run, its jobs, and the busy agents below it stop.
+Both limits apply from the time the agent becomes busy until it is quiescent. The next prompt starts the count again. So does a core restart. A turn that is in progress at the turn limit completes. When the agent reaches a limit, it stops as if by `ctx.stop`: its run, its jobs, and the busy agents below it stop.
 
-A field that `ctx.spawn` sets replaces that field of the definition. Agents below an agent do not inherit its limits. Limits on `default` also apply to the root agent.
+A field that `ctx.spawn` sets replaces that field in the agent definition. Agents below an agent do not inherit its limits. Limits on `default` also apply to the root agent.
 
 #### Ephemeral and hidden agents
 
@@ -524,7 +512,7 @@ Jig removes an `ephemeral` agent, and the agents below it, when all of these are
 - The callback that called `ctx.spawn` has ended. Until then, `ctx.wait` returns the result.
 - No UI shows them.
 
-Jig does not save their conversations, so they do not resume with the session. Their usage counts toward the nearest agent above them that is not ephemeral. Their numbers are not used again. A restart waits for their work to end. A forced restart ends it.
+Jig does not save their conversations, so they do not resume with the session. Their usage counts toward the nearest agent above them that is not ephemeral. Surfaces they create belong to the session and remain available after they leave. Their numbers are not used again. A restart waits for their work to end. A forced restart ends it.
 
 A `hidden` agent, and the agents below it, run as usual but do not appear among the other agents in the TUI and the web UI. To see them, select "Show N hidden agents…" at the end of the agent picker, or "N hidden" under the session in the web UI's sidebar. Hidden agents that are not ephemeral stay hidden when the session resumes.
 

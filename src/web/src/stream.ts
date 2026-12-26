@@ -52,6 +52,9 @@ export const workspace = new Workspace({
     if (document.hidden || listShown() || !workspace.visibleAgents().has(agent)) markUnread(agent);
     else markSeen(agent);
   },
+  onAgentRemoved(agent) {
+    markRead(agent);
+  },
 }, matchMedia("(display-mode: standalone)").matches ? localStorage : null);
 
 /** The connection of the focused pane. */

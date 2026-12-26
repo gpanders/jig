@@ -241,6 +241,7 @@ const Chunk = struct {
     choices: []const struct {
         delta: struct {
             content: ?[]const u8 = null,
+            refusal: ?[]const u8 = null,
             reasoning_content: ?[]const u8 = null,
             tool_calls: ?[]const CallDelta = null,
         } = .{},
@@ -278,6 +279,8 @@ pub const Parser = struct {
     usage: http.UsageReport = .{},
     diagnostics: *Diagnostics,
     strict_tools: ?provider.ToolSet = null,
+    saw_content: bool = false,
+    saw_refusal: bool = false,
 
     const Call = struct {
         id: std.ArrayList(u8) = .empty,
@@ -337,6 +340,13 @@ pub const Parser = struct {
         }
         if (choice.delta.content) |delta| {
             if (delta.len > 0) {
+                self.saw_content = true;
+                out.textDelta(delta);
+            }
+        }
+        if (choice.delta.refusal) |delta| {
+            if (delta.len > 0) {
+                self.saw_refusal = true;
                 out.textDelta(delta);
             }
         }
@@ -388,10 +398,14 @@ pub const Parser = struct {
     pub fn end(self: *Parser, out: provider.StreamSink) provider.StreamError!provider.Finish {
         // A reply that ended badly was billed too.
         self.usage.report(out);
-        const finish = self.finish orelse return self.diagnostics.failRetryable(
+        const raw_finish = self.finish orelse return self.diagnostics.failRetryable(
             "the stream ended before the reply finished",
             .{},
         );
+        const finish = if (raw_finish == .stop and self.saw_refusal and !self.saw_content and self.calls.items.len == 0)
+            provider.Finish.filtered
+        else
+            raw_finish;
         self.calls.lockPointers();
         defer self.calls.unlockPointers();
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
@@ -764,6 +778,21 @@ test "finish reasons map to Finish variants and unknown ones report their name" 
             try testing.expectEqualStrings("finish reason: insufficient_system_resource", diagnostics.message());
         }
     }
+}
+
+test "a refusal delta reaches the sink as text and ends filtered" {
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    try testing.expectEqual(provider.Finish.filtered, try http.replay(Parser, &recorder,
+        \\data: {"choices":[{"delta":{"refusal":"I cannot comply."}}]}
+        \\
+        \\data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ));
+    try testing.expectEqualStrings("I cannot comply.", recorder.text.items);
 }
 
 test "comments, other fields and blank lines are skipped" {

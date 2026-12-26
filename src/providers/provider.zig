@@ -288,8 +288,8 @@ pub const Request = struct {
     level: protocol.Level = .off,
     /// Overrides `model.max_output` for this request when non-null.
     max_output: ?u32 = null,
-    /// JSON Schema of the reply's text, in the form that `strict.outputSchema`
-    /// returns for the model's shape. Null for free text.
+    /// JSON Schema enforced on the reply text, formatted for the model's API
+    /// shape. Null for free text.
     output_schema: ?[]const u8 = null,
     /// Session affinity identifier for providers that declare `session_header`.
     session_id: []const u8 = "",
@@ -393,7 +393,7 @@ pub const Question = struct {
 };
 
 pub const Answer = struct {
-    /// The name of the question.
+    /// The question's name.
     name: []const u8,
     value: Value,
 
@@ -431,8 +431,8 @@ pub const ClassifyRequest = struct {
     cancel: ?*const Latch = null,
 
     pub const Query = struct {
-        /// Explicit model name, or null to use the default classifier model.
-        model: ?[]const u8 = null,
+        /// Classifier model name (`provider/name` or unique model name).
+        model: []const u8,
         /// The input as JSON: a string, an object, or an array.
         input: []const u8,
         questions: []const Question,
@@ -571,7 +571,7 @@ pub const Provider = struct {
         return func(self.ctx, arena, request, abort, diagnostics);
     }
 
-    /// Answers the questions of `request`. `arena` owns the answers.
+    /// Answers `request`'s questions. `arena` owns the answers.
     pub fn classify(
         self: Provider,
         arena: std.mem.Allocator,
