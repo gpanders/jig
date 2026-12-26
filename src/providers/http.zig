@@ -55,6 +55,9 @@ pub const Options = struct {
 };
 
 /// Streams replies over HTTP. The options must outlive the provider.
+/// The largest response body that `Http.exchange` reads.
+const max_response_bytes: usize = 1024 * 1024;
+
 pub const Http = struct {
     gpa: Allocator,
     io: std.Io,
@@ -128,8 +131,21 @@ pub const Http = struct {
         diagnostics: *Diagnostics,
     ) provider.StreamError![]const u8 {
         const self: *Http = @ptrCast(@alignCast(ctx));
+        return self.supervise([]const u8, transcribeOnce, .{ self, arena, request }, abort, diagnostics);
+    }
+
+    /// Runs `function` with `args`, `abort`, `diagnostics`, and a `Progress` in
+    /// a new task. Cancels it when `abort` is set or the server is idle too long.
+    fn supervise(
+        self: *Http,
+        comptime Reply: type,
+        comptime function: anytype,
+        args: anytype,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) provider.StreamError!Reply {
         const Done = union(enum) {
-            reply: provider.StreamError![]const u8,
+            reply: provider.StreamError!Reply,
             stop: bool,
             idle: std.Io.Cancelable!void,
         };
@@ -149,8 +165,8 @@ pub const Http = struct {
         ) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
         select.concurrent(
             .reply,
-            transcribeOnce,
-            .{ self, arena, request, abort, diagnostics, &progress },
+            function,
+            args ++ .{ abort, diagnostics, &progress },
         ) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
         while (true) switch (select.await() catch return error.Aborted) {
             .reply => |result| return result,
@@ -194,15 +210,51 @@ pub const Http = struct {
         const built = try self.transcriptionBody(arena, &prep.uri, request, diagnostics);
         defer built.deinit(self.gpa);
 
+        const raw = try self.exchange(
+            arena,
+            &prep,
+            request.model,
+            built.body,
+            built.content_type,
+            abort,
+            diagnostics,
+            progress,
+        );
+        const parsed = switch (request.model.shape) {
+            .deepgram_listen => deepgram_listen.parseResponse(arena, raw),
+            else => openai_transcriptions.parseResponse(arena, raw),
+        };
+        return parsed catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidResponse => return diagnostics.fail(
+                "transcription response was not valid JSON with text",
+                .{},
+            ),
+        };
+    }
+
+    /// Posts `body` and returns the body of a successful response, which
+    /// `arena` owns.
+    fn exchange(
+        self: *Http,
+        arena: Allocator,
+        prep: *PreparedRequest,
+        model: *const models.Entry,
+        body: []u8,
+        content_type: []const u8,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+        progress: *Progress,
+    ) provider.StreamError![]const u8 {
         var req: http_client.Request = undefined;
         var response: http_client.Response = undefined;
         const meta = try self.sendWithRefresh(
             &req,
             &response,
-            &prep,
-            request.model.name,
-            built.body,
-            built.content_type,
+            prep,
+            model.name,
+            body,
+            content_type,
             abort,
             diagnostics,
             progress,
@@ -215,7 +267,7 @@ pub const Http = struct {
                 &req,
                 &response,
                 reader,
-                request.model.name,
+                model.name,
                 meta,
                 diagnostics,
                 null,
@@ -223,28 +275,30 @@ pub const Http = struct {
                 null,
             );
         }
-        const text = try self.readTranscriptionBody(
-            arena,
-            &req,
-            &response,
-            reader,
-            request.model,
-            meta,
-            abort,
-            diagnostics,
-            progress,
-        );
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var chunk: [8192]u8 = undefined;
+        while (out.written().len <= max_response_bytes) {
+            const read = reader.readSliceShort(&chunk) catch
+                return logSendError(model.name, bodyError(&req, &response), diagnostics, self.io, meta.started);
+            if (read == 0) break;
+            out.writer.writeAll(chunk[0..read]) catch return error.OutOfMemory;
+            progress.mark(self.io);
+        }
+        if (out.written().len > max_response_bytes) {
+            return diagnostics.fail("the response exceeded the size limit", .{});
+        }
+        if (abort.isSet()) return error.Aborted;
         log.info(
-            "transcribe_done model={s} status={d} total_ms={d} body_bytes={d} reused={}",
+            "exchange_done model={s} status={d} total_ms={d} body_bytes={d} reused={}",
             .{
-                request.model.name,
+                model.name,
                 @backingInt(meta.status),
                 meta.started.untilNow(self.io, .awake).toMilliseconds(),
-                built.body.len,
+                body.len,
                 meta.reused,
             },
         );
-        return text;
+        return out.written();
     }
 
     /// Builds the request body, which the caller frees with `gpa`, and adds
@@ -271,45 +325,6 @@ pub const Http = struct {
                 .{request.media_type},
             ),
             error.InvalidField => diagnostics.fail("invalid transcription request parameter", .{}),
-        };
-    }
-
-    fn readTranscriptionBody(
-        self: *Http,
-        arena: Allocator,
-        req: *http_client.Request,
-        response: *http_client.Response,
-        reader: *std.Io.Reader,
-        model: *const models.Entry,
-        meta: SendMeta,
-        abort: *Latch,
-        diagnostics: *Diagnostics,
-        progress: *Progress,
-    ) provider.StreamError![]const u8 {
-        var out: std.Io.Writer.Allocating = .init(self.gpa);
-        defer out.deinit();
-        var limited_buf: [8192]u8 = undefined;
-        while (out.written().len <= openai_transcriptions.max_response_bytes) {
-            const read = reader.readSliceShort(&limited_buf) catch
-                return logSendError(model.name, bodyError(req, response), diagnostics, self.io, meta.started);
-            if (read == 0) break;
-            out.writer.writeAll(limited_buf[0..read]) catch return error.OutOfMemory;
-            progress.mark(self.io);
-        }
-        if (out.written().len > openai_transcriptions.max_response_bytes) {
-            return diagnostics.fail("transcription response exceeded size limit", .{});
-        }
-        if (abort.isSet()) return error.Aborted;
-        const parsed = switch (model.shape) {
-            .deepgram_listen => deepgram_listen.parseResponse(arena, out.written()),
-            else => openai_transcriptions.parseResponse(arena, out.written()),
-        };
-        return parsed catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidResponse => return diagnostics.fail(
-                "transcription response was not valid JSON with text",
-                .{},
-            ),
         };
     }
 

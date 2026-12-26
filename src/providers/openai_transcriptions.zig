@@ -9,9 +9,6 @@ const provider = @import("provider.zig");
 
 pub const credential_header = models.defaultCredentialHeader(.openai_transcriptions);
 
-/// Upper bound on a transcription JSON response body (1 MiB).
-pub const max_response_bytes: usize = 1024 * 1024;
-
 pub const BuildError = error{
     InvalidMediaType,
     InvalidField,

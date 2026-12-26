@@ -1849,33 +1849,9 @@ pub const Core = struct {
             ) catch return .oom };
         } else null;
 
-        var call_abort: Latch = .{};
-        var stop_event: std.Io.Event = .unset;
-        var done: std.atomic.Value(bool) = .init(false);
-        var timed_out: std.atomic.Value(bool) = .init(false);
-        var abort_listener: Latch.Listener = .{ .event = &stop_event };
-        var cancel_listener: Latch.Listener = .{ .event = &stop_event };
-        if (req.abort) |latch| latch.listen(self.io, &abort_listener);
-        defer if (req.abort) |latch| latch.unlisten(self.io, &abort_listener);
-        if (req.cancel) |latch| latch.listen(self.io, &cancel_listener);
-        defer if (req.cancel) |latch| latch.unlisten(self.io, &cancel_listener);
-
-        var watch_future: ?std.Io.Future(void) = if (req.abort != null or req.cancel != null or req.timeout_ns > 0)
-            self.io.concurrent(watchChatStop, .{
-                self.io,
-                &stop_event,
-                &call_abort,
-                &done,
-                &timed_out,
-                req.timeout_ns,
-            }) catch null
-        else
-            null;
-        defer {
-            done.store(true, .release);
-            stop_event.set(self.io);
-            if (watch_future) |*future| future.await(self.io);
-        }
+        var call_stop: CallStop = undefined;
+        call_stop.start(self.io, req.abort, req.cancel, req.timeout_ns);
+        defer call_stop.finish();
 
         const Collector = struct {
             const Self = @This();
@@ -1929,7 +1905,7 @@ pub const Core = struct {
                 .output_schema = output_schema,
             },
             sink,
-            &call_abort,
+            &call_stop.latch,
             &diag,
         ) catch |err| {
             if (req.agent) |agent| {
@@ -1937,12 +1913,7 @@ pub const Core = struct {
             }
             return switch (err) {
                 error.OutOfMemory => .oom,
-                error.Aborted => .{ .err = if (timed_out.load(.acquire)) "request timed out" else "request aborted" },
-                else => blk: {
-                    const detail = diag.message();
-                    const text = if (detail.len > 0) detail else @errorName(err);
-                    break :blk .{ .err = arena.dupe(u8, text) catch return .oom };
-                },
+                else => |failure| .{ .err = call_stop.problem(arena, failure, &diag) catch return .oom },
             };
         };
 
@@ -2015,33 +1986,9 @@ pub const Core = struct {
         if (req.abort) |latch| if (latch.isSet()) return .{ .err = "request aborted" };
         if (req.cancel) |latch| if (latch.isSet()) return .{ .err = "request aborted" };
 
-        var call_abort: Latch = .{};
-        var stop_event: std.Io.Event = .unset;
-        var done: std.atomic.Value(bool) = .init(false);
-        var timed_out: std.atomic.Value(bool) = .init(false);
-        var abort_listener: Latch.Listener = .{ .event = &stop_event };
-        var cancel_listener: Latch.Listener = .{ .event = &stop_event };
-        if (req.abort) |latch| latch.listen(self.io, &abort_listener);
-        defer if (req.abort) |latch| latch.unlisten(self.io, &abort_listener);
-        if (req.cancel) |latch| latch.listen(self.io, &cancel_listener);
-        defer if (req.cancel) |latch| latch.unlisten(self.io, &cancel_listener);
-
-        var watch_future: ?std.Io.Future(void) = if (req.abort != null or req.cancel != null or req.timeout_ns > 0)
-            self.io.concurrent(watchChatStop, .{
-                self.io,
-                &stop_event,
-                &call_abort,
-                &done,
-                &timed_out,
-                req.timeout_ns,
-            }) catch null
-        else
-            null;
-        defer {
-            done.store(true, .release);
-            stop_event.set(self.io);
-            if (watch_future) |*future| future.await(self.io);
-        }
+        var call_stop: CallStop = undefined;
+        call_stop.start(self.io, req.abort, req.cancel, req.timeout_ns);
+        defer call_stop.finish();
 
         const entry = target.entry;
         var diag: provider.Diagnostics = .{};
@@ -2054,16 +2001,11 @@ pub const Core = struct {
                 .language = req.language,
                 .prompt = req.prompt,
             },
-            &call_abort,
+            &call_stop.latch,
             &diag,
         ) catch |err| return switch (err) {
             error.OutOfMemory => .oom,
-            error.Aborted => .{ .err = if (timed_out.load(.acquire)) "request timed out" else "request aborted" },
-            else => blk: {
-                const detail = diag.message();
-                const msg = if (detail.len > 0) detail else @errorName(err);
-                break :blk .{ .err = arena.dupe(u8, msg) catch return .oom };
-            },
+            else => |failure| .{ .err = call_stop.problem(arena, failure, &diag) catch return .oom },
         };
         return .{ .ok = .{ .text = text, .model = target.full_name } };
     }
@@ -2149,33 +2091,79 @@ pub const Core = struct {
         } });
     }
 
-    fn watchChatStop(
+    /// Stops a model call when a latch of its caller is set or its time is up.
+    const CallStop = struct {
         io: std.Io,
-        stop_event: *std.Io.Event,
-        call_abort: *Latch,
-        done: *const std.atomic.Value(bool),
-        timed_out: *std.atomic.Value(bool),
-        timeout_ns: i96,
-    ) void {
-        const timeout: std.Io.Timeout = if (timeout_ns > 0)
-            .{ .duration = .{ .raw = .fromNanoseconds(timeout_ns), .clock = .awake } }
-        else
-            .none;
-        const deadline = timeout.toDeadline(io);
-        while (!done.load(.acquire)) {
-            stop_event.waitTimeout(io, deadline) catch |err| switch (err) {
-                error.Canceled => break,
+        abort: ?*const Latch,
+        cancel: ?*const Latch,
+        /// Stops the call when it is set.
+        latch: Latch = .{},
+        wake: std.Io.Event = .unset,
+        done: std.atomic.Value(bool) = .init(false),
+        timed_out: std.atomic.Value(bool) = .init(false),
+        on_abort: Latch.Listener,
+        on_cancel: Latch.Listener,
+        watch: ?std.Io.Future(void) = null,
+
+        /// `self` must not move until `finish` returns. A `timeout_ns` of 0
+        /// disables the timeout.
+        fn start(
+            self: *CallStop,
+            io: std.Io,
+            abort: ?*const Latch,
+            cancel: ?*const Latch,
+            timeout_ns: i96,
+        ) void {
+            self.* = .{
+                .io = io,
+                .abort = abort,
+                .cancel = cancel,
+                .on_abort = .{ .event = &self.wake },
+                .on_cancel = .{ .event = &self.wake },
+            };
+            if (abort) |latch| latch.listen(io, &self.on_abort);
+            if (cancel) |latch| latch.listen(io, &self.on_cancel);
+            if (abort == null and cancel == null and timeout_ns <= 0) return;
+            self.watch = io.concurrent(wait, .{ self, timeout_ns }) catch null;
+        }
+
+        fn finish(self: *CallStop) void {
+            self.done.store(true, .release);
+            self.wake.set(self.io);
+            if (self.watch) |*future| future.await(self.io);
+            if (self.cancel) |latch| latch.unlisten(self.io, &self.on_cancel);
+            if (self.abort) |latch| latch.unlisten(self.io, &self.on_abort);
+        }
+
+        fn wait(self: *CallStop, timeout_ns: i96) void {
+            const timeout: std.Io.Timeout = if (timeout_ns > 0)
+                .{ .duration = .{ .raw = .fromNanoseconds(timeout_ns), .clock = .awake } }
+            else
+                .none;
+            self.wake.waitTimeout(self.io, timeout) catch |err| switch (err) {
+                error.Canceled => return,
                 error.Timeout => {
-                    if (done.load(.acquire)) return;
-                    timed_out.store(true, .release);
-                    call_abort.set(io);
-                    return;
+                    if (self.done.load(.acquire)) return;
+                    self.timed_out.store(true, .release);
                 },
             };
-            if (!done.load(.acquire)) call_abort.set(io);
-            return;
+            if (!self.done.load(.acquire)) self.latch.set(self.io);
         }
-    }
+
+        /// Describes why the call failed with `failure`.
+        fn problem(
+            self: *const CallStop,
+            arena: std.mem.Allocator,
+            failure: provider.StreamError,
+            diagnostics: *const provider.Diagnostics,
+        ) std.mem.Allocator.Error![]const u8 {
+            if (failure == error.Aborted) {
+                return if (self.timed_out.load(.acquire)) "request timed out" else "request aborted";
+            }
+            const detail = diagnostics.message();
+            return arena.dupe(u8, if (detail.len > 0) detail else @errorName(failure));
+        }
+    };
 
     pub fn choose(self: *Core, agent: []const u8, model: ?[]const u8, level: ?protocol.Level) ChooseError!void {
         const id = id: {
