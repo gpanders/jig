@@ -562,6 +562,19 @@ pub const Jobs = struct {
             self.job.steps_ended = true;
         }
 
+        pub fn discardCheckpoint(self: Handle) void {
+            const jobs = self.job.jobs;
+            const old = blk: {
+                const guard = jobs.mutex.lock(jobs.io);
+                defer guard.unlock(jobs.io);
+                const previous = self.job.next_state;
+                self.job.next_state = "";
+                self.job.steps_ended = true;
+                break :blk previous;
+            };
+            if (old.len > 0) jobs.gpa.free(old);
+        }
+
         pub const SetNextError = Allocator.Error || error{StateTooLarge};
 
         /// Records the state of the call's current continue step. A restart
@@ -883,7 +896,7 @@ pub const Jobs = struct {
         labels: CallLabels,
     ) Error!u32 {
         const agent_id = ctx.env.metadata.agent_id orelse "";
-        if (tool.@"continue" != null and args_json.len > max_restart_args_bytes) return error.ArgumentsTooLarge;
+        if (tool.hasSteps() and args_json.len > max_restart_args_bytes) return error.ArgumentsTooLarge;
         const state = try self.gpa.create(CallState);
         errdefer self.gpa.destroy(state);
         state.* = .{
@@ -1000,7 +1013,7 @@ pub const Jobs = struct {
         started: Io.Timestamp,
     ) Error!tools.Result {
         if (!self.hasCapacity()) return error.TooManyJobs;
-        if (tool.@"continue" != null and state.call.args_json.len > max_restart_args_bytes) {
+        if (tool.hasSteps() and state.call.args_json.len > max_restart_args_bytes) {
             return error.ArgumentsTooLarge;
         }
         state.pauseForeground();
@@ -1716,7 +1729,7 @@ const CallState = struct {
         const result = if (handle.job.next_state.len > 0) blk: {
             const state = arena.dupe(u8, handle.job.next_state) catch return .{ .status = .failed };
             if (tools.CallOutput.savedText(arena, state) catch null) |text| handle.job.append(text);
-            break :blk self.tool.resumeFrom(self.ctx, arena, state);
+            break :blk self.tool.resumeFrom(self.ctx, arena, self.args_json, state);
         } else self.tool.run(self.ctx, arena, self.args_json);
         return CallState.outcome(self.arena.allocator(), handle, &self.restart_point, result);
     }
@@ -1755,7 +1768,9 @@ const CallState = struct {
             .text = text,
             .details_json = if (result.is_error)
                 result.failure()
-            else if (result.details_json.len > 0 or result.text.len == 0)
+            else if (!result.has_result)
+                ""
+            else if (result.details_json.len > 0)
                 result.details_json
             else
                 std.json.Stringify.valueAlloc(arena, result.text, .{}) catch return .{ .status = .failed },
@@ -4267,6 +4282,177 @@ const Stepper = struct {
         .@"continue" = step,
     };
 };
+
+test "a tool receives its arguments at each accepted checkpoint and resumes without replaying launch" {
+    const testing = std.testing;
+    const Trace = struct {
+        const Self = @This();
+        const args = "{\"region\":\"west\"}";
+        const second = "{\"count\":2}";
+        const deadline: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+        io: Io,
+        began: u32 = 0,
+        first: Io.Event = .unset,
+        proceed: Io.Event = .unset,
+        last: Io.Event = .unset,
+        settle: Io.Event = .unset,
+        sent: Io.Event = .unset,
+        deliver: Io.Event = .unset,
+
+        fn step(
+            target: *const tools.Tool,
+            ctx: tools.Context,
+            arena: Allocator,
+            input: []const u8,
+            saved: ?[]const u8,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(target.ctx orelse unreachable));
+            if (!std.mem.eql(u8, input, args)) return tools.fail(arena, "changed arguments", .{});
+            const state = saved orelse {
+                self.began += 1;
+                return tools.continueWith(arena, false);
+            };
+            if (std.mem.eql(u8, state, "false")) {
+                self.first.set(ctx.env.io);
+                self.proceed.waitTimeout(ctx.env.io, deadline) catch return tools.fail(arena, "timed out", .{});
+                return tools.continueWith(arena, .{ .count = 2 });
+            }
+            if (!std.mem.eql(u8, state, second)) return tools.fail(arena, "wrong state", .{});
+            self.last.set(ctx.env.io);
+            self.settle.waitTimeout(ctx.env.io, deadline) catch return tools.fail(arena, "timed out", .{});
+            return tools.plainResult(arena, arena.print("{s} {s}", .{ input, state }) catch "", false);
+        }
+
+        fn send(raw: *anyopaque, _: []const u8, _: []const u8, _: u32, _: []const u8, _: tools.content.Body) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.sent.set(self.io);
+            self.deliver.waitUncancelable(self.io);
+        }
+    };
+    var trace: Trace = .{ .io = testing.io };
+    const target: tools.Tool = .{
+        .name = "trace",
+        .parameters_json = "{}",
+        .description = "Waits at two checkpoints.",
+        .step = Trace.step,
+        .ctx = &trace,
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    jobs.listen(.{ .ctx = &trace, .send = Trace.send });
+    defer trace.deliver.set(testing.io);
+    defer trace.settle.set(testing.io);
+    defer trace.proceed.set(testing.io);
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{
+        .env = .{ .io = testing.io, .gpa = testing.allocator, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    _ = try jobs.startCall(ctx, &target, Trace.args);
+    try trace.first.waitTimeout(testing.io, Trace.deadline);
+    const first = try jobs.continuing(arena, "");
+    try testing.expectEqual(1, first.len);
+    try testing.expectEqualStrings(Trace.args, first[0].args_json);
+    try testing.expectEqualStrings("false", first[0].state);
+    try testing.expect(!first[0].steps_ended);
+    trace.proceed.set(testing.io);
+    try trace.last.waitTimeout(testing.io, Trace.deadline);
+    const last = try jobs.continuing(arena, "");
+    try testing.expectEqual(1, last.len);
+    try testing.expectEqualStrings(Trace.args, last[0].args_json);
+    try testing.expectEqualStrings(Trace.second, last[0].state);
+    try testing.expect(!last[0].steps_ended);
+    trace.settle.set(testing.io);
+    try trace.sent.waitTimeout(testing.io, Trace.deadline);
+    const delivering = try jobs.continuing(arena, "");
+    try testing.expectEqual(1, delivering.len);
+    try testing.expect(delivering[0].steps_ended);
+    try testing.expectEqualStrings(Trace.second, delivering[0].state);
+    trace.deliver.set(testing.io);
+    jobs.shutdown();
+    try testing.expectEqual(1, try jobs.resumeCall(ctx, &target, last[0]));
+    const resumed = (try jobs.wait(arena, "", 1, 5000, &abort, null)).?;
+    try testing.expectEqual(Jobs.Status.completed, resumed.report.status.?);
+    try testing.expectEqualStrings(Trace.args ++ " " ++ Trace.second, resumed.report.text);
+    try testing.expectEqual(1, trace.began);
+}
+
+test "a rejected checkpoint excludes the previous state while job delivery waits" {
+    const testing = std.testing;
+    const Probe = struct {
+        const Self = @This();
+        io: Io,
+        allocator: *testing.FailingAllocator,
+        scenario: enum { malformed, oversized, oom, mixed },
+        sent: Io.Event = .unset,
+        release: Io.Event = .unset,
+        advanced: bool = false,
+
+        fn execute(_: *const tools.Tool, _: tools.Context, _: Allocator, _: []const u8) tools.Result {
+            return .{ .text = "", .next = "false" };
+        }
+
+        fn step(target: *const tools.Tool, _: tools.Context, arena: Allocator, state: []const u8) tools.Result {
+            const probe: *Self = @ptrCast(@alignCast(target.ctx orelse unreachable));
+            if (!std.mem.eql(u8, state, "false")) {
+                probe.advanced = true;
+                return tools.plainResult(arena, "unreachable", false);
+            }
+            switch (probe.scenario) {
+                .malformed => return .{ .text = "", .next = "{" },
+                .oversized => {
+                    const big = arena.alloc(u8, tools.max_continue_state_bytes + 1) catch unreachable;
+                    @memset(big, '1');
+                    return .{ .text = "", .next = big };
+                },
+                .oom => {
+                    probe.allocator.fail_index = probe.allocator.alloc_index;
+                    return .{ .text = "", .next = "0" };
+                },
+                .mixed => return .{ .text = "failed", .is_error = true, .next = "0" },
+            }
+        }
+
+        fn send(raw: *anyopaque, _: []const u8, _: []const u8, _: u32, _: []const u8, _: tools.content.Body) void {
+            const probe: *Self = @ptrCast(@alignCast(raw));
+            probe.sent.set(probe.io);
+            probe.release.waitUncancelable(probe.io);
+        }
+    };
+    for (std.meta.tags(@FieldType(Probe, "scenario"))) |scenario| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var probe: Probe = .{ .io = testing.io, .scenario = scenario, .allocator = &failing };
+        var jobs: Jobs = .init(failing.allocator(), testing.io);
+        defer jobs.deinit();
+        jobs.listen(.{ .ctx = &probe, .send = Probe.send });
+        defer probe.release.set(testing.io);
+        var abort: Latch = .{};
+        const ctx: tools.Context = .{
+            .env = .{ .io = testing.io, .gpa = testing.allocator, .environ = .empty },
+            .call = .{ .abort = &abort },
+        };
+        const tool: tools.Tool = .{
+            .name = "checkpoint",
+            .parameters_json = "{}",
+            .description = "Rejects the second checkpoint.",
+            .execute = Probe.execute,
+            .@"continue" = Probe.step,
+            .ctx = &probe,
+        };
+        _ = try jobs.startCall(ctx, &tool, "{}");
+        try probe.sent.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer storage.deinit();
+        try testing.expectEqual(0, (try jobs.continuing(storage.allocator(), "")).len);
+        try testing.expect(!probe.advanced);
+        const report = (try jobs.read(storage.allocator(), "", 1)).?;
+        try testing.expectEqual(Jobs.Status.failed, report.status.?);
+        if (scenario == .oom) try testing.expect(failing.has_induced_failure);
+    }
+}
 
 test "a job in a continue step is listed for a restart and does not block it" {
     const testing = std.testing;

@@ -3435,7 +3435,7 @@ const ToolRun = struct {
         if (self.problem != null) return;
         c.lua_settop(state, c.lua_gettop(state) - results + 2);
         if (self.continuation(state)) |next| {
-            self.result = .{ .text = "", .next = self.withOutput(state, next) };
+            self.result = .{ .text = "", .has_result = false, .next = self.withOutput(state, next) };
             return;
         }
         const who = @tagName(self.step);
@@ -14097,7 +14097,7 @@ test "a jig.tool call runs continue steps from the state of ctx.continue" {
         const made = t.builder.registry();
         var ctx = t.dir.context();
         ctx.runtime.?.tools = .{ .registry = &made };
-        const resumed = made.find("count").?.resumeFrom(ctx, arena, "{\"n\":2,\"seen\":[7]}");
+        const resumed = made.find("count").?.resumeFrom(ctx, arena, "{}", "{\"n\":2,\"seen\":[7]}");
         try testing.expectEqualStrings("7,2,3", resumed.text);
     }
 }

@@ -11766,7 +11766,10 @@ test "restart pauses a multi-turn child agent at turn boundary and resumes it wi
             try testing.expectEqual(1, root_loaded.restart_jobs.len);
             try testing.expectEqual(1, root_loaded.restart_jobs[0].id);
             try testing.expectEqualStrings("agent__spawn", root_loaded.restart_jobs[0].tool);
-            try testing.expectEqualStrings("{\"agents\":[1]}", root_loaded.restart_jobs[0].state);
+            try testing.expectEqualStrings(
+                "{\"agents\":[1],\"spawn\":{\"agent\":\"" ++ sid ++ "/1\",\"number\":1}}",
+                root_loaded.restart_jobs[0].state,
+            );
         }
         try tmp.dir.writeFile(io, .{ .sub_path = root_file, .data = root_at_exec });
         try tmp.dir.writeFile(io, .{ .sub_path = child_file, .data = child_at_exec });

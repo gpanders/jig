@@ -486,7 +486,7 @@ pub const Registry = struct {
         }
         if (mode == .nested) return tool.run(ctx, arena, run_args);
         if (split.background) {
-            if (tool.@"continue" != null) return continueInBackground(ctx, arena, tool, run_args);
+            if (tool.hasSteps()) return continueInBackground(ctx, arena, tool, run_args);
             return startGenericJob(ctx, arena, tool, run_args);
         }
         const can_detach = ctx.turn != null and ctx.turn.?.detach != null;
@@ -647,8 +647,9 @@ pub const Registry = struct {
         }
         var first_ctx = ctx;
         first_ctx.call.background = true;
-        const first = tool.execute(tool, first_ctx, arena, args_json);
+        const first = tool.evaluate(first_ctx, arena, args_json, null);
         const state = first.next orelse return first;
+        if (first.is_error) return tools.fail(arena, "a failed step cannot continue", .{});
         if (state.len > tools.CallOutput.maxStateBytes(state)) {
             return tools.fail(arena, "continue state exceeds {d} bytes", .{tools.max_continue_state_bytes});
         }
@@ -658,6 +659,7 @@ pub const Registry = struct {
         const id = lease.jobs.continueCall(ctx, tool, args_json, state) catch |err|
             return backgroundStartError(arena, err);
         var result = first;
+        result.has_result = true;
         result.next = null;
         const note = "continues in the background; check or stop it with the job__* tools]";
         result.text = (if (first.text.len > 0)

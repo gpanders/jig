@@ -662,6 +662,7 @@ pub const Nested = struct {
 
 pub const Result = struct {
     text: []const u8,
+    has_result: bool = true,
     /// The part of `text` that the call did not show while it ran. Null when
     /// it showed nothing.
     rest: ?[]const u8 = null,
@@ -701,7 +702,7 @@ pub fn continueWith(arena: Allocator, state: anytype) Result {
     if (json.len > max_continue_state_bytes) {
         return fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes});
     }
-    return .{ .text = "", .next = json };
+    return .{ .text = "", .has_result = false, .next = json };
 }
 
 /// UI display of a tool call. `summary` is the collapsed line after the tool
@@ -789,14 +790,20 @@ pub const Tool = struct {
         offered: Set,
     ) Allocator.Error![]const []const u8 = null,
     ctx: ?*anyopaque = null,
-    /// Executes the tool call. Allocates into `arena` and returns slices backed
-    /// by it.
+    /// Evaluates one step with the original arguments and the accepted JSON state.
+    step: ?*const fn (
+        tool: *const Tool,
+        ctx: Context,
+        arena: Allocator,
+        args_json: []const u8,
+        state_json: ?[]const u8,
+    ) Result = null,
     execute: *const fn (
         tool: *const Tool,
         ctx: Context,
         arena: Allocator,
         args_json: []const u8,
-    ) Result,
+    ) Result = firstStep,
     /// How a UI shows a call, or null when it shows nothing of the call: no
     /// arguments and no result. Without it, a UI shows the raw arguments.
     render_call: ?*const fn (
@@ -852,66 +859,101 @@ pub const Tool = struct {
         state_json: []const u8,
     ) Result = null,
 
-    /// Runs a call of the tool: `execute`, then each continue step until a
-    /// step returns a result. The result keeps the details of `execute` when
-    /// the last step sets none.
+    fn firstStep(self: *const Tool, ctx: Context, arena: Allocator, args: []const u8) Result {
+        const dispatch = self.step orelse return fail(arena, "{s} has no first step", .{self.name});
+        return dispatch(self, ctx, arena, args, null);
+    }
+
+    pub fn hasSteps(self: *const Tool) bool {
+        return self.step != null or self.@"continue" != null;
+    }
+
+    /// Evaluates one step without scheduling work or saving a checkpoint.
+    pub fn evaluate(
+        self: *const Tool,
+        ctx: Context,
+        arena: Allocator,
+        args_json: []const u8,
+        state: ?[]const u8,
+    ) Result {
+        if (self.step) |dispatch| return dispatch(self, ctx, arena, args_json, state);
+        const saved = state orelse return self.execute(self, ctx, arena, args_json);
+        const handler = self.@"continue" orelse return fail(arena, "{s} has no continue step", .{self.name});
+        return handler(self, ctx, arena, saved);
+    }
+
     pub fn run(self: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result {
-        return self.steps(ctx, arena, self.execute(self, ctx, arena, args_json));
+        return self.drive(ctx, arena, args_json, null);
     }
 
-    /// Runs a call of the tool from the state of its current continue step.
-    pub fn resumeFrom(self: *const Tool, ctx: Context, arena: Allocator, state_json: []const u8) Result {
-        return self.steps(ctx, arena, .{ .text = "", .next = state_json });
+    pub fn resumeFrom(
+        self: *const Tool,
+        ctx: Context,
+        arena: Allocator,
+        args_json: []const u8,
+        state_json: []const u8,
+    ) Result {
+        return self.drive(ctx, arena, args_json, state_json);
     }
 
-    fn steps(self: *const Tool, ctx: Context, arena: Allocator, first: Result) Result {
-        var next_state = first.next orelse return first;
+    fn drive(
+        self: *const Tool,
+        ctx: Context,
+        arena: Allocator,
+        args_json: []const u8,
+        restored: ?[]const u8,
+    ) Result {
+        if (ctx.call.abort.isSet()) return fail(arena, "interrupted", .{});
+        var pending = if (restored) |state|
+            Result{ .text = "", .has_result = false, .next = state }
+        else
+            self.evaluate(ctx, arena, args_json, null);
+        if (pending.next == null) return pending;
         defer if (ctx.call.job) |handle| handle.endSteps();
         var step_ctx = ctx;
         step_ctx.turn = null;
         if (ctx.call.job != null) step_ctx.call.restart = null;
 
         const backing = ctx.env.gpa orelse arena;
-        var step_arena: std.heap.ArenaAllocator = .init(backing);
-        defer step_arena.deinit();
-        var owned_state: ?[]u8 = null;
-        defer if (owned_state) |buf| backing.free(buf);
+        var scratch: std.heap.ArenaAllocator = .init(backing);
+        defer scratch.deinit();
+        var kept: ?[]u8 = null;
+        defer if (kept) |state| backing.free(state);
 
-        while (true) {
+        while (pending.next) |state| {
             if (ctx.call.abort.isSet()) return fail(arena, "interrupted", .{});
-            if (next_state.len > CallOutput.maxStateBytes(next_state)) {
-                return fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes});
-            }
-            const step = self.@"continue" orelse {
-                return fail(arena, "{s} has no continue step", .{self.name});
-            };
-            if (ctx.call.job) |handle| handle.setNext(next_state) catch |err| return switch (err) {
-                error.StateTooLarge => fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes}),
-                error.OutOfMemory => fail(arena, "out of memory", .{}),
-            };
-
-            _ = step_arena.reset(.{ .retain_with_limit = 64 * 1024 });
-            const current = step(self, step_ctx, step_arena.allocator(), next_state);
-
-            if (current.next) |following| {
-                if (following.len > CallOutput.maxStateBytes(following)) {
-                    return fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes});
-                }
-                const copied = backing.dupe(u8, following) catch {
-                    return fail(arena, "out of memory", .{});
+            const copy = self.accept(ctx, backing, pending, state) catch |err| {
+                if (ctx.call.job) |job_handle| job_handle.discardCheckpoint();
+                return switch (err) {
+                    error.StateTooLarge => fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes}),
+                    error.InvalidState => fail(arena, "invalid continue state", .{}),
+                    error.MissingStep => fail(arena, "{s} has no continue step", .{self.name}),
+                    error.OutOfMemory => fail(arena, "out of memory", .{}),
                 };
-                if (owned_state) |prev| backing.free(prev);
-                owned_state = copied;
-                next_state = copied;
-                continue;
-            }
-
-            var final = owned.dupe(arena, current) catch {
-                return fail(arena, "out of memory", .{});
             };
-            if (final.details_json.len == 0) final.details_json = first.details_json;
-            return final;
+            if (kept) |previous| backing.free(previous);
+            kept = copy;
+            _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+            pending = self.evaluate(step_ctx, scratch.allocator(), args_json, copy);
         }
+        return owned.dupe(arena, pending) catch fail(arena, "out of memory", .{});
+    }
+
+    fn accept(
+        self: *const Tool,
+        ctx: Context,
+        backing: Allocator,
+        result: Result,
+        state: []const u8,
+    ) (Jobs.Handle.SetNextError || error{ InvalidState, MissingStep })![]u8 {
+        if (result.is_error) return error.InvalidState;
+        if (!self.hasSteps()) return error.MissingStep;
+        if (state.len > CallOutput.maxStateBytes(state)) return error.StateTooLarge;
+        if (!try std.json.validate(backing, state)) return error.InvalidState;
+        const copy = try backing.dupe(u8, state);
+        errdefer backing.free(copy);
+        if (ctx.call.job) |job_handle| try job_handle.setNext(copy);
+        return copy;
     }
 
     /// Reports whether calls of this tool take a `background` boolean flag
@@ -2474,6 +2516,61 @@ const Counter = struct {
     };
 };
 
+test "a step distinguishes an absent value from every JSON result and a false state" {
+    const Probe = struct {
+        fn step(_: *const Tool, _: Context, _: Allocator, args: []const u8, _: ?[]const u8) Result {
+            if (args.len == 0) return .{ .text = "", .has_result = false, .next = "false" };
+            return .{ .text = "", .details_json = args, .next = "false" };
+        }
+    };
+    const fixture: Tool = .{
+        .name = "value",
+        .description = "",
+        .parameters_json = "{}",
+        .step = Probe.step,
+    };
+    var abort: Latch = .{};
+    const ctx: Context = .{
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    const absent = fixture.evaluate(ctx, testing.allocator, "", null);
+    try testing.expect(!absent.has_result);
+    try testing.expectEqualStrings("false", absent.next.?);
+    for ([_][]const u8{ "false", "0", "\"\"", "null", "[]", "{}", "{\"job\":18}" }) |value| {
+        const offered = fixture.evaluate(ctx, testing.allocator, value, null);
+        try testing.expect(offered.has_result);
+        try testing.expectEqualStrings(value, offered.details_json);
+        try testing.expectEqualStrings("false", offered.next.?);
+    }
+}
+
+test "the final text reply replaces initial metadata" {
+    const Fixture = struct {
+        fn begin(_: *const Tool, _: Context, _: Allocator, _: []const u8) Result {
+            return .{ .text = "launch", .details_json = "{\"job\":\"domain\"}", .next = "false" };
+        }
+
+        fn finish(_: *const Tool, _: Context, arena: Allocator, state: []const u8) Result {
+            return plainResult(arena, state, false);
+        }
+    };
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    var abort: Latch = .{};
+    const ctx: Context = .{
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    var tool = Counter.tool;
+    tool.execute = Fixture.begin;
+    tool.@"continue" = Fixture.finish;
+    const reply = tool.run(ctx, storage.allocator(), "{}");
+    try testing.expect(reply.has_result);
+    try testing.expectEqualStrings("false", reply.text);
+    try testing.expectEqualStrings("", reply.details_json);
+}
+
 test "a call runs its continue steps without the turn until a step returns a result" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2497,7 +2594,7 @@ test "a resumed call runs its continue step from the saved state" {
         .env = .{ .io = testing.io, .environ = .empty },
         .call = .{ .abort = &abort },
     };
-    const result = Counter.tool.resumeFrom(ctx, arena_state.allocator(), "{\"n\":3}");
+    const result = Counter.tool.resumeFrom(ctx, arena_state.allocator(), "{}", "{\"n\":3}");
     try testing.expectEqualStrings("counted 3", result.text);
 }
 
@@ -2516,7 +2613,7 @@ test "a continuation from a tool without a continue step fails the call" {
     try testing.expectEqualStrings("counter has no continue step", result.text);
 }
 
-test "Tool.steps stops between steps when abort is set" {
+test "the step loop stops between steps when abort is set" {
     const Aborting = struct {
         const Self = @This();
         abort: *Latch,
@@ -2558,7 +2655,7 @@ test "Tool.steps stops between steps when abort is set" {
     try testing.expectEqual(1, state.steps_ran);
 }
 
-test "Tool.steps bounds memory across many continue steps" {
+test "the step loop bounds memory across many continue steps" {
     const CountingAllocator = @import("../base/CountingAllocator.zig");
     const Churned = struct {
         fn execute(_: *const Tool, _: Context, arena: Allocator, _: []const u8) Result {
@@ -2595,7 +2692,7 @@ test "Tool.steps bounds memory across many continue steps" {
     try testing.expect(counted.counts().peak < 128 * 1024);
 }
 
-test "Tool.steps rejects oversized continue state" {
+test "the step loop rejects oversized continue state" {
     const Huge = struct {
         fn execute(_: *const Tool, _: Context, arena: Allocator, _: []const u8) Result {
             const big = arena.alloc(u8, 256 * 1024 + 1) catch unreachable;
@@ -2627,7 +2724,7 @@ test "Tool.steps rejects oversized continue state" {
     try testing.expect(std.mem.find(u8, result.text, "continue state exceeds") != null);
 }
 
-test "Tool.steps forwards ctx.call.nested across steps" {
+test "the step loop forwards ctx.call.nested across steps" {
     const Recorder = struct {
         const Self = @This();
         ids: [3][]const u8 = undefined,

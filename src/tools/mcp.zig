@@ -5660,7 +5660,7 @@ test "an MCP event tool returns the next event, or that events may be lost since
     try testing.expect(!found.is_error);
 
     const state = "{\"arguments\":{\"q\":\"cats\"},\"position\":{\"cursor\":null}}";
-    const lost = tool.resumeFrom(dir.context(), dir.arena(), state);
+    const lost = tool.resumeFrom(dir.context(), dir.arena(), "{}", state);
     try testing.expectEqualStrings("{\"type\":\"active\",\"truncated\":true}", lost.details_json);
 
     const invalid = tool.run(dir.context(), dir.arena(), "7");
@@ -5778,7 +5778,7 @@ test "a job that has received an MCP event returns it again after a restart" {
         \\{"type":"event","eventId":"1","name":"work.done","timestamp":"t","data":{"q":"cats","header":"","cursor":""}}
     ;
     const tool = servers.dynamic().lookup.?(servers, "work__watch_work_done", .exact).?;
-    const again = tool.resumeFrom(dir.context(), dir.arena(), ended.state);
+    const again = tool.resumeFrom(dir.context(), dir.arena(), "{}", ended.state);
     try testing.expectEqualStrings(event, again.details_json);
 }
 

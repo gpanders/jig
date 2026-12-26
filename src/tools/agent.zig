@@ -110,6 +110,8 @@ pub const interrupt_tool: tools.Tool = .{
 pub const SpawnResult = struct {
     agent: []const u8,
     number: u32,
+    reply: ?[]const u8 = null,
+    @"error": ?[]const u8 = null,
     job: ?u32 = null,
 };
 
@@ -118,6 +120,7 @@ pub const RecipientResult = struct {
     agent: ?[]const u8 = null,
     job: ?u32 = null,
     sent: bool,
+    reply: ?[]const u8 = null,
     @"error": ?[]const u8 = null,
 };
 
@@ -129,6 +132,8 @@ pub const MessageResult = struct {
 /// The state of the continue step of `agent__spawn` and `agent__message`.
 const WaitState = struct {
     agents: []const u32,
+    spawn: ?SpawnResult = null,
+    recipients: ?[]RecipientResult = null,
 };
 
 /// `result` with a continue step that waits for `agents`. Without agents,
@@ -136,7 +141,24 @@ const WaitState = struct {
 pub fn waitFor(arena: Allocator, result: tools.Result, agents_list: []const u32) tools.Result {
     if (result.is_error or agents_list.len == 0) return result;
     var waiting = result;
-    waiting.next = std.json.Stringify.valueAlloc(arena, WaitState{ .agents = agents_list }, .{}) catch
+    var state: WaitState = .{ .agents = agents_list };
+    if (result.details_json.len != 0) {
+        const identity = std.json.parseFromSliceLeaky(struct {
+            agent: ?[]const u8 = null,
+            number: ?u32 = null,
+            recipients: ?[]RecipientResult = null,
+        }, arena, result.details_json, .{ .ignore_unknown_fields = true }) catch
+            return tools.fail(arena, "invalid agent result", .{});
+        state.recipients = identity.recipients;
+        if (identity.agent) |agent| {
+            state.spawn = .{ .agent = agent, .number = identity.number orelse return tools.fail(
+                arena,
+                "missing agent number",
+                .{},
+            ) };
+        }
+    }
+    waiting.next = std.json.Stringify.valueAlloc(arena, state, .{ .emit_null_optional_fields = false }) catch
         return tools.fail(arena, "out of memory", .{});
     return waiting;
 }
@@ -154,18 +176,42 @@ fn waitStep(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, state_js
     const state = std.json.parseFromSliceLeaky(WaitState, arena, state_json, .{ .ignore_unknown_fields = true }) catch
         return tools.fail(arena, "invalid state: {s}", .{state_json});
     const rt = ctx.runtime orelse return tools.fail(arena, "agents cannot be waited on here", .{});
-    if (state.agents.len == 1) return rt.waitAgent(ctx.call, arena, state.agents[0]);
     var out: std.Io.Writer.Allocating = .init(arena);
+    var answer: tools.Result = .{ .text = "" };
     var any_error = false;
     for (state.agents, 0..) |number, index| {
         const reply = rt.waitAgent(ctx.call, arena, number);
         if (ctx.call.restart) |rp| if (rp.didYield()) return reply;
+        if (state.recipients) |recipients_list| {
+            for (recipients_list) |*recipient| {
+                if (recipient.number != number) continue;
+                if (reply.is_error) recipient.@"error" = reply.failure() else recipient.reply = reply.text;
+            }
+        }
+        if (state.agents.len == 1) {
+            answer = reply;
+            break;
+        }
         any_error = any_error or reply.is_error;
         if (index > 0) out.writer.writeAll("\n\n") catch return tools.fail(arena, "out of memory", .{});
         out.writer.print("agent {d}:\n{s}", .{ number, reply.text }) catch
             return tools.fail(arena, "out of memory", .{});
     }
-    return tools.plainResult(arena, out.written(), any_error);
+    if (state.agents.len != 1) answer = tools.plainResult(arena, out.written(), any_error);
+    if (state.spawn) |started| {
+        var child = started;
+        if (answer.is_error) child.@"error" = answer.failure() else child.reply = answer.text;
+        return withDetails(arena, answer, child);
+    }
+    if (state.recipients) |items| return withDetails(arena, answer, MessageResult{ .recipients = items });
+    return answer;
+}
+
+fn withDetails(arena: Allocator, result: tools.Result, data: anytype) tools.Result {
+    var final = result;
+    final.details_json = std.json.Stringify.valueAlloc(arena, data, .{ .emit_null_optional_fields = false }) catch
+        return tools.fail(arena, "out of memory", .{});
+    return final;
 }
 
 pub const interrupt_tool_name = "agent__interrupt";
@@ -208,7 +254,8 @@ const guidelines: []const []const u8 = &.{
 
 pub const lua_guideline =
     "For multi-agent loops in Lua, pass `background = false` to `jig.tools.agent.spawn` and " ++
-    "`jig.tools.agent.message` to wait for the child's reply in the third return value. " ++
+    "`jig.tools.agent.message` to wait. Read `result.reply` for spawn and " ++
+    "`result.recipients[i].reply` for messages. " ++
     "Address the child with `to = result.number` from spawn. Otherwise wait on `result.job` with " ++
     "`jig.tools.job.wait`.";
 
@@ -656,6 +703,34 @@ test "the continue step of the agent tools waits for each agent in its state" {
         .call = .{ .abort = &abort },
         .runtime = .{ .ptr = &waited, .vtable = &.{ .wait_agent = Waited.wait } },
     };
+    var launched = tools.plainResult(arena, "started agent 2", false);
+    launched.details_json = "{\"agent\":\"root/2\",\"number\":2}";
+    const waiting = waitFor(arena, launched, &.{2});
+    const spawned = spawn_tool.resumeFrom(ctx, arena, "{}", waiting.next.?);
+    try testing.expectEqualStrings("reply of 2", spawned.text);
+    try testing.expectEqualStrings(
+        "{\"agent\":\"root/2\",\"number\":2,\"reply\":\"reply of 2\"}",
+        spawned.details_json,
+    );
+    waited.count = 0;
+    var sent = tools.plainResult(arena, "sent", false);
+    sent.details_json =
+        \\{"recipients":[{"agent":"root/1","number":1,"sent":true},{"agent":"root/3","number":3,"sent":true}]}
+    ;
+    const pending = waitFor(arena, sent, &.{ 1, 3 });
+    const delivered = message_tool.resumeFrom(ctx, arena, "{}", pending.next.?);
+    try testing.expect(delivered.is_error);
+    try testing.expectEqualStrings("agent 1:\nreply of 1\n\nagent 3:\nreply of 3", delivered.text);
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, arena, delivered.details_json, .{});
+    const receipts = report.object.get("recipients").?.array.items;
+    try testing.expectEqual(2, receipts.len);
+    try testing.expectEqualStrings("root/1", receipts[0].object.get("agent").?.string);
+    try testing.expectEqualStrings("reply of 1", receipts[0].object.get("reply").?.string);
+    try testing.expectEqualStrings("root/3", receipts[1].object.get("agent").?.string);
+    try testing.expectEqualStrings("reply of 3", receipts[1].object.get("error").?.string);
+    try testing.expect(receipts[1].object.get("sent").?.bool);
+    waited.count = 0;
+
     const one = spawn_tool.@"continue".?(&spawn_tool, ctx, arena, "{\"agents\":[2]}");
     try testing.expectEqualStrings("reply of 2", one.text);
     try testing.expect(!one.is_error);
