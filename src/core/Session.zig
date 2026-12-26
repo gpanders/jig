@@ -815,74 +815,75 @@ fn mergeHistoryAndPosts(
     return at == null;
 }
 
-fn snapshotCompacted(
-    arena: std.mem.Allocator,
-    ids: []const u32,
-    messages: []const Message,
-    posts: []const Journal.Post,
-    by_id: *const std.AutoHashMapUnmanaged(u32, usize),
-    at: ?u32,
-) ![]const Journal.Snapshot {
-    const Ref = struct {
-        id: u32,
-        source: union(enum) { post: usize, history: usize },
-    };
-    var refs: std.ArrayList(Ref) = .empty;
-    try refs.ensureTotalCapacity(arena, ids.len + posts.len);
+/// Where the session's memory holds an entry of the conversation.
+const MemoryEntry = struct {
+    id: u32,
+    source: union(enum) { message: usize, post: usize },
+};
+
+/// The entries on the branch ending at `at` (or the current position when
+/// null). Empty when `at` is not on the branch.
+fn memoryBranch(self: *const Session, scratch: std.mem.Allocator, at: ?u32, context: bool) ![]const MemoryEntry {
+    const ids = self.history.items(.id);
+    const posts = self.posts.items;
+    var post_indexes: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    try post_indexes.ensureTotalCapacity(scratch, @intCast(posts.len));
+    for (posts, 0..) |post, index| post_indexes.putAssumeCapacity(post.id, index);
+
+    var entries: std.ArrayList(MemoryEntry) = try .initCapacity(scratch, ids.len + posts.len);
     for (ids, 0..) |id, index| {
-        if (by_id.contains(id)) continue;
-        refs.appendAssumeCapacity(.{ .id = id, .source = .{ .history = index } });
-    }
-    for (posts, 0..) |post, index| refs.appendAssumeCapacity(.{ .id = post.id, .source = .{ .post = index } });
-    std.mem.sort(Ref, refs.items, {}, struct {
-        fn less(_: void, a: Ref, b: Ref) bool {
-            return a.id < b.id;
+        if (post_indexes.get(id)) |post| {
+            if (context) entries.appendAssumeCapacity(.{ .id = id, .source = .{ .post = post } });
+        } else {
+            entries.appendAssumeCapacity(.{ .id = id, .source = .{ .message = index } });
         }
-    }.less);
-    var out: std.ArrayList(Journal.Snapshot) = .empty;
-    for (refs.items) |ref| {
-        switch (ref.source) {
-            .post => |index| try out.append(arena, .{ .id = ref.id, .body = try postBody(arena, posts[index]) }),
-            .history => |index| try out.append(arena, try Journal.Snapshot.fromEntry(arena, .{
-                .id = ref.id,
-                .message = messages[index],
-            })),
-        }
-        if (at) |target| if (ref.id == target) return out.items;
     }
-    return if (at != null) &.{} else out.items;
+    if (!context) {
+        for (posts, 0..) |post, index| {
+            entries.appendAssumeCapacity(.{ .id = post.id, .source = .{ .post = index } });
+        }
+        std.mem.sort(MemoryEntry, entries.items, {}, struct {
+            fn less(_: void, a: MemoryEntry, b: MemoryEntry) bool {
+                return a.id < b.id;
+            }
+        }.less);
+    }
+    const target = at orelse return entries.items;
+    for (entries.items, 1..) |entry, count| if (entry.id == target) return entries.items[0..count];
+    return &.{};
 }
 
-fn snapshotFromMemory(
-    self: *const Session,
-    arena: std.mem.Allocator,
-    at: ?u32,
-    context: bool,
-) ![]const Journal.Snapshot {
-    const ids = self.history.items(.id);
+/// Answers `query` from the history in memory, copying only the entries that
+/// it returns into `arena`.
+fn queryMemory(self: *const Session, arena: std.mem.Allocator, query: Journal.HistoryQuery) !Journal.HistoryPage {
+    var scratch_state: std.heap.ArenaAllocator = .init(self.core.gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
     const messages = self.history.items(.message);
     const posts = self.posts.items;
-    var by_id: std.AutoHashMapUnmanaged(u32, usize) = .empty;
-    try by_id.ensureTotalCapacity(arena, @intCast(posts.len));
-    for (posts, 0..) |post, index| by_id.putAssumeCapacity(post.id, index);
-    if (context) {
-        const count = if (at) |target| found: {
-            const index = std.mem.findScalar(u32, ids, target) orelse return &.{};
-            break :found index + 1;
-        } else self.history.len;
-        const out = try arena.alloc(Journal.Snapshot, count);
-        for (out, ids[0..count], messages[0..count]) |*dst, id, message| {
-            dst.* = if (by_id.get(id)) |index|
-                .{ .id = id, .body = try postBody(arena, posts[index]) }
-            else
-                try Journal.Snapshot.fromEntry(arena, .{ .id = id, .message = message });
-        }
-        return out;
+
+    const branch = try self.memoryBranch(scratch, query.at, query.context);
+    var selection: Journal.HistorySelection = try .init(scratch, query, branch.len);
+    for (branch) |entry| try selection.add(entry.id, switch (entry.source) {
+        .post => |index| .{ .post = posts[index].name },
+        .message => |index| switch (messages[index]) {
+            .user => .user,
+            .assistant => |reply| .{ .assistant = reply.tool_calls },
+            .tool_result => |result| .{ .tool_result = result.call_id },
+            .summary => .summary,
+            .post => |post| .{ .post = post.name },
+        },
+    });
+    const selected = selection.selected();
+    const entries = try arena.alloc(Journal.Snapshot, selected.len);
+    for (entries, selected) |*snap, position| {
+        const entry = branch[position];
+        snap.* = .{ .id = entry.id, .body = switch (entry.source) {
+            .post => |index| try postBody(arena, posts[index]),
+            .message => |index| try Journal.Snapshot.fromMessage(arena, messages[index]),
+        } };
     }
-    if (self.hasCompacted()) return snapshotCompacted(arena, ids, messages, posts, &by_id, at);
-    var out: std.ArrayList(Journal.Snapshot) = .empty;
-    const found = try mergeHistoryAndPosts(arena, &out, ids, messages, posts, at, false);
-    return if (found) out.items else &.{};
+    return .{ .entries = entries, .total = selection.total() };
 }
 
 /// Conversation entries on the branch ending at `at` (or the current position)
@@ -940,8 +941,7 @@ pub fn snapshotHistoryQuery(
         defer history_guard.unlock(self.core.io);
         loaded = self.loaded;
         if (loaded and ((query.context and query.at == null) or !self.hasCompacted() or self.journal == null)) {
-            const raw = try self.snapshotFromMemory(arena, query.at, query.context);
-            return Journal.filterAndSliceSnapshots(arena, raw, query);
+            return self.queryMemory(arena, query);
         }
     }
     if (loaded and !self.unrecorded.load(.acquire)) {

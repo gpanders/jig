@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const CountingAllocator = @import("../base/CountingAllocator.zig");
 const Latch = @import("../base/Latch.zig");
 const Locked = @import("../base/locked.zig").Locked;
 const owned_mem = @import("../base/owned.zig");
@@ -7200,6 +7201,94 @@ test "posted entries without a journal stay in memory and ordered in history" {
     try testing.expectEqualStrings("start", view[0].body.user.text);
     try testing.expectEqualStrings("ok", view[1].body.assistant.text);
     try testing.expectEqualStrings("note", view[2].body.post.text);
+}
+
+test "a query for the last entry of an uncompacted session holds at most that entry" {
+    const text: [64 * 1024]u8 = @splat('x');
+    var harness: Harness = undefined;
+    try harness.initOptions(testing.io, &.{
+        .{ .text = &.{&text} },
+        .{ .text = &.{"short"} },
+    }, testOptions(&.{}));
+    defer harness.deinit();
+    try harness.run("first");
+    try harness.run("second");
+
+    var counting: CountingAllocator = .init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(counting.allocator());
+    defer arena_state.deinit();
+    const page = (try harness.core.readHistoryQuery(arena_state.allocator(), harness.core.id, .{
+        .kinds = .initOne(.assistant),
+        .from = .{ .position = -1 },
+    })).?;
+    try testing.expectEqual(2, page.total);
+    try testing.expectEqual(1, page.entries.len);
+    try testing.expectEqualStrings("short", page.entries[0].body.assistant.text);
+    try testing.expect(counting.counts().peak < 16 * 1024);
+}
+
+test "a query of history in memory returns the same entries as a query of the whole branch" {
+    var harness: Harness = undefined;
+    try harness.initOptions(testing.io, &.{
+        .{ .calls = &.{toolCall("c1", "nope", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"answer"} },
+        .{ .text = &.{"short"} },
+        .{ .text = &.{"done"} },
+    }, compactingOptions());
+    defer harness.deinit();
+    const core = harness.core;
+    try testing.expect(core.root.journal == null);
+    try harness.run("first");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]Core.Sending.Payload{
+        .{ .name = "test.sample", .data = "1", .wake = false, .origin = .extension },
+        .{ .text = "note", .visibility = .agent, .wake = false, .origin = .extension },
+    }) |payload| {
+        try testing.expect(!core.sendPayloadFrom(arena, core.id, &.{0}, payload, false, true).is_error);
+    }
+    try expectQueriesMatchBranch(core, arena);
+
+    const ends = harness.log.runEnds();
+    try testing.expectEqual(.ok, try harness.roundTrip(try runAction("compact", "{}")));
+    try harness.log.waitForRunEnds(ends + 1);
+    try harness.run("next");
+    const context = try core.root.snapshotHistory(arena, null, true);
+    try testing.expect(context[0].body == .summary);
+    try expectQueriesMatchBranch(core, arena);
+}
+
+fn expectQueriesMatchBranch(core: *Core, arena: std.mem.Allocator) !void {
+    const filters = [_]Journal.HistoryQuery{
+        .{},
+        .{ .kinds = .initOne(.assistant) },
+        .{ .tool = "nope" },
+        .{ .name = "test.sample" },
+    };
+    for ([_]bool{ false, true }) |context| {
+        const branch = try core.readHistory(arena, core.id, null, context) orelse return error.TestUnexpectedResult;
+        try testing.expect(branch.len > 2);
+        const bounds = [_]?Journal.HistoryBound{
+            null,
+            .{ .position = 2 },
+            .{ .position = -1 },
+            .{ .id = branch[1].id },
+            .{ .id = branch[branch.len - 1].id },
+            .{ .id = null },
+        };
+        for (filters) |filter| for (bounds) |from| for (bounds) |to| {
+            var query = filter;
+            query.context = context;
+            query.from = from;
+            query.to = to;
+            const expected = try Journal.filterAndSliceSnapshots(arena, branch, query);
+            const actual = try core.readHistoryQuery(arena, core.id, query) orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(expected.total, actual.total);
+            try testing.expectEqualDeep(expected.entries, actual.entries);
+        };
+    }
 }
 
 test "journal-less compaction keeps data-only posts and hides them from model context" {

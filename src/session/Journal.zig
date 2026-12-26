@@ -1463,9 +1463,16 @@ fn scanPrefixMeta(line: []const u8) ?LineMeta {
 /// Returns the type of the record in `line`, which can be cut after the type.
 /// Returns null when `line` has no type or the type has an escape.
 pub fn recordType(line: []const u8) ?[]const u8 {
+    return stringField(line, "type");
+}
+
+/// Returns the string field `name` of the record in `line`, which can be cut
+/// after the field. Returns null when `line` has no such field or the string
+/// has an escape.
+fn stringField(line: []const u8, name: []const u8) ?[]const u8 {
     var fields: JsonFields = JsonFields.init(line) catch return null;
     while (fields.next() catch return null) |field| {
-        if (std.mem.eql(u8, field.name, "type")) return plainString(field.value);
+        if (std.mem.eql(u8, field.name, name)) return plainString(field.value);
     }
     return null;
 }
@@ -1606,13 +1613,146 @@ pub fn branchSnapshots(
 pub const SnapshotKind = std.meta.Tag(Snapshot.Body);
 pub const SnapshotKindSet = std.EnumSet(SnapshotKind);
 
+/// One end of the range of entries that a history query returns.
+pub const HistoryBound = union(enum) {
+    /// The position among the matching entries, counted from 1. A negative
+    /// position counts from the end.
+    position: i64,
+    /// The id of an entry on the branch, which the filters can exclude. Null
+    /// is an id that no entry has.
+    id: ?u32,
+};
+
 /// Parameters for querying branch snapshots from a journal or history cache.
 pub const HistoryQuery = struct {
     at: ?u32 = null,
     context: bool = false,
     kinds: SnapshotKindSet = .full,
-    from_pos: ?i64 = null,
-    to_pos: ?i64 = null,
+    /// Keeps only assistant entries that call this tool, and its results. This
+    /// is the internal name, such as `docs__list`.
+    tool: ?[]const u8 = null,
+    /// Keeps only posts with this name.
+    name: ?[]const u8 = null,
+    from: ?HistoryBound = null,
+    to: ?HistoryBound = null,
+};
+
+/// Selects the entries that a query returns, so that a caller copies only those
+/// entries. The caller adds the branch's entries in branch order.
+pub const HistorySelection = struct {
+    arena: Allocator,
+    query: HistoryQuery,
+    ids: std.ArrayList(u32),
+    /// The indexes in `ids` of the entries that match the filters.
+    matches: std.ArrayList(u32),
+    /// The call ids whose most recent call is to `query.tool`.
+    tool_calls: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// The fields of an entry that a query can filter on.
+    pub const Fields = union(SnapshotKind) {
+        user,
+        assistant: []const provider.ToolCall,
+        /// The id of the call.
+        tool_result: []const u8,
+        summary,
+        /// The name of the post.
+        post: []const u8,
+    };
+
+    /// `entry_count` is the most entries that the caller adds.
+    pub fn init(arena: Allocator, query: HistoryQuery, entry_count: usize) Allocator.Error!HistorySelection {
+        return .{
+            .arena = arena,
+            .query = query,
+            .ids = try .initCapacity(arena, entry_count),
+            .matches = try .initCapacity(arena, entry_count),
+        };
+    }
+
+    /// `fields` can be freed after the call.
+    pub fn add(self: *HistorySelection, id: u32, fields: Fields) Allocator.Error!void {
+        const index: u32 = @intCast(self.ids.items.len);
+        self.ids.appendAssumeCapacity(id);
+        if (fields == .assistant) try self.trackCalls(fields.assistant);
+        if (self.isMatch(fields)) self.matches.appendAssumeCapacity(index);
+    }
+
+    /// The indexes of the entries to return, in the order they were added.
+    pub fn selected(self: *const HistorySelection) []const u32 {
+        const first = self.firstMatch() orelse return &.{};
+        const last = self.lastMatch() orelse return &.{};
+        return if (first <= last) self.matches.items[first .. last + 1] else &.{};
+    }
+
+    /// How many entries match the filters, inside and outside the range.
+    pub fn total(self: *const HistorySelection) usize {
+        return self.matches.items.len;
+    }
+
+    fn trackCalls(self: *HistorySelection, calls: []const provider.ToolCall) Allocator.Error!void {
+        const tool = self.query.tool orelse return;
+        for (calls) |call| {
+            if (std.mem.eql(u8, call.name, tool)) {
+                try self.tool_calls.put(self.arena, try self.arena.dupe(u8, call.id), {});
+            } else {
+                _ = self.tool_calls.remove(call.id);
+            }
+        }
+    }
+
+    fn isMatch(self: *const HistorySelection, fields: Fields) bool {
+        if (!self.query.kinds.contains(fields)) return false;
+        if (self.query.name) |name| {
+            if (fields != .post or !std.mem.eql(u8, fields.post, name)) return false;
+        }
+        const tool = self.query.tool orelse return true;
+        return switch (fields) {
+            .assistant => |calls| for (calls) |call| {
+                if (std.mem.eql(u8, call.name, tool)) break true;
+            } else false,
+            .tool_result => |call_id| self.tool_calls.contains(call_id),
+            .user, .summary, .post => false,
+        };
+    }
+
+    fn firstMatch(self: *const HistorySelection) ?usize {
+        const len = self.matches.items.len;
+        const bound = self.query.from orelse return 0;
+        switch (bound) {
+            .position => |position| {
+                if (position <= 0) return if (position == 0) 0 else len -| @abs(position);
+                return std.math.cast(usize, position - 1);
+            },
+            .id => |id| {
+                const start = self.indexOf(id) orelse return null;
+                for (self.matches.items, 0..) |match, index| if (match >= start) return index;
+                return null;
+            },
+        }
+    }
+
+    fn lastMatch(self: *const HistorySelection) ?usize {
+        const len = self.matches.items.len;
+        if (len == 0) return null;
+        const bound = self.query.to orelse return len - 1;
+        switch (bound) {
+            .position => |position| {
+                if (position == 0) return null;
+                if (position > 0) return @min(std.math.cast(usize, position - 1) orelse len - 1, len - 1);
+                return std.math.sub(usize, len, @abs(position)) catch null;
+            },
+            .id => |id| {
+                const end = self.indexOf(id) orelse return null;
+                var count = len;
+                while (count > 0) : (count -= 1) if (self.matches.items[count - 1] <= end) return count - 1;
+                return null;
+            },
+        }
+    }
+
+    fn indexOf(self: *const HistorySelection, id: ?u32) ?usize {
+        return std.mem.findScalar(u32, self.ids.items, id orelse return null);
+    }
 };
 
 /// Result of a snapshot history query.
@@ -1666,48 +1806,25 @@ pub const HistoryIndex = struct {
     }
 };
 
-const PositionRange = struct { start: usize, end: usize };
-
-fn slicePositionBounds(len: usize, from_pos: ?i64, to_pos: ?i64) PositionRange {
-    if (len == 0) return .{ .start = 0, .end = 0 };
-    const start: usize = if (from_pos) |pos| blk: {
-        if (pos > 0) {
-            const idx: usize = @intCast(pos - 1);
-            if (idx >= len) return .{ .start = 0, .end = 0 };
-            break :blk idx;
-        }
-        if (pos == 0) break :blk 0;
-        const resolved = @as(i64, @intCast(len)) + pos;
-        break :blk if (resolved <= 0) 0 else @intCast(resolved);
-    } else 0;
-    const end_inclusive: usize = if (to_pos) |pos| blk: {
-        if (pos > 0) break :blk @min(@as(usize, @intCast(pos - 1)), len - 1);
-        if (pos == 0) return .{ .start = 0, .end = 0 };
-        const resolved = @as(i64, @intCast(len)) + pos;
-        if (resolved < 0) return .{ .start = 0, .end = 0 };
-        break :blk @intCast(resolved);
-    } else len - 1;
-    if (start > end_inclusive or start >= len) return .{ .start = 0, .end = 0 };
-    return .{ .start = start, .end = end_inclusive + 1 };
-}
-
-/// Applies `query.kinds` and optional positional bounds to an already-materialized branch.
+/// Selects the entries of `query` from an already-materialized branch. The
+/// returned entries borrow the strings of `branch`.
 pub fn filterAndSliceSnapshots(
     arena: Allocator,
-    raw: []const Snapshot,
+    branch: []const Snapshot,
     query: HistoryQuery,
 ) Allocator.Error!HistoryPage {
-    if (query.kinds.eql(SnapshotKindSet.full) and query.from_pos == null and query.to_pos == null) {
-        return .{ .entries = raw, .total = raw.len };
-    }
-    var kept: std.ArrayList(Snapshot) = .empty;
-    for (raw) |snap| {
-        if (query.kinds.contains(std.meta.activeTag(snap.body))) {
-            try kept.append(arena, snap);
-        }
-    }
-    const range = slicePositionBounds(kept.items.len, query.from_pos, query.to_pos);
-    return .{ .entries = kept.items[range.start..range.end], .total = kept.items.len };
+    var filtered: HistorySelection = try .init(arena, query, branch.len);
+    for (branch) |snap| try filtered.add(snap.id, switch (snap.body) {
+        .user => .user,
+        .assistant => |reply| .{ .assistant = reply.calls },
+        .tool_result => |result| .{ .tool_result = result.call_id },
+        .summary => .summary,
+        .post => |post| .{ .post = post.name },
+    });
+    const selected = filtered.selected();
+    const entries = try arena.alloc(Snapshot, selected.len);
+    for (entries, selected) |*entry, index| entry.* = branch[index];
+    return .{ .entries = entries, .total = filtered.total() };
 }
 
 fn toolResultHasParentCallId(prefix: []const u8) ?bool {
@@ -2056,6 +2173,76 @@ fn parseSnapshotLine(
     }
 }
 
+/// The ids of the entries on the branch, before the filters of `query`.
+fn indexedBranch(scratch: Allocator, nodes: []const HistoryIndex.IndexedNode, query: HistoryQuery) ![]const u32 {
+    var next: ?u32 = if (query.at) |target|
+        (if (target < nodes.len) target else null)
+    else if (nodes.len == 0)
+        null
+    else
+        @intCast(nodes.len - 1);
+    var path: std.ArrayList(u32) = .empty;
+    while (next) |id| : (next = nodes[id].parent) {
+        if (nodes[id].snapshot_kind != null) try path.append(scratch, id);
+    }
+    std.mem.reverse(u32, path.items);
+    if (!query.context) return path.items;
+
+    var visible: std.ArrayList(u32) = .empty;
+    for (path.items) |id| {
+        const node = nodes[id];
+        if (node.tag == .compaction) {
+            if (node.kept > visible.items.len) return error.Invalid;
+            const dropped = visible.items.len - node.kept;
+            try visible.replaceRange(scratch, 0, dropped, &.{id});
+        } else if (node.model_visible) {
+            try visible.append(scratch, id);
+        }
+    }
+    return visible.items;
+}
+
+/// The fields that `query` filters on. Reads the record only when the index
+/// does not hold a field that the query needs.
+fn indexedFields(
+    scratch: Allocator,
+    src: IndexSource,
+    index: *HistoryIndex,
+    node: *const HistoryIndex.IndexedNode,
+    kind: SnapshotKind,
+    query: HistoryQuery,
+) !HistorySelection.Fields {
+    switch (kind) {
+        .user => return .user,
+        .summary => return .summary,
+        .assistant => {
+            if (query.tool == null) return .{ .assistant = &.{} };
+            const Head = struct { calls: []const struct { id: []const u8, name: []const u8 } = &.{} };
+            const line = try src.readSlice(scratch, index, node.offset, node.len);
+            const head = try parseLine(Head, scratch, line);
+            const calls = try scratch.alloc(provider.ToolCall, head.calls.len);
+            for (calls, head.calls) |*call, stored| call.* = .{
+                .id = stored.id,
+                .name = stored.name,
+                .args_json = "",
+            };
+            return .{ .assistant = calls };
+        },
+        .tool_result => {
+            if (query.tool == null) return .{ .tool_result = "" };
+            const line = try src.readSlice(scratch, index, node.offset, node.len);
+            if (stringField(line, "call_id")) |call_id| return .{ .tool_result = call_id };
+            const head = try parseLine(struct { call_id: []const u8 }, scratch, line);
+            return .{ .tool_result = head.call_id };
+        },
+        .post => {
+            if (query.name == null or node.tag == .user) return .{ .post = "" };
+            const line = try src.readSlice(scratch, index, node.offset, node.len);
+            return .{ .post = (try parsePost(scratch, node.tag, line)).name };
+        },
+    }
+}
+
 fn queryIndexedSnapshots(
     gpa: Allocator,
     arena: Allocator,
@@ -2065,72 +2252,32 @@ fn queryIndexedSnapshots(
     source: ?ArtifactSource,
 ) !HistoryPage {
     const nodes = index.nodes.items;
-    var next: ?u32 = if (query.at) |target|
-        (if (target < nodes.len) target else null)
-    else if (nodes.len == 0)
-        null
-    else
-        @intCast(nodes.len - 1);
-
     var scratch_state: std.heap.ArenaAllocator = .init(gpa);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
+    var line_state: std.heap.ArenaAllocator = .init(gpa);
+    defer line_state.deinit();
+    const line_scratch = line_state.allocator();
 
-    var branch_ids: std.ArrayList(u32) = .empty;
-    while (next) |id| : (next = nodes[id].parent) {
-        try branch_ids.append(scratch, id);
-    }
-    std.mem.reverse(u32, branch_ids.items);
-
-    var candidate_ids: std.ArrayList(u32) = .empty;
-    if (query.context) {
-        for (branch_ids.items) |id| {
-            const node = nodes[id];
-            if (node.tag == .compaction) {
-                if (node.kept > candidate_ids.items.len) return error.Invalid;
-                const dropped = candidate_ids.items.len - node.kept;
-                try candidate_ids.replaceRange(scratch, 0, dropped, &.{id});
-                continue;
-            }
-            if (node.snapshot_kind != null and node.model_visible) {
-                try candidate_ids.append(scratch, id);
-            }
-        }
-    } else {
-        for (branch_ids.items) |id| {
-            if (nodes[id].snapshot_kind != null) {
-                try candidate_ids.append(scratch, id);
-            }
-        }
+    const branch = try indexedBranch(scratch, nodes, query);
+    const reads_records = query.tool != null or query.name != null;
+    var filtered: HistorySelection = try .init(scratch, query, branch.len);
+    for (branch) |id| {
+        const kind = nodes[id].snapshot_kind orelse unreachable;
+        if (reads_records) _ = line_state.reset(.{ .retain_with_limit = 64 * 1024 });
+        try filtered.add(id, try indexedFields(line_scratch, src, index, &nodes[id], kind, query));
     }
 
-    var matched_ids: std.ArrayList(u32) = .empty;
-    for (candidate_ids.items) |id| {
-        const kind = nodes[id].snapshot_kind orelse continue;
-        if (query.kinds.contains(kind)) {
-            try matched_ids.append(scratch, id);
-        }
+    const selected = filtered.selected();
+    var entries: std.ArrayList(Snapshot) = try .initCapacity(arena, selected.len);
+    for (selected) |position| {
+        const node = nodes[filtered.ids.items[position]];
+        _ = line_state.reset(.{ .retain_with_limit = 64 * 1024 });
+        const line = try src.readSlice(line_scratch, index, node.offset, node.len);
+        const snap = try parseSnapshotLine(line_scratch, arena, line, node.tag, source) orelse continue;
+        entries.appendAssumeCapacity(snap);
     }
-
-    const total = matched_ids.items.len;
-    const range = slicePositionBounds(total, query.from_pos, query.to_pos);
-    const selected = matched_ids.items[range.start..range.end];
-    if (selected.len == 0) return .{ .entries = &.{}, .total = total };
-
-    var out: std.ArrayList(Snapshot) = .empty;
-    try out.ensureTotalCapacity(arena, selected.len);
-
-    var line_scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer line_scratch.deinit();
-    for (selected) |id| {
-        const node = nodes[id];
-        _ = line_scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-        const line = try src.readSlice(line_scratch.allocator(), index, node.offset, node.len);
-        if (try parseSnapshotLine(line_scratch.allocator(), arena, line, node.tag, source)) |snap| {
-            out.appendAssumeCapacity(snap);
-        }
-    }
-    return .{ .entries = out.items, .total = total };
+    return .{ .entries = entries.items, .total = filtered.total() };
 }
 
 pub fn branchEntriesWithArtifacts(
@@ -8083,7 +8230,7 @@ test "HistoryIndex incrementally indexes open journals, matches branchSnapshots,
     _ = try journal.user(.{ .text = "third prompt" }, 11);
     const users_tail = try journal.querySnapshots(testing.allocator, arena, &index, .{
         .kinds = SnapshotKindSet.initOne(.user),
-        .from_pos = -1,
+        .from = .{ .position = -1 },
     }, null);
     const bytes_delta = index.bytes_read - bytes_before;
     try testing.expectEqual(@as(usize, 3), users_tail.total);
@@ -8098,6 +8245,109 @@ test "HistoryIndex incrementally indexes open journals, matches branchSnapshots,
     }, null);
     try testing.expectEqual(@as(usize, 1), ctx_at_a2.total);
     try testing.expectEqualStrings("summary text", ctx_at_a2.entries[0].body.summary);
+}
+
+test "an indexed query returns the same entries as a query of the whole branch" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, "20260105T060000-abcdef03", "/work");
+    defer journal.close();
+
+    const read_call = [_]provider.ToolCall{.{ .id = "c1", .name = "read", .args_json = "{}" }};
+    const list_call = [_]provider.ToolCall{.{ .id = "c1", .name = "docs__list", .args_json = "{}" }};
+    const first = try journal.user(.{ .text = "one" }, 1);
+    _ = try journal.assistant("m", .{ .text = "", .tool_calls = &read_call }, &.{}, 2);
+    _ = try journal.toolResultRecord(&.{ .call_id = "c1", .is_error = false, .parts = &.{}, .time = 3 });
+    _ = try journal.appendPost(.{ .id = 0, .parent = null, .time = 0, .name = "ci.done", .text = "ok" }, 4);
+    const hidden = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 0,
+        .name = "ci.note",
+        .text = "for the user",
+        .visibility = .user,
+    }, 5);
+    _ = try journal.compaction("summary", 1, 100, 10, "m", null);
+    const later = try journal.user(.{ .text = "two" }, 6);
+    _ = try journal.assistant("m", .{ .text = "", .tool_calls = &list_call }, &.{}, 7);
+    _ = try journal.toolResultRecord(&.{ .call_id = "c1", .is_error = false, .parts = &.{}, .time = 8 });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try journal.snapshot(arena);
+    var index: HistoryIndex = .{};
+    defer index.deinit(testing.allocator);
+
+    const bounds = [_]?HistoryBound{
+        null,
+        .{ .position = 0 },
+        .{ .position = 2 },
+        .{ .position = -2 },
+        .{ .position = 99 },
+        .{ .position = -99 },
+        .{ .position = std.math.minInt(i64) },
+        .{ .position = std.math.maxInt(i64) },
+        .{ .id = first },
+        .{ .id = hidden },
+        .{ .id = later },
+        .{ .id = 999 },
+        .{ .id = null },
+    };
+    const filters = [_]HistoryQuery{
+        .{},
+        .{ .kinds = .initOne(.assistant) },
+        .{ .kinds = .initOne(.tool_result), .tool = "read" },
+        .{ .tool = "docs__list" },
+        .{ .name = "ci.done" },
+        .{ .name = "missing" },
+    };
+    for ([_]bool{ false, true }) |context| {
+        const branch = try branchSnapshots(arena, text, null, context, null);
+        for (filters) |filter| for (bounds) |from| for (bounds) |to| {
+            var query = filter;
+            query.context = context;
+            query.from = from;
+            query.to = to;
+            const expected = try filterAndSliceSnapshots(arena, branch, query);
+            const actual = try journal.querySnapshots(testing.allocator, arena, &index, query, null);
+            try testing.expectEqual(expected.total, actual.total);
+            try testing.expectEqualDeep(expected.entries, actual.entries);
+        };
+    }
+}
+
+test "an indexed query from an entry id reads only the records it returns" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, "20260105T060000-abcdef04", "/work");
+    defer journal.close();
+
+    const text: [16 * 1024]u8 = @splat('x');
+    for (0..8) |_| _ = try journal.assistant("m", .{ .text = &text, .tool_calls = &.{} }, &.{}, 1);
+    const prompt = try journal.user(.{ .text = "next" }, 2);
+    const reply = try journal.assistant("m", .{ .text = "short", .tool_calls = &.{} }, &.{}, 3);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var index: HistoryIndex = .{};
+    defer index.deinit(testing.allocator);
+    _ = try journal.querySnapshots(testing.allocator, arena, &index, .{ .from = .{ .position = -1 } }, null);
+
+    const before = index.bytes_read;
+    const page = try journal.querySnapshots(testing.allocator, arena, &index, .{
+        .kinds = .initOne(.assistant),
+        .from = .{ .id = prompt },
+    }, null);
+    try testing.expectEqual(9, page.total);
+    try testing.expectEqual(1, page.entries.len);
+    try testing.expectEqual(reply, page.entries[0].id);
+    try testing.expect(index.bytes_read - before < 1024);
 }
 
 test "HistoryIndex handles reordered JSON keys, legacy user.from posts, crash damage at EOF, and memory journals" {
@@ -8152,7 +8402,7 @@ test "HistoryIndex handles reordered JSON keys, legacy user.from posts, crash da
     defer mem_index.deinit(testing.allocator);
     const mem_tail = try mem_journal.querySnapshots(testing.allocator, arena, &mem_index, .{
         .kinds = SnapshotKindSet.initOne(.user),
-        .from_pos = -1,
+        .from = .{ .position = -1 },
     }, null);
     try testing.expectEqual(@as(usize, 2), mem_tail.total);
     try testing.expectEqual(@as(usize, 1), mem_tail.entries.len);

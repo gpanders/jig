@@ -2012,58 +2012,42 @@ pub fn pushJobInfo(
 pub const HistoryKind = Journal.SnapshotKind;
 pub const HistoryKinds = Journal.SnapshotKindSet;
 
-pub const HistoryPlan = struct {
-    query: Journal.HistoryQuery,
-    pre_sliced: bool,
-};
-
-/// Translates Lua history options into a `Journal.HistoryQuery` and reports
-/// whether the returned `HistoryPage` is already filtered and sliced.
-pub fn historyQueryFromOptions(opts: HistoryOptions, at_id: ?u32) HistoryPlan {
-    const has_id_bound = (if (opts.from) |b| b == .id else false) or
-        (if (opts.to) |b| b == .id else false);
-    if (opts.name == null and opts.tool == null and !has_id_bound) {
-        return .{
-            .query = .{
-                .at = at_id,
-                .context = opts.context,
-                .kinds = opts.kinds,
-                .from_pos = if (opts.from) |b| b.position else null,
-                .to_pos = if (opts.to) |b| b.position else null,
-            },
-            .pre_sliced = true,
-        };
-    }
-    var kinds = if (has_id_bound) HistoryKinds.full else opts.kinds;
-    if (opts.tool != null and kinds.contains(.tool_result)) kinds.insert(.assistant);
+/// Translates Lua history options into a `Journal.HistoryQuery` for the branch
+/// that ends at `at`.
+pub fn historyQuery(
+    arena: std.mem.Allocator,
+    opts: HistoryOptions,
+    at: ?u32,
+) std.mem.Allocator.Error!Journal.HistoryQuery {
     return .{
-        .query = .{
-            .at = at_id,
-            .context = opts.context,
-            .kinds = kinds,
-        },
-        .pre_sliced = false,
+        .at = at,
+        .context = opts.context,
+        .kinds = opts.kinds,
+        .tool = if (opts.tool) |name| try protocol.internalToolName(arena, name) else null,
+        .name = opts.name,
+        .from = opts.from,
+        .to = opts.to,
     };
 }
 
-pub const HistoryBound = union(enum) {
-    position: i64,
-    id: []const u8,
-};
+/// Pushes the entries of `page` as a list, then the number of matching entries.
+pub fn pushHistoryPage(state: State, arena: std.mem.Allocator, page: Journal.HistoryPage) void {
+    lua.createArray(state, page.entries.len);
+    for (page.entries, 1..) |entry, index| {
+        pushHistoryEntry(state, arena, entry);
+        c.lua_rawseti(state, -2, @intCast(index));
+    }
+    c.lua_pushinteger(state, @intCast(page.total));
+}
 
 pub const HistoryOptions = struct {
     kinds: HistoryKinds = .full,
     tool: ?[]const u8 = null,
     name: ?[]const u8 = null,
-    from: ?HistoryBound = null,
-    to: ?HistoryBound = null,
+    from: ?Journal.HistoryBound = null,
+    to: ?Journal.HistoryBound = null,
     at: ?[]const u8 = null,
     context: bool = false,
-};
-
-pub const KeptHistoryEntry = struct {
-    branch_index: usize,
-    entry: Journal.Snapshot,
 };
 
 /// Parses optional `history(opts?)` table at stack index 1, raising with `fn_name` on invalid arguments.
@@ -2137,11 +2121,11 @@ fn parseHistoryKind(state: State, name: []const u8, fn_name: []const u8) History
         lua.raise(state, "{s}: kind must be one of user, assistant, tool_result, summary, post", .{fn_name});
 }
 
-fn parseHistoryBound(state: State, table: c_int, field: [*:0]const u8, fn_name: []const u8) ?HistoryBound {
+fn parseHistoryBound(state: State, table: c_int, field: [*:0]const u8, fn_name: []const u8) ?Journal.HistoryBound {
     defer c.lua_pop(state, 1);
     switch (c.lua_getfield(state, table, field)) {
         c.LUA_TNIL => return null,
-        c.LUA_TSTRING => return .{ .id = lua.string(state, -1).? },
+        c.LUA_TSTRING => return .{ .id = std.fmt.parseInt(u32, lua.string(state, -1).?, 10) catch null },
         c.LUA_TNUMBER => {
             var is_int: c_int = 0;
             const value = c.lua_tointegerx(state, -1, &is_int);
@@ -2152,117 +2136,6 @@ fn parseHistoryBound(state: State, table: c_int, field: [*:0]const u8, fn_name: 
         },
         else => lua.raise(state, "{s}: {s} must be an integer or entry id", .{ fn_name, field }),
     }
-}
-
-pub fn filterHistory(
-    arena: std.mem.Allocator,
-    branch: []const Journal.Snapshot,
-    opts: HistoryOptions,
-) std.mem.Allocator.Error![]const KeptHistoryEntry {
-    const filter = if (opts.tool) |name| try protocol.internalToolName(arena, name) else null;
-    var call_names: std.StringHashMapUnmanaged([]const u8) = .empty;
-    var kept: std.ArrayList(KeptHistoryEntry) = .empty;
-    for (branch, 0..) |entry, branch_index| {
-        if (entry.body == .assistant) {
-            for (entry.body.assistant.calls) |call| {
-                try call_names.put(arena, call.id, call.name);
-            }
-        }
-        const tag = std.meta.activeTag(entry.body);
-        if (!opts.kinds.contains(tag)) continue;
-        if (opts.name) |wanted| {
-            const matched = switch (entry.body) {
-                .post => |post| std.mem.eql(u8, post.name, wanted),
-                else => false,
-            };
-            if (!matched) continue;
-        }
-        if (filter) |wanted| {
-            const matched = switch (entry.body) {
-                .assistant => |reply| blk: {
-                    for (reply.calls) |call| if (std.mem.eql(u8, call.name, wanted)) break :blk true;
-                    break :blk false;
-                },
-                .tool_result => |result| blk: {
-                    const name = call_names.get(result.call_id) orelse break :blk false;
-                    break :blk std.mem.eql(u8, name, wanted);
-                },
-                .user, .summary, .post => false,
-            };
-            if (!matched) continue;
-        }
-        try kept.append(arena, .{ .branch_index = branch_index, .entry = entry });
-    }
-    return kept.items;
-}
-
-pub fn sliceHistory(
-    branch: []const Journal.Snapshot,
-    kept: []const KeptHistoryEntry,
-    from: ?HistoryBound,
-    to: ?HistoryBound,
-) []const KeptHistoryEntry {
-    if (kept.len == 0) return &.{};
-    const start = resolveHistoryStart(branch, kept, from) orelse return &.{};
-    const end = resolveHistoryEnd(branch, kept, to) orelse return &.{};
-    if (start > end or start >= kept.len) return &.{};
-    return kept[start .. end + 1];
-}
-
-fn resolveHistoryStart(
-    branch: []const Journal.Snapshot,
-    kept: []const KeptHistoryEntry,
-    bound: ?HistoryBound,
-) ?usize {
-    const some = bound orelse return 0;
-    switch (some) {
-        .position => |pos| {
-            if (pos > 0) {
-                const idx: usize = @intCast(pos - 1);
-                return if (idx < kept.len) idx else null;
-            }
-            if (pos == 0) return 0;
-            const resolved = @as(i64, @intCast(kept.len)) + pos;
-            return if (resolved <= 0) 0 else @intCast(resolved);
-        },
-        .id => |raw| {
-            const target = std.fmt.parseInt(u32, raw, 10) catch return null;
-            const branch_start = findHistoryBranchIndex(branch, target) orelse return null;
-            for (kept, 0..) |item, index| if (item.branch_index >= branch_start) return index;
-            return null;
-        },
-    }
-}
-
-fn resolveHistoryEnd(
-    branch: []const Journal.Snapshot,
-    kept: []const KeptHistoryEntry,
-    bound: ?HistoryBound,
-) ?usize {
-    const some = bound orelse return kept.len - 1;
-    switch (some) {
-        .position => |pos| {
-            if (pos > 0) return @min(@as(usize, @intCast(pos - 1)), kept.len - 1);
-            if (pos == 0) return null;
-            const resolved = @as(i64, @intCast(kept.len)) + pos;
-            return if (resolved < 0) null else @intCast(resolved);
-        },
-        .id => |raw| {
-            const target = std.fmt.parseInt(u32, raw, 10) catch return null;
-            const branch_end = findHistoryBranchIndex(branch, target) orelse return null;
-            var index = kept.len;
-            while (index > 0) {
-                index -= 1;
-                if (kept[index].branch_index <= branch_end) return index;
-            }
-            return null;
-        },
-    }
-}
-
-fn findHistoryBranchIndex(branch: []const Journal.Snapshot, id: u32) ?usize {
-    for (branch, 0..) |entry, index| if (entry.id == id) return index;
-    return null;
 }
 
 pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snapshot) void {

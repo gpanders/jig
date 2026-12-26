@@ -4414,34 +4414,18 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
     else
         null;
 
-    const plan = library.historyQueryFromOptions(opts, at_id);
     const outcome: ?Host.CoreHooks.HistoryError = blk: {
         var scratch: std.heap.ArenaAllocator = .init(host.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
-        const page = (read_history(host.core.ctx, arena, agent, plan.query) catch |err| {
+        const query = library.historyQuery(arena, opts, at_id) catch |err| break :blk err;
+        const page = (read_history(host.core.ctx, arena, agent, query) catch |err| {
             break :blk err;
         }) orelse {
             c.lua_pushnil(state);
             return 1;
         };
-        if (plan.pre_sliced) {
-            lua.createArray(state, page.entries.len);
-            for (page.entries, 1..) |entry, index| {
-                library.pushHistoryEntry(state, arena, entry);
-                c.lua_rawseti(state, -2, @intCast(index));
-            }
-            c.lua_pushinteger(state, @intCast(page.total));
-        } else {
-            const kept = library.filterHistory(arena, page.entries, opts) catch |err| break :blk err;
-            const shown = library.sliceHistory(page.entries, kept, opts.from, opts.to);
-            lua.createArray(state, shown.len);
-            for (shown, 1..) |item, index| {
-                library.pushHistoryEntry(state, arena, item.entry);
-                c.lua_rawseti(state, -2, @intCast(index));
-            }
-            c.lua_pushinteger(state, @intCast(kept.len));
-        }
+        library.pushHistoryPage(state, arena, page);
         break :blk null;
     };
     if (outcome) |err| switch (err) {
