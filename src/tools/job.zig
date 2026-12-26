@@ -3783,7 +3783,9 @@ test "snapshotCall preserves empty allowlist and permits dynamically added tools
         .ctx = &dyn,
         .list = Dummy.list,
         .settle = struct {
-            fn f(_: *anyopaque, _: *Latch, _: Io.Duration) void {}
+            fn f(_: *anyopaque, _: *Latch, _: Io.Duration) Registry.Settled {
+                return .ready;
+            }
         }.f,
     };
 

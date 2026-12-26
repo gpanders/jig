@@ -5824,7 +5824,9 @@ test "jig.catalog.refresh updates offered tools and jig.tools within the same sc
             return items;
         }
 
-        fn settle(_: *anyopaque, _: *Latch, _: std.Io.Duration) void {}
+        fn settle(_: *anyopaque, _: *Latch, _: std.Io.Duration) Registry.Settled {
+            return .ready;
+        }
 
         fn refresh(
             ctx_raw: *anyopaque,

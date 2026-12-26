@@ -30,11 +30,15 @@ pub const Dynamic = struct {
         detail: []const u8 = "",
     };
 
+    /// `pending` while a source still connects, otherwise `ready`.
+    pub const Settled = enum { ready, pending };
+
     lookup: ?*const fn (*anyopaque, []const u8, Match) ?*const Tool = null,
     ctx: *anyopaque,
     list: *const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const *const Tool,
     /// Waits for pending dynamic tools until ready, `timeout` expires, or `abort` is set.
-    settle: *const fn (ctx: *anyopaque, abort: *Latch, timeout: std.Io.Duration) void,
+    /// Returns the state after the wait.
+    settle: *const fn (ctx: *anyopaque, abort: *Latch, timeout: std.Io.Duration) Settled,
     /// Refreshes one named source, or all sources when `name` is null.
     refresh: ?*const fn (
         ctx: *anyopaque,
@@ -328,9 +332,13 @@ pub const Registry = struct {
         return set;
     }
 
-    pub fn settle(self: *const Registry, abort: *Latch, timeout: std.Io.Duration) void {
-        const more = self.dynamic orelse return;
-        more.settle(more.ctx, abort, timeout);
+    pub const Settled = Dynamic.Settled;
+
+    /// Waits as `Dynamic.settle` does. Returns `ready` at once without dynamic
+    /// tools.
+    pub fn settle(self: *const Registry, abort: *Latch, timeout: std.Io.Duration) Settled {
+        const more = self.dynamic orelse return .ready;
+        return more.settle(more.ctx, abort, timeout);
     }
 
     /// Executes tool `name` after its `tool_call` hooks, for a caller other
@@ -1301,7 +1309,9 @@ test "renderCall renders contentMediaType string arguments as MIME parts and res
             const self: *Self = @ptrCast(@alignCast(ptr));
             return arena.dupe(*const Tool, &.{&self.tool});
         }
-        fn settle(_: *anyopaque, _: *Latch, _: std.Io.Duration) void {}
+        fn settle(_: *anyopaque, _: *Latch, _: std.Io.Duration) Registry.Settled {
+            return .ready;
+        }
     };
     var dyn: DynMock = .{};
     var dyn_registry = registry;
@@ -1705,9 +1715,10 @@ const Coming = struct {
         return self.tools;
     }
 
-    fn settle(ctx: *anyopaque, _: *Latch, _: std.Io.Duration) void {
+    fn settle(ctx: *anyopaque, _: *Latch, _: std.Io.Duration) Registry.Settled {
         const self: *Coming = @ptrCast(@alignCast(ctx));
         self.settled = true;
+        return .ready;
     }
 };
 
@@ -1740,7 +1751,7 @@ test "dynamic tools append after static tools without shadowing existing names" 
     );
     try testing.expect(registry.find("read") != &clash);
     var abort: Latch = .{};
-    registry.settle(&abort, .fromSeconds(1));
+    try testing.expectEqual(.ready, registry.settle(&abort, .fromSeconds(1)));
     try testing.expect(coming.settled);
 }
 

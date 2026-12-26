@@ -429,7 +429,7 @@ pub const Servers = struct {
 
     /// Waits until no server is still connecting, `timeout` is over, or
     /// `abort` is set.
-    fn settle(ctx: *anyopaque, abort: *Latch, timeout: Io.Duration) void {
+    fn settle(ctx: *anyopaque, abort: *Latch, timeout: Io.Duration) registry.Dynamic.Settled {
         const self: *Servers = @ptrCast(@alignCast(ctx));
         var wake: Io.Event = .unset;
         var on_abort: Latch.Listener = .{ .event = &wake };
@@ -438,20 +438,21 @@ pub const Servers = struct {
         defer abort.unlisten(self.io, &on_abort);
         self.settled.listen(self.io, &on_settled);
         defer self.settled.unlisten(self.io, &on_settled);
-        if (!self.anyConnecting()) return;
+        if (!self.anyConnecting()) return .ready;
         const limit: Io.Timeout = .{ .duration = .{ .raw = timeout, .clock = .awake } };
         const deadline = limit.toDeadline(self.io);
         while (!wake.isSet()) {
             wake.waitTimeout(self.io, deadline) catch |err| switch (err) {
-                error.Canceled => return,
+                error.Canceled => return .pending,
                 // A spurious wakeup also reports a timeout.
                 error.Timeout => if (deadline.toDurationFromNow(self.io)) |left| {
                     if (left.raw.nanoseconds <= 0) {
-                        return;
+                        return .pending;
                     }
                 },
             };
         }
+        return if (self.anyConnecting()) .pending else .ready;
     }
 
     fn anyConnecting(self: *Servers) bool {
@@ -5225,7 +5226,7 @@ const Notices = struct {
 
 fn settled(servers: *Servers) void {
     var abort: Latch = .{};
-    servers.dynamic().settle(servers, &abort, .fromSeconds(30));
+    _ = servers.dynamic().settle(servers, &abort, .fromSeconds(30));
 }
 
 test "MCP handshake discovers prefixed tools and executes tool calls" {
@@ -6079,8 +6080,15 @@ test "settle waits until no server is connecting" {
     var task = try testing.io.concurrent(finishConnecting, .{servers});
     defer task.cancel(testing.io);
     var abort: Latch = .{};
-    servers.dynamic().settle(servers, &abort, .fromSeconds(60));
+    try testing.expectEqual(.ready, servers.dynamic().settle(servers, &abort, .fromSeconds(60)));
     try testing.expect(!servers.anyConnecting());
+}
+
+test "settle reports a server that still connects when the timeout ends" {
+    const servers = try unstarted(testing.io, &.{"slow"});
+    defer servers.deinit();
+    var abort: Latch = .{};
+    try testing.expectEqual(.pending, servers.dynamic().settle(servers, &abort, .zero));
 }
 
 fn interrupt(io: Io, abort: *Latch) void {
@@ -6093,7 +6101,7 @@ test "an interrupt ends settle while a server connects" {
     var abort: Latch = .{};
     var task = try testing.io.concurrent(interrupt, .{ testing.io, &abort });
     defer task.cancel(testing.io);
-    servers.dynamic().settle(servers, &abort, .fromSeconds(60));
+    try testing.expectEqual(.pending, servers.dynamic().settle(servers, &abort, .fromSeconds(60)));
     try testing.expect(servers.anyConnecting());
 }
 
@@ -8066,7 +8074,7 @@ test "MCP refresh updates tools live, deduplicates unchanged catalogs, and recla
     defer servers.deinit();
     servers.start(notices.notify());
     var abort: Latch = .{};
-    servers.dynamic().settle(servers, &abort, .fromSeconds(10));
+    _ = servers.dynamic().settle(servers, &abort, .fromSeconds(10));
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -8134,7 +8142,7 @@ test "MCP refresh reconnects a failed server and exposes its tools" {
     defer servers.deinit();
     servers.start(notices.notify());
     var abort: Latch = .{};
-    servers.dynamic().settle(servers, &abort, .fromSeconds(10));
+    _ = servers.dynamic().settle(servers, &abort, .fromSeconds(10));
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -8178,7 +8186,7 @@ test "MCP HTTP SSE notifications/tools/list_changed refreshes tools in backgroun
     defer servers.deinit();
     servers.start(notices.notify());
     var abort: Latch = .{};
-    servers.dynamic().settle(servers, &abort, .fromSeconds(10));
+    _ = servers.dynamic().settle(servers, &abort, .fromSeconds(10));
 
     {
         const guard = server.lock.lock(io);

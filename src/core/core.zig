@@ -178,6 +178,8 @@ pub const Core = struct {
     loop_task: ?std.Io.Future(void) = null,
     loop_running: std.atomic.Value(bool) = .init(false),
     stopping: Latch = .{},
+    /// Whether requests no longer wait for servers that still connect.
+    tools_wait_over: std.atomic.Value(bool) = .init(false),
     pub const PlacesState = struct {
         /// Current place used for the root directory.
         current_first: *Place = undefined,
@@ -4536,6 +4538,9 @@ pub const Core = struct {
         }
     };
 
+    /// How long resumed jobs wait for the servers that provide their tools.
+    const resumed_tools_wait: std.Io.Duration = .fromSeconds(30);
+
     /// Starts each job in `resuming`, off the loop, and frees it. A job whose
     /// tool is missing starts once the MCP servers have connected.
     pub fn resumeJobsWorker(self: *Core, resuming: *Resuming) void {
@@ -4544,14 +4549,14 @@ pub const Core = struct {
             if (self.stopping.isSet()) break;
             if (call.tool != null) self.resumeJob(call, call.tool);
         }
-        const limit: std.Io.Timeout = .{ .duration = .{ .raw = Session.tools_wait, .clock = .awake } };
+        const limit: std.Io.Timeout = .{ .duration = .{ .raw = resumed_tools_wait, .clock = .awake } };
         const deadline = limit.toDeadline(self.io);
         for (resuming.calls.items) |call| {
             if (self.stopping.isSet()) break;
             if (call.tool != null) continue;
             const registry = call.registry() orelse self.currentRegistry();
             const left = if (deadline.toDurationFromNow(self.io)) |remaining| remaining.raw.nanoseconds else 0;
-            registry.settle(&self.stopping, .fromNanoseconds(@max(left, 0)));
+            _ = registry.settle(&self.stopping, .fromNanoseconds(@max(left, 0)));
             if (self.stopping.isSet()) break;
             self.resumeJob(call, registry.find(call.job.tool));
         }
@@ -8799,7 +8804,9 @@ test "jig.catalog.refresh exposes new dynamic tools in turn, background job, and
             return out;
         }
 
-        fn settle(_: *anyopaque, _: *Latch, _: std.Io.Duration) void {}
+        fn settle(_: *anyopaque, _: *Latch, _: std.Io.Duration) Registry.Settled {
+            return .ready;
+        }
 
         fn refresh(
             ctx_raw: *anyopaque,
@@ -11547,10 +11554,11 @@ test "a restart resumes a job in a continue step with its id once its tool is av
             return if (self.ready.load(.acquire)) arena.dupe(*const tools.Tool, &.{self.tool}) else &.{};
         }
 
-        fn settle(ctx: *anyopaque, _: *Latch, _: std.Io.Duration) void {
+        fn settle(ctx: *anyopaque, _: *Latch, _: std.Io.Duration) Registry.Settled {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            std.Io.sleep(self.io, .fromMilliseconds(50), .awake) catch return;
+            std.Io.sleep(self.io, .fromMilliseconds(50), .awake) catch return .pending;
             self.ready.store(true, .release);
+            return .ready;
         }
     };
 
@@ -11646,6 +11654,84 @@ test "a restart resumes a job in a continue step with its id once its tool is av
         } else false;
         try testing.expect(delivered);
     }
+}
+
+test "a session waits up to 5 seconds once for connecting tool servers and shows the wait" {
+    const Slow = struct {
+        const Self = @This();
+        io: std.Io,
+        ready: std.atomic.Value(bool) = .init(false),
+        waited_ms: std.atomic.Value(i64) = .init(0),
+
+        const tool: tools.Tool = .{
+            .name = "docs__search",
+            .description = "Searches",
+            .parameters_json = "{}",
+            .execute = execute,
+        };
+
+        fn execute(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+            return tools.plainResult(arena, "", false);
+        }
+
+        fn list(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const *const tools.Tool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return if (self.ready.load(.acquire)) arena.dupe(*const tools.Tool, &.{&tool}) else &.{};
+        }
+
+        fn settle(ctx: *anyopaque, _: *Latch, timeout: std.Io.Duration) Registry.Settled {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.ready.load(.acquire)) return .ready;
+            std.Io.sleep(self.io, timeout, .awake) catch return .pending;
+            _ = self.waited_ms.fetchAdd(timeout.toMilliseconds(), .acq_rel);
+            return .pending;
+        }
+    };
+
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var slow: Slow = .{ .io = io };
+        var registry: Registry = .empty;
+        registry.dynamic = .{ .ctx = &slow, .list = Slow.list, .settle = Slow.settle };
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"one"} },
+            .{ .text = &.{"two"} },
+            .{ .text = &.{"three"} },
+        }, options);
+        defer harness.deinit();
+        harness.log.skip = null;
+
+        try harness.run("first");
+        try testing.expectEqual(5000, slow.waited_ms.load(.acquire));
+        try testing.expectEqual(1, activityCount(&harness, "Connecting to MCP servers"));
+        try harness.run("second");
+        try testing.expectEqual(5000, slow.waited_ms.load(.acquire));
+        slow.ready.store(true, .release);
+        try harness.run("third");
+        try testing.expectEqual(1, activityCount(&harness, "Connecting to MCP servers"));
+
+        for ([_]bool{ false, false, true }, 0..) |offered, index| {
+            const request = harness.script.answered(index) orelse return error.TestUnexpectedResult;
+            var found = false;
+            for (request.tools) |name| found = found or std.mem.eql(u8, name, "docs__search");
+            try testing.expectEqual(offered, found);
+        }
+    }
+}
+
+fn activityCount(harness: *Harness, text: []const u8) usize {
+    var count: usize = 0;
+    for (harness.log.events.items) |event| {
+        if (event != .agent_updated) continue;
+        const activity = event.agent_updated.state.activity orelse continue;
+        if (std.mem.eql(u8, activity.text, text)) count += 1;
+    }
+    return count;
 }
 
 test "forced restart stops a continuing job and records no continuing jobs in the journal" {
@@ -15985,7 +16071,9 @@ test "mcp_refresh core action exposes dynamic server choices and refreshes async
             return &.{};
         }
 
-        fn settle(_: *anyopaque, _: *Latch, _: std.Io.Duration) void {}
+        fn settle(_: *anyopaque, _: *Latch, _: std.Io.Duration) Registry.Settled {
+            return .ready;
+        }
 
         fn sources(
             _: *anyopaque,

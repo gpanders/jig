@@ -629,9 +629,10 @@ jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 ---@field description? string Short summary of what this server provides. Overrides the server's own `instructions`.
 ---@field icon? string Opaque UI icon name inherited by every tool registered from this server.
 
----MCP servers by name. Jig connects in the background on startup. The first
----prompt waits up to 30 seconds for pending connections. Servers waiting on
----interactive OAuth login do not block prompts.
+---MCP servers by name. Jig connects in the background on startup. A request
+---waits up to 5 seconds for pending connections. Later requests include the
+---tools of slower servers once they connect. Servers waiting on interactive
+---OAuth login do not block prompts.
 ---@type table<string, jig.McpServer>
 jig.mcp = {}
 

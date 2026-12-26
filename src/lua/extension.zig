@@ -9926,7 +9926,9 @@ test "jig.tools returns a fresh schema copy on each access" {
             const target: *tools.Tool = @ptrCast(@alignCast(ptr));
             return arena.dupe(*const tools.Tool, &.{target});
         }
-        fn settle(_: *anyopaque, _: *Latch, _: Io.Duration) void {}
+        fn settle(_: *anyopaque, _: *Latch, _: Io.Duration) registry.Registry.Settled {
+            return .ready;
+        }
     };
     t.made = t.builder.registry();
     t.made.dynamic = .{ .ctx = &remote, .list = Provider.list, .settle = Provider.settle };
@@ -13673,7 +13675,9 @@ test "ctx.tools hides namespaces without usable tools while keeping extends and 
             const target: *tools.Tool = @ptrCast(@alignCast(ptr));
             return arena.dupe(*const tools.Tool, &.{target});
         }
-        fn settle(_: *anyopaque, _: *Latch, _: Io.Duration) void {}
+        fn settle(_: *anyopaque, _: *Latch, _: Io.Duration) registry.Registry.Settled {
+            return .ready;
+        }
     };
     t.made = t.builder.registry();
     t.made.dynamic = .{ .ctx = &remote, .list = Provider.list, .settle = Provider.settle };

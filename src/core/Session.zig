@@ -43,7 +43,7 @@ const Session = @This();
 const ClientSink = protocol.Sink(protocol.Message, .blocking);
 
 /// How long a request waits for the tools of servers that still connect.
-pub const tools_wait: std.Io.Duration = .fromSeconds(30);
+const tools_wait: std.Io.Duration = .fromSeconds(5);
 
 /// Self-contained prompt snapshot from the root session's last real request,
 /// reused for byte-identical idle cache-warming pings.
@@ -1261,7 +1261,6 @@ fn endStream(ctx: *RunContext) void {
 /// `add_events` and `end` itself.
 pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
     const ctx = &self.run_context.?;
-    const core = self.core;
     switch (command) {
         .check_model => return .{ .model = self.checkModel() },
         .record_selection => {
@@ -1274,10 +1273,7 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
         },
         .record_summary => self.keepSummary(ctx),
         .wait_tools => {
-            // Wait for still-connecting MCP servers to list their tools.
-            const span = trace.begin("agent.wait_tools");
-            defer span.end();
-            core.currentRegistry().settle(&self.abort, tools_wait);
+            self.waitTools();
             return .tools_ready;
         },
         .prepare => {
@@ -1377,6 +1373,21 @@ fn recordCwd(self: *Session) void {
     const journal = self.recorder() orelse return;
     self.setJournaledCwd(cwd);
     self.keep(journal.changeDir(cwd));
+}
+
+/// Waits for the tools of servers that still connect. After one wait times
+/// out, later requests of the core do not wait.
+fn waitTools(self: *Session) void {
+    const span = trace.begin("agent.wait_tools");
+    defer span.end();
+    const core = self.core;
+    if (core.tools_wait_over.load(.acquire)) return;
+    const registry = core.currentRegistry();
+    if (registry.settle(&self.abort, .zero) == .ready or self.abort.isSet()) return;
+    core.setActivity(self.id, "Connecting to MCP servers");
+    defer core.setActivity(self.id, "");
+    const settled = registry.settle(&self.abort, tools_wait);
+    if (settled == .pending and !self.abort.isSet()) core.tools_wait_over.store(true, .release);
 }
 
 fn prepare(self: *Session, ctx: *RunContext) !void {

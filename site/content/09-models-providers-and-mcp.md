@@ -28,7 +28,7 @@ Compaction runs in three cases: before a request when the conversation is too cl
 
 ## MCP servers
 
-An MCP server provides tools over HTTP or standard input and output. jig connects to all configured servers in parallel when the core starts. A run waits until the first connections have settled, so the model receives the same tool list in every request.
+An MCP server provides tools over HTTP or standard input and output. jig connects to all configured servers in parallel when the core starts. A request waits up to 5 seconds for these connections. A new tool list invalidates the provider's prompt cache, so a short wait costs less than adding the tools one request later. The limit prevents a server that does not respond from blocking the agent. After one wait reaches the limit, later requests do not wait. They include the tools of a slower server once it connects.
 
 MCP has two generations of its protocol. Older servers keep a session, which begins with a handshake. Since version 2026-07-28, there is no session, and each request carries everything the server needs. jig asks each server which versions it supports and uses the newer protocol when it can.
 
