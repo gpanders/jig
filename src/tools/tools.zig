@@ -37,6 +37,10 @@ pub const max_output_bytes = 50 * 1024;
 pub const max_spill_bytes = 64 * 1024 * 1024;
 /// The most bytes of JSON state a continue step may keep.
 pub const max_continue_state_bytes = 256 * 1024;
+/// Maximum continue steps in a single foreground call.
+pub const max_foreground_steps: u32 = 1024;
+/// Maximum continue steps in a single background job run.
+pub const max_background_steps: u32 = 100_000;
 
 /// `bytes` as a short size, such as `12 KB`.
 pub fn sizeText(arena: Allocator, bytes: u64) Allocator.Error![]const u8 {
@@ -971,11 +975,24 @@ pub const Tool = struct {
         var kept_output: ?[]u8 = null;
         defer if (kept_output) |out| backing.free(out);
 
+        const max_steps: u32 = if (owner != null) max_background_steps else max_foreground_steps;
+        var steps: u32 = 0;
+
         while (pending.next) |state| {
             if (ctx.call.abort.isSet()) return fail(arena, "interrupted", .{});
+            if (steps >= max_steps) {
+                if (owner) |job_handle| job_handle.discardCheckpoint();
+                return fail(arena, "tool exceeded maximum continue steps", .{});
+            }
+            steps += 1;
             const accepted = self.accept(owner, backing, pending, state) catch |err| {
                 if (owner) |job_handle| job_handle.discardCheckpoint();
                 return switch (err) {
+                    error.ArgumentsTooLarge => fail(
+                        arena,
+                        "tool arguments exceed {d} bytes",
+                        .{Jobs.max_restart_args_bytes},
+                    ),
                     error.StateTooLarge => fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes}),
                     error.InvalidState => fail(arena, "invalid continue state", .{}),
                     error.MissingStep => fail(arena, "{s} has no continue step", .{self.name}),
@@ -2897,6 +2914,30 @@ test "the step loop forwards ctx.call.nested across steps" {
     try testing.expectEqualStrings("n0", rec.ids[0]);
     try testing.expectEqualStrings("n1", rec.ids[1]);
     try testing.expectEqualStrings("n2", rec.ids[2]);
+}
+
+test "Tool.drive fails cleanly when a foreground tool exceeds max_foreground_steps" {
+    const Runaway = struct {
+        fn step(_: *const Tool, _: Context, arena: Allocator, _: []const u8, _: ?[]const u8) Result {
+            return continueWith(arena, 1);
+        }
+    };
+    const tool: Tool = .{
+        .name = "runaway",
+        .description = "",
+        .parameters_json = "{}",
+        .step = Runaway.step,
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var abort: Latch = .{};
+    const ctx: Context = .{
+        .env = .{ .io = testing.io, .environ = .empty, .gpa = testing.allocator },
+        .call = .{ .abort = &abort },
+    };
+    const result = tool.run(ctx, arena_state.allocator(), "{}");
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("tool exceeded maximum continue steps", result.text);
 }
 
 test "Result.journalDetails preserves non-empty details_json and omits empty objects" {

@@ -566,11 +566,12 @@ pub const Jobs = struct {
             if (old_output.len > 0) jobs.gpa.free(old_output);
         }
 
-        pub const SetNextError = Allocator.Error || error{StateTooLarge};
+        pub const SetNextError = Allocator.Error || error{ StateTooLarge, ArgumentsTooLarge };
 
         /// Records the state and saved output of the call's current continue
         /// step. A restart resumes the job from it.
         pub fn setNext(self: Handle, state: []const u8, output: []const u8) SetNextError!void {
+            if (self.job.args_json.len > max_restart_args_bytes) return error.ArgumentsTooLarge;
             if (state.len > tools.max_continue_state_bytes) return error.StateTooLarge;
             if (output.len > tools.CallOutput.max_saved_bytes) return error.StateTooLarge;
             const jobs = self.job.jobs;
@@ -921,7 +922,6 @@ pub const Jobs = struct {
         labels: CallLabels,
     ) Error!u32 {
         const agent_id = ctx.env.metadata.agent_id orelse "";
-        if (tool.hasSteps() and args_json.len > max_restart_args_bytes) return error.ArgumentsTooLarge;
         const state = try self.gpa.create(CallState);
         errdefer self.gpa.destroy(state);
         state.* = .{
@@ -1054,9 +1054,6 @@ pub const Jobs = struct {
         started: Io.Timestamp,
     ) Error!tools.Result {
         if (!self.hasCapacity()) return error.TooManyJobs;
-        if (tool.hasSteps() and state.call.args_json.len > max_restart_args_bytes) {
-            return error.ArgumentsTooLarge;
-        }
         state.pauseForeground();
         errdefer state.resumeForeground();
         const seen_copy, const total = blk: {
