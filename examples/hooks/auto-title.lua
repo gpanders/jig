@@ -60,7 +60,7 @@ jig.on("run_start", function(ctx)
     if not reply then return end
 
     local title = clean(reply.text)
-    if title ~= "" then task_ctx.set("title", title) end
+    if title ~= "" and task_ctx.title == "" then task_ctx.set("title", title) end
   end)
 end)
 

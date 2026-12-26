@@ -3843,7 +3843,7 @@ const ctx_meta = "jig.ctx";
 var ctx_agent_key: u8 = 0;
 
 /// `ctx.fs`, `ctx.exec`, `ctx.emit`, `ctx.vars`, `ctx.async`, `ctx.actions`, and
-/// `ctx.calls`, made on first use.
+/// `ctx.calls`, made on first use, and `ctx.title`, read on each use.
 fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     if (c.lua_type(state, 2) != c.LUA_TSTRING) return 0;
@@ -3856,6 +3856,17 @@ fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
         c.lua_pushvalue(state, 2);
         c.lua_pushvalue(state, -2);
         c.lua_rawset(state, 1);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "title")) {
+        if (c.lua_rawgetp(state, 1, &ctx_agent_key) != c.LUA_TSTRING) return 0;
+        const host = Host.of(state);
+        const agent = lua.string(state, -1) orelse return 0;
+        const title = if (host.core.title) |get_title|
+            get_title(host.core.ctx, host.jobArena(), agent)
+        else
+            "";
+        lua.pushString(state, title);
         return 1;
     }
     if (std.mem.eql(u8, key, "emit")) {
@@ -3945,11 +3956,6 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     lua.pushString(state, agent_id);
     c.lua_rawsetp(state, -2, &ctx_agent_key);
     const arena = @constCast(host).jobArena();
-    const title = if (host.core.title) |get_title|
-        get_title(host.core.ctx, arena, agent_id)
-    else
-        "";
-    setString(state, "title", title);
     if (run.agent) |agent| {
         pushAgent(state, arena, agent, run);
         c.lua_setfield(state, -2, "agent");
@@ -12237,7 +12243,7 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
         );
         t.dir.metadata = .{ .agent_id = "call-1", .model = "cloud/big" };
         try testing.expectEqualStrings(
-            "cloud/big|",
+            "cloud/big|Ship titles",
             t.call("pick", "{\"model\":\"small\",\"title\":\"Ship titles\"}").text,
         );
         try testing.expectEqualStrings("call-1", chooser.agent.items);
@@ -12246,7 +12252,7 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
         try testing.expectEqualStrings("call-1", chooser.title_agent.items);
         try testing.expectEqualStrings("Ship titles", chooser.title.items);
 
-        try testing.expectEqualStrings("Ship titles", t.call("clear_title", "{}").text);
+        try testing.expectEqualStrings("", t.call("clear_title", "{}").text);
         try testing.expectEqualStrings("", chooser.title.items);
 
         t.dir.metadata = .{ .agent_id = "ended", .model = "cloud/big" };
@@ -18679,7 +18685,7 @@ test "examples/hooks/changed-files.lua notes files that changed since the model 
     }
 }
 
-test "examples/hooks/auto-title.lua titles on first prompt, trims output, respects existing title, and ignores errors" {
+test "examples/hooks/auto-title.lua titles the first prompt and keeps a title set before or during it" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -18692,7 +18698,11 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
                 prompts: []const []const u8,
                 expected_title: []const u8,
                 expected_title_requests: usize,
+                rename: ?[]const u8,
             ) !void {
+                var gate: Io.Event = .unset;
+                var gated_step = title_step;
+                if (rename != null) gated_step.gate = &gate;
                 var t: TestHost = undefined;
                 try t.init(fn_io, .{});
                 defer t.deinit();
@@ -18708,7 +18718,7 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
                     .{ .text = &.{"done 2"} },
                 });
                 defer script.deinit();
-                var titles: provider_testing.Scripted = .init(fn_io, &.{title_step});
+                var titles: provider_testing.Scripted = .init(fn_io, &.{gated_step});
                 defer titles.deinit();
                 var log: protocol_testing.EventLog(protocol.Message) = .{
                     .io = fn_io,
@@ -18758,6 +18768,10 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
                     }));
                     try log.waitForRunEnds(idx + 1);
                 }
+                if (rename) |title| {
+                    try core.setTitle(sid, title);
+                    gate.set(fn_io);
+                }
                 while (!t.host.backgroundIdle()) try fn_io.sleep(.fromMilliseconds(1), .awake);
                 const actual = (try core.titleOf(sid, testing.allocator)).?;
                 defer testing.allocator.free(actual);
@@ -18774,8 +18788,9 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
             &.{ "Fix session title persistence", "Follow up question" },
             "Fix session title persis",
             1,
+            null,
         );
-        try runCase(io, "User chosen title", .{}, &.{"Do something"}, "User chosen title", 0);
+        try runCase(io, "User chosen title", .{}, &.{"Do something"}, "User chosen title", 0, null);
         try runCase(
             io,
             "",
@@ -18783,6 +18798,16 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
             &.{"Hello"},
             "",
             1,
+            null,
+        );
+        try runCase(
+            io,
+            "",
+            .{ .text = &.{"Generated title"} },
+            &.{"Hello"},
+            "Renamed",
+            1,
+            "Renamed",
         );
     }
 }

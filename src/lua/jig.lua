@@ -43,11 +43,11 @@ jig = {}
 ---@field fs table The `jig.fs` functions with relative paths resolved from `cwd`.
 ---@field exec fun(argv: string[], options?: jig.ExecOptions): jig.ExecResult?, string? `jig.exec` running in `cwd` by default and resolving relative `options.cwd` from `cwd`.
 ---@field session? string The agent's session ID, or nil without an agent or with `--no-session`.
----@field title? string The agent's current title, or `""` when unset. Nil when the context has no agent.
+---@field title? string The agent's current title, or `""` when unset. Each read returns the title at that time. Nil when the context has no agent.
 ---@field model? string The agent's model as `provider/name`, or nil without an agent or when no model is usable.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level for `model`, or nil if the model does not support thinking.
 ---@field agent? jig.AgentView The callback's agent, or nil in callbacks without an agent. Changes to the table have no effect.
----@field set (fun(key: "title", value: string?)) | (fun(key: "activity", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"activity"`, `"model"`, or `"thinking"` for this context's agent. Raises an error when the context has no agent. Does not change fields already read from `ctx`.
+---@field set (fun(key: "title", value: string?)) | (fun(key: "activity", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"activity"`, `"model"`, or `"thinking"` for this context's agent. Raises an error when the context has no agent. `ctx.title` returns the new title at once. `ctx.model` and `ctx.thinking` do not change in the current callback.
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
 ---@field post fun(options: jig.PostOptions): boolean?, string? Posts a session entry to one or more agents. Raises on invalid options; returns `true` on delivery or `nil` and an error string when delivery is refused.
 ---@field usage fun(options?: jig.UsageOptions): jig.Usage? Returns token, cost, and context usage for this agent (including descendants by default; pass `{ include_children = false }` to exclude them), or nil outside an agent.
