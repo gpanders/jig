@@ -7,7 +7,8 @@ const paths = @import("../base/paths.zig");
 const RetireQueue = @import("../base/ref_counted.zig").RetireQueue;
 const compaction = @import("../core/compaction.zig");
 const Connection = @import("../core/connection.zig").Connection;
-const Core = @import("../core/core.zig").Core;
+const core_module = @import("../core/core.zig");
+const Core = core_module.Core;
 const Place = @import("../core/Place.zig");
 const extension = @import("../lua/extension.zig");
 const http_client = @import("../net/http.zig");
@@ -3562,3 +3563,57 @@ test "a place has the problems, skills, agents and default model of its director
 }
 
 const testing = std.testing;
+
+test "a wrapped MCP event remains in the outer job across coordinated restart" {
+    const DeliveryGate = struct {
+        const Self = @This();
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn execute(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            self.entered.set(ctx.env.io);
+            self.release.waitTimeout(ctx.env.io, timeout) catch return tools.fail(arena, "gate timeout", .{});
+            return tools.plainResult(arena, "ok", false);
+        }
+    };
+    const io = testing.io;
+    var events: mcp.TestEvents = undefined;
+    try events.init(io);
+    defer events.deinit();
+    var gate: DeliveryGate = .{};
+    var host: extension.TestHost = undefined;
+    try host.init(io, .{});
+    defer host.deinit();
+    try host.builder.register(try events.watch());
+    try host.builder.register(.{
+        .name = "barrier",
+        .parameters_json = "{}",
+        .description = "Waits for release.",
+        .ctx = &gate,
+        .execute = DeliveryGate.execute,
+    });
+    try host.loadClean(
+        \\jig.tool { name = "wrapped", step = function(ctx, args, state)
+        \\  if state == nil then return nil, nil, {phase = "waiting"} end
+        \\  local r, e, next = ctx.tools.watch.step({q = args.q}, state.inner)
+        \\  if e then return nil, e end
+        \\  if next then
+        \\    ctx.tools.barrier.execute({})
+        \\    return nil, nil, {phase = "ready", inner = next}
+        \\  end
+        \\  assert(state.phase == "ready" and r.data.q == args.q)
+        \\  return "delivered " .. r.eventId
+        \\end }
+    );
+    const registry = host.builder.registry();
+    try core_module.checkWrappedRestart(
+        host.dir.arena(),
+        io,
+        &registry,
+        &gate.entered,
+        &gate.release,
+    );
+    try testing.expectEqual(1, events.fake.streams.load(.acquire));
+}

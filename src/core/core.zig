@@ -34297,3 +34297,80 @@ test "restart prepares a script job before replacement and keeps the loop respon
         }
     }
 }
+
+pub fn checkWrappedRestart(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    registry: *const Registry,
+    entered: *std.Io.Event,
+    accept: *std.Io.Event,
+) !void {
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const sid = "20261211T190003-01234567";
+    var bytes: []u8 = undefined;
+    var token: ?u64 = null;
+    {
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, sid, tmp.path());
+        var release: std.Io.Event = .unset;
+        var restart: FailingRestart = .{ .io = io, .release = &release };
+        var options = testOptions(&.{});
+        options.session_id = sid;
+        options.session_dir = tmp.dir;
+        options.journal = journal;
+        options.registry = registry;
+        options.restart = restart.hook();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("c1", "wrapped", "{\"q\":\"cats\",\"background\":true}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        defer release.set(io);
+        defer accept.set(io);
+        try harness.run("go");
+        try entered.waitTimeout(io, timeout);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .status = .{} }));
+        try testing.expect(!restart.called.isSet());
+        try testing.expectEqual(1, harness.core.jobs.runningUnresumable());
+        accept.set(io);
+        try restart.called.waitTimeout(io, timeout);
+        try testing.expectEqual(0, harness.log.count(.job_ended));
+        token = restart.id;
+        bytes = try journal.snapshot(testing.allocator);
+    }
+    defer testing.allocator.free(bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = sid ++ ".jsonl", .data = bytes });
+    const journal = try testing.allocator.create(Journal);
+    var loaded = try journal.open(testing.allocator, io, tmp.dir, sid, null);
+    defer loaded.deinit(testing.allocator);
+    var options = testOptions(&.{});
+    options.session_id = sid;
+    options.session_dir = tmp.dir;
+    options.journal = journal;
+    options.registry = registry;
+    options.history = loaded.history;
+    loaded.history = .empty;
+    options.posts = loaded.posts;
+    options.restart_jobs = loaded.jobsForRestart(token);
+    options.restart_id = token;
+    try testing.expectEqual(1, options.restart_jobs.len);
+    try testing.expectEqualStrings("wrapped", options.restart_jobs[0].tool);
+    try testing.expect(std.mem.find(u8, options.restart_jobs[0].state, "\"ready\"") != null);
+    var resumed: Harness = undefined;
+    try resumed.initWithReplay(testing.allocator, io, &.{.{ .text = &.{"done"} }}, options);
+    defer resumed.deinit();
+    try resumed.log.waitFor(.job_ended, 1);
+    var abort: Latch = .{};
+    const result = try resumed.core.jobs.wait(arena, sid, 1, 5000, &abort, null) orelse return error.MissingJob;
+    try testing.expect(result.report.status == .completed);
+    try testing.expect(std.mem.find(u8, result.report.text, "delivered 1") != null);
+}

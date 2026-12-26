@@ -2356,8 +2356,7 @@ const Connection = struct {
             .collapse = self.collapse,
             .icon = self.icon,
             .callback = true,
-            .execute = EventWait.execute,
-            .@"continue" = EventWait.step,
+            .step = EventWait.step,
         };
     }
 
@@ -3731,6 +3730,7 @@ const Subscription = struct {
             self.wake.reset();
             if (abort.isSet()) return error.Aborted;
             if (try self.take(arena)) |item| return item;
+            if (self.task == null) return error.Restarting;
             if (restart) |latch| if (latch.isSet()) {
                 self.joinProducer();
                 if (abort.isSet()) return error.Aborted;
@@ -4216,45 +4216,46 @@ const EventSource = struct {
     }
 };
 
-/// A call of an event tool. The call waits in a continue step, so that a job
-/// can resume it from its saved position.
 const EventWait = struct {
     tool: *const Tool,
     call: tools.Call,
     gpa: Allocator,
-    arguments: std.json.Value,
+    position: ?Subscription.Position = null,
+    failed: bool = false,
 
     const State = struct {
-        arguments: std.json.Value,
-        /// Null before the subscription is live.
         position: ?Subscription.Position = null,
-        /// The result of a call that has ended.
         result: ?std.json.Value = null,
     };
 
-    fn execute(_: *const Tool, _: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
-        const raw = if (args_json.len == 0) "{}" else args_json;
-        const arguments = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch
-            return tools.fail(arena, "the arguments are not JSON", .{});
-        if (arguments != .object) return tools.fail(arena, "the arguments are not a JSON object", .{});
-        return tools.continueWith(arena, State{ .arguments = arguments });
-    }
-
-    fn step(tool: *const Tool, ctx: tools.Context, arena: Allocator, state_json: []const u8) tools.Result {
-        const state = std.json.parseFromSliceLeaky(State, arena, state_json, .{}) catch
-            return tools.fail(arena, "the saved state is not valid", .{});
+    fn step(
+        tool: *const Tool,
+        ctx: tools.Context,
+        arena: Allocator,
+        args_json: []const u8,
+        saved: ?[]const u8,
+    ) tools.Result {
+        const state: State = if (saved) |json|
+            std.json.parseFromSliceLeaky(State, arena, json, .{ .ignore_unknown_fields = true }) catch
+                return tools.fail(arena, "the saved state is not valid", .{})
+        else
+            .{};
         if (state.result) |result| {
             const text = std.json.Stringify.valueAlloc(arena, result, .{}) catch
                 return tools.fail(arena, "out of memory", .{});
             return found(arena, text, .value);
         }
-        // lint-ignore: J011 -- each event tool is created with its remote
-        const remote: *const Remote = @ptrCast(@alignCast(tool.ctx.?));
+        const raw = if (args_json.len == 0) "{}" else args_json;
+        const arguments = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch
+            return tools.fail(arena, "the arguments are not JSON", .{});
+        if (arguments != .object) return tools.fail(arena, "the arguments are not a JSON object", .{});
+        const remote: *const Remote = @ptrCast(@alignCast(tool.ctx orelse
+            return tools.fail(arena, "missing event source", .{})));
         const connection = remote.connection;
         var source: EventSource = .{
             .connection = connection,
             .name = remote.name,
-            .arguments = state.arguments,
+            .arguments = arguments,
         };
         const mode = source.mode() orelse return tools.fail(
             arena,
@@ -4265,25 +4266,32 @@ const EventWait = struct {
             .tool = tool,
             .call = ctx.call,
             .gpa = connection.owner.gpa,
-            .arguments = state.arguments,
         };
+        defer self.clearPosition();
+        const cooperation = if (ctx.call.callback == null) ctx.call.cooperation else null;
+        const pending = if (cooperation) |token| token.registerWait() else null;
+        if (pending) |signal| if (signal.isSet()) return tools.continueWith(arena, .{ .position = state.position });
         var subscription: Subscription = undefined;
         subscription.start(self.gpa, connection.owner.io, source.source(), mode, .{
             .from = state.position,
-            .moved = .{ .ctx = &self, .send = savePosition },
+            .moved = .{ .ctx = &self, .send = keepPosition },
             .report = .{ .ctx = &self, .send = showProgress },
         }) catch |err| return tools.fail(arena, "cannot follow the event {s}: {t}", .{ remote.name, err });
-        const result = self.wait(arena, &subscription);
-        subscription.stop();
-        if (!result.is_error) self.saveResult(arena, result.details_json);
-        return result;
+        defer subscription.stop();
+        return self.wait(arena, &subscription, pending, state.position);
     }
 
-    fn wait(self: *EventWait, arena: Allocator, subscription: *Subscription) tools.Result {
+    fn wait(
+        self: *EventWait,
+        arena: Allocator,
+        subscription: *Subscription,
+        preparation: ?*const Latch,
+        previous: ?Subscription.Position,
+    ) tools.Result {
         const restart = self.call.restart;
         if (restart) |point| point.enterSafeWait();
         defer if (restart) |point| point.leaveSafeWait();
-        const pending = if (restart) |point| point.pending else null;
+        const pending = preparation orelse if (restart) |point| point.pending else null;
         var item_arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer item_arena.deinit();
         while (true) {
@@ -4292,6 +4300,10 @@ const EventWait = struct {
                 error.Aborted, error.Canceled => return tools.plainResult(arena, "aborted by user", true),
                 error.OutOfMemory => return tools.fail(arena, "out of memory", .{}),
                 error.Restarting => {
+                    if (preparation != null) {
+                        if (self.failed) return tools.fail(arena, "out of memory", .{});
+                        return tools.continueWith(arena, .{ .position = self.position orelse previous });
+                    }
                     if (restart) |point| point.markYielded(subscription.io, self.tool.name);
                     return tools.fail(arena, "stopped waiting because jig restarts", .{});
                 },
@@ -4306,7 +4318,12 @@ const EventWait = struct {
                 .event => |text| text,
                 .ended => |why| return found(arena, why, .failure),
             };
-            const callback = self.call.callback orelse return found(arena, text, .value);
+            const callback = self.call.callback orelse {
+                const saved = arena.print("{{\"result\":{s}}}", .{text}) catch
+                    return tools.fail(arena, "out of memory", .{});
+                if (saved.len > tools.max_continue_state_bytes) return found(arena, text, .value);
+                return .{ .text = "", .has_result = false, .next = saved };
+            };
             switch (callback.call(callback.ctx, text)) {
                 .more => {},
                 .done => |json| return found(arena, json, .value),
@@ -4322,26 +4339,21 @@ const EventWait = struct {
         return result;
     }
 
-    /// Lets a core that restarts before the agent has the result return it again.
-    fn saveResult(self: *EventWait, arena: Allocator, json: []const u8) void {
-        const job = self.call.job orelse return;
-        const state = arena.print("{{\"arguments\":{{}},\"result\":{s}}}", .{json}) catch return;
-        job.setNext(state) catch return;
+    fn clearPosition(self: *EventWait) void {
+        if (self.position) |position| if (position.cursor) |cursor| self.gpa.free(cursor);
+        self.position = null;
     }
 
-    /// Runs on the task of the subscription.
-    fn savePosition(ctx: *anyopaque, position: Subscription.Position) void {
+    fn keepPosition(ctx: *anyopaque, position: Subscription.Position) void {
         const self: *EventWait = @ptrCast(@alignCast(ctx));
-        const job = self.call.job orelse return;
-        const json = std.json.Stringify.valueAlloc(self.gpa, .{
-            .arguments = self.arguments,
-            .position = position,
-        }, .{}) catch return;
-        defer self.gpa.free(json);
-        job.setNext(json) catch return;
+        self.clearPosition();
+        self.position = .{ .cursor = if (position.cursor) |cursor| self.gpa.dupe(u8, cursor) catch {
+            self.failed = true;
+            return;
+        } else null };
+        self.failed = false;
     }
 
-    /// Runs on the task of the subscription.
     fn showProgress(ctx: *anyopaque, text: []const u8) void {
         const self: *EventWait = @ptrCast(@alignCast(ctx));
         self.call.setProgress(self.tool.name, text);
@@ -4564,6 +4576,33 @@ fn resultText(arena: Allocator, result: std.json.Value) Allocator.Error![]const 
 
 const testing = std.testing;
 
+pub const TestEvents = struct {
+    fake: FakeServer,
+    servers: *Servers,
+
+    pub fn init(self: *TestEvents, io: Io) !void {
+        try self.fake.start(io);
+        errdefer self.fake.deinit();
+        self.fake.versions = .stateless;
+        self.fake.events = described_event;
+        self.servers = try connected(io, &self.fake, null, .{});
+    }
+
+    pub fn deinit(self: *TestEvents) void {
+        self.servers.deinit();
+        self.fake.deinit();
+        self.* = undefined;
+    }
+
+    pub fn watch(self: *TestEvents) !Tool {
+        const lookup = self.servers.dynamic().lookup orelse return error.MissingLookup;
+        const event = lookup(self.servers, "work__watch_work_done", .exact) orelse return error.MissingEvent;
+        var tool = event.*;
+        tool.name = "watch";
+        return tool;
+    }
+};
+
 /// Local HTTP MCP server handling `initialize`, SSE `tools/list` and
 /// `tools/call` while recording received requests.
 const FakeServer = struct {
@@ -4578,6 +4617,8 @@ const FakeServer = struct {
     url_buffer: [64]u8 = undefined,
     url_len: usize = 0,
     repeat_cursor: bool = false,
+    streams: std.atomic.Value(u32) = .init(0),
+    resumed_streams: std.atomic.Value(u32) = .init(0),
     rotate_session: bool = false,
     live_session: u32 = 1,
     /// Guarded by `lock`. Answer 404 to a request with any other session.
@@ -5064,6 +5105,10 @@ const FakeServer = struct {
         given: Given,
         id: u64,
     ) !void {
+        _ = self.streams.fetchAdd(1, .monotonic);
+        if (std.mem.eql(u8, given.params.cursor orelse "", "safe")) {
+            _ = self.resumed_streams.fetchAdd(1, .monotonic);
+        }
         const first = given.params.cursor == null;
         var buffer: [1024]u8 = undefined;
         var body = try request.respondStreaming(&buffer, .{ .respond_options = .{
@@ -5073,6 +5118,12 @@ const FakeServer = struct {
         try body.writer.writeAll(
             "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\"," ++
                 "\"params\":{\"cursor\":\"0\"}}\n\n",
+        );
+        if (quiet) try body.writer.writeAll(
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/heartbeat\"," ++
+                "\"params\":{\"cursor\":\"safe\"}}\n\n" ++
+                "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/error\"," ++
+                "\"params\":{\"error\":{\"code\":-32603,\"message\":\"busy\"}}}\n\n",
         );
         if (!quiet) try body.writer.print(
             "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/event\",\"params\":{s}}}\n\n",
@@ -5670,6 +5721,22 @@ test "an MCP event tool returns the next event, or that events may be lost since
     try testing.expectEqualStrings(event, found.details_json);
     try testing.expect(!found.is_error);
 
+    const before = fake.streams.load(.acquire);
+    const saved = tool.evaluate(dir.context(), dir.arena(), "{\"q\":\"cats\"}", null);
+    try testing.expect(!saved.has_result);
+    try testing.expect(saved.next != null);
+    try testing.expectEqual(before + 1, fake.streams.load(.acquire));
+    const delivered = tool.evaluate(dir.context(), dir.arena(), "{\"q\":\"cats\"}", saved.next);
+    try testing.expectEqualStrings(event, delivered.details_json);
+    try testing.expectEqual(before + 1, fake.streams.load(.acquire));
+
+    const long = try dir.arena().alloc(u8, tools.max_continue_state_bytes);
+    @memset(long, 'x');
+    const long_args = try dir.arena().print("{{\"q\":\"{s}\"}}", .{long});
+    const long_event = dir.registry.call(dir.context(), dir.arena(), tool.name, long_args);
+    try testing.expect(!long_event.is_error);
+    try testing.expect(std.mem.find(u8, long_event.details_json, long) != null);
+
     const state = "{\"arguments\":{\"q\":\"cats\"},\"position\":{\"cursor\":null}}";
     const lost = tool.resumeFrom(dir.context(), dir.arena(), "{}", state);
     try testing.expectEqualStrings("{\"type\":\"active\",\"truncated\":true}", lost.details_json);
@@ -5714,6 +5781,18 @@ test "an MCP event tool passes each item to the callback until the callback ends
     , recorder.items.written());
 }
 
+test "an MCP event wait can save a newer position after allocation fails" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var wait: EventWait = .{ .tool = undefined, .call = undefined, .gpa = failing.allocator() };
+    defer wait.clearPosition();
+    EventWait.keepPosition(&wait, .{ .cursor = "first" });
+    try testing.expect(wait.failed);
+    failing.fail_index = std.math.maxInt(usize);
+    EventWait.keepPosition(&wait, .{ .cursor = "second" });
+    try testing.expect(!wait.failed);
+    try testing.expectEqualStrings("second", wait.position.?.cursor.?);
+}
+
 test "a job that waits for an MCP event saves its position and ends when stopped" {
     var fake: FakeServer = undefined;
     try fake.start(testing.io);
@@ -5737,14 +5816,31 @@ test "a job that waits for an MCP event saves its position and ends when stopped
         "{\"q\":\"cats\",\"background\":true}",
     );
     try testing.expectEqualStrings("{\"job\":1}", started.details_json);
-    const saved = "{\"arguments\":{\"q\":\"cats\"},\"position\":{\"cursor\":\"0\"}}";
-    const deadline = (Io.Timeout{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }).toDeadline(testing.io);
-    while (true) {
-        const waiting = try jobs.continuing(dir.arena(), "s");
-        if (waiting.len == 1 and std.mem.eql(u8, waiting[0].state, saved)) break;
-        if (deadline.toDurationFromNow(testing.io).?.raw.nanoseconds <= 0) return error.TestTimedOut;
-        try Io.sleep(testing.io, .fromMilliseconds(2), .awake);
+    const io = testing.io;
+    const deadline = (Io.Timeout{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }).toDeadline(io);
+    while (!std.mem.eql(u8, (try jobs.snapshot(dir.arena()))[0].progress, "busy")) {
+        if (deadline.toDurationFromNow(io).?.raw.nanoseconds <= 0) return error.TestTimedOut;
+        try Io.sleep(io, .fromMilliseconds(2), .awake);
     }
+    try testing.expectEqual(1, fake.streams.load(.acquire));
+    try testing.expectEqual(0, (try jobs.continuing(dir.arena(), "s")).len);
+    jobs.prepare();
+    defer jobs.cancelPreparation();
+    while (jobs.runningUnresumable() != 0) {
+        if (deadline.toDurationFromNow(io).?.raw.nanoseconds <= 0) return error.TestTimedOut;
+        try Io.sleep(io, .fromMilliseconds(2), .awake);
+    }
+    const waiting = try jobs.continuing(dir.arena(), "s");
+    try testing.expectEqual(1, waiting.len);
+    try testing.expectEqualStrings("{\"q\":\"cats\"}", waiting[0].args_json);
+    try testing.expectEqualStrings("{\"position\":{\"cursor\":\"safe\"}}", waiting[0].state);
+    jobs.cancelPreparation();
+    while (fake.resumed_streams.load(.acquire) == 0) {
+        if (deadline.toDurationFromNow(io).?.raw.nanoseconds <= 0) return error.TestTimedOut;
+        try Io.sleep(io, .fromMilliseconds(2), .awake);
+    }
+    try testing.expectEqual(2, fake.streams.load(.acquire));
+    _ = jobs.stopById(1);
 }
 
 test "a job that has received an MCP event returns it again after a restart" {
@@ -5803,7 +5899,7 @@ test "a job that has received an MCP event returns it again after a restart" {
     try testing.expectEqualStrings(event, again.details_json);
 }
 
-test "a pending restart ends a foreground wait for an MCP event" {
+test "foreground MCP event waits yield on restart and cancel in callbacks and nested calls" {
     var fake: FakeServer = undefined;
     try fake.start(testing.io);
     defer fake.deinit();
@@ -5813,17 +5909,44 @@ test "a pending restart ends a foreground wait for an MCP event" {
     defer servers.deinit();
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
-    var pending: Latch = .{};
-    var restart: tools.Context.RestartPoint = .{ .pending = &pending };
-    var context = dir.context();
-    context.call.restart = &restart;
-    var setter = try testing.io.concurrent(setAfter, .{ testing.io, &pending, .fromMilliseconds(20) });
-    defer setter.cancel(testing.io);
+    const Signal = struct {
+        const Self = @This();
+        io: Io,
+        latch: Latch = .{},
+
+        fn progress(ctx: *anyopaque, _: []const u8, _: []const u8, _: []const u8, text: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, text, "busy")) self.latch.set(self.io);
+        }
+
+        fn callback(_: *anyopaque, _: []const u8) tools.Callback.Answer {
+            return .more;
+        }
+    };
     const tool = servers.dynamic().lookup.?(servers, "work__watch_work_quiet", .exact).?;
-    const ended = tool.run(context, dir.arena(), "{}");
-    try testing.expect(ended.is_error);
-    try testing.expect(restart.didYield());
-    try testing.expect(!restart.inSafeWait());
+    for (0..3) |index| {
+        var signal: Signal = .{ .io = testing.io };
+        var restart: tools.Context.RestartPoint = .{ .pending = &signal.latch };
+        var context = dir.context();
+        context.call.progress = .{ .ctx = &signal, .set = Signal.progress };
+        switch (index) {
+            0 => context.call.restart = &restart,
+            1 => {
+                context.call.abort = &signal.latch;
+                context.call.callback = .{ .ctx = &signal, .call = Signal.callback };
+            },
+            else => {
+                context.call.abort = &signal.latch;
+                context.call = context.call.nestedCall();
+            },
+        }
+        const ended = tool.run(context, dir.arena(), "{}");
+        try testing.expect(ended.is_error);
+        try testing.expect(ended.next == null);
+        try testing.expectEqual(index == 0, restart.didYield());
+        try testing.expect(!restart.inSafeWait());
+        try testing.expectEqual(index + 1, fake.streams.load(.acquire));
+    }
 }
 
 test "MCP event tools obey the server events list independently of tools and avoid collisions" {
