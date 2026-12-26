@@ -63,14 +63,34 @@
     ),
   );
   const latest = $derived(data.history.at(-1));
-  const programChanges = $derived(largest(programs, programMetric.key, 5));
+
+  const changeCount = 10;
+  const byName = (name: string | null) => (s: { name: string }) => name === null || s.name === name;
+  const each = (name: string | null) => ({ each: name === null });
+  const biggest = (lists: Change<unknown>[][]) =>
+    lists
+      .flat()
+      .sort((a, b) => Math.abs(b.change) - Math.abs(a.change))
+      .slice(0, changeCount);
+
+  let chosenProgram: string | null = $state(null);
+  let chosenPart: string | null = $state(null);
+  let marked: { name: string; commit: string } | null = $state(null);
+  const programChanges = $derived(
+    biggest([
+      largest(programs.filter(byName(chosenProgram)), programMetric.key, changeCount, each(chosenProgram)),
+      largest(sizes.filter(byName(chosenProgram)), "size", changeCount, each(chosenProgram)),
+    ] as Change<unknown>[][]),
+  );
   const partChanges = $derived(
     largest(
-      parts.flatMap((g) => g.series),
+      parts.flatMap((g) => g.series).filter(byName(chosenPart)),
       metric.key,
-      5,
+      changeCount,
+      each(chosenPart),
     ),
   );
+  const markOf = (name: string) => (marked?.name === name ? marked.commit : undefined);
 </script>
 
 <svelte:head>
@@ -104,18 +124,38 @@
     </div>
   {/snippet}
 
-  {#snippet changesTable(changes: Change<unknown>[])}
-    {#if changes.length > 0}
-      <table class="changes">
+  {#snippet changesTable(changes: Change<unknown>[], chosen: string | null, clear: () => void)}
+    <div class="changes-head">
+      {#if chosen}
+        <h3>Largest changes in {chosen}</h3>
+        <button class="link" onclick={clear}>Show all</button>
+      {:else}
+        <h3>Largest change in each benchmark</h3>
+        <span class="hint">Click a chart to see its largest changes.</span>
+      {/if}
+    </div>
+    {#if changes.length === 0}
+      <p class="hint">No changes in this range.</p>
+    {:else}
+      <table class="changes" class:chosen>
         <thead>
-          <tr><th>Largest changes</th><th>Change</th><th>Commit</th><th>Subject</th></tr>
+          <tr>{#if !chosen}<th>Benchmark</th>{/if}<th>Change</th><th>Commit</th><th>Subject</th></tr>
         </thead>
         <tbody>
           {#each changes as c (c.name + c.point.commit)}
-            <tr>
-              <td>{c.name}</td>
+            <tr
+              onpointerenter={() => (marked = { name: c.name, commit: c.point.commit })}
+              onpointerleave={() => (marked = null)}
+            >
+              {#if !chosen}<td>{c.name}</td>{/if}
               <td class:worse={c.change > 0} class:better={c.change < 0}>{percent(c.change)}</td>
-              <td><a href={commitAt(c.point.commit)}><code>{c.point.commit.slice(0, 8)}</code></a></td>
+              <td>
+                <a
+                  href={commitAt(c.point.commit)}
+                  onfocus={() => (marked = { name: c.name, commit: c.point.commit })}
+                  onblur={() => (marked = null)}><code>{c.point.commit.slice(0, 8)}</code></a
+                >
+              </td>
               <td class="subject">{c.point.subject}</td>
             </tr>
           {/each}
@@ -188,13 +228,25 @@
               threshold={programMetric.threshold}
               {period}
               {onzoom}
+              selected={chosenProgram === s.name}
+              marked={markOf(s.name)}
+              onselect={() => (chosenProgram = chosenProgram === s.name ? null : s.name)}
             />
           {/each}
           {#each sizes as s (s.name)}
-            <BenchChart series={s} metric="size" format={bytes} {period} {onzoom} />
+            <BenchChart
+              series={s}
+              metric="size"
+              format={bytes}
+              {period}
+              {onzoom}
+              selected={chosenProgram === s.name}
+              marked={markOf(s.name)}
+              onselect={() => (chosenProgram = chosenProgram === s.name ? null : s.name)}
+            />
           {/each}
         </div>
-        {@render changesTable(programChanges)}
+        {@render changesTable(programChanges, chosenProgram, () => (chosenProgram = null))}
       </section>
     {/if}
 
@@ -230,12 +282,21 @@
         </div>
         <div class="grid">
           {#each group.series as s (s.name)}
-            <BenchChart series={s} metric={metric.key} format={metric.format} {period} {onzoom} />
+            <BenchChart
+              series={s}
+              metric={metric.key}
+              format={metric.format}
+              {period}
+              {onzoom}
+              selected={chosenPart === s.name}
+              marked={markOf(s.name)}
+              onselect={() => (chosenPart = chosenPart === s.name ? null : s.name)}
+            />
           {/each}
         </div>
       {/each}
 
-      {@render changesTable(partChanges)}
+      {@render changesTable(partChanges, chosenPart, () => (chosenPart = null))}
 
       <details class="prose">
         <summary>Latest results as a table</summary>
@@ -403,9 +464,40 @@
     gap: 1rem;
   }
 
+  .changes-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.25rem 0.75rem;
+    margin-top: 1.5rem;
+  }
+
+  .changes-head h3 {
+    margin: 0;
+    font-size: 1rem;
+  }
+
+  .hint {
+    color: var(--muted);
+    font-size: 0.85rem;
+  }
+
+  .link {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font-size: 0.85rem;
+    cursor: pointer;
+  }
+
+  .changes tbody tr:hover td {
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+
   .changes {
     width: 100%;
-    margin-top: 1.25rem;
+    margin-top: 0.5rem;
     table-layout: fixed;
   }
 
@@ -418,8 +510,13 @@
   }
 
   .changes th:nth-child(2),
-  .changes th:nth-child(3) {
+  .changes th:nth-child(3),
+  .changes.chosen th:first-child {
     width: 7rem;
+  }
+
+  .changes.chosen th:nth-child(3) {
+    width: auto;
   }
 
   .changes td {

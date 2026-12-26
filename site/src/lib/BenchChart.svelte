@@ -11,7 +11,10 @@
     format,
     threshold = 0.01,
     period,
+    selected = false,
+    marked,
     onzoom,
+    onselect,
   }: {
     series: Series<T>;
     metric: NumericKey<Point<T>>;
@@ -20,8 +23,14 @@
     threshold?: number;
     /** The span of the points, such as "7 days", shown after the total change. */
     period: string;
+    /** Whether the chart is outlined as the chosen chart. */
+    selected?: boolean;
+    /** The commit to mark when the pointer is not on the chart. */
+    marked?: string;
     /** Receives the first and last points of a range selected by dragging across the chart. */
     onzoom?: (from: Point<T>, to: Point<T>) => void;
+    /** Called when the chart is clicked without dragging, or when Enter is pressed on it. */
+    onselect?: () => void;
   } = $props();
 
   const width = 320;
@@ -59,7 +68,9 @@
   const jumps = $derived(values.map((_, i) => i).filter((i) => Math.abs(change(i)) >= threshold));
 
   let active: number | null = $state(null);
-  const shown = $derived(active !== null && active < values.length ? active : values.length - 1);
+  const markedIndex = $derived(marked === undefined ? -1 : series.points.findIndex((p) => p.commit === marked));
+  const pointed = $derived(active !== null && active < values.length ? active : markedIndex >= 0 ? markedIndex : null);
+  const shown = $derived(pointed ?? values.length - 1);
   const point: Point<T> = $derived(series.points[shown]);
 
   const first = $derived(values[0]);
@@ -85,7 +96,7 @@
   }
 
   function startDrag(event: PointerEvent) {
-    if (!onzoom || event.button !== 0 || values.length < 2) return;
+    if (event.button !== 0) return;
     const index = nearest(event);
     drag = { start: index, end: index };
     (event.currentTarget as SVGSVGElement).setPointerCapture(event.pointerId);
@@ -96,12 +107,20 @@
     const from = Math.min(drag.start, drag.end);
     const to = Math.max(drag.start, drag.end);
     drag = null;
-    if (to <= from) return;
+    if (to <= from || !onzoom) {
+      onselect?.();
+      return;
+    }
     active = null;
-    onzoom?.(series.points[from], series.points[to]);
+    onzoom(series.points[from], series.points[to]);
   }
 
   function step(event: KeyboardEvent) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      onselect?.();
+      return;
+    }
     const delta = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
     if (delta === 0) return;
     event.preventDefault();
@@ -109,7 +128,7 @@
   }
 </script>
 
-<figure class="chart">
+<figure class="chart" class:selected>
   <figcaption>
     <span class="name">{series.name}</span>
     <span class="value">{format(last)}</span>
@@ -146,7 +165,7 @@
     {#if values.length === 1}
       <circle class="only" cx={x(0)} cy={y(values[0])} r="4" />
     {/if}
-    {#if active !== null}
+    {#if pointed !== null}
       <line class="cross" x1={x(shown)} x2={x(shown)} y1={pad.top} y2={height - pad.bottom} />
       <circle class="focus" cx={x(shown)} cy={y(values[shown])} r="4.5" />
     {/if}
@@ -167,6 +186,11 @@
 </figure>
 
 <style>
+  .chart.selected {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+
   .chart {
     margin: 0;
     padding: 0.75rem 0.9rem 0.6rem;

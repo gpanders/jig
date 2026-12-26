@@ -117,16 +117,26 @@ export type Change<T> = { name: string; change: number; point: Point<T> };
 
 /**
  * Returns the `count` largest steps between consecutive points of `all` in `metric`, largest first by size. Steps
- * from zero and steps of no change are left out.
+ * from zero and steps of no change are left out. With `each`, only the largest step of each series is kept.
  */
-export function largest<T>(all: Series<T>[], metric: keyof Point<T>, count: number): Change<T>[] {
+export function largest<T>(
+  all: Series<T>[],
+  metric: keyof Point<T>,
+  count: number,
+  options: { each?: boolean } = {},
+): Change<T>[] {
   const changes: Change<T>[] = [];
   for (const { name, points } of all) {
+    const start = changes.length;
     for (let i = 1; i < points.length; i++) {
       const before = Number(points[i - 1][metric]);
       const after = Number(points[i][metric]);
       if (!before || before === after || Number.isNaN(after)) continue;
       changes.push({ name, change: (after - before) / before, point: points[i] });
+    }
+    if (options.each && changes.length > start) {
+      const own = changes.splice(start);
+      changes.push(own.reduce((a, b) => (Math.abs(b.change) > Math.abs(a.change) ? b : a)));
     }
   }
   return changes.sort((a, b) => Math.abs(b.change) - Math.abs(a.change)).slice(0, count);

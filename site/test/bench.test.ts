@@ -93,3 +93,21 @@ test("the largest changes skip steps from zero and steps of no change", () => {
   const history = [0, 10, 10].map((n, i) => record(`c${i}`, `2026-12-0${i + 1}T00:00:00Z`, n));
   assert.deepEqual(largest(series(history, (r) => r.benchmarks), "instructions", 5), []);
 });
+
+test("the largest changes can be limited to one for each benchmark", () => {
+  const history = [100, 150, 100, 90].map((n, i) => ({
+    ...record(`c${i}`, `2026-12-0${i + 1}T00:00:00Z`, n),
+    benchmarks: [
+      { name: "wire.encode", family: "wire", instructions: n, allocations: 1, frees: 1, bytes: 8, peak: 8 },
+      { name: "wire.decode", family: "wire", instructions: 100 + i, allocations: 1, frees: 1, bytes: 8, peak: 8 },
+    ],
+  }));
+  const changes = largest(series(history, (r) => r.benchmarks), "instructions", 5, { each: true });
+  assert.deepEqual(
+    changes.map((c) => [c.name, c.point.commit]),
+    [
+      ["wire.encode", "c1"],
+      ["wire.decode", "c1"],
+    ],
+  );
+});
