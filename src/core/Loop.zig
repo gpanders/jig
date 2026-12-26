@@ -441,6 +441,8 @@ const Clients = struct {
     ) Allocator.Error!u32 {
         const owned_name = try gpa.dupe(u8, name);
         errdefer gpa.free(owned_name);
+        const owned_accept = try deep.dupe(gpa, accept);
+        errdefer deep.deinit(gpa, owned_accept);
         const owned_actions = try deep.dupe(gpa, ui_actions);
         errdefer deep.deinit(gpa, owned_actions);
         const owned_options = try gpa.dupe(u8, raw_options);
@@ -461,7 +463,7 @@ const Clients = struct {
             .peer = peer,
             .seq = seq,
             .name = owned_name,
-            .accept = accept,
+            .accept = owned_accept,
             .actions = owned_actions,
             .raw_options = owned_options,
             .option_maps = owned_maps,
@@ -3871,27 +3873,22 @@ fn syncAttachedUis(self: *Loop) void {
     const entries = gpa.alloc(Core.AttachedUi, uis.len) catch return;
     var made: usize = 0;
     for (uis) |ui| {
-        const name = gpa.dupe(u8, ui.name) catch {
+        entries[made] = deep.dupe(gpa, Core.AttachedUi{
+            .serial = ui.peer.serial,
+            .name = ui.name,
+            .actions = ui.actions,
+            .accept = ui.accept,
+        }) catch {
             freeAttachedSlice(gpa, entries[0..made], entries);
             return;
         };
-        const acts = deep.dupe(gpa, ui.actions) catch {
-            gpa.free(name);
-            freeAttachedSlice(gpa, entries[0..made], entries);
-            return;
-        };
-        entries[made] = .{ .serial = ui.peer.serial, .name = name, .actions = acts };
         made += 1;
     }
     self.core.setAttachedUis(entries);
 }
 
 fn freeAttachedSlice(gpa: Allocator, built: []const Core.AttachedUi, full: []Core.AttachedUi) void {
-    for (built) |entry| {
-        gpa.free(entry.name);
-        for (entry.actions) |act| gpa.free(act);
-        gpa.free(entry.actions);
-    }
+    for (built) |entry| deep.deinit(gpa, entry);
     gpa.free(full);
 }
 
@@ -4368,6 +4365,7 @@ fn refreshAttachedUis(self: *Loop) void {
             ui.peer.serial,
             ui.name,
             ui.raw_options,
+            ui.accept,
             ui.option_maps,
         ) catch continue;
         if (self.workers.start(core.io, Core.runUiReload, .{ core, task })) |_| {} else |_| {
@@ -5113,29 +5111,27 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
         (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
         return self.fail(reply, code);
     }
-    var req = request;
-    const accept = req.accept;
     const seq = self.clients.queueAttach(
         gpa,
         id,
         reply.to,
-        req.name,
-        accept,
-        req.actions,
-        req.options.text,
-        req.option_maps,
+        request.name,
+        request.accept,
+        request.actions,
+        request.options.text,
+        request.option_maps,
     ) catch {
-        (Request{ .id = id, .method = .{ .attach = req } }).deinit(gpa);
+        (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
         return self.fail(reply, .busy);
     };
-    req.accept = &.{};
-    if (req.options.text.len > 0 or req.actions.len > 0) {
+    if (request.options.text.len > 0 or request.actions.len > 0) {
         const hooks: Core.Attach = .{
             .seq = seq,
-            .name = req.name,
-            .options = req.options.text,
-            .actions = req.actions,
-            .option_maps = req.option_maps,
+            .name = request.name,
+            .options = request.options.text,
+            .actions = request.actions,
+            .accept = request.accept,
+            .option_maps = request.option_maps,
         };
         if (self.workers.start(core.io, Core.attachWorker, .{ core, hooks })) {
             return;
@@ -5144,13 +5140,13 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
             error.ConcurrencyUnavailable => {},
         }
     }
-    defer (Request{ .id = id, .method = .{ .attach = req } }).deinit(gpa);
+    defer (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
     self.finishAttach(.{
         .seq = seq,
         .arena = null,
-        .name = req.name,
-        .options = req.options.text,
-        .actions = req.actions,
+        .name = request.name,
+        .options = request.options.text,
+        .actions = request.actions,
     });
 }
 

@@ -101,6 +101,8 @@ pub const SurfaceViewChange = struct {
 pub const Ui = struct {
     name: []const u8,
     options_json: []const u8,
+    /// Accepted MIME types, in order of preference.
+    accept: []const []const u8 = &.{},
 };
 
 /// Converts content from one MIME type into another.

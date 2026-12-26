@@ -382,7 +382,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `before_run_end` | Empty | Return a prompt to continue the run. |
 | `run_end` | Empty | None. |
 | `agent_quiescent` | `reason`, `limit` | None. |
-| `ui_attach` | `name`, `options` | Change `options`. |
+| `ui_attach` | `name`, `accept`, `options` | Change `options`. |
 | `change_directory` | `old`, `new` | None. |
 | `surface_view` | `id`, `views` | None. |
 
@@ -540,7 +540,7 @@ end)
 
 ### `ui_attach`
 
-Runs when a UI attaches with options. `event.name` holds the UI's name. Change `event.options` in place. See [UI options](ui.md#options).
+Runs when a UI attaches with options. `event.name` holds the UI's name. `event.accept` lists its accepted MIME types in order of preference. An entry can be a pattern such as `"image/*"`. Each entry of `jig.ui.list()` has the same `accept` field. Change `event.options` in place. See [UI options](ui.md#options).
 
 ### `change_directory`
 

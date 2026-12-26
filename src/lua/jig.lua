@@ -289,6 +289,7 @@ jig.tool.namespaces = {}
 
 ---@class jig.event.UiAttach Attaching UI metadata and options.
 ---@field name string UI name.
+---@field accept string[] Accepted MIME types, in order of preference. An entry can be a pattern such as `"image/*"`.
 ---@field options table UI-specific options table. The values are data: a function fails the hook.
 
 ---@class jig.event.ChangeDirectory An agent's move to another working directory.
@@ -857,6 +858,7 @@ function jig.ui.action(name, args, opts) end
 ---@field id integer
 ---@field name string Such as `"tui"` or `"web"`.
 ---@field actions string[] The names of the UI actions that it declares.
+---@field accept string[] Accepted MIME types, in order of preference. An entry can be a pattern such as `"image/*"`.
 
 ---Returns the attached UIs in the order they attached.
 ---@return jig.Ui[]

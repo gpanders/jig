@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 
 const Locked = @import("../base/locked.zig").Locked;
 const logging = @import("../base/log.zig");
+const owned = @import("../base/owned.zig");
 const workaround = @import("../base/workaround.zig");
 const extension = @import("../lua/extension.zig");
 const protocol = @import("../protocol/protocol.zig");
@@ -1898,7 +1899,7 @@ test "built jig consumes the restart ID before init.lua and reloads UI options i
         \\jig.vars.set("phase", "v1")
         \\jig.vars.set("stale", "gone")
         \\jig.on("ui_attach", function(_, ui)
-        \\  ui.options.phase = "v1"
+        \\  ui.options.phase = "v1 " .. table.concat(ui.accept, ",")
         \\end)
     );
     try tc.start(&.{ "serve", "--stdio", "--model", "fake" });
@@ -1908,10 +1909,11 @@ test "built jig consumes the restart ID before init.lua and reloads UI options i
         .version = protocol.version,
         .name = try testing.allocator.dupe(u8, "tui"),
         .options = .{ .text = try testing.allocator.dupe(u8, "{\"phase\":\"default\"}") },
+        .accept = try owned.dupe(testing.allocator, @as([]const []const u8, &.{ "text/html", "image/*" })),
     } } }));
     try subscribeRoot(core, &tc.messages);
     try testing.expectEqualStrings(
-        "{\"phase\":\"v1\"}",
+        "{\"phase\":\"v1 text/html,image/*\"}",
         tc.messages.events.items[0].response.outcome.result.attach.options.text,
     );
 
@@ -1919,7 +1921,8 @@ test "built jig consumes the restart ID before init.lua and reloads UI options i
         \\jig.vars.set("phase", "v2")
         \\jig.every(0.02, function() jig.vars.set("tick", 1) end)
         \\jig.on("ui_attach", function(_, ui)
-        \\  ui.options.phase = "v2"
+        \\  local listed = jig.ui.list()[1].accept
+        \\  ui.options.phase = "v2 " .. table.concat(ui.accept, ",") .. " " .. table.concat(listed, ",")
         \\end)
     );
     try testing.expect(core.send(.{ .id = 9, .method = .{ .restart = .{} } }));
@@ -1938,7 +1941,7 @@ test "built jig consumes the restart ID before init.lua and reloads UI options i
             saw_reloaded = true;
         },
         .ui_options => |opts| {
-            try testing.expectEqualStrings("{\"phase\":\"v2\"}", opts.text);
+            try testing.expectEqualStrings("{\"phase\":\"v2 text/html,image/* text/html,image/*\"}", opts.text);
             saw_options = true;
         },
         .vars => |vars| {

@@ -193,6 +193,8 @@ pub const Core = struct {
         serial: u32,
         name: []const u8,
         actions: []const []const u8 = &.{},
+        /// Accepted MIME types, in order of preference.
+        accept: []const []const u8 = &.{},
 
         pub fn hasAction(self: AttachedUi, name: []const u8) bool {
             for (self.actions) |entry| {
@@ -666,6 +668,7 @@ pub const Core = struct {
         serial: u32,
         name: []const u8,
         options: []const u8,
+        accept: []const []const u8 = &.{},
         option_maps: []const []const u8 = &.{},
 
         pub fn create(
@@ -673,6 +676,7 @@ pub const Core = struct {
             ui_serial: u32,
             name: []const u8,
             options: []const u8,
+            accept: []const []const u8,
             option_maps: []const []const u8,
         ) std.mem.Allocator.Error!*UiReload {
             const self = try gpa.create(UiReload);
@@ -681,6 +685,8 @@ pub const Core = struct {
             errdefer gpa.free(owned_name);
             const owned_options = try gpa.dupe(u8, options);
             errdefer gpa.free(owned_options);
+            const owned_accept = try owned_mem.dupe(gpa, accept);
+            errdefer owned_mem.deinit(gpa, owned_accept);
             const owned_maps = try gpa.alloc([]const u8, option_maps.len);
             var copied: usize = 0;
             errdefer {
@@ -695,6 +701,7 @@ pub const Core = struct {
                 .serial = ui_serial,
                 .name = owned_name,
                 .options = owned_options,
+                .accept = owned_accept,
                 .option_maps = owned_maps,
             };
             return self;
@@ -703,6 +710,7 @@ pub const Core = struct {
         pub fn deinit(self: *UiReload, gpa: std.mem.Allocator) void {
             gpa.free(self.name);
             gpa.free(self.options);
+            owned_mem.deinit(gpa, self.accept);
             for (self.option_maps) |item| gpa.free(item);
             gpa.free(self.option_maps);
             gpa.destroy(self);
@@ -791,12 +799,14 @@ pub const Core = struct {
         name: []const u8,
         options: []const u8,
         actions: []const []const u8,
+        accept: []const []const u8 = &.{},
         option_maps: []const []const u8 = &.{},
 
         pub fn deinit(self: Attach, gpa: std.mem.Allocator) void {
             gpa.free(self.name);
             gpa.free(self.options);
             owned_mem.deinit(gpa, self.actions);
+            owned_mem.deinit(gpa, self.accept);
             for (self.option_maps) |path| gpa.free(path);
             gpa.free(self.option_maps);
         }
@@ -4306,7 +4316,7 @@ pub const Core = struct {
         var notes: Notes = .{ .arena = arena.allocator() };
         const changed = self.currentRegistry().uiAttach(
             notes.arena,
-            .{ .name = name, .options_json = attach.options },
+            .{ .name = name, .options_json = attach.options, .accept = attach.accept },
             notes.notify(),
         );
         const options = changed.options_json;
@@ -4590,7 +4600,7 @@ pub const Core = struct {
         var notes: Notes = .{ .arena = arena_state.allocator() };
         const changed = self.currentRegistry().uiAttach(
             notes.arena,
-            .{ .name = work.name, .options_json = work.options },
+            .{ .name = work.name, .options_json = work.options, .accept = work.accept },
             notes.notify(),
         );
         const unknown = ui_options.unknown(

@@ -6822,16 +6822,12 @@ fn uiList(state_or_null: ?State) callconv(.c) c_int {
         &.{};
     c.lua_createtable(state, @intCast(list.len), 0);
     for (list, 1..) |ui, number| {
-        c.lua_createtable(state, 0, 3);
+        c.lua_createtable(state, 0, 4);
         c.lua_pushinteger(state, ui.serial);
         c.lua_setfield(state, -2, "id");
         setString(state, "name", ui.name);
-        c.lua_createtable(state, @intCast(ui.actions.len), 0);
-        for (ui.actions, 1..) |action, index| {
-            lua.pushString(state, action);
-            c.lua_rawseti(state, -2, @intCast(index));
-        }
-        c.lua_setfield(state, -2, "actions");
+        setStrings(state, "actions", ui.actions);
+        setStrings(state, "accept", ui.accept);
         c.lua_rawseti(state, -2, @intCast(number));
     }
     return 1;
@@ -7375,6 +7371,15 @@ fn handleEmitError(state: State, host: *Host, status: c_int) void {
 
 fn setString(state: State, comptime key: [:0]const u8, text: []const u8) void {
     lua.pushString(state, text);
+    c.lua_setfield(state, -2, key);
+}
+
+fn setStrings(state: State, comptime key: [:0]const u8, list: []const []const u8) void {
+    c.lua_createtable(state, @intCast(list.len), 0);
+    for (list, 1..) |text, index| {
+        lua.pushString(state, text);
+        c.lua_rawseti(state, -2, @intCast(index));
+    }
     c.lua_setfield(state, -2, key);
 }
 
@@ -7998,8 +8003,9 @@ const HookRun = struct {
 
     fn attachStart(self: *HookRun, state: State) u16 {
         const ui = self.ui.?;
-        c.lua_createtable(state, 0, 2);
+        c.lua_createtable(state, 0, 3);
         setString(state, "name", ui.name);
+        setStrings(state, "accept", ui.accept);
         const options = std.json.parseFromSliceLeaky(
             std.json.Value,
             self.arena,
@@ -11202,6 +11208,7 @@ test "ui_attach hooks update default UI options in order and ignore failing hook
             \\jig.on("ui_attach", function(_, ui)
             \\  if ui.name ~= "tui" then return end
             \\  assert(ui.options.cursor.blink == true)
+            \\  assert(#ui.accept == 1 and ui.accept[1] == "text/html")
             \\  ui.options.cursor.blink = false
             \\  ui.options.marks.done = { "+", { role = "added" } }
             \\  ui.options.marks.running = { "a\nb", { spinner = 0.25 } }
@@ -11215,6 +11222,7 @@ test "ui_attach hooks update default UI options in order and ignore failing hook
         const ui = made.uiAttach(arena, .{
             .name = "tui",
             .options_json = "{\"cursor\":{\"style\":\"beam\",\"blink\":true},\"marks\":{\"done\":\"x\"}}",
+            .accept = &.{"text/html"},
         }, notices.sink());
         try testing.expectEqualStrings("tui", ui.name);
         const options = try std.json.parseFromSliceLeaky(std.json.Value, arena, ui.options_json, .{});
@@ -11227,7 +11235,7 @@ test "ui_attach hooks update default UI options in order and ignore failing hook
         try testing.expectEqualStrings("a\nb", running[0].string);
         try testing.expectEqual(0.25, running[1].object.get("spinner").?.float);
         try testing.expectEqual(1, notices.lines.items.len);
-        try testing.expectEqualStrings("the hook init.lua:10 failed in ui_attach: broken", notices.lines.items[0].text);
+        try testing.expectEqualStrings("the hook init.lua:11 failed in ui_attach: broken", notices.lines.items[0].text);
     }
 }
 
@@ -16296,7 +16304,12 @@ const FakeUiCore = struct {
 
     fn list(_: *anyopaque, arena: Allocator) Allocator.Error![]const Core.AttachedUi {
         return arena.dupe(Core.AttachedUi, &.{
-            .{ .serial = 3, .name = "nvim", .actions = &.{ "cursor", "diagnostics" } },
+            .{
+                .serial = 3,
+                .name = "nvim",
+                .actions = &.{ "cursor", "diagnostics" },
+                .accept = &.{ "text/markdown", "text/*" },
+            },
             .{ .serial = 5, .name = "tui" },
         });
     }
@@ -16627,7 +16640,7 @@ test "the execute function of a UI action runs for each result" {
     }
 }
 
-test "jig.ui.list returns the attached UIs and their actions" {
+test "jig.ui.list returns the attached UIs with their actions and accepted MIME types" {
     var fake: FakeUiCore = .{ .io = testing.io };
     defer fake.deinit();
     var t: TestHost = undefined;
@@ -16639,7 +16652,8 @@ test "jig.ui.list returns the attached UIs and their actions" {
         \\assert(#uis == 2)
         \\assert(uis[1].id == 3 and uis[1].name == "nvim")
         \\assert(#uis[1].actions == 2 and uis[1].actions[2] == "diagnostics")
-        \\assert(uis[2].id == 5 and uis[2].name == "tui" and #uis[2].actions == 0)
+        \\assert(#uis[1].accept == 2 and uis[1].accept[2] == "text/*")
+        \\assert(uis[2].id == 5 and uis[2].name == "tui" and #uis[2].actions == 0 and #uis[2].accept == 0)
     );
 }
 
