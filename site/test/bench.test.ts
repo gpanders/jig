@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { groups, merge, series, within, type Record } from "../src/lib/bench.ts";
+import { groups, largest, merge, series, within, type Record } from "../src/lib/bench.ts";
 
 const record = (commit: string, time: string, instructions: number): Record => ({
   commit,
@@ -61,11 +61,6 @@ test("benchmarks are grouped by the latest record's families", () => {
 const days = [1, 2, 10, 20, 21].map((day, i) => record(`c${i}`, `2026-12-${String(day).padStart(2, "0")}T12:00:00Z`, i));
 const commits = (history: Record[]) => history.map((r) => r.commit);
 
-test("a commit range keeps the latest records", () => {
-  assert.deepEqual(commits(within(days, { commits: 2 })), ["c3", "c4"]);
-  assert.deepEqual(commits(within(days, { commits: 9 })), commits(days));
-});
-
 test("a day range keeps the records within that many days of the latest record", () => {
   assert.deepEqual(commits(within(days, { days: 11 })), ["c2", "c3", "c4"]);
   assert.deepEqual(commits(within(days, { days: 1 })), ["c3", "c4"]);
@@ -79,4 +74,22 @@ test("a time range keeps the records from its start to its end", () => {
 test("the full range keeps every record", () => {
   assert.deepEqual(commits(within(days, { all: true })), commits(days));
   assert.deepEqual(within([], { days: 7 }), []);
+});
+
+test("the largest changes are the biggest steps between consecutive commits, largest first", () => {
+  const values = [100, 104, 104, 52, 53];
+  const history = values.map((n, i) => record(`c${i}`, `2026-12-0${i + 1}T00:00:00Z`, n));
+  const changes = largest(series(history, (r) => r.benchmarks), "instructions", 2);
+  assert.deepEqual(
+    changes.map((c) => [c.name, c.point.commit, Math.round(c.change * 1000) / 1000]),
+    [
+      ["wire.encode", "c3", -0.5],
+      ["wire.encode", "c1", 0.04],
+    ],
+  );
+});
+
+test("the largest changes skip steps from zero and steps of no change", () => {
+  const history = [0, 10, 10].map((n, i) => record(`c${i}`, `2026-12-0${i + 1}T00:00:00Z`, n));
+  assert.deepEqual(largest(series(history, (r) => r.benchmarks), "instructions", 5), []);
 });

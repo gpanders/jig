@@ -1,6 +1,7 @@
 <script lang="ts">
   import BenchChart from "#lib/BenchChart.svelte";
-  import { groups, series, within, type Range } from "#lib/bench.ts";
+  import { day, groups, largest, series, within, type Change, type Range } from "#lib/bench.ts";
+  import { commitAt } from "#lib/links.ts";
 
   let { data } = $props();
 
@@ -31,18 +32,21 @@
   ] as const;
 
   const ranges: { label: string; range: Range }[] = [
-    { label: "50 commits", range: { commits: 50 } },
-    { label: "200 commits", range: { commits: 200 } },
+    { label: "7 days", range: { days: 7 } },
     { label: "30 days", range: { days: 30 } },
     { label: "90 days", range: { days: 90 } },
     { label: "All", range: { all: true } },
   ];
 
-  const day = (time: string) => new Date(time).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  const percent = (ratio: number) => `${ratio > 0 ? "+" : "−"}${Math.abs(ratio * 100).toFixed(1)}%`;
 
-  let preset = $state(ranges[0]);
+  let selected = $state(0);
   let zoom: { from: string; to: string } | null = $state(null);
-  const history = $derived(within(data.history, zoom ?? preset.range));
+  const history = $derived(within(data.history, zoom ?? ranges[selected].range));
+  const period = $derived.by(() => {
+    if (zoom) return `${day(zoom.from)} to ${day(zoom.to)}`;
+    return "days" in ranges[selected].range ? ranges[selected].label : "all commits";
+  });
   const onzoom = (from: { time: string }, to: { time: string }) => (zoom = { from: from.time, to: to.time });
 
   let metric: (typeof metrics)[number] = $state(metrics[0]);
@@ -59,6 +63,14 @@
     ),
   );
   const latest = $derived(data.history.at(-1));
+  const programChanges = $derived(largest(programs, programMetric.key, 5));
+  const partChanges = $derived(
+    largest(
+      parts.flatMap((g) => g.series),
+      metric.key,
+      5,
+    ),
+  );
 </script>
 
 <svelte:head>
@@ -75,17 +87,42 @@
     </p>
   </div>
 
-  {#if data.history.length > 0}
-    <div class="metrics range" role="group" aria-label="Range">
-      {#each ranges as r (r.label)}
-        <button aria-pressed={!zoom && preset === r} onclick={() => ((preset = r), (zoom = null))}>{r.label}</button>
-      {/each}
+  {#snippet rangeRow()}
+    <div class="row">
+      <span class="label" id="range-label">Range</span>
+      <div class="segments" role="group" aria-labelledby="range-label">
+        {#each ranges as r, index (r.label)}
+          <button aria-pressed={!zoom && selected === index} onclick={() => ((selected = index), (zoom = null))}>
+            {r.label}
+          </button>
+        {/each}
+      </div>
       {#if zoom}
-        <span class="zoomed">{history.length} commits, {day(zoom.from)} to {day(zoom.to)}</span>
-        <button onclick={() => (zoom = null)}>Reset zoom</button>
+        <span class="zoomed">Zoomed to {history.length} commits, {period}</span>
+        <button class="reset" onclick={() => (zoom = null)}>Reset zoom</button>
       {/if}
     </div>
-  {/if}
+  {/snippet}
+
+  {#snippet changesTable(changes: Change<unknown>[])}
+    {#if changes.length > 0}
+      <table class="changes">
+        <thead>
+          <tr><th>Largest changes</th><th>Change</th><th>Commit</th><th>Subject</th></tr>
+        </thead>
+        <tbody>
+          {#each changes as c (c.name + c.point.commit)}
+            <tr>
+              <td>{c.name}</td>
+              <td class:worse={c.change > 0} class:better={c.change < 0}>{percent(c.change)}</td>
+              <td><a href={commitAt(c.point.commit)}><code>{c.point.commit.slice(0, 8)}</code></a></td>
+              <td class="subject">{c.point.subject}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    {/if}
+  {/snippet}
 
   {#if data.history.length === 0}
     <p>No results yet.</p>
@@ -120,12 +157,18 @@
           {/each}
         </dl>
 
-        <div class="metrics" role="group" aria-label="Program metric">
-          {#each programMetrics as m (m.key)}
-            <button aria-pressed={programMetric.key === m.key} title={m.about} onclick={() => (programMetric = m)}>
-              {m.label}
-            </button>
-          {/each}
+        <div class="controls">
+          <div class="row">
+            <span class="label" id="program-metric-label">Metric</span>
+            <div class="buttons" role="group" aria-labelledby="program-metric-label">
+              {#each programMetrics as m (m.key)}
+                <button aria-pressed={programMetric.key === m.key} title={m.about} onclick={() => (programMetric = m)}>
+                  {m.label}
+                </button>
+              {/each}
+            </div>
+          </div>
+          {@render rangeRow()}
         </div>
         {#if programMetric.noisy}
           <p class="disclaimer">
@@ -143,13 +186,15 @@
               metric={programMetric.key}
               format={programMetric.format}
               threshold={programMetric.threshold}
+              {period}
               {onzoom}
             />
           {/each}
           {#each sizes as s (s.name)}
-            <BenchChart series={s} metric="size" format={bytes} {onzoom} />
+            <BenchChart series={s} metric="size" format={bytes} {period} {onzoom} />
           {/each}
         </div>
+        {@render changesTable(programChanges)}
       </section>
     {/if}
 
@@ -162,10 +207,16 @@
         </p>
       </div>
 
-      <div class="metrics" role="group" aria-label="Metric">
-        {#each metrics as m (m.key)}
-          <button aria-pressed={metric.key === m.key} title={m.about} onclick={() => (metric = m)}>{m.label}</button>
-        {/each}
+      <div class="controls">
+        <div class="row">
+          <span class="label" id="metric-label">Metric</span>
+          <div class="buttons" role="group" aria-labelledby="metric-label">
+            {#each metrics as m (m.key)}
+              <button aria-pressed={metric.key === m.key} title={m.about} onclick={() => (metric = m)}>{m.label}</button>
+            {/each}
+          </div>
+        </div>
+        {@render rangeRow()}
       </div>
 
       {#each parts as group (group.name)}
@@ -179,10 +230,12 @@
         </div>
         <div class="grid">
           {#each group.series as s (s.name)}
-            <BenchChart series={s} metric={metric.key} format={metric.format} {onzoom} />
+            <BenchChart series={s} metric={metric.key} format={metric.format} {period} {onzoom} />
           {/each}
         </div>
       {/each}
+
+      {@render changesTable(partChanges)}
 
       <details class="prose">
         <summary>Latest results as a table</summary>
@@ -264,26 +317,71 @@
     color: var(--muted);
   }
 
-  .metrics {
+  .controls {
     display: flex;
-    flex-wrap: wrap;
-    gap: 0.4rem;
+    flex-direction: column;
+    gap: 0.5rem;
     margin: 1.25rem 0 1rem;
   }
 
-  .metrics button {
-    padding: 0.3rem 0.75rem;
-    border-radius: 999px;
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem 0.6rem;
   }
 
-  .metrics button[aria-pressed="true"] {
-    border-color: var(--accent);
+  .label {
+    width: 3.5rem;
+    font-size: 0.85rem;
+    color: var(--muted);
+  }
+
+  .buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+
+  .segments {
+    display: inline-flex;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+
+  .segments button {
+    padding: 0.3rem 0.85rem;
+    border: 0;
+    border-right: 1px solid var(--line);
+    border-radius: 0;
+    background: none;
+  }
+
+  .segments button:last-child {
+    border-right: 0;
+  }
+
+  .segments button[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--accent) 15%, transparent);
     color: var(--accent);
     font-weight: 600;
   }
 
-  .range {
-    align-items: baseline;
+  .reset {
+    padding: 0.3rem 0.75rem;
+    border-radius: 999px;
+  }
+
+  .buttons button {
+    padding: 0.3rem 0.75rem;
+    border-radius: 999px;
+  }
+
+  .buttons button[aria-pressed="true"] {
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
   }
 
   .zoomed {
@@ -305,12 +403,51 @@
     gap: 1rem;
   }
 
+  .changes {
+    width: 100%;
+    margin-top: 1.25rem;
+    table-layout: fixed;
+  }
+
+  .changes th {
+    text-align: left;
+  }
+
+  .changes th:first-child {
+    width: 28%;
+  }
+
+  .changes th:nth-child(2),
+  .changes th:nth-child(3) {
+    width: 7rem;
+  }
+
+  .changes td {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .changes td.worse::before {
+    content: "▲ ";
+    color: var(--warn);
+  }
+
+  .changes td.better::before {
+    content: "▼ ";
+    color: var(--in);
+  }
+
+  .changes .subject {
+    color: var(--muted);
+  }
+
   details {
     margin-top: 1.5rem;
   }
 
-  td:not(:first-child),
-  th:not(:first-child) {
+  details td:not(:first-child),
+  details th:not(:first-child) {
     text-align: right;
     font-variant-numeric: tabular-nums;
   }

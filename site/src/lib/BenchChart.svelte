@@ -1,5 +1,6 @@
 <script lang="ts" generics="T extends { name: string }">
   import type { Point, Series } from "#lib/bench.ts";
+  import { day } from "#lib/bench.ts";
   import { commitAt } from "#lib/links.ts";
 
   type NumericKey<U> = { [K in keyof U]: U[K] extends number | undefined ? K : never }[keyof U];
@@ -9,6 +10,7 @@
     metric,
     format,
     threshold = 0.01,
+    period,
     onzoom,
   }: {
     series: Series<T>;
@@ -16,6 +18,8 @@
     format: (n: number) => string;
     /** The smallest change from the previous commit that gets a dot. */
     threshold?: number;
+    /** The span of the points, such as "7 days", shown after the total change. */
+    period: string;
     /** Receives the first and last points of a range selected by dragging across the chart. */
     onzoom?: (from: Point<T>, to: Point<T>) => void;
   } = $props();
@@ -45,6 +49,12 @@
     const before = values[index - 1];
     return before === 0 ? (values[index] === 0 ? 0 : 1) : (values[index] - before) / before;
   };
+
+  const ticks = $derived(
+    [0, 1, 2, 3]
+      .map((n) => Math.round((n * (values.length - 1)) / 3))
+      .filter((i, n, all) => n === 0 || day(series.points[i].time) !== day(series.points[all[n - 1]].time)),
+  );
 
   const jumps = $derived(values.map((_, i) => i).filter((i) => Math.abs(change(i)) >= threshold));
 
@@ -104,7 +114,7 @@
     <span class="name">{series.name}</span>
     <span class="value">{format(last)}</span>
     {#if values.length > 1}
-      <span class="total" class:worse={total > 0} class:better={total < 0}>{percent(total)} over {values.length} commits</span>
+      <span class="total" class:worse={total > 0} class:better={total < 0}>{percent(total)} over {period}</span>
     {/if}
   </figcaption>
   <svg
@@ -141,6 +151,11 @@
       <circle class="focus" cx={x(shown)} cy={y(values[shown])} r="4.5" />
     {/if}
   </svg>
+  <div class="ticks">
+    {#each ticks as i (i)}
+      <span style="left: {(x(i) / width) * 100}%">{day(series.points[i].time)}</span>
+    {/each}
+  </div>
   <p class="readout">
     <strong>{format(values[shown])}</strong>
     {#if shown > 0}
@@ -239,6 +254,28 @@
 
   circle.better {
     fill: var(--in);
+  }
+
+  .ticks {
+    position: relative;
+    height: 1.1rem;
+    margin: -0.2rem 0 0.3rem;
+    font-size: 0.75rem;
+    color: var(--muted);
+  }
+
+  .ticks span {
+    position: absolute;
+    transform: translateX(-50%);
+    white-space: nowrap;
+  }
+
+  .ticks span:first-child {
+    transform: none;
+  }
+
+  .ticks span:last-child:not(:first-child) {
+    transform: translateX(-100%);
   }
 
   .readout {

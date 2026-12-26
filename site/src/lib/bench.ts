@@ -86,14 +86,13 @@ export function groups(history: Record[]): Group[] {
 }
 
 /**
- * A part of the history: the latest `commits` records, the records within `days` days of the latest record, the
- * records with commit times from `from` to `to`, or all records.
+ * A part of the history: the records within `days` days of the latest record, the records with commit times from
+ * `from` to `to`, or all records.
  */
-export type Range = { commits: number } | { days: number } | { from: string; to: string } | { all: true };
+export type Range = { days: number } | { from: string; to: string } | { all: true };
 
 /** Returns the records of `history` in `range`, oldest first. */
 export function within(history: Record[], range: Range): Record[] {
-  if ("commits" in range) return history.slice(-range.commits);
   if ("days" in range) {
     const latest = history.at(-1);
     if (!latest) return [];
@@ -106,4 +105,29 @@ export function within(history: Record[], range: Range): Record[] {
     return history.filter((r) => Date.parse(r.time) >= start && Date.parse(r.time) <= end);
   }
   return history;
+}
+
+/** Returns the UTC day of an ISO 8601 time, such as "Dec 25". */
+export function day(time: string): string {
+  return new Date(time).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+}
+
+/** A step in one benchmark's series: `change` is the ratio of the step to the value before it. */
+export type Change<T> = { name: string; change: number; point: Point<T> };
+
+/**
+ * Returns the `count` largest steps between consecutive points of `all` in `metric`, largest first by size. Steps
+ * from zero and steps of no change are left out.
+ */
+export function largest<T>(all: Series<T>[], metric: keyof Point<T>, count: number): Change<T>[] {
+  const changes: Change<T>[] = [];
+  for (const { name, points } of all) {
+    for (let i = 1; i < points.length; i++) {
+      const before = Number(points[i - 1][metric]);
+      const after = Number(points[i][metric]);
+      if (!before || before === after || Number.isNaN(after)) continue;
+      changes.push({ name, change: (after - before) / before, point: points[i] });
+    }
+  }
+  return changes.sort((a, b) => Math.abs(b.change) - Math.abs(a.change)).slice(0, count);
 }
