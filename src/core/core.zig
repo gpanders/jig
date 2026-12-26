@@ -10027,6 +10027,56 @@ test "status shows a session as running while any of its agents runs" {
     }
 }
 
+test "status details keep message counts while an agent is running" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Echo = struct {
+            fn run(_: *const tools.Tool, _: tools.Context, a: std.mem.Allocator, _: []const u8) tools.Result {
+                return tools.plainResult(a, "ok", false);
+            }
+        };
+        var builder: Registry.Builder = try .init(arena);
+        try builder.register(.{
+            .name = "echo",
+            .description = "echo",
+            .parameters_json = "{}",
+            .execute = Echo.run,
+        });
+        const registry = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var probe: EventLog = .{ .io = io };
+        defer probe.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .calls = &.{toolCall("c1", "echo", "{}")}, .finish = .tool_calls },
+            .{ .text = &.{"first"} },
+            .{ .text = &.{"second"}, .hold = true },
+        }, options);
+        defer harness.deinit();
+
+        try harness.run("one");
+        try harness.submit("two");
+        try harness.script.waitForCount(3);
+
+        try harness.sendFrom(probe.deliveries(), .{ .status = .{ .details = true } });
+        try probe.waitFor(.response, 1);
+        const details = probe.events.items[0].response.outcome.result.status.details.?;
+        try testing.expectEqual(@as(u32, 2), details.user_messages);
+        try testing.expectEqual(@as(u32, 2), details.assistant_messages);
+        try testing.expectEqual(@as(u32, 1), details.tool_calls);
+        try testing.expectEqual(@as(u32, 1), details.tool_results);
+
+        harness.script.release();
+        try harness.log.waitForRunEnds(2);
+    }
+}
+
 test "status reports running background jobs while idle" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();

@@ -2529,22 +2529,23 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
     var tool_calls: u32 = 0;
     var tool_results: u32 = 0;
     var compactions: u32 = 0;
-    switch (agent.session.state) {
-        .owned => |session| {
-            const history_guard = session.history_lock.lock(self.core.io);
-            defer history_guard.unlock(self.core.io);
-            for (session.history.items(.message)) |message| switch (message) {
-                .user => user_messages += 1,
-                .assistant => |assistant| {
-                    assistant_messages += 1;
-                    tool_calls += @intCast(assistant.tool_calls.len);
-                },
-                .tool_result => tool_results += 1,
-                .summary => compactions += 1,
-                .post => {},
-            };
-        },
-        .borrowed => {},
+    const session: ?*Session = switch (agent.session.state) {
+        .owned => |s| s,
+        .borrowed => self.core.sessionWith(agent.id),
+    };
+    if (session) |s| {
+        const history_guard = s.history_lock.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
+        for (s.history.items(.message)) |message| switch (message) {
+            .user => user_messages += 1,
+            .assistant => |assistant| {
+                assistant_messages += 1;
+                tool_calls += @intCast(assistant.tool_calls.len);
+            },
+            .tool_result => tool_results += 1,
+            .summary => compactions += 1,
+            .post => {},
+        };
     }
 
     var active_agents: u32 = 0;
