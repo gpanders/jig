@@ -20,8 +20,13 @@ const words = [_][]const u8{
     "first", "returns", "because", "after", "before", "change",  "error", "buffer", "screen", "row",
 };
 
+pub const Options = struct {
+    /// Compacts the session each time this many turns pass.
+    compact_every_turns: ?u32 = null,
+};
+
 /// Writes a session of about `bytes` bytes into `dir`.
-pub fn write(gpa: Allocator, io: std.Io, dir: std.Io.Dir, bytes: usize) !void {
+pub fn write(gpa: Allocator, io: std.Io, dir: std.Io.Dir, bytes: usize, options: Options) !void {
     var journal: Journal = undefined;
     try journal.create(io, dir, id, "/work");
     defer journal.close();
@@ -35,6 +40,9 @@ pub fn write(gpa: Allocator, io: std.Io, dir: std.Io.Dir, bytes: usize) !void {
         const arena = arena_state.allocator();
         const time = start_ms + @as(i64, turn) * 20_000;
 
+        if (options.compact_every_turns) |every| if (turn > 0 and turn % every == 0) {
+            _ = try journal.compaction(try prose(arena, random, 200), 4, 100_000, 2_000, model, null);
+        };
         if (turn % 40 == 0) {
             const text = try prose(arena, random, 20 + random.uintLessThan(usize, 60));
             _ = try journal.user(.{ .text = text }, time);

@@ -22,6 +22,7 @@ const std = @import("std");
 
 const bench_harness = @import("bench/harness.zig");
 const Family = bench_harness.Family;
+const history = @import("bench/history.zig");
 const program = @import("bench/program.zig");
 const record = @import("bench/record.zig");
 const replay = @import("bench/replay.zig");
@@ -45,6 +46,18 @@ const families = [_]Family{
         .description = "Scans a journal file for the records on the active branch. " ++
             "jig does this before it replays a session to a UI.",
         .benchmarks = &.{.{ .name = "journal.index 8 MB", .run = workloads.journalIndex8 }},
+    },
+    .{
+        .name = "history",
+        .description = "Runs a Lua hook that reads one entry of a 32 MB session with `ctx.history`. " ++
+            "The name shows whether the session was compacted and how the hook selects the entry.",
+        .benchmarks = &.{
+            .{ .name = "history.compacted from position", .run = history.compactedTail },
+            .{ .name = "history.compacted from id", .run = history.compactedFromId },
+            .{ .name = "history.compacted tool", .run = history.compactedTool },
+            .{ .name = "history.uncompacted from position", .run = history.uncompactedTail },
+            .{ .name = "history.uncompacted from id", .run = history.uncompactedFromId },
+        },
     },
     .{
         .name = "wire",
@@ -191,7 +204,7 @@ pub fn main(init: std.process.Init) !void {
         const root = try std.Io.Dir.path.join(arena, &.{ target.state, "jig", "sessions" });
         var dir = try session_dirs.openDir(init.io, root, target.cwd);
         defer dir.close(init.io);
-        try session.write(init.gpa, init.io, dir, @as(usize, target.megabytes) << 20);
+        try session.write(init.gpa, init.io, dir, @as(usize, target.megabytes) << 20, .{});
         try out.print("wrote session {s}\n", .{session.id});
         return out.flush();
     }

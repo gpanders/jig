@@ -205,7 +205,7 @@ fn prepareRun(
     if (program.session_mb > 0) {
         var dir = try session_dirs.openDir(io, try Io.Dir.path.join(arena, &.{ state, "jig", "sessions" }), work);
         defer dir.close(io);
-        try session.write(gpa, io, dir, @as(usize, program.session_mb) << 20);
+        try session.write(gpa, io, dir, @as(usize, program.session_mb) << 20, .{});
         try argv.appendSlice(arena, &.{ "--session", session.id });
     }
 

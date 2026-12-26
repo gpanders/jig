@@ -58,7 +58,7 @@ fn run(h: *Harness, bytes: usize, comptime body: fn (*Context) anyerror!void) !R
         // A fixture that cannot be removed is not worth failing a benchmark over.
         cwd.deleteTree(h.io, fixture_dir) catch {};
     }
-    try session.write(h.setup, h.io, dir, bytes);
+    try session.write(h.setup, h.io, dir, bytes, .{});
     const text = try dir.readFileAlloc(h.io, session.id ++ Journal.extension, arena, .unlimited);
     var ctx: Context = .{
         .h = h,
