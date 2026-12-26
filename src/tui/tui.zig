@@ -805,7 +805,7 @@ pub const Tui = struct {
     /// Ends the hover, drag and double click of every split. Drops the last
     /// frame, which can hold splits that no longer show.
     fn clearSplitState(self: *Tui) void {
-        self.screen.last = null;
+        self.screen.dropFrame();
         self.split_press = null;
         for (self.workspace.tabs.items) |*tab| tab.layout.clearMouse();
     }
@@ -1244,7 +1244,7 @@ pub const Tui = struct {
             try feed.transcript.setActionHints(tool, built.items);
         }
         if (feed.transcript.generation == generation) return;
-        self.screen.last = null;
+        self.screen.dropFrame();
         self.dropFrames(feed);
     }
 
@@ -1819,7 +1819,7 @@ pub const Tui = struct {
                         self.clearReportedSurfaceViews();
                     },
                     .tool_call => |call| {
-                        self.screen.last = null;
+                        self.screen.dropFrame();
                         self.dropFrames(feed);
                         const id = call.id.ptr;
                         const was_present = feed.transcript.hasCall(call.id);
@@ -1839,7 +1839,7 @@ pub const Tui = struct {
                         }
                     },
                     .tool_progress => |prog| {
-                        self.screen.last = null;
+                        self.screen.dropFrame();
                         self.dropFrames(feed);
                         const updated_job = self.onToolProgress(prog);
                         feed.transcript.apply(update);
@@ -1857,7 +1857,7 @@ pub const Tui = struct {
                     .display,
                     .compaction,
                     => {
-                        self.screen.last = null;
+                        self.screen.dropFrame();
                         self.dropFrames(feed);
                         const output = !feed.replaying and feed.transcript.isOutput(update);
                         feed.transcript.apply(update);
@@ -2144,9 +2144,9 @@ pub const Tui = struct {
         feed.replay_cursor = null;
         feed.loading_replay_id = null;
         feed.clearPendingOpenCall(self.gpa);
-        self.screen.last = null;
+        self.screen.dropFrame();
         for (self.workspace.panes.items) |pane| if (pane.feed == feed) {
-            pane.view.last = null;
+            pane.view.dropFrame();
             pane.view.memo.reset();
             pane.view.unselect();
             pane.view.unseen_below = false;
@@ -2475,7 +2475,7 @@ pub const Tui = struct {
             self.wheel = null;
         };
         self.clearSplitState();
-        self.screen.last = null;
+        self.screen.dropFrame();
         var drop_err: ?anyerror = null;
         if (result.orphan) |old_feed| {
             defer self.dropFeed(old_feed);
@@ -2516,7 +2516,7 @@ pub const Tui = struct {
             return self.showToast(.err, "The screen has no room for another pane there", .{});
         };
         self.clearSplitState();
-        self.screen.last = null;
+        self.screen.dropFrame();
         try open_pane_tw.check(.focus);
         if (opened.subscribe) |feed| try self.syncFeedRun(feed);
         try self.focusPane(opened.pane);
@@ -2768,6 +2768,7 @@ pub const Tui = struct {
     }
 
     fn dropFeed(self: *Tui, feed: *Feed) void {
+        self.screen.dropFrame();
         for (self.pending.items) |*sent| {
             if (sent.prompt) |*prompt| {
                 if (prompt.feed == feed) prompt.feed = null;
@@ -2827,7 +2828,7 @@ pub const Tui = struct {
     /// stops the subscription to it.
     fn releasePane(self: *Tui, pane: *Pane) !void {
         self.wheel = null;
-        self.screen.last = null;
+        self.screen.dropFrame();
         const feed = self.workspace.releasePane(self.gpa, pane) orelse return;
         defer self.dropFeed(feed);
         if (feed.surface != null) return;
@@ -2841,7 +2842,7 @@ pub const Tui = struct {
         const pane = self.workspace.showTab(index);
         self.wheel = null;
         self.clearSplitState();
-        self.screen.last = null;
+        self.screen.dropFrame();
         self.clearCurrentTabUnseen();
         try self.focusPane(pane);
     }
@@ -3408,7 +3409,6 @@ pub const Tui = struct {
     }
 
     fn onSyntaxReady(self: *Tui) void {
-        self.clearMemos();
         for (self.surfaces.items) |surf| {
             if (self.workspace.surfaceFeed(surf.id)) |feed| {
                 const heading = if (surf.title.len > 0) surf.title else surf.id;
@@ -3417,6 +3417,7 @@ pub const Tui = struct {
                 self.workspace.dropFrames(feed);
             }
         }
+        self.clearMemos();
     }
 
     /// Moves the notices that highlighting left into their transcripts.
@@ -3590,7 +3591,7 @@ pub const Tui = struct {
         }
         const icons_changed = try self.icons.configure(options.icons.enabled, options.icons.entries);
         if (icons_changed) {
-            self.screen.last = null;
+            self.screen.dropFrame();
             for (self.workspace.feeds.items) |feed| self.dropFrames(feed);
         }
         try self.reloadLanguages(options.syntax.grammars);
@@ -4074,7 +4075,7 @@ pub const Tui = struct {
         const generation = feed.transcript.generation;
         try feed.transcript.setAgentLine(agent.call_id, try arena.print("{s}{s}", .{ state, calls }));
         if (feed.transcript.generation == generation) return;
-        self.screen.last = null;
+        self.screen.dropFrame();
         self.dropFrames(feed);
     }
 
@@ -4561,8 +4562,8 @@ pub const Tui = struct {
     fn focusOpenedCall(self: *Tui, pane: *Pane, idx: usize) !void {
         if (pane != self.pane) try self.focusPane(pane);
         self.popModeNamed("jobs");
-        self.screen.last = null;
-        pane.view.last = null;
+        self.screen.dropFrame();
+        pane.view.dropFrame();
         pane.view.focusItem(idx);
         if (!self.hasActiveMode("transcript")) {
             if (Keymap.findMode(self.options.modes, "transcript")) |mode| {
@@ -7750,7 +7751,7 @@ pub const Tui = struct {
     }
 
     fn focusedPaneWidth(self: *const Tui) u16 {
-        if (self.pane.view.last) |surface| return surface.size.width;
+        if (self.pane.view.lastSurface()) |surface| return surface.size.width;
         if (self.currentTab().layout.count() < 2 or self.currentTab().zoomed) return self.width;
         const placed = self.placement(self.gpa) catch return self.width;
         defer self.gpa.free(placed);
@@ -8454,7 +8455,7 @@ const Harness = struct {
         tui.screen.palette = &tui.palette;
         try tui.draw(fixture.win);
         const delay = self.tui.screen.nextRedraw();
-        self.tui.screen.last = null;
+        self.tui.screen.dropFrame();
         return delay;
     }
 
@@ -14822,6 +14823,39 @@ test "mouse click after stream_discarded before redraw skips stale frame surface
     try testing.expectEqual(0, tui.pane.feed.transcript.items.items.len);
 
     _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .release } });
+}
+
+test "mouse motion after prepend replay or syntax ready before redraw skips stale frame surface" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(14, 50);
+    defer screen.deinit();
+
+    try harness.apply(.{ .text_delta = try dupe("hello world") });
+    try tui.draw(screen.win);
+
+    var hits: std.ArrayList(vxfw.HitResult) = .empty;
+    defer hits.deinit(testing.allocator);
+    try tui.screen.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
+    try testing.expect(hits.items.len > 0);
+
+    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("earlier prompt"), .time = 1 } });
+    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
+    hits.clearRetainingCapacity();
+    try tui.screen.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
+    try testing.expectEqual(@as(usize, 0), hits.items.len);
+    _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .none, .mods = .{}, .type = .motion } });
+
+    try tui.draw(screen.win);
+    tui.onSyntaxReady();
+    hits.clearRetainingCapacity();
+    try tui.screen.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
+    try testing.expectEqual(@as(usize, 0), hits.items.len);
+    _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .none, .mods = .{}, .type = .motion } });
 }
 
 test "useOptions updates syntax styles and reloads grammar directories" {

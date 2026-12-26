@@ -49,6 +49,8 @@ key_hints_prefix: []const u8 = "",
 key_hints: []const KeyHint = &.{},
 /// The last frame.
 last: ?vxfw.Surface = null,
+/// Placed panes and their memo and transcript generations for `last`.
+last_panes: []const PlacedPane = &.{},
 /// The panes of the frame being drawn.
 panes: []const Pane = &.{},
 /// The splits between the panes. Null for one pane.
@@ -89,6 +91,13 @@ pub const PaneButtonKey = struct {
     pub fn eql(a: PaneButtonKey, b: PaneButtonKey) bool {
         return a.pane_index == b.pane_index and a.action == b.action;
     }
+};
+
+const PlacedPane = struct {
+    view: *const View,
+    transcript: *const transcripts.Transcript,
+    memo_generation: u64,
+    transcript_generation: u64,
 };
 
 pub const PaneButton = struct {
@@ -191,11 +200,17 @@ pub fn deinit(self: *Screen) void {
     self.* = undefined;
 }
 
+/// Drops the cached surface tree from the last frame.
+pub fn dropFrame(self: *Screen) void {
+    self.last = null;
+    self.last_panes = &.{};
+}
+
 /// Draws what follows with `look`.
 pub fn setLook(self: *Screen, look: Look) void {
     self.look = look;
     self.theme = look.theme;
-    self.last = null;
+    self.dropFrame();
 }
 
 pub fn widget(self: *Screen) vxfw.Widget {
@@ -212,7 +227,7 @@ pub fn area(self: *const Screen, width: u16, height: u16) layout.Rect {
 /// Draws one frame of `panes` and the footer into the window.
 pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
     std.debug.assert(panes.len > 0);
-    self.last = null;
+    self.dropFrame();
     self.pane_buttons = &.{};
     self.tab_layout = .{};
     _ = self.arena.reset(.{ .retain_with_limit = frame_retain_bytes });
@@ -257,6 +272,7 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
     if (surface.children.len > 1) {
         std.sort.insertion(vxfw.SubSurface, surface.children, {}, vxfw.SubSurface.lessThan);
     }
+    var placed_panes: std.ArrayList(PlacedPane) = .empty;
     for (surface.children) |child| {
         const child_win = win.child(.{
             .x_off = @intCast(child.origin.col),
@@ -265,10 +281,16 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
             .height = child.surface.size.height,
         });
         const matched = for (panes) |pane| {
-            if (child.surface.widget.eql(pane.view.widget())) break pane.view;
+            if (child.surface.widget.eql(pane.view.widget())) break pane;
         } else null;
-        if (matched) |view| {
-            try view.render(child.surface, child_win, focus);
+        if (matched) |pane| {
+            try pane.view.render(child.surface, child_win, focus);
+            try placed_panes.append(self.arena.allocator(), .{
+                .view = pane.view,
+                .transcript = pane.transcript,
+                .memo_generation = pane.view.memo.generation,
+                .transcript_generation = pane.transcript.structure_generation,
+            });
         } else {
             child.surface.render(child_win, focus);
         }
@@ -284,6 +306,7 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
         if (normal.fg == .index) normal.fg else .default,
         if (normal.bg == .index) normal.bg else .default,
     );
+    self.last_panes = placed_panes.items;
     self.last = surface;
 }
 
@@ -298,16 +321,26 @@ fn clip(rect: layout.Rect, bounds: layout.Rect) layout.Rect {
     };
 }
 
+fn lastSurface(self: *const Screen) ?vxfw.Surface {
+    const surface = self.last orelse return null;
+    for (self.last_panes) |placed| {
+        if (placed.view.lastSurface() == null) return null;
+        if (placed.view.memo.generation != placed.memo_generation) return null;
+        if (placed.transcript.structure_generation != placed.transcript_generation) return null;
+    }
+    return surface;
+}
+
 /// The declared mouse shape at `point` in the last frame.
 pub fn mouseShape(self: *const Screen, point: vxfw.Point) ?vaxis.Mouse.Shape {
-    const surface = self.last orelse return null;
+    const surface = self.lastSurface() orelse return null;
     if (point.row >= surface.size.height or point.col >= surface.size.width) return null;
     return surface.mouseShape(point);
 }
 
 /// Appends the widgets under a point from the last frame, innermost last.
 pub fn hitTest(self: *Screen, gpa: std.mem.Allocator, point: vxfw.Point, hits: *std.ArrayList(vxfw.HitResult)) !void {
-    const surface = self.last orelse return;
+    const surface = self.lastSurface() orelse return;
     if (point.row >= surface.size.height or point.col >= surface.size.width) {
         return;
     }
@@ -316,7 +349,7 @@ pub fn hitTest(self: *Screen, gpa: std.mem.Allocator, point: vxfw.Point, hits: *
 
 /// Milliseconds until the last frame changes without an event, or null.
 pub fn nextRedraw(self: *const Screen) ?u32 {
-    const surface = self.last orelse return null;
+    const surface = self.lastSurface() orelse return null;
     return @max(surface.nextRedraw() orelse return null, 1);
 }
 

@@ -19,6 +19,8 @@ entries: std.array_hash_map.Auto(Id, *Entry) = .empty,
 spare: std.ArrayList(std.heap.ArenaAllocator) = .empty,
 /// The width method of the screen the surfaces are drawn for.
 width_method: vaxis.gwidth.Method = .wcwidth,
+/// Increments whenever an entry arena is reset or destroyed.
+generation: u64 = 0,
 
 /// Names a memoized surface: a whole transcript item, or one part of it.
 pub const Id = struct {
@@ -93,6 +95,7 @@ pub fn reset(self: *Memo) void {
 }
 
 pub fn clear(self: *Memo) void {
+    self.generation +%= 1;
     {
         self.entries.lockPointers();
         defer self.entries.unlockPointers();
@@ -126,6 +129,7 @@ fn keeps(self: *const Memo, id: Id, entry: *const Entry) bool {
 }
 
 fn destroy(self: *Memo, entry: *Entry, keep_arena: bool) void {
+    self.generation +%= 1;
     entry.parse.deinit();
     const spared = keep_arena and self.spare.items.len < max_spare and
         entry.arena.reset(.{ .retain_with_limit = spare_bytes });
@@ -166,6 +170,7 @@ pub fn memoize(
         entry.used = true;
         return entry.surface;
     };
+    self.generation +%= 1;
     _ = entry.arena.reset(.retain_capacity);
     entry.key = null;
     var entry_ctx = ctx;

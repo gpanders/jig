@@ -298,6 +298,8 @@ pub const Transcript = struct {
     /// Monotonic counter incremented on every transcript mutation so views can
     /// reuse cached layout across unchanged frames.
     generation: u64 = 0,
+    /// Increments whenever item storage or rendered sections are added, removed, moved, or replaced.
+    structure_generation: u64 = 0,
     /// The generation at which each item last changed, parallel to `items`.
     changed_generation: std.ArrayList(u64) = .empty,
     /// The generation at which a change affected every item.
@@ -391,6 +393,8 @@ pub const Transcript = struct {
     /// Saves current items while staging an earlier prepended replay page.
     pub fn beginPrepend(self: *Transcript) void {
         self.discardPrepend();
+        self.markAllChanged();
+        self.structure_generation +%= 1;
         self.prepend_tail = self.items;
         self.prepend_changed_generation = self.changed_generation;
         self.changed_generation = .empty;
@@ -656,6 +660,7 @@ pub const Transcript = struct {
         self.hidePictures(&disp.pictures, parts, folded);
         self.display_revision +%= 1;
         disp.revision = self.display_revision;
+        self.structure_generation +%= 1;
     }
 
     /// Marks each picture inside a closed fold or inactive tab as hidden.
@@ -752,6 +757,7 @@ pub const Transcript = struct {
 
     fn clearWith(self: *Transcript, mode: enum { all, keep_notices }) void {
         self.discardPrepend();
+        self.structure_generation +%= 1;
         var kept: usize = 0;
         for (self.items.items) |item| {
             if (mode == .keep_notices and item == .notice) {
@@ -834,6 +840,7 @@ pub const Transcript = struct {
 
     pub fn apply(self: *Transcript, event: protocol.Message) void {
         self.generation +%= 1;
+        self.structure_generation +%= 1;
         switch (event) {
             .reply_started => |reply| {
                 self.reply_time = reply.time;
@@ -1168,6 +1175,7 @@ pub const Transcript = struct {
             tool.call_markdown = rendered.markdown;
             tool.call_typed_len = rendered.typed_len;
             tool.revision +%= 1;
+            self.structure_generation +%= 1;
         }
         if (result_rendered) |rendered| {
             tool.expanded.deinit(self.gpa);
@@ -1187,6 +1195,7 @@ pub const Transcript = struct {
             tool.tokens = rendered.tokens;
             tool.markdown = rendered.markdown;
             tool.revision +%= 1;
+            self.structure_generation +%= 1;
         }
         tool.highlight_gen = gen;
     }
@@ -1978,6 +1987,7 @@ pub const Transcript = struct {
         tool.expanded = rendered.block;
         tool.tokens = rendered.tokens;
         tool.markdown = rendered.markdown;
+        self.structure_generation +%= 1;
         self.prunePartInput();
     }
 
@@ -1992,6 +2002,7 @@ pub const Transcript = struct {
         tool.tokens = &.{};
         tool.expanded = block;
         tool.markdown = false;
+        self.structure_generation +%= 1;
         self.prunePartInput();
     }
 
@@ -2038,6 +2049,7 @@ pub const Transcript = struct {
     /// removed, and records a change to each item from `from` on.
     fn markChangedFrom(self: *Transcript, from: usize) void {
         self.generation +%= 1;
+        self.structure_generation +%= 1;
         const known = self.changed_generation.items.len;
         self.changed_generation.resize(self.gpa, self.items.items.len) catch {
             self.changed_generation.clearRetainingCapacity();

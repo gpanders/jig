@@ -315,6 +315,9 @@ pub const View = struct {
     /// The surface drawn last frame, for hit testing. Valid until the next
     /// frame resets the arena.
     last: ?vxfw.Surface = null,
+    last_memo_generation: u64 = 0,
+    last_transcript: ?*const transcripts.Transcript = null,
+    last_transcript_generation: u64 = 0,
     /// Where the left button went down in the transcript, until it goes up.
     pressed: ?Spot = null,
     /// The text the mouse selected, which shows until the next click. It
@@ -443,8 +446,25 @@ pub const View = struct {
         };
     }
 
+    /// Drops the cached surface from the last frame.
+    pub fn dropFrame(self: *View) void {
+        self.last = null;
+        self.last_transcript = null;
+    }
+
+    /// The last drawn surface, or null when its memo or transcript changed since drawing.
+    pub fn lastSurface(self: *const View) ?vxfw.Surface {
+        const surface = self.last orelse return null;
+        if (self.memo.generation != self.last_memo_generation) return null;
+        if (self.last_transcript) |transcript| {
+            if (transcript.structure_generation != self.last_transcript_generation) return null;
+        }
+        return surface;
+    }
+
     /// Drops cached transcript layout and Markdown memo entries so the next draw re-renders.
     pub fn clearMemo(self: *View) void {
+        self.dropFrame();
         self.layout_cache.transcript = null;
         self.memo.clear();
     }
@@ -456,7 +476,7 @@ pub const View = struct {
         self.bars.vertical_scrollbar_thumb.style = self.theme.scrollbar;
         self.bars.vertical_scrollbar_hover_thumb.style = self.theme.scrollbar;
         self.bars.vertical_scrollbar_drag_thumb.style = self.theme.scrollbar_drag;
-        self.last = null;
+        self.dropFrame();
         self.layout_cache.transcript = null;
         self.memo.clear();
         self.unselect();
@@ -489,7 +509,7 @@ pub const View = struct {
     /// The part of the screen that a selection can take: the transcript,
     /// without the scrollbar.
     fn bounds(self: *const View) selections.Bounds {
-        const width = if (self.last) |surface| surface.size.width else 0;
+        const width = if (self.lastSurface()) |surface| surface.size.width else 0;
         return .{ .rows = self.viewport, .cols = width -| 1 };
     }
 
@@ -510,7 +530,7 @@ pub const View = struct {
             .col = @intCast(std.math.clamp(mouse.col, 0, @as(i32, area.cols) - 1)),
         };
         const arena = self.arena.allocator();
-        const shown = try shownItems(arena, self.last orelse return, self.builder.transcript);
+        const shown = try shownItems(arena, self.lastSurface() orelse return, self.builder.transcript);
         switch (mouse.type) {
             .press => {
                 const inside = mouse.row >= 0 and mouse.row < area.rows and mouse.col >= 0 and mouse.col < area.cols;
@@ -612,7 +632,7 @@ pub const View = struct {
         count: u2,
     ) !bool {
         if (count < 2) return false;
-        const frame: selections.Frame = try .init(arena, &.{.{ .surface = self.last orelse return false }});
+        const frame: selections.Frame = try .init(arena, &.{.{ .surface = self.lastSurface() orelse return false }});
         const chosen = (if (count == 2) try frame.word(arena, point) else frame.whole(point)) orelse return false;
         self.selection = .{
             .anchor = spotAt(shown, chosen.anchor) orelse return false,
@@ -626,7 +646,7 @@ pub const View = struct {
     /// nothing is selected. Valid until the next frame.
     pub fn selectedText(self: *View, how: selections.Copy) !?[]const u8 {
         const selection = self.selection orelse return null;
-        const column = firstShownColumn(self.last orelse return null, 0) orelse return null;
+        const column = firstShownColumn(self.lastSurface() orelse return null, 0) orelse return null;
         const copied = try self.copy(
             self.arena.allocator(),
             column.width,
@@ -1418,7 +1438,7 @@ pub const View = struct {
         width: u16,
         width_method: vaxis.gwidth.Method,
     ) !void {
-        self.last = null;
+        self.dropFrame();
         self.builder.transcript = transcript;
         self.prompt.editor = editor;
         _ = self.arena.reset(.{ .retain_with_limit = frame_retain_bytes });
@@ -1499,6 +1519,9 @@ pub const View = struct {
     pub fn render(self: *View, drawn: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget) !void {
         self.memo.sweep();
         self.last = drawn;
+        self.last_memo_generation = self.memo.generation;
+        self.last_transcript = self.builder.transcript;
+        self.last_transcript_generation = self.builder.transcript.structure_generation;
         const selection = self.selection orelse {
             drawn.render(win, focused);
             return;
@@ -1543,7 +1566,7 @@ pub const View = struct {
 
     /// Appends the widgets under a point from the last frame, innermost last.
     pub fn hitTest(self: *View, gpa: std.mem.Allocator, point: vxfw.Point, hits: *std.ArrayList(vxfw.HitResult)) !void {
-        const surface = self.last orelse return;
+        const surface = self.lastSurface() orelse return;
         if (point.row >= surface.size.height or point.col >= surface.size.width) {
             return;
         }
@@ -1669,7 +1692,7 @@ pub const View = struct {
     /// Shifts transcript indices and scroll anchor when `count` earlier items are prepended to `transcript`.
     pub fn prepended(self: *View, transcript: *const transcripts.Transcript, count: usize) void {
         if (count == 0) return;
-        self.last = null;
+        self.dropFrame();
         self.memo.clear();
         const added = std.math.cast(u32, count) orelse std.math.maxInt(u32);
         if (self.item_layouts.addManyAt(self.row_cache.gpa, 0, count)) |layouts| {
@@ -1766,7 +1789,7 @@ pub const View = struct {
     /// Keeps the first visible part of an item's body on its row when the next
     /// frame draws a changed body.
     pub fn holdPlace(self: *View) void {
-        const surface = self.last orelse return;
+        const surface = self.lastSurface() orelse return;
         const scroll = &self.bars.scroll_view.scroll;
         if (self.follow or (scroll.top == 0 and scroll.vertical_offset == 0)) return;
         var arena_state: std.heap.ArenaAllocator = .init(self.arena.child_allocator);
@@ -1805,7 +1828,7 @@ pub const View = struct {
     /// Scrolls the title of the part in `target` into view. Returns whether the
     /// last frame drew it.
     fn scrollToPart(self: *View, target: transcript_view.Focus, key: folding.Key) bool {
-        const surface = self.last orelse return false;
+        const surface = self.lastSurface() orelse return false;
         var arena_state: std.heap.ArenaAllocator = .init(self.arena.child_allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -1842,7 +1865,7 @@ pub const View = struct {
         self.follow = false;
         if (target.part) |key| if (self.scrollToPart(target, key)) return;
         const scroll = &self.bars.scroll_view.scroll;
-        if (self.last) |surface| {
+        if (self.lastSurface()) |surface| {
             var arena_state: std.heap.ArenaAllocator = .init(self.arena.child_allocator);
             defer arena_state.deinit();
             if (shownItems(arena_state.allocator(), surface, self.builder.transcript)) |shown| {
@@ -1956,7 +1979,7 @@ pub const View = struct {
             if (places[focused.index].group) |group| group.last else focused.index
         else
             focused.index;
-        const effective_width: u16 = if (self.last) |surface|
+        const effective_width: u16 = if (self.lastSurface()) |surface|
             if (firstShownColumn(surface, 0)) |column| column.width else @max(width -| 1, 1)
         else
             @max(width -| 1, 1);
@@ -1980,7 +2003,7 @@ pub const View = struct {
             else => return false,
         };
         var max_scroll: ?u32 = null;
-        if (self.last) |surface| {
+        if (self.lastSurface()) |surface| {
             var arena_state: std.heap.ArenaAllocator = .init(self.arena.child_allocator);
             defer arena_state.deinit();
             if (shownItems(arena_state.allocator(), surface, transcript)) |shown| {
@@ -2395,6 +2418,40 @@ test "hitTest after setLook does not walk cleared memo surfaces" {
     var hits: std.ArrayList(vxfw.HitResult) = .empty;
     defer hits.deinit(testing.allocator);
     try draw_state.view.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
+    try testing.expectEqual(@as(usize, 0), hits.items.len);
+}
+
+test "screen hitTest skips stale frame after memo clear, prepend, or transcript change" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 20, 40);
+    defer draw_state.deinit();
+    draw_state.assistant("hello world");
+    try draw_state.redraw();
+
+    var hits: std.ArrayList(vxfw.HitResult) = .empty;
+    defer hits.deinit(testing.allocator);
+    try draw_state.screen.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
+    try testing.expect(hits.items.len > 0);
+
+    draw_state.view.clearMemo();
+    hits.clearRetainingCapacity();
+    try draw_state.view.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
+    try testing.expectEqual(@as(usize, 0), hits.items.len);
+    try draw_state.screen.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
+    try testing.expectEqual(@as(usize, 0), hits.items.len);
+
+    try draw_state.redraw();
+    draw_state.view.prepended(&draw_state.transcript, 1);
+    hits.clearRetainingCapacity();
+    try draw_state.screen.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
+    try testing.expectEqual(@as(usize, 0), hits.items.len);
+
+    try draw_state.redraw();
+    draw_state.assistant("more text");
+    hits.clearRetainingCapacity();
+    try draw_state.view.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
+    try testing.expectEqual(@as(usize, 0), hits.items.len);
+    try draw_state.screen.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
     try testing.expectEqual(@as(usize, 0), hits.items.len);
 }
 

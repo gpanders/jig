@@ -242,7 +242,7 @@ pub fn holdPlaces(self: *Workspace, feed: *const Feed) void {
 
 pub fn dropFrames(self: *Workspace, feed: *const Feed) void {
     for (self.panes.items) |pane| {
-        if (pane.feed == feed) pane.view.last = null;
+        if (pane.feed == feed) pane.view.dropFrame();
     }
 }
 
@@ -449,7 +449,7 @@ pub fn showAgent(
     pane.view.unselect();
     pane.view.clearFocus();
     pane.view.toBottom();
-    pane.view.last = null;
+    pane.view.dropFrame();
     return .{
         .subscribe = if (shared == null) next_feed else null,
         .orphan = if (self.firstPaneOn(old_feed) == null) old_feed else null,
@@ -509,7 +509,7 @@ pub fn switchPaneSurface(
     pane.view.clearFocus();
     pane.view.bars.scroll_view.scroll = .{};
     pane.view.follow = false;
-    pane.view.last = null;
+    pane.view.dropFrame();
     pane.view.held = null;
     return if (self.firstPaneOn(old_feed) == null) old_feed else null;
 }
