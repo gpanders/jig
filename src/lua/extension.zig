@@ -504,10 +504,7 @@ pub const Host = struct {
             ctx: *anyopaque,
             arena: Allocator,
             caller: ?[]const u8,
-            title: []const u8,
-            agent_name: ?[]const u8,
-            prompt: []const u8,
-            cwd: ?[]const u8,
+            request: Core.SpawnRequest,
         ) Core.SpawnResult = null,
         send: ?*const fn (
             ctx: *anyopaque,
@@ -736,12 +733,9 @@ pub const Host = struct {
             ctx: *anyopaque,
             arena: Allocator,
             agent: ?[]const u8,
-            title: []const u8,
-            agent_name: ?[]const u8,
-            prompt: []const u8,
-            cwd: ?[]const u8,
+            request: Core.SpawnRequest,
         ) Core.SpawnResult {
-            return coreOf(ctx).spawnFrom(arena, agent, title, agent_name, prompt, cwd);
+            return coreOf(ctx).spawnFrom(arena, agent, request);
         }
 
         fn runSend(
@@ -4035,56 +4029,19 @@ fn parseCompactInstructions(state: State, arena: Allocator) []const u8 {
     return instructions;
 }
 
-/// `ctx.spawn{ title, prompt, agent?, cwd? }`: spawns a child agent under this
-/// context's agent with initial `prompt`, returning `{ number, agent, job }`,
-/// or nil and the error.
+/// `ctx.spawn(options)`: spawns a child agent under this context's agent,
+/// returning `{ number, agent }`, or nil and the error.
 fn ctxSpawn(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
     if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, "ctx.spawn: options must be a table", .{});
     const arena = host.jobArena();
-
-    if (c.lua_getfield(state, 1, "title") != c.LUA_TSTRING) lua.raise(state, "ctx.spawn: title must be a string", .{});
-    const raw_title = lua.string(state, -1).?;
-    if (raw_title.len == 0) lua.raise(state, "ctx.spawn: title must not be empty", .{});
-    const title = arena.dupe(u8, raw_title) catch outOfMemory(state);
-    c.lua_pop(state, 1);
-
-    if (c.lua_getfield(state, 1, "prompt") != c.LUA_TSTRING) {
-        lua.raise(state, "ctx.spawn: prompt must be a string", .{});
-    }
-    const raw_prompt = lua.string(state, -1).?;
-    if (raw_prompt.len == 0) lua.raise(state, "ctx.spawn: prompt must not be empty", .{});
-    const prompt = arena.dupe(u8, raw_prompt) catch outOfMemory(state);
-    c.lua_pop(state, 1);
-
-    const agent_name: ?[]const u8 = switch (c.lua_getfield(state, 1, "agent")) {
-        c.LUA_TNIL => null,
-        c.LUA_TSTRING => name: {
-            const raw = lua.string(state, -1).?;
-            if (raw.len == 0) lua.raise(state, "ctx.spawn: agent must not be empty", .{});
-            break :name arena.dupe(u8, raw) catch outOfMemory(state);
-        },
-        else => lua.raise(state, "ctx.spawn: agent must be a string", .{}),
-    };
-    c.lua_pop(state, 1);
-
-    const cwd: ?[]const u8 = switch (c.lua_getfield(state, 1, "cwd")) {
-        c.LUA_TNIL => null,
-        c.LUA_TSTRING => dir: {
-            const raw = lua.string(state, -1).?;
-            if (raw.len == 0) lua.raise(state, "ctx.spawn: cwd must not be empty", .{});
-            break :dir arena.dupe(u8, raw) catch outOfMemory(state);
-        },
-        else => lua.raise(state, "ctx.spawn: cwd must be a string", .{}),
-    };
-    c.lua_pop(state, 1);
-
+    const request = parseSpawn(state, arena);
     const caller = lua.string(state, c.lua_upvalueindex(2));
     const spawn_fn = host.core.spawn orelse return pushFailure(state, "not spawned: no agent runs");
-    return switch (spawn_fn(host.core.ctx, arena, caller, title, agent_name, prompt, cwd)) {
+    return switch (spawn_fn(host.core.ctx, arena, caller, request)) {
         .ok => |started| {
-            c.lua_createtable(state, 0, 3);
+            c.lua_createtable(state, 0, 2);
             c.lua_pushinteger(state, @intCast(started.number));
             c.lua_setfield(state, -2, "number");
             lua.pushString(state, started.agent);
@@ -4093,6 +4050,62 @@ fn ctxSpawn(state_or_null: ?State) callconv(.c) c_int {
         },
         .err => |msg| pushFailure(state, msg),
     };
+}
+
+/// The options of `ctx.spawn` from the table at index 1.
+fn parseSpawn(state: State, arena: Allocator) Core.SpawnRequest {
+    const Option = std.meta.FieldEnum(Core.SpawnRequest);
+    c.lua_pushnil(state);
+    while (c.lua_next(state, 1) != 0) {
+        if (c.lua_type(state, -2) != c.LUA_TSTRING) lua.raise(state, "ctx.spawn: option key must be a string", .{});
+        const key = lua.string(state, -2).?;
+        if (std.meta.stringToEnum(Option, key) == null) lua.raise(state, "ctx.spawn: unknown option {s}", .{key});
+        c.lua_pop(state, 1);
+    }
+    return .{
+        .title = spawnText(state, arena, "title") orelse lua.raise(state, "ctx.spawn: title must be a string", .{}),
+        .prompt = spawnText(state, arena, "prompt") orelse
+            lua.raise(state, "ctx.spawn: prompt must be a string", .{}),
+        .agent = spawnText(state, arena, "agent"),
+        .cwd = spawnText(state, arena, "cwd"),
+        .vars = spawnVars(state, arena),
+    };
+}
+
+fn spawnText(state: State, arena: Allocator, name: [:0]const u8) ?[]const u8 {
+    defer c.lua_pop(state, 1);
+    switch (c.lua_getfield(state, 1, name)) {
+        c.LUA_TNIL => return null,
+        c.LUA_TSTRING => {},
+        else => lua.raise(state, "ctx.spawn: {s} must be a string", .{name}),
+    }
+    const raw = lua.string(state, -1).?;
+    if (raw.len == 0) lua.raise(state, "ctx.spawn: {s} must not be empty", .{name});
+    return arena.dupe(u8, raw) catch outOfMemory(state);
+}
+
+fn spawnVars(state: State, arena: Allocator) []const Core.InitialVar {
+    const invalid = "ctx.spawn: vars must be a table of names and values";
+    defer c.lua_pop(state, 1);
+    switch (c.lua_getfield(state, 1, "vars")) {
+        c.LUA_TNIL => return &.{},
+        c.LUA_TTABLE => {},
+        else => lua.raise(state, "{s}", .{invalid}),
+    }
+    const table = c.lua_absindex(state, -1);
+    var vars: std.ArrayList(Core.InitialVar) = .empty;
+    c.lua_pushnil(state);
+    while (c.lua_next(state, table) != 0) {
+        if (c.lua_type(state, -2) != c.LUA_TSTRING) lua.raise(state, "{s}", .{invalid});
+        const name = lua.string(state, -2).?;
+        if (!std.unicode.utf8ValidateSlice(name)) lua.raise(state, "ctx.spawn: a name in vars is not valid UTF-8", .{});
+        vars.append(arena, .{
+            .name = arena.dupe(u8, name) catch outOfMemory(state),
+            .json = encode(state, arena, c.lua_absindex(state, -1), "ctx.spawn"),
+        }) catch outOfMemory(state);
+        c.lua_pop(state, 1);
+    }
+    return vars.items;
 }
 
 /// `ctx.wait(number)`: waits until agent `number` becomes quiescent and
@@ -20444,17 +20457,18 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
                 raw: *anyopaque,
                 arena: Allocator,
                 from: ?[]const u8,
-                title: []const u8,
-                agent_name: ?[]const u8,
-                prompt: []const u8,
-                cwd: ?[]const u8,
+                request: Core.SpawnRequest,
             ) Core.SpawnResult {
                 const self: *Self = @ptrCast(@alignCast(raw));
                 if (from == null) return .{ .err = "not spawned: no agent" };
-                if (!std.mem.eql(u8, title, "task")) return .{ .err = "bad title" };
-                if (agent_name) |n| if (!std.mem.eql(u8, n, "scout")) return .{ .err = "bad agent" };
-                if (!std.mem.eql(u8, prompt, "go")) return .{ .err = "bad prompt" };
-                if (cwd) |dir| if (!std.mem.eql(u8, dir, "../other")) return .{ .err = "bad cwd" };
+                if (!std.mem.eql(u8, request.title, "task")) return .{ .err = "bad title" };
+                if (request.agent) |n| if (!std.mem.eql(u8, n, "scout")) return .{ .err = "bad agent" };
+                if (!std.mem.eql(u8, request.prompt, "go")) return .{ .err = "bad prompt" };
+                if (request.cwd) |dir| if (!std.mem.eql(u8, dir, "../other")) return .{ .err = "bad cwd" };
+                for (request.vars) |item| {
+                    if (!std.mem.eql(u8, item.name, "triage")) return .{ .err = "bad var name" };
+                    if (!std.mem.eql(u8, item.json, "{\"event\":7}")) return .{ .err = "bad var value" };
+                }
                 self.spawn_calls += 1;
                 const num: u32 = @intCast(self.spawn_calls);
                 const id = arena.print("s/{d}", .{num}) catch "s/1";
@@ -20531,7 +20545,8 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\  execute = function(ctx)
             \\    local s1 = assert(ctx.spawn({ title = "task", prompt = "go" }))
             \\    assert(s1.number == 1 and s1.agent == "s/1" and s1.job == nil)
-            \\    local s2 = assert(ctx.spawn({ title = "task", agent = "scout", prompt = "go", cwd = "../other" }))
+            \\    local s2 = assert(ctx.spawn({ title = "task", agent = "scout", prompt = "go", cwd = "../other",
+            \\      vars = { triage = { event = 7 } } }))
             \\    assert(s2.number == 2 and s2.agent == "s/2" and s2.job == nil)
             \\    ctx.post({ text = "self prompt", delivery = "interrupt" })
             \\    assert(not pcall(ctx.spawn, "bad"))
@@ -20541,6 +20556,9 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", agent = "" }))
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", cwd = "" }))
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", cwd = 42 }))
+            \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", vars = { "x" } }))
+            \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", vars = { f = print } }))
+            \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", bogus = 1 }))
             \\    assert(not pcall(ctx.post, { name = "bad", text = "x" }))
             \\    assert(not pcall(ctx.wait, "1"))
             \\    assert(not pcall(ctx.wait, -1))
@@ -20901,15 +20919,24 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var wait_abort: Latch = .{};
-        try testing.expectEqual(@as(u32, 1), core.spawnFrom(arena, "s", "c1", null, "init-1", null).ok.number);
+        try testing.expectEqual(@as(u32, 1), core.spawnFrom(arena, "s", .{
+            .title = "c1",
+            .prompt = "init-1",
+        }).ok.number);
         try script.waitForCount(1);
         _ = core.waitFrom(arena, null, 1, &wait_abort);
         _ = core.waitFrom(arena, null, 0, &wait_abort);
-        try testing.expectEqual(@as(u32, 2), core.spawnFrom(arena, "s", "c2", null, "init-2", null).ok.number);
+        try testing.expectEqual(@as(u32, 2), core.spawnFrom(arena, "s", .{
+            .title = "c2",
+            .prompt = "init-2",
+        }).ok.number);
         try script.waitForCount(2);
         _ = core.waitFrom(arena, null, 2, &wait_abort);
         _ = core.waitFrom(arena, null, 0, &wait_abort);
-        try testing.expectEqual(@as(u32, 3), core.spawnFrom(arena, "s/1", "g3", null, "init-3", null).ok.number);
+        try testing.expectEqual(@as(u32, 3), core.spawnFrom(arena, "s/1", .{
+            .title = "g3",
+            .prompt = "init-3",
+        }).ok.number);
         try script.waitForCount(3);
         _ = core.waitFrom(arena, null, 3, &wait_abort);
         _ = core.waitFrom(arena, null, 1, &wait_abort);

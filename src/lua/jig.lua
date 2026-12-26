@@ -14,6 +14,7 @@ jig = {}
 ---@field prompt string Non-empty initial message sent from this context's agent.
 ---@field agent? string Optional agent definition name (defaults to `"default"`).
 ---@field cwd? string Optional working directory for the child agent, absolute or relative to the caller's working directory.
+---@field vars? table<string, any> Agent variables that the child agent has before its first run, by name. Values must be JSON-encodable. The agent's journal saves them.
 
 ---@class jig.Spawned Result returned by `ctx.spawn`.
 ---@field number integer Agent number of the spawned child agent.

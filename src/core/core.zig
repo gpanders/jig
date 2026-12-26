@@ -4953,6 +4953,23 @@ pub const Core = struct {
         err: []const u8,
     };
 
+    /// The child agent that `spawnFrom` starts.
+    pub const SpawnRequest = struct {
+        title: []const u8,
+        /// The first message to the agent.
+        prompt: []const u8,
+        /// The name of its definition. Null for `default`.
+        agent: ?[]const u8 = null,
+        /// Absolute, or relative to the caller's working directory. Null for
+        /// the caller's working directory.
+        cwd: ?[]const u8 = null,
+        /// Variables that the agent has before its first run. Its journal
+        /// saves them.
+        vars: []const InitialVar = &.{},
+    };
+
+    pub const InitialVar = struct { name: []const u8, json: []const u8 };
+
     const ChildSession = union(enum) {
         ok: *Session,
         err: []const u8,
@@ -4967,6 +4984,7 @@ pub const Core = struct {
         parent: tools.Context.Metadata,
         definition: *const agents.Definition,
         place: *Place,
+        vars: []const InitialVar = &.{},
     };
 
     fn createChildSession(self: *Core, arena: std.mem.Allocator, opts: ChildSessionOptions) ChildSession {
@@ -4998,6 +5016,11 @@ pub const Core = struct {
             .selection = selection,
             .place = opts.place,
         }) catch return .{ .err = out_of_memory };
+        for (opts.vars) |item| session.vars.set(item.name, item.json, true) catch {
+            session.destroy();
+            return .{ .err = out_of_memory };
+        };
+        session.flushVars();
         return .{ .ok = session };
     }
 
@@ -5131,16 +5154,13 @@ pub const Core = struct {
         return .{ .err = text };
     }
 
-    /// Spawns a child agent under `caller_id` with initial `prompt`, returning
+    /// Spawns a child agent under `caller_id` as `request` describes, returning
     /// its `{ agent, number }` or an error. It opens no job.
     pub fn spawnFrom(
         self: *Core,
         arena: std.mem.Allocator,
         caller_id: ?[]const u8,
-        title: []const u8,
-        agent_name: ?[]const u8,
-        prompt: []const u8,
-        cwd: ?[]const u8,
+        request: SpawnRequest,
     ) SpawnResult {
         if (!self.loop_running.load(.acquire)) return .{ .err = "not spawned: jig is not running" };
         const caller = caller_id orelse return .{ .err = "not spawned: no agent" };
@@ -5150,13 +5170,13 @@ pub const Core = struct {
             return .{ .err = "not spawned: the agent does not run any more" };
         defer self.leave(snap.place);
 
-        const target_place = switch (self.resolveSpawnPlace(arena, caller, snap.place, cwd, &.{})) {
+        const target_place = switch (self.resolveSpawnPlace(arena, caller, snap.place, request.cwd, &.{})) {
             .ok => |p| p,
             .err => |msg| return .{ .err = msg },
         };
         defer self.leave(target_place);
 
-        const name = agent_name orelse agents.default.name;
+        const name = request.agent orelse agents.default.name;
         const definition = switch (findAgentDefinition(arena, target_place, name)) {
             .ok => |def| def,
             .err => |msg| return .{ .err = msg },
@@ -5165,15 +5185,16 @@ pub const Core = struct {
         const session = switch (self.createChildSession(arena, .{
             .caller_id = caller,
             .depth = snap.depth,
-            .title = title,
+            .title = request.title,
             .parent = snap.metadata,
             .definition = definition,
             .place = target_place,
+            .vars = request.vars,
         })) {
             .ok => |s| s,
             .err => |msg| return .{ .err = msg },
         };
-        return self.launchChild(arena, session, prompt);
+        return self.launchChild(arena, session, request.prompt);
     }
 
     pub fn spawnAgent(
@@ -18646,10 +18667,10 @@ test "jig.limits.agents caps active child agents, and a child agent started outs
             defer gate1.set(io);
             defer gate2.set(io);
 
-            const first = harness.core.spawnFrom(arena, harness.core.id, "one", null, "p1", null);
+            const first = harness.core.spawnFrom(arena, harness.core.id, .{ .title = "one", .prompt = "p1" });
             try testing.expectEqual(@as(u32, 1), first.ok.number);
 
-            const blocked_spawn = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2", null);
+            const blocked_spawn = harness.core.spawnFrom(arena, harness.core.id, .{ .title = "two", .prompt = "p2" });
             try testing.expectEqualStrings("not run: maximum active agents reached", blocked_spawn.err);
 
             const follow = harness.core.sendFrom(arena, harness.core.id, &.{1}, "more", false);
@@ -18659,7 +18680,7 @@ test "jig.limits.agents caps active child agents, and a child agent started outs
             try harness.waitQuiescent("s/1");
             try harness.waitQuiescent(harness.core.id);
 
-            const second = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2", null);
+            const second = harness.core.spawnFrom(arena, harness.core.id, .{ .title = "two", .prompt = "p2" });
             try testing.expectEqual(@as(u32, 3), second.ok.number);
 
             const blocked_wake = harness.core.sendFrom(arena, harness.core.id, &.{1}, "wake", false);
@@ -18705,9 +18726,9 @@ test "jig.limits.agents caps active child agents, and a child agent started outs
             }, options);
             defer harness.deinit();
 
-            const first = harness.core.spawnFrom(arena, harness.core.id, "one", null, "p1", null);
+            const first = harness.core.spawnFrom(arena, harness.core.id, .{ .title = "one", .prompt = "p1" });
             try testing.expectEqual(@as(u32, 1), first.ok.number);
-            const second = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2", null);
+            const second = harness.core.spawnFrom(arena, harness.core.id, .{ .title = "two", .prompt = "p2" });
             try testing.expectEqual(@as(u32, 2), second.ok.number);
             try testing.expectEqual(0, harness.core.jobs.running());
             gate.set(io);
@@ -18748,7 +18769,10 @@ test "concurrent spawns cannot exceed jig.limits.agents" {
             fn run(self: *Self) void {
                 var local: std.heap.ArenaAllocator = .init(testing.allocator);
                 defer local.deinit();
-                const res = self.core.spawnFrom(local.allocator(), self.core.id, "worker", null, "task", null);
+                const res = self.core.spawnFrom(local.allocator(), self.core.id, .{
+                    .title = "worker",
+                    .prompt = "task",
+                });
                 self.result = switch (res) {
                     .ok => |ok| .{ .ok = .{ .agent = "", .number = ok.number } },
                     .err => |msg| .{ .err = msg },
@@ -20817,6 +20841,69 @@ const LifecycleHooks = struct {
     }
 };
 
+test "a spawned agent has its initial variables before its first run and keeps them in its journal" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Probe = struct {
+            core: *Core = undefined,
+            seen: [64]u8 = undefined,
+            len: usize = 0,
+
+            const Self = @This();
+
+            fn spawned(
+                ctx: ?*anyopaque,
+                run: tools.Context.Metadata,
+                _: ?*const Latch,
+                _: *Diagnostics,
+            ) anyerror!void {
+                const self: *Self = @ptrCast(@alignCast(ctx orelse return));
+                const json = try self.core.agentVars(testing.allocator, run.agent_id orelse return);
+                defer testing.allocator.free(json);
+                @memcpy(self.seen[0..json.len], json);
+                self.len = json.len;
+            }
+        };
+        var probe: Probe = .{};
+        var kinds: tools.agent.Agents = .{};
+        var registry = try agentRegistry(arena, &kinds);
+        registry.hooks = &.{.{ .name = "probe", .ctx = &probe, .agent_spawn = Probe.spawned }};
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var store: UnloadDir = try .init(io, &options, .immediately);
+        defer store.deinit();
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, store.sessions, UnloadDir.sid, "/work");
+        options.journal = journal;
+        {
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
+            defer harness.deinit();
+            probe.core = harness.core;
+            const spawned = harness.core.spawnFrom(arena, UnloadDir.sid, .{
+                .title = "triage",
+                .prompt = "go",
+                .vars = &.{ .{ .name = "triage.event", .json = "7" }, .{ .name = "route", .json = "\"wake\"" } },
+            });
+            try testing.expectEqual(1, spawned.ok.number);
+            try harness.waitQuiescent(UnloadDir.sid ++ "/1");
+        }
+        const wanted = "{\"triage.event\":7,\"route\":\"wake\"}";
+        try testing.expectEqualStrings(wanted, probe.seen[0..probe.len]);
+
+        var file: Journal = undefined;
+        var loaded = try file.openAgent(testing.allocator, io, store.sessions, UnloadDir.sid, 1, null);
+        defer file.close();
+        defer loaded.deinit(testing.allocator);
+        try testing.expectEqualStrings(wanted, loaded.agent_vars);
+    }
+}
+
 test "agent_spawn runs before an agent's first run and agent_quiescent runs once runs and jobs end" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
@@ -21172,9 +21259,9 @@ test "stop is available on a quiescent agent while an agent below it is busy" {
         defer harness.deinit();
 
         try expectActions(&harness, &.{"compact"});
-        const child = harness.core.spawnFrom(arena, harness.core.id, "one", null, "first", null);
+        const child = harness.core.spawnFrom(arena, harness.core.id, .{ .title = "one", .prompt = "first" });
         try harness.waitQuiescent(child.ok.agent);
-        const grandchild = harness.core.spawnFrom(arena, child.ok.agent, "two", null, "second", null);
+        const grandchild = harness.core.spawnFrom(arena, child.ok.agent, .{ .title = "two", .prompt = "second" });
         try harness.script.waitForStep(1);
         try testing.expect(harness.inspect(harness.core.id).quiescent);
         try testing.expect(harness.inspect(child.ok.agent).quiescent);
@@ -21245,15 +21332,27 @@ test "spawnFrom and agent__spawn accept optional cwd and reject invalid director
     }, options);
     defer harness.deinit();
 
-    const missing = harness.core.spawnFrom(arena, harness.core.id, "bad", null, "p", "../missing");
+    const missing = harness.core.spawnFrom(arena, harness.core.id, .{
+        .title = "bad",
+        .prompt = "p",
+        .cwd = "../missing",
+    });
     try testing.expect(missing == .err);
     try testing.expect(std.mem.find(u8, missing.err, "no such directory") != null);
 
-    const not_dir = harness.core.spawnFrom(arena, harness.core.id, "bad", null, "p", "../plain.txt");
+    const not_dir = harness.core.spawnFrom(arena, harness.core.id, .{
+        .title = "bad",
+        .prompt = "p",
+        .cwd = "../plain.txt",
+    });
     try testing.expect(not_dir == .err);
     try testing.expect(std.mem.find(u8, not_dir.err, "not a directory") != null);
 
-    const ok = harness.core.spawnFrom(arena, harness.core.id, "in other", null, "p-other", "../other");
+    const ok = harness.core.spawnFrom(arena, harness.core.id, .{
+        .title = "in other",
+        .prompt = "p-other",
+        .cwd = "../other",
+    });
     try testing.expect(ok == .ok);
     try testing.expectEqual(@as(u32, 1), ok.ok.number);
     try harness.waitQuiescent("s/1");
@@ -21366,13 +21465,16 @@ fn grandchildMessage(io: std.Io, unload: Core.Unload) !void {
 
     try testing.expectEqual(
         @as(u32, 1),
-        harness.core.spawnFrom(arena, UnloadDir.sid, "child", null, "init child", null).ok.number,
+        harness.core.spawnFrom(arena, UnloadDir.sid, .{ .title = "child", .prompt = "init child" }).ok.number,
     );
     try harness.waitQuiescent(UnloadDir.sid ++ "/1");
     try harness.waitQuiescent(UnloadDir.sid);
     try testing.expectEqual(
         @as(u32, 2),
-        harness.core.spawnFrom(arena, UnloadDir.sid ++ "/1", "grandchild", null, "init grand", null).ok.number,
+        harness.core.spawnFrom(arena, UnloadDir.sid ++ "/1", .{
+            .title = "grandchild",
+            .prompt = "init grand",
+        }).ok.number,
     );
     try harness.waitQuiescent(UnloadDir.sid ++ "/2");
     try harness.waitQuiescent(UnloadDir.sid ++ "/1");
@@ -21616,7 +21718,7 @@ test "messaging a child agent with no model selected holds without opening a wai
     defer harness.deinit();
     harness.log.skip = protocol_testing.isActionState;
 
-    const spawned = harness.core.spawnFrom(arena, harness.core.id, "Idle child", null, "first", null);
+    const spawned = harness.core.spawnFrom(arena, harness.core.id, .{ .title = "Idle child", .prompt = "first" });
     try testing.expect(spawned == .ok);
     try harness.script.waitForCount(1);
     try harness.waitIdle(spawned.ok.agent);
