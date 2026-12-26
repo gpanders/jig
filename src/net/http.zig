@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 
 const Locked = @import("../base/locked.zig").Locked;
 const logging = @import("../base/log.zig");
+const trace = @import("../base/trace.zig");
 const workaround = @import("../base/workaround.zig");
 const helpers = @import("../testing.zig");
 const tls = @import("tls.zig");
@@ -240,6 +241,8 @@ pub const Client = struct {
         port: u16,
         protocol: Protocol,
     ) RequestError!*Connection {
+        const span = trace.begin("http.acquire");
+        defer span.end();
         if (try self.findPooled(host_name, port, protocol)) |conn| return conn;
 
         const trust: ?*const tls.TrustStore = if (protocol == .tls) try self.ensureTrustStore() else null;
@@ -342,8 +345,13 @@ pub fn connectHost(
         addrs[0] = ip;
         break :blk addrs[0..1];
     } else |_| blk: {
+        const span = trace.begin("http.dns");
+        defer span.end();
         break :blk try resolve(io, host_name, port, &addrs);
     };
+
+    const span = trace.begin("http.tcp");
+    defer span.end();
     var last_err: Io.net.IpAddress.ConnectError = error.NetworkUnreachable;
     for (resolved) |*addr| {
         return addr.connect(io, .{ .mode = .stream }) catch |err| switch (err) {
@@ -783,6 +791,8 @@ const TlsConn = struct {
         };
         @memcpy(tc.connection.host_buf[0..host_name.bytes.len], host_name.bytes);
 
+        const span = trace.begin("http.tls");
+        defer span.end();
         tc.tls_stream.init(
             trust,
             host_name.bytes,
@@ -849,6 +859,8 @@ pub const Request = struct {
 
     fn sendBody(self: *Request, body: ?[]const u8) Writer.Error!void {
         assert(self.phase == .idle);
+        const span = trace.begin("http.send_body");
+        defer span.end();
         const conn = self.connection.?;
         errdefer conn.closing = true;
         self.phase = .sent;
@@ -863,6 +875,8 @@ pub const Request = struct {
 
     pub fn receiveHead(self: *Request) ReceiveHeadError!Response {
         assert(self.phase == .sent);
+        const span = trace.begin("http.wait_headers");
+        defer span.end();
         const conn = self.connection.?;
         errdefer conn.closing = true;
         for (0..informational_responses_max) |_| {

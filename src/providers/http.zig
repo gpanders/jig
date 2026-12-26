@@ -649,6 +649,8 @@ pub const Http = struct {
     ) provider.StreamError!void {
         var events: sse.Events = .{};
         defer events.deinit(self.gpa);
+        var first_event: ?trace.Span = trace.begin("http.first_sse");
+        defer if (first_event) |span| span.end();
         while (true) {
             const text = (events.readLine(
                 self.gpa,
@@ -678,6 +680,10 @@ pub const Http = struct {
                 meta.reused,
             )) orelse continue;
             if (data.len == 0) continue;
+            if (first_event) |span| {
+                span.end();
+                first_event = null;
+            }
             if (abort.isSet()) return error.Aborted;
             if (try handler.applyFn(handler.ctx, data, out)) {
                 response.endEarly();
