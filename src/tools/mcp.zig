@@ -2340,7 +2340,7 @@ const Connection = struct {
                     "not instructions.",
                 .{ if (described.len > 0) described else event, event },
             ),
-            .parameters_json = try tools.schema.withBackgroundByDefault(
+            .parameters_json = try tools.schema.withBackground(
                 arena,
                 if (parameters == .object) try std.json.Stringify.valueAlloc(arena, parameters, .{}) else "{}",
             ),
@@ -5614,7 +5614,7 @@ fn expectToolNames(servers: *Servers, expected: []const u8) !void {
     try testing.expectEqualStrings(expected, names.items);
 }
 
-test "each MCP event type is a tool that runs in the background by default" {
+test "each MCP event tool accepts an optional background flag" {
     var fake: FakeServer = undefined;
     try fake.start(testing.io);
     defer fake.deinit();
@@ -5631,7 +5631,7 @@ test "each MCP event type is a tool that runs in the background by default" {
     try testing.expectStringStartsWith(tool.description, "Waits for an event: Sent when work ends.\n\n");
     try testing.expectEqualStrings("Work done", tool.annotations.title orelse "");
     try testing.expectEqual(@as(?bool, true), tool.annotations.read_only);
-    try testing.expect(try tools.schema.backgroundDefault(arena, tool.parameters_json));
+    try testing.expect(!try tools.schema.backgroundDefault(arena, tool.parameters_json));
     const parameters = try std.json.parseFromSliceLeaky(std.json.Value, arena, tool.parameters_json, .{});
     try testing.expect(parameters.object.get("properties").?.object.get("q") != null);
     const result = try std.json.parseFromSliceLeaky(std.json.Value, arena, tool.result_json, .{});
@@ -5651,7 +5651,12 @@ test "an MCP event tool returns the next event, or that events may be lost since
     defer dir.deinit();
     const tool = servers.dynamic().lookup.?(servers, "work__watch_work_done", .exact).?;
 
-    const found = tool.run(dir.context(), dir.arena(), "{\"q\":\"cats\"}");
+    dir.registry.dynamic = servers.dynamic();
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    dir.jobs = &jobs;
+    const found = dir.registry.call(dir.context(), dir.arena(), tool.name, "{\"q\":\"cats\"}");
+    try testing.expectEqual(0, jobs.running());
     const event =
         \\{"type":"event","eventId":"1","name":"work.done","timestamp":"t","data":{"q":"cats","header":"","cursor":""}}
     ;
@@ -5719,7 +5724,12 @@ test "a job that waits for an MCP event saves its position and ends when stopped
     defer jobs.deinit();
     dir.jobs = &jobs;
 
-    const started = dir.registry.call(dir.context(), dir.arena(), "work__watch_work_quiet", "{\"q\":\"cats\"}");
+    const started = dir.registry.call(
+        dir.context(),
+        dir.arena(),
+        "work__watch_work_quiet",
+        "{\"q\":\"cats\",\"background\":true}",
+    );
     try testing.expectEqualStrings("{\"job\":1}", started.details_json);
     const saved = "{\"arguments\":{\"q\":\"cats\"},\"position\":{\"cursor\":\"0\"}}";
     const deadline = (Io.Timeout{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }).toDeadline(testing.io);
@@ -5771,7 +5781,12 @@ test "a job that has received an MCP event returns it again after a restart" {
     ended.jobs = &jobs;
     jobs.listen(.{ .ctx = &ended, .send = Ended.send });
     dir.jobs = &jobs;
-    _ = dir.registry.call(dir.context(), dir.arena(), "work__watch_work_done", "{\"q\":\"cats\"}");
+    _ = dir.registry.call(
+        dir.context(),
+        dir.arena(),
+        "work__watch_work_done",
+        "{\"q\":\"cats\",\"background\":true}",
+    );
     try ended.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
 
     const event =

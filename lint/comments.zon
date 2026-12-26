@@ -44,7 +44,7 @@
         .{ .path = "tools/bash.zig", .lines = 13 },
         .{ .path = "tools/diff.zig", .lines = 3 },
         .{ .path = "tools/edit.zig", .lines = 2 },
-        .{ .path = "tools/job.zig", .lines = 18 },
+        .{ .path = "tools/job.zig", .lines = 14 },
         .{ .path = "tools/lua.zig", .lines = 30 },
         .{ .path = "tools/mcp.zig", .lines = 16 },
         .{ .path = "tools/read.zig", .lines = 4 },

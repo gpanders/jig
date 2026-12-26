@@ -215,7 +215,7 @@ jig = {}
 ---@field description? string Tool description sent to the model.
 ---@field icon? string|false Opaque UI icon name for calls of this tool. Pass `false` to clear an inherited icon.
 ---@field prompt? string[]|fun(ctx: jig.PromptContext): string[]? Markdown guideline lines added as bullets to the system prompt while registered, or a function that builds them from the tools offered on each turn.
----@field parameters? table JSON Schema object for tool arguments. Each object schema's `properties` keys serialize in `required` order first, then remaining keys alphabetically. A property can set `visibility` to `"both"` (default) or `"lua"`. A `"lua"` property is left out of the schema sent to the model. A `background` property must be a boolean. Its `default` applies to calls that leave it out.
+---@field parameters? table JSON Schema object for tool arguments. Each object schema's `properties` keys serialize in `required` order first, then remaining keys alphabetically. A property can set `visibility` to `"both"` (default) or `"lua"`. A `"lua"` property is left out of the schema sent to the model. A `background` property must be a boolean. Omit the flag to start a job only when a step returns both a result and state.
 ---@field result? table JSON Schema for `execute`'s result, emitted in the tool's Lua stubs.
 ---@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"lua"` (inside `lua` only), or `"deferred"` (hidden until discovered).
 ---@field background? boolean Whether calls can run as background jobs. `true` (default) adds a `background` boolean parameter unless `parameters` declares one. `false` runs every call in the foreground.

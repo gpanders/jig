@@ -644,6 +644,7 @@ pub const Jobs = struct {
 
     /// Generic background task specification registered with `Jobs.startTask`.
     pub const Task = struct {
+        response: ?*Response = null,
         /// The job's id. Null for the next free id.
         id: ?u32 = null,
         /// Optional restart yield point checked dynamically for safe waits.
@@ -781,20 +782,60 @@ pub const Jobs = struct {
         });
     }
 
-    /// Starts a job with the original tool arguments and the next step state.
-    pub fn continueCall(
+    pub const Response = struct {
+        arena: Allocator,
+        initial: ?tools.Result,
+        name: []const u8,
+        result: tools.Result = undefined,
+
+        pub fn withJob(arena: Allocator, value: []const u8, id: u32) Allocator.Error![]const u8 {
+            return arena.print("{{\"job\":{d},\"result\":{s}}}", .{ id, value });
+        }
+
+        fn prepare(self: *Response, id: u32) Allocator.Error!void {
+            const arena = self.arena;
+            if (self.initial) |first| {
+                const value = if (first.details_json.len != 0)
+                    first.details_json
+                else
+                    try std.json.Stringify.valueAlloc(arena, first.text, .{});
+                self.result = first;
+                self.result.next = null;
+                self.result.details_json = try withJob(arena, value, id);
+                self.result.text = try arena.print("{s}{s}[job {d} continues in the background; " ++
+                    "check or stop it with the job__* tools]", .{
+                    first.text,
+                    if (first.text.len > 0) "\n" else "",
+                    id,
+                });
+            } else {
+                self.result = .{
+                    .text = try arena.print(
+                        "[started job {d} ({s}) in the background; check or stop it with the job__* tools]",
+                        .{ id, self.name },
+                    ),
+                    .details_json = try arena.print("{{\"job\":{d}}}", .{id}),
+                    .summary = try content.role(arena, try arena.print("job {d}", .{id}), .muted),
+                };
+            }
+        }
+    };
+
+    pub fn launch(
         self: *Jobs,
         ctx: tools.Context,
         tool: *const tools.Tool,
         args_json: []const u8,
-        state: []const u8,
-    ) Error!u32 {
-        try validateCheckpoint(self.gpa, args_json, state);
-        return self.startCallState(ctx, tool, args_json, .{
+        response: *Response,
+    ) Error!void {
+        const state = if (response.initial) |first| first.next orelse return error.InvalidState else "";
+        if (response.initial != null) try validateCheckpoint(self.gpa, args_json, state);
+        _ = try self.startCallState(ctx, tool, args_json, .{
             .tool = tool.name,
             .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
             .call_id = ctx.call.call_id,
             .next_state = state,
+            .response = response,
         });
     }
 
@@ -881,6 +922,7 @@ pub const Jobs = struct {
     }
 
     const CallLabels = struct {
+        response: ?*Response = null,
         id: ?u32 = null,
         tool: []const u8,
         label: []const u8,
@@ -915,6 +957,7 @@ pub const Jobs = struct {
 
         return self.startTask(agent_id, .{
             .id = labels.id,
+            .response = labels.response,
             .restart_point = &state.restart_point,
             .tool = labels.tool,
             .icon = tool.icon,
@@ -938,8 +981,20 @@ pub const Jobs = struct {
         tool: *const tools.Tool,
         args_json: []const u8,
     ) tools.Result {
-        const turn = ctx.turn orelse return tool.run(ctx, arena, args_json);
-        const detach = turn.detach orelse return tool.run(ctx, arena, args_json);
+        return self.runForeground(ctx, arena, tool, args_json, false);
+    }
+
+    pub fn runForeground(
+        self: *Jobs,
+        ctx: tools.Context,
+        arena: Allocator,
+        tool: *const tools.Tool,
+        args_json: []const u8,
+        automatic: bool,
+    ) tools.Result {
+        const run = if (automatic) &tools.Tool.runUntilOffer else &tools.Tool.run;
+        const turn = ctx.turn orelse return run(tool, ctx, arena, args_json);
+        const detach = turn.detach orelse return run(tool, ctx, arena, args_json);
         const state = self.gpa.create(DetachState) catch return tools.fail(arena, "out of memory", .{});
         const started = Io.Clock.awake.now(self.io);
         state.init(self, tool, ctx, args_json, &self.restart_yield, .{
@@ -952,8 +1007,9 @@ pub const Jobs = struct {
         var handed = false;
         defer if (!handed) state.destroy();
 
+        state.automatic = automatic;
         state.worker = self.io.concurrent(DetachState.exec, .{state}) catch {
-            return tool.run(ctx, arena, args_json);
+            return run(tool, ctx, arena, args_json);
         };
         state.has_worker = true;
 
@@ -1099,7 +1155,7 @@ pub const Jobs = struct {
         job.total = initial_total;
         job.read_to = initial_total - content.partialEnd(task.seen);
 
-        const maybe_listener = try self.reserveSlot(job);
+        const maybe_listener = try self.reserveSlot(job, task.response);
         const id = job.id;
         if (maybe_listener) |listener| {
             if (listener.on_start) |notify_start| {
@@ -1124,7 +1180,7 @@ pub const Jobs = struct {
     /// Adds `job` to the table and starts its task. Returns the listener to
     /// notify of the start. Leaves `job.ready` unset so `startTask` notifies
     /// observers before the worker task can emit output or finish.
-    fn reserveSlot(self: *Jobs, job: *Job) Error!?Ended {
+    fn reserveSlot(self: *Jobs, job: *Job, response: ?*Response) Error!?Ended {
         const guard = self.mutex.lock(self.io);
         defer guard.unlock(self.io);
         if (self.max_running) |limit| {
@@ -1137,6 +1193,7 @@ pub const Jobs = struct {
             self.next_id;
         if (chosen == 0 or chosen == std.math.maxInt(u32) or self.entries.contains(chosen)) return error.InvalidId;
         job.id = chosen;
+        if (response) |reply| try reply.prepare(chosen);
         job.task = try self.io.concurrent(Job.runTask, .{job});
         job.has_task = true;
         self.next_id = @max(self.next_id, chosen +| 1);
@@ -1788,6 +1845,7 @@ const CallState = struct {
 };
 
 const DetachState = struct {
+    automatic: bool = false,
     jobs: *Jobs,
     gpa: Allocator,
     io: Io,
@@ -1889,7 +1947,9 @@ const DetachState = struct {
     }
 
     fn exec(self: *DetachState) void {
-        self.result = self.call.tool.run(
+        const run = if (self.automatic) &tools.Tool.runUntilOffer else &tools.Tool.run;
+        self.result = run(
+            self.call.tool,
             self.call.ctx,
             self.call.arena.allocator(),
             self.call.args_json,
@@ -1975,6 +2035,13 @@ const DetachState = struct {
             self.has_worker = false;
         }
         const res = self.result orelse return .{ .status = .failed, .text = "out of memory" };
+        if (res.next) |state| {
+            self.call.ctx.call.job = handle;
+            self.call.ctx.call.background = true;
+            const arena = self.call.arena.allocator();
+            const final = self.call.tool.resumeFrom(self.call.ctx, arena, self.call.args_json, state);
+            return CallState.outcome(arena, handle, &self.call.restart_point, final);
+        }
         return CallState.outcome(self.call.arena.allocator(), handle, &self.call.restart_point, res);
     }
 
@@ -2786,7 +2853,7 @@ test "a job line cuts a long command between characters" {
     try std.testing.expectEqualStrings("job 1 (" ++ xs ++ "\u{2026}) completed after 1.0s", line);
 }
 
-test "the background flag and its default decide whether a call runs as a job" {
+test "only an explicit background flag launches a single-step call" {
     const testing = std.testing;
     const Registry = @import("registry.zig").Registry;
     const Stub = struct {
@@ -2864,13 +2931,11 @@ test "the background flag and its default decide whether a call runs as a job" {
         .runtime = .{ .direct_jobs = &jobs },
     };
 
-    // background = false runs in foreground and strips the background key.
     stub.gate.set(testing.io);
     const fg = reg.call(ctx, arena, "slow", "{\"x\":\"ok\",\"background\":false}");
     try testing.expect(!fg.is_error);
     try testing.expectEqualStrings("args={\"x\":\"ok\"}", fg.text);
 
-    // background = true returns immediately with a job number; job__wait reads the result.
     stub.gate.reset();
     defer stub.gate.set(testing.io);
     const started = reg.call(ctx, arena, "slow", "{\"x\":\"bg\",\"background\":true}");
@@ -2879,7 +2944,6 @@ test "the background flag and its default decide whether a call runs as a job" {
 
     try testing.expectEqual(0, (try jobs.continuing(arena, "agent-a")).len);
 
-    // Another agent cannot see or manage job 1.
     var other_ctx = ctx;
     other_ctx.env.metadata.agent_id = "agent-b";
     try testing.expect(reg.call(other_ctx, arena, "job__output", "{\"id\":1}").is_error);
@@ -2890,7 +2954,6 @@ test "the background flag and its default decide whether a call runs as a job" {
         reg.call(other_ctx, arena, "job__status", "{}").text,
     );
 
-    // Release job 1 and wait for it to finish.
     stub.gate.set(testing.io);
     const waited = reg.call(ctx, arena, "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(!waited.is_error);
@@ -2913,7 +2976,9 @@ test "the background flag and its default decide whether a call runs as a job" {
     try testing.expectEqual(tools.content.Role.muted, empty_list.summary[0].style.role);
     try testing.expectEqualStrings("no background jobs", empty_list.body[0].bundle.plain().?);
 
-    const auto_bg = reg.call(ctx, arena, "always_bg", "{}");
+    const omitted = reg.call(ctx, arena, "always_bg", "{}");
+    try testing.expectEqualStrings("args={}", omitted.text);
+    const auto_bg = reg.call(ctx, arena, "always_bg", "{\"background\":true}");
     try testing.expect(!auto_bg.is_error);
     try testing.expect(std.mem.find(u8, auto_bg.text, "job 2") != null);
     const auto_wait = reg.call(ctx, arena, "job__wait", "{\"id\":2,\"timeout\":5}");
@@ -4625,7 +4690,7 @@ test "a new job does not take an id reserved for a job that resumes later" {
     abort.set(testing.io);
 }
 
-test "a background call runs the first step in the caller and continues as a job" {
+test "an automatic launch returns the initial result and continues in a job" {
     const testing = std.testing;
     const Registry = @import("registry.zig").Registry;
     const Later = struct {
@@ -4635,6 +4700,7 @@ test "a background call runs the first step in the caller and continues as a job
             first_ran_in_turn = ctx.call.job == null;
             var result = tools.continueWith(arena, .{ .n = 1 });
             result.text = "started";
+            result.has_result = true;
             result.details_json = "{\"number\":1}";
             return result;
         }
@@ -4652,7 +4718,7 @@ test "a background call runs the first step in the caller and continues as a job
         .name = "later",
         .description = "Continues later.",
         .parameters_json = "{\"type\":\"object\",\"properties\":" ++
-            "{\"background\":{\"type\":\"boolean\",\"default\":true}}}",
+            "{\"background\":{\"type\":\"boolean\"}}}",
         .execute = Later.execute,
         .@"continue" = Later.step,
     });
@@ -4674,7 +4740,7 @@ test "a background call runs the first step in the caller and continues as a job
         "started\n[job 1 continues in the background; check or stop it with the job__* tools]",
         started.text,
     );
-    try testing.expectEqualStrings("{\"job\":1,\"number\":1}", started.details_json);
+    try testing.expectEqualStrings("{\"job\":1,\"result\":{\"number\":1}}", started.details_json);
     const done = reg.call(ctx, arena, "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(std.mem.find(u8, done.text, "finished") != null);
 }
@@ -4728,18 +4794,21 @@ test "Jobs.reserveId and resumeCall reject zero and max u32 ids without overflow
     jobs.shutdown();
 }
 
-test "continueInBackground runs final execute when jobs are full and rejects continuations without blocking" {
+test "a failed launch never retries an initial effect" {
     const testing = std.testing;
     const Registry = @import("registry.zig").Registry;
     const Flexible = struct {
         const Self = @This();
         continued: bool = false,
+        effects: usize = 0,
 
-        fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+        fn execute(target: *const tools.Tool, _: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
             if (std.mem.find(u8, args_json, "\"finish\":true") != null) {
                 return tools.plainResult(arena, "immediate", false);
             }
-            return tools.continueWith(arena, .{ .n = 1 });
+            const self: *Self = @ptrCast(@alignCast(target.ctx.?));
+            self.effects += 1;
+            return .{ .text = "started", .next = "1" };
         }
 
         fn step(self_tool: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
@@ -4758,7 +4827,7 @@ test "continueInBackground runs final execute when jobs are full and rejects con
         .name = "flexible",
         .description = "Optionally continues in background.",
         .parameters_json = "{\"type\":\"object\",\"properties\":" ++
-            "{\"background\":{\"type\":\"boolean\",\"default\":true}}}",
+            "{\"background\":{\"type\":\"boolean\"}}}",
         .ctx = &state,
         .execute = Flexible.execute,
         .@"continue" = Flexible.step,
@@ -4782,6 +4851,7 @@ test "continueInBackground runs final execute when jobs are full and rejects con
 
     const limited = reg.call(ctx, arena, "flexible", "{}");
     try testing.expect(limited.is_error);
+    try testing.expectEqual(1, state.effects);
     try testing.expect(std.mem.find(u8, limited.text, "maximum running jobs reached") != null);
     try testing.expect(!state.continued);
 
@@ -4795,6 +4865,81 @@ test "continueInBackground runs final execute when jobs are full and rejects con
 
     const unavailable = reg.call(no_jobs_ctx, arena, "flexible", "{}");
     try testing.expect(unavailable.is_error);
+    try testing.expectEqual(2, state.effects);
     try testing.expect(std.mem.find(u8, unavailable.text, "background jobs are not available") != null);
     try testing.expect(!state.continued);
+}
+
+test "an eager launch prepares its response before the first effect" {
+    const testing = std.testing;
+    const Registry = @import("registry.zig").Registry;
+    const Fixture = struct {
+        const Self = @This();
+        entered: Io.Event = .unset,
+        release: Io.Event = .unset,
+        effects: usize = 0,
+        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+
+        fn step(
+            target: *const tools.Tool,
+            ctx: tools.Context,
+            arena: Allocator,
+            args: []const u8,
+            state: ?[]const u8,
+        ) tools.Result {
+            if (state != null) return tools.plainResult(arena, "done", false);
+            const self: *Self = @ptrCast(@alignCast(target.ctx.?));
+            self.effects += 1;
+            if (std.mem.find(u8, args, "fail") != null) return tools.fail(arena, "failed step", .{});
+            if (ctx.call.job != null) {
+                self.entered.set(ctx.env.io);
+                self.release.waitTimeout(ctx.env.io, timeout) catch return tools.fail(arena, "timeout", .{});
+            }
+            return tools.continueWith(arena, false);
+        }
+    };
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+    var fixture: Fixture = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "gate",
+        .description = "Gated step.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"fail\":{\"type\":\"boolean\"}}}",
+        .ctx = &fixture,
+        .step = Fixture.step,
+    });
+    const registry = builder.registry();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    defer fixture.release.set(testing.io);
+    jobs.setMaxRunning(1);
+    var ctx = dir.context();
+    ctx.runtime = .{ .direct_jobs = &jobs };
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var response: Jobs.Response = .{ .arena = failing.allocator(), .initial = null, .name = "gate" };
+    try testing.expectError(error.OutOfMemory, jobs.launch(ctx, registry.find("gate").?, "{}", &response));
+    try testing.expectEqual(0, jobs.running());
+    try testing.expectEqual(0, fixture.effects);
+    const started = registry.call(ctx, arena, "gate", "{\"background\":true}");
+    try testing.expectEqualStrings("{\"job\":1}", started.details_json);
+    try fixture.entered.waitTimeout(testing.io, Fixture.timeout);
+    try testing.expectEqual(1, jobs.running());
+    try testing.expect(registry.call(ctx, arena, "gate", "{\"background\":true}").is_error);
+    fixture.release.set(testing.io);
+    const waited = registry.call(ctx, arena, "job__wait", "{\"id\":1,\"timeout\":5}");
+    try testing.expect(std.mem.find(u8, waited.text, "done") != null);
+    try testing.expectEqual(1, fixture.effects);
+    for ([_][]const u8{ "{}", "{\"background\":false}" }) |args| {
+        try testing.expectEqualStrings("done", registry.call(ctx, arena, "gate", args).text);
+    }
+    for ([_][]const u8{ "{\"fail\":true}", "{\"fail\":true,\"background\":false}" }) |args| {
+        try testing.expect(registry.call(ctx, arena, "gate", args).is_error);
+    }
+    const failed = registry.call(ctx, arena, "gate", "{\"fail\":true,\"background\":true}");
+    try testing.expectEqualStrings("{\"job\":2}", failed.details_json);
+    const report = registry.call(ctx, arena, "job__wait", "{\"id\":2,\"timeout\":5}");
+    try testing.expect(std.mem.find(u8, report.details_json, "\"status\":\"failed\"") != null);
+    try testing.expectEqual(6, fixture.effects);
 }

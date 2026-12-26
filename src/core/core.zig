@@ -5405,7 +5405,7 @@ pub const Core = struct {
         arena: std.mem.Allocator,
         req: tools.agent.SpawnRequest,
     ) tools.Result {
-        if (call.background and !self.jobs.hasCapacity()) {
+        if (call.automatic and !self.jobs.hasCapacity()) {
             return tools.fail(arena, "cannot start background job: maximum running jobs reached", .{});
         }
         const parent = env.metadata;
@@ -19315,7 +19315,7 @@ test "a lua script call of agent__spawn starts a parent-owned job that wakes the
             \\  title = "bg task", prompt = "look",
             \\})
             \\assert(err == nil, tostring(err))
-            \\assert(info and info.job == 1)
+            \\assert(info and info.job == 1 and info.result.number == 1)
             \\return "started"
         ;
         const lua_args = try std.json.Stringify.valueAlloc(arena, .{ .script = lua_script }, .{});
@@ -19648,13 +19648,17 @@ test "a root replay while a detached agent from lua runs shows its nested call a
         const file_path = try dir.write("note.txt", "hello\n");
         const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
         const journal = try testing.allocator.create(Journal);
-        errdefer testing.allocator.destroy(journal);
-        try journal.create(io, dir.tmp.dir, session_id, dir.root);
         var journal_owned = true;
+        errdefer if (journal_owned) testing.allocator.destroy(journal);
+        try journal.create(io, dir.tmp.dir, session_id, dir.root);
         errdefer if (journal_owned) journal.close();
 
         var kinds: tools.agent.Agents = .{};
-        const registry = try agentRegistry(arena, &kinds);
+        var gate: Blocker = .{ .io = io };
+        const base = try agentRegistry(arena, &kinds);
+        var builder: Registry.Builder = .{ .arena = arena, .tools = base.tools };
+        try builder.register((try gate.registry(arena)).find("block").?.*);
+        const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
         options.cwd = dir.root;
@@ -19665,6 +19669,8 @@ test "a root replay while a detached agent from lua runs shows its nested call a
         const lua_script =
             \\local res, err = jig.tools.agent.spawn({ title = "worker", prompt = "read note", background = true })
             \\assert(err == nil, tostring(err))
+            \\assert(res.job == 2 and res.result == nil)
+            \\assert(jig.tools.block({}))
             \\return res
         ;
         const lua_args = try std.json.Stringify.valueAlloc(arena, .{
@@ -19699,9 +19705,14 @@ test "a root replay while a detached agent from lua runs shows its nested call a
             .{ .text = &.{"agent ended"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
+        defer gate.go.set(io);
 
         try harness.submit("go");
         try harness.log.waitFor(.agent_started, 1);
+        try harness.script.waitForStep(2);
+        try harness.log.waitForRunEnds(1);
+        gate.go.set(io);
+        try harness.log.waitFor(.job_ended, 1);
         try harness.log.waitForRunEnds(2);
 
         try harness.sendFrom(late.deliveries(), .{ .subscribe = .{
@@ -23073,6 +23084,7 @@ test "when job limit is full, agent__message to parent succeeds while agent__spa
         try harness.script.waitForCount(6);
         try harness.waitIdle(harness.core.id);
 
+        harness.log.collect();
         const child_turn = harness.script.answered(3).?.messages;
         const spawn_res = resultText(child_turn, "s");
         const msg_res = resultText(child_turn, "m");

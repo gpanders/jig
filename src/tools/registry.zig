@@ -485,20 +485,23 @@ pub const Registry = struct {
             return Forward.run(ctx, arena, tool, run_args);
         }
         if (mode == .nested) return tool.run(ctx, arena, run_args);
-        if (split.background) {
-            if (tool.hasSteps()) return continueInBackground(ctx, arena, tool, run_args);
-            return startGenericJob(ctx, arena, tool, run_args);
-        }
-        const can_detach = ctx.turn != null and ctx.turn.?.detach != null;
-        if (can_detach and tool.background and !tool.handles_detach) {
-            if (ctx.runtime) |rt| {
-                if (rt.acquireJobs()) |lease| {
-                    defer lease.release();
-                    return lease.jobs.runDetachable(ctx, arena, tool, run_args);
+        if (split.background) return launch(ctx, arena, tool, run_args, null);
+        const automatic = !split.chosen and tool.background and tool.hasSteps();
+        const result = run: {
+            const can_detach = ctx.turn != null and ctx.turn.?.detach != null;
+            if (can_detach and tool.background and !tool.handles_detach) {
+                if (ctx.runtime) |rt| {
+                    if (rt.acquireJobs()) |lease| {
+                        defer lease.release();
+                        break :run lease.jobs.runForeground(ctx, arena, tool, run_args, automatic);
+                    }
                 }
             }
-        }
-        return tool.run(ctx, arena, run_args);
+            if (automatic) break :run tool.runUntilOffer(ctx, arena, run_args);
+            break :run tool.run(ctx, arena, run_args);
+        };
+        if (result.next == null) return result;
+        return launch(ctx, arena, tool, run_args, result);
     }
 
     /// Forwards one call's output to the caller's callback.
@@ -614,11 +617,10 @@ pub const Registry = struct {
         args_json: []const u8,
     ) (Allocator.Error || error{ InvalidBackground, ForegroundOnly })!Split {
         if (!tools.schema.mayHaveBackground(args_json)) {
-            const background = tool.background and try tools.schema.backgroundDefault(arena, tool.parameters_json);
-            return .{ .background = background, .args_json = args_json };
+            return .{ .background = false, .args_json = args_json };
         }
         const bg_schema = try tools.schema.backgroundSchema(arena, tool.parameters_json);
-        var background = tool.background and bg_schema.default;
+        var background = false;
         const flag = if (tool.background)
             tool.background_parameters_json != null or bg_schema.can_add or bg_schema.is_boolean
         else
@@ -634,41 +636,19 @@ pub const Registry = struct {
         };
     }
 
-    /// Runs the first step of `tool` in the caller and its continue steps
-    /// in a job.
-    fn continueInBackground(
+    fn launch(
         ctx: tools.Context,
         arena: Allocator,
         tool: *const Tool,
         args_json: []const u8,
+        initial: ?tools.Result,
     ) tools.Result {
-        if (args_json.len > tools.Jobs.max_restart_args_bytes) {
-            return tools.fail(arena, "arguments exceed {d} bytes", .{tools.Jobs.max_restart_args_bytes});
-        }
-        var first_ctx = ctx;
-        first_ctx.call.background = true;
-        const first = tool.evaluate(first_ctx, arena, args_json, null);
-        const state = first.next orelse return first;
-        if (first.is_error) return tools.fail(arena, "a failed step cannot continue", .{});
-        if (state.len > tools.CallOutput.maxStateBytes(state)) {
-            return tools.fail(arena, "continue state exceeds {d} bytes", .{tools.max_continue_state_bytes});
-        }
         const lease = (if (ctx.runtime) |rt| rt.acquireJobs() else null) orelse
             return tools.fail(arena, "background jobs are not available here", .{});
         defer lease.release();
-        const id = lease.jobs.continueCall(ctx, tool, args_json, state) catch |err|
-            return backgroundStartError(arena, err);
-        var result = first;
-        result.has_result = true;
-        result.next = null;
-        const note = "continues in the background; check or stop it with the job__* tools]";
-        result.text = (if (first.text.len > 0)
-            arena.print("{s}\n[job {d} {s}", .{ first.text, id, note })
-        else
-            arena.print("[job {d} {s}", .{ id, note })) catch return tools.fail(arena, "out of memory", .{});
-        result.details_json = withJob(arena, first.details_json, id) catch
-            return tools.fail(arena, "out of memory", .{});
-        return result;
+        var response: tools.Jobs.Response = .{ .arena = arena, .initial = initial, .name = tool.name };
+        lease.jobs.launch(ctx, tool, args_json, &response) catch |err| return backgroundStartError(arena, err);
+        return response.result;
     }
 
     fn backgroundStartError(arena: Allocator, err: tools.Jobs.Error) tools.Result {
@@ -679,57 +659,6 @@ pub const Registry = struct {
                 .{},
             ),
             else => tools.fail(arena, "cannot start background job: {s}", .{@errorName(err)}),
-        };
-    }
-
-    fn withJob(arena: Allocator, details_json: []const u8, id: u32) Allocator.Error![]const u8 {
-        const trimmed = std.mem.trim(u8, details_json, &std.ascii.whitespace);
-        if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') {
-            return arena.print("{{\"job\":{d}}}", .{id});
-        }
-        if (hasTopLevelJob(arena, trimmed)) return arena.dupe(u8, trimmed);
-        const inner = std.mem.trimStart(u8, trimmed[1..], &std.ascii.whitespace);
-        const separator = if (inner.len > 0 and inner[0] == '}') "" else ",";
-        return arena.print("{{\"job\":{d}{s}{s}", .{ id, separator, inner });
-    }
-
-    fn hasTopLevelJob(arena: Allocator, trimmed: []const u8) bool {
-        var scanner: std.json.Scanner = .initCompleteInput(arena, trimmed);
-        defer scanner.deinit();
-        if ((scanner.next() catch return false) != .object_begin) return false;
-        while (true) {
-            const key = scanner.nextAlloc(arena, .alloc_if_needed) catch return false;
-            switch (key) {
-                .object_end => return false,
-                .string, .allocated_string => |name| {
-                    if (std.mem.eql(u8, name, "job")) return true;
-                    scanner.skipValue() catch return false;
-                },
-                else => return false,
-            }
-        }
-    }
-
-    fn startGenericJob(
-        ctx: tools.Context,
-        arena: Allocator,
-        tool: *const Tool,
-        args_json: []const u8,
-    ) tools.Result {
-        const lease = (if (ctx.runtime) |rt| rt.acquireJobs() else null) orelse
-            return tools.fail(arena, "background jobs are not available here", .{});
-        defer lease.release();
-        const id = lease.jobs.startCall(ctx, tool, args_json) catch |err| return backgroundStartError(arena, err);
-        const text = arena.print(
-            "[started job {d} ({s}) in the background; check or stop it with the job__* tools]",
-            .{ id, tool.name },
-        ) catch return tools.fail(arena, "out of memory", .{});
-        const details_json = arena.print("{{\"job\":{d}}}", .{id}) catch "";
-        const summary = tools.content.role(arena, arena.print("job {d}", .{id}) catch "", .muted) catch &.{};
-        return .{
-            .text = text,
-            .details_json = details_json,
-            .summary = summary,
         };
     }
 
@@ -1789,26 +1718,63 @@ test "dynamic tools append after static tools without shadowing existing names" 
     try testing.expect(coming.settled);
 }
 
-test "withJob trims whitespace and avoids duplicate top-level job keys" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    try testing.expectEqualStrings("{\"job\":3}", try Registry.withJob(arena, "", 3));
-    try testing.expectEqualStrings("{\"job\":3,\"n\":1}", try Registry.withJob(arena, "\n\t {\"n\":1}\n", 3));
-    try testing.expectEqualStrings("{\"job\":3}", try Registry.withJob(arena, "\t{ \n }\r", 3));
+test "launch preserves each initial value after a state-only step" {
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+    const Fixture = struct {
+        fn step(_: *const Tool, _: tools.Context, _: Allocator, _: []const u8, state: ?[]const u8) tools.Result {
+            const input = state orelse return .{ .text = "", .has_result = false, .next = "false" };
+            if (std.mem.eql(u8, input, "false")) return .{ .text = "", .details_json = "false", .next = "1" };
+            if (std.mem.eql(u8, input, "1")) return .{ .text = "more", .details_json = "0", .next = "2" };
+            return .{ .text = "done", .details_json = "42" };
+        }
+    };
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "launch",
+        .description = "Launch",
+        .parameters_json = "{\"type\":\"object\"}",
+        .background = true,
+        .step = Fixture.step,
+    });
+    const registry = builder.registry();
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var ctx = dir.context();
+    try testing.expect(registry.call(ctx, arena, "launch", "{}").is_error);
+    ctx.runtime = .{ .direct_jobs = &jobs };
     try testing.expectEqualStrings(
-        "{\"job\":3,\"recipients\":[{\"number\":1,\"job\":2}]}",
-        try Registry.withJob(arena, "{\"recipients\":[{\"number\":1,\"job\":2}]}", 3),
+        "42",
+        registry.call(ctx, arena, "launch", "{\"background\":false}").details_json,
     );
     try testing.expectEqualStrings(
-        "{\"job\":9,\"n\":1}",
-        try Registry.withJob(arena, "  {\"job\":9,\"n\":1}  ", 3),
+        "{\"job\":1,\"result\":false}",
+        registry.call(ctx, arena, "launch", "{}").details_json,
     );
     try testing.expectEqualStrings(
-        "{\"n\":1,\"job\":9}",
-        try Registry.withJob(arena, "{\"n\":1,\"job\":9}", 3),
+        "{\"job\":2}",
+        registry.call(ctx, arena, "launch", "{\"background\":true}").details_json,
     );
+    for (1..3) |id| {
+        const waited = registry.call(ctx, arena, "job__wait", try arena.print("{{\"id\":{d},\"timeout\":5}}", .{id}));
+        try testing.expect(std.mem.find(u8, waited.details_json, "\"result\":42") != null);
+    }
+    for ([_][]const u8{
+        "false",
+        "0",
+        "\"\"",
+        "null",
+        "[]",
+        "{}",
+        "{\"job\":9}",
+        "{\"recipients\":[{\"job\":2}]}",
+    }) |value| {
+        try testing.expectEqualStrings(
+            try arena.print("{{\"job\":3,\"result\":{s}}}", .{value}),
+            try tools.Jobs.Response.withJob(arena, value, 3),
+        );
+    }
 }
 
 test "unicode-escaped background arguments route to background and strip the flag" {

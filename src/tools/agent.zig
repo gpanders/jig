@@ -61,9 +61,7 @@ pub const Agents = struct {
     }
 };
 
-/// Lua calls run as jobs unless they pass `background = false`. The
-/// property is left out of the model's schema, so its calls always run as jobs.
-const lua_background = "{\"type\":\"boolean\",\"default\":true,\"visibility\":\"lua\",\"description\":\"" ++
+const lua_background = "{\"type\":\"boolean\",\"visibility\":\"lua\",\"description\":\"" ++
     schema.background_description ++ " Pass false to wait for the result.\"}";
 
 /// The `agent__spawn` tool, which starts child agents through `ctx.runtime`.

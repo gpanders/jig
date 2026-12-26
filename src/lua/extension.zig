@@ -3712,7 +3712,7 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
         exec_at = lt.base.?;
     }
     const result = exec_at.execute(exec_at, ctx, arena, args_json);
-    if (result.next != null and !ctx.call.background) return result;
+    if (result.next != null and !(ctx.call.automatic and result.has_result)) return result;
     return renderNative(self, ctx, arena, result);
 }
 
@@ -11412,7 +11412,7 @@ test "turn_start parameter edits update lua_parameters_json and strip lua-only p
             \\end)
             \\jig.on("turn_start", function(_, event)
             \\  assert(event.tools["agent.spawn"].parameters.properties.extra.type == "string")
-            \\  assert(event.tools["agent.spawn"].parameters.properties.background.default == true)
+            \\  assert(event.tools["agent.spawn"].parameters.properties.background.default == nil)
             \\  assert(event.tools.read.parameters.properties.secret.visibility == "lua")
             \\  event.tools.read.parameters.properties.visible = { type = "boolean" }
             \\end)
@@ -11430,7 +11430,7 @@ test "turn_start parameter edits update lua_parameters_json and strip lua-only p
         try testing.expect(std.mem.find(u8, spawn.parameters_json, "\"extra\"") != null);
         try testing.expect(std.mem.find(u8, spawn.parameters_json, "\"background\"") == null);
         try testing.expect(std.mem.find(u8, spawn.lua_parameters_json, "\"extra\"") != null);
-        try testing.expect(std.mem.find(u8, spawn.lua_parameters_json, "\"default\":true") != null);
+        try testing.expect(std.mem.find(u8, spawn.lua_parameters_json, "\"default\":true") == null);
 
         const msg = shown.tools.get("agent__message").?;
         try testing.expect(std.mem.find(u8, msg.parameters_json, "\"to\"") != null);
@@ -13535,7 +13535,7 @@ test "Lua tools declare a background flag, run in background as coroutines, and 
             ctx,
             t.dir.arena(),
             "always_bg",
-            try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{hello_path}),
+            try t.dir.arena().print("{{\"background\":true,\"path\":\"{s}\"}}", .{hello_path}),
         );
         try testing.expect(!started.is_error);
         try testing.expect(std.mem.find(u8, started.text, "job 1") != null);
@@ -14143,6 +14143,7 @@ test "jig.tool two-level extends inherits continue and runs derived renderresult
     const NativeStepper = struct {
         fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             var res = tools.continueWith(arena, .{ .n = @as(u32, 41) });
+            res.has_result = true;
             res.text = "started";
             res.details_json = "{\"val\":10}";
             return res;
@@ -14214,7 +14215,7 @@ test "jig.tool two-level extends inherits continue and runs derived renderresult
         try testing.expect(!res_c.is_error);
         try testing.expectEqualStrings("C:2", res_c.summary[0].text);
 
-        const res_nat = t.call("nat_c", "{}");
+        const res_nat = t.call("nat_c", "{\"background\":false}");
         try testing.expect(!res_nat.is_error);
         try testing.expectEqualStrings("NC:42", res_nat.summary[0].text);
 
@@ -14227,7 +14228,7 @@ test "jig.tool two-level extends inherits continue and runs derived renderresult
         bg_ctx.runtime = .{ .direct_jobs = &jobs, .tools = .{ .registry = &made } };
         bg_ctx.env.metadata = .{ .agent = &agents.default, .agent_id = "s" };
 
-        const res_bg = made.call(bg_ctx, t.dir.arena(), "nat_c", "{\"background\":true}");
+        const res_bg = made.call(bg_ctx, t.dir.arena(), "nat_c", "{}");
         try testing.expect(!res_bg.is_error);
         try testing.expectEqualStrings("NC:10", res_bg.summary[0].text);
         const waited = made.call(bg_ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
@@ -14510,10 +14511,10 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
         const ext_agent = made.find("agent__spawn").?;
         try testing.expectEqualStrings("Custom agent.", ext_agent.description);
         try testing.expect(ext_agent.background);
-        try testing.expect(try tools.schema.backgroundDefault(arena, ext_agent.parameters_json));
+        try testing.expect(!try tools.schema.backgroundDefault(arena, ext_agent.parameters_json));
         const ext_agent_model = try ext_agent.definition(arena);
         try testing.expect(std.mem.find(u8, ext_agent_model.parameters_json, "background") == null);
-        try testing.expect(std.mem.find(u8, ext_agent_model.lua_parameters_json, "\"default\":true") != null);
+        try testing.expect(std.mem.find(u8, ext_agent_model.lua_parameters_json, "\"default\":true") == null);
         try testing.expect(ext_agent.prompt_for != null);
         var offered: tools.Set = .empty;
         try offered.put(arena, "agent__spawn", try ext_agent.definition(arena));

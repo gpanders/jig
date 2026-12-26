@@ -25,11 +25,11 @@ A reply can contain several tool calls. jig runs up to 16 calls at the same time
 
 Any tool can declare a `background` parameter. A call with `background` set to true runs as a job: the call returns at once with a job id, and the work continues. Its completion arrives later as a post (section 4).
 
-One rule decides whether a call runs in the background, whoever makes it: the model, a `lua` script, or an extension. A call runs as a job when its `background` argument is true, or when it leaves the argument out and the tool's default is true. `agent__spawn` and `agent__message` default to true and hide the parameter from the model, so a model's spawn never blocks its turn.
+The same rule applies to calls from the model and from a `lua` script. With `background` set to true, the job starts before the first step. With false, the caller waits for the final result. Without the argument, the call runs inline until a step returns both a result and the state of its next step. The caller then gets that result and the job id, and the job runs the remaining steps. `agent__spawn` returns the new agent's number this way, so a model's spawn never blocks its turn. A call through `ctx.tools.<name>.execute` always waits.
 
 ## Calls in steps
 
-A call can run as a series of steps. Each step returns either a result or the saved state of its next step, as JSON. A job stores the state of its current step.
+A call can run as a series of steps. Each step returns a result, the saved state of its next step as JSON, or both. A job stores the state of its current step.
 
 Steps make background work survive a restart (section 7). A job in the middle of a step does not block the restart. The new core starts the job again with the same id and runs the next step from the saved state. The wait for a child agent is such a step, so a restart does not end it. A tool without steps has no saved state, so a restart waits for it to finish or stops it.
 

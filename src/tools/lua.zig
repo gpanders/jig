@@ -343,9 +343,6 @@ fn appendToolSignature(
         .type_text = "table",
         .optional = true,
     };
-    if (def.background and try tools.schema.backgroundDefault(arena, params_json)) {
-        try out.appendSlice(arena, "--- background defaults to true\n");
-    }
     if (param_info.optional) {
         try out.print(arena, "---@param args? {s}\n", .{param_info.type_text});
     } else {
@@ -5476,10 +5473,10 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
     });
     try offered.put(arena, "always_bg", .{
-        .description = "Runs in background by default.",
+        .description = "Accepts a background flag.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}}}",
         .lua_parameters_json = "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}," ++
-            "\"background\":{\"type\":\"boolean\",\"default\":true,\"visibility\":\"lua\"}}}",
+            "\"background\":{\"type\":\"boolean\",\"visibility\":\"lua\"}}}",
         .background = true,
     });
     try offered.put(arena, "cm_only", .{
@@ -5594,8 +5591,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         std.mem.find(
             u8,
             desc,
-            "--- background defaults to true\n" ++
-                "---@param args? { msg?: string, background?: boolean }\n" ++
+            "---@param args? { msg?: string, background?: boolean }\n" ++
                 "---@return any result, string? err\n" ++
                 "function jig.tools.always_bg(args) end",
         ) != null,
@@ -6297,7 +6293,7 @@ test "lua tool exposes jig.json encode, decode, array, and null within the VM me
     try testing.expectEqualStrings("false", big.text);
 }
 
-test "a lua script call of a tool whose background defaults to true runs as a job unless it passes false" {
+test "a lua script explicitly selects foreground or background execution" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
 
@@ -6332,9 +6328,9 @@ test "a lua script call of a tool whose background defaults to true runs as a jo
     var builder: Registry.Builder = try .init(dir.arena());
     try builder.register(.{
         .name = "always_bg",
-        .description = "Runs in the background by default.",
+        .description = "Accepts a background flag.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}," ++
-            "\"background\":{\"type\":\"boolean\",\"default\":true,\"visibility\":\"lua\"}}}",
+            "\"background\":{\"type\":\"boolean\",\"visibility\":\"lua\"}}}",
         .ctx = &probe,
         .execute = Probe.exec,
     });
@@ -6350,7 +6346,7 @@ test "a lua script call of a tool whose background defaults to true runs as a jo
     const sync_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\local info = jig.catalog.describe("always_bg")
-        \\assert(info.parameters.properties.background.default == true)
+        \\assert(info.parameters.properties.background.default == nil)
         \\local text, err = jig.tools.always_bg({ msg = "hi", background = false })
         \\assert(err == nil, tostring(err))
         \\return text
@@ -6367,7 +6363,7 @@ test "a lua script call of a tool whose background defaults to true runs as a jo
 
     const bg_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
-        \\local started, err = jig.tools.always_bg({ msg = "later" })
+        \\local started, err = jig.tools.always_bg({ msg = "later", background = true })
         \\assert(err == nil, tostring(err))
         \\assert(started.job == 1, "expected job id")
         \\local waited

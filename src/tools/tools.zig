@@ -213,6 +213,7 @@ pub const Call = struct {
     /// primitives can unwind cleanly at safe points on graceful restart.
     restart: ?*RestartPoint = null,
     in_background: bool = false,
+    automatic: bool = false,
     /// Set when this call runs in the background.
     background: bool = false,
     /// Active background job handle for this call, allowing a tool to hand off
@@ -311,6 +312,7 @@ pub const Call = struct {
         var nested = self;
         nested.in_background = self.in_background or self.background;
         nested.background = false;
+        nested.automatic = false;
         nested.job = null;
         if (self.job != null) nested.restart = null;
         nested.callback = null;
@@ -327,6 +329,7 @@ pub const Call = struct {
             @field(out, name) = switch (tag) {
                 .abort, .hidden, .script => @field(self, name),
                 .background, .in_background => true,
+                .automatic => false,
                 .call_id => try arena.dupe(u8, self.call_id),
                 .call_summary => try arena.dupe(u8, self.call_summary),
                 .stopped, .restart, .job, .detail, .output, .progress, .nested, .callback, .written => null,
@@ -829,9 +832,7 @@ pub const Tool = struct {
     ) Allocator.Error!?content.Content = null,
     /// Semantic hints about the tool's effects.
     annotations: Annotations = .{},
-    /// Whether calls of this tool may run as background jobs. A call runs as
-    /// a job when its `background` argument, or that property's `default` in
-    /// `parameters_json`, is true.
+    /// Whether calls may run as background jobs.
     background: bool = true,
     /// Whether the tool outputs values of its `result` type, such as events.
     /// Its signature then shows the function that receives them.
@@ -896,6 +897,12 @@ pub const Tool = struct {
         return self.drive(ctx, arena, args_json, state_json);
     }
 
+    pub fn runUntilOffer(self: *const Tool, ctx: Context, arena: Allocator, args: []const u8) Result {
+        var caller = ctx;
+        caller.call.automatic = true;
+        return self.drive(caller, arena, args, null);
+    }
+
     fn drive(
         self: *const Tool,
         ctx: Context,
@@ -931,6 +938,11 @@ pub const Tool = struct {
                     error.OutOfMemory => fail(arena, "out of memory", .{}),
                 };
             };
+            if (ctx.call.automatic and pending.has_result) {
+                backing.free(copy);
+                if (kept == null) return pending;
+                return owned.dupe(arena, pending) catch fail(arena, "out of memory", .{});
+            }
             if (kept) |previous| backing.free(previous);
             kept = copy;
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
