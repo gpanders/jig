@@ -434,7 +434,6 @@ pub const background_description =
 pub const BackgroundSchema = struct {
     declared: bool = false,
     is_boolean: bool = false,
-    default: bool = false,
     can_add: bool = false,
 };
 
@@ -473,21 +472,11 @@ pub fn backgroundSchema(
     if (property != .object) return .{ .declared = true };
     const kind = property.object.get("type") orelse return .{ .declared = true };
     const is_boolean = kind == .string and std.mem.eql(u8, kind.string, "boolean");
-    const default_val = property.object.get("default");
-    const default = is_boolean and default_val != null and default_val.? == .bool and default_val.?.bool;
     return .{
         .declared = true,
         .is_boolean = is_boolean,
-        .default = default,
         .can_add = false,
     };
-}
-
-/// The `default` of the `background` property of `parameters_json`, or false
-/// when it sets none.
-pub fn backgroundDefault(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error!bool {
-    if (!mayHaveBackground(parameters_json)) return false;
-    return (try backgroundSchema(arena, parameters_json)).default;
 }
 
 const max_order_depth: usize = 32;
@@ -755,31 +744,27 @@ test "the model's schema leaves out lua-only properties and the visibility keywo
     try std.testing.expectEqual(named_visibility.ptr, (try forModel(arena, named_visibility)).ptr);
 }
 
-test "the background flag of a schema has a default and a boolean type" {
+test "backgroundSchema reports declaration, boolean type, and addability" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const flag = "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"boolean\",\"default\":true}}}";
-    try std.testing.expect(try backgroundDefault(arena, flag));
     try std.testing.expectEqual(
-        BackgroundSchema{ .declared = true, .is_boolean = true, .default = true, .can_add = false },
+        BackgroundSchema{ .declared = true, .is_boolean = true, .can_add = false },
         try backgroundSchema(arena, flag),
     );
     const fill = "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"string\",\"default\":\"red\"}}}";
-    try std.testing.expect(!try backgroundDefault(arena, fill));
     try std.testing.expectEqual(
-        BackgroundSchema{ .declared = true, .is_boolean = false, .default = false, .can_add = false },
+        BackgroundSchema{ .declared = true, .is_boolean = false, .can_add = false },
         try backgroundSchema(arena, fill),
     );
     const untyped = "{\"type\":\"object\",\"properties\":{\"background\":{\"default\":true}}}";
-    try std.testing.expect(!try backgroundDefault(arena, untyped));
     try std.testing.expectEqual(
-        BackgroundSchema{ .declared = true, .is_boolean = false, .default = false, .can_add = false },
+        BackgroundSchema{ .declared = true, .is_boolean = false, .can_add = false },
         try backgroundSchema(arena, untyped),
     );
-    try std.testing.expect(!try backgroundDefault(arena, "{\"type\":\"object\"}"));
     try std.testing.expectEqual(
-        BackgroundSchema{ .declared = false, .is_boolean = false, .default = false, .can_add = true },
+        BackgroundSchema{ .declared = false, .is_boolean = false, .can_add = true },
         try backgroundSchema(arena, "{\"type\":\"object\"}"),
     );
     try std.testing.expectEqual(BackgroundSchema{}, try backgroundSchema(arena, "not json"));

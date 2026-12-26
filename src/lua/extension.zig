@@ -3415,7 +3415,11 @@ const ToolRun = struct {
         c.lua_setfield(state, -2, "output");
         lua.pushToolValue(state, input);
         if (self.state_json) |saved| {
-            lua.pushToolValue(state, jsonOrNull(state, self.arena, saved));
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.arena, saved, .{}) catch {
+                self.problem = "the state is not JSON";
+                return null;
+            };
+            lua.pushToolValue(state, parsed);
         } else c.lua_pushnil(state);
         return 3;
     }
@@ -3509,7 +3513,7 @@ const ToolRun = struct {
     ) bool {
         if (std.mem.eql(u8, inner.text, text)) return true;
         if (inner.details_json.len == 0 or details_json.len == 0) return false;
-        lua.pushJson(state, jsonOrNull(state, self.arena, inner.details_json));
+        lua.pushToolValue(state, jsonOrNull(state, self.arena, inner.details_json));
         defer c.lua_settop(state, -2);
         return std.mem.eql(u8, encode(state, self.arena, -1, "ctx.tools"), details_json);
     }
@@ -3698,7 +3702,7 @@ fn runTool(
     var output = CallOutput.init(lt.host.gpa, arena, ctx) catch return tools.fail(arena, "out of memory", .{});
     defer output.deinit();
     const input = if (saved) |value| output.restore(arena, value) catch
-        return tools.fail(arena, "invalid saved output", .{}) else null;
+        return tools.fail(arena, "out of memory", .{}) else null;
     return dispatchStep(self, ctx, arena, args, input, &output);
 }
 
@@ -4982,7 +4986,7 @@ fn findTool(state_or_null: ?State) callconv(.c) c_int {
         return 1;
     };
     const is_base = target == own.previous or (own_base != null and target == own_base.?);
-    c.lua_createtable(state, 0, 4);
+    c.lua_createtable(state, 0, 5);
     inline for (.{
         .{ "execute", executeTool },
         .{ "step", stepTool },
@@ -5018,8 +5022,8 @@ fn invokeTool(state_or_null: ?State, manual: bool) c_int {
     if (method != .execute) {
         lua.raise(
             state,
-            "ctx.tools.{s}.execute works only in step, not in {s}",
-            .{ target.name, method.name() },
+            "ctx.tools.{s}.{s} works only in step, not in {s}",
+            .{ target.name, if (manual) "step" else "execute", method.name() },
         );
     }
     const replaced = c.lua_toboolean(state, c.lua_upvalueindex(3)) != 0;
@@ -5066,7 +5070,7 @@ fn invokeTool(state_or_null: ?State, manual: bool) c_int {
     } else if (manual) {
         nested.ctx.call.cooperation = running.ctx.call.cooperation;
     }
-    if (replaced) nested.ctx.call.written = running.written;
+    if (replaced and current.parent == null) nested.ctx.call.written = running.written;
     return host.lua_actor.wait(state, &nested.wait, executedTool, @intCast(@intFromPtr(nested)));
 }
 
@@ -5256,7 +5260,7 @@ const NestedCall = struct {
     /// not write into `CallOutput` themselves contribute their text once done.
     fn runItself(self: *NestedCall, arena: Allocator) tools.Result {
         if (self.manual) return self.target.evaluate(self.ctx, arena, self.args, self.saved);
-        const written = self.running.written orelse return self.target.run(self.ctx, arena, self.args);
+        const written = self.ctx.call.written orelse return self.target.run(self.ctx, arena, self.args);
         const before_total = written.total;
         const before_note = written.note.items.len;
         const result = self.target.run(self.ctx, arena, self.args);
@@ -5289,7 +5293,10 @@ fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callco
     const count = pushResult(state, nested.arena, copy);
     if (!nested.manual) return count;
     if (copy.next) |next| {
-        lua.pushToolValue(state, jsonOrNull(state, nested.arena, next));
+        const unwrapped = CallOutput.unwrapState(nested.arena, next) catch outOfMemory(state);
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, nested.arena, unwrapped, .{}) catch
+            lua.raise(state, "ctx.tools.{s}.step returned invalid state JSON", .{nested.target.name});
+        lua.pushToolValue(state, parsed);
     } else c.lua_pushnil(state);
     return 3;
 }
@@ -13347,8 +13354,6 @@ test "example extensions load and run their tools and hooks" {
     // A tool with no arguments.
     try testing.expect(std.mem.find(u8, t.call("now", "{}").text, "T") != null);
 
-    try testing.expect(!try tools.schema.backgroundDefault(arena, made.find("build").?.parameters_json));
-
     // An extension action that launches the web UI.
     var saw_web = false;
     for (t.host.custom_actions.inner.entries.items) |action| {
@@ -14527,7 +14532,6 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
         const ext_agent = made.find("agent__spawn").?;
         try testing.expectEqualStrings("Custom agent.", ext_agent.description);
         try testing.expect(ext_agent.background);
-        try testing.expect(!try tools.schema.backgroundDefault(arena, ext_agent.parameters_json));
         const ext_agent_model = try ext_agent.definition(arena);
         try testing.expect(std.mem.find(u8, ext_agent_model.parameters_json, "background") == null);
         try testing.expect(std.mem.find(u8, ext_agent_model.lua_parameters_json, "\"default\":true") == null);
@@ -23287,4 +23291,39 @@ test "Lua scripts preserve job offers and two return values" {
     const args = try std.json.Stringify.valueAlloc(t.dir.arena(), .{ .script = script }, .{});
     const result = t.call("lua", args);
     try testing.expectEqualStrings("ok", result.text);
+}
+
+test "ctx.tools.step returns unwrapped state when callee writes output and names step in render errors" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool { name = "noisy", step = function(ctx, args, state)
+        \\  if state == nil then
+        \\    ctx.output("first line\n")
+        \\    return nil, nil, { count = 1, flag = true }
+        \\  end
+        \\  assert(state.count == 1 and state.flag == true and state["jig:output"] == nil)
+        \\  ctx.output("second line\n")
+        \\  return { done = state.count + 1 }
+        \\end }
+        \\jig.tool { name = "caller", step = function(ctx)
+        \\  local r1, e1, s1 = ctx.tools.noisy.step({})
+        \\  assert(r1 == nil and e1 == nil and type(s1) == "table")
+        \\  assert(s1.count == 1 and s1.flag == true and s1["jig:output"] == nil)
+        \\  local r2, e2, s2 = ctx.tools.noisy.step({}, s1)
+        \\  assert(e2 == nil and s2 == nil and r2.done == 2)
+        \\  return "ok"
+        \\end, rendercall = function(ctx)
+        \\  local ok, err = pcall(ctx.tools.noisy.step, {})
+        \\  assert(not ok and tostring(err):find("ctx.tools.noisy.step works only in step", 1, true))
+        \\  return "caller"
+        \\end }
+    );
+    const result = t.call("caller", "{}");
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("ok", result.text);
+    const caller = t.made.find("caller").?;
+    const rendered = try caller.render_call.?(caller, .{ .cwd = t.dir.root }, t.dir.arena(), "{}");
+    try testing.expect(rendered != null);
 }

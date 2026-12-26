@@ -316,7 +316,6 @@ pub const Call = struct {
         nested.automatic = false;
         nested.job_id = null;
         nested.cooperation = null;
-        if (self.job_id != null) nested.restart = null;
         nested.callback = null;
         nested.written = null;
         return nested;
@@ -684,7 +683,7 @@ pub const Result = struct {
     summary: content.Content = &.{},
     body: content.Body = &.{},
     /// The JSON state of the call's next step. A call whose step returns it
-    /// has not finished: `Tool.continue` runs the next step from the state.
+    /// has not finished: `Tool.step` runs the next step from the state.
     next: ?[]const u8 = null,
 
     /// Structured result JSON for the session journal, or empty when none applies.
@@ -819,7 +818,7 @@ pub const Tool = struct {
         args_json: []const u8,
     ) Allocator.Error!?RenderedCall = null,
     /// How a UI shows a result of this tool that did not fail, from its text
-    /// and details, or null when only `execute` sets how it shows.
+    /// and details, or null when the step result already sets how it displays.
     render_result: ?*const fn (
         tool: *const Tool,
         arena: Allocator,
@@ -903,6 +902,7 @@ pub const Tool = struct {
         restored: ?[]const u8,
         owner: ?Jobs.Handle,
     ) Result {
+        std.debug.assert(!(ctx.call.automatic and owner != null));
         if (ctx.call.abort.isSet()) return fail(arena, "interrupted", .{});
         var pending = if (restored) |state|
             Result{ .text = "", .has_result = false, .next = state }

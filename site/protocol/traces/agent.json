@@ -418,7 +418,6 @@
     },
     "started_ms": 1767268800022,
     "status": null,
-    "code": null,
     "result": [],
     "ended_ms": null
    }
@@ -703,7 +702,6 @@
    "params": {
     "id": "20260101T120000-5e55a1d0/1",
     "status": "stopped",
-    "code": null,
     "result": [
      {
       "bundle": {

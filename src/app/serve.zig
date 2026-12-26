@@ -1105,7 +1105,10 @@ pub const Replacer = struct {
         const arena = scratch.allocator();
         const argv = try flags.argsOf(arena, start, self.args, session_id, selected);
         var env = try self.env.clone(arena);
-        if (restart_id) |id| try env.put(restart_key, try arena.print("{d}", .{id}));
+        if (restart_id) |id|
+            try env.put(restart_key, try arena.print("{d}", .{id}))
+        else
+            _ = env.swapRemove(restart_key);
         return std.process.replace(self.io, .{ .argv = argv, .environ_map = &env });
     }
 };

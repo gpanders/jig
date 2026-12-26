@@ -4202,6 +4202,11 @@ fn handleRestartExec(self: *Loop, reply: Reply, force: bool) void {
     if (!force and !self.restart_forced) {
         self.core.jobs.setWatchSafeWait(true);
         self.core.jobs.prepare();
+        if (self.core.jobs.preparationFailed()) {
+            self.clearRestartState(true);
+            self.sendNotice(.err, "cannot restart: a background job could not save its state");
+            return self.fail(reply, .restart_failed);
+        }
     }
     if (self.atRestartSafePoint(force or self.restart_forced)) {
         self.beginRestart(reply);
@@ -4464,7 +4469,9 @@ fn beginRestart(self: *Loop, reply: ?Reply) void {
     self.core.jobs.setWatchSafeWait(false);
     self.core.jobs.setRestartYield(false);
     self.flushPendingForRestart() catch |err| {
+        const had_pending = self.restart_broadcast_state != .none;
         self.clearRestartState(true);
+        if (had_pending) self.broadcastUis(.{ .restart_pending = .none }, null);
         if (reply) |direct| self.fail(direct, .restart_failed);
         var buffer: [128]u8 = undefined;
         return self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
@@ -4522,9 +4529,15 @@ fn flushPendingForRestart(self: *Loop) !void {
             try session.history.ensureUnusedCapacity(self.core.gpa, agent.queued.items.len + agent.events.items.len);
         }
         try self.addEvents(agent);
-        const queued = self.takeQueued(agent);
-        try session.addPrompts(queued.items(), queued.time);
-        if (should_resume) agent.resume_on_restart = true;
+        while (agent.queued.items.len > 0) {
+            const queued = self.takeQueued(agent);
+            try session.addPrompts(queued.items(), queued.time);
+        }
+        if (should_resume) {
+            agent.resume_on_restart = true;
+            setFact(agent, .restored);
+        }
+        self.advanceAgent(agent, .input_dropped);
     }
 }
 
@@ -4678,8 +4691,10 @@ fn clearRestartState(self: *Loop, resume_paused: bool) void {
     defer self.tree.unlockPointers();
     var all = self.tree.iterate();
     while (all.next()) |agent| {
+        const was_flushed = agent.machine().resume_pending;
         agent.resume_on_restart = false;
         self.advanceAgent(agent, .{ .unpause = resume_paused });
+        if (was_flushed) self.advanceAgent(agent, .{ .resume_run = resume_paused });
     }
     self.syncAllIdleCompress();
 }

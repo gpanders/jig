@@ -44,15 +44,20 @@ pub fn explain(
             "sandbox denied {s}{s}{s} by {s}",
             .{ what, if (target.len == 0) "" else " ", target, denial.process },
         );
-        const hints = if (env.sandbox) |limits| limits.hints else null;
-        if (access != null and hints != null and denial.target.len > 0) {
-            const names = try hints.?.may(hints.?.ctx, arena, env.sandbox.?.places, access.?, denial.target);
-            if (names.len > 0) {
-                try out.print(
-                    arena,
-                    "; {s} may {s} there",
-                    .{ try std.mem.join(arena, ", ", names), if (access.? == .write) "write" else "read" },
-                );
+        if (env.sandbox) |limits| {
+            if (limits.hints) |hints| {
+                if (access) |given| {
+                    if (denial.target.len > 0) {
+                        const names = try hints.may(hints.ctx, arena, limits.places, given, denial.target);
+                        if (names.len > 0) {
+                            try out.print(
+                                arena,
+                                "; {s} may {s} there",
+                                .{ try std.mem.join(arena, ", ", names), if (given == .write) "write" else "read" },
+                            );
+                        }
+                    }
+                }
             }
         }
         try lines.append(arena, out.items);

@@ -4270,6 +4270,7 @@ const EventWait = struct {
         defer self.clearPosition();
         const cooperation = if (ctx.call.callback == null) ctx.call.cooperation else null;
         const pending = if (cooperation) |token| token.registerWait() else null;
+        if (ctx.call.abort.isSet()) return tools.plainResult(arena, "aborted by user", true);
         if (pending) |signal| if (signal.isSet()) return tools.continueWith(arena, .{ .position = state.position });
         var subscription: Subscription = undefined;
         subscription.start(self.gpa, connection.owner.io, source.source(), mode, .{
@@ -4301,6 +4302,7 @@ const EventWait = struct {
                 error.OutOfMemory => return tools.fail(arena, "out of memory", .{}),
                 error.Restarting => {
                     if (preparation != null) {
+                        std.debug.assert(subscription.task == null);
                         if (self.failed) return tools.fail(arena, "out of memory", .{});
                         return tools.continueWith(arena, .{ .position = self.position orelse previous });
                     }
@@ -5702,7 +5704,6 @@ test "each MCP event tool accepts an optional background flag" {
     try testing.expectStringStartsWith(tool.description, "Waits for an event: Sent when work ends.\n\n");
     try testing.expectEqualStrings("Work done", tool.annotations.title orelse "");
     try testing.expectEqual(@as(?bool, true), tool.annotations.read_only);
-    try testing.expect(!try tools.schema.backgroundDefault(arena, tool.parameters_json));
     const parameters = try std.json.parseFromSliceLeaky(std.json.Value, arena, tool.parameters_json, .{});
     try testing.expect(parameters.object.get("properties").?.object.get("q") != null);
     const result = try std.json.parseFromSliceLeaky(std.json.Value, arena, tool.result_json, .{});

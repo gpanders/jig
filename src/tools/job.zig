@@ -584,7 +584,7 @@ pub const Jobs = struct {
                 defer guard.unlock(jobs.io);
                 const previous = self.job.next_state;
                 self.job.next_state = "";
-                if (resumable and jobs.preparation.isSet()) jobs.preparation_failed = true;
+                if (resumable and jobs.preparation.isSet() and !self.job.stopping) jobs.preparation_failed = true;
                 self.job.steps_ended = true;
                 break :blk previous;
             };
@@ -1710,9 +1710,13 @@ pub const Jobs = struct {
         const listener = blk: {
             const guard = self.mutex.lock(self.io);
             defer guard.unlock(self.io);
-            break :blk self.ended;
+            const ended = self.ended orelse return;
+            if (ended.on_safe_wait == null) return;
+            self.sending += 1;
+            break :blk ended;
         };
-        if (listener) |l| if (l.on_safe_wait) |cb| cb(l.ctx);
+        defer self.finishSending();
+        if (listener.on_safe_wait) |cb| cb(listener.ctx);
     }
 
     /// Running jobs that are neither in a continue step nor parked in a
@@ -1790,6 +1794,7 @@ pub const Jobs = struct {
     fn stopLocked(io: Io, job: *Job) void {
         if (job.status != null) return;
         job.stopping = true;
+        job.parked = false;
         job.abort.set(io);
         job.resume_work.set(io);
     }
@@ -2074,8 +2079,11 @@ const DetachState = struct {
         const res = self.result orelse return .{ .status = .failed, .text = "out of memory" };
         if (res.next) |state| {
             self.call.ctx.call.job_id = handle.id();
+            self.call.ctx.call.abort = handle.abort();
+            self.call.ctx.call.stopped = null;
             self.call.ctx.call.cooperation = if (self.call.ctx.env.resumable) handle.cooperation() else null;
             self.call.ctx.call.background = true;
+            self.call.ctx.call.in_background = true;
             const arena = self.call.arena.allocator();
             const final = self.call.tool.drive(self.call.ctx, arena, self.call.args_json, state, handle);
             return CallState.outcome(arena, handle, &self.call.restart_point, final);
@@ -2763,29 +2771,6 @@ fn formatEvent(
     ) catch "";
 }
 
-/// One line about how job `id` ended.
-pub fn describe(buffer: []u8, id: u32, command: []const u8, status: Jobs.Status, seconds: f64) []const u8 {
-    const shown = command[0..content.cut(command, 80)];
-    const ellipsis = if (shown.len < command.len) "\u{2026}" else "";
-    return switch (status) {
-        .stopped => std.mem.print(
-            buffer,
-            "job {d} (`{s}{s}`) was stopped after {d:.1}s",
-            .{ id, shown, ellipsis, seconds },
-        ),
-        .completed => std.mem.print(
-            buffer,
-            "job {d} ({s}{s}) completed after {d:.1}s",
-            .{ id, shown, ellipsis, seconds },
-        ),
-        .failed => std.mem.print(
-            buffer,
-            "job {d} ({s}{s}) failed after {d:.1}s",
-            .{ id, shown, ellipsis, seconds },
-        ),
-    } catch buffer[0..0];
-}
-
 test "a job fails when it cannot retain structured results" {
     const testing = std.testing;
     var buffer: [0]u8 = .{};
@@ -2858,13 +2843,6 @@ test "job output compacts without losing readable bytes or changing the omitted 
     job.append("\xe2");
     job.ended = .zero;
     try testing.expectEqualStrings("\xe2", (try jobs.read(arena.allocator(), "", 1)).?.text);
-}
-
-test "a job line cuts a long command between characters" {
-    var buffer: [256]u8 = undefined;
-    const xs: [79]u8 = @splat('x');
-    const line = describe(&buffer, 1, xs ++ "\u{20AC}", .completed, 1);
-    try std.testing.expectEqualStrings("job 1 (" ++ xs ++ "\u{2026}) completed after 1.0s", line);
 }
 
 test "only an explicit background flag launches a single-step call" {
@@ -5011,4 +4989,82 @@ test "an eager launch prepares its response before the first effect" {
     const report = registry.call(ctx, arena, "job__wait", "{\"id\":2,\"timeout\":5}");
     try testing.expect(std.mem.find(u8, report.details_json, "\"status\":\"failed\"") != null);
     try testing.expectEqual(6, fixture.effects);
+}
+
+test "a detached multi-step call observes job stop during its continue step" {
+    const testing = std.testing;
+    const Registry = @import("registry.zig").Registry;
+    const Fixture = struct {
+        step0_entered: Io.Event = .unset,
+        step0_release: Io.Event = .unset,
+        step1_entered: Io.Event = .unset,
+        saw_abort: bool = false,
+        saw_in_background: bool = false,
+
+        const Self = @This();
+
+        fn step(
+            tool: *const tools.Tool,
+            ctx: tools.Context,
+            arena: Allocator,
+            _: []const u8,
+            state: ?[]const u8,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            if (state == null) {
+                self.step0_entered.set(ctx.env.io);
+                self.step0_release.waitUncancelable(ctx.env.io);
+                return .{ .text = "offered", .next = "1" };
+            }
+            self.saw_in_background = ctx.call.in_background;
+            self.step1_entered.set(ctx.env.io);
+            _ = ctx.call.abort.wait(ctx.env.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+            self.saw_abort = ctx.call.abort.isSet();
+            return tools.plainResult(arena, if (self.saw_abort) "stopped" else "timed out", self.saw_abort);
+        }
+    };
+
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    var fixture: Fixture = .{};
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "detach_step",
+        .description = "Multi-step tool.",
+        .parameters_json = "{}",
+        .background = true,
+        .ctx = &fixture,
+        .step = Fixture.step,
+    });
+    const registry = builder.registry();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var ctx = dir.context();
+    ctx.runtime = .{ .direct_jobs = &jobs };
+    var detach: Latch = .{};
+    ctx.turn = .{ .detach = &detach };
+    const tool = registry.find("detach_step").?;
+
+    var runner = try testing.io.concurrent(Jobs.runForeground, .{
+        &jobs,
+        ctx,
+        dir.arena(),
+        tool,
+        "{}",
+        true,
+    });
+    defer fixture.step0_release.set(testing.io);
+    try fixture.step0_entered.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    detach.set(testing.io);
+    const detached = runner.await(testing.io);
+    try testing.expect(!detached.is_error);
+    try testing.expect(std.mem.find(u8, detached.details_json, "\"job\":1") != null);
+
+    fixture.step0_release.set(testing.io);
+    try fixture.step1_entered.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try testing.expectEqual(Jobs.StopResult.stopped, jobs.stop("", 1));
+    const waited = (try jobs.wait(dir.arena(), "", 1, 5000, &dir.abort, null)).?;
+    try testing.expectEqual(Jobs.Status.stopped, waited.report.status.?);
+    try testing.expect(fixture.saw_abort);
+    try testing.expect(fixture.saw_in_background);
 }

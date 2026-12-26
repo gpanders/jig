@@ -295,6 +295,13 @@ pub fn restore(self: *CallOutput, arena: Allocator, state_json: []const u8) Allo
     return std.json.Stringify.valueAlloc(arena, saved.state, .{});
 }
 
+/// Returns the unwrapped tool state JSON when `state_json` carries embedded
+/// output from `save`, or `state_json` unchanged otherwise.
+pub fn unwrapState(arena: Allocator, state_json: []const u8) Allocator.Error![]const u8 {
+    const saved = try parse(arena, state_json) orelse return state_json;
+    return std.json.Stringify.valueAlloc(arena, saved.state, .{});
+}
+
 /// Returns cleaned output embedded in `state_json` by `save`, or null if none.
 pub fn savedText(arena: Allocator, state_json: []const u8) Allocator.Error!?[]const u8 {
     const saved = try parse(arena, state_json) orelse return null;

@@ -61,8 +61,9 @@ pub const Agents = struct {
     }
 };
 
-const lua_background = "{\"type\":\"boolean\",\"visibility\":\"lua\",\"description\":\"" ++
-    schema.background_description ++ " Pass false to wait for the result.\"}";
+const lua_background = "{\"type\":\"boolean\",\"visibility\":\"lua\",\"description\":" ++
+    "\"Pass true to start a job before execution, false to wait for the final result, " ++
+    "or omit to run the first step inline and wait in a job when needed.\"}";
 
 /// The `agent__spawn` tool, which starts child agents through `ctx.runtime`.
 pub const spawn_tool: tools.Tool = .{

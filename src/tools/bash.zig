@@ -69,7 +69,7 @@ pub const Output = struct {
     spilled: ?Spilled = null,
     is_error: bool = false,
     details: Details = .{ .exit_code = null, .elapsed_ms = 0, .killed = .none },
-    /// The job that the call started, read or stopped.
+    /// The job started when the command moved to the background.
     job: ?u32 = null,
     /// The output of the command as the text holds it, without notes.
     output: ?[]const u8 = null,
@@ -104,8 +104,8 @@ pub const Data = struct {
     file_total: ?u64 = null,
 };
 
-/// Structured details for a bash/job result: output, exit/kill status,
-/// elapsed time and optional background job info.
+/// Structured details for a bash result: output, exit/signal/kill status,
+/// elapsed time, and optional background job id.
 pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!Data {
     const omitted = if (output.omitted == 0) null else output.omitted;
     const denied = if (output.denied.len == 0) null else output.denied;
@@ -160,7 +160,11 @@ pub const shape = CallOutput.shape;
 pub const writeOmitted = CallOutput.writeOmitted;
 
 fn waitForStop(io: std.Io, abort: *Latch, stopped: ?*const Latch, timeout: std.Io.Timeout) Killed {
-    if (!abort.wait(io, timeout)) return .timed_out;
+    if (!abort.wait(io, timeout)) {
+        if (timeout != .none) return .timed_out;
+        if (stopped) |flag| if (flag.isSet()) return .stopped;
+        return .aborted;
+    }
     if (stopped) |flag| if (flag.isSet()) return .stopped;
     return .aborted;
 }
@@ -730,12 +734,19 @@ fn runCommand(
         try out.setNote(shaped.notes);
     }
 
+    const rest: ?[]const u8 = if (direct) blk: {
+        if (lines.len == 0) break :blk "";
+        const joined = try std.mem.join(arena, "\n", lines);
+        const lead = if (shown.len > 0 and shown[shown.len - 1] != '\n') "\n" else "";
+        break :blk try arena.print("{s}{s}\n", .{ lead, joined });
+    } else if (ctx.call.output != null)
+        try out.unshownWithNotes(arena, shaped.notes)
+    else
+        null;
+
     return .{
         .text = shaped.text,
-        .rest = if (direct) "" else if (ctx.call.output != null)
-            try out.unshownWithNotes(arena, shaped.notes)
-        else
-            null,
+        .rest = rest,
         .problem = if (killed != .none) shaped.notes else null,
         .spilled = spilled,
         .is_error = killed != .none,
@@ -2176,4 +2187,10 @@ test "background bash end events include short output inline and truncate long o
     try testing.expect(!full.is_error);
     try testing.expect(std.mem.find(u8, full.text, "line-001-zzzzzzzzzzzz") != null);
     try testing.expect(std.mem.find(u8, full.text, "line-200-zzzzzzzzzzzz") != null);
+}
+
+test "waitForStop without a timeout treats cancellation as aborted instead of timed_out" {
+    var abort: Latch = .{};
+    var task = try testing.io.concurrent(waitForStop, .{ testing.io, &abort, null, std.Io.Timeout.none });
+    try testing.expectEqual(Killed.aborted, task.cancel(testing.io));
 }

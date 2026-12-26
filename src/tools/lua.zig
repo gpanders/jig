@@ -165,9 +165,9 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "sleep, date), `jig.crypto` (randomuuid, randombytes, sha256), `jig.platform` (os, arch), " ++
             "`jig.store` (get, set, delete, keys, clear; JSON values), " ++
             "`jig.vars` (get, set(name, value, opts?), list; {{ persist = true }}), " ++
-            "`jig.ui.surfaces` (set, get, list), `jig.ui.dialog`, `jig.models.list`().\n" ++
-            "`jig.agent`, `jig.agents.list`(), `jig.agents.definitions`(), `jig.jobs`(), " ++
-            "`jig.history`(opts?), `jig.usage`(opts?), `jig.limits`.\n" ++
+            "`jig.ui.surfaces` (set, get, list), `jig.ui.dialog`, `jig.models.list()`.\n" ++
+            "`jig.agent`, `jig.agents.list()`, `jig.agents.definitions()`, `jig.jobs()`, " ++
+            "`jig.history(opts?)`, `jig.usage(opts?)`, `jig.limits`.\n" ++
             "Limits: {s} mem, {d} tool calls, {d} model calls, {s} store, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
             "function jig.progress(text) end\n" ++
@@ -3648,16 +3648,14 @@ fn executeNestedCall(
     }
 
     var child_ctx = ctx;
+    child_ctx.call = ctx.call.nestedCall();
     child_ctx.call.script = true;
     child_ctx.call.call_id = if (emitted) child_id else ctx.call.call_id;
     child_ctx.call.call_summary = "";
     child_ctx.call.hidden = hidden;
+    child_ctx.call.callback = ctx.call.callback;
     child_ctx.call.output = null;
-    child_ctx.call.written = null;
     child_ctx.call.progress = null;
-    child_ctx.call.background = false;
-    child_ctx.call.job_id = null;
-    child_ctx.call.cooperation = null;
     child_ctx.runtime = child_ctx.runtime.?.withTools(.{
         .registry = available.registry,
         .policy = available.policy,
