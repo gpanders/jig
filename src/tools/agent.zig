@@ -75,8 +75,7 @@ pub const spawn_tool: tools.Tool = .{
     .prompt = guidelines,
     .prompt_for = promptFor,
     .background = true,
-    .execute = execute,
-    .@"continue" = waitStep,
+    .step = spawnStep,
     .render_call = render,
 };
 
@@ -89,8 +88,7 @@ pub const message_tool: tools.Tool = .{
     .parameters_json = schema.withPropertyJson(schema.schemaJson(MessageSchema), "background", lua_background),
     .result_json = schema.schemaJson(MessageResult),
     .background = true,
-    .execute = executeMessage,
-    .@"continue" = waitStep,
+    .step = messageStep,
     .render_call = renderMessage,
 };
 
@@ -336,12 +334,14 @@ fn recipients(arena: Allocator, to: std.json.Value) Allocator.Error!?[]const u32
     }
 }
 
-fn executeMessage(
-    _: *const tools.Tool,
+fn messageStep(
+    tool: *const tools.Tool,
     ctx: tools.Context,
     arena: Allocator,
     args_json: []const u8,
+    saved: ?[]const u8,
 ) tools.Result {
+    if (saved) |state| return waitStep(tool, ctx, arena, state);
     const args = std.json.parseFromSliceLeaky(MessageArgs, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return tools.plainResult(arena, invalid_message, true);
     const to = (recipients(arena, args.to) catch return tools.plainResult(arena, "out of memory", true)) orelse
@@ -413,7 +413,14 @@ pub const Args = struct {
     }) = null,
 };
 
-fn execute(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+fn spawnStep(
+    tool: *const tools.Tool,
+    ctx: tools.Context,
+    arena: Allocator,
+    args_json: []const u8,
+    saved: ?[]const u8,
+) tools.Result {
+    if (saved) |state| return waitStep(tool, ctx, arena, state);
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return tools.plainResult(
             arena,
@@ -734,12 +741,12 @@ test "the continue step of the agent tools waits for each agent in its state" {
     try testing.expect(receipts[1].object.get("sent").?.bool);
     waited.count = 0;
 
-    const one = spawn_tool.@"continue".?(&spawn_tool, ctx, arena, "{\"agents\":[2]}");
+    const one = spawn_tool.evaluate(ctx, arena, "{}", "{\"agents\":[2]}");
     try testing.expectEqualStrings("reply of 2", one.text);
     try testing.expect(!one.is_error);
     try testing.expect(one.next == null);
 
-    const both = message_tool.@"continue".?(&message_tool, ctx, arena, "{\"agents\":[1,3]}");
+    const both = message_tool.evaluate(ctx, arena, "{}", "{\"agents\":[1,3]}");
     try testing.expectEqualStrings("agent 1:\nreply of 1\n\nagent 3:\nreply of 3", both.text);
     try testing.expect(both.is_error);
     try testing.expectEqualSlices(u32, &.{ 2, 1, 3 }, waited.numbers[0..waited.count]);

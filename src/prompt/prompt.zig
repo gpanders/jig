@@ -719,7 +719,7 @@ test "withTools gates background guidance on offered tools and job availability"
         .description = "",
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"}}}",
         .lua_parameters_json = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"}," ++
-            "\"background\":{\"type\":\"boolean\",\"default\":true,\"visibility\":\"lua\"}}}",
+            "\"background\":{\"type\":\"boolean\",\"visibility\":\"lua\"}}}",
         .prompt = &.{"Spawn."},
         .background = true,
     });

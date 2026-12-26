@@ -9,7 +9,6 @@ jig.tool {
     type = "object",
     properties = {
       id = { type = "integer", description = "Pipeline number." },
-      background = { type = "boolean", default = true, description = "Pass false to wait for the pipeline." },
     },
     required = { "id" },
   },

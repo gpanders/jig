@@ -1,12 +1,10 @@
--- A tool that runs as a background job by default and reports back when the build finishes.
 jig.tool {
   name = "build",
-  description = "Run a build target in the background and report its result as an event.",
+  description = "Run a build target with make.",
   parameters = {
     type = "object",
     properties = {
       target = { type = "string", description = "Build target to pass to make." },
-      background = { type = "boolean", default = true, description = "Pass false to wait for the build." },
     },
     required = { "target" },
   },

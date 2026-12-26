@@ -3656,7 +3656,7 @@ fn executeNestedCall(
     child_ctx.call.written = null;
     child_ctx.call.progress = null;
     child_ctx.call.background = false;
-    child_ctx.call.job = null;
+    child_ctx.call.job_id = null;
     child_ctx.call.cooperation = null;
     child_ctx.runtime = child_ctx.runtime.?.withTools(.{
         .registry = available.registry,

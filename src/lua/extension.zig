@@ -13347,7 +13347,7 @@ test "example extensions load and run their tools and hooks" {
     // A tool with no arguments.
     try testing.expect(std.mem.find(u8, t.call("now", "{}").text, "T") != null);
 
-    try testing.expect(try tools.schema.backgroundDefault(arena, made.find("build").?.parameters_json));
+    try testing.expect(!try tools.schema.backgroundDefault(arena, made.find("build").?.parameters_json));
 
     // An extension action that launches the web UI.
     var saw_web = false;
@@ -13908,12 +13908,19 @@ test "a background wrapper retains its checkpoint while the original continues" 
             return tools.continueWith(arena, .{ .inner = true });
         }
 
-        fn step(inner_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, state: []const u8) tools.Result {
+        fn step(
+            inner_tool: *const tools.Tool,
+            ctx: tools.Context,
+            arena: Allocator,
+            step_args: []const u8,
+            saved: ?[]const u8,
+        ) tools.Result {
+            const state = saved orelse return begin(inner_tool, ctx, arena, step_args);
             const self: *Self = @ptrCast(@alignCast(inner_tool.ctx orelse unreachable));
             if (!std.mem.eql(u8, state, "{\"inner\":true}")) return tools.fail(arena, "wrong inner state", .{});
-            if (ctx.call.background and ctx.call.job != null) {
+            if (ctx.call.background and ctx.call.job_id != null) {
                 self.independent.set(ctx.env.io);
-            } else if (ctx.call.background or ctx.call.job != null or !ctx.call.in_background) {
+            } else if (ctx.call.background or ctx.call.job_id != null or !ctx.call.in_background) {
                 return tools.fail(arena, "unexpected nested authority", .{});
             } else self.entered.set(ctx.env.io);
             if (!self.release.wait(ctx.env.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })) {
@@ -13940,8 +13947,7 @@ test "a background wrapper retains its checkpoint while the original continues" 
                 .description = "Pauses during a continuation.",
                 .parameters_json = "{\"type\":\"object\"}",
                 .ctx = &gate,
-                .execute = Gate.begin,
-                .@"continue" = Gate.step,
+                .step = Gate.step,
                 .callback = true,
             });
         }
@@ -14135,7 +14141,14 @@ test "jig.tool two-level extends inherits step and runs derived renderresult onc
             return res;
         }
 
-        fn step(_: *const tools.Tool, _: tools.Context, arena: Allocator, state_json: []const u8) tools.Result {
+        fn step(
+            target_tool: *const tools.Tool,
+            context: tools.Context,
+            arena: Allocator,
+            step_args: []const u8,
+            saved: ?[]const u8,
+        ) tools.Result {
+            const state_json = saved orelse return execute(target_tool, context, arena, step_args);
             const parsed = std.json.parseFromSliceLeaky(struct { n: u32 }, arena, state_json, .{}) catch unreachable;
             var res = tools.plainResult(arena, "native done", false);
             res.details_json = arena.print("{{\"val\":{d}}}", .{parsed.n + 1}) catch "";
@@ -14155,10 +14168,22 @@ test "jig.tool two-level extends inherits step and runs derived renderresult onc
             .name = "native_step",
             .description = "Native stepper.",
             .parameters_json = "{}",
-            .execute = NativeStepper.execute,
-            .@"continue" = NativeStepper.step,
+            .step = NativeStepper.step,
         });
         try t.loadClean(
+            \\jig.tool { name = "via_native", step = function(ctx, args, state)
+            \\  return ctx.tools.native_step.step(args, state)
+            \\end }
+            \\jig.tool { name = "compare_trace", step = function(ctx)
+            \\  for _, tool in ipairs({ctx.tools.native_step, ctx.tools.via_native}) do
+            \\    local r, e, s = tool.step({})
+            \\    assert(not e and r.val == 10 and s.n == 41)
+            \\    local final, err, next = tool.step({}, s)
+            \\    assert(not err and final.val == 42 and next == nil)
+            \\    assert(tool.execute({}).val == 42)
+            \\  end
+            \\  return "matched"
+            \\end }
             \\a_renders = 0
             \\c_renders = 0
             \\nat_renders = 0
@@ -14199,6 +14224,7 @@ test "jig.tool two-level extends inherits step and runs derived renderresult onc
             \\}
         );
 
+        try testing.expectEqualStrings("matched", t.call("compare_trace", "{\"background\":false}").text);
         const res_c = t.call("step_c", "{}");
         try testing.expect(!res_c.is_error);
         try testing.expectEqualStrings("C:2", res_c.summary[0].text);
@@ -14411,13 +14437,15 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
             .name = "steps",
             .description = "Two steps.",
             .parameters_json = "{}",
-            .execute = struct {
-                fn run(_: *const tools.Tool, _: tools.Context, a: Allocator, _: []const u8) tools.Result {
-                    return tools.continueWith(a, .{ .n = 1 });
-                }
-            }.run,
-            .@"continue" = struct {
-                fn run(_: *const tools.Tool, _: tools.Context, a: Allocator, state: []const u8) tools.Result {
+            .step = struct {
+                fn run(
+                    _: *const tools.Tool,
+                    _: tools.Context,
+                    a: Allocator,
+                    _: []const u8,
+                    saved: ?[]const u8,
+                ) tools.Result {
+                    const state = saved orelse return tools.continueWith(a, .{ .n = 1 });
                     return tools.plainResult(a, state, false);
                 }
             }.run,
@@ -21719,7 +21747,7 @@ const Counting = struct {
     fn count(tool_self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
         const self: *Counting = @ptrCast(@alignCast(tool_self.ctx orelse unreachable));
         defer _ = self.ended.fetchAdd(1, .monotonic);
-        if (ctx.call.callback != null and ctx.call.job != null) return tools.fail(arena, "the call has a job", .{});
+        if (ctx.call.callback != null and ctx.call.job_id != null) return tools.fail(arena, "the call has a job", .{});
         const args = std.json.parseFromSliceLeaky(struct { last: u32 = 1000 }, arena, args_json, .{}) catch
             return tools.fail(arena, "bad arguments", .{});
         const callback = ctx.call.callback orelse return tools.plainResult(arena, "no callback", false);

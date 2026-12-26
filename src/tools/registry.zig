@@ -1784,7 +1784,7 @@ test "launch preserves each initial value after a state-only step" {
     }) |value| {
         try testing.expectEqualStrings(
             try arena.print("{{\"job\":3,\"result\":{s}}}", .{value}),
-            try tools.Jobs.Response.withJob(arena, value, 3),
+            try tools.Jobs.Response.launchEnvelope(arena, value, 3),
         );
     }
 }

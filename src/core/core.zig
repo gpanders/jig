@@ -11874,8 +11874,10 @@ test "a restart resumes a job with its id and original arguments once its tool i
             waiting: *const tools.Tool,
             ctx: tools.Context,
             arena: std.mem.Allocator,
-            state: []const u8,
+            step_args: []const u8,
+            saved: ?[]const u8,
         ) tools.Result {
+            const state = saved orelse return execute(waiting, ctx, arena, step_args);
             const self: *Self = @ptrCast(@alignCast(waiting.ctx.?));
             if (self.hold) {
                 var wake: std.Io.Event = .unset;
@@ -11894,8 +11896,7 @@ test "a restart resumes a job with its id and original arguments once its tool i
                 .name = "waiter",
                 .description = "Waits in a continue step",
                 .parameters_json = "{}",
-                .execute = execute,
-                .@"continue" = step,
+                .step = step,
                 .ctx = self,
             };
         }
@@ -12123,8 +12124,10 @@ test "forced restart stops a continuing job and records no continuing jobs in th
             waiting: *const tools.Tool,
             ctx: tools.Context,
             arena: std.mem.Allocator,
-            _: []const u8,
+            step_args: []const u8,
+            saved: ?[]const u8,
         ) tools.Result {
+            if (saved == null) return execute(waiting, ctx, arena, step_args);
             const self: *Self = @ptrCast(@alignCast(waiting.ctx.?));
             var wake: std.Io.Event = .unset;
             var on_abort: Latch.Listener = .{ .event = &wake };
@@ -12141,8 +12144,7 @@ test "forced restart stops a continuing job and records no continuing jobs in th
                 .name = "waiter",
                 .description = "Waits in a continue step",
                 .parameters_json = "{}",
-                .execute = execute,
-                .@"continue" = step,
+                .step = step,
                 .ctx = self,
             };
         }
@@ -12226,8 +12228,10 @@ test "restart preserves idle child's resuming continuing job before parent agent
             waiting: *const tools.Tool,
             ctx: tools.Context,
             arena: std.mem.Allocator,
-            state: []const u8,
+            step_args: []const u8,
+            saved: ?[]const u8,
         ) tools.Result {
+            const state = saved orelse return execute(waiting, ctx, arena, step_args);
             const self: *Self = @ptrCast(@alignCast(waiting.ctx.?));
             var wake: std.Io.Event = .unset;
             var on_abort: Latch.Listener = .{ .event = &wake };
@@ -12251,8 +12255,7 @@ test "restart preserves idle child's resuming continuing job before parent agent
                 .name = "waiter",
                 .description = "Waits in a continue step",
                 .parameters_json = "{}",
-                .execute = execute,
-                .@"continue" = step,
+                .step = step,
                 .ctx = self,
             };
         }
@@ -13124,10 +13127,12 @@ test "in-place reload waits to reclaim retired generations while a continuing jo
 
         fn step(
             waiting: *const tools.Tool,
-            _: tools.Context,
+            context: tools.Context,
             arena: std.mem.Allocator,
-            _: []const u8,
+            step_args: []const u8,
+            saved: ?[]const u8,
         ) tools.Result {
+            if (saved == null) return execute(waiting, context, arena, step_args);
             const self: *Self = @ptrCast(@alignCast(waiting.ctx.?));
             self.entered.set(self.io);
             self.release.waitUncancelable(self.io);
@@ -13139,8 +13144,7 @@ test "in-place reload waits to reclaim retired generations while a continuing jo
                 .name = "waiter",
                 .description = "Waits in a continue step",
                 .parameters_json = "{}",
-                .execute = execute,
-                .@"continue" = step,
+                .step = step,
                 .ctx = self,
             };
         }

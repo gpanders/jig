@@ -527,40 +527,25 @@ pub const Jobs = struct {
         ArgumentsTooLarge,
     };
 
-    /// Replacement task specification for `Handle.handoff`.
-    pub const Handoff = struct {
-        label: ?[]const u8 = null,
-        sandbox_call: u64 = 0,
-        restart_point: ?*const tools.Context.RestartPoint = null,
-        spill_fn: ?*const fn (
-            state: *anyopaque,
-            arena: Allocator,
-            io: Io,
-            total: u64,
-        ) Allocator.Error!?Spilled = null,
-        state: *anyopaque,
-        run: *const fn (handle: Handle, state: *anyopaque) Outcome,
-        deinit: *const fn (gpa: Allocator, io: Io, state: *anyopaque) void,
-    };
-
     pub const Cooperation = struct {
-        job: *Job,
+        context: *anyopaque,
 
         pub fn registerWait(self: Cooperation) *const Latch {
-            const jobs = self.job.jobs;
+            const active: *Job = @ptrCast(@alignCast(self.context));
+            const jobs = active.jobs;
             while (true) {
                 {
                     const guard = jobs.mutex.lock(jobs.io);
                     defer guard.unlock(jobs.io);
-                    if (!jobs.preparation.isSet() or self.job.next_state.len == 0 or self.job.stopping or
-                        self.job.cooperating)
+                    if (!jobs.preparation.isSet() or active.next_state.len == 0 or active.stopping or
+                        active.cooperating)
                     {
-                        self.job.cooperating = true;
+                        active.cooperating = true;
                         return &jobs.preparation;
                     }
-                    self.job.park();
+                    active.park();
                 }
-                self.job.resume_work.waitUncancelable(jobs.io);
+                active.resume_work.waitUncancelable(jobs.io);
             }
         }
     };
@@ -578,7 +563,7 @@ pub const Jobs = struct {
         }
 
         pub fn cooperation(self: Handle) Cooperation {
-            return .{ .job = self.job };
+            return .{ .context = self.job };
         }
 
         /// Marks the call's continue steps as ended. Until the job ends, a
@@ -645,22 +630,6 @@ pub const Jobs = struct {
 
         pub fn setProgress(self: Handle, text: []const u8) void {
             self.job.setProgress(text);
-        }
-
-        /// Hands this background job over to `next`. Once the current task
-        /// returns, `Jobs` frees its old state and runs `next.run` on the same
-        /// job slot and worker task. Takes ownership of `next.state` on success.
-        pub fn handoff(self: Handle, next: Handoff) Allocator.Error!void {
-            const job = self.job;
-            const jobs = job.jobs;
-            const owned_label = if (next.label) |label| try jobs.gpa.dupe(u8, label) else null;
-            errdefer if (owned_label) |label| jobs.gpa.free(label);
-
-            const guard = jobs.mutex.lock(jobs.io);
-            defer guard.unlock(jobs.io);
-            std.debug.assert(job.handoff == null);
-            job.handoff = next;
-            job.handoff_label = owned_label;
         }
     };
 
@@ -826,7 +795,7 @@ pub const Jobs = struct {
         name: []const u8,
         result: tools.Result = undefined,
 
-        pub fn withJob(arena: Allocator, value: []const u8, id: u32) Allocator.Error![]const u8 {
+        pub fn launchEnvelope(arena: Allocator, value: []const u8, id: u32) Allocator.Error![]const u8 {
             return arena.print("{{\"job\":{d},\"result\":{s}}}", .{ id, value });
         }
 
@@ -839,7 +808,7 @@ pub const Jobs = struct {
                     try std.json.Stringify.valueAlloc(arena, first.text, .{});
                 self.result = first;
                 self.result.next = null;
-                self.result.details_json = try withJob(arena, value, id);
+                self.result.details_json = try launchEnvelope(arena, value, id);
                 self.result.text = try arena.print("{s}{s}[job {d} continues in the background; " ++
                     "check or stop it with the job__* tools]", .{
                     first.text,
@@ -950,14 +919,7 @@ pub const Jobs = struct {
         .name = "unavailable",
         .description = "",
         .parameters_json = "{}",
-        .execute = failUnavailable,
-        .@"continue" = failUnavailable,
     };
-
-    fn failUnavailable(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-        const job = ctx.call.job orelse return tools.fail(arena, "cannot resume: the tool is not available", .{});
-        return tools.fail(arena, "cannot resume: the tool {s} is not available", .{job.job.tool});
-    }
 
     const CallLabels = struct {
         response: ?*Response = null,
@@ -1845,7 +1807,7 @@ const CallState = struct {
         self.ctx.call.abort = handle.abort();
         self.ctx.call.restart = &self.restart_point;
         self.ctx.call.background = true;
-        self.ctx.call.job = handle;
+        self.ctx.call.job_id = handle.id();
         self.ctx.call.cooperation = if (self.ctx.env.resumable) handle.cooperation() else null;
         self.ctx.call.output = .{ .ctx = handle.job, .send = Job.sendOutput };
         self.ctx.call.progress = .{ .ctx = handle.job, .set = Job.sendProgress };
@@ -1856,11 +1818,13 @@ const CallState = struct {
             .on_result = Job.sendNestedResult,
         };
         const arena = self.arena.allocator();
-        const result = if (handle.job.next_state.len > 0) blk: {
+        const result = if (self.tool == &Jobs.unavailable)
+            tools.fail(arena, "cannot resume: the tool {s} is not available", .{handle.job.tool})
+        else if (handle.job.next_state.len > 0) blk: {
             const state = arena.dupe(u8, handle.job.next_state) catch return .{ .status = .failed };
             if (tools.CallOutput.savedText(arena, state) catch null) |text| handle.job.append(text);
-            break :blk self.tool.resumeFrom(self.ctx, arena, self.args_json, state);
-        } else self.tool.run(self.ctx, arena, self.args_json);
+            break :blk self.tool.drive(self.ctx, arena, self.args_json, state, handle);
+        } else self.tool.drive(self.ctx, arena, self.args_json, null, handle);
         return CallState.outcome(self.arena.allocator(), handle, &self.restart_point, result);
     }
 
@@ -2109,11 +2073,11 @@ const DetachState = struct {
         }
         const res = self.result orelse return .{ .status = .failed, .text = "out of memory" };
         if (res.next) |state| {
-            self.call.ctx.call.job = handle;
+            self.call.ctx.call.job_id = handle.id();
             self.call.ctx.call.cooperation = if (self.call.ctx.env.resumable) handle.cooperation() else null;
             self.call.ctx.call.background = true;
             const arena = self.call.arena.allocator();
-            const final = self.call.tool.resumeFrom(self.call.ctx, arena, self.call.args_json, state);
+            const final = self.call.tool.drive(self.call.ctx, arena, self.call.args_json, state, handle);
             return CallState.outcome(arena, handle, &self.call.restart_point, final);
         }
         return CallState.outcome(self.call.arena.allocator(), handle, &self.call.restart_point, res);
@@ -2312,8 +2276,6 @@ const Job = struct {
     state: *anyopaque = undefined,
     run_fn: ?*const fn (handle: Jobs.Handle, state: *anyopaque) Jobs.Outcome = null,
     deinit_fn: ?*const fn (gpa: Allocator, io: Io, state: *anyopaque) void = null,
-    handoff: ?Jobs.Handoff = null,
-    handoff_label: ?[]const u8 = null,
     args_json: []const u8 = "",
     next_state: []const u8 = "",
     /// Set once the call's last continue step returns. `next_state` keeps the
@@ -2370,8 +2332,6 @@ const Job = struct {
     }
 
     fn deinit(self: *Job, gpa: Allocator, io: Io) void {
-        if (self.handoff) |pending| pending.deinit(gpa, io, pending.state);
-        if (self.handoff_label) |label| gpa.free(label);
         if (self.next_state.len > 0) gpa.free(self.next_state);
         if (self.deinit_fn) |drop| drop(gpa, io, self.state);
         gpa.free(self.agent_id);
@@ -2616,42 +2576,9 @@ const Job = struct {
     }
 
     fn runTask(self: *Job) void {
-        const io = self.jobs.io;
-        const gpa = self.jobs.gpa;
-        self.ready.waitUncancelable(io);
-        while (true) {
-            const run_fn = self.run_fn.?;
-            const state = self.state;
-            const outcome = run_fn(.{ .job = self }, state);
-
-            const prev_deinit, const prev_state = swap: {
-                const guard = self.jobs.mutex.lock(io);
-                defer guard.unlock(io);
-                const next = self.handoff orelse break :swap .{ null, undefined };
-                self.handoff = null;
-                const old_deinit = self.deinit_fn;
-                const old_state = self.state;
-                if (self.handoff_label) |new_label| {
-                    gpa.free(self.label);
-                    self.label = new_label;
-                    self.handoff_label = null;
-                }
-                self.sandbox_call = next.sandbox_call;
-                self.restart_point = next.restart_point;
-                self.spill_fn = next.spill_fn;
-                self.state = next.state;
-                self.run_fn = next.run;
-                self.deinit_fn = next.deinit;
-                break :swap .{ old_deinit, old_state };
-            };
-
-            if (prev_deinit) |drop| {
-                drop(gpa, io, prev_state);
-                continue;
-            }
-            self.finish(outcome);
-            return;
-        }
+        self.ready.waitUncancelable(self.jobs.io);
+        const run_fn = self.run_fn.?;
+        self.finish(run_fn(.{ .job = self }, self.state));
     }
 
     fn finish(self: *Job, outcome: Jobs.Outcome) void {
@@ -3330,88 +3257,6 @@ test "an agent keeps at most max_ended_jobs ended jobs and removes read ones fir
     try testing.expectEqual(3, seen.removed.items[3]);
     try testing.expectEqual(100, jobs.runningFor("a"));
     try testing.expect((try jobs.statusOf(arena_state.allocator(), "a", last)) != null);
-}
-
-test "Jobs.Handle.handoff transfers a running call to a replacement task without a second job" {
-    const testing = std.testing;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const Replacement = struct {
-        const Self = @This();
-        fn run(handle: Jobs.Handle, _: *anyopaque) Jobs.Outcome {
-            handle.append("from handoff\n");
-            return .{ .status = .completed, .details_json = "{\"code\":7}" };
-        }
-        fn deinit(gpa: Allocator, _: Io, raw: *anyopaque) void {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            gpa.destroy(self);
-        }
-    };
-
-    const HandingOff = struct {
-        const Self = @This();
-        gate: Latch = .{},
-        fn exec(tool: *const tools.Tool, ctx: tools.Context, a: Allocator, _: []const u8) tools.Result {
-            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-            _ = self.gate.wait(ctx.env.io, .none);
-            const handle = ctx.call.job orelse return tools.plainResult(a, "no job", true);
-            const state = handle.gpa().create(Replacement) catch return tools.plainResult(a, "oom", true);
-            state.* = .{};
-            handle.handoff(.{
-                .label = ctx.call.call_summary,
-                .state = state,
-                .run = Replacement.run,
-                .deinit = Replacement.deinit,
-            }) catch {
-                handle.gpa().destroy(state);
-                return tools.plainResult(a, "oom", true);
-            };
-            return tools.plainResult(a, "", false);
-        }
-    };
-
-    var handoff_state: HandingOff = .{};
-    const Registry = @import("registry.zig").Registry;
-    var builder: Registry.Builder = try .init(arena);
-    try builder.register(.{
-        .name = "handoff_tool",
-        .description = "Hands off to a replacement task.",
-        .parameters_json = "{\"type\":\"object\"}",
-        .ctx = &handoff_state,
-        .execute = HandingOff.exec,
-    });
-    const reg = builder.registry();
-
-    var jobs: Jobs = .init(testing.allocator, testing.io);
-    defer jobs.deinit();
-    var abort: Latch = .{};
-    const ephemeral_summary = try testing.allocator.dupe(u8, "handed label");
-    const ctx: tools.Context = .{
-        .env = .{
-            .io = testing.io,
-            .gpa = testing.allocator,
-            .environ = .empty,
-            .metadata = .{ .agent_id = "s" },
-        },
-        .call = .{ .abort = &abort, .call_summary = ephemeral_summary },
-        .runtime = .{ .direct_jobs = &jobs },
-    };
-
-    const started = reg.call(ctx, arena, "handoff_tool", "{\"background\":true}");
-    // Free the caller's call_summary before the worker runs to verify snapshotCall dupes it.
-    testing.allocator.free(ephemeral_summary);
-    handoff_state.gate.set(testing.io);
-    try testing.expect(!started.is_error);
-    try testing.expect(std.mem.find(u8, started.text, "job 1") != null);
-
-    const waited = (try jobs.wait(arena, "s", 1, 5000, &abort, null)).?;
-    try testing.expectEqual(Jobs.Status.completed, waited.report.status.?);
-    try testing.expectEqualStrings("from handoff\n", waited.report.text);
-    const list = try jobs.list(arena, "s");
-    try testing.expectEqual(@as(usize, 1), list.len);
-    try testing.expectEqualStrings("handed label", list[0].label);
 }
 
 test "tailPreview keeps the end of kept output on UTF-8 and line boundaries" {
@@ -4413,7 +4258,14 @@ const Stepper = struct {
         return tools.continueWith(arena, .{ .phase = "wait" });
     }
 
-    fn step(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, state_json: []const u8) tools.Result {
+    fn step(
+        target_tool: *const tools.Tool,
+        ctx: tools.Context,
+        arena: Allocator,
+        step_args: []const u8,
+        saved: ?[]const u8,
+    ) tools.Result {
+        const state_json = saved orelse return execute(target_tool, ctx, arena, step_args);
         if (std.mem.eql(u8, state_json, "{\"phase\":\"wait\"}")) {
             var wake: Io.Event = .unset;
             var on_abort: Latch.Listener = .{ .event = &wake };
@@ -4430,8 +4282,7 @@ const Stepper = struct {
         .name = "stepper",
         .description = "Waits in a continue step.",
         .parameters_json = "{}",
-        .execute = execute,
-        .@"continue" = step,
+        .step = step,
     };
 };
 
@@ -4649,7 +4500,14 @@ test "a rejected checkpoint excludes the previous state while job delivery waits
             return .{ .text = "", .next = "false" };
         }
 
-        fn step(target: *const tools.Tool, ctx: tools.Context, arena: Allocator, state: []const u8) tools.Result {
+        fn step(
+            target: *const tools.Tool,
+            ctx: tools.Context,
+            arena: Allocator,
+            step_args: []const u8,
+            saved: ?[]const u8,
+        ) tools.Result {
+            const state = saved orelse return execute(target, ctx, arena, step_args);
             const probe: *Self = @ptrCast(@alignCast(target.ctx orelse unreachable));
             if (!std.mem.eql(u8, state, "false")) {
                 probe.advanced = true;
@@ -4699,8 +4557,7 @@ test "a rejected checkpoint excludes the previous state while job delivery waits
             .name = "checkpoint",
             .parameters_json = "{}",
             .description = "Rejects the second checkpoint.",
-            .execute = Probe.execute,
-            .@"continue" = Probe.step,
+            .step = Probe.step,
             .ctx = &probe,
         };
         defer jobs.prepare();
@@ -4897,7 +4754,7 @@ test "an automatic launch returns the initial result and continues in a job" {
         var first_ran_in_turn: bool = false;
 
         fn execute(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-            first_ran_in_turn = ctx.call.job == null;
+            first_ran_in_turn = ctx.call.job_id == null;
             var result = tools.continueWith(arena, .{ .n = 1 });
             result.text = "started";
             result.has_result = true;
@@ -4905,8 +4762,15 @@ test "an automatic launch returns the initial result and continues in a job" {
             return result;
         }
 
-        fn step(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-            if (ctx.call.job == null) return tools.plainResult(arena, "not in a job", true);
+        fn step(
+            target_tool: *const tools.Tool,
+            ctx: tools.Context,
+            arena: Allocator,
+            step_args: []const u8,
+            saved: ?[]const u8,
+        ) tools.Result {
+            if (saved == null) return execute(target_tool, ctx, arena, step_args);
+            if (ctx.call.job_id == null) return tools.plainResult(arena, "not in a job", true);
             return tools.plainResult(arena, "finished", false);
         }
     };
@@ -4919,8 +4783,7 @@ test "an automatic launch returns the initial result and continues in a job" {
         .description = "Continues later.",
         .parameters_json = "{\"type\":\"object\",\"properties\":" ++
             "{\"background\":{\"type\":\"boolean\"}}}",
-        .execute = Later.execute,
-        .@"continue" = Later.step,
+        .step = Later.step,
     });
     const reg = builder.registry();
 
@@ -5011,7 +4874,14 @@ test "a failed launch never retries an initial effect" {
             return .{ .text = "started", .next = "1" };
         }
 
-        fn step(self_tool: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+        fn step(
+            self_tool: *const tools.Tool,
+            context: tools.Context,
+            arena: Allocator,
+            step_args: []const u8,
+            saved: ?[]const u8,
+        ) tools.Result {
+            if (saved == null) return execute(self_tool, context, arena, step_args);
             const self: *Self = @ptrCast(@alignCast(self_tool.ctx.?));
             self.continued = true;
             return tools.plainResult(arena, "finished", false);
@@ -5029,8 +4899,7 @@ test "a failed launch never retries an initial effect" {
         .parameters_json = "{\"type\":\"object\",\"properties\":" ++
             "{\"background\":{\"type\":\"boolean\"}}}",
         .ctx = &state,
-        .execute = Flexible.execute,
-        .@"continue" = Flexible.step,
+        .step = Flexible.step,
     });
     const reg = builder.registry();
 
@@ -5091,7 +4960,7 @@ test "an eager launch prepares its response before the first effect" {
             const self: *Self = @ptrCast(@alignCast(target.ctx.?));
             self.effects += 1;
             if (std.mem.find(u8, args, "fail") != null) return tools.fail(arena, "failed step", .{});
-            if (ctx.call.job != null) {
+            if (ctx.call.job_id != null) {
                 self.entered.set(ctx.env.io);
                 self.release.waitTimeout(ctx.env.io, timeout) catch return tools.fail(arena, "timeout", .{});
             }

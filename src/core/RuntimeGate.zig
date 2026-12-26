@@ -474,7 +474,7 @@ fn waitAgentFn(
         return .{ .result = tools.plainResult(arena, "agents cannot be waited on here", true) };
     defer self.leave();
     const caller = if (agent_id.len > 0) agent_id else core.id;
-    const job = if (call.job) |handle| handle.id() else 0;
+    const job = call.job_id orelse 0;
     return core.waitAgent(arena, caller, number, job, call.abort, call.restart);
 }
 

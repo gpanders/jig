@@ -1892,7 +1892,7 @@ test "background bash spills output after the caller frees its arguments" {
         },
         .call = .{
             .abort = &abort,
-            .call_id = try spill_dir.dupe(u8, "call/handoff"),
+            .call_id = try spill_dir.dupe(u8, "call/spill"),
             .call_summary = try spill_dir.dupe(u8, "seq 1 15000"),
         },
         .runtime = .{ .direct_jobs = &jobs },
@@ -1905,12 +1905,12 @@ test "background bash spills output after the caller frees its arguments" {
         if (jobs.running() == 0) break;
         sleepMs(testing.io, 10);
     }
-    const expected_path = try std.Io.Dir.path.join(dir.arena(), &.{ spill_path, "call_handoff.txt" });
+    const expected_path = try std.Io.Dir.path.join(dir.arena(), &.{ spill_path, "call_spill.txt" });
     const expected_note = try dir.arena().print("first 1000 bytes: {s}", .{expected_path});
     const out = dir.call("job__output", .{ .id = job_id });
     const shown = out.body[0].bundle.segments().?.text;
     try testing.expect(std.mem.find(u8, shown, expected_note) != null);
-    try testing.expectEqual(@as(usize, 1000), (try dir.read("session/output/call_handoff.txt")).len);
+    try testing.expectEqual(@as(usize, 1000), (try dir.read("session/output/call_spill.txt")).len);
 }
 
 test "a job reads again the start of a character that the output before it ends with" {

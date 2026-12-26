@@ -11,7 +11,7 @@ Copy any module to the configuration directory (`$XDG_CONFIG_HOME/jig`, default 
 | [tui/editor.lua](tui/editor.lua) | Adding the run time to the TUI's default editor borders with an agent variable. |
 | [providers.lua](providers.lua) | Adding a custom provider and a credential command. |
 | [tools/now.lua](tools/now.lua) | A minimal tool with no arguments. |
-| [tools/build.lua](tools/build.lua) | A tool whose `background` parameter defaults to true, so a call returns a job number at once. |
+| [tools/build.lua](tools/build.lua) | Run a build target. Pass `background = true` to get a job number immediately. |
 | [tools/watch_pipeline.lua](tools/watch_pipeline.lua) | Following an MCP server's events with a callback until a pipeline finishes. |
 | [tools/todo.lua](tools/todo.lua) | Tool arguments, module state, soft failures, results, `rendercall`, and `renderresult`. |
 | [tools/question.lua](tools/question.lua) | A tool that asks the user questions with `jig.ui.dialog` and waits for the answers with `handle:wait()`. |
