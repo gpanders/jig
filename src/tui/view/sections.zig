@@ -14,6 +14,7 @@ const syntax = @import("../text/syntax.zig");
 const transcripts = @import("../transcript.zig");
 const body_view = @import("body.zig");
 const Section = body_view.Section;
+const view_diagram = @import("diagram.zig");
 const view_markdown = @import("markdown.zig");
 const mouse_view = @import("mouse.zig");
 const selections = @import("selection.zig");
@@ -38,6 +39,8 @@ pub const Options = struct {
     place: ?Place = null,
     /// Decoded PNG pictures owned by the enclosing display or tool item.
     pictures: []const images.Picture = &.{},
+    /// Optional vector visuals for Markdown and Mermaid diagrams.
+    visuals: view_markdown.Visuals = .{},
 };
 
 /// Widget identity used by `Screen` to route the terminal cursor into a
@@ -86,7 +89,7 @@ fn sectionWidget(
     const text_widget: ?vxfw.Widget = if (section.kind == .image)
         null
     else if (section.kind == .markdown and part.runs.len == 1)
-        try view_markdown.widget(
+        try view_markdown.widgetWithVisuals(
             arena,
             part.slice(part.runs[0]),
             theme,
@@ -94,6 +97,18 @@ fn sectionWidget(
             .{},
             .join,
             options.sources,
+            options.visuals,
+        )
+    else if (section.kind == .mermaid and part.runs.len == 1)
+        (try view_diagram.parseWidget(arena, part.slice(part.runs[0]), theme, .{
+            .cache = options.visuals.diagrams,
+            .palette = options.visuals.palette,
+        })) orelse try view_text.layoutStyledWithDiffBg(
+            arena,
+            part,
+            section.tokensOf(tokens),
+            theme,
+            options.diff_bg,
         )
     else
         try view_text.layoutStyledWithDiffBg(

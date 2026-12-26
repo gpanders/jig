@@ -1954,6 +1954,7 @@ fn emitDisplayImpl(
     const display_targets = [_][]const u8{ "image/png", tools.content.mime_markdown };
     const native_display = std.mem.eql(u8, item.mime, "image/png") or
         std.mem.eql(u8, item.mime, tools.content.mime_markdown) or
+        std.mem.eql(u8, item.mime, tools.content.mime_mermaid) or
         std.mem.eql(u8, item.mime, tools.content.mime_plain) or
         std.mem.eql(u8, item.mime, tools.content.mime_diff);
     const reg = core.currentRegistry();

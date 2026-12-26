@@ -9,6 +9,7 @@ const vxfw = vaxis.vxfw;
 const editors = @import("../editor.zig");
 const ui_icons = @import("../icons.zig");
 const layout = @import("../layout.zig");
+const mermaid_canvas = @import("../mermaid/canvas.zig");
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
 const ui_spinner = @import("../spinner.zig");
@@ -40,6 +41,7 @@ info: ?*Info = null,
 /// The toast that shows over the focused pane's transcript.
 toast: ?View.Toast = null,
 icons: ?*ui_icons.Icons = null,
+diagrams: ?*mermaid_canvas.Cache = null,
 /// True when the terminal supports OSC 66 scaled text.
 scaled_text: bool = false,
 /// Pending key prefix title and entries for the non-modal next-key popup.
@@ -223,6 +225,7 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
         const rect = clip(pane.rect, self.area(win.width, win.height));
         pane.view.builder.palette = self.palette;
         pane.view.builder.icons = self.icons;
+        pane.view.builder.diagrams = self.diagrams;
         try pane.view.prepare(pane.transcript, pane.editor, rect.width, screen.width_method);
         pane.view.overlaid = covered;
         pane.view.toast = if (pane.focused) self.toast else null;

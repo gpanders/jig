@@ -17,6 +17,7 @@ const folding = @import("../folds.zig");
 const tui_icons = @import("../icons.zig");
 const tui_images = @import("../images.zig");
 const local_time = @import("../local_time.zig");
+const mermaid_canvas = @import("../mermaid/canvas.zig");
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
 const ui_spinner = @import("../spinner.zig");
@@ -59,6 +60,7 @@ pub const Builder = struct {
     now_ms: i64 = 0,
     palette: *const vaxis.Palette = &.{},
     icons: ?*tui_icons.Icons = null,
+    diagrams: ?*mermaid_canvas.Cache = null,
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
     /// Where each item shows. An item past the end shows at no depth.
@@ -99,6 +101,7 @@ pub const Builder = struct {
             .now_ms = self.now_ms,
             .palette = self.palette,
             .icons = self.icons,
+            .diagrams = self.diagrams,
             .look = self.look,
             .theme = self.theme,
             .whole = self.whole,
@@ -415,6 +418,7 @@ const Item = struct {
     now_ms: i64 = 0,
     palette: *const vaxis.Palette = &.{},
     icons: ?*tui_icons.Icons = null,
+    diagrams: ?*mermaid_canvas.Cache = null,
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
     /// Whether an open call shows all of its body.
@@ -1067,7 +1071,11 @@ const Item = struct {
         scope: ?Memo.Scope,
         base: vaxis.Style,
     ) std.mem.Allocator.Error!vxfw.Widget {
-        const visuals: view_markdown.Visuals = .{ .icons = self.icons, .palette = self.palette };
+        const visuals: view_markdown.Visuals = .{
+            .icons = self.icons,
+            .diagrams = self.diagrams,
+            .palette = self.palette,
+        };
         return markdownWidget(arena, text, scope, self.theme, self.languages(), base, .join, self.sources, visuals);
     }
 
@@ -1131,7 +1139,7 @@ const Item = struct {
                             style,
                             .keep,
                             self.sources,
-                            .{ .icons = self.icons, .palette = self.palette },
+                            .{ .icons = self.icons, .diagrams = self.diagrams, .palette = self.palette },
                         ),
                     );
                 }
@@ -1171,6 +1179,7 @@ const Item = struct {
                                 .languages = self.languages(),
                                 .sources = self.sources,
                                 .icons = self.icons,
+                                .diagrams = self.diagrams,
                                 .palette = self.palette,
                             },
                         ),
@@ -1245,6 +1254,11 @@ const Item = struct {
                             .diff_bg = view_tool.diffBg(self.theme, self.palette),
                             .place = place,
                             .pictures = disp.pictures,
+                            .visuals = .{
+                                .icons = self.icons,
+                                .diagrams = self.diagrams,
+                                .palette = self.palette,
+                            },
                         },
                     );
                     if (pic_widgets.items.len > 0) {
@@ -1258,7 +1272,7 @@ const Item = struct {
                         break :blk caption.widget();
                     }
                     break :blk if (disp.markdown)
-                        try view_markdown.widget(
+                        try view_markdown.widgetWithVisuals(
                             arena,
                             disp.expanded.text,
                             self.theme,
@@ -1266,6 +1280,7 @@ const Item = struct {
                             .{},
                             .join,
                             self.sources,
+                            .{ .icons = self.icons, .diagrams = self.diagrams, .palette = self.palette },
                         )
                     else
                         try view_text.layoutStyled(arena, disp.expanded, disp.tokens, self.theme);
@@ -1298,6 +1313,7 @@ const Item = struct {
             .base = self.theme.user,
             .sources = self.sources,
             .icons = self.icons,
+            .diagrams = self.diagrams,
             .palette = self.palette,
         });
     }
@@ -1312,6 +1328,7 @@ pub const PromptContent = struct {
     base: vaxis.Style = .{},
     sources: bool = false,
     icons: ?*tui_icons.Icons = null,
+    diagrams: ?*mermaid_canvas.Cache = null,
     palette: *const vaxis.Palette = &.{},
 };
 
@@ -1343,7 +1360,7 @@ pub fn promptContentWidget(
             style,
             .keep,
             opts.sources,
-            .{ .icons = opts.icons, .palette = opts.palette },
+            .{ .icons = opts.icons, .diagrams = opts.diagrams, .palette = opts.palette },
         );
     }
 
@@ -1373,7 +1390,7 @@ pub fn promptContentWidget(
                     opts.base,
                     .keep,
                     opts.sources,
-                    .{ .icons = opts.icons, .palette = opts.palette },
+                    .{ .icons = opts.icons, .diagrams = opts.diagrams, .palette = opts.palette },
                 ));
                 if (hasTrailingBlankLine(raw_before)) {
                     try children.append(arena, try textWidget(arena, " ", opts.base, false));
@@ -1400,7 +1417,7 @@ pub fn promptContentWidget(
             opts.base,
             .keep,
             opts.sources,
-            .{ .icons = opts.icons, .palette = opts.palette },
+            .{ .icons = opts.icons, .diagrams = opts.diagrams, .palette = opts.palette },
         ));
     }
     for (opts.pictures[img_index..]) |maybe_pic| {

@@ -803,6 +803,10 @@ test {
     _ = @import("prompt/skills.zig");
     _ = @import("prompt/resources.zig");
     _ = @import("prompt/agents.zig");
+    _ = @import("tui/mermaid/parser.zig");
+    _ = @import("tui/mermaid/layout.zig");
+    _ = @import("tui/mermaid/canvas.zig");
+    _ = @import("tui/view/diagram.zig");
     _ = @import("tui/view/markdown.zig");
     _ = @import("tui/tui.zig");
     _ = @import("tui/chrome.zig");

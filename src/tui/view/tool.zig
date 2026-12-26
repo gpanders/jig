@@ -13,6 +13,7 @@ const ui_status = @import("../../protocol/status.zig");
 const clipboard = @import("../clipboard.zig");
 const folding = @import("../folds.zig");
 const tui_icons = @import("../icons.zig");
+const mermaid_canvas = @import("../mermaid/canvas.zig");
 const AnimMark = @import("../options.zig").AnimMark;
 const Look = @import("../options.zig").Look;
 const source_map = @import("../text/source.zig");
@@ -87,6 +88,8 @@ pub fn widget(
                 .theme = theme,
                 .languages = options.languages,
                 .sources = options.sources,
+                .icons = options.icons,
+                .diagrams = options.diagrams,
                 .palette = options.palette,
                 .place = options.place,
             },
@@ -127,6 +130,8 @@ pub const Options = struct {
     sources: bool = false,
     /// Optional vector icon cache for rendering tool icons beside tool names.
     icons: ?*tui_icons.Icons = null,
+    /// Optional Mermaid Glass Layer diagram cache.
+    diagrams: ?*mermaid_canvas.Cache = null,
     /// Terminal color palette used to tint vector icons.
     palette: *const vaxis.Palette = &.{},
 };
@@ -250,6 +255,8 @@ const Body = struct {
     part: Part = .both,
     languages: ?*syntax.Languages = null,
     sources: bool = false,
+    icons: ?*tui_icons.Icons = null,
+    diagrams: ?*mermaid_canvas.Cache = null,
     palette: *const vaxis.Palette = &.{},
     place: ?Place = null,
 
@@ -262,6 +269,11 @@ const Body = struct {
             .sources = self.sources,
             .diff_bg = diffBg(self.theme, self.palette),
             .place = self.place,
+            .visuals = .{
+                .icons = self.icons,
+                .diagrams = self.diagrams,
+                .palette = self.palette,
+            },
         };
     }
 
@@ -282,7 +294,7 @@ const Body = struct {
                     self.sectionOptions(),
                 ));
             } else if (tool.call_markdown and tool.call_expanded.text.len > 0) {
-                try out.append(arena, try view_markdown.widget(
+                try out.append(arena, try view_markdown.widgetWithVisuals(
                     arena,
                     tool.call_expanded.text,
                     theme,
@@ -290,6 +302,7 @@ const Body = struct {
                     .{},
                     .join,
                     self.sources,
+                    .{ .icons = self.icons, .diagrams = self.diagrams, .palette = self.palette },
                 ));
             } else if (tool.call_expanded.runs.len > 0) {
                 if (try view_text.layoutStyledWithDiffBg(
@@ -325,7 +338,7 @@ const Body = struct {
                     ));
                 } else {
                     if (tool.markdown and tool.expanded.text.len > 0) {
-                        try out.append(arena, try view_markdown.widget(
+                        try out.append(arena, try view_markdown.widgetWithVisuals(
                             arena,
                             tool.expanded.text,
                             theme,
@@ -333,6 +346,7 @@ const Body = struct {
                             .{},
                             .join,
                             self.sources,
+                            .{ .icons = self.icons, .diagrams = self.diagrams, .palette = self.palette },
                         ));
                     } else if (try view_text.layoutStyledWithDiffBg(
                         arena,

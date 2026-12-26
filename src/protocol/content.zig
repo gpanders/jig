@@ -217,6 +217,7 @@ pub const mime_segments = "application/vnd.jig.segments+json";
 pub const mime_input = "application/vnd.jig.input+json";
 pub const mime_diff = "text/x-diff";
 pub const mime_markdown = "text/markdown";
+pub const mime_mermaid = "text/vnd.mermaid";
 pub const mime_html = "text/html";
 pub const mime_svg = "image/svg+xml";
 
@@ -501,6 +502,14 @@ pub const Bundle = struct {
 
     pub fn markdown(self: Bundle) ?[]const u8 {
         const value = self.get(mime_markdown) orelse return null;
+        return switch (value) {
+            .text => |t| t,
+            else => null,
+        };
+    }
+
+    pub fn mermaid(self: Bundle) ?[]const u8 {
+        const value = self.get(mime_mermaid) orelse return null;
         return switch (value) {
             .text => |t| t,
             else => null,

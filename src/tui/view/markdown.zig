@@ -10,11 +10,13 @@ const vxfw = vaxis.vxfw;
 const CountingAllocator = @import("../../base/CountingAllocator.zig");
 const helpers = @import("../../testing.zig");
 const tui_icons = @import("../icons.zig");
+const mermaid_canvas = @import("../mermaid/canvas.zig");
 const markdown = @import("../text/markdown.zig");
 const Block = markdown.Block;
 const Inline = markdown.Inline;
 const source = @import("../text/source.zig");
 const syntax = @import("../text/syntax.zig");
+const view_diagram = @import("diagram.zig");
 const Memo = @import("Memo.zig");
 const selections = @import("selection.zig");
 const cellAt = @import("testing.zig").cellAt;
@@ -24,9 +26,11 @@ const themes = @import("theme.zig");
 const merge = @import("theme.zig").merge;
 const Theme = @import("theme.zig").Theme;
 
-/// Optional vector rendering context for high-res Markdown rules and quote bars.
+/// Optional vector rendering context for high-res Markdown rules, quote bars,
+/// and Mermaid Glass Layer diagrams.
 pub const Visuals = struct {
     icons: ?*tui_icons.Icons = null,
+    diagrams: ?*mermaid_canvas.Cache = null,
     palette: *const vaxis.Palette = &.{},
 };
 
@@ -62,6 +66,7 @@ pub fn widgetWithVisuals(
         .base = base,
         .breaks = breaks,
         .icons = visuals.icons,
+        .diagrams = visuals.diagrams,
         .palette = visuals.palette,
     };
     if (sources) {
@@ -104,6 +109,7 @@ pub fn memoizedWithVisuals(
         .base = base,
         .breaks = breaks,
         .icons = visuals.icons,
+        .diagrams = visuals.diagrams,
         .palette = visuals.palette,
     };
     var children: std.ArrayList(vxfw.Widget) = .empty;
@@ -186,6 +192,7 @@ const Context = struct {
     /// Source origin for copying rendered Markdown.
     origin: ?*const source.Origin = null,
     icons: ?*tui_icons.Icons = null,
+    diagrams: ?*mermaid_canvas.Cache = null,
     palette: *const vaxis.Palette = &.{},
 };
 
@@ -330,6 +337,15 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
                 .text = " ",
                 .pieces = &.{},
             } else try code.text.slice(arena, 0, end);
+            const info_trimmed = std.mem.trim(u8, code.info.text, " \t");
+            if (std.ascii.eqlIgnoreCase(info_trimmed, "mermaid") and end > 0) {
+                if (try view_diagram.parseWidget(arena, text.text, theme, .{
+                    .cache = ctx.diagrams,
+                    .palette = ctx.palette,
+                })) |diagram_widget| {
+                    return diagram_widget;
+                }
+            }
             const body = try shownCode(arena, text, code.info.text, merge(ctx.base, theme.code_block), ctx);
             const indented = try arena.create(vxfw.Padding);
             indented.* = .{ .child = body, .padding = .{ .left = 2 } };
@@ -1818,4 +1834,48 @@ test "blockquote bar and horizontal rule emit vector placements when icons are a
     const rule_cell = cellAt(surface, 0, 2).?;
     try testing.expectEqual(null, imageAt(surface, 0, 2));
     try testing.expectEqualStrings("\u{2500}", rule_cell.char.grapheme);
+}
+
+test "fenced mermaid flowchart renders as Glass Layer diagram and unsupported types fall back" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.unicode);
+
+    var diagrams: mermaid_canvas.Cache = .init(testing.allocator);
+    defer diagrams.deinit();
+
+    const md = "```mermaid\nflowchart LR\n  A[Start] --> B[Finish]\n```";
+    var ctx = testContext(arena, 60);
+    ctx.cell_size = .{ .width = 10, .height = 20 };
+    const surface = try (try widgetWithVisuals(
+        arena,
+        md,
+        default_theme,
+        null,
+        .{},
+        .join,
+        false,
+        .{ .diagrams = &diagrams },
+    )).draw(ctx);
+
+    const frame: selections.Frame = try .init(arena, &.{.{ .surface = surface }});
+    try testing.expectEqual(@as(usize, 2), frame.regions.len);
+    const img = imageAt(surface, 0, 0) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(i32, -1), img.z_index);
+
+    const unsupported = "```mermaid\npie title Share\n  \"A\" : 10\n```";
+    const fallback = try (try widgetWithVisuals(
+        arena,
+        unsupported,
+        default_theme,
+        null,
+        .{},
+        .join,
+        false,
+        .{ .diagrams = &diagrams },
+    )).draw(ctx);
+    try testing.expectEqual(@as(?vaxis.ImageList.Entry, null), imageAt(fallback, 0, 0));
+    const label_cell = cellAt(fallback, 0, 0).?;
+    try testing.expectEqualStrings("m", label_cell.char.grapheme);
 }

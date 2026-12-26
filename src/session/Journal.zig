@@ -4863,6 +4863,7 @@ pub fn artifactExt(mime: []const u8) []const u8 {
     if (std.mem.eql(u8, mime, content.mime_svg)) return ".svg";
     if (std.mem.eql(u8, mime, content.mime_html)) return ".html";
     if (std.mem.eql(u8, mime, content.mime_markdown)) return ".md";
+    if (std.mem.eql(u8, mime, content.mime_mermaid)) return ".mmd";
     if (std.mem.eql(u8, mime, content.mime_plain)) return ".txt";
     if (std.mem.eql(u8, mime, content.mime_diff)) return ".diff";
     if (std.mem.eql(u8, mime, "application/json")) return ".json";

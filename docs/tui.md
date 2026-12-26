@@ -82,7 +82,8 @@ Press `alt+enter` with a prompt in the editor to interrupt the current turn and 
 - Each copy to the clipboard shows a short message, such as "Copied to clipboard", for 1.5 s. In terminals that support the Kitty clipboard protocol, a copy of transcript text or tool output shows the message only after the terminal reports that the copy succeeded. The message is a pill at the bottom of the focused transcript, above the "Jump to bottom" pill when that shows.
 - Short messages about your last action show in the same place and do not stay in the transcript, such as "No background jobs". Warnings and errors, such as "The agent is busy; try again", show for 4 s. These messages fade in and out when the terminal supports 24-bit color and reports its colors. Notices from the core and from `jig.notify` stay in the transcript, as do errors that you need to read and fix, such as an error in the configuration or a missing model.
 - When you scroll up, a "Jump to bottom" pill appears at the bottom of the transcript. It changes to "New output" when output arrives. Click the arrows at its ends to jump to your previous or next prompt. A narrow pane leaves out the arrows.
-- Double-click to copy a word. Triple-click to copy a paragraph, code block, or table cell.
+- Double-click to copy a word. Triple-click to copy a paragraph, code block, table cell, or diagram node.
+- Fenced `mermaid` flowchart blocks in Markdown and `text/vnd.mermaid` bundles render natively in the TUI with per-node selection regions. Terminals with Kitty graphics support draw anti-aliased borders and connectors beneath the terminal text; other terminals and placeholder modes draw Unicode box characters. Unsupported Mermaid diagram types fall back to the raw code block.
 
 ## Terminal status
 

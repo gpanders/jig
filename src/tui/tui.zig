@@ -27,6 +27,7 @@ const images = @import("images.zig");
 const Keymap = @import("Keymap.zig");
 const keys = @import("keys.zig");
 const layout = @import("layout.zig");
+const mermaid_canvas = @import("mermaid/canvas.zig");
 const tui_options = @import("options.zig");
 const Pane = @import("Pane.zig");
 const ui_spinner = @import("spinner.zig");
@@ -304,6 +305,7 @@ pub const Tui = struct {
     },
     toast_due: std.Io.Timestamp = .{ .nanoseconds = 0 },
     icons: ui_icons.Icons,
+    diagrams: mermaid_canvas.Cache,
     retired_images: std.ArrayList(u32) = .empty,
     /// Where the TUI sends its requests. `attach` sets it.
     core: protocol.Sink(protocol.Request, .blocking) = undefined,
@@ -408,6 +410,7 @@ pub const Tui = struct {
                 .dialogs = .init(gpa),
                 .info = .init(gpa),
                 .icons = .init(gpa),
+                .diagrams = .init(gpa),
                 .timers = .init(gpa, io),
                 .ctx = .{
                     .io = io,
@@ -597,6 +600,7 @@ pub const Tui = struct {
         self.dialogs.deinit();
         self.info.deinit();
         self.icons.deinit();
+        self.diagrams.deinit();
         self.retired_images.deinit(self.gpa);
         self.clearPaletteEntries();
         self.palette_entries.deinit(self.gpa);
@@ -625,9 +629,11 @@ pub const Tui = struct {
         self.vx = try vaxis.init(self.io, self.gpa, env_map, .{});
         errdefer self.vx.deinit(self.gpa, self.tty.writer());
         self.icons.ids.vx = &self.vx;
+        self.diagrams.ids.vx = &self.vx;
         self.workspace.setVaxis(&self.vx);
         errdefer {
             self.icons.detach();
+            self.diagrams.detach();
             self.workspace.setVaxis(null);
         }
         self.vx.setPasteAllocator(self.gpa);
@@ -956,6 +962,7 @@ pub const Tui = struct {
             self.freeImages(writer) catch {};
         }
         self.icons.detach();
+        self.diagrams.detach();
         self.workspace.setVaxis(null);
         self.languages.stopAsync();
         self.timers.stop();
@@ -1106,6 +1113,7 @@ pub const Tui = struct {
                 try self.timers.arm(vxfw.Tick.in(self.io, delay_ms, self.imageSettleWidget()).tick);
             };
             try self.icons.send(&self.vx, writer, missing);
+            try self.diagrams.send(&self.vx, writer, missing);
         }
 
         const span = trace.begin("tui.render");
@@ -2081,6 +2089,7 @@ pub const Tui = struct {
             protocol.ui_content.mime_segments,
             protocol.ui_content.mime_input,
             protocol.ui_content.mime_markdown,
+            protocol.ui_content.mime_mermaid,
         };
         const tui_accept_fallback = [_][]const u8{
             "text/*",
@@ -2730,6 +2739,9 @@ pub const Tui = struct {
             };
         }
         self.icons.deleteAll(&self.vx, writer) catch |err| {
+            if (failed == null) failed = err;
+        };
+        self.diagrams.deleteAll(&self.vx, writer) catch |err| {
             if (failed == null) failed = err;
         };
         if (failed) |err| return err;
@@ -3384,6 +3396,7 @@ pub const Tui = struct {
             self.vx.caps.kitty_graphics_features.animation and
             !self.vx.caps.kitty_graphics_features_guessed;
         self.screen.icons = if (self.opened and self.vx.caps.kitty_graphics) &self.icons else null;
+        self.screen.diagrams = if (self.opened and self.vx.caps.kitty_graphics) &self.diagrams else null;
         if (self.opened) {
             self.screen.scaled_text = self.vx.caps.scaled_text;
         }

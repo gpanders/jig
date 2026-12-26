@@ -51,7 +51,7 @@ pub const Section = struct {
     /// Tab entries shown in a horizontal tab bar when `kind == .tabs`.
     tabs: []const TabItem = &.{},
 
-    pub const Kind = enum { title, content, markdown, actions, image, input, tabs };
+    pub const Kind = enum { title, content, markdown, mermaid, actions, image, input, tabs };
     /// Whether the part folds, and its state.
     pub const Fold = enum { none, collapsed, expanded };
 
@@ -368,7 +368,10 @@ fn renderOpenPart(
     if (before > after_sep) try out.append(arena, .{ .text = "\n" }, null);
     const content_start = out.spans.items.len;
     const markdown = if (part.file == null) part.bundle.markdown() else null;
+    const mermaid = if (part.file == null and markdown == null) part.bundle.mermaid() else null;
     if (markdown) |text| {
+        try out.append(arena, .{ .text = text }, null);
+    } else if (mermaid) |text| {
         try out.append(arena, .{ .text = text }, null);
     } else {
         try renderPart(arena, languages, out, part);
@@ -387,8 +390,14 @@ fn renderOpenPart(
             });
         }
     } else {
+        const kind: Section.Kind = if (markdown != null)
+            .markdown
+        else if (mermaid != null)
+            .mermaid
+        else
+            .content;
         try sections.append(arena, .{
-            .kind = if (markdown != null) .markdown else .content,
+            .kind = kind,
             .key = node.key,
             .part = @intCast(node.index),
             .depth = node.depth + @intFromBool(node.foldable),
@@ -1484,4 +1493,21 @@ test "renderFolded emits a tabs bar section and only active tab content" {
     try testing.expect(second.sections[0].tabs[1].active);
     try testing.expect(std.mem.find(u8, second.block.text, "Alpha panel") == null);
     try testing.expect(std.mem.find(u8, second.block.text, "Beta panel") != null);
+}
+
+test "text/vnd.mermaid bundle emits a mermaid section ahead of text/plain fallback" {
+    const gpa = testing.allocator;
+    const body = [_]content.Part{.{
+        .id = "diag",
+        .bundle = .{ .entries = &.{
+            .{ .mime = content.mime_mermaid, .value = .{ .text = "flowchart LR\n  A --> B" } },
+            .{ .mime = content.mime_plain, .value = .{ .text = "Plain fallback" } },
+        } },
+    }};
+
+    const rendered = try render(gpa, null, &body);
+    defer rendered.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), rendered.sections.len);
+    try testing.expectEqual(Section.Kind.mermaid, rendered.sections[0].kind);
+    try testing.expectEqualStrings("flowchart LR\n  A --> B", rendered.block.text);
 }

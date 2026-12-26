@@ -289,6 +289,7 @@ pub fn cancelAndJoin(self: *SurfaceConverter) void {
 pub fn isNativeMime(mime: []const u8) bool {
     return std.mem.eql(u8, mime, "image/png") or
         std.mem.eql(u8, mime, content.mime_markdown) or
+        std.mem.eql(u8, mime, content.mime_mermaid) or
         std.mem.eql(u8, mime, content.mime_plain) or
         std.mem.eql(u8, mime, content.mime_diff) or
         std.mem.startsWith(u8, mime, "application/vnd.jig.");
@@ -688,6 +689,7 @@ const testing = std.testing;
 test "SurfaceConverter classifies native MIME types, target siblings, and patches matching parts" {
     try testing.expect(isNativeMime("image/png"));
     try testing.expect(isNativeMime(content.mime_markdown));
+    try testing.expect(isNativeMime(content.mime_mermaid));
     try testing.expect(isNativeMime(content.mime_plain));
     try testing.expect(isNativeMime(content.mime_diff));
     try testing.expect(isNativeMime(content.mime_segments));

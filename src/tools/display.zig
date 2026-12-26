@@ -62,7 +62,8 @@ pub const Args = struct {
         .description = "Inline payload to display (for example HTML, SVG, or Markdown). Requires `mime`.",
     }) = null,
     mime: ?schema.String(.{
-        .description = "MIME type (e.g. `text/html`, `image/svg+xml`, `text/markdown`). Required with `content`.",
+        .description = "MIME type (e.g. `text/html`, `image/svg+xml`, `text/vnd.mermaid`, `text/markdown`). " ++
+            "Required with `content`.",
     }) = null,
     caption: ?schema.String(.{
         .description = "Short plain-text summary shown as fallback when a UI cannot render the rich format.",
@@ -442,6 +443,7 @@ fn detectMime(path: []const u8, bytes: []const u8) ?[]const u8 {
     if (tools.content.imageType(bytes)) |img| return img;
     const ext = std.Io.Dir.path.extension(path);
     if (std.ascii.eqlIgnoreCase(ext, ".svg")) return tools.content.mime_svg;
+    if (std.ascii.eqlIgnoreCase(ext, ".mmd")) return tools.content.mime_mermaid;
     if (std.ascii.eqlIgnoreCase(ext, ".html") or std.ascii.eqlIgnoreCase(ext, ".htm")) return tools.content.mime_html;
     if (std.ascii.eqlIgnoreCase(ext, ".md") or std.ascii.eqlIgnoreCase(ext, ".markdown")) {
         return tools.content.mime_markdown;
