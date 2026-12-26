@@ -1386,6 +1386,16 @@ test("split dividers resize panes with mouse drag, persist across reload, and eq
   })()`);
 });
 
+test("a split keeps the panes that are already open", { skip }, async () => {
+  await load();
+  await evaluate(`paneAt(0).kept = true`);
+  await evaluate(`document.querySelector('header button[aria-label="Split down"]').click()`);
+  await until(`document.querySelectorAll(".pane").length === 2`);
+  await evaluate(`press(0, "Split right")`);
+  await until(`document.querySelectorAll(".pane").length === 3`);
+  assert.equal(await evaluate(`paneAt(0).kept`), true);
+});
+
 test("mobile header keeps title readable, surfaces menu in viewport, and pane header actions reachable", { skip }, async () => {
   await load();
   await evaluate(`send(0, ${JSON.stringify('lua jig.ui.surfaces.set("surf-a", { title = "Long Surface Title Alpha With Extra Words", body = "alpha" }, { persist = true }); jig.ui.surfaces.set("surf-b", { title = "Long Surface Title Beta With Extra Words", body = "beta" }, { persist = true })')})`);

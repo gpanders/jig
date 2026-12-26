@@ -14,7 +14,7 @@
   import Home from "./sidebar/Home.svelte";
   import Sidebar from "./sidebar/Sidebar.svelte";
   import { connectSidebar, markRead, narrow, sidebar, type SessionAgentInfo } from "./sidebar/store.svelte.ts";
-  import Split from "./Split.svelte";
+  import Panes from "./Panes.svelte";
   import { app, small, startsOpen } from "./state.svelte.ts";
   import { focusedConnection, newTab, openSession, report, showInHash, showSidebar, split, start, unloadSession, view, workspace } from "./stream.ts";
   import TabBar from "./TabBar.svelte";
@@ -180,11 +180,7 @@
     <Header />
     {#if !small.current}<TabBar />{/if}
     <div class="tabs">
-      {#each workspace.layout.tabs as tab, index (tab)}
-        <div class="tab" class:zooming={tab.zoomed || small.current} inert={index !== workspace.layout.current}>
-          <Split node={tab.root} {tab} />
-        </div>
-      {/each}
+      <Panes />
     </div>
   </div>
 {/if}
@@ -192,8 +188,6 @@
 <style>
   .main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
   .tabs { flex: 1; min-height: 0; position: relative; }
-  .tab { position: absolute; inset: 0; display: flex; }
-  .tab[inert] { visibility: hidden; }
   :global(html[data-screen])::view-transition-old(root),
   :global(html[data-screen])::view-transition-new(root) {
     animation: .28s cubic-bezier(.2, .8, .2, 1) both; mix-blend-mode: normal;

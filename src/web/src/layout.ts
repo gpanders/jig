@@ -4,6 +4,31 @@ export type Node = { pane: number } | SplitNode;
 
 export type Direction = "row" | "column";
 
+/** A part of a tab, in fractions of the tab's size. */
+export interface Frame {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Where a pane goes in the area that the tabs share. */
+export interface Place {
+  frame: Frame;
+  visible: boolean;
+  /** Whether the pane is alone in its tab. */
+  alone: boolean;
+}
+
+/** The line after child `index` of `node`. `frame` is the frame of `node`. */
+export interface Divider {
+  node: SplitNode;
+  index: number;
+  x: number;
+  y: number;
+  frame: Frame;
+}
+
 export interface Tab {
   root: Node;
   focused: number;
@@ -59,6 +84,52 @@ function insert(node: Node, pane: number, direction: Direction, added: number): 
   }
   node.children = node.children.map((child) => insert(child, pane, direction, added));
   return node;
+}
+
+/** Where a tree's panes and dividers go. */
+export function frames(root: Node): { panes: Map<number, Frame>; dividers: Divider[] } {
+  const panes = new Map<number, Frame>();
+  const dividers: Divider[] = [];
+  const walk = (node: Node, frame: Frame) => {
+    if ("pane" in node) {
+      panes.set(node.pane, frame);
+      return;
+    }
+    const weights = weightsOf(node);
+    const total = weights.reduce((a, b) => a + b, 0);
+    let { x, y } = frame;
+    node.children.forEach((child, index) => {
+      const share = weights[index] / total;
+      if (index > 0) dividers.push({ node, index: index - 1, x, y, frame });
+      if (node.split === "row") {
+        walk(child, { x, y, w: frame.w * share, h: frame.h });
+        x += frame.w * share;
+      } else {
+        walk(child, { x, y, w: frame.w, h: frame.h * share });
+        y += frame.h * share;
+      }
+    });
+  };
+  walk(root, { x: 0, y: 0, w: 1, h: 1 });
+  return { panes, dividers };
+}
+
+/** Where each pane goes. `zoom` zooms every tab. */
+export function placesOf(layout: Layout, zoom = false): Map<number, Place> {
+  const places = new Map<number, Place>();
+  layout.tabs.forEach((tab, index) => {
+    const { panes } = frames(tab.root);
+    for (const [id, frame] of panes) {
+      const zoomed = zoom || tab.zoomed;
+      const full = zoomed && tab.focused === id;
+      places.set(id, {
+        frame: full ? { x: 0, y: 0, w: 1, h: 1 } : frame,
+        visible: index === layout.current && (full || !zoomed),
+        alone: panes.size === 1,
+      });
+    }
+  });
+  return places;
 }
 
 /** Returns the positive relative weights of `node`'s children. */

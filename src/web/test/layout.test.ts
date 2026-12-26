@@ -5,11 +5,13 @@ import {
   closeTab,
   focus,
   focusNext,
+  frames,
   isLayout,
   moveTab,
   newTab,
   nextTab,
   panesOf,
+  placesOf,
   renamePanes,
   resetSplit,
   resizeSplit,
@@ -288,4 +290,43 @@ test("moveTab reorders tabs and keeps current pointing to the same tab", () => {
   assert.equal(moveTab(layout, 1, 1), false);
   assert.equal(moveTab(layout, -1, 0), false);
   assert.equal(moveTab(layout, 0, 9), false);
+});
+
+function threeTabs(): Layout {
+  const layout = single(1);
+  split(layout, 1, "row", 2);
+  split(layout, 2, "column", 3);
+  newTab(layout, 4);
+  split(layout, 4, "row", 5);
+  newTab(layout, 6);
+  layout.current = 0;
+  return layout;
+}
+
+test("frames place panes and dividers by weight", () => {
+  const layout = threeTabs();
+  const root = layout.tabs[0].root as SplitNode;
+  root.sizes = [3, 1];
+  const { panes, dividers } = frames(root);
+  assert.deepEqual([...panes], [
+    [1, { x: 0, y: 0, w: 0.75, h: 1 }],
+    [2, { x: 0.75, y: 0, w: 0.25, h: 0.5 }],
+    [3, { x: 0.75, y: 0.5, w: 0.25, h: 0.5 }],
+  ]);
+  assert.deepEqual(dividers.map(({ node, index, x, y }) => [node === root, index, x, y]), [
+    [true, 0, 0.75, 0],
+    [false, 0, 0.75, 0.5],
+  ]);
+});
+
+test("places hide other tabs and the panes behind a zoomed one", () => {
+  const layout = threeTabs();
+  const visible = (zoom?: boolean) => [...placesOf(layout, zoom)].filter(([, place]) => place.visible).map(([id]) => id);
+  assert.deepEqual(visible(), [1, 2, 3]);
+  assert.equal(placesOf(layout).get(1)!.alone, false);
+  assert.equal(placesOf(layout).get(6)!.alone, true);
+  assert.deepEqual(visible(true), [3]);
+  zoom(layout);
+  assert.deepEqual(visible(), [3]);
+  assert.deepEqual(placesOf(layout).get(3)!.frame, { x: 0, y: 0, w: 1, h: 1 });
 });
