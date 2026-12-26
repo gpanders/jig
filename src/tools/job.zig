@@ -520,29 +520,6 @@ pub const Jobs = struct {
         ArgumentsTooLarge,
     };
 
-    pub const Cooperation = struct {
-        context: *anyopaque,
-
-        pub fn registerWait(self: Cooperation) *const Latch {
-            const active: *Job = @ptrCast(@alignCast(self.context));
-            const jobs = active.jobs;
-            while (true) {
-                {
-                    const guard = jobs.mutex.lock(jobs.io);
-                    defer guard.unlock(jobs.io);
-                    if (!jobs.preparation.isSet() or active.next_state.len == 0 or active.stopping or
-                        active.cooperating)
-                    {
-                        active.cooperating = true;
-                        return &jobs.preparation;
-                    }
-                    active.park();
-                }
-                active.resume_work.waitUncancelable(jobs.io);
-            }
-        }
-    };
-
     /// Handle passed to a running background task.
     pub const Handle = struct {
         job: *Job,
@@ -555,8 +532,8 @@ pub const Jobs = struct {
             return self.job.jobs.io;
         }
 
-        pub fn cooperation(self: Handle) Cooperation {
-            return .{ .context = self.job };
+        pub fn cooperateHook(self: Handle) tools.Call.RestartPoint.CooperateHook {
+            return .{ .ctx = self.job, .register = Job.registerWait };
         }
 
         /// Marks the call's continue steps as ended. Until the job ends, a
@@ -569,8 +546,8 @@ pub const Jobs = struct {
         }
 
         /// Drops the job's saved state after a failed step. A pending restart
-        /// fails when `resumable`, since it cannot save the job.
-        pub fn discardCheckpoint(self: Handle, resumable: bool) void {
+        /// fails when the job is resumable, since it cannot save the job.
+        pub fn discardCheckpoint(self: Handle) void {
             const jobs = self.job.jobs;
             const old_state, const old_output = blk: {
                 const guard = jobs.mutex.lock(jobs.io);
@@ -579,7 +556,9 @@ pub const Jobs = struct {
                 const prev_output = self.job.next_output;
                 self.job.next_state = "";
                 self.job.next_output = "";
-                if (resumable and jobs.preparation.isSet() and !self.job.stopping) jobs.preparation_failed = true;
+                if (self.job.resumable and jobs.preparation.isSet() and !self.job.stopping) {
+                    jobs.preparation_failed = true;
+                }
                 self.job.steps_ended = true;
                 break :blk .{ prev_state, prev_output };
             };
@@ -605,7 +584,8 @@ pub const Jobs = struct {
                 const prev_output = self.job.next_output;
                 self.job.next_state = copy_state;
                 self.job.next_output = copy_output;
-                const park = self.job.cooperating and jobs.preparation.isSet() and !self.job.stopping;
+                const park = (self.job.cooperating or self.job.resumable) and
+                    jobs.preparation.isSet() and !self.job.stopping;
                 self.job.cooperating = false;
                 if (park) self.job.park();
                 break :blk .{ prev_state, prev_output, park };
@@ -658,6 +638,7 @@ pub const Jobs = struct {
         id: ?u32 = null,
         /// Optional restart yield point checked dynamically for safe waits.
         restart_point: ?*const tools.Context.RestartPoint = null,
+        resumable: bool = false,
         next_state: []const u8 = "",
         next_output: []const u8 = "",
         /// Tool input owned by `state` until `deinit`.
@@ -961,6 +942,7 @@ pub const Jobs = struct {
             .id = labels.id,
             .response = labels.response,
             .restart_point = &state.restart_point,
+            .resumable = state.ctx.env.resumable,
             .tool = labels.tool,
             .icon = tool.icon,
             .label = labels.label,
@@ -1086,6 +1068,7 @@ pub const Jobs = struct {
 
         const id = try self.startTask(ctx.env.metadata.agent_id orelse "", .{
             .restart_point = &state.call.restart_point,
+            .resumable = state.call.ctx.env.resumable,
             .tool = tool.name,
             .icon = tool.icon,
             .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
@@ -1147,6 +1130,7 @@ pub const Jobs = struct {
             .jobs = self,
             .id = task.id orelse 0,
             .restart_point = task.restart_point,
+            .resumable = task.resumable,
             .agent_id = owner,
             .call_id = call_id,
             .tool = tool_name,
@@ -1429,10 +1413,11 @@ pub const Jobs = struct {
         defer job.done.unlisten(self.io, &on_done);
         abort.listen(self.io, &on_abort);
         defer abort.unlisten(self.io, &on_abort);
-        if (restart) |rp| rp.pending.listen(self.io, &on_restart);
-        defer if (restart) |rp| rp.pending.unlisten(self.io, &on_restart);
-        if (restart) |rp| rp.enterSafeWait();
-        defer if (restart) |rp| rp.leaveSafeWait();
+        const restart_latch = if (restart) |rp| rp.pending else null;
+        if (restart_latch) |latch| latch.listen(self.io, &on_restart);
+        defer if (restart_latch) |latch| latch.unlisten(self.io, &on_restart);
+        if (restart_latch != null) if (restart) |rp| rp.enterSafeWait();
+        defer if (restart_latch != null) if (restart) |rp| rp.leaveSafeWait();
 
         const timeout: Io.Timeout = .{
             .duration = .{ .raw = .fromMilliseconds(@intCast(timeout_ms)), .clock = .awake },
@@ -1821,11 +1806,12 @@ const CallState = struct {
 
     fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
         const self: *CallState = @ptrCast(@alignCast(raw));
+        self.restart_point.cooperate = if (self.ctx.env.resumable) handle.cooperateHook() else null;
         self.ctx.call.abort = handle.abort();
         self.ctx.call.restart = &self.restart_point;
         self.ctx.call.background = true;
         self.ctx.call.job_id = handle.id();
-        self.ctx.call.cooperation = if (self.ctx.env.resumable) handle.cooperation() else null;
+        self.ctx.call.checkpoint_wait = self.ctx.env.resumable;
         self.ctx.call.output = .{ .ctx = handle.job, .send = Job.sendOutput };
         self.ctx.call.progress = .{ .ctx = handle.job, .set = Job.sendProgress };
         self.ctx.call.nested = .{
@@ -2101,10 +2087,11 @@ const DetachState = struct {
         }
         const res = self.result orelse return .{ .status = .failed, .text = "out of memory" };
         if (res.next) |state| {
+            self.call.restart_point.cooperate = if (self.call.ctx.env.resumable) handle.cooperateHook() else null;
             self.call.ctx.call.job_id = handle.id();
             self.call.ctx.call.abort = handle.abort();
             self.call.ctx.call.stopped = null;
-            self.call.ctx.call.cooperation = if (self.call.ctx.env.resumable) handle.cooperation() else null;
+            self.call.ctx.call.checkpoint_wait = self.call.ctx.env.resumable;
             self.call.ctx.call.background = true;
             self.call.ctx.call.in_background = true;
             const arena = self.call.arena.allocator();
@@ -2306,6 +2293,7 @@ const Job = struct {
     args_json: []const u8 = "",
     next_state: []const u8 = "",
     next_output: []const u8 = "",
+    resumable: bool = false,
     /// Set once the call's last continue step returns. `next_state` keeps the
     /// state of that step until the job ends.
     cooperating: bool = false,
@@ -2594,6 +2582,23 @@ const Job = struct {
         const active = self.acquireNested() orelse return;
         defer self.jobs.finishSending();
         active.cb.on_result(active.ctx, self.agent_id, result);
+    }
+
+    fn registerWait(raw: *anyopaque) *const Latch {
+        const self: *Job = @ptrCast(@alignCast(raw));
+        const jobs = self.jobs;
+        while (true) {
+            {
+                const guard = jobs.mutex.lock(jobs.io);
+                defer guard.unlock(jobs.io);
+                if (!jobs.preparation.isSet() or self.next_state.len == 0 or self.stopping or self.cooperating) {
+                    self.cooperating = true;
+                    return &jobs.preparation;
+                }
+                self.park();
+            }
+            self.resume_work.waitUncancelable(jobs.io);
+        }
     }
 
     fn park(self: *Job) void {
@@ -4406,7 +4411,7 @@ test "preparation waits for the wrapper checkpoint before parking a cooperative 
             const self: *Self = @ptrCast(@alignCast(target.ctx.?));
             const state = saved orelse return tools.continueWith(arena, false);
             if (std.mem.eql(u8, state, "false")) {
-                const pending = ctx.call.cooperation.?.registerWait();
+                const pending = ctx.call.registerCheckpointWait().?;
                 var wake: Io.Event = .unset;
                 var listener: Latch.Listener = .{ .event = &wake };
                 pending.listen(self.io, &listener);
@@ -4511,7 +4516,7 @@ test "a rejected checkpoint excludes the previous state while job delivery waits
                 probe.advanced = true;
                 return tools.plainResult(arena, "unreachable", false);
             }
-            const pending = ctx.call.cooperation.?.registerWait();
+            const pending = ctx.call.registerCheckpointWait().?;
             var wake: Io.Event = .unset;
             var listener: Latch.Listener = .{ .event = &wake };
             pending.listen(probe.io, &listener);
@@ -5088,4 +5093,72 @@ test "a detached multi-step call observes job stop during its continue step" {
     try testing.expectEqual(Jobs.Status.stopped, waited.report.status.?);
     try testing.expect(fixture.saw_abort);
     try testing.expect(fixture.saw_in_background);
+}
+
+test "a resumable multi-step job without registerCheckpointWait parks in setNext on prepare" {
+    const testing = std.testing;
+    const Registry = @import("registry.zig").Registry;
+    const Fixture = struct {
+        step1_entered: Io.Event = .unset,
+        step1_release: Io.Event = .unset,
+        step2_entered: std.atomic.Value(bool) = .init(false),
+
+        const Self = @This();
+
+        fn step(
+            tool: *const tools.Tool,
+            ctx: tools.Context,
+            arena: Allocator,
+            _: []const u8,
+            saved: ?[]const u8,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            if (saved == null) return tools.continueWith(arena, 1);
+            if (std.mem.eql(u8, saved.?, "1")) {
+                self.step1_entered.set(ctx.env.io);
+                self.step1_release.waitUncancelable(ctx.env.io);
+                return tools.continueWith(arena, 2);
+            }
+            self.step2_entered.store(true, .release);
+            return tools.plainResult(arena, "done", false);
+        }
+    };
+
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    var fixture: Fixture = .{};
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "park_step",
+        .description = "Multi-step tool.",
+        .parameters_json = "{}",
+        .background = true,
+        .ctx = &fixture,
+        .step = Fixture.step,
+    });
+    const registry = builder.registry();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var ctx = dir.context();
+    ctx.env.resumable = true;
+    ctx.runtime = .{ .direct_jobs = &jobs };
+    const tool = registry.find("park_step").?;
+    var response: Jobs.Response = .{ .name = tool.name, .arena = dir.arena(), .initial = null };
+    try jobs.launch(ctx, tool, "{}", &response);
+    try fixture.step1_entered.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+
+    jobs.prepare();
+    fixture.step1_release.set(testing.io);
+    var waited: u32 = 0;
+    while (waited < 200) : (waited += 1) {
+        const listed = try jobs.continuing(dir.arena(), "");
+        if (listed.len == 1 and std.mem.eql(u8, listed[0].state, "2")) break;
+        Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch break;
+    }
+    try testing.expect(!fixture.step2_entered.load(.acquire));
+
+    jobs.cancelPreparation();
+    const outcome = (try jobs.wait(dir.arena(), "", 1, 5000, &dir.abort, null)).?;
+    try testing.expectEqual(Jobs.Status.completed, outcome.report.status.?);
+    try testing.expect(fixture.step2_entered.load(.acquire));
 }

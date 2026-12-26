@@ -5071,7 +5071,7 @@ fn invokeTool(state_or_null: ?State, manual: bool) c_int {
     if (current.parent != null) {
         nested.ctx.call.abort = &current.cancel;
     } else if (manual) {
-        nested.ctx.call.cooperation = running.ctx.call.cooperation;
+        nested.ctx.call.checkpoint_wait = running.ctx.call.checkpoint_wait;
     }
     if (replaced and current.parent == null) nested.ctx.call.written = running.written;
     return host.lua_actor.wait(state, &nested.wait, executedTool, @intCast(@intFromPtr(nested)));

@@ -4408,12 +4408,12 @@ fn sleepAtRestartPoint(
     abort: *const Latch,
     restart: ?*tools.Context.RestartPoint,
 ) bool {
-    if (restart) |rp| rp.enterSafeWait();
-    defer if (restart) |rp| rp.leaveSafeWait();
     const restart_latch = if (restart) |rp| rp.pending else null;
+    if (restart_latch != null) if (restart) |rp| rp.enterSafeWait();
+    defer if (restart_latch != null) if (restart) |rp| rp.leaveSafeWait();
     const ok = library.sleepInterruptible(io, seconds, abort, restart_latch);
     if (!ok and !abort.isSet()) {
-        if (restart) |rp| if (rp.isPending()) rp.markYielded(io, "jig.time.sleep");
+        if (restart_latch != null) if (restart) |rp| if (rp.isPending()) rp.markYielded(io, "jig.time.sleep");
     }
     return ok;
 }

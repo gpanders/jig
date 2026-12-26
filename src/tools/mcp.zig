@@ -4268,8 +4268,7 @@ const EventWait = struct {
             .gpa = connection.owner.gpa,
         };
         defer self.clearPosition();
-        const cooperation = if (ctx.call.callback == null) ctx.call.cooperation else null;
-        const pending = if (cooperation) |token| token.registerWait() else null;
+        const pending = if (ctx.call.callback == null) ctx.call.registerCheckpointWait() else null;
         if (ctx.call.abort.isSet()) return tools.plainResult(arena, "aborted by user", true);
         if (pending) |signal| if (signal.isSet()) return tools.continueWith(arena, .{ .position = state.position });
         var subscription: Subscription = undefined;
@@ -4289,7 +4288,7 @@ const EventWait = struct {
         preparation: ?*const Latch,
         previous: ?Subscription.Position,
     ) tools.Result {
-        const restart = self.call.restart;
+        const restart = if (preparation == null) self.call.yieldPoint() else null;
         if (restart) |point| point.enterSafeWait();
         defer if (restart) |point| point.leaveSafeWait();
         const pending = preparation orelse if (restart) |point| point.pending else null;

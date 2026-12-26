@@ -84,18 +84,19 @@ pub fn next(
     }
     self.release(.more);
     var on_restart: Latch.Listener = .{ .event = &self.wake };
-    if (restart) |point| {
-        point.pending.listen(self.io, &on_restart);
-        point.enterSafeWait();
+    const yield_latch = if (restart) |point| point.pending else null;
+    if (yield_latch) |latch| {
+        latch.listen(self.io, &on_restart);
+        if (restart) |point| point.enterSafeWait();
     }
-    defer if (restart) |point| {
-        point.leaveSafeWait();
-        point.pending.unlisten(self.io, &on_restart);
+    defer if (yield_latch) |latch| {
+        if (restart) |point| point.leaveSafeWait();
+        latch.unlisten(self.io, &on_restart);
     };
     while (true) {
         self.wake.reset();
         if (try self.take(arena)) |step| return step;
-        if (restart) |point| if (point.isPending()) {
+        if (yield_latch != null) if (restart) |point| if (point.isPending()) {
             point.markYielded(self.io, self.request.name);
             return .restarting;
         };

@@ -214,12 +214,13 @@ pub const Call = struct {
     stopped: ?*const Latch = null,
     /// Set once a foreground call has been moved into a background job.
     detached: ?*const Latch = null,
-    /// Shared restart yield signal propagated down tool call chains so leaf wait
-    /// primitives can unwind cleanly at safe points on graceful restart.
+    /// Shared restart coordination handle propagated down tool call chains so
+    /// wait primitives can either checkpoint or unwind cleanly on restart.
     restart: ?*RestartPoint = null,
     in_background: bool = false,
     automatic: bool = false,
-    cooperation: ?Jobs.Cooperation = null,
+    /// Set when this call may register cooperative restart checkpoints on `restart`.
+    checkpoint_wait: bool = false,
     /// Set when this call runs in the background.
     background: bool = false,
     job_id: ?u32 = null,
@@ -243,8 +244,9 @@ pub const Call = struct {
     saved_output: ?[]const u8 = null,
 
     pub const RestartPoint = struct {
-        pending: *const Latch,
+        pending: ?*const Latch = null,
         on_safe_wait: ?WaitHook = null,
+        cooperate: ?CooperateHook = null,
         safe_waits: std.atomic.Value(u32) = .init(0),
         yielded: std.atomic.Value(bool) = .init(false),
         location: Locked(Location) = .init(.{}),
@@ -259,8 +261,19 @@ pub const Call = struct {
             notify: *const fn (ctx: *anyopaque) void,
         };
 
+        pub const CooperateHook = struct {
+            ctx: *anyopaque,
+            register: *const fn (ctx: *anyopaque) *const Latch,
+        };
+
         pub fn isPending(self: *const RestartPoint) bool {
-            return self.pending.isSet();
+            const latch = self.pending orelse return false;
+            return latch.isSet();
+        }
+
+        pub fn registerCheckpoint(self: *RestartPoint) ?*const Latch {
+            const hook = self.cooperate orelse return null;
+            return hook.register(hook.ctx);
         }
 
         pub fn enterSafeWait(self: *RestartPoint) void {
@@ -313,6 +326,20 @@ pub const Call = struct {
         progress.set(progress.ctx, self.call_id, tool, self.call_summary, text);
     }
 
+    /// Returns the restart yield point when this call can unwind on restart.
+    pub fn yieldPoint(self: Call) ?*RestartPoint {
+        const point = self.restart orelse return null;
+        return if (point.pending != null) point else null;
+    }
+
+    /// Registers a cooperative checkpoint wait on `restart` when enabled for
+    /// this call, returning the preparation latch to wait on.
+    pub fn registerCheckpointWait(self: Call) ?*const Latch {
+        if (!self.checkpoint_wait) return null;
+        const point = self.restart orelse return null;
+        return point.registerCheckpoint();
+    }
+
     pub fn nestedCall(self: Call) Call {
         var nested = self;
         nested.in_background = self.in_background or self.background;
@@ -320,7 +347,7 @@ pub const Call = struct {
         nested.automatic = false;
         nested.detached = null;
         nested.job_id = null;
-        nested.cooperation = null;
+        nested.checkpoint_wait = false;
         nested.callback = null;
         nested.written = null;
         nested.saved_output = null;
@@ -336,10 +363,10 @@ pub const Call = struct {
             @field(out, name) = switch (tag) {
                 .abort, .hidden, .script => @field(self, name),
                 .background, .in_background => true,
-                .automatic => false,
+                .automatic, .checkpoint_wait => false,
                 .call_id => try arena.dupe(u8, self.call_id),
                 .call_summary => try arena.dupe(u8, self.call_summary),
-                .cooperation, .stopped, .detached, .restart, .job_id => null,
+                .stopped, .detached, .restart, .job_id => null,
                 .detail, .output, .progress, .nested, .callback, .written, .saved_output => null,
             };
         }
@@ -929,7 +956,12 @@ pub const Tool = struct {
         defer if (owner) |handle| handle.endSteps();
         var step_ctx = ctx;
         step_ctx.turn = null;
-        if (owner != null) step_ctx.call.restart = null;
+        var step_restart: Call.RestartPoint = .{
+            .cooperate = if (ctx.call.restart) |rp| rp.cooperate else null,
+        };
+        if (owner != null) {
+            step_ctx.call.restart = if (step_restart.cooperate != null) &step_restart else null;
+        }
 
         const backing = ctx.env.gpa orelse arena;
         var scratch: std.heap.ArenaAllocator = .init(backing);
@@ -942,7 +974,7 @@ pub const Tool = struct {
         while (pending.next) |state| {
             if (ctx.call.abort.isSet()) return fail(arena, "interrupted", .{});
             const accepted = self.accept(owner, backing, pending, state) catch |err| {
-                if (owner) |job_handle| job_handle.discardCheckpoint(ctx.env.resumable);
+                if (owner) |job_handle| job_handle.discardCheckpoint();
                 return switch (err) {
                     error.StateTooLarge => fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes}),
                     error.InvalidState => fail(arena, "invalid continue state", .{}),

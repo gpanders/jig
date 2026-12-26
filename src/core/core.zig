@@ -3971,10 +3971,11 @@ pub const Core = struct {
             var restart_listener: Latch.Listener = .{ .event = &slot.done };
             abort.listen(self.io, &abort_listener);
             defer abort.unlisten(self.io, &abort_listener);
-            if (restart) |rp| rp.pending.listen(self.io, &restart_listener);
-            defer if (restart) |rp| rp.pending.unlisten(self.io, &restart_listener);
-            if (restart) |rp| rp.enterSafeWait();
-            defer if (restart) |rp| rp.leaveSafeWait();
+            const restart_latch = if (restart) |rp| rp.pending else null;
+            if (restart_latch) |latch| latch.listen(self.io, &restart_listener);
+            defer if (restart_latch) |latch| latch.unlisten(self.io, &restart_listener);
+            if (restart_latch != null) if (restart) |rp| rp.enterSafeWait();
+            defer if (restart_latch != null) if (restart) |rp| rp.leaveSafeWait();
             if (deadline) |dl| {
                 const ts: std.Io.Clock.Timestamp = .{ .raw = dl, .clock = .awake };
                 slot.done.waitTimeout(self.io, .{ .deadline = ts }) catch |err| switch (err) {
@@ -5687,9 +5688,9 @@ pub const Core = struct {
         };
         defer reply.release();
         const resolved = blk: {
-            if (restart) |rp| rp.enterSafeWait();
-            defer if (restart) |rp| rp.leaveSafeWait();
             const pending = if (restart) |rp| rp.pending else null;
+            if (pending != null) if (restart) |rp| rp.enterSafeWait();
+            defer if (pending != null) if (restart) |rp| rp.leaveSafeWait();
             break :blk reply.waitDone(abort, pending);
         };
         if (!resolved) {
@@ -21606,7 +21607,7 @@ test "a restart waits for an ephemeral agent's job to finish or fail instead of 
             const io = ctx.env.io;
             if (saved == null) return tools.continueWith(arena, .{ .phase = "wait" });
             var listener: Latch.Listener = .{ .event = &self.wake };
-            const pending = if (ctx.call.cooperation) |cooperation| cooperation.registerWait() else null;
+            const pending = ctx.call.registerCheckpointWait();
             if (pending) |latch| latch.listen(io, &listener);
             defer if (pending) |latch| latch.unlisten(io, &listener);
             self.entered.set(io);
@@ -34181,7 +34182,7 @@ test "restart prepares a script job before replacement and keeps the loop respon
             if (std.mem.eql(u8, state, "false")) {
                 self.arrived.set(io);
                 self.admit.waitTimeout(io, timeout) catch return tools.fail(arena, "admission timeout", .{});
-                const pending = ctx.call.cooperation.?.registerWait();
+                const pending = ctx.call.registerCheckpointWait().?;
                 var wake: std.Io.Event = .unset;
                 var restart: Latch.Listener = .{ .event = &wake };
                 var abort: Latch.Listener = .{ .event = &wake };
