@@ -57,6 +57,7 @@ The command palette lists the core's actions and the page's commands, such as a 
 The settings (the gear icon) choose the theme, the fonts, the column width, the footer, the [notifications](#push-notifications), and how the transcript shows [tool icons and names](ui.md#options), [grouped calls](tui.md#transcript), thinking, and timestamps. The browser keeps each value that you change. See [Options](#options) for the values and for their defaults in `init.lua`.
 
 - In the prompt box, press `Enter` to send, `Shift+Enter` for a newline, and `Alt+Enter` to interrupt an active run and send immediately.
+- When you scroll up, a "Jump to bottom" pill appears over the transcript. It changes to "New output" when output arrives. The arrows at its ends jump to your previous or next prompt. A narrow pane hides the arrows.
 - On a touch screen, `Enter` adds a newline. Tap the send button to send.
 - A prompt sent during a run waits in a queue and shows dimmed above the prompt box. `Send now` interrupts the run and sends it. The pencil button puts it back in the prompt box.
 - Paste, drag-and-drop, or attach images from the composer. The images go to the model with the prompt and show in the transcript.
@@ -146,6 +147,7 @@ The web UI has these actions, with their default keys:
 
 - `web.command_palette` (`ctrl+k`, `super+k`, `ctrl+shift+p`, `super+shift+p`): opens or closes the command palette
 - `web.record` (`ctrl+m`): starts a voice recording, or stops it and attaches it to the prompt. Available when a [transcription model](configuration.md#transcription-model) is available and no recording is attached.
+- `web.prev_prompt` (`alt+up`), `web.next_prompt` (`alt+down`): scroll to your previous or next prompt. After the last prompt, `web.next_prompt` jumps to the bottom. `web.next_prompt` is available while the transcript does not follow new output.
 
 A key can also run a [core action](keys.md#core-actions) or an [extension action](keys.md#extension-actions) of the focused pane's agent. If the action needs a parameter that `args` does not set, the command palette asks for it.
 

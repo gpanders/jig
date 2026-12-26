@@ -57,6 +57,7 @@ The TUI has these actions, with their default keys:
 - `tui.detach` (`ctrl+s>d`, also in the command palette): closes the TUI, even during a run. The run continues if another UI is connected to the core. See [Sessions](tui.md#sessions).
 - `tui.page_up`, `tui.page_down` (`pageup`, `pagedown`, `transcript/pageup`, `transcript/pagedown`)
 - `tui.scroll_bottom` (unbound, also in the command palette): jumps to the bottom of the transcript and resumes following new output.
+- `tui.prev_prompt` (`shift+up`, `transcript/[`, `transcript/shift+up`), `tui.next_prompt` (`shift+down`, `transcript/]`, `transcript/shift+down`), also in the command palette: available in panes that show an agent. They scroll to your previous or next prompt. After the last prompt, `tui.next_prompt` jumps to the bottom and leaves `transcript` mode. `tui.next_prompt` is available while the transcript does not follow new output. In `transcript` mode, both move the focus cursor to the prompt.
 - `tui.cycle_tools` (`ctrl+o`), `tui.cycle_thinking` (`shift+tab`): step through the values of the `tools` and `thinking` [TUI options](tui.md#options).
 - `tui.toggle_timestamps` (unbound, also in the command palette): shows or hides the time of each prompt, reply and tool call.
 - `tui.set_view` (unbound): sets the thinking display, the tools display or both. Values that the TUI does not support show a notice:

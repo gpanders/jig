@@ -678,7 +678,7 @@ test("tall tool output scrolls in a region with a footer that shows all of it", 
   await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
   assert.equal(await visible(".tool .toggle"), true);
   assert.equal(await visible(".tool .output .footer button"), true);
-  assert.equal(await evaluate(`document.querySelector(".jump").textContent.trim()`), "↓ Jump to bottom");
+  assert.equal(await evaluate(`document.querySelector(".jump").textContent.trim()`), "Jump to bottom");
 
   await evaluate(`document.querySelector("#transcript").scrollTop = 1500`);
   await evaluate(`${footer}.querySelector("button").click()`);
@@ -701,16 +701,87 @@ test("opening a call does not show the new output button, and a reply does", { s
   const frames = () => evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve))))`);
   const label = `document.querySelector(".jump")?.textContent.trim()`;
   await evaluate(`document.querySelector("#transcript").scrollTop = 0`);
-  await until(`${label} === "↓ Jump to bottom"`);
+  await until(`${label} === "Jump to bottom"`);
   await frames();
   await evaluate(`[...document.querySelectorAll(".tool .toggle")].at(-1).click()`);
   await until(`document.querySelectorAll(".tool .output").length === 2`);
   await frames();
-  assert.equal(await evaluate(label), "↓ Jump to bottom");
+  assert.equal(await evaluate(label), "Jump to bottom");
 
   await evaluate(`send(0, "$ sleep 0.3; echo hi")`);
   await evaluate(`document.querySelector("#transcript").scrollTop = 0`);
-  await until(`${label} === "↓ New output"`);
+  await until(`${label} === "New output"`);
+});
+
+test("the pill and its keys jump between user prompts", { skip }, async () => {
+  await load();
+  for (const [index, name] of ["first", "second", "third"].entries()) {
+    await evaluate(`send(0, ${JSON.stringify(name + "\n" + "line\n".repeat(60))})`);
+    await until(`document.querySelectorAll(".list > .user:not(.queued)").length === ${index + 1} && document.querySelector("footer .status")?.textContent.trim() === "Ready"`);
+  }
+  await until(`!document.querySelector(".pill")`);
+  const atTop = (index) => until(`(() => {
+    const view = document.querySelector("#transcript").getBoundingClientRect();
+    const prompt = document.querySelectorAll(".list > .user")[${index}].getBoundingClientRect();
+    return Math.abs(prompt.top - view.top - 20) < 3;
+  })()`);
+  const press = (key) => evaluate(`(() => {
+    const event = new KeyboardEvent("keydown", { key: "${key}", altKey: true, bubbles: true, cancelable: true });
+    composer(0).focus();
+    composer(0).dispatchEvent(event);
+    return event.defaultPrevented;
+  })()`);
+  const click = (label) => evaluate(`document.querySelector('.pill button[aria-label="${label}"]').click()`);
+
+  assert.equal(await press("ArrowDown"), false);
+  assert.equal(await press("ArrowUp"), true);
+  await atTop(2);
+  await until(`document.querySelector(".pill")?.innerText.replace(/\\s+/g, " ").trim() === "↑ Jump to bottom ↓"`);
+  await click("Previous prompt");
+  await atTop(1);
+  await click("Previous prompt");
+  await atTop(0);
+  await click("Next prompt");
+  await atTop(1);
+  assert.equal(await press("ArrowDown"), true);
+  await atTop(2);
+
+  const shown = () => evaluate(`[...document.querySelectorAll(".pill button")].map((button) => button.getClientRects().length > 0)`);
+  assert.deepEqual(await shown(), [true, true, true]);
+  await evaluate(`document.querySelector("#transcript").parentElement.style.maxWidth = "160px"`);
+  assert.deepEqual(await shown(), [false, true, false]);
+  await evaluate(`document.querySelector("#transcript").parentElement.style.maxWidth = ""`);
+  await atTop(2);
+  await click("Next prompt");
+  await until(`!document.querySelector(".pill")`);
+});
+
+test("a jump to the previous prompt loads older history until it finds one", { skip }, async () => {
+  await load();
+  const ready = `document.querySelector("footer .status")?.textContent.trim() === "Ready"`;
+  const prompts = `document.querySelectorAll(".list > .user:not(.queued)")`;
+  const turns = 30;
+  for (let turn = 1; turn <= turns; turn++) {
+    await evaluate(`send(0, "turn ${turn}\\n\\ntools")`);
+    await until(`${prompts}.length === ${turn} && ${ready}`);
+  }
+  await evaluate(`location.reload()`);
+  await until(`typeof paneAt === "function" && document.querySelector(".pill") === null && ${prompts}.length > 0 && ${ready}`);
+  const { loaded, first } = await evaluate(`(() => {
+    const loaded = ${prompts}.length;
+    const first = Number(${prompts}[0].innerText.match(/turn (\\d+)/)[1]);
+    composer(0).focus();
+    for (let jump = 0; jump <= loaded; jump++) {
+      composer(0).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", altKey: true, bubbles: true, cancelable: true }));
+    }
+    return { loaded, first };
+  })()`);
+  assert.ok(first > 1, `all ${loaded} prompts were loaded at first`);
+  await until(`(() => {
+    const top = document.querySelector("#transcript").getBoundingClientRect().top;
+    const shown = [...${prompts}].find((prompt) => Math.abs(prompt.getBoundingClientRect().top - top - 20) < 3);
+    return shown?.innerText.includes("turn ${first - 1}");
+  })()`);
 });
 
 test("short tool output has no footer", { skip }, async () => {
@@ -1851,7 +1922,7 @@ test("SSE reconnect preserves the visible transcript, scroll position, and open 
   })()`);
   await until(`!document.querySelector(".jump")`);
   await evaluate(`document.querySelector("#transcript").scrollTop = 120`);
-  await until(`${label} === "↓ Jump to bottom"`);
+  await until(`${label} === "Jump to bottom"`);
   await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
   const beforeTop = await evaluate(`document.querySelector("#transcript").scrollTop`);
   assert.ok(beforeTop >= 100 && beforeTop <= 140, `expected scrollTop near 120, got ${beforeTop}`);
@@ -1890,7 +1961,7 @@ test("SSE reconnect preserves the visible transcript, scroll position, and open 
   })()`);
   assert.ok(after.minChildren > 0, `transcript flashed empty during reconnect (minChildren=${after.minChildren})`);
   assert.equal(after.scrollTop, beforeTop, `scrollTop jumped across reconnect (${beforeTop} -> ${after.scrollTop})`);
-  assert.equal(after.jump, "↓ Jump to bottom");
+  assert.equal(after.jump, "Jump to bottom");
   assert.equal(after.openTools, 1);
 });
 

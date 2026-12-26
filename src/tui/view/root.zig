@@ -294,6 +294,8 @@ pub const View = struct {
     follow: bool = true,
     /// True when new transcript output arrived while not following the bottom.
     unseen_below: bool = false,
+    /// True while a jump to the previous prompt waits at the top for earlier items.
+    seeking_prompt: bool = false,
     /// Bounds of the overlaid not-tailing pill from the last frame, if shown.
     pill: ?PillRect = null,
     /// A toast that shows as a pill over the transcript.
@@ -1008,6 +1010,14 @@ pub const View = struct {
         self.toBottom();
     }
 
+    fn clickPrevPrompt(self: *View, _: *vxfw.EventContext) !void {
+        self.prevPrompt(self.builder.transcript);
+    }
+
+    fn clickNextPrompt(self: *View, _: *vxfw.EventContext) !void {
+        self.nextPrompt(self.builder.transcript);
+    }
+
     fn toastStyle(self: *const View, toast: Toast) vaxis.Style {
         var style = self.theme.selected;
         switch (toast.kind) {
@@ -1218,22 +1228,54 @@ pub const View = struct {
             try gutters.gutterStyled(arena, mark, md, self.builder.icons, self.builder.palette);
     }
 
+    const PillArrow = struct {
+        target: vxfw.Widget,
+        /// The arrow, or blanks under `icon`.
+        text: []const u8,
+        icon: ?tui_icons.Placement = null,
+    };
+
+    fn pillArrow(
+        self: *View,
+        ctx: vxfw.DrawContext,
+        target: vxfw.Widget,
+        name: []const u8,
+        glyph: []const u8,
+        style: vaxis.Style,
+    ) std.mem.Allocator.Error!PillArrow {
+        if (self.builder.icons) |cache| {
+            const color = tui_icons.styleForeground(style, self.builder.palette);
+            if (try cache.resolve(name, color, self.builder.palette, ctx.cell_size)) |placed| {
+                const blank = try ctx.arena.alloc(u8, placed.cols);
+                @memset(blank, ' ');
+                return .{ .target = target, .text = blank, .icon = placed };
+            }
+        }
+        return .{ .target = target, .text = glyph };
+    }
+
     fn drawFollowPill(
         self: *View,
         ctx: vxfw.DrawContext,
         total_width: u16,
         list_rows: u16,
     ) std.mem.Allocator.Error!?vxfw.SubSurface {
+        const style = if (self.unseen_below)
+            themes.merge(self.theme.selected, self.theme.match)
+        else
+            self.theme.selected;
+        const up = mouse_view.clickable(View, self, .{ .click = clickPrevPrompt });
+        const down = mouse_view.clickable(View, self, .{ .click = clickNextPrompt });
         const placed = try self.drawPill(ctx, .{
             .owner = self.pillWidget(),
             .total_width = total_width,
             .row = list_rows - 1,
             .text = if (self.unseen_below) "New output" else "Jump to bottom",
-            .icon = .{ .name = "arrow-down", .glyph = "\u{2193}" },
-            .style = if (self.unseen_below)
-                themes.merge(self.theme.selected, self.theme.match)
-            else
-                self.theme.selected,
+            .arrows = if (self.builder.transcript.document) null else .{
+                try self.pillArrow(ctx, up, "arrow-up", "\u{2191}", style),
+                try self.pillArrow(ctx, down, "arrow-down", "\u{2193}", style),
+            },
+            .style = style,
         }) orelse return null;
         self.pill = .{
             .row = @intCast(placed.origin.row),
@@ -1256,7 +1298,8 @@ pub const View = struct {
         total_width: u16,
         row: u16,
         text: []const u8,
-        icon: ?struct { name: []const u8, glyph: []const u8 } = null,
+        /// Buttons at the left and right ends. Left out when they do not fit.
+        arrows: ?[2]PillArrow = null,
         style: vaxis.Style,
         /// The opacity that the end caps imitate, because images don't fade.
         opacity: f32 = 1,
@@ -1274,15 +1317,6 @@ pub const View = struct {
     /// narrower than 4 columns.
     fn drawPill(self: *View, ctx: vxfw.DrawContext, pill: Pill) std.mem.Allocator.Error!?vxfw.SubSurface {
         const style = pill.style;
-        const icon: ?tui_icons.Placement = if (pill.icon) |found| if (self.builder.icons) |cache|
-            try cache.resolve(
-                found.name,
-                tui_icons.styleForeground(style, self.builder.palette),
-                self.builder.palette,
-                ctx.cell_size,
-            )
-        else
-            null else null;
         const cap_bg = capColor(style, self.builder.palette, pill.opacity);
         const left_cap: ?tui_icons.Placement = if (self.builder.icons) |cache|
             try cache.resolveBleed("pill-left", 1, cap_bg, self.builder.palette, ctx.cell_size)
@@ -1293,25 +1327,35 @@ pub const View = struct {
         else
             null;
         const has_caps = left_cap != null and right_cap != null;
-        const lead: []const u8 = if (icon != null)
-            "    "
-        else if (pill.icon) |found|
-            try ctx.arena.print(" {s} ", .{found.glyph})
-        else if (has_caps)
-            "  "
-        else
-            " ";
-        const trail: []const u8 = if (has_caps) "  " else " ";
-        const label = try std.mem.concat(ctx.arena, u8, &.{ lead, pill.text, trail });
+        const pad: []const u8 = if (has_caps) "  " else " ";
         const text_width = pill.total_width -| 1;
+        var label = try std.mem.concat(ctx.arena, u8, &.{ pad, pill.text, pad });
+        var arrows = pill.arrows;
+        if (arrows) |ends| {
+            const full = try ctx.arena.print(
+                "{s}{s} \u{2502} {s} \u{2502} {s}{s}",
+                .{ pad, ends[0].text, pill.text, ends[1].text, pad },
+            );
+            if (ctx.stringWidth(full) <= text_width) label = full else arrows = null;
+        }
         const pill_w: u16 = @min(@as(u16, @intCast(ctx.stringWidth(label))), text_width);
         if (pill_w < 4) return null;
         var box = try vxfw.Surface.init(ctx.arena, pill.owner, .{ .width = pill_w, .height = 1 });
         @memset(box.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
         view_text.writeClipped(&box, ctx, 0, 0, pill_w, label, style);
-        if (icon) |placed| {
-            if (1 + placed.cols <= box.buffer.len) {
-                try box.addImage(ctx.arena, placed.image(1, 0));
+        if (arrows) |ends| {
+            box.children = try ctx.arena.alloc(vxfw.SubSurface, ends.len);
+            for (box.children, ends, 0..) |*child, end, index| {
+                const width: u16 = @intCast(pad.len + ctx.stringWidth(end.text) + 1);
+                const col = if (index == 0) 0 else pill_w - width;
+                const icon_col = if (index == 0) pad.len else col + 1;
+                if (end.icon) |placed| try box.addImage(ctx.arena, placed.image(@intCast(icon_col), 0));
+                child.* = .{ .origin = .{ .row = 0, .col = @intCast(col) }, .surface = .{
+                    .size = .{ .width = width, .height = 1 },
+                    .widget = end.target,
+                    .buffer = &.{},
+                    .children = &.{},
+                } };
             }
         }
         if (left_cap) |left| if (right_cap) |right| if (box.buffer.len >= 2) {
@@ -1600,8 +1644,8 @@ pub const View = struct {
         }
     }
 
-    /// Shifts transcript indices and scroll anchor when `count` earlier items are prepended.
-    pub fn prepended(self: *View, count: usize) void {
+    /// Shifts transcript indices and scroll anchor when `count` earlier items are prepended to `transcript`.
+    pub fn prepended(self: *View, transcript: *const transcripts.Transcript, count: usize) void {
         if (count == 0) return;
         self.last = null;
         self.memo.clear();
@@ -1620,6 +1664,12 @@ pub const View = struct {
         }
         if (self.pressed) |*spot| spot.item += count;
         if (self.focus) |*focused| focused.index += count;
+        if (self.seeking_prompt) {
+            self.seeking_prompt = false;
+            const scroll = &self.bars.scroll_view.scroll;
+            const held = scroll.top == added and scroll.vertical_offset == 0 and scroll.pending_lines == 0;
+            if (held and !self.follow) self.prevPrompt(transcript);
+        }
     }
 
     pub fn clearFocus(self: *View) void {
@@ -1786,9 +1836,7 @@ pub const View = struct {
                 }
             } else |_| {}
         }
-        scroll.top = @intCast(target.index);
-        scroll.vertical_offset = 0;
-        scroll.pending_lines = 0;
+        self.scrollToItem(target.index);
     }
 
     /// Focuses and scrolls directly to transcript item `index`.
@@ -1949,6 +1997,53 @@ pub const View = struct {
         self.scrollDown(self.viewport);
     }
 
+    /// Scrolls to the user prompt above the top of the view, or above the focused item.
+    pub fn prevPrompt(self: *View, transcript: *const transcripts.Transcript) void {
+        const scroll = &self.bars.scroll_view.scroll;
+        const top = if (self.focus) |focused|
+            focused.index
+        else
+            @as(usize, scroll.top) + @intFromBool(scroll.vertical_offset > 0);
+        const items = transcript.items.items;
+        var index = @min(top, items.len);
+        while (index > 0) {
+            index -= 1;
+            if (isUserPrompt(&items[index])) return self.showPrompt(index);
+        }
+        self.scrollToItem(0);
+        self.seeking_prompt = self.earlier_records > 0;
+    }
+
+    /// Scrolls to the user prompt below the top of the view, or below the focused item.
+    /// After the last prompt, jumps to the bottom.
+    pub fn nextPrompt(self: *View, transcript: *const transcripts.Transcript) void {
+        const top = if (self.focus) |focused| focused.index else self.bars.scroll_view.scroll.top;
+        const items = transcript.items.items;
+        for (items[@min(top + 1, items.len)..], top + 1..) |*item, index| {
+            if (isUserPrompt(item)) return self.showPrompt(index);
+        }
+        self.toBottom();
+    }
+
+    fn isUserPrompt(item: *const transcripts.Transcript.Item) bool {
+        return item.* == .user and item.user.from.len == 0;
+    }
+
+    fn showPrompt(self: *View, index: usize) void {
+        if (self.focus != null) self.focus = .{ .index = index, .group = false };
+        self.scrollToItem(index);
+    }
+
+    fn scrollToItem(self: *View, index: usize) void {
+        const scroll = &self.bars.scroll_view.scroll;
+        self.follow = false;
+        self.held = null;
+        self.seeking_prompt = false;
+        scroll.top = @intCast(index);
+        scroll.vertical_offset = 0;
+        scroll.pending_lines = 0;
+    }
+
     /// Records that new transcript output arrived while not following the bottom.
     pub fn noteOutput(self: *View) void {
         if (!self.follow) self.unseen_below = true;
@@ -1960,6 +2055,7 @@ pub const View = struct {
         self.pressed = null;
         self.dismissed = false;
         self.focus = null;
+        self.seeking_prompt = false;
         self.bars.scroll_view.scroll.pending_lines = 0;
         self.follow = true;
         self.unseen_below = false;
@@ -3240,7 +3336,7 @@ test "not-tailing pill appears when scrolled up, highlights on new output, and c
     const paused_rect = draw_state.view.pill orelse return error.TestUnexpectedResult;
     try testing.expectEqual((35 - paused_rect.width) / 2, paused_rect.col);
     const paused_row = try draw_state.fixture.row(paused_rect.row, arena);
-    try testing.expect(std.mem.find(u8, paused_row, "\u{2193} Jump to bottom") != null);
+    try testing.expect(std.mem.find(u8, paused_row, "\u{2191} \u{2502} Jump to bottom \u{2502} \u{2193}") != null);
     const paused_style = draw_state.fixture.style(paused_rect.col, paused_rect.row);
     try testing.expect(paused_style.reverse);
     try testing.expectEqual(vaxis.Color.default, paused_style.fg);
@@ -3251,7 +3347,7 @@ test "not-tailing pill appears when scrolled up, highlights on new output, and c
     const unseen_rect = draw_state.view.pill orelse return error.TestUnexpectedResult;
     try testing.expectEqual((35 - unseen_rect.width) / 2, unseen_rect.col);
     const unseen_row = try draw_state.fixture.row(unseen_rect.row, arena);
-    try testing.expect(std.mem.find(u8, unseen_row, "\u{2193} New output") != null);
+    try testing.expect(std.mem.find(u8, unseen_row, "\u{2191} \u{2502} New output \u{2502} \u{2193}") != null);
     const unseen_style = draw_state.fixture.style(unseen_rect.col, unseen_rect.row);
     try testing.expect(unseen_style.reverse);
     try testing.expect(unseen_style.bold);
@@ -3277,7 +3373,103 @@ test "not-tailing pill appears when scrolled up, highlights on new output, and c
     try draw_state.redraw();
     const after_select = draw_state.view.pill orelse return error.TestUnexpectedResult;
     const after_row = try draw_state.fixture.row(after_select.row, arena);
-    try testing.expect(std.mem.find(u8, after_row, "\u{2193} New output") != null);
+    try testing.expect(std.mem.find(u8, after_row, "\u{2191} \u{2502} New output \u{2502} \u{2193}") != null);
+}
+
+test "prompt jumps move between user prompts and return to following output" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 10, 36);
+    defer draw_state.deinit();
+    const view = &draw_state.view;
+    for (&[_][]const u8{ "one", "two", "three" }) |msg| {
+        draw_state.user(msg);
+        for (0..6) |_| draw_state.assistant("reply");
+        if (std.mem.eql(u8, msg, "two")) try draw_state.transcript.appendItem(.{ .user = .{
+            .prompt = .{ .text = try testing.allocator.dupe(u8, "note"), .time = 0 },
+            .from = try testing.allocator.dupe(u8, "agent-2"),
+        } });
+    }
+    try draw_state.redraw();
+    try testing.expect(view.follow);
+
+    const scroll = &view.bars.scroll_view.scroll;
+    for ([_]u32{ 15, 7, 0, 0 }) |top| {
+        view.prevPrompt(&draw_state.transcript);
+        try draw_state.redraw();
+        try testing.expect(!view.follow);
+        try testing.expectEqual(top, scroll.top);
+        try testing.expectEqual(0, scroll.vertical_offset);
+    }
+
+    view.nextPrompt(&draw_state.transcript);
+    try draw_state.redraw();
+    try testing.expectEqual(7, scroll.top);
+    view.scrollDown(3);
+    try draw_state.redraw();
+    view.prevPrompt(&draw_state.transcript);
+    try draw_state.redraw();
+    try testing.expectEqual(7, scroll.top);
+
+    view.nextPrompt(&draw_state.transcript);
+    try draw_state.redraw();
+    try testing.expectEqual(15, scroll.top);
+    view.nextPrompt(&draw_state.transcript);
+    try draw_state.redraw();
+    try testing.expect(view.follow);
+}
+
+test "prompt jumps move the transcript focus" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 10, 36);
+    defer draw_state.deinit();
+    const view = &draw_state.view;
+    for (&[_][]const u8{ "one", "two" }) |msg| {
+        draw_state.user(msg);
+        for (0..6) |_| draw_state.assistant("reply");
+    }
+    try draw_state.redraw();
+    view.focusItem(10);
+    try draw_state.redraw();
+
+    view.prevPrompt(&draw_state.transcript);
+    try testing.expectEqual(7, view.focus.?.index);
+    view.prevPrompt(&draw_state.transcript);
+    try testing.expectEqual(0, view.focus.?.index);
+    view.nextPrompt(&draw_state.transcript);
+    try testing.expectEqual(7, view.focus.?.index);
+}
+
+test "a narrow transcript shows the follow pill without arrows" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 10, 20);
+    defer draw_state.deinit();
+    for (&[_][]const u8{ "one", "two", "three", "four", "five", "six" }) |msg| draw_state.assistant(msg);
+    try draw_state.redraw();
+    draw_state.view.scrollUp(3);
+    try draw_state.redraw();
+    const pill = draw_state.view.pill orelse return error.TestUnexpectedResult;
+    const row = try draw_state.fixture.row(pill.row, arena_state.allocator());
+    try testing.expect(std.mem.find(u8, row, " Jump to bottom ") != null);
+    try testing.expect(std.mem.find(u8, row, "\u{2191}") == null);
+}
+
+test "a surface shows the follow pill without arrows" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 10, 36);
+    defer draw_state.deinit();
+    draw_state.transcript.document = true;
+    for (&[_][]const u8{ "one", "two", "three", "four", "five", "six" }) |msg| draw_state.assistant(msg);
+    try draw_state.redraw();
+    draw_state.view.scrollUp(3);
+    try draw_state.redraw();
+    const pill = draw_state.view.pill orelse return error.TestUnexpectedResult;
+    const row = try draw_state.fixture.row(pill.row, arena_state.allocator());
+    try testing.expect(std.mem.find(u8, row, " Jump to bottom ") != null);
+    try testing.expect(std.mem.find(u8, row, "\u{2191}") == null);
 }
 
 test "a toast shows as a pill above the follow pill, or in its place" {
@@ -3383,10 +3575,11 @@ test "not-tailing pill renders rounded vector endcaps when icons are enabled" {
     try draw_state.redraw();
     const rect = draw_state.view.pill orelse return error.TestUnexpectedResult;
     const left_cell = draw_state.fixture.screen.readCell(rect.col, rect.row).?;
-    const arrow_cell = draw_state.fixture.screen.readCell(rect.col + 1, rect.row).?;
+    const arrow_cell = draw_state.fixture.screen.readCell(rect.col + 2, rect.row).?;
     const right_cell = draw_state.fixture.screen.readCell(rect.col + rect.width - 1, rect.row).?;
     try testing.expect(draw_state.fixture.imageAt(rect.col, rect.row) != null);
-    try testing.expect(draw_state.fixture.imageAt(rect.col + 1, rect.row) != null);
+    try testing.expect(draw_state.fixture.imageAt(rect.col + 2, rect.row) != null);
+    try testing.expect(draw_state.fixture.imageAt(rect.col + rect.width - 4, rect.row) != null);
     try testing.expect(draw_state.fixture.imageAt(rect.col + rect.width - 1, rect.row) != null);
     try testing.expect(!left_cell.style.reverse);
     try testing.expect(!right_cell.style.reverse);

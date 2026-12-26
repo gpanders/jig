@@ -74,6 +74,8 @@ export class Pane {
   element: HTMLElement | null = null;
   /** Bound by the mounted composer so the command palette can start and stop a voice recording. */
   toggleVoice: (() => void) | null = null;
+  /** Bound by the mounted transcript to scroll to the user prompt above or below the top of the view. */
+  jumpToPrompt: ((direction: "previous" | "next") => void) | null = null;
   #submitting = false;
   #awaited = 0;
   #sent = $state<SentPrompt[]>([]);

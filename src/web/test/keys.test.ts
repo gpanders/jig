@@ -55,6 +55,8 @@ test("a key that types a character does not run a binding in a text field", () =
 
 test("a binding needs one valid key, a known web action, and a table of arguments", () => {
   assert.ok(isBinding({ key: "ctrl+m", action: "web.record" }));
+  assert.ok(isBinding({ key: "alt+up", action: "web.prev_prompt" }));
+  assert.ok(isBinding({ key: "alt+down", action: "web.next_prompt" }));
   assert.ok(isBinding({ key: "ctrl+shift+c", action: "compact", args: { instructions: "x" } }));
   assert.ok(isBinding({ key: "ctrl+k" }));
   for (const key of ["", "ctrl", "ctrl+", "ctrl+nope", "a+b", "ctrl+s>v", "transcript/j", 3]) {

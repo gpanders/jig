@@ -5,7 +5,7 @@ export interface KeyBinding {
   args?: Record<string, unknown>;
 }
 
-export const webActions = ["web.command_palette", "web.record"] as const;
+export const webActions = ["web.command_palette", "web.record", "web.prev_prompt", "web.next_prompt"] as const;
 
 export const defaultKeys: KeyBinding[] = [
   { key: "ctrl+k", action: "web.command_palette" },
@@ -13,6 +13,8 @@ export const defaultKeys: KeyBinding[] = [
   { key: "ctrl+shift+p", action: "web.command_palette" },
   { key: "super+shift+p", action: "web.command_palette" },
   { key: "ctrl+m", action: "web.record" },
+  { key: "alt+up", action: "web.prev_prompt" },
+  { key: "alt+down", action: "web.next_prompt" },
 ];
 
 type KeyPress = Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "altKey" | "shiftKey" | "metaKey">;

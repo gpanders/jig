@@ -286,6 +286,10 @@
     }
     add(app.options.timestamps ? "Hide timestamps" : "Show timestamps", () => app.set("timestamps", !app.options.timestamps));
     add("Jump to bottom", () => (pane.pinned = true));
+    if (pane.jumpToPrompt) {
+      add("Previous prompt", () => pane.jumpToPrompt?.("previous"));
+      if (!pane.pinned) add("Next prompt", () => pane.jumpToPrompt?.("next"));
+    }
     add("Settings", () => (app.settingsOpen = true));
     if (connection && "waiting" in connection.restartPending) {
       add("Cancel restart", () => cancelReload(connection));

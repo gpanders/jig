@@ -135,6 +135,8 @@
     if (action === "web.command_palette") return true;
     const pane = workspace.focused;
     if (!pane || listShown() || document.querySelector("dialog:modal")) return false;
+    if (action === "web.prev_prompt") return pane.jumpToPrompt !== null;
+    if (action === "web.next_prompt") return pane.jumpToPrompt !== null && !pane.pinned;
     return action === "web.record" ? pane.toggleVoice !== null : (pane.feed?.available.has(action!) ?? false);
   }
 
@@ -144,6 +146,10 @@
       app.paletteOpen = !app.paletteOpen;
     } else if (action === "web.record") {
       pane?.toggleVoice?.();
+    } else if (action === "web.prev_prompt") {
+      pane?.jumpToPrompt?.("previous");
+    } else if (action === "web.next_prompt") {
+      pane?.jumpToPrompt?.("next");
     } else {
       const available = pane?.feed.available.get(action!);
       if (available && needsParamPrompt(available.params, true, args)) {

@@ -54,6 +54,7 @@ When a run is active, Jig waits for the agents to pause before it restarts. Pres
 | `ctrl+s>x` | Close the current tab. |
 | `ctrl+s>d` | Close the TUI and leave the session to other connected UIs, even during a run. |
 | `pageup`, `pagedown` | Scroll the transcript. |
+| `shift+up`, `shift+down` | Jump to your previous or next prompt. |
 | `ctrl+y` | Quote the selected transcript text in the prompt. |
 
 See [Keys and actions](keys.md) to change bindings or add custom actions.
@@ -80,6 +81,7 @@ Press `alt+enter` with a prompt in the editor to interrupt the current turn and 
 - In terminals that support the Kitty clipboard protocol (OSC 5522), such as Kitty and Ghostty, a transcript copy that includes rendered Markdown puts three formats on the clipboard: the copied text as `text/markdown` and `text/plain`, and HTML as `text/html`. The HTML shows the Markdown as formatted text and the rest of the copy as code blocks. Rich text editors paste the formatted text. Plain text fields paste the copied text. A copy of only other tool output, and a copy in other terminals, puts only the copied text on the clipboard.
 - Each copy to the clipboard shows a short message, such as "Copied to clipboard", for 1.5 s. In terminals that support the Kitty clipboard protocol, a copy of transcript text or tool output shows the message only after the terminal reports that the copy succeeded. The message is a pill at the bottom of the focused transcript, above the "Jump to bottom" pill when that shows.
 - Short messages about your last action show in the same place and do not stay in the transcript, such as "No background jobs". Warnings and errors, such as "The agent is busy; try again", show for 4 s. These messages fade in and out when the terminal supports 24-bit color and reports its colors. Notices from the core and from `jig.notify` stay in the transcript, as do errors that you need to read and fix, such as an error in the configuration or a missing model.
+- When you scroll up, a "Jump to bottom" pill appears at the bottom of the transcript. It changes to "New output" when output arrives. Click the arrows at its ends to jump to your previous or next prompt. A narrow pane leaves out the arrows.
 - Double-click to copy a word. Triple-click to copy a paragraph, code block, or table cell.
 
 ## Terminal status

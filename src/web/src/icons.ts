@@ -84,6 +84,7 @@ export const BUILTIN_ICONS: Readonly<Record<string, string>> = {
       '<path d="M12 9v4M12 17h.01"/>',
   ),
   error: svg24('<circle cx="12" cy="12" r="9"/><path d="M15 9l-6 6M9 9l6 6"/>'),
+  "arrow-up": "M12 19V5M5 12l7-7 7 7",
   "arrow-down": "M12 5v14M19 12l-7 7-7-7",
 };
 

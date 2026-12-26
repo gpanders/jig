@@ -2262,7 +2262,7 @@ pub const Tui = struct {
     fn finishPrepend(self: *Tui, feed: *Feed) !void {
         const added = try feed.transcript.finishPrepend(self.feedRun(feed).started_ms != null);
         for (self.workspace.panes.items) |pane| {
-            if (pane.feed == feed) pane.view.prepended(added);
+            if (pane.feed == feed) pane.view.prepended(&feed.transcript, added);
         }
         if (self.wheel) |*wheel| if (wheel.pane.feed == feed) if (wheel.call) |*call| {
             call.* += added;
@@ -7346,6 +7346,8 @@ pub const Tui = struct {
             .page_up,
             .page_down,
             .scroll_bottom,
+            .prev_prompt,
+            .next_prompt,
             .cycle_tools,
             .cycle_thinking,
             .set_view,
@@ -7491,6 +7493,17 @@ pub const Tui = struct {
                 self.noteScroll();
                 if (self.hasActiveMode("transcript")) self.popModeNamed("transcript");
                 self.pane.view.toBottom();
+            },
+            .prev_prompt => {
+                if (self.pane.feed.transcript.document) return .passed;
+                self.noteScroll();
+                self.pane.view.prevPrompt(&self.pane.feed.transcript);
+            },
+            .next_prompt => {
+                if (self.pane.view.follow or self.pane.feed.transcript.document) return .passed;
+                self.noteScroll();
+                self.pane.view.nextPrompt(&self.pane.feed.transcript);
+                if (self.pane.view.follow and self.hasActiveMode("transcript")) self.popModeNamed("transcript");
             },
             .copy_to_prompt => {
                 if (self.pane.view.selection == null) return .passed;
@@ -14306,18 +14319,20 @@ test "clicking not-tailing pill and tui.scroll_bottom jump back to live tailing"
     try testing.expect(!tui.pane.view.follow);
     try testing.expect(!tui.pane.view.unseen_below);
     const paused = tui.pane.view.pill orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.find(u8, try screen.row(paused.row, arena), "\u{2193} Jump to bottom") != null);
+    const paused_label = "\u{2191} \u{2502} Jump to bottom \u{2502} \u{2193}";
+    try testing.expect(std.mem.find(u8, try screen.row(paused.row, arena), paused_label) != null);
 
     // Streaming new output while scrolled up marks unseen_below and highlights the pill.
     try harness.apply(.{ .text_delta = try testing.allocator.dupe(u8, " more") });
     try tui.draw(screen.win);
     try testing.expect(tui.pane.view.unseen_below);
     const pill = tui.pane.view.pill orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.find(u8, try screen.row(pill.row, arena), "\u{2193} New output") != null);
+    const pill_label = "\u{2191} \u{2502} New output \u{2502} \u{2193}";
+    try testing.expect(std.mem.find(u8, try screen.row(pill.row, arena), pill_label) != null);
 
     // Hovering over the pill requests the pointer cursor.
     try testing.expect(try tui.handle(.{ .mouse = .{
-        .col = @intCast(pill.col + 2),
+        .col = @intCast(pill.col + pill.width / 2),
         .row = @intCast(pill.row),
         .button = .none,
         .mods = .{},
@@ -14327,14 +14342,14 @@ test "clicking not-tailing pill and tui.scroll_bottom jump back to live tailing"
 
     // Clicking the pill jumps back to bottom and clears unseen_below.
     try testing.expect(try tui.handle(.{ .mouse = .{
-        .col = @intCast(pill.col + 2),
+        .col = @intCast(pill.col + pill.width / 2),
         .row = @intCast(pill.row),
         .button = .left,
         .mods = .{},
         .type = .press,
     } }));
     try testing.expect(try tui.handle(.{ .mouse = .{
-        .col = @intCast(pill.col + 2),
+        .col = @intCast(pill.col + pill.width / 2),
         .row = @intCast(pill.row),
         .button = .left,
         .mods = .{},
@@ -16379,6 +16394,164 @@ test "openAgentPicker caps finished child agents and expands them on selection" 
     try testing.expectEqual(@as(usize, 7), expanded.options.len);
     try testing.expectEqualStrings("task 7", expanded.options[0].label);
     try testing.expectEqualStrings("task 1", expanded.options[6].label);
+}
+
+test "the pill's arrows and the prompt keys jump between prompts" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const view = &tui.pane.view;
+    for (&[_][]const u8{ "one", "two", "three" }) |msg| {
+        try harness.apply(.{ .user_message = .{ .text = try dupe(msg), .time = 1 } });
+        try harness.apply(.{ .reply_started = .{ .time = 1 } });
+        try harness.apply(.{ .text_delta = try dupe("a\n\nb\n\nc\n\nd\n\ne\n\nf") });
+    }
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    try testing.expectEqual(.passed, try tui.runUiAction("next_prompt", ""));
+    try testing.expect(view.follow);
+
+    const scroll = &view.bars.scroll_view.scroll;
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.up, .mods = .{ .shift = true } } }));
+    try tui.draw(screen.win);
+    try testing.expectEqual(4, scroll.top);
+
+    const Click = struct {
+        fn at(target: *Tui, col: u16, row: u16) !void {
+            for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+                _ = try target.handle(.{ .mouse = .{
+                    .col = @intCast(col),
+                    .row = @intCast(row),
+                    .button = .left,
+                    .mods = .{},
+                    .type = kind,
+                } });
+            }
+        }
+    };
+    const up = view.pill orelse return error.TestUnexpectedResult;
+    try Click.at(tui, up.col + 1, up.row);
+    try tui.draw(screen.win);
+    try testing.expectEqual(2, scroll.top);
+
+    const down = view.pill orelse return error.TestUnexpectedResult;
+    try Click.at(tui, down.col + down.width - 2, down.row);
+    try tui.draw(screen.win);
+    try testing.expectEqual(4, scroll.top);
+
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.down, .mods = .{ .shift = true } } }));
+    try tui.draw(screen.win);
+    try testing.expect(view.follow);
+
+    try tui.enterMode("{\"name\":\"transcript\"}");
+    try testing.expect(tui.hasActiveMode("transcript"));
+    _ = try tui.runUiAction("prev_prompt", "");
+    try tui.draw(screen.win);
+    try testing.expect(tui.hasActiveMode("transcript"));
+    try testing.expectEqual(4, view.focus.?.index);
+    _ = try tui.runUiAction("next_prompt", "");
+    try tui.draw(screen.win);
+    try testing.expect(view.follow);
+    try testing.expect(!tui.hasActiveMode("transcript"));
+}
+
+test "a prompt jump works before a new pane is drawn" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    try harness.apply(.{ .user_message = .{ .text = try dupe("one"), .time = 1 } });
+    tui.width = 120;
+    tui.height = 40;
+    try tui.openPane("s1/0", .vertical);
+    _ = try tui.runUiAction("prev_prompt", "");
+    try testing.expect(!tui.pane.view.follow);
+    try testing.expectEqual(0, tui.pane.view.bars.scroll_view.scroll.top);
+}
+
+test "a jump to the bottom cancels a prompt jump that waits for earlier pages" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    try harness.apply(.{ .replay_started = .{} });
+    for (0..25) |_| {
+        try harness.apply(.{ .reply_started = .{ .time = 1 } });
+        try harness.apply(.{ .text_delta = try dupe("reply") });
+    }
+    try harness.apply(.{ .replay_ended = .{ .cursor = 40 } });
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    const scroll = &tui.pane.view.bars.scroll_view.scroll;
+    _ = try tui.runUiAction("prev_prompt", "");
+    try tui.draw(screen.win);
+    _ = try tui.runUiAction("scroll_bottom", "");
+    try tui.draw(screen.win);
+    for (0..20) |_| {
+        _ = try tui.runUiAction("page_up", "");
+        try tui.draw(screen.win);
+    }
+    try testing.expectEqual(0, scroll.top);
+
+    const items = &tui.pane.feed.transcript.items;
+    const loaded = items.items.len;
+    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("question"), .time = 1 } });
+    try harness.apply(.{ .reply_started = .{ .time = 1 } });
+    try harness.apply(.{ .text_delta = try dupe("answer") });
+    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
+    try testing.expectEqual(items.items.len - loaded, scroll.top);
+}
+
+test "a jump to the previous prompt loads earlier pages until it finds one" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    try harness.apply(.{ .replay_started = .{} });
+    for (0..25) |_| {
+        try harness.apply(.{ .reply_started = .{ .time = 1 } });
+        try harness.apply(.{ .text_delta = try dupe("reply") });
+    }
+    try harness.apply(.{ .replay_ended = .{ .cursor = 40 } });
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    const scroll = &tui.pane.view.bars.scroll_view.scroll;
+    const requests = harness.sent.count(.replay);
+    _ = try tui.runUiAction("prev_prompt", "");
+    try tui.draw(screen.win);
+    try testing.expectEqual(requests + 1, harness.sent.count(.replay));
+
+    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .reply_started = .{ .time = 1 } });
+    try harness.apply(.{ .text_delta = try dupe("older reply") });
+    try harness.apply(.{ .replay_ended = .{ .cursor = 20 } });
+    try tui.draw(screen.win);
+    try testing.expectEqual(requests + 2, harness.sent.count(.replay));
+
+    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .reply_started = .{ .time = 1 } });
+    try harness.apply(.{ .text_delta = try dupe("oldest reply") });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("question"), .time = 1 } });
+    try harness.apply(.{ .reply_started = .{ .time = 1 } });
+    try harness.apply(.{ .text_delta = try dupe("answer") });
+    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
+    try tui.draw(screen.win);
+    const items = tui.pane.feed.transcript.items.items;
+    try testing.expectEqualStrings("question", items[scroll.top].user.prompt.text);
 }
 
 test "openJob loads earlier replay pages until the job's tool call is found and syncs job state" {
