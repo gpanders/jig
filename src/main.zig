@@ -716,6 +716,7 @@ test {
     _ = @import("testing/GuardAllocator.zig");
     _ = @import("base/browser.zig");
     _ = @import("base/cli.zig");
+    _ = @import("base/env.zig");
     _ = @import("base/paths.zig");
     _ = @import("base/pending.zig");
     _ = @import("runtime/peer.zig");

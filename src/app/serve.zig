@@ -2,6 +2,7 @@ const std = @import("std");
 
 const vaxis = @import("vaxis");
 
+const base_env = @import("../base/env.zig");
 const Latch = @import("../base/Latch.zig");
 const paths = @import("../base/paths.zig");
 const RetireQueue = @import("../base/ref_counted.zig").RetireQueue;
@@ -1052,14 +1053,9 @@ const restart_key = "JIG_RESTART_ID";
 
 pub fn takeRestartId(env: *std.process.Environ.Map) !?u64 {
     const value = env.get(restart_key) orelse return null;
-    defer _ = env.swapRemove(restart_key);
-    if (comptime std.process.Environ.Block == std.process.Environ.PosixBlock) {
-        const libc = struct {
-            extern "c" fn unsetenv(key: [*:0]const u8) c_int;
-        };
-        if (libc.unsetenv(restart_key) != 0) return error.EnvironmentUnavailable;
-    }
-    return std.fmt.parseInt(u64, value, 10) catch null;
+    const id = std.fmt.parseInt(u64, value, 10) catch null;
+    try base_env.unset(env, restart_key);
+    return id;
 }
 
 pub const Replacer = struct {
