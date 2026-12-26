@@ -2,6 +2,7 @@
   import { SvelteSet } from "svelte/reactivity";
   import Icon from "../Icon.svelte";
   import { rootId } from "../ids.ts";
+  import { listen } from "../listen.ts";
   import { agentState, liveOf, programStatusOf, programTitles, stateLabel, type ProgramState } from "../live.ts";
   import type { SessionEntry } from "$proxy";
   import { app } from "../state.svelte.ts";
@@ -674,7 +675,7 @@
     role="separator"
     aria-orientation="vertical"
     title="Drag to resize. Double-click to reset."
-    onpointerdown={resize}
+    {@attach listen("pointerdown", resize)}
     ondblclick={() => act().resize(250, true)}
   ></div>
 </aside>

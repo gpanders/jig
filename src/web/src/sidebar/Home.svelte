@@ -2,6 +2,7 @@
   import { tick } from "svelte";
   import type { SessionEntry } from "$proxy";
   import Icon from "../Icon.svelte";
+  import { listen } from "../listen.ts";
   import { programTitles } from "../live.ts";
   import Sheet from "../Sheet.svelte";
   import { app } from "../state.svelte.ts";
@@ -243,7 +244,7 @@
               class:opening={opening === entry.id}
               data-session={entry.id}
               style:transform={offsetOf(entry.id) ? `translateX(${offsetOf(entry.id)}px)` : undefined}
-              onpointerdown={(event) => swipe(event, entry.id)}
+              {@attach listen("pointerdown", (event) => swipe(event, entry.id))}
               onclick={() => tap(entry)}
             >
               <span class="dot" title={programTitles[status.state]}></span>

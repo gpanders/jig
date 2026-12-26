@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { listen } from "../listen.ts";
   import { contextStyles, defaultContextStyle, type ContextStyle, type FooterPart } from "../options.ts";
   import { partName } from "../footer/value.ts";
   import { app, small } from "../state.svelte.ts";
@@ -81,7 +82,7 @@
     class:lifted={drag?.part === part && drag.from === from}
     data-chip={from === null ? undefined : ""}
     aria-label={from === null ? `Add ${partLabel(part)}` : `${partLabel(part)}, ${from + 1} of ${footer.length}`}
-    onpointerdown={(event) => press(event, part, from)}
+    {@attach listen("pointerdown", (event) => press(event, part, from))}
     onclick={(event) => tap(event, part, from)}
   >
     <span class="grip" aria-hidden="true">⠿</span>{partLabel(part)}

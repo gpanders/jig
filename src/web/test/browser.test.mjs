@@ -376,6 +376,29 @@ test("a child agent picked in the sidebar shows in the focused pane", { skip }, 
   assert.ok(!(await evaluate(`paneText(0).includes("starting a child agent")`)));
 });
 
+test("a tap in a pane's transcript focuses the pane", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "agent")`);
+  await until(`document.querySelector(".session.agent")`);
+  await evaluate(`altClick(document.querySelector(".session.agent"))`);
+  await until(`document.querySelectorAll(".pane").length === 2 && paneAt(1)?.querySelector(".agent-message")`);
+  const focused = (index) => `paneAt(${index}).querySelector(".header.focused")`;
+  await devtools.send("Emulation.setTouchEmulationEnabled", { enabled: true }, session);
+  try {
+    for (const index of [0, 1, 0]) {
+      const point = await evaluate(`(() => {
+        const box = paneAt(${index}).querySelector("main").getBoundingClientRect();
+        return { x: box.x + box.width / 2, y: box.bottom - 20 };
+      })()`);
+      await devtools.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] }, session);
+      await devtools.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }, session);
+      await until(focused(index));
+    }
+  } finally {
+    await devtools.send("Emulation.setTouchEmulationEnabled", { enabled: false }, session);
+  }
+});
+
 test("each pane's prompt box submits to its own agent", { skip }, async () => {
   await load();
   await evaluate(`send(0, "agent")`);
@@ -2665,4 +2688,17 @@ test("a footer part dragged in the settings moves in the message box's footer", 
   await until(chip("Spacer, 7 of 7"));
   await evaluate(`${settingsButton("Reset")}.click()`);
   await until(`document.querySelector("footer .cwd")`);
+});
+
+test("the document has no touch or pointer listeners", async () => {
+  await onPhone(async () => {
+    await load();
+    const types = [];
+    for (const target of ["window", "document", "document.body"]) {
+      const { result } = await devtools.send("Runtime.evaluate", { expression: target }, session);
+      const { listeners } = await devtools.send("DOMDebugger.getEventListeners", { objectId: result.objectId }, session);
+      types.push(...listeners.map((listener) => listener.type));
+    }
+    assert.deepEqual([...new Set(types)].filter((type) => /^(touch|pointer)/.test(type)), []);
+  });
 });

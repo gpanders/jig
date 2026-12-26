@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Node, SplitNode, Tab } from "./layout.ts";
   import { panesOf, resetSplit, resizeSplit, weightsOf } from "./layout.ts";
+  import { listen } from "./listen.ts";
   import PaneView from "./PaneView.svelte";
   import Self from "./Split.svelte";
   import { small } from "./state.svelte.ts";
@@ -83,7 +84,7 @@
           role="separator"
           aria-orientation={node.split === "row" ? "vertical" : "horizontal"}
           aria-label={node.split === "row" ? "Resize split horizontally" : "Resize split vertically"}
-          onpointerdown={(event) => startDrag(node, i, event)}
+          {@attach listen("pointerdown", (event) => startDrag(node, i, event))}
           ondblclick={() => equalize(node)}
         ></div>
       {/if}

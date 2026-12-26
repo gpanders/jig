@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import { listen } from "./listen.ts";
 
   let { open, tall = false, label, close, children }: {
     open: boolean;
@@ -44,12 +45,6 @@
       viewport.removeEventListener("resize", measure);
       viewport.removeEventListener("scroll", measure);
     };
-  });
-
-  $effect(() => {
-    // Svelte adds touch listeners as passive, which cannot stop the scroll.
-    dialog.addEventListener("touchmove", move, { passive: false });
-    return () => dialog.removeEventListener("touchmove", move);
   });
 
   function touchstart(event: TouchEvent) {
@@ -100,9 +95,10 @@
   style:bottom={`${below}px`}
   style:--visible={visible === null ? undefined : `${visible}px`}
   style:transform={offset === 0 ? undefined : `translateY(${offset}px)`}
-  ontouchstart={touchstart}
-  ontouchend={touchend}
-  ontouchcancel={touchend}
+  {@attach listen("touchstart", touchstart)}
+  {@attach listen("touchmove", move)}
+  {@attach listen("touchend", touchend)}
+  {@attach listen("touchcancel", touchend)}
   onclose={() => !dialog.open && open && close()}
   onclick={(event) => event.target === dialog && close()}
 >

@@ -2,6 +2,7 @@
   import { flushSync } from "svelte";
   import { rootId } from "./ids.ts";
   import type { Tab } from "./layout.ts";
+  import { listen } from "./listen.ts";
   import { highestProgramState, liveOf, programStatusOf, programTitles, type ProgramState } from "./live.ts";
   import { sidebar } from "./sidebar/store.svelte.ts";
   import { workspace } from "./stream.ts";
@@ -198,7 +199,7 @@
         <button
           role="tab"
           aria-selected={index === workspace.layout.current}
-          onpointerdown={(event) => startDrag(event, tab.ref)}
+          {@attach listen("pointerdown", (event) => startDrag(event, tab.ref))}
           onclick={() => {
             if (suppressClick) return;
             workspace.selectTab(index);

@@ -3,6 +3,7 @@
   import Dialogs from "./dialog/Dialogs.svelte";
   import Footer from "./footer/Footer.svelte";
   import type { Tab } from "./layout.ts";
+  import { listen } from "./listen.ts";
   import PaneHeader from "./PaneHeader.svelte";
   import type { Pane } from "./pane.svelte.ts";
   import { workspace } from "./stream.ts";
@@ -23,7 +24,7 @@
   aria-label={pane.surface != null ? "Surface pane" : "Agent pane"}
   bind:this={pane.element}
   onfocusin={() => workspace.focus(pane.id)}
-  onpointerdown={() => workspace.focus(pane.id)}
+  {@attach listen("mousedown", () => workspace.focus(pane.id))}
 >
   {#if header || pane.surface != null}<PaneHeader />{/if}
   {#if pane.surface != null}
