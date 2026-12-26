@@ -400,9 +400,7 @@ test "push subscribers: a subscriber without https or with a bad key is rejected
 const PushService = struct {
     server: Io.net.Server,
     io: Io,
-    /// Null never answers.
-    status: ?std.http.Status,
-    silence: Io.Event = .unset,
+    status: std.http.Status,
     requests: [2]Received = undefined,
     count: usize = 0,
 
@@ -433,10 +431,7 @@ const PushService = struct {
         while (self.count < self.requests.len) {
             const stream = self.server.accept(self.io) catch return;
             defer stream.close(self.io);
-            self.answer(stream) catch |err| switch (err) {
-                error.Canceled => return,
-                else => std.debug.panic("push service: {t}", .{err}),
-            };
+            self.answer(stream) catch |err| std.debug.panic("push service: {t}", .{err});
         }
     }
 
@@ -472,10 +467,9 @@ const PushService = struct {
         }
         try reader.interface.discardAll(body_len);
         self.count += 1;
-        const status = self.status orelse return self.silence.wait(self.io);
         try writer.interface.print(
             "HTTP/1.1 {d} Status\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-            .{@backingInt(status)},
+            .{@backingInt(self.status)},
         );
         try writer.interface.flush();
     }
@@ -534,15 +528,13 @@ test "push subscribers: a push service that never answers does not block and kee
     try fixture.init(io);
     defer fixture.deinit();
     var address: Io.net.IpAddress = try .parse("127.0.0.1", 0);
-    var service: PushService = .{ .server = try address.listen(io, .{}), .io = io, .status = null };
+    var service: PushService = .{ .server = try address.listen(io, .{}), .io = io, .status = .created };
     defer service.server.deinit(io);
-    var task = try io.concurrent(PushService.serve, .{&service});
-    defer task.cancel(io);
 
     var subscribers: Subscribers = try .init(testing.allocator, io, fixture.path, &fixture.client);
     defer subscribers.deinit();
-    subscribers.timeout = .fromMilliseconds(100);
     try service.subscribe(&subscribers);
+    subscribers.timeout = .fromMilliseconds(100);
     try subscribers.send(.{ .session = "s", .title = "t", .body = "b", .event = .failed, .badge = 1 });
     try testing.expectEqual(2, subscribers.list.inner.items.len);
 }
