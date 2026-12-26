@@ -10,7 +10,7 @@ jig web --port 7419 --token-file ~/.local/state/jig/web-token
 jig web -- --model fake --no-session
 ```
 
-`jig web` listens on `127.0.0.1` and prints a URL with a token. Open the URL to attach to any live core on the machine, resume a saved session, or start a new session. Arguments after `--` go to the cores that `jig web` starts.
+`jig web` listens on `127.0.0.1` and prints a URL with a token. Open the full URL, because the page cannot show any sessions without the token. Use it to attach to any live core on the machine, resume a saved session, or start a new session. Arguments after `--` go to the cores that `jig web` starts.
 
 To limit `jig web` to one session or core socket, use `--attach`. `jig web` then exits when that core stops:
 

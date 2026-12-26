@@ -2702,3 +2702,34 @@ test("the document has no touch or pointer listeners", async () => {
     assert.deepEqual([...new Set(types)].filter((type) => /^(touch|pointer)/.test(type)), []);
   });
 });
+
+test("the page explains that its token is missing or invalid", { skip }, async () => {
+  for (const token of ["", "?token=wrong"]) {
+    const { origin } = new URL(page);
+    await devtools.send("Page.navigate", { url: `${origin}/${token}` }, session);
+    await until(`location.search === "${token}" && document.querySelector("h1")?.textContent === "Missing or invalid token"`);
+    assert.equal(await evaluate(`document.querySelector("textarea")`), null);
+  }
+  await load();
+  assert.equal(await evaluate(`document.querySelector("h1")`), null);
+});
+
+test("an open page explains that its token is no longer valid and reloads when it is valid again", { skip }, async () => {
+  const state = { status: 0 };
+  let proxy = await startProxy(state);
+  const url = new URL(page);
+  url.port = proxy.port;
+  try {
+    await devtools.send("Page.navigate", { url: `${url.href}#new` }, session);
+    await until(`document.querySelector("footer .status")?.textContent.includes("Ready")`);
+    await proxy.stop();
+    state.status = 403;
+    proxy = await startProxy(state, proxy.port);
+    await until(`document.querySelector("h1")?.textContent === "Missing or invalid token"`);
+    state.status = 0;
+    await until(`document.querySelector("footer .status")?.textContent.includes("Ready")`);
+  } finally {
+    await devtools.send("Page.navigate", { url: "about:blank" }, session);
+    await proxy.stop();
+  }
+});

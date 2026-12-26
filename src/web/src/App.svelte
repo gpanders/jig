@@ -3,6 +3,7 @@
   import DirPicker from "./header/DirPicker.svelte";
   import Header from "./header/Header.svelte";
   import Palette from "./header/Palette.svelte";
+  import Refused from "./Refused.svelte";
   import SessionInfo from "./header/SessionInfo.svelte";
   import Settings from "./settings/Settings.svelte";
   import { needsParamPrompt } from "./header/actionParams.ts";
@@ -152,7 +153,7 @@
   }
 
   function keydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.isComposing) return;
+    if (event.defaultPrevented || event.isComposing || sidebar.refused) return;
     const { target } = event;
     const typing = target instanceof HTMLElement && (target.isContentEditable || target.matches("input, textarea, select"));
     const binding = findBinding(app.options.keys, event, canRun, typing);
@@ -164,22 +165,26 @@
 
 <svelte:document onkeydown={keydown} />
 
-{#if listShown()}<Home />{:else if sidebar.open}<Sidebar />{/if}
-<Settings />
-<Palette />
-<DirPicker />
-<SessionInfo />
-<div class="main" inert={listShown()}>
-  <Header />
-  {#if !small.current}<TabBar />{/if}
-  <div class="tabs">
-    {#each workspace.layout.tabs as tab, index (tab)}
-      <div class="tab" class:zooming={tab.zoomed || small.current} inert={index !== workspace.layout.current}>
-        <Split node={tab.root} {tab} />
-      </div>
-    {/each}
+{#if sidebar.refused}
+  <Refused />
+{:else}
+  {#if listShown()}<Home />{:else if sidebar.open}<Sidebar />{/if}
+  <Settings />
+  <Palette />
+  <DirPicker />
+  <SessionInfo />
+  <div class="main" inert={listShown()}>
+    <Header />
+    {#if !small.current}<TabBar />{/if}
+    <div class="tabs">
+      {#each workspace.layout.tabs as tab, index (tab)}
+        <div class="tab" class:zooming={tab.zoomed || small.current} inert={index !== workspace.layout.current}>
+          <Split node={tab.root} {tab} />
+        </div>
+      {/each}
+    </div>
   </div>
-</div>
+{/if}
 
 <style>
   .main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
