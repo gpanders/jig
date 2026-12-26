@@ -5061,7 +5061,11 @@ fn invokeTool(state_or_null: ?State, manual: bool) c_int {
         .args = if (c.lua_type(state, 1) <= c.LUA_TNIL) "{}" else encode(state, call_arena, 1, "ctx.tools"),
         .wait = .{ .ctx = nested, .run = NestedCall.run },
     };
-    if (current.parent != null) nested.ctx.call.abort = &current.cancel;
+    if (current.parent != null) {
+        nested.ctx.call.abort = &current.cancel;
+    } else if (manual) {
+        nested.ctx.call.cooperation = running.ctx.call.cooperation;
+    }
     if (replaced) nested.ctx.call.written = running.written;
     return host.lua_actor.wait(state, &nested.wait, executedTool, @intCast(@intFromPtr(nested)));
 }

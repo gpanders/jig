@@ -214,6 +214,7 @@ pub const Call = struct {
     restart: ?*RestartPoint = null,
     in_background: bool = false,
     automatic: bool = false,
+    cooperation: ?Jobs.Cooperation = null,
     /// Set when this call runs in the background.
     background: bool = false,
     /// Active background job handle for this call, allowing a tool to hand off
@@ -314,6 +315,7 @@ pub const Call = struct {
         nested.background = false;
         nested.automatic = false;
         nested.job = null;
+        nested.cooperation = null;
         if (self.job != null) nested.restart = null;
         nested.callback = null;
         nested.written = null;
@@ -332,7 +334,8 @@ pub const Call = struct {
                 .automatic => false,
                 .call_id => try arena.dupe(u8, self.call_id),
                 .call_summary => try arena.dupe(u8, self.call_summary),
-                .stopped, .restart, .job, .detail, .output, .progress, .nested, .callback, .written => null,
+                .cooperation, .stopped, .restart, .job => null,
+                .detail, .output, .progress, .nested, .callback, .written => null,
             };
         }
         return out;
@@ -945,6 +948,7 @@ pub const Tool = struct {
             }
             if (kept) |previous| backing.free(previous);
             kept = copy;
+            if (ctx.call.abort.isSet()) return fail(arena, "interrupted", .{});
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             pending = self.evaluate(step_ctx, scratch.allocator(), args_json, copy);
         }

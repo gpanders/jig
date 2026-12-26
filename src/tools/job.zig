@@ -422,6 +422,8 @@ pub const Jobs = struct {
     /// Set during graceful restart once non-yieldable work is clear so
     /// yieldable jobs unwind cleanly at their next leaf wait primitive.
     restart_yield: Latch = .{},
+    preparation: Latch = .{},
+    preparation_failed: bool = false,
     /// Set while a non-forced restart waits for jobs to reach safe wait points.
     watch_safe_wait: std.atomic.Value(bool) = .init(false),
 
@@ -541,6 +543,18 @@ pub const Jobs = struct {
         deinit: *const fn (gpa: Allocator, io: Io, state: *anyopaque) void,
     };
 
+    pub const Cooperation = struct {
+        job: *Job,
+
+        pub fn registerWait(self: Cooperation) *const Latch {
+            const jobs = self.job.jobs;
+            const guard = jobs.mutex.lock(jobs.io);
+            defer guard.unlock(jobs.io);
+            self.job.cooperating = true;
+            return &jobs.preparation;
+        }
+    };
+
     /// Handle passed to a running background task.
     pub const Handle = struct {
         job: *Job,
@@ -551,6 +565,10 @@ pub const Jobs = struct {
 
         pub fn io(self: Handle) Io {
             return self.job.jobs.io;
+        }
+
+        pub fn cooperation(self: Handle) Cooperation {
+            return .{ .job = self.job };
         }
 
         /// Marks the call's continue steps as ended. Until the job ends, a
@@ -569,6 +587,7 @@ pub const Jobs = struct {
                 defer guard.unlock(jobs.io);
                 const previous = self.job.next_state;
                 self.job.next_state = "";
+                if (jobs.preparation.isSet()) jobs.preparation_failed = true;
                 self.job.steps_ended = true;
                 break :blk previous;
             };
@@ -583,14 +602,24 @@ pub const Jobs = struct {
             if (state.len > tools.CallOutput.maxStateBytes(state)) return error.StateTooLarge;
             const jobs = self.job.jobs;
             const copy = try jobs.gpa.dupe(u8, state);
-            const old = blk: {
+            const old, const park = blk: {
                 const guard = jobs.mutex.lock(jobs.io);
                 defer guard.unlock(jobs.io);
                 const prev = self.job.next_state;
                 self.job.next_state = copy;
-                break :blk prev;
+                const park = self.job.cooperating and jobs.preparation.isSet() and !self.job.stopping;
+                self.job.cooperating = false;
+                if (park) {
+                    self.job.resume_work.reset();
+                    self.job.parked = true;
+                }
+                break :blk .{ prev, park };
             };
             if (old.len > 0) jobs.gpa.free(old);
+            if (park) {
+                jobs.notifyPreparation();
+                self.job.resume_work.waitUncancelable(jobs.io);
+            }
         }
 
         pub fn gpa(self: Handle) Allocator {
@@ -1659,6 +1688,30 @@ pub const Jobs = struct {
         return .stopped;
     }
 
+    pub fn prepare(self: *Jobs) void {
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
+        if (!self.preparation.isSet()) self.preparation.set(self.io);
+    }
+
+    pub fn cancelPreparation(self: *Jobs) void {
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
+        self.preparation.clear(self.io);
+        self.preparation_failed = false;
+        for (self.entries.values()) |job| {
+            if (!job.parked) continue;
+            job.parked = false;
+            job.resume_work.set(self.io);
+        }
+    }
+
+    pub fn preparationFailed(self: *Jobs) bool {
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
+        return self.preparation_failed;
+    }
+
     /// Signals yieldable background jobs to unwind cleanly at their next leaf
     /// wait primitive when `active` is true, or clears the signal when false.
     pub fn setRestartYield(self: *Jobs, active: bool) void {
@@ -1677,7 +1730,12 @@ pub const Jobs = struct {
 
     fn notifySafeWait(raw: *anyopaque) void {
         const self: *Jobs = @ptrCast(@alignCast(raw));
-        if (!self.watch_safe_wait.load(.acquire) or self.restart_yield.isSet()) return;
+        if (self.restart_yield.isSet()) return;
+        self.notifyPreparation();
+    }
+
+    fn notifyPreparation(self: *Jobs) void {
+        if (!self.watch_safe_wait.load(.acquire)) return;
         const listener = blk: {
             const guard = self.mutex.lock(self.io);
             defer guard.unlock(self.io);
@@ -1725,7 +1783,7 @@ pub const Jobs = struct {
         var count: usize = 0;
         for (self.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
-            if (exclude_continuing and job.next_state.len > 0) continue;
+            if (exclude_continuing and job.next_state.len > 0 and !job.cooperating) continue;
             if (agent_id) |owner| if (!std.mem.eql(u8, job.agent_id, owner)) continue;
             count += 1;
         }
@@ -1758,6 +1816,7 @@ pub const Jobs = struct {
         if (job.status != null) return;
         job.stopping = true;
         job.abort.set(io);
+        job.resume_work.set(io);
     }
 };
 
@@ -1774,6 +1833,7 @@ const CallState = struct {
         self.ctx.call.restart = &self.restart_point;
         self.ctx.call.background = true;
         self.ctx.call.job = handle;
+        self.ctx.call.cooperation = handle.cooperation();
         self.ctx.call.output = .{ .ctx = handle.job, .send = Job.sendOutput };
         self.ctx.call.progress = .{ .ctx = handle.job, .set = Job.sendProgress };
         self.ctx.call.nested = .{
@@ -2037,6 +2097,7 @@ const DetachState = struct {
         const res = self.result orelse return .{ .status = .failed, .text = "out of memory" };
         if (res.next) |state| {
             self.call.ctx.call.job = handle;
+            self.call.ctx.call.cooperation = handle.cooperation();
             self.call.ctx.call.background = true;
             const arena = self.call.arena.allocator();
             const final = self.call.tool.resumeFrom(self.call.ctx, arena, self.call.args_json, state);
@@ -2244,6 +2305,9 @@ const Job = struct {
     next_state: []const u8 = "",
     /// Set once the call's last continue step returns. `next_state` keeps the
     /// state of that step until the job ends.
+    cooperating: bool = false,
+    parked: bool = false,
+    resume_work: Io.Event = .unset,
     steps_ended: bool = false,
     task: Io.Future(void) = undefined,
     has_task: bool = false,
@@ -2618,6 +2682,11 @@ const Job = struct {
             self.ended_ms = ended_ms;
             self.details_json = details;
             final_status = if (self.stopping) .stopped else if (copy_failed) .failed else outcome.status;
+            if (self.cooperating and final_status != .completed) {
+                if (self.next_state.len != 0) jobs.gpa.free(self.next_state);
+                self.next_state = "";
+                if (jobs.preparation.isSet() and !self.stopping) jobs.preparation_failed = true;
+            }
             self.status = final_status;
             if (self.progress.len > 0) {
                 jobs.gpa.free(self.progress);
@@ -4445,6 +4514,107 @@ test "a tool receives its arguments at each accepted checkpoint and resumes with
     try testing.expectEqual(1, trace.began);
 }
 
+test "preparation waits for the wrapper checkpoint before parking a cooperative job" {
+    const testing = std.testing;
+    const Probe = struct {
+        const Self = @This();
+        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+        io: Io,
+        entered: Io.Event = .unset,
+        woke: Io.Event = .unset,
+        joined: Io.Event = .unset,
+        returned: Io.Event = .unset,
+        accept: Io.Event = .unset,
+        ready: Io.Event = .unset,
+        sent: Io.Event = .unset,
+        resumed: usize = 0,
+
+        fn step(
+            target: *const tools.Tool,
+            ctx: tools.Context,
+            arena: Allocator,
+            _: []const u8,
+            saved: ?[]const u8,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(target.ctx.?));
+            const state = saved orelse return tools.continueWith(arena, false);
+            if (std.mem.eql(u8, state, "false")) {
+                const pending = ctx.call.cooperation.?.registerWait();
+                var wake: Io.Event = .unset;
+                var listener: Latch.Listener = .{ .event = &wake };
+                pending.listen(self.io, &listener);
+                defer pending.unlisten(self.io, &listener);
+                self.entered.set(self.io);
+                wake.waitTimeout(self.io, timeout) catch return tools.fail(arena, "no preparation", .{});
+                self.woke.set(self.io);
+                self.joined.waitTimeout(self.io, timeout) catch return tools.fail(arena, "not joined", .{});
+                self.returned.set(self.io);
+                self.accept.waitTimeout(self.io, timeout) catch return tools.fail(arena, "not accepted", .{});
+                return tools.continueWith(arena, .{ .inner = false, .label = "outer" });
+            }
+            self.resumed += 1;
+            return tools.plainResult(arena, "resumed", false);
+        }
+
+        fn notify(raw: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.ready.set(self.io);
+        }
+
+        fn send(raw: *anyopaque, _: []const u8, _: []const u8, _: u32, _: []const u8, _: tools.content.Body) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.sent.set(self.io);
+        }
+    };
+    for ([_]bool{ false, true }) |stop| {
+        var dir: tools.TestDir = try .init(testing.io);
+        defer dir.deinit();
+        var probe: Probe = .{ .io = testing.io };
+        const target: tools.Tool = .{
+            .name = "outer",
+            .description = "Forwards a wait.",
+            .parameters_json = "{}",
+            .step = Probe.step,
+            .ctx = &probe,
+        };
+        var jobs: Jobs = .init(testing.allocator, testing.io);
+        defer jobs.deinit();
+        defer jobs.cancelPreparation();
+        defer probe.accept.set(testing.io);
+        defer probe.joined.set(testing.io);
+        jobs.listen(.{ .ctx = &probe, .send = Probe.send, .on_safe_wait = Probe.notify });
+        var ctx = dir.context();
+        ctx.env.metadata.agent_id = "s";
+        const id = try jobs.startCall(ctx, &target, "{}");
+        try probe.entered.waitTimeout(testing.io, Probe.timeout);
+        jobs.setWatchSafeWait(true);
+        jobs.prepare();
+        try probe.woke.waitTimeout(testing.io, Probe.timeout);
+        try testing.expectEqual(1, jobs.runningUnresumable());
+        probe.joined.set(testing.io);
+        try probe.returned.waitTimeout(testing.io, Probe.timeout);
+        try testing.expectEqual(1, jobs.runningUnresumable());
+        probe.accept.set(testing.io);
+        try probe.ready.waitTimeout(testing.io, Probe.timeout);
+        try testing.expectEqual(0, jobs.runningUnresumable());
+        try testing.expect(!jobs.preparationFailed());
+        try testing.expect(!probe.sent.isSet());
+        const records = try jobs.continuing(dir.arena(), "s");
+        try testing.expectEqual(1, records.len);
+        try testing.expectEqual(id, records[0].id);
+        try testing.expectEqualStrings("outer", records[0].tool);
+        try testing.expectEqualStrings("{\"inner\":false,\"label\":\"outer\"}", records[0].state);
+        try testing.expect(!records[0].steps_ended);
+        if (stop) _ = jobs.stop("s", id);
+        jobs.cancelPreparation();
+        jobs.cancelPreparation();
+        try probe.sent.waitTimeout(testing.io, Probe.timeout);
+        try testing.expectEqual(@as(usize, if (stop) 0 else 1), probe.resumed);
+        const report = (try jobs.read(dir.arena(), "s", id)).?;
+        try testing.expectEqual(if (stop) Jobs.Status.stopped else Jobs.Status.completed, report.status.?);
+    }
+}
+
 test "a rejected checkpoint excludes the previous state while job delivery waits" {
     const testing = std.testing;
     const Probe = struct {
@@ -4460,12 +4630,13 @@ test "a rejected checkpoint excludes the previous state while job delivery waits
             return .{ .text = "", .next = "false" };
         }
 
-        fn step(target: *const tools.Tool, _: tools.Context, arena: Allocator, state: []const u8) tools.Result {
+        fn step(target: *const tools.Tool, ctx: tools.Context, arena: Allocator, state: []const u8) tools.Result {
             const probe: *Self = @ptrCast(@alignCast(target.ctx orelse unreachable));
             if (!std.mem.eql(u8, state, "false")) {
                 probe.advanced = true;
                 return tools.plainResult(arena, "unreachable", false);
             }
+            _ = ctx.call.cooperation.?.registerWait();
             switch (probe.scenario) {
                 .malformed => return .{ .text = "", .next = "{" },
                 .oversized => {
@@ -4507,12 +4678,14 @@ test "a rejected checkpoint excludes the previous state while job delivery waits
             .@"continue" = Probe.step,
             .ctx = &probe,
         };
+        jobs.prepare();
         _ = try jobs.startCall(ctx, &tool, "{}");
         try probe.sent.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
         var storage: std.heap.ArenaAllocator = .init(testing.allocator);
         defer storage.deinit();
         try testing.expectEqual(0, (try jobs.continuing(storage.allocator(), "")).len);
         try testing.expect(!probe.advanced);
+        try testing.expect(jobs.preparationFailed());
         const report = (try jobs.read(storage.allocator(), "", 1)).?;
         try testing.expectEqual(Jobs.Status.failed, report.status.?);
         if (scenario == .oom) try testing.expect(failing.has_induced_failure);
