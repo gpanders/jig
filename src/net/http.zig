@@ -118,6 +118,9 @@ pub const Client = struct {
     custom_trust: ?*const tls.TrustStore = null,
     /// Idle connections older than this are closed instead of reused.
     max_idle_age: Io.Duration = .fromSeconds(60),
+    /// How long after `Response.endEarly` a request waits for the rest of that
+    /// response before it opens a new connection.
+    max_tail_wait: Io.Duration = .fromMilliseconds(50),
     /// Sets the options of each new TCP socket. Null keeps the system defaults.
     tune_socket: ?*const fn (Io.net.Socket.Handle) void = configureTcpSocket,
     /// Resolves a host name to the addresses to connect to, in order. The
@@ -198,6 +201,7 @@ pub const Client = struct {
         };
         const port = uri.port orelse protocol.defaultPort();
         const conn = try self.acquireConnection(host_name, port, protocol);
+        assert(conn.tail == null);
 
         return .{
             .client = self,
@@ -257,6 +261,20 @@ pub const Client = struct {
     }
 
     fn findPooled(self: *Client, host_name: HostName, port: u16, protocol: Protocol) Io.Cancelable!?*Connection {
+        while (try self.takePooled(host_name, port, protocol)) |conn| {
+            errdefer self.discardConnection(conn);
+            const probe = try probeConnection(conn);
+            if (probe == .alive) {
+                conn.reused = true;
+                return conn;
+            }
+            log.debug("pool_evict host={s} port={d} reason={t}", .{ conn.host().bytes, conn.port, probe });
+            self.discardConnection(conn);
+        }
+        return null;
+    }
+
+    fn takePooled(self: *Client, host_name: HostName, port: u16, protocol: Protocol) Io.Cancelable!?*Connection {
         const guard = try self.pool.lockCancelable(self.io);
         defer guard.unlock(self.io);
         const pool = guard.value;
@@ -273,17 +291,15 @@ pub const Client = struct {
 
             pool.free.remove(&conn.pool_node);
             pool.free_len -= 1;
-            const probe = probeConnection(conn);
-            if (probe != .alive) {
-                log.debug("pool_evict host={s} port={d} reason={t}", .{ conn.host().bytes, conn.port, probe });
-                conn.destroy(self.io);
-                continue;
-            }
-            conn.reused = true;
             pool.used_count += 1;
             return conn;
         }
         return null;
+    }
+
+    fn discardConnection(self: *Client, conn: *Connection) void {
+        conn.closing = true;
+        self.releaseConnection(conn);
     }
 
     fn releaseConnection(self: *Client, conn: *Connection) void {
@@ -487,38 +503,37 @@ const ProbeResult = enum {
     eof,
     unexpected_data,
     socket_error,
+    unfinished_response,
 };
 
-/// Non-blocking liveness check for an idle pooled connection. Any buffered
-/// bytes, EOF, unread kernel bytes (such as a server TLS close_notify), or
-/// socket error marks the connection stale so a fresh one is dialed.
-fn probeConnection(conn: *const Connection) ProbeResult {
+/// Checks whether an idle pooled connection can carry a new request. Discards
+/// the rest of a response that ended early, for which it waits until
+/// `Client.max_tail_wait` after that response. Otherwise it does not wait.
+/// Any buffered bytes, EOF, unread kernel bytes (such as a server TLS
+/// close_notify), or socket error marks the connection stale so a fresh one
+/// is dialed.
+fn probeConnection(conn: *Connection) Io.Cancelable!ProbeResult {
+    if (conn.tail) |tail| {
+        const finished = conn.discardTail(tail) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            error.EndOfStream => return .eof,
+            error.ReadFailed => return .socket_error,
+        };
+        if (!finished) return .unfinished_response;
+    }
     if (conn.stream_reader.interface.bufferedLen() > 0) return .buffered_data;
     if (conn.protocol == .tls) {
         const tc: *const TlsConn = @alignCast(@fieldParentPtr("connection", conn));
         if (tc.tls_stream.hasBufferedInput()) return .buffered_data;
     }
-    const io = conn.client.io;
     var byte: [1]u8 = undefined;
-    var data: [1][]u8 = .{&byte};
-    var storage: [1]Io.Operation.Storage = undefined;
-    var batch: Io.Batch = .init(&storage);
-    batch.addAt(0, .{ .net_read = .{
-        .socket_handle = conn.stream_reader.stream.socket.handle,
-        .data = &data,
-    } });
     const now: Io.Timeout = .{ .duration = .{ .raw = .zero, .clock = .awake } };
-    batch.awaitConcurrent(io, now) catch |err| switch (err) {
-        error.Timeout => {},
-        else => {
-            batch.cancel(io);
-            return .socket_error;
-        },
+    const len = conn.readSocket(&byte, now) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        error.Timeout => return .alive,
+        error.ReadFailed => return .socket_error,
     };
-    batch.cancel(io);
-    const completion = batch.next() orelse return .alive;
-    const read = completion.result.net_read catch return .socket_error;
-    return if (read.data_len == 0) .eof else .unexpected_data;
+    return if (len == 0) .eof else .unexpected_data;
 }
 
 pub const Connection = struct {
@@ -533,6 +548,8 @@ pub const Connection = struct {
     protocol: Protocol,
     closing: bool = false,
     reused: bool = false,
+    /// The body state of a response that ended early, until its rest is discarded.
+    tail: ?std.http.Reader.State = null,
 
     pub fn host(self: *const Connection) HostName {
         return .{ .bytes = self.host_buf[0..self.host_len] };
@@ -605,6 +622,94 @@ pub const Connection = struct {
                 return self.stream_writer.err orelse self.stream_reader.err;
             },
         };
+    }
+
+    /// Reads from the socket, past the buffer of `stream_reader`. Returns 0 at
+    /// the end of the stream.
+    fn readSocket(
+        self: *Connection,
+        dest: []u8,
+        timeout: Io.Timeout,
+    ) (Io.Cancelable || error{ Timeout, ReadFailed })!usize {
+        assert(dest.len > 0);
+        const io = self.client.io;
+        var data: [1][]u8 = .{dest};
+        var storage: [1]Io.Operation.Storage = undefined;
+        var batch: Io.Batch = .init(&storage);
+        batch.addAt(0, .{ .net_read = .{
+            .socket_handle = self.stream_reader.stream.socket.handle,
+            .data = &data,
+        } });
+        const waited = batch.awaitConcurrent(io, timeout);
+        batch.cancel(io);
+        waited catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            error.Timeout => {},
+            error.ConcurrencyUnavailable => return error.ReadFailed,
+        };
+        const completion = batch.next() orelse return error.Timeout;
+        const read = completion.result.net_read catch return error.ReadFailed;
+        return read.data_len;
+    }
+
+    /// Discards the rest of a response that ended early. Returns false when it
+    /// does not arrive in time, is malformed, or does not fit in the read buffer.
+    fn discardTail(self: *Connection, tail: std.http.Reader.State) (Io.Cancelable || Reader.Error)!bool {
+        const deadline: Io.Timeout = .{ .deadline = .{
+            .raw = self.idle_since.addDuration(self.client.max_tail_wait),
+            .clock = .awake,
+        } };
+        const in = &self.stream_reader.interface;
+        while (true) {
+            switch (self.takeTail(tail)) {
+                .complete => return true,
+                .malformed => return false,
+                .partial => {},
+            }
+            if (self.protocol == .tls) {
+                const tc: *TlsConn = @alignCast(@fieldParentPtr("connection", self));
+                if (tc.tls_stream.reader.bufferedLen() == read_buffer_len) return false;
+                if (try tc.tls_stream.fillBuffered()) continue;
+                assert(in.bufferedLen() == 0);
+            }
+            if (in.bufferedLen() == in.buffer.len) return false;
+            try in.rebase(in.bufferedLen() + 1);
+            const len = self.readSocket(in.buffer[in.end..], deadline) catch |err| switch (err) {
+                error.Timeout => return false,
+                error.Canceled, error.ReadFailed => |e| return e,
+            };
+            if (len == 0) return error.EndOfStream;
+            in.end += len;
+        }
+    }
+
+    /// Consumes the rest of a response that ended early if all of it is
+    /// buffered. Otherwise consumes nothing.
+    fn takeTail(self: *Connection, tail: std.http.Reader.State) enum { complete, partial, malformed } {
+        const in = self.reader();
+        var window: Reader = .fixed(in.buffered());
+        var http_reader: std.http.Reader = .{
+            .in = &window,
+            .interface = undefined,
+            .state = .received_head,
+            .max_head_len = read_buffer_len,
+            .side = .response,
+        };
+        const body = switch (tail) {
+            .body_remaining_content_length => |len| http_reader.bodyReader(&.{}, .none, len),
+            .body_remaining_chunk_len => http_reader.bodyReader(&.{}, .chunked, null),
+            .ready, .received_head, .body_none, .closing => unreachable,
+        };
+        http_reader.state = tail;
+        // ziglint-ignore: Z026
+        _ = body.discardRemaining() catch {};
+        if (http_reader.state != .ready) {
+            const err = http_reader.body_err orelse return .partial;
+            return if (err == error.HttpChunkInvalid) .malformed else .partial;
+        }
+        in.toss(window.seek);
+        self.tail = null;
+        return .complete;
     }
 
     fn destroy(self: *Connection, io: Io) void {
@@ -707,6 +812,7 @@ pub const Request = struct {
     response_transfer_encoding: std.http.TransferEncoding = .none,
     response_content_length: ?u64 = null,
     response_truncated: bool = false,
+    response_ended_early: bool = false,
     phase: Phase = .idle,
 
     const Phase = enum { idle, sent, received };
@@ -723,7 +829,12 @@ pub const Request = struct {
             conn.closing = conn.closing or switch (self.reader.state) {
                 .ready => self.phase == .sent,
                 .received_head => !bodyless,
-                else => true,
+                .body_remaining_content_length, .body_remaining_chunk_len => !self.response_ended_early,
+                .body_none, .closing => true,
+            };
+            conn.tail = switch (self.reader.state) {
+                .body_remaining_content_length, .body_remaining_chunk_len => self.reader.state,
+                .ready, .received_head, .body_none, .closing => null,
             };
             self.client.releaseConnection(conn);
         }
@@ -834,21 +945,12 @@ pub const Response = struct {
         return self.request.reader.body_err;
     }
 
-    /// Consumes any already-buffered body tail so a finished response can return
-    /// its connection to the pool without waiting on the network.
-    pub fn drainBuffered(self: *Response, body: *Reader) void {
-        switch (self.request.reader.state) {
-            .body_remaining_content_length, .body_remaining_chunk_len => {},
-            else => return,
-        }
-        const in = self.request.reader.in;
-        var window: Reader = .fixed(in.buffered());
-        self.request.reader.in = &window;
-        defer {
-            self.request.reader.in = in;
-            in.toss(window.seek);
-        }
-        _ = body.discardRemaining() catch {}; // ziglint-ignore: Z026
+    /// Marks the response as complete although its body has not ended, for a
+    /// body format with its own end marker. The connection returns to the pool
+    /// without waiting for the rest of the body. The next request discards the
+    /// rest, or opens a new connection if it does not arrive in time.
+    pub fn endEarly(self: *Response) void {
+        self.request.response_ended_early = true;
     }
 };
 
@@ -1080,6 +1182,41 @@ const TestTlsConn = struct {
 
     fn closeNotify(self: *TestTlsConn) !void {
         try self.srv.closeNotify(&self.writer.interface);
+    }
+};
+
+const TestPlainConn = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    r_buf: [4096]u8 = undefined,
+    w_buf: [4096]u8 = undefined,
+    reader: Io.net.Stream.Reader = undefined,
+    writer: Io.net.Stream.Writer = undefined,
+
+    fn accept(self: *TestPlainConn, listener: *Io.net.Server, io: Io) !void {
+        self.* = .{ .io = io, .stream = try listener.accept(io) };
+        self.reader = self.stream.reader(io, &self.r_buf);
+        self.writer = self.stream.writer(io, &self.w_buf);
+    }
+
+    fn deinit(self: *TestPlainConn) void {
+        self.stream.close(self.io);
+        self.* = undefined;
+    }
+
+    fn readUntil(self: *TestPlainConn, buf: []u8, needle: []const u8) ![]const u8 {
+        var got: usize = 0;
+        while (std.mem.find(u8, buf[0..got], needle) == null) {
+            const n = try self.reader.interface.readSliceShort(buf[got..][0..1]);
+            if (n == 0) break;
+            got += n;
+        }
+        return buf[0..got];
+    }
+
+    fn writeAll(self: *TestPlainConn, data: []const u8) !void {
+        try self.writer.interface.writeAll(data);
+        try self.writer.interface.flush();
     }
 };
 
@@ -1589,6 +1726,191 @@ fn getSockOptInt(fd: std.c.fd_t, level: i32, optname: u32) !c_int {
     return value;
 }
 
+const oversized_chunk: [read_buffer_len + 1]u8 = @splat('a');
+
+const TailCase = struct {
+    /// The parts that follow the first two bytes of the body, each in a new write.
+    tail: []const []const u8,
+    head: []const u8 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok",
+    reused: bool,
+};
+
+fn expectTailReuse(comptime protocol: Protocol, io: Io, case: TailCase) !void {
+    var listener = try listenLoopback(io);
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Peer = switch (protocol) {
+        .tls => TestTlsConn,
+        .plain => TestPlainConn,
+    };
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io, c: TailCase, ended: *Io.Event) !void {
+            var first: Peer = undefined;
+            try first.accept(l, io_arg);
+            defer first.deinit();
+            var buf: [512]u8 = undefined;
+            _ = try first.readUntil(&buf, "\r\n\r\n");
+            try first.writeAll(c.head);
+            try ended.wait(io_arg);
+            for (c.tail) |part| {
+                try first.writeAll(part);
+                try io_arg.sleep(.fromMilliseconds(1), .awake);
+            }
+            var second: Peer = undefined;
+            const peer = if (c.reused) &first else blk: {
+                try second.accept(l, io_arg);
+                break :blk &second;
+            };
+            defer if (!c.reused) second.deinit();
+            _ = try peer.readUntil(&buf, "\r\n\r\n");
+            try peer.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
+        }
+    };
+    var ended: Io.Event = .unset;
+    var task = try io.concurrent(Server.run, .{ &listener, io, case, &ended });
+    defer task.cancel(io) catch {};
+
+    var trust: tls.TrustStore = undefined;
+    try trust.initPem(tls.test_p521_root_pem);
+    defer trust.deinit(testing.allocator);
+    var client: Client = .{
+        .allocator = testing.allocator,
+        .io = io,
+        .custom_trust = &trust,
+        .max_tail_wait = if (case.reused) .fromSeconds(5) else .fromMilliseconds(100),
+    };
+    defer client.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const scheme = if (protocol == .tls) "https" else "http";
+    const url = try std.mem.print(&url_buf, "{s}://localhost:{d}/", .{ scheme, port });
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        try testing.expectEqualStrings("ok", try resp.reader(&transfer).take(2));
+        resp.endEarly();
+    }
+    ended.set(io);
+    const body = try fetchBody(&client, url, case.reused);
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("two", body);
+    try task.await(io);
+}
+
+test "http.Client discards the rest of a response that ended early before it reuses the connection" {
+    const cases = [_]TailCase{
+        .{ .tail = &.{"\r\n0\r\n\r\n"}, .reused = true },
+        .{ .tail = &.{ "\r", "\n0", "\r\n", "\r\n" }, .reused = true },
+        .{ .tail = &.{ "\r\n3\r\nab", "c\r\n0\r\nx: y\r\n", "\r\n" }, .reused = true },
+        .{ .tail = &.{ "a", "b" }, .head = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok", .reused = true },
+        .{
+            .head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nokabc",
+            .tail = &.{"d\r\n0\r\n\r\n"},
+            .reused = true,
+        },
+        .{
+            .head = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nokabc",
+            .tail = &.{"d"},
+            .reused = true,
+        },
+        .{ .tail = &.{}, .reused = false },
+        .{ .tail = &.{"\r\n0\r\n"}, .reused = false },
+        .{ .tail = &.{"\r\nzz\r\n"}, .reused = false },
+        .{ .tail = &.{"\r\n4001\r\n" ++ oversized_chunk ++ "\r\n0\r\n\r\n"}, .reused = false },
+        .{ .tail = &.{"\r\n0\r\n\r\nextra"}, .reused = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("tail: {d} parts, reused: {}\n", .{ case.tail.len, case.reused });
+        try expectTailReuse(.plain, testing.io, case);
+        try expectTailReuse(.tls, testing.io, case);
+    }
+}
+
+test "http.Client discards the rest of a response that arrived before the request without waiting" {
+    const io = testing.io;
+    var listener = try listenLoopback(io);
+    defer listener.deinit(io);
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io, ended: *Io.Event) !void {
+            var conn: TestPlainConn = undefined;
+            try conn.accept(l, io_arg);
+            defer conn.deinit();
+            var buf: [512]u8 = undefined;
+            _ = try conn.readUntil(&buf, "\r\n\r\n");
+            try conn.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok");
+            try ended.wait(io_arg);
+            try conn.writeAll("\r\n0\r\n\r\n");
+            _ = try conn.readUntil(&buf, "\r\n\r\n");
+            try conn.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
+        }
+    };
+    var ended: Io.Event = .unset;
+    var task = try io.concurrent(Server.run, .{ &listener, io, &ended });
+    defer task.cancel(io) catch {};
+    var client: Client = .{ .allocator = testing.allocator, .io = io, .max_tail_wait = .zero };
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        try testing.expectEqualStrings("ok", try resp.reader(&transfer).take(2));
+        resp.endEarly();
+    }
+    const pooled: *Connection = @alignCast(@fieldParentPtr("pool_node", client.pool.inner.free.last.?));
+    try testing.expectEqual(ProbeResult.unfinished_response, try probeConnection(pooled));
+    ended.set(io);
+    const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(5));
+    while (try probeConnection(pooled) != .alive) {
+        try testing.expect(Io.Clock.awake.now(io).compare(.lt, deadline));
+        try Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    const body = try fetchBody(&client, url, true);
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("two", body);
+    try task.await(io);
+}
+
+test "http.Client closes the connection of a response that is abandoned before its end" {
+    const io = testing.io;
+    var listener = try listenLoopback(io);
+    defer listener.deinit(io);
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io) !void {
+            var conn: TestPlainConn = undefined;
+            try conn.accept(l, io_arg);
+            defer conn.deinit();
+            var buf: [512]u8 = undefined;
+            _ = try conn.readUntil(&buf, "\r\n\r\n");
+            try conn.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok");
+            try testing.expectEqual(0, (try conn.readUntil(&buf, "\r\n\r\n")).len);
+        }
+    };
+    var task = try io.concurrent(Server.run, .{ &listener, io });
+    defer task.cancel(io) catch {};
+    var client: Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        try testing.expectEqualStrings("ok", try resp.reader(&transfer).take(2));
+    }
+    try testing.expectEqual(0, client.pool.inner.free_len);
+    try task.await(io);
+}
+
 test "http.Client sets TCP keepalive and outbound retransmit timeout on connections" {
     const io = testing.io;
     const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
@@ -1707,7 +2029,7 @@ test "http.Client evicts server-closed idle connection before reuse" {
     const pooled: *Connection = @alignCast(@fieldParentPtr("pool_node", client.pool.inner.free.last.?));
     const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(2));
     while (Io.Clock.awake.now(io).compare(.lt, deadline)) {
-        if (probeConnection(pooled) != .alive) break;
+        if (try probeConnection(pooled) != .alive) break;
         try Io.sleep(io, .fromMilliseconds(1), .awake);
     }
 
@@ -1790,14 +2112,14 @@ fn expectTlsCloseNotifyEviction(io: Io, delayed: bool) !void {
 
     const pooled: *Connection = @alignCast(@fieldParentPtr("pool_node", client.pool.inner.free.last.?));
     if (delayed) {
-        try testing.expectEqual(ProbeResult.alive, probeConnection(pooled));
+        try testing.expectEqual(ProbeResult.alive, try probeConnection(pooled));
         send_close.set(io);
     }
     try notified.wait(io);
     const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(2));
     var detected = false;
     while (Io.Clock.awake.now(io).compare(.lt, deadline)) {
-        if (probeConnection(pooled) != .alive) {
+        if (try probeConnection(pooled) != .alive) {
             detected = true;
             break;
         }

@@ -680,7 +680,7 @@ pub const Http = struct {
             if (data.len == 0) continue;
             if (abort.isSet()) return error.Aborted;
             if (try handler.applyFn(handler.ctx, data, out)) {
-                response.drainBuffered(reader);
+                response.endEarly();
                 break;
             }
         }
@@ -2966,6 +2966,64 @@ test "an abort ends a request during a stalled TLS handshake" {
     try testing.expectError(error.Aborted, streamPrompt(io, &recorder, url, &abort, &diagnostics));
     const elapsed_ms = @divTrunc(started.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms);
     try testing.expect(elapsed_ms < 1000);
+}
+
+test "a generation request reuses the connection when the end of the previous body arrives late" {
+    const io = testing.io;
+    const events =
+        \\data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const head = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{x}\r\n",
+        .{events.len},
+    ) ++ events;
+    const Server = struct {
+        fn run(io_arg: std.Io, listener: *std.Io.net.Server, finished: *std.Io.Event) !void {
+            const connection = try listener.accept(io_arg);
+            defer connection.close(io_arg);
+            var read_buffer: [4096]u8 = undefined;
+            var reader = connection.reader(io_arg, &read_buffer);
+            var request: std.ArrayList(u8) = .empty;
+            defer request.deinit(testing.allocator);
+            try readRequest(&reader.interface, &request);
+            try reply(io_arg, connection, head);
+            try finished.wait(io_arg);
+            try reply(io_arg, connection, "\r\n0\r\n\r\n");
+            try readRequest(&reader.interface, &request);
+            try reply(io_arg, connection, head ++ "\r\n0\r\n\r\n");
+        }
+    };
+    var server = try listen(io);
+    defer server.deinit(io);
+    var finished: std.Io.Event = .unset;
+    var task = try io.concurrent(Server.run, .{ io, &server, &finished });
+    defer task.cancel(io) catch {};
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+
+    var chat: Http = try .init(
+        testing.allocator,
+        io,
+        .{ .url = url, .token = null, .idle_timeout = .fromSeconds(2) },
+    );
+    defer chat.deinit();
+    chat.client.max_tail_wait = .fromSeconds(2);
+    const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
+    const request: provider.Request = .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model };
+    var abort: Latch = .{};
+    var diagnostics: Diagnostics = .{};
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    const client = chat.asProvider();
+    try testing.expectEqual(provider.Finish.stop, try client.stream(request, recorder.sink(), &abort, &diagnostics));
+    finished.set(io);
+    try testing.expectEqual(provider.Finish.stop, try client.stream(request, recorder.sink(), &abort, &diagnostics));
+    try task.await(io);
+    try testing.expectEqualStrings("hihi", recorder.text.items);
 }
 
 test "a generation request reuses the connection without resending after a lost reply" {

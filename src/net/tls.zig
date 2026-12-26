@@ -173,6 +173,8 @@ pub const TrustStore = struct {
 const IoBio = struct {
     input: *Reader = undefined,
     output: *Writer = undefined,
+    /// Reports that input is wanted instead of reading `input` when nothing is buffered.
+    buffered_only: bool = false,
     eof: bool = false,
     read_failed: bool = false,
     write_failed: bool = false,
@@ -193,6 +195,7 @@ const IoBio = struct {
     fn recv(ctx: ?*anyopaque, out: [*c]u8, len: usize) callconv(.c) c_int {
         const self: *IoBio = @ptrCast(@alignCast(ctx.?));
         if (self.input.buffered().len == 0) {
+            if (self.buffered_only) return c.MBEDTLS_ERR_SSL_WANT_READ;
             self.input.fillMore() catch |err| switch (err) {
                 error.EndOfStream => {
                     self.eof = true;
@@ -335,16 +338,28 @@ pub const Stream = struct {
         _ = w;
         if (limit == .nothing) return 0;
         const self: *Stream = @alignCast(@fieldParentPtr("reader", r));
-        return self.fillPlaintext();
+        assert(try self.fillPlaintext());
+        return 0;
     }
 
     fn readerReadVec(r: *Reader, data: [][]u8) Reader.Error!usize {
         _ = data;
         const self: *Stream = @alignCast(@fieldParentPtr("reader", r));
+        assert(try self.fillPlaintext());
+        return 0;
+    }
+
+    /// Decrypts input that the transport has already buffered into `reader`.
+    /// Returns false, without waiting, when more input is needed.
+    pub fn fillBuffered(self: *Stream) Reader.Error!bool {
+        assert(!self.bio.buffered_only);
+        self.bio.buffered_only = true;
+        defer self.bio.buffered_only = false;
         return self.fillPlaintext();
     }
 
-    fn fillPlaintext(self: *Stream) Reader.Error!usize {
+    /// Returns false only when `bio` holds too little buffered input to decrypt.
+    fn fillPlaintext(self: *Stream) Reader.Error!bool {
         if (self.eof_reached) return error.EndOfStream;
         const r = &self.reader;
         if (r.buffer.len - r.end == 0) {
@@ -363,8 +378,9 @@ pub const Stream = struct {
             const rc = c.mbedtls_ssl_read(&self.ssl, dest.ptr, dest.len);
             if (rc > 0) {
                 r.end += @intCast(rc);
-                return 0;
+                return true;
             }
+            if (rc == c.MBEDTLS_ERR_SSL_WANT_READ and self.bio.buffered_only) return false;
             if (rc == c.MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
             if (rc == c.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
                 self.eof_reached = true;
