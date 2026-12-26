@@ -327,18 +327,23 @@ fn setSockOptInt(fd: std.c.fd_t, level: i32, optname: u32, value: c_int) void {
     _ = std.c.setsockopt(fd, level, optname, &value, @sizeOf(c_int));
 }
 
+fn setTcpOptInt(fd: std.c.fd_t, optname: u32, value: c_int) void {
+    setSockOptInt(fd, std.c.IPPROTO.TCP, optname, value);
+}
+
 pub fn connectHost(
     io: Io,
     resolve: *const Resolve,
     host_name: HostName,
     port: u16,
 ) HostName.ConnectError!Io.net.Stream {
-    if (Io.net.IpAddress.parse(host_name.bytes, port)) |ip| {
-        return ip.connect(io, .{ .mode = .stream });
-    } else |_| {}
-
     var addrs: [max_resolved]Io.net.IpAddress = undefined;
-    const resolved = try resolve(io, host_name, port, &addrs);
+    const resolved = if (Io.net.IpAddress.parse(host_name.bytes, port)) |ip| blk: {
+        addrs[0] = ip;
+        break :blk addrs[0..1];
+    } else |_| blk: {
+        break :blk try resolve(io, host_name, port, &addrs);
+    };
     var last_err: Io.net.IpAddress.ConnectError = error.NetworkUnreachable;
     for (resolved) |*addr| {
         return addr.connect(io, .{ .mode = .stream }) catch |err| switch (err) {
@@ -476,24 +481,21 @@ fn awaitLookup(
     return out[0..count];
 }
 
-/// Enables TCP keepalives and caps outbound retransmit stalls on `fd`.
+/// Enables TCP keepalives, sends small writes without delay, and caps
+/// outbound retransmit stalls on `fd`.
 fn configureTcpSocket(fd: Io.net.Socket.Handle) void {
     setSockOptInt(fd, std.c.SOL.SOCKET, std.c.SO.KEEPALIVE, 1);
+    setTcpOptInt(fd, std.c.TCP.NODELAY, 1);
     if (builtin.os.tag.isDarwin()) {
-        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPALIVE, keepalive_idle_s);
-        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPINTVL, keepalive_interval_s);
-        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPCNT, keepalive_count);
-        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.RXT_CONNDROPTIME, retransmit_timeout_s);
+        setTcpOptInt(fd, std.c.TCP.KEEPALIVE, keepalive_idle_s);
+        setTcpOptInt(fd, std.c.TCP.KEEPINTVL, keepalive_interval_s);
+        setTcpOptInt(fd, std.c.TCP.KEEPCNT, keepalive_count);
+        setTcpOptInt(fd, std.c.TCP.RXT_CONNDROPTIME, retransmit_timeout_s);
     } else if (builtin.os.tag == .linux) {
-        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPIDLE, keepalive_idle_s);
-        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPINTVL, keepalive_interval_s);
-        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPCNT, keepalive_count);
-        setSockOptInt(
-            fd,
-            std.c.IPPROTO.TCP,
-            std.c.TCP.USER_TIMEOUT,
-            retransmit_timeout_s * std.time.ms_per_s,
-        );
+        setTcpOptInt(fd, std.c.TCP.KEEPIDLE, keepalive_idle_s);
+        setTcpOptInt(fd, std.c.TCP.KEEPINTVL, keepalive_interval_s);
+        setTcpOptInt(fd, std.c.TCP.KEEPCNT, keepalive_count);
+        setTcpOptInt(fd, std.c.TCP.USER_TIMEOUT, retransmit_timeout_s * std.time.ms_per_s);
     }
 }
 
@@ -1911,7 +1913,7 @@ test "http.Client closes the connection of a response that is abandoned before i
     try task.await(io);
 }
 
-test "http.Client sets TCP keepalive and outbound retransmit timeout on connections" {
+test "http.Client sets TCP keepalive, no delay, and outbound retransmit timeout on connections" {
     const io = testing.io;
     const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
@@ -1945,6 +1947,7 @@ test "http.Client sets TCP keepalive and outbound retransmit timeout on connecti
 
     const fd = req.connection.?.stream_reader.stream.socket.handle;
     try testing.expect((try getSockOptInt(fd, std.c.SOL.SOCKET, std.c.SO.KEEPALIVE)) != 0);
+    try testing.expect((try getSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.NODELAY)) != 0);
     if (builtin.os.tag.isDarwin()) {
         try testing.expectEqual(@as(c_int, 15), try getSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPALIVE));
         try testing.expectEqual(@as(c_int, 5), try getSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPINTVL));
