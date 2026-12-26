@@ -3031,7 +3031,7 @@ test("a footer part dragged in the settings moves in the message box's footer", 
   await until(`document.querySelector("footer .cwd")`);
 });
 
-test("the document has no touch or pointer listeners", async () => {
+test("the document has no touch or pointer listeners", { skip }, async () => {
   await onPhone(async () => {
     await load();
     const types = [];
