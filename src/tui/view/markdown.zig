@@ -8,13 +8,13 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const CountingAllocator = @import("../../base/CountingAllocator.zig");
+const markdown = @import("../../markdown/markdown.zig");
+const Block = markdown.Block;
+const Inline = markdown.Inline;
+const source = @import("../../markdown/source.zig");
 const helpers = @import("../../testing.zig");
 const tui_icons = @import("../icons.zig");
 const mermaid_canvas = @import("../mermaid/canvas.zig");
-const markdown = @import("../text/markdown.zig");
-const Block = markdown.Block;
-const Inline = markdown.Inline;
-const source = @import("../text/source.zig");
 const syntax = @import("../text/syntax.zig");
 const view_diagram = @import("diagram.zig");
 const Memo = @import("Memo.zig");
@@ -1729,7 +1729,7 @@ test "a streamed reply parses to the same blocks as all of it" {
     const examples = try std.json.parseFromSliceLeaky(
         []const Example,
         arena,
-        @embedFile("../testdata/commonmark/spec.json"),
+        @embedFile("../../markdown/testdata/spec.json"),
         .{ .ignore_unknown_fields = true },
     );
     const texts = try arena.alloc([]const u8, examples.len + 1);

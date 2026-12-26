@@ -7,9 +7,9 @@ const Allocator = std.mem.Allocator;
 
 const vaxis = @import("vaxis");
 
+const markdown = @import("../markdown/markdown.zig");
 const ui_content = @import("../protocol/content.zig");
 const jig_testing = @import("../testing.zig");
-const markdown = @import("text/markdown.zig");
 const selections = @import("view/selection.zig");
 
 /// An image with its bytes in base64. The caller owns both strings.

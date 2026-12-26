@@ -7,6 +7,7 @@ const testing = std.testing;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
+const source_map = @import("../../markdown/source.zig");
 const content = @import("../../protocol/content.zig");
 const Block = content.Block;
 const ui_status = @import("../../protocol/status.zig");
@@ -16,7 +17,6 @@ const tui_icons = @import("../icons.zig");
 const mermaid_canvas = @import("../mermaid/canvas.zig");
 const AnimMark = @import("../options.zig").AnimMark;
 const Look = @import("../options.zig").Look;
-const source_map = @import("../text/source.zig");
 const syntax = @import("../text/syntax.zig");
 const transcripts = @import("../transcript.zig");
 const body_view = @import("body.zig");

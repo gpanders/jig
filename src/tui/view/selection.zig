@@ -9,8 +9,8 @@ const builtin = @import("builtin");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
+const source_map = @import("../../markdown/source.zig");
 const content = @import("../../protocol/content.zig");
-const source_map = @import("../text/source.zig");
 const view_markdown = @import("markdown.zig");
 const Fixture = @import("testing.zig").Fixture;
 const view_text = @import("text.zig");
@@ -877,7 +877,7 @@ test "a selection of all of rendered markdown copies all of its source" {
     const examples = try std.json.parseFromSliceLeaky(
         []const Example,
         arena,
-        @embedFile("../testdata/commonmark/spec.json"),
+        @embedFile("../../markdown/testdata/spec.json"),
         .{ .ignore_unknown_fields = true },
     );
     var iter_arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -12,9 +12,9 @@ const ts = @import("treesitter_c");
 
 const Locked = @import("../../base/locked.zig").Locked;
 const tripwire = @import("../../base/tripwire.zig");
+const markdown = @import("../../markdown/markdown.zig");
+const md_source = @import("../../markdown/source.zig");
 const helpers = @import("../../testing.zig");
-const markdown = @import("markdown.zig");
-const md_source = @import("source.zig");
 
 const below_prefix = "share/jig/grammars";
 const lib_filename = if (builtin.os.tag.isDarwin()) "parser.dylib" else "parser.so";

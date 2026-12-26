@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const vaxis = @import("vaxis");
 
 const extension = @import("../src/lua/extension.zig");
+const markdown = @import("../src/markdown/markdown.zig");
 const prompt = @import("../src/prompt/prompt.zig");
 const protocol = @import("../src/protocol/protocol.zig");
 const wire = @import("../src/protocol/wire.zig");
@@ -18,7 +19,6 @@ const Journal = @import("../src/session/Journal.zig");
 const registry = @import("../src/tools/registry.zig");
 const tools = @import("../src/tools/tools.zig");
 const ui_icons = @import("../src/tui/icons.zig");
-const markdown = @import("../src/tui/text/markdown.zig");
 const Info = @import("../src/tui/view/Info.zig");
 const themes = @import("../src/tui/view/theme.zig");
 const harness = @import("harness.zig");

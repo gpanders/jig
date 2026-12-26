@@ -5,8 +5,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const trace = @import("../../base/trace.zig");
-const helpers = @import("../../testing.zig");
+const trace = @import("../base/trace.zig");
+const helpers = @import("../testing.zig");
 const source = @import("source.zig");
 const Builder = source.Builder;
 const Node = source.Node;
@@ -1812,7 +1812,7 @@ test "the parse matches every example of the CommonMark spec that needs only wha
     const examples = try std.json.parseFromSliceLeaky(
         []const Example,
         arena,
-        @embedFile("../testdata/commonmark/spec.json"),
+        @embedFile("testdata/spec.json"),
         .{ .ignore_unknown_fields = true },
     );
 
@@ -1920,7 +1920,7 @@ test "shown text maps to the source it shows in every example" {
     const examples = try std.json.parseFromSliceLeaky(
         []const Example,
         arena,
-        @embedFile("../testdata/commonmark/spec.json"),
+        @embedFile("testdata/spec.json"),
         .{ .ignore_unknown_fields = true },
     );
     for (examples) |example| {
