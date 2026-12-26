@@ -1668,7 +1668,7 @@ pub const View = struct {
         var above_tool: ?bool = null;
         for (self.item_layouts.items, transcript.items.items, 0..) |*layout, *item, index| {
             if (isUserPrompt(item)) try self.prompt_marks.append(self.row_cache.gpa, .{
-                .item = @intCast(index),
+                .position = .{ .item = @intCast(index) },
                 .cell = .{ .char = .{ .grapheme = prompt_mark, .width = 1 }, .style = self.theme.user_mark },
             });
             const place = self.builder.placeOf(index);

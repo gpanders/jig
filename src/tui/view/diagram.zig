@@ -66,32 +66,40 @@ pub const Diagram = struct {
             ctx.cell_size.height > 0 and
             self.resources.cache != null;
 
-        var placed_glass = false;
+        var glass_child: ?vxfw.SubSurface = null;
         if (use_glass) {
             if (self.resources.cache) |cache| {
                 const colors: canvas.Colors = .fromTheme(self.theme, self.resources.palette);
                 if (try cache.resolve(self.source, &drawn, colors, ctx.cell_size)) |placed| {
-                    try surface.addImage(ctx.arena, .{
-                        .img_id = placed.id,
-                        .row = 0,
-                        .col = 0,
-                        .rows = placed.rows,
-                        .cols = placed.cols,
-                        .source = .{ .width = placed.px_w, .height = placed.px_h },
-                        .whole = true,
-                        .sizing = .cells,
+                    const img = try ctx.arena.create(vxfw.Image);
+                    img.* = .{
+                        .image = .{
+                            .id = placed.id,
+                            .width = placed.px_w,
+                            .height = placed.px_h,
+                        },
+                        .max_size = .{ .width = placed.cols, .height = placed.rows },
+                        .scale = 1,
                         .z_index = -1,
-                    });
-                    placed_glass = true;
+                    };
+                    const img_ctx = ctx.withConstraints(
+                        .{ .width = 0, .height = 0 },
+                        .{ .width = surf_w, .height = surf_h },
+                    );
+                    glass_child = .{
+                        .origin = .{ .row = 0, .col = 0 },
+                        .surface = try img.draw(img_ctx),
+                    };
                 }
             }
         }
 
+        const placed_glass = glass_child != null;
         if (!placed_glass) {
             try line_art.draw(ctx.arena, &surface, &drawn, self.theme);
         }
 
-        surface.children = try buildTextChildren(ctx, &drawn, self.theme, surf_w, surf_h);
+        surface.children = try buildChildren(ctx, &drawn, self.theme, surf_w, surf_h, glass_child);
         return surface;
     }
 };
@@ -137,12 +145,13 @@ fn toneStyle(theme: *const Theme, tone: mermaid.drawing.Tone) vaxis.Style {
     };
 }
 
-fn buildTextChildren(
+fn buildChildren(
     ctx: vxfw.DrawContext,
     drawn: *const Drawing,
     theme: *const Theme,
     surf_w: u16,
     surf_h: u16,
+    glass_child: ?vxfw.SubSurface,
 ) Allocator.Error![]vxfw.SubSurface {
     var specs: std.ArrayList(Text) = try .initCapacity(ctx.arena, drawn.texts.len);
     for (drawn.texts) |text| {
@@ -155,7 +164,9 @@ fn buildTextChildren(
     }
     std.mem.sort(Text, specs.items, {}, textBefore);
 
-    var children = try ctx.arena.alloc(vxfw.SubSurface, specs.items.len);
+    const offset: usize = if (glass_child != null) 1 else 0;
+    var children = try ctx.arena.alloc(vxfw.SubSurface, specs.items.len + offset);
+    if (glass_child) |img_child| children[0] = img_child;
     for (specs.items, 0..) |spec, i| {
         const text_box = try ctx.arena.create(LinesBox);
         text_box.* = .{
@@ -171,7 +182,7 @@ fn buildTextChildren(
             .{ .width = spec.rect.width, .height = spec.rect.height },
         );
         const child_surf = try region_widget.draw(child_ctx);
-        children[i] = .{
+        children[i + offset] = .{
             .origin = .{ .row = spec.rect.row, .col = spec.rect.col },
             .surface = child_surf,
         };
@@ -256,8 +267,9 @@ test "Diagram renders Kitty z_index=-1 Glass Layer and isolates per-node selecti
         .now = .{ .nanoseconds = 0 },
     });
 
-    try testing.expectEqual(@as(usize, 1), surf.images.items.len);
-    try testing.expectEqual(@as(i32, -1), surf.images.items[0].z_index);
+    try testing.expect(surf.children.len >= 1);
+    try testing.expectEqual(@as(usize, 1), surf.children[0].surface.images.items.len);
+    try testing.expectEqual(@as(i32, -1), surf.children[0].surface.images.items[0].z_index);
 
     const frame: selections.Frame = try .init(arena.allocator(), &.{.{ .surface = surf }});
     try testing.expectEqual(@as(usize, 2), frame.regions.len);
@@ -296,6 +308,9 @@ test "Diagram falls back to Unicode box drawing when image_placeholders is activ
     });
 
     try testing.expectEqual(@as(usize, 0), surf.images.items.len);
+    for (surf.children) |child| {
+        try testing.expectEqual(@as(usize, 0), child.surface.images.items.len);
+    }
     try testing.expectEqualStrings("╭", surf.readCell(1, 0).char.grapheme);
 }
 
