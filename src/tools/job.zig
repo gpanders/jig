@@ -548,10 +548,20 @@ pub const Jobs = struct {
 
         pub fn registerWait(self: Cooperation) *const Latch {
             const jobs = self.job.jobs;
-            const guard = jobs.mutex.lock(jobs.io);
-            defer guard.unlock(jobs.io);
-            self.job.cooperating = true;
-            return &jobs.preparation;
+            while (true) {
+                {
+                    const guard = jobs.mutex.lock(jobs.io);
+                    defer guard.unlock(jobs.io);
+                    if (!jobs.preparation.isSet() or self.job.next_state.len == 0 or self.job.stopping or
+                        self.job.cooperating)
+                    {
+                        self.job.cooperating = true;
+                        return &jobs.preparation;
+                    }
+                    self.job.park();
+                }
+                self.job.resume_work.waitUncancelable(jobs.io);
+            }
         }
     };
 
@@ -580,14 +590,16 @@ pub const Jobs = struct {
             self.job.steps_ended = true;
         }
 
-        pub fn discardCheckpoint(self: Handle) void {
+        /// Drops the job's saved state after a failed step. A pending restart
+        /// fails when `resumable`, since it cannot save the job.
+        pub fn discardCheckpoint(self: Handle, resumable: bool) void {
             const jobs = self.job.jobs;
             const old = blk: {
                 const guard = jobs.mutex.lock(jobs.io);
                 defer guard.unlock(jobs.io);
                 const previous = self.job.next_state;
                 self.job.next_state = "";
-                if (jobs.preparation.isSet()) jobs.preparation_failed = true;
+                if (resumable and jobs.preparation.isSet()) jobs.preparation_failed = true;
                 self.job.steps_ended = true;
                 break :blk previous;
             };
@@ -609,10 +621,7 @@ pub const Jobs = struct {
                 self.job.next_state = copy;
                 const park = self.job.cooperating and jobs.preparation.isSet() and !self.job.stopping;
                 self.job.cooperating = false;
-                if (park) {
-                    self.job.resume_work.reset();
-                    self.job.parked = true;
-                }
+                if (park) self.job.park();
                 break :blk .{ prev, park };
             };
             if (old.len > 0) jobs.gpa.free(old);
@@ -1752,6 +1761,10 @@ pub const Jobs = struct {
         var count: usize = 0;
         for (self.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
+            if (job.cooperating) {
+                count += 1;
+                continue;
+            }
             if (job.next_state.len > 0) continue;
             if (job.status == null) if (job.restart_point) |rp| if (rp.inSafeWait()) continue;
             count += 1;
@@ -1833,7 +1846,7 @@ const CallState = struct {
         self.ctx.call.restart = &self.restart_point;
         self.ctx.call.background = true;
         self.ctx.call.job = handle;
-        self.ctx.call.cooperation = handle.cooperation();
+        self.ctx.call.cooperation = if (self.ctx.env.resumable) handle.cooperation() else null;
         self.ctx.call.output = .{ .ctx = handle.job, .send = Job.sendOutput };
         self.ctx.call.progress = .{ .ctx = handle.job, .set = Job.sendProgress };
         self.ctx.call.nested = .{
@@ -2097,7 +2110,7 @@ const DetachState = struct {
         const res = self.result orelse return .{ .status = .failed, .text = "out of memory" };
         if (res.next) |state| {
             self.call.ctx.call.job = handle;
-            self.call.ctx.call.cooperation = handle.cooperation();
+            self.call.ctx.call.cooperation = if (self.call.ctx.env.resumable) handle.cooperation() else null;
             self.call.ctx.call.background = true;
             const arena = self.call.arena.allocator();
             const final = self.call.tool.resumeFrom(self.call.ctx, arena, self.call.args_json, state);
@@ -2595,6 +2608,11 @@ const Job = struct {
         const active = self.acquireNested() orelse return;
         defer self.jobs.finishSending();
         active.cb.on_result(active.ctx, self.agent_id, result);
+    }
+
+    fn park(self: *Job) void {
+        self.resume_work.reset();
+        self.parked = true;
     }
 
     fn runTask(self: *Job) void {
@@ -4622,6 +4640,7 @@ test "a rejected checkpoint excludes the previous state while job delivery waits
         io: Io,
         allocator: *testing.FailingAllocator,
         scenario: enum { malformed, oversized, oom, mixed },
+        entered: Io.Event = .unset,
         sent: Io.Event = .unset,
         release: Io.Event = .unset,
         advanced: bool = false,
@@ -4636,7 +4655,13 @@ test "a rejected checkpoint excludes the previous state while job delivery waits
                 probe.advanced = true;
                 return tools.plainResult(arena, "unreachable", false);
             }
-            _ = ctx.call.cooperation.?.registerWait();
+            const pending = ctx.call.cooperation.?.registerWait();
+            var wake: Io.Event = .unset;
+            var listener: Latch.Listener = .{ .event = &wake };
+            pending.listen(probe.io, &listener);
+            defer pending.unlisten(probe.io, &listener);
+            probe.entered.set(probe.io);
+            wake.waitUncancelable(probe.io);
             switch (probe.scenario) {
                 .malformed => return .{ .text = "", .next = "{" },
                 .oversized => {
@@ -4678,8 +4703,10 @@ test "a rejected checkpoint excludes the previous state while job delivery waits
             .@"continue" = Probe.step,
             .ctx = &probe,
         };
-        jobs.prepare();
+        defer jobs.prepare();
         _ = try jobs.startCall(ctx, &tool, "{}");
+        try probe.entered.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        jobs.prepare();
         try probe.sent.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
         var storage: std.heap.ArenaAllocator = .init(testing.allocator);
         defer storage.deinit();

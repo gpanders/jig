@@ -2214,7 +2214,7 @@ fn drop(self: *Loop, serial: u32) void {
             self.restarting_marks.clearRetainingCapacity();
             self.restarting_requester = null;
             self.core.restart.?.cancel(self.core.restart.?.ctx);
-            self.wakeHeld();
+            self.clearRestartState(true);
         } else if (self.restarting_marks.items.len == 0) {
             self.restarting_requester = null;
             self.restart();
@@ -4130,7 +4130,8 @@ fn atSafePoint(self: *const Loop) bool {
 
 fn atRestartSafePoint(self: *const Loop, all_jobs: bool) bool {
     if (!all_jobs and self.unsavedWorkRuns()) return false;
-    return self.atSafePointWith(all_jobs) and self.warm_workers.idle();
+    return self.atSafePointWith(all_jobs) and self.warm_workers.idle() and
+        (all_jobs or !self.core.jobs.preparationFailed());
 }
 
 /// Whether an agent works that a restart cannot resume, since it has no
@@ -4198,6 +4199,10 @@ fn handleRestartExec(self: *Loop, reply: Reply, force: bool) void {
     if (self.core.restart == null) return self.fail(reply, .restart_failed);
     self.disarmCacheWarm();
     self.disarmIdleCompress();
+    if (!force and !self.restart_forced) {
+        self.core.jobs.setWatchSafeWait(true);
+        self.core.jobs.prepare();
+    }
     if (self.atRestartSafePoint(force or self.restart_forced)) {
         self.beginRestart(reply);
         return;
@@ -4213,7 +4218,6 @@ fn handleRestartExec(self: *Loop, reply: Reply, force: bool) void {
         while (all.next()) |agent| {
             if (agent.lifetime == .session) self.advanceAgent(agent, .pause_for_restart);
         }
-        self.core.jobs.setWatchSafeWait(true);
         self.maybeSignalRestartYield();
     }
 
@@ -4441,6 +4445,11 @@ fn maybeSignalRestartYield(self: *Loop) void {
 
 fn tryPendingRestart(self: *Loop) void {
     if (!self.restart_pending or self.isRestarting() or self.tree.stopping) return;
+    if (!self.restart_forced and self.core.jobs.preparationFailed()) {
+        self.clearRestartState(true);
+        self.broadcastUis(.{ .restart_pending = .none }, null);
+        return self.sendNotice(.err, "cannot restart: a job failed to save its next step");
+    }
     if (!self.atSafePoint()) {
         self.maybeSignalRestartYield();
         var reason_buf: [128]u8 = undefined;
@@ -4634,6 +4643,7 @@ fn clearRestartState(self: *Loop, resume_paused: bool) void {
     self.restart_reason_len = 0;
     self.core.jobs.setWatchSafeWait(false);
     self.core.jobs.setRestartYield(false);
+    self.core.jobs.cancelPreparation();
     {
         const status_guard = self.core.status_lock.lock(self.core.io);
         defer status_guard.unlock(self.core.io);

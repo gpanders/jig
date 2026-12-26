@@ -21494,6 +21494,89 @@ test "a restart waits for an ephemeral agent to end its work" {
     }
 }
 
+test "a restart waits for an ephemeral agent's job to finish or fail instead of parking it" {
+    const Waiter = struct {
+        const Self = @This();
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+        reject: bool,
+        entered: std.Io.Event = .unset,
+        wake: std.Io.Event = .unset,
+
+        fn step(
+            target: *const tools.Tool,
+            ctx: tools.Context,
+            arena: std.mem.Allocator,
+            _: []const u8,
+            saved: ?[]const u8,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(target.ctx.?));
+            const io = ctx.env.io;
+            if (saved == null) return tools.continueWith(arena, .{ .phase = "wait" });
+            var listener: Latch.Listener = .{ .event = &self.wake };
+            const pending = if (ctx.call.cooperation) |cooperation| cooperation.registerWait() else null;
+            if (pending) |latch| latch.listen(io, &listener);
+            defer if (pending) |latch| latch.unlisten(io, &listener);
+            self.entered.set(io);
+            self.wake.waitTimeout(io, timeout) catch return tools.fail(arena, "no wake", .{});
+            if (pending) |latch| if (latch.isSet()) return tools.continueWith(arena, .{ .phase = "parked" });
+            if (self.reject) return .{ .text = "", .next = "invalid" };
+            return tools.plainResult(arena, "finished", false);
+        }
+    };
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        for ([_]bool{ false, true }) |reject| {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var waiter: Waiter = .{ .reject = reject };
+            var builder: Registry.Builder = try .init(arena);
+            try builder.register(.{
+                .name = "waiter",
+                .description = "Waits for an event.",
+                .parameters_json = "{}",
+                .ctx = &waiter,
+                .step = Waiter.step,
+            });
+            const registry = builder.registry();
+            var exec: std.Io.Event = .unset;
+            var restart: FailingRestart = .{ .io = io, .release = &exec };
+            var options = testOptions(&.{});
+            options.registry = &registry;
+            options.restart = restart.hook();
+            const script = "return assert(jig.tools.waiter({background=true})).job";
+            const args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{
+                .{ .calls = &.{toolCall("a", "lua", args)}, .finish = .tool_calls },
+                .{ .text = &.{"waiting"} },
+                .{ .text = &.{"done"} },
+            }, options);
+            defer harness.deinit();
+            defer exec.set(io);
+            defer waiter.wake.set(io);
+            const spawned = harness.core.spawnFrom(arena, harness.core.id, .{
+                .title = "a",
+                .prompt = "go",
+                .ephemeral = true,
+            }).ok;
+            harness.core.releaseAgent(spawned.number);
+            try waiter.entered.waitTimeout(io, Waiter.timeout);
+            try harness.script.waitForCount(2);
+            try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+            try testing.expect(!restart.called.isSet());
+            waiter.wake.set(io);
+            try restart.called.waitTimeout(io, Waiter.timeout);
+            try testing.expectEqual(3, harness.script.count());
+            const last = harness.script.answered(2) orelse return error.MissingRun;
+            const expected = if (reject) "invalid continue state" else "finished";
+            try testing.expect(jobEventEndsWith(last.messages[last.messages.len - 1], expected));
+        }
+    }
+}
+
 test "a hidden agent is still hidden when the session resumes" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
@@ -33976,5 +34059,147 @@ test "set_transcription_model switches the model for each UI and the choice surv
         try testing.expectEqualDeep(step.saved, loaded.transcription_model);
         if (chosen) |name| testing.allocator.free(name);
         chosen = if (loaded.transcription_model) |name| try testing.allocator.dupe(u8, name) else null;
+    }
+}
+
+test "restart prepares a script job before replacement and keeps the loop responsive" {
+    const Probe = struct {
+        const Self = @This();
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+        scenario: enum { cancel, replace, reject, late, quit },
+        arrived: std.Io.Event = .unset,
+        admit: std.Io.Event = .unset,
+        entered: std.Io.Event = .unset,
+        woke: std.Io.Event = .unset,
+        accept: std.Io.Event = .unset,
+        resumed: std.Io.Event = .unset,
+        count: usize = 0,
+
+        fn step(
+            target: *const tools.Tool,
+            ctx: tools.Context,
+            arena: std.mem.Allocator,
+            _: []const u8,
+            saved: ?[]const u8,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(target.ctx.?));
+            const io = ctx.env.io;
+            const state = saved orelse return tools.continueWith(arena, false);
+            if (std.mem.eql(u8, state, "false")) {
+                self.arrived.set(io);
+                self.admit.waitTimeout(io, timeout) catch return tools.fail(arena, "admission timeout", .{});
+                const pending = ctx.call.cooperation.?.registerWait();
+                var wake: std.Io.Event = .unset;
+                var restart: Latch.Listener = .{ .event = &wake };
+                var abort: Latch.Listener = .{ .event = &wake };
+                pending.listen(io, &restart);
+                defer pending.unlisten(io, &restart);
+                ctx.call.abort.listen(io, &abort);
+                defer ctx.call.abort.unlisten(io, &abort);
+                self.entered.set(io);
+                if (self.scenario != .late) {
+                    wake.waitTimeout(io, timeout) catch return tools.fail(arena, "no wake", .{});
+                }
+                if (ctx.call.abort.isSet()) return tools.fail(arena, "interrupted", .{});
+                self.woke.set(io);
+                self.accept.waitTimeout(io, timeout) catch return tools.fail(arena, "no acceptance", .{});
+                if (self.scenario == .reject) return .{ .text = "", .next = "invalid" };
+                return tools.continueWith(arena, .{ .ready = true });
+            }
+            self.count += 1;
+            self.resumed.set(io);
+            return tools.plainResult(arena, "done", false);
+        }
+    };
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        for (std.meta.tags(@FieldType(Probe, "scenario"))) |scenario| {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var probe: Probe = .{ .scenario = scenario };
+            var builder: Registry.Builder = try .init(arena);
+            try builder.register(.{
+                .name = "cooperative",
+                .description = "Waits for restart.",
+                .parameters_json = "{}",
+                .ctx = &probe,
+                .step = Probe.step,
+            });
+            const registry = builder.registry();
+            var release: std.Io.Event = .unset;
+            var restart: FailingRestart = .{ .io = io, .release = &release };
+            var options = testOptions(&.{});
+            options.registry = &registry;
+            options.restart = restart.hook();
+            const script = "return assert(jig.tools.cooperative({background=true})).job";
+            const args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{
+                .{ .calls = &.{toolCall("script", "lua", args)}, .finish = .tool_calls, .prompt = "go" },
+                .{ .text = &.{"waiting"}, .prompt = "go" },
+                .{ .text = &.{"done"}, .prompt = "go" },
+            }, options);
+            defer harness.deinit();
+            defer release.set(io);
+            defer probe.accept.set(io);
+            defer probe.admit.set(io);
+            try harness.run("go");
+            try probe.arrived.waitTimeout(io, Probe.timeout);
+            const jobs = harness.core.jobs;
+            try testing.expectEqual(1, jobs.runningFor(harness.core.id));
+            if (scenario != .late) {
+                probe.admit.set(io);
+                try probe.entered.waitTimeout(io, Probe.timeout);
+            }
+            if (scenario == .quit) {
+                try testing.expect(!jobs.preparation.isSet());
+                continue;
+            }
+            try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+            try testing.expect(jobs.preparation.isSet());
+            if (scenario == .late) {
+                try restart.called.waitTimeout(io, Probe.timeout);
+                probe.admit.set(io);
+                probe.accept.set(io);
+            } else {
+                try probe.woke.waitTimeout(io, Probe.timeout);
+                try testing.expectEqual(.ok, try harness.roundTrip(.{ .status = .{} }));
+                try testing.expect(!restart.called.isSet());
+                if (scenario == .cancel) {
+                    try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .mode = .cancel } }));
+                    try testing.expect(!jobs.preparation.isSet());
+                }
+                probe.accept.set(io);
+            }
+            if (scenario == .reject) {
+                try harness.log.waitFor(.notice, 1);
+                try testing.expect(!restart.called.isSet());
+                try testing.expect(!jobs.preparation.isSet());
+                try testing.expectEqual(0, (try jobs.continuing(arena, harness.core.id)).len);
+                continue;
+            }
+            if (scenario != .cancel) {
+                try restart.called.waitTimeout(io, Probe.timeout);
+                try testing.expect(jobs.preparation.isSet());
+                try testing.expect(!probe.resumed.isSet());
+                const records = try jobs.continuing(arena, harness.core.id);
+                try testing.expectEqual(1, records.len);
+                try testing.expectEqualStrings(
+                    if (scenario == .late) "false" else "{\"ready\":true}",
+                    records[0].state,
+                );
+                release.set(io);
+            }
+            try probe.resumed.waitTimeout(io, Probe.timeout);
+            var abort: Latch = .{};
+            const done = (try jobs.wait(arena, harness.core.id, 1, 5000, &abort, null)).?;
+            try testing.expectEqual(Jobs.Status.completed, done.report.status.?);
+            if (scenario == .cancel) try harness.log.waitFor(.job_ended, 1);
+            try testing.expectEqual(1, probe.count);
+            try testing.expect(!jobs.preparation.isSet());
+        }
     }
 }

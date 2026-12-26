@@ -1900,6 +1900,7 @@ fn toolEnv(self: *Session, run: tools.Context.Metadata) tools.Env {
         .spill = core.spill,
         .lua = core.currentLua(),
         .depth = self.depth,
+        .resumable = self.lifetime == .session,
         .metadata = run,
     };
 }

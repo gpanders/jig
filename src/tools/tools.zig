@@ -69,6 +69,9 @@ pub const Env = struct {
     lua: lua.Limits = .{},
     /// The depth of the calling agent in the agent tree. The root agent is at 0.
     depth: u32 = 0,
+    /// Whether a restart can resume the calling agent's jobs. False for an agent
+    /// without a journal on disk.
+    resumable: bool = true,
     /// Signals the processes that tools start.
     signals: Signals = .os,
 
@@ -177,7 +180,7 @@ pub const Env = struct {
         inline for (comptime std.meta.tags(std.meta.FieldEnum(Env))) |tag| {
             const name = @tagName(tag);
             @field(out, name) = switch (tag) {
-                .io, .gpa, .environ, .depth, .lua, .signals => @field(self, name),
+                .io, .gpa, .environ, .depth, .resumable, .lua, .signals => @field(self, name),
                 .sandbox => if (self.sandbox) |sb| blk: {
                     const cloned = try arena.create(sandbox.Sandbox);
                     cloned.* = try sb.dupe(arena);
@@ -933,7 +936,7 @@ pub const Tool = struct {
         while (pending.next) |state| {
             if (ctx.call.abort.isSet()) return fail(arena, "interrupted", .{});
             const copy = self.accept(ctx, backing, pending, state) catch |err| {
-                if (ctx.call.job) |job_handle| job_handle.discardCheckpoint();
+                if (ctx.call.job) |job_handle| job_handle.discardCheckpoint(ctx.env.resumable);
                 return switch (err) {
                     error.StateTooLarge => fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes}),
                     error.InvalidState => fail(arena, "invalid continue state", .{}),
