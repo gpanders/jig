@@ -118,7 +118,7 @@ pub const Client = struct {
     /// Optional caller-owned trust store. Overrides `ssl_cert_file` and OS roots when set.
     custom_trust: ?*const tls.TrustStore = null,
     /// Idle connections older than this are closed instead of reused.
-    max_idle_age: Io.Duration = .fromSeconds(60),
+    max_idle_age: Io.Duration = .fromSeconds(300),
     /// How long after `Response.endEarly` a request waits for the rest of that
     /// response before it opens a new connection.
     max_tail_wait: Io.Duration = .fromMilliseconds(50),
