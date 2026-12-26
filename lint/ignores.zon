@@ -24,7 +24,7 @@
         .{ .path = "sandbox/denials.zig", .bare = 3 },
         .{ .path = "sandbox/shims.zig", .bare = 3 },
         .{ .path = "session/list.zig", .bare = 1 },
-        .{ .path = "tools/bash.zig", .bare = 9 },
+        .{ .path = "tools/bash.zig", .bare = 6 },
         .{ .path = "tools/job.zig", .bare = 4 },
         .{ .path = "tools/lua.zig", .bare = 1 },
         .{ .path = "tools/mcp.zig", .bare = 11 },

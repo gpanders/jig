@@ -212,6 +212,8 @@ pub const Call = struct {
     abort: *Latch,
     /// Set when this call is stopped individually via `tool_stop` (in addition to `abort`).
     stopped: ?*const Latch = null,
+    /// Set once a foreground call has been moved into a background job.
+    detached: ?*const Latch = null,
     /// Shared restart yield signal propagated down tool call chains so leaf wait
     /// primitives can unwind cleanly at safe points on graceful restart.
     restart: ?*RestartPoint = null,
@@ -314,6 +316,7 @@ pub const Call = struct {
         nested.in_background = self.in_background or self.background;
         nested.background = false;
         nested.automatic = false;
+        nested.detached = null;
         nested.job_id = null;
         nested.cooperation = null;
         nested.callback = null;
@@ -333,7 +336,7 @@ pub const Call = struct {
                 .automatic => false,
                 .call_id => try arena.dupe(u8, self.call_id),
                 .call_summary => try arena.dupe(u8, self.call_summary),
-                .cooperation, .stopped, .restart, .job_id => null,
+                .cooperation, .stopped, .detached, .restart, .job_id => null,
                 .detail, .output, .progress, .nested, .callback, .written => null,
             };
         }
@@ -676,6 +679,8 @@ pub const Result = struct {
     problem: ?[]const u8 = null,
     /// Spill file metadata when output exceeded inline limits.
     spilled: ?CallOutput.Spilled = null,
+    /// True when output may be incomplete (for example, a child left the pipe open).
+    incomplete: bool = false,
     /// Images sent after `text` to vision-capable models.
     images: []const Image = &.{},
     is_error: bool = false,
@@ -839,9 +844,6 @@ pub const Tool = struct {
     /// Whether the tool outputs values of its `result` type, such as events.
     /// Its signature then shows the function that receives them.
     callback: bool = false,
-    /// Whether this tool handles `Turn.detach` directly instead of wrapping
-    /// foreground execution in a detachable background task.
-    handles_detach: bool = false,
     /// Where this tool is offered to the model.
     visibility: Visibility = .both,
     /// Optional summary of the tool's namespace (the prefix before `__`).
@@ -1051,10 +1053,6 @@ fn Builtin(comptime module: type) type {
             else
                 .{},
             .background = background,
-            .handles_detach = if (@hasField(@TypeOf(module.definition), "handles_detach"))
-                module.definition.handles_detach
-            else
-                false,
             .visibility = if (@hasField(@TypeOf(module.definition), "visibility"))
                 module.definition.visibility
             else
@@ -1293,12 +1291,14 @@ fn executeTool(
     const rest: ?[]const u8 = if (@hasField(@TypeOf(output), "rest")) output.rest else null;
     const problem: ?[]const u8 = if (@hasField(@TypeOf(output), "problem")) output.problem else null;
     const spilled: ?CallOutput.Spilled = if (@hasField(@TypeOf(output), "spilled")) output.spilled else null;
+    const incomplete = if (@hasField(@TypeOf(output), "incomplete")) output.incomplete else false;
     if (is_error and !@hasField(@TypeOf(output), "details")) {
         return .{
             .text = output.text,
             .rest = rest,
             .problem = problem,
             .spilled = spilled,
+            .incomplete = incomplete,
             .is_error = true,
             .body = content.plainBody(arena, output.text) catch &.{},
         };
@@ -1323,6 +1323,7 @@ fn executeTool(
         .rest = rest,
         .problem = problem,
         .spilled = spilled,
+        .incomplete = incomplete,
         .is_error = is_error,
         .images = images,
         .details_json = details_json,

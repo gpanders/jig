@@ -2,7 +2,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const Latch = @import("../base/Latch.zig");
-const Locked = @import("../base/locked.zig").Locked;
 const Signals = @import("../base/Signals.zig");
 const workaround = @import("../base/workaround.zig");
 const denials = @import("../sandbox/denials.zig");
@@ -27,7 +26,6 @@ pub const definition = .{
     },
     .Args = Args,
     .execute = execute,
-    .handles_detach = true,
 };
 
 /// Seconds that a command runs when the call sets no timeout.
@@ -67,10 +65,10 @@ pub const Output = struct {
     problem: ?[]const u8 = null,
     /// Spill metadata when output exceeded inline limits.
     spilled: ?Spilled = null,
+    /// True when output may be incomplete (a descendant kept stdout open).
+    incomplete: bool = false,
     is_error: bool = false,
     details: Details = .{ .exit_code = null, .elapsed_ms = 0, .killed = .none },
-    /// The job started when the command moved to the background.
-    job: ?u32 = null,
     /// The output of the command as the text holds it, without notes.
     output: ?[]const u8 = null,
     /// How many bytes of output came before `output` and are left out.
@@ -93,7 +91,6 @@ pub const Data = struct {
     killed: ?KillReason = null,
     /// Seconds that the command ran.
     elapsed: ?f64 = null,
-    job: ?u32 = null,
     /// How many bytes of output came before `output` and are left out.
     omitted: ?u64 = null,
     /// Sandbox denial lines recorded for this command.
@@ -114,15 +111,6 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
         output.file_total
     else
         null;
-    if (output.job) |id| return .{
-        .output = output.output,
-        .job = id,
-        .omitted = omitted,
-        .denied = denied,
-        .file = output.file,
-        .file_bytes = file_bytes,
-        .file_total = file_total,
-    };
     return .{
         .output = output.output,
         .code = output.details.exit_code,
@@ -148,10 +136,6 @@ fn killReason(killed: Killed) ?Data.KillReason {
     };
 }
 
-fn waitForDetach(io: std.Io, detach: *Latch) bool {
-    return detach.wait(io, .none);
-}
-
 pub const Spilled = OutputFile.Spilled;
 pub const Shaped = CallOutput.Shaped;
 pub const clean = CallOutput.clean;
@@ -159,12 +143,43 @@ pub const lastLines = CallOutput.lastLines;
 pub const shape = CallOutput.shape;
 pub const writeOmitted = CallOutput.writeOmitted;
 
-fn waitForStop(io: std.Io, abort: *Latch, stopped: ?*const Latch, timeout: std.Io.Timeout) Killed {
-    if (!abort.wait(io, timeout)) {
-        if (timeout != .none) return .timed_out;
+fn waitForStop(
+    io: std.Io,
+    abort: *Latch,
+    stopped: ?*const Latch,
+    detached: ?*const Latch,
+    timeout: std.Io.Timeout,
+) Killed {
+    if (timeout == .none) {
+        _ = abort.wait(io, .none);
         if (stopped) |flag| if (flag.isSet()) return .stopped;
         return .aborted;
     }
+    if (detached) |moved| {
+        var wake: std.Io.Event = .unset;
+        var abort_listener: Latch.Listener = .{ .event = &wake };
+        var detach_listener: Latch.Listener = .{ .event = &wake };
+        abort.listen(io, &abort_listener);
+        defer abort.unlisten(io, &abort_listener);
+        moved.listen(io, &detach_listener);
+        defer moved.unlisten(io, &detach_listener);
+        if (!abort.isSet() and !moved.isSet()) {
+            wake.waitTimeout(io, timeout) catch |err| switch (err) {
+                error.Timeout => return .timed_out,
+                error.Canceled => return if (stopped) |flag| (if (flag.isSet()) .stopped else .aborted) else .aborted,
+            };
+        }
+        if (abort.isSet()) {
+            if (stopped) |flag| if (flag.isSet()) return .stopped;
+            return .aborted;
+        }
+        if (moved.isSet()) {
+            _ = abort.wait(io, .none);
+            if (stopped) |flag| if (flag.isSet()) return .stopped;
+            return .aborted;
+        }
+    }
+    if (!abort.wait(io, timeout)) return .timed_out;
     if (stopped) |flag| if (flag.isSet()) return .stopped;
     return .aborted;
 }
@@ -319,200 +334,6 @@ fn spawn(
     return .{ .pid = pid, .output = output, .call = call, .signals = ctx.env.signals };
 }
 
-const DetachedProcess = struct {
-    pid: std.posix.pid_t,
-    output: std.Io.File,
-    call: sandbox.Call,
-    signals: Signals,
-    details: []const u8 = "",
-    drained: std.Io.Event = .unset,
-    spill: Locked(SpillState) = .init(.{}),
-
-    const SpillState = struct {
-        file: ?OutputFile = null,
-        /// Keeps a copy of buffered output bytes until the spill file opens (for threshold spilling).
-        prefix: std.ArrayList(u8) = .empty,
-        lines: u64 = 0,
-        total: u64 = 0,
-    };
-
-    fn create(
-        gpa: std.mem.Allocator,
-        spawned: Spawned,
-        seen: []const u8,
-        total: u64,
-        file: ?OutputFile,
-    ) std.mem.Allocator.Error!*DetachedProcess {
-        const state = try gpa.create(DetachedProcess);
-        errdefer gpa.destroy(state);
-        state.* = .{
-            .pid = spawned.pid,
-            .output = spawned.output,
-            .call = spawned.call,
-            .signals = spawned.signals,
-            .spill = .init(.{
-                .lines = std.mem.countScalar(u8, seen, '\n'),
-                .total = @max(total, seen.len),
-            }),
-        };
-        const spill = &state.spill.inner;
-        if (file) |given| spill.file = try given.dupe(gpa);
-        errdefer if (spill.file) |owned| {
-            owned.spill.deinit(gpa);
-            gpa.free(owned.name);
-        };
-        if (spill.file) |f| if (f.file == null) {
-            try spill.prefix.appendSlice(gpa, seen);
-        };
-        errdefer spill.prefix.deinit(gpa);
-        return state;
-    }
-
-    fn start(
-        jobs: *Jobs,
-        agent_id: []const u8,
-        call_id: []const u8,
-        command: []const u8,
-        spawned: Spawned,
-        seen: []const u8,
-        total: u64,
-        started: std.Io.Timestamp,
-        file: ?OutputFile,
-    ) Jobs.Error!u32 {
-        const state = try create(jobs.gpa, spawned, seen, total, file);
-        errdefer deinit(jobs.gpa, jobs.io, state);
-        return jobs.startTask(agent_id, .{
-            .tool = "bash",
-            .icon = "terminal",
-            .label = command,
-            .call_id = call_id,
-            .started = started,
-            .seen = seen,
-            .total = total,
-            .sandbox_call = spawned.call.id,
-            .spill_fn = readSpill,
-            .state = state,
-            .run = run,
-            .deinit = deinit,
-        });
-    }
-
-    fn readSpill(
-        raw: *anyopaque,
-        arena: std.mem.Allocator,
-        io: std.Io,
-        total: u64,
-    ) std.mem.Allocator.Error!?Spilled {
-        const self: *DetachedProcess = @ptrCast(@alignCast(raw));
-        const guard = self.spill.lock(io);
-        defer guard.unlock(io);
-        if (guard.value.file) |*file| {
-            return file.spilled(arena, @max(total, guard.value.total));
-        }
-        return null;
-    }
-
-    fn readAll(self: *DetachedProcess, handle: Jobs.Handle) bool {
-        const io = handle.io();
-        defer self.drained.set(io);
-        var buffer: [4096]u8 = undefined;
-        while (true) {
-            const got = self.output.readStreaming(io, &.{&buffer}) catch |err| return err == error.EndOfStream;
-            const chunk = buffer[0..got];
-            self.recordSpill(handle.gpa(), io, chunk);
-            handle.append(chunk);
-        }
-    }
-
-    fn recordSpill(self: *DetachedProcess, gpa: std.mem.Allocator, io: std.Io, chunk: []const u8) void {
-        const guard = self.spill.lock(io);
-        defer guard.unlock(io);
-        const spill = guard.value;
-        spill.lines += std.mem.countScalar(u8, chunk, '\n');
-        spill.total += chunk.len;
-        const file = if (spill.file) |*f| f else return;
-        const many_lines = spill.lines > tools.max_output_lines;
-        if (file.file == null) {
-            // ziglint-ignore: Z026
-            spill.prefix.appendSlice(gpa, chunk) catch {};
-            if (many_lines or spill.total > tools.max_output_bytes) {
-                file.save(io, spill.prefix.items, "", spill.total, many_lines);
-                spill.prefix.clearAndFree(gpa);
-            }
-        } else {
-            file.save(io, "", chunk, spill.total, many_lines);
-        }
-    }
-
-    fn waitAbort(io: std.Io, abort: *Latch) void {
-        _ = abort.wait(io, .none);
-    }
-
-    fn abortStart(self: *DetachedProcess, io: std.Io) Jobs.Outcome {
-        killGroup(self.signals, self.pid);
-        self.output.close(io);
-        self.call.end(io);
-        return .{ .status = .failed, .incomplete = true };
-    }
-
-    fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
-        const self: *DetachedProcess = @ptrCast(@alignCast(raw));
-        const io = handle.io();
-        var reader = io.concurrent(readAll, .{ self, handle }) catch return self.abortStart(io);
-        var child = Spawned.childOf(self.pid);
-        const Event = union(enum) {
-            exited: std.process.Child.WaitError!std.process.Child.Term,
-            stopped: void,
-        };
-        var ev_buf: [2]Event = undefined;
-        var select: std.Io.Select(Event) = .init(io, &ev_buf);
-        defer select.cancelDiscard();
-        select.concurrent(.exited, std.process.Child.wait, .{ &child, io }) catch {
-            killGroup(self.signals, self.pid);
-            _ = reader.cancel(io);
-            return self.abortStart(io);
-        };
-        // ziglint-ignore: Z026
-        select.concurrent(.stopped, waitAbort, .{ io, handle.abort() }) catch {};
-
-        var term: ?(std.process.Child.WaitError!std.process.Child.Term) = null;
-        while (term == null) {
-            switch (select.await() catch break) {
-                .exited => |got| term = got,
-                .stopped => killGroup(self.signals, self.pid),
-            }
-        }
-        // Any grandchildren that survived the command still belong to its group.
-        killGroup(self.signals, self.pid);
-        // ziglint-ignore: Z026
-        self.drained.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
-        const incomplete = !reader.cancel(io);
-        self.output.close(io);
-        {
-            const guard = self.spill.lock(io);
-            defer guard.unlock(io);
-            if (guard.value.file) |*file| file.close(io);
-        }
-        self.call.end(io);
-        if (handle.abort().isSet()) return .{ .status = .stopped };
-        const ended = term orelse return .{ .status = .failed };
-        const result = ended catch return .{ .status = .failed };
-        self.details = std.json.Stringify.valueAlloc(handle.gpa(), .{
-            .code = exitCode(result),
-            .signal = terminationSignal(result),
-        }, .{ .emit_null_optional_fields = false }) catch return .{ .status = .failed };
-        return .{ .status = .completed, .incomplete = incomplete, .details_json = self.details };
-    }
-
-    fn deinit(gpa: std.mem.Allocator, io: std.Io, raw: *anyopaque) void {
-        const self: *DetachedProcess = @ptrCast(@alignCast(raw));
-        if (self.spill.inner.file) |*file| file.deinit(gpa, io);
-        gpa.free(self.details);
-        self.spill.inner.prefix.deinit(gpa);
-        gpa.destroy(self);
-    }
-};
-
 fn terminationSignal(term: std.process.Child.Term) ?u32 {
     return if (term == .signal) @intCast(@backingInt(term.signal)) else null;
 }
@@ -535,12 +356,10 @@ fn runCommand(
     const spawned = try spawn(ctx, arena, command, cwd);
     const pid = spawned.pid;
     const stdout = spawned.output;
-    // Both go to the jobs when the command moves to the background.
-    var handed = false;
-    defer if (!handed) stdout.close(ctx.env.io);
-    defer if (!handed) spawned.call.end(ctx.env.io);
+    defer stdout.close(ctx.env.io);
+    defer spawned.call.end(ctx.env.io);
     var child = spawned.child();
-    defer if (!handed and child.id != null) {
+    defer if (child.id != null) {
         child.kill(ctx.env.io);
     };
 
@@ -563,9 +382,8 @@ fn runCommand(
         exited: std.process.Child.WaitError!std.process.Child.Term,
         stop: Killed,
         grace: std.Io.Cancelable!void,
-        detach: bool,
     };
-    var done_buffer: [5]Done = undefined;
+    var done_buffer: [4]Done = undefined;
     var select: std.Io.Select(Done) = .init(ctx.env.io, &done_buffer);
     defer select.cancelDiscard();
     var read: ?(std.Io.File.Reader.Error || std.mem.Allocator.Error)!void = null;
@@ -573,7 +391,7 @@ fn runCommand(
     var waiting = false;
     var killed: Killed = .none;
     var graced = false;
-    errdefer if (!handed and exited == null) {
+    errdefer if (exited == null) {
         killGroup(spawned.signals, pid);
         if (waiting) {
             while (select.await()) |done| {
@@ -583,22 +401,25 @@ fn runCommand(
             } else |_| {}
         }
     };
-    const can_detach = if (ctx.runtime) |rt| rt.hasJobs() else false;
     try select.concurrent(.output, CallOutput.readPipe, .{ out, ctx.env.io, stdout });
-    try select.concurrent(.stop, waitForStop, .{ ctx.env.io, ctx.call.abort, ctx.call.stopped, timeout });
+    try select.concurrent(.stop, waitForStop, .{
+        ctx.env.io,
+        ctx.call.abort,
+        ctx.call.stopped,
+        ctx.call.detached,
+        timeout,
+    });
     try select.concurrent(.exited, std.process.Child.wait, .{ &child, ctx.env.io });
     waiting = true;
-    const detach_latch = if (ctx.turn) |turn| turn.detach else null;
-    if (detach_latch) |detach| {
-        if (can_detach) try select.concurrent(.detach, waitForDetach, .{ ctx.env.io, detach });
-    }
 
     while (exited == null or (read == null and killed == .none and !graced)) {
         switch (try select.await()) {
             .output => |result| read = result,
             .exited => |result| {
                 exited = result;
-                if (ctx.call.in_background) killGroup(spawned.signals, pid);
+                if (ctx.call.in_background or (if (ctx.call.detached) |d| d.isSet() else false)) {
+                    killGroup(spawned.signals, pid);
+                }
                 if (read == null) {
                     try select.concurrent(
                         .grace,
@@ -614,7 +435,6 @@ fn runCommand(
                 graced = true;
             },
             .grace => graced = true,
-            .detach => |moved| if (moved and exited == null and can_detach) break,
         }
     }
 
@@ -631,68 +451,6 @@ fn runCommand(
     waiting = false;
     const elapsed_ns: u64 = @intCast(start.untilNow(ctx.env.io, .awake).nanoseconds);
     const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
-    if (exited == null) {
-        child = spawned.child();
-        const seen = out.tail();
-        if (std.mem.countScalar(u8, out.kept.items, '\n') > tools.max_output_lines) {
-            out.spillNow();
-        }
-        const spilled = if (out.file) |*file| try file.spilled(arena, out.total) else null;
-        const jobs_lease = (if (ctx.runtime) |rt| rt.acquireJobs() else null) orelse {
-            killGroup(spawned.signals, pid);
-            // ziglint-ignore: Z026 -- best-effort reap after killing process group
-            _ = child.wait(ctx.env.io) catch {};
-            handed = true;
-            return invalid(ctx.detail(), "background jobs are not available here");
-        };
-        defer jobs_lease.release();
-        const id = DetachedProcess.start(
-            jobs_lease.jobs,
-            ctx.env.metadata.agent_id orelse "",
-            ctx.call.call_id,
-            if (ctx.call.call_summary.len > 0) ctx.call.call_summary else command,
-            spawned,
-            seen,
-            out.total,
-            start,
-            out.file,
-        ) catch |err| switch (err) {
-            error.TooManyJobs => {
-                killGroup(spawned.signals, pid);
-                // ziglint-ignore: Z026 -- best-effort reap after killing process group
-                _ = child.wait(ctx.env.io) catch {};
-                handed = true;
-                return invalid(ctx.detail(), "cannot move command to background: maximum running jobs reached");
-            },
-            else => |e| return e,
-        };
-        _ = out.takeFile();
-        handed = true;
-        const status = try arena.print(
-            "[moved to the background as job {d} after {d:.2}s; read more with job__output]",
-            .{ id, seconds },
-        );
-        const held = tools.content.partialEnd(seen);
-        const shaped = try shape(
-            arena,
-            seen[0 .. seen.len - held],
-            out.total - held,
-            &.{},
-            status,
-            spilled,
-        );
-        if (ctx.call.written != null) try out.setNote(shaped.notes);
-        return .{
-            .text = shaped.text,
-            .output = shaped.output,
-            .omitted = shaped.omitted,
-            .spilled = spilled,
-            .job = id,
-            .file = if (spilled) |file| if (file.failure == null) file.path else null else null,
-            .file_bytes = if (spilled) |file| file.bytes else 0,
-            .file_total = if (spilled) |file| file.total else 0,
-        };
-    }
     const term = try exited.?;
     if (read) |result| {
         try result;
@@ -728,7 +486,8 @@ fn runCommand(
         shaped = try shape(arena, shown, out.total, lines, ended, spilled);
     }
 
-    const direct = ctx.call.background and ctx.call.callback == null and ctx.call.written == null;
+    const detached = if (ctx.call.detached) |flag| flag.isSet() else false;
+    const direct = (ctx.call.background or detached) and ctx.call.callback == null and ctx.call.written == null;
     if (direct) try out.flush();
     if (ctx.call.written != null and killed == .none) {
         try out.setNote(shaped.notes);
@@ -749,6 +508,7 @@ fn runCommand(
         .rest = rest,
         .problem = if (killed != .none) shaped.notes else null,
         .spilled = spilled,
+        .incomplete = read == null,
         .is_error = killed != .none,
         .output = shaped.output,
         .omitted = shaped.omitted,
@@ -1327,10 +1087,6 @@ pub fn renderResult(
     data: Data,
 ) std.mem.Allocator.Error!tools.RenderedResult {
     const body = try CallOutput.render(arena, data);
-    if (data.job) |id| return .{
-        .summary = try tools.content.role(arena, try arena.print("job {d}", .{id}), .muted),
-        .body = body,
-    };
     const summary: tools.content.Content = if (data.killed) |killed| switch (killed) {
         .aborted => try tools.content.role(arena, "aborted", .warning),
         .stopped => try tools.content.role(arena, "stopped", .warning),
@@ -1623,42 +1379,7 @@ test "background bash returns job immediately and streams incremental output" {
     try testing.expectEqualStrings("job 1", try tools.content.plain(dir.arena(), shown.summary));
 }
 
-test "failed job startup reaps the command without publishing a job" {
-    const Reap = struct {
-        threadlocal var pid: ?std.posix.pid_t = null;
-        threadlocal var inner: *const std.Io.VTable = undefined;
-
-        fn kill(userdata: ?*anyopaque, child: *std.process.Child) void {
-            pid = child.id;
-            inner.childKill(userdata, child);
-        }
-    };
-    var dir: tools.TestDir = try .init(testing.io);
-    defer dir.deinit();
-    Reap.inner = testing.io.vtable;
-    var vtable = testing.io.vtable.*;
-    vtable.childKill = Reap.kill;
-    var ctx = dir.context();
-    ctx.env.io.vtable = &vtable;
-    var detach: Latch = .{};
-    ctx.turn = .{ .detach = &detach };
-
-    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing });
-    defer threaded.deinit();
-    var jobs: Jobs = .init(testing.allocator, threaded.io());
-    defer jobs.deinit();
-    ctx.runtime.?.direct_jobs = &jobs;
-    Reap.pid = null;
-    detach.set(ctx.env.io);
-    const result = runCommand(ctx, dir.arena(), "exec sleep 30", dir.root, 60);
-    try testing.expectError(error.ConcurrencyUnavailable, result);
-    try testing.expect((try jobs.statusOf(dir.arena(), "", 1)) == null);
-    var status: c_int = undefined;
-    const pid = Reap.pid orelse return error.ChildNotReaped;
-    try testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.c.W.NOHANG)));
-}
-
-test "a job finishes when its leader exits but another writer holds the pipe open" {
+test "a background bash job finishes when its leader exits while a descendant holds stdout open" {
     const JobEnds = struct {
         io: std.Io,
         done: std.Io.Event = .unset,
@@ -1687,37 +1408,18 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
     dir.jobs = &jobs;
     jobs.listen(.{ .ctx = &ends, .send = JobEnds.send });
 
-    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    const output: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
-    const writer: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
-    defer writer.close(testing.io);
-    var handed = false;
-    defer if (!handed) output.close(testing.io);
-    var child = try std.process.spawn(testing.io, .{
-        .argv = &.{ "/bin/sh", "-c", "echo one" },
-        .pgid = 0,
-        .stdout = .{ .file = writer },
+    _ = dir.call("bash", .{
+        .command = "echo one; perl -e 'setpgrp(0, 0); open(S, \">started\"); close S; " ++
+            "select(undef, undef, undef, 0.5)' & while [ ! -f started ]; do sleep 0.01; done",
+        .cwd = dir.root,
+        .background = true,
     });
-    defer if (!handed) child.kill(testing.io);
-    const id = try DetachedProcess.start(
-        &jobs,
-        "",
-        "",
-        "echo one",
-        .{ .pid = child.id.?, .output = output, .call = .{}, .signals = .os },
-        "",
-        0,
-        std.Io.Clock.awake.now(testing.io),
-        null,
-    );
-    handed = true;
 
     try ends.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
     try testing.expect(ends.incomplete);
-    // A job counts as running until its end report is delivered.
     jobs.listen(null);
     try testing.expectEqual(0, jobs.running());
-    const result = dir.call("job__output", .{ .id = id });
+    const result = dir.call("job__output", .{ .id = 1 });
     try testing.expectStringStartsWith(result.text, "one\n");
     try testing.expect(std.mem.find(u8, result.text, "output may be incomplete") != null);
 }
@@ -1792,8 +1494,8 @@ test "the background action moves a running command into a job, with the output 
     const moved = bash(&dir, "printf 'a\\n\\342\\202'; sleep 0.8; printf '\\254b\\n'", 30);
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 700 * std.time.ns_per_ms);
     try testing.expect(!moved.is_error);
-    try testing.expectStringStartsWith(moved.text, "a\n[moved to the background as job 1");
-    try testing.expectEqualStrings("{\"output\":\"a\\n\",\"job\":1}", moved.details_json);
+    try testing.expectStringStartsWith(moved.text, "a\n[moved job 1 (bash) to the background");
+    try testing.expectEqualStrings("{\"job\":1}", moved.details_json);
 
     for (0..200) |_| {
         if (jobs.running() == 0) {
@@ -1803,6 +1505,7 @@ test "the background action moves a running command into a job, with the output 
     }
     const out = dir.call("job__output", .{ .id = 1 });
     try testing.expectStringStartsWith(out.text, "\u{20AC}b\n[job 1 completed");
+    try testing.expect(std.mem.find(u8, out.details_json, "\"code\":0") != null);
 }
 
 test "a command in the background keeps all of its long output in a file" {
@@ -1837,13 +1540,8 @@ test "a command in the background keeps all of its long output in a file" {
     dir.output = .{ .ctx = &trigger, .send = Trigger.send };
     const moved = bash(&dir, "seq 1 20000; while [ ! -f go ]; do sleep 0.02; done; seq 20001 40000", 30);
     dir.output = null;
-    try testing.expect(std.mem.find(u8, moved.text, "[moved to the background as job 1") != null);
-    try testing.expect(std.mem.find(u8, moved.text, "; all output is in ") != null);
-    const moved_data = try std.json.parseFromSliceLeaky(Data, arena, moved.details_json, .{});
-    try testing.expectEqual(1, moved_data.job);
-    try testing.expect(moved_data.omitted.? > 0);
-    try testing.expectStringEndsWith(moved_data.file.?, "call_1.txt");
-    try testing.expect(moved_data.file_bytes.? > tools.max_output_bytes);
+    try testing.expect(std.mem.find(u8, moved.text, "[moved job 1 (bash) to the background") != null);
+    try testing.expectEqualStrings("{\"job\":1}", moved.details_json);
     _ = try dir.write("go", "");
     for (0..500) |_| {
         if (jobs.running() == 0) break;
@@ -1922,64 +1620,6 @@ test "background bash spills output after the caller frees its arguments" {
     const shown = out.body[0].bundle.segments().?.text;
     try testing.expect(std.mem.find(u8, shown, expected_note) != null);
     try testing.expectEqual(@as(usize, 1000), (try dir.read("session/output/call_spill.txt")).len);
-}
-
-test "a job reads again the start of a character that the output before it ends with" {
-    const JobEnds = struct {
-        io: std.Io,
-        done: std.Io.Event = .unset,
-
-        const Self = @This();
-
-        fn send(
-            ctx: *anyopaque,
-            _: []const u8,
-            _: []const u8,
-            _: u32,
-            _: []const u8,
-            _: tools.content.Body,
-        ) void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            self.done.set(self.io);
-        }
-    };
-    var ends: JobEnds = .{ .io = testing.io };
-    var jobs: Jobs = .init(testing.allocator, testing.io);
-    defer jobs.deinit();
-    jobs.listen(.{ .ctx = &ends, .send = JobEnds.send });
-
-    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    const output: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
-    const writer: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
-    var handed = false;
-    defer if (!handed) output.close(testing.io);
-    try writer.writeStreamingAll(testing.io, "\xacb");
-    var child = std.process.spawn(testing.io, .{ .argv = &.{ "/bin/sh", "-c", ":" }, .pgid = 0 }) catch |err| {
-        writer.close(testing.io);
-        return err;
-    };
-    defer if (!handed) child.kill(testing.io);
-    const started = std.Io.Clock.awake.now(testing.io);
-    const id = try DetachedProcess.start(
-        &jobs,
-        "",
-        "",
-        "true",
-        .{ .pid = child.id.?, .output = output, .call = .{}, .signals = .os },
-        "a\xe2\x82",
-        3,
-        started,
-        null,
-    );
-    handed = true;
-    writer.close(testing.io);
-
-    try ends.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const report = (try jobs.read(arena.allocator(), "", id)).?;
-    try testing.expectEqualStrings("\u{20AC}b", report.text);
-    try testing.expectEqual(0, report.omitted);
 }
 
 test "bash applies timeouts only in foreground calls" {
@@ -2191,6 +1831,22 @@ test "background bash end events include short output inline and truncate long o
 
 test "waitForStop without a timeout treats cancellation as aborted instead of timed_out" {
     var abort: Latch = .{};
-    var task = try testing.io.concurrent(waitForStop, .{ testing.io, &abort, null, std.Io.Timeout.none });
+    var task = try testing.io.concurrent(waitForStop, .{ testing.io, &abort, null, null, std.Io.Timeout.none });
     try testing.expectEqual(Killed.aborted, task.cancel(testing.io));
+}
+
+test "waitForStop disarms timeout when detached" {
+    var abort: Latch = .{};
+    var detached: Latch = .{};
+    detached.set(testing.io);
+    var task = try testing.io.concurrent(waitForStop, .{
+        testing.io,
+        &abort,
+        null,
+        &detached,
+        std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } },
+    });
+    sleepMs(testing.io, 50);
+    abort.set(testing.io);
+    try testing.expectEqual(Killed.aborted, task.await(testing.io));
 }

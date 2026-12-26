@@ -9,8 +9,6 @@ const Locked = @import("../base/locked.zig").Locked;
 const owned = @import("../base/owned.zig");
 const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
-const sandbox = @import("../sandbox/sandbox.zig");
-const explain = @import("denied.zig").explain;
 const Spilled = @import("OutputFile.zig").Spilled;
 const schema = @import("schema.zig");
 const tools = @import("tools.zig");
@@ -196,7 +194,7 @@ pub const output_tool = struct {
         const id: u32 = @intCast(args.id.value);
         const owner = env.metadata.agent_id orelse "";
         const report = try lease.jobs.read(arena, owner, id) orelse return missing(detail, arena, id);
-        return formatReport(env, arena, id, report, null);
+        return formatReport(arena, id, report, null);
     }
 
     pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
@@ -252,7 +250,7 @@ pub const wait_tool = struct {
             try arena.print("[job {d} is still running after waiting {d}s]", .{ id, seconds })
         else
             null;
-        return formatReport(env, arena, id, outcome.report, note);
+        return formatReport(arena, id, outcome.report, note);
     }
 
     pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
@@ -354,7 +352,6 @@ fn formatList(arena: Allocator, listed: []const Jobs.Summary) !JobOutput {
 }
 
 fn formatReport(
-    env: tools.Env,
     arena: Allocator,
     id: u32,
     report: Jobs.Report,
@@ -369,11 +366,8 @@ fn formatReport(
         })
     else
         try arena.print("[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
-    const watch = if (report.call != 0) if (env.sandbox) |limits| limits.watch else null else null;
-    const denied = if (watch) |found| try found.record.take(arena, report.call) else &.{};
-    const lines = try explain(env, arena, denied);
     const total = report.text.len + report.omitted;
-    const shaped = try tools.CallOutput.shape(arena, report.text, total, lines, line, report.file);
+    const shaped = try tools.CallOutput.shape(arena, report.text, total, &.{}, line, report.file);
     const file = report.file orelse Spilled{};
     return .{
         .text = shaped.text,
@@ -381,11 +375,10 @@ fn formatReport(
         .failure = if (report.status == .failed) report.details_json else null,
         .output = shaped.output,
         .omitted = shaped.omitted,
-        .denied = lines,
         .file = if (report.file != null and file.failure == null) file.path else null,
         .file_bytes = file.bytes,
         .file_total = file.total,
-        .body = if (report.body.len > 0 and shaped.omitted == 0 and lines.len == 0 and report.file == null)
+        .body = if (report.body.len > 0 and shaped.omitted == 0 and report.file == null)
             report.body
         else
             &.{},
@@ -667,14 +660,6 @@ pub const Jobs = struct {
         /// Output already produced before detaching into the background.
         seen: []const u8 = "",
         total: u64 = 0,
-        sandbox_call: u64 = 0,
-        /// Optional reader for spill file metadata during and after execution.
-        spill_fn: ?*const fn (
-            state: *anyopaque,
-            arena: Allocator,
-            io: Io,
-            total: u64,
-        ) Allocator.Error!?Spilled = null,
         /// Opaque state owned by the job until `deinit` runs when the job is freed.
         state: *anyopaque,
         run: *const fn (handle: Handle, state: *anyopaque) Outcome,
@@ -709,7 +694,6 @@ pub const Jobs = struct {
         /// Ended without reading the output pipe to EOF.
         incomplete: bool,
         elapsed_ms: u64,
-        call: u64,
         /// The file that keeps all of the output, or why it failed.
         file: ?Spilled = null,
         /// Optional MIME-bundled body returned by the underlying tool when finished.
@@ -1095,12 +1079,20 @@ pub const Jobs = struct {
             .run = DetachState.finishInJob,
             .deinit = DetachState.deinitFromJob,
         });
+        state.detached.set(self.io);
         const elapsed_ns: u64 = @intCast(@max(started.untilNow(self.io, .awake).nanoseconds, 0));
         const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
-        const text = arena.print(
+        const status = arena.print(
             "[moved job {d} ({s}) to the background after {d:.2}s; check or stop it with the job__* tools]",
             .{ id, tool.name, seconds },
         ) catch "[moved to the background; check or stop it with the job__* tools]";
+        const held = content.partialEnd(seen_copy);
+        const shown = seen_copy[0 .. seen_copy.len - held];
+        const text = if (shown.len > 0) blk: {
+            const shaped = tools.CallOutput.shape(arena, shown, total -| held, &.{}, status, null) catch
+                break :blk status;
+            break :blk shaped.text;
+        } else status;
         const details_json = arena.print("{{\"job\":{d}}}", .{id}) catch "";
         const summary = content.role(arena, arena.print("job {d}", .{id}) catch "", .muted) catch &.{};
         return .{
@@ -1143,8 +1135,6 @@ pub const Jobs = struct {
             .next_state = next_state,
             .started = task.started,
             .started_ms = started_ms,
-            .sandbox_call = task.sandbox_call,
-            .spill_fn = task.spill_fn,
             .state = task.state,
             .run_fn = task.run,
             .deinit_fn = task.deinit,
@@ -1852,6 +1842,7 @@ const CallState = struct {
                 .status = .stopped,
                 .text = text,
                 .body = result.body,
+                .incomplete = result.incomplete,
                 .event_header = header,
                 .spilled = result.spilled,
             };
@@ -1874,6 +1865,7 @@ const CallState = struct {
             else
                 std.json.Stringify.valueAlloc(arena, result.text, .{}) catch return .{ .status = .failed },
             .body = result.body,
+            .incomplete = result.incomplete,
             .spilled = result.spilled,
         };
     }
@@ -1894,6 +1886,7 @@ const DetachState = struct {
     call: CallState,
     abort: Latch = .{},
     stopped: Latch = .{},
+    detached: Latch = .{},
     done: Latch = .{},
     worker: Io.Future(void) = undefined,
     has_worker: bool = false,
@@ -1953,6 +1946,7 @@ const DetachState = struct {
         self.call.ctx.call.in_background = ctx.call.in_background;
         self.call.ctx.call.abort = &self.abort;
         self.call.ctx.call.stopped = &self.stopped;
+        self.call.ctx.call.detached = &self.detached;
         self.call.ctx.call.restart = &self.call.restart_point;
         if (ctx.turn) |turn| {
             var proxied: tools.Turn = .{};
@@ -2272,13 +2266,6 @@ const Job = struct {
     progress_seq: u64 = 0,
     started: Io.Timestamp,
     started_ms: i64,
-    sandbox_call: u64 = 0,
-    spill_fn: ?*const fn (
-        state: *anyopaque,
-        arena: Allocator,
-        io: Io,
-        total: u64,
-    ) Allocator.Error!?Spilled = null,
     /// Spill file metadata returned by the call, owned by the jobs allocator.
     spilled: ?tools.CallOutput.Spilled = null,
     state: *anyopaque = undefined,
@@ -2402,8 +2389,6 @@ const Job = struct {
         const tool_name = try arena.dupe(u8, self.tool);
         const file = if (self.spilled) |found|
             try owned.dupe(arena, found)
-        else if (self.spill_fn) |read_spill|
-            try read_spill(self.state, arena, io, self.total)
         else
             null;
         const details = if (self.status == .failed and self.details_json.len == 0)
@@ -2421,7 +2406,6 @@ const Job = struct {
             .status = self.status,
             .incomplete = self.incomplete,
             .elapsed_ms = self.elapsedMs(io),
-            .call = self.sandbox_call,
             .file = file,
             .body = body,
         };

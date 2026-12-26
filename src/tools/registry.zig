@@ -501,7 +501,7 @@ pub const Registry = struct {
         const automatic = !split.chosen and tool.background and tool.hasSteps();
         const result = run: {
             const can_detach = ctx.turn != null and ctx.turn.?.detach != null;
-            if (can_detach and tool.background and !tool.handles_detach) {
+            if (can_detach and tool.background) {
                 if (ctx.runtime) |rt| {
                     if (rt.acquireJobs()) |lease| {
                         defer lease.release();
