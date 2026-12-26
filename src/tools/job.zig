@@ -572,37 +572,46 @@ pub const Jobs = struct {
         /// fails when `resumable`, since it cannot save the job.
         pub fn discardCheckpoint(self: Handle, resumable: bool) void {
             const jobs = self.job.jobs;
-            const old = blk: {
+            const old_state, const old_output = blk: {
                 const guard = jobs.mutex.lock(jobs.io);
                 defer guard.unlock(jobs.io);
-                const previous = self.job.next_state;
+                const prev_state = self.job.next_state;
+                const prev_output = self.job.next_output;
                 self.job.next_state = "";
+                self.job.next_output = "";
                 if (resumable and jobs.preparation.isSet() and !self.job.stopping) jobs.preparation_failed = true;
                 self.job.steps_ended = true;
-                break :blk previous;
+                break :blk .{ prev_state, prev_output };
             };
-            if (old.len > 0) jobs.gpa.free(old);
+            if (old_state.len > 0) jobs.gpa.free(old_state);
+            if (old_output.len > 0) jobs.gpa.free(old_output);
         }
 
         pub const SetNextError = Allocator.Error || error{StateTooLarge};
 
-        /// Records the state of the call's current continue step. A restart
-        /// resumes the job from it.
-        pub fn setNext(self: Handle, state: []const u8) SetNextError!void {
-            if (state.len > tools.CallOutput.maxStateBytes(state)) return error.StateTooLarge;
+        /// Records the state and saved output of the call's current continue
+        /// step. A restart resumes the job from it.
+        pub fn setNext(self: Handle, state: []const u8, output: []const u8) SetNextError!void {
+            if (state.len > tools.max_continue_state_bytes) return error.StateTooLarge;
+            if (output.len > tools.CallOutput.max_saved_bytes) return error.StateTooLarge;
             const jobs = self.job.jobs;
-            const copy = try jobs.gpa.dupe(u8, state);
-            const old, const park = blk: {
+            const copy_state = try jobs.gpa.dupe(u8, state);
+            errdefer jobs.gpa.free(copy_state);
+            const copy_output = if (output.len > 0) try jobs.gpa.dupe(u8, output) else "";
+            const old_state, const old_output, const park = blk: {
                 const guard = jobs.mutex.lock(jobs.io);
                 defer guard.unlock(jobs.io);
-                const prev = self.job.next_state;
-                self.job.next_state = copy;
+                const prev_state = self.job.next_state;
+                const prev_output = self.job.next_output;
+                self.job.next_state = copy_state;
+                self.job.next_output = copy_output;
                 const park = self.job.cooperating and jobs.preparation.isSet() and !self.job.stopping;
                 self.job.cooperating = false;
                 if (park) self.job.park();
-                break :blk .{ prev, park };
+                break :blk .{ prev_state, prev_output, park };
             };
-            if (old.len > 0) jobs.gpa.free(old);
+            if (old_state.len > 0) jobs.gpa.free(old_state);
+            if (old_output.len > 0) jobs.gpa.free(old_output);
             if (park) {
                 jobs.notifyPreparation();
                 self.job.resume_work.waitUncancelable(jobs.io);
@@ -650,6 +659,7 @@ pub const Jobs = struct {
         /// Optional restart yield point checked dynamically for safe waits.
         restart_point: ?*const tools.Context.RestartPoint = null,
         next_state: []const u8 = "",
+        next_output: []const u8 = "",
         /// Tool input owned by `state` until `deinit`.
         args_json: []const u8 = "",
         tool: []const u8,
@@ -820,12 +830,14 @@ pub const Jobs = struct {
         response: *Response,
     ) Error!void {
         const state = if (response.initial) |first| first.next orelse return error.InvalidState else "";
-        if (response.initial != null) try validateCheckpoint(self.gpa, args_json, state);
+        const output = if (response.initial) |first| first.saved_output orelse "" else "";
+        if (response.initial != null) try validateCheckpoint(self.gpa, args_json, state, output);
         _ = try self.startCallState(ctx, tool, args_json, .{
             .tool = tool.name,
             .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
             .call_id = ctx.call.call_id,
             .next_state = state,
+            .next_output = output,
             .response = response,
         });
     }
@@ -838,6 +850,7 @@ pub const Jobs = struct {
         call_id: []const u8,
         args_json: []const u8,
         state: []const u8,
+        output: []const u8 = "",
         /// Whether the last continue step has returned.
         steps_ended: bool = false,
     };
@@ -860,6 +873,7 @@ pub const Jobs = struct {
                 .call_id = try arena.dupe(u8, job.call_id),
                 .args_json = try arena.dupe(u8, job.args_json),
                 .state = try arena.dupe(u8, job.next_state),
+                .output = try arena.dupe(u8, job.next_output),
                 .steps_ended = job.steps_ended or job.status != null,
             });
         }
@@ -880,7 +894,7 @@ pub const Jobs = struct {
     /// continue step, the job fails.
     pub fn resumeCall(self: *Jobs, ctx: tools.Context, tool: ?*const tools.Tool, resumed: Continuing) Error!u32 {
         if (resumed.id == 0 or resumed.id == std.math.maxInt(u32)) return error.InvalidId;
-        try validateCheckpoint(self.gpa, resumed.args_json, resumed.state);
+        try validateCheckpoint(self.gpa, resumed.args_json, resumed.state, resumed.output);
         const found = tool orelse &unavailable;
         return self.startCallState(ctx, found, resumed.args_json, .{
             .id = resumed.id,
@@ -888,15 +902,18 @@ pub const Jobs = struct {
             .label = resumed.label,
             .call_id = resumed.call_id,
             .next_state = resumed.state,
+            .next_output = resumed.output,
         });
     }
 
-    pub fn validateCheckpoint(gpa: Allocator, args: ?[]const u8, state: []const u8) Error!void {
+    pub fn validateCheckpoint(gpa: Allocator, args: ?[]const u8, state: []const u8, output: []const u8) Error!void {
         const input = args orelse return error.MissingArguments;
         if (input.len > max_restart_args_bytes) return error.ArgumentsTooLarge;
-        if (state.len > tools.CallOutput.maxStateBytes(state)) return error.InvalidState;
+        if (state.len > tools.max_continue_state_bytes) return error.InvalidState;
+        if (output.len > tools.CallOutput.max_saved_bytes) return error.InvalidState;
         if (!try std.json.validate(gpa, input)) return error.InvalidArguments;
         if (!try std.json.validate(gpa, state)) return error.InvalidState;
+        if (output.len > 0 and !try std.json.validate(gpa, output)) return error.InvalidState;
     }
 
     const unavailable: tools.Tool = .{
@@ -912,6 +929,7 @@ pub const Jobs = struct {
         label: []const u8,
         call_id: []const u8,
         next_state: []const u8 = "",
+        next_output: []const u8 = "",
     };
 
     fn startCallState(
@@ -949,6 +967,7 @@ pub const Jobs = struct {
             .call_id = labels.call_id,
             .args_json = state.args_json,
             .next_state = labels.next_state,
+            .next_output = labels.next_output,
             .started = Io.Clock.awake.now(self.io),
             .state = state,
             .run = CallState.run,
@@ -1119,6 +1138,8 @@ pub const Jobs = struct {
         errdefer self.gpa.free(label);
         const next_state = if (task.next_state.len > 0) try self.gpa.dupe(u8, task.next_state) else "";
         errdefer if (next_state.len > 0) self.gpa.free(next_state);
+        const next_output = if (task.next_output.len > 0) try self.gpa.dupe(u8, task.next_output) else "";
+        errdefer if (next_output.len > 0) self.gpa.free(next_output);
         const elapsed_ns = @max(task.started.untilNow(self.io, .awake).nanoseconds, 0);
         const elapsed_ms: i64 = @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms));
         const started_ms = Io.Clock.real.now(self.io).toMilliseconds() - elapsed_ms;
@@ -1133,6 +1154,7 @@ pub const Jobs = struct {
             .label = label,
             .args_json = task.args_json,
             .next_state = next_state,
+            .next_output = next_output,
             .started = task.started,
             .started_ms = started_ms,
             .state = task.state,
@@ -1817,8 +1839,15 @@ const CallState = struct {
             tools.fail(arena, "cannot resume: the tool {s} is not available", .{handle.job.tool})
         else if (handle.job.next_state.len > 0) blk: {
             const state = arena.dupe(u8, handle.job.next_state) catch return .{ .status = .failed };
-            if (tools.CallOutput.savedText(arena, state) catch null) |text| handle.job.append(text);
-            break :blk self.tool.drive(self.ctx, arena, self.args_json, state, handle);
+            const output = if (handle.job.next_output.len > 0)
+                arena.dupe(u8, handle.job.next_output) catch return .{ .status = .failed }
+            else
+                "";
+            if (tools.CallOutput.savedText(arena, output) catch null) |text| handle.job.append(text);
+            break :blk self.tool.drive(self.ctx, arena, self.args_json, .{
+                .state = state,
+                .output = output,
+            }, handle);
         } else self.tool.drive(self.ctx, arena, self.args_json, null, handle);
         return CallState.outcome(self.arena.allocator(), handle, &self.restart_point, result);
     }
@@ -2079,7 +2108,10 @@ const DetachState = struct {
             self.call.ctx.call.background = true;
             self.call.ctx.call.in_background = true;
             const arena = self.call.arena.allocator();
-            const final = self.call.tool.drive(self.call.ctx, arena, self.call.args_json, state, handle);
+            const final = self.call.tool.drive(self.call.ctx, arena, self.call.args_json, .{
+                .state = state,
+                .output = res.saved_output orelse "",
+            }, handle);
             return CallState.outcome(arena, handle, &self.call.restart_point, final);
         }
         return CallState.outcome(self.call.arena.allocator(), handle, &self.call.restart_point, res);
@@ -2273,6 +2305,7 @@ const Job = struct {
     deinit_fn: ?*const fn (gpa: Allocator, io: Io, state: *anyopaque) void = null,
     args_json: []const u8 = "",
     next_state: []const u8 = "",
+    next_output: []const u8 = "",
     /// Set once the call's last continue step returns. `next_state` keeps the
     /// state of that step until the job ends.
     cooperating: bool = false,
@@ -2328,6 +2361,7 @@ const Job = struct {
 
     fn deinit(self: *Job, gpa: Allocator, io: Io) void {
         if (self.next_state.len > 0) gpa.free(self.next_state);
+        if (self.next_output.len > 0) gpa.free(self.next_output);
         if (self.deinit_fn) |drop| drop(gpa, io, self.state);
         gpa.free(self.agent_id);
         gpa.free(self.call_id);
@@ -2621,7 +2655,9 @@ const Job = struct {
             final_status = if (self.stopping) .stopped else if (copy_failed) .failed else outcome.status;
             if (self.cooperating and final_status != .completed) {
                 if (self.next_state.len != 0) jobs.gpa.free(self.next_state);
+                if (self.next_output.len != 0) jobs.gpa.free(self.next_output);
                 self.next_state = "";
+                self.next_output = "";
                 if (jobs.preparation.isSet() and !self.stopping) jobs.preparation_failed = true;
             }
             self.status = final_status;
@@ -4578,24 +4614,25 @@ test "a job in a continue step is listed for a restart and does not block it" {
 test "a job validates the argument and state limits independently before resume" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    try testing.expectError(error.MissingArguments, Jobs.validateCheckpoint(gpa, null, "false"));
-    try testing.expectError(error.InvalidArguments, Jobs.validateCheckpoint(gpa, "{", "false"));
-    try testing.expectError(error.InvalidState, Jobs.validateCheckpoint(gpa, "{}", ""));
-    try testing.expectError(error.InvalidState, Jobs.validateCheckpoint(gpa, "{}", "false null"));
+    try testing.expectError(error.MissingArguments, Jobs.validateCheckpoint(gpa, null, "false", ""));
+    try testing.expectError(error.InvalidArguments, Jobs.validateCheckpoint(gpa, "{", "false", ""));
+    try testing.expectError(error.InvalidState, Jobs.validateCheckpoint(gpa, "{}", "", ""));
+    try testing.expectError(error.InvalidState, Jobs.validateCheckpoint(gpa, "{}", "false null", ""));
+    try testing.expectError(error.InvalidState, Jobs.validateCheckpoint(gpa, "{}", "false", "{"));
     var none = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     var nested: [128]u8 = undefined;
     @memset(nested[0..64], '[');
     @memset(nested[64..], ']');
-    try testing.expectError(error.OutOfMemory, Jobs.validateCheckpoint(none.allocator(), "{}", &nested));
+    try testing.expectError(error.OutOfMemory, Jobs.validateCheckpoint(none.allocator(), "{}", &nested, ""));
     const args = try gpa.alloc(u8, Jobs.max_restart_args_bytes + 1);
     defer gpa.free(args);
     @memset(args, ' ');
     @memcpy(args[0..2], "{}");
-    try testing.expectError(error.ArgumentsTooLarge, Jobs.validateCheckpoint(gpa, args, "false"));
-    try Jobs.validateCheckpoint(gpa, args[0..Jobs.max_restart_args_bytes], "false");
+    try testing.expectError(error.ArgumentsTooLarge, Jobs.validateCheckpoint(gpa, args, "false", ""));
+    try Jobs.validateCheckpoint(gpa, args[0..Jobs.max_restart_args_bytes], "false", "");
     const state = args[0 .. tools.max_continue_state_bytes + 1];
-    try testing.expectError(error.InvalidState, Jobs.validateCheckpoint(gpa, "null", state));
-    try Jobs.validateCheckpoint(gpa, "null", state[0..tools.max_continue_state_bytes]);
+    try testing.expectError(error.InvalidState, Jobs.validateCheckpoint(gpa, "null", state, ""));
+    try Jobs.validateCheckpoint(gpa, "null", state[0..tools.max_continue_state_bytes], "");
 }
 
 test "a restored job owns the original arguments separately from the next state" {

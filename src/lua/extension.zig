@@ -3439,12 +3439,14 @@ const ToolRun = struct {
             if (raw.len > tools.max_continue_state_bytes) {
                 lua.raise(state, "step: state exceeds {d} bytes", .{tools.max_continue_state_bytes});
             }
-            break :blk self.withOutput(state, raw);
+            break :blk raw;
         } else null;
+        const saved_output = if (advance) self.saveOutput(state) else null;
         c.lua_settop(state, -2);
         defer {
             self.result.has_result = present;
             self.result.next = next;
+            self.result.saved_output = saved_output;
         }
         if (advance and (!present or !self.running.ctx.call.automatic)) {
             self.result = .{ .text = "", .details_json = if (present) encode(state, self.arena, -2, "step") else "" };
@@ -3484,11 +3486,11 @@ const ToolRun = struct {
         return self.running.written.?;
     }
 
-    /// `state_json` with the output so far. A call that shares its output
-    /// leaves it to the tool that extends it.
-    fn withOutput(self: *const ToolRun, state: State, state_json: []const u8) []const u8 {
-        if (self.shared) return state_json;
-        return self.output().save(self.arena, state_json) catch outOfMemory(state);
+    /// Serializes the output written so far for the next step. A call that
+    /// shares its output leaves it to the tool that extends it.
+    fn saveOutput(self: *const ToolRun, state: State) ?[]const u8 {
+        if (self.shared) return null;
+        return self.output().save(self.arena) catch outOfMemory(state);
     }
 
     /// The result of a call whose function raised `message`.
@@ -3701,9 +3703,10 @@ fn runTool(
     if (ctx.call.written) |shared| return dispatchStep(self, ctx, arena, args, saved, shared);
     var output = CallOutput.init(lt.host.gpa, arena, ctx) catch return tools.fail(arena, "out of memory", .{});
     defer output.deinit();
-    const input = if (saved) |value| output.restore(arena, value) catch
-        return tools.fail(arena, "out of memory", .{}) else null;
-    return dispatchStep(self, ctx, arena, args, input, &output);
+    if (ctx.call.saved_output) |saved_out| {
+        output.restore(arena, saved_out) catch return tools.fail(arena, "out of memory", .{});
+    }
+    return dispatchStep(self, ctx, arena, args, saved, &output);
 }
 
 fn dispatchStep(
@@ -3720,8 +3723,8 @@ fn dispatchStep(
         target = lt.base orelse unreachable;
     }
     var result = target.evaluate(ctx, arena, args, saved);
-    if (result.next) |next| {
-        if (ctx.call.written == null) result.next = written.save(arena, next) catch
+    if (result.next != null) {
+        if (ctx.call.written == null) result.saved_output = written.save(arena) catch
             return tools.fail(arena, "out of memory", .{});
         if (!ctx.call.automatic or !result.has_result) return result;
     } else if (ctx.call.written == null and saved != null and !written.isEmpty()) {
@@ -5293,8 +5296,7 @@ fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callco
     const count = pushResult(state, nested.arena, copy);
     if (!nested.manual) return count;
     if (copy.next) |next| {
-        const unwrapped = CallOutput.unwrapState(nested.arena, next) catch outOfMemory(state);
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, nested.arena, unwrapped, .{}) catch
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, nested.arena, next, .{}) catch
             lua.raise(state, "ctx.tools.{s}.step returned invalid state JSON", .{nested.target.name});
         lua.pushToolValue(state, parsed);
     } else c.lua_pushnil(state);

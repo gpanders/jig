@@ -239,6 +239,8 @@ pub const Call = struct {
     /// The output that this call shares with the tool that extends it. Null
     /// when the call has its own output.
     written: ?*CallOutput = null,
+    /// Serialized `CallOutput` carried from a previous continue step.
+    saved_output: ?[]const u8 = null,
 
     pub const RestartPoint = struct {
         pending: *const Latch,
@@ -321,6 +323,7 @@ pub const Call = struct {
         nested.cooperation = null;
         nested.callback = null;
         nested.written = null;
+        nested.saved_output = null;
         return nested;
     }
 
@@ -337,7 +340,7 @@ pub const Call = struct {
                 .call_id => try arena.dupe(u8, self.call_id),
                 .call_summary => try arena.dupe(u8, self.call_summary),
                 .cooperation, .stopped, .detached, .restart, .job_id => null,
-                .detail, .output, .progress, .nested, .callback, .written => null,
+                .detail, .output, .progress, .nested, .callback, .written, .saved_output => null,
             };
         }
         return out;
@@ -690,6 +693,8 @@ pub const Result = struct {
     /// The JSON state of the call's next step. A call whose step returns it
     /// has not finished: `Tool.step` runs the next step from the state.
     next: ?[]const u8 = null,
+    /// Serialized `CallOutput` accumulated before the next step, or null when none.
+    saved_output: ?[]const u8 = null,
 
     /// Structured result JSON for the session journal, or empty when none applies.
     pub fn journalDetails(self: Result) []const u8 {
@@ -880,6 +885,11 @@ pub const Tool = struct {
         return self.drive(ctx, arena, args_json, null, null);
     }
 
+    pub const Checkpoint = struct {
+        state: []const u8,
+        output: []const u8 = "",
+    };
+
     pub fn resumeFrom(
         self: *const Tool,
         ctx: Context,
@@ -887,7 +897,7 @@ pub const Tool = struct {
         args_json: []const u8,
         state_json: []const u8,
     ) Result {
-        return self.drive(ctx, arena, args_json, state_json, null);
+        return self.drive(ctx, arena, args_json, .{ .state = state_json }, null);
     }
 
     pub fn runUntilOffer(self: *const Tool, ctx: Context, arena: Allocator, args: []const u8) Result {
@@ -901,13 +911,18 @@ pub const Tool = struct {
         ctx: Context,
         arena: Allocator,
         args_json: []const u8,
-        restored: ?[]const u8,
+        restored: ?Checkpoint,
         owner: ?Jobs.Handle,
     ) Result {
         std.debug.assert(!(ctx.call.automatic and owner != null));
         if (ctx.call.abort.isSet()) return fail(arena, "interrupted", .{});
-        var pending = if (restored) |state|
-            Result{ .text = "", .has_result = false, .next = state }
+        var pending = if (restored) |saved|
+            Result{
+                .text = "",
+                .has_result = false,
+                .next = saved.state,
+                .saved_output = if (saved.output.len > 0) saved.output else null,
+            }
         else
             self.evaluate(ctx, arena, args_json, null);
         if (pending.next == null) return pending;
@@ -921,10 +936,12 @@ pub const Tool = struct {
         defer scratch.deinit();
         var kept: ?[]u8 = null;
         defer if (kept) |state| backing.free(state);
+        var kept_output: ?[]u8 = null;
+        defer if (kept_output) |out| backing.free(out);
 
         while (pending.next) |state| {
             if (ctx.call.abort.isSet()) return fail(arena, "interrupted", .{});
-            const copy = self.accept(owner, backing, pending, state) catch |err| {
+            const accepted = self.accept(owner, backing, pending, state) catch |err| {
                 if (owner) |job_handle| job_handle.discardCheckpoint(ctx.env.resumable);
                 return switch (err) {
                     error.StateTooLarge => fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes}),
@@ -934,18 +951,27 @@ pub const Tool = struct {
                 };
             };
             if (ctx.call.automatic and pending.has_result) {
-                backing.free(copy);
+                backing.free(accepted.state);
+                if (accepted.output) |out| backing.free(out);
                 if (kept == null) return pending;
                 return owned.dupe(arena, pending) catch fail(arena, "out of memory", .{});
             }
             if (kept) |previous| backing.free(previous);
-            kept = copy;
+            if (kept_output) |previous| backing.free(previous);
+            kept = accepted.state;
+            kept_output = accepted.output;
             if (ctx.call.abort.isSet()) return fail(arena, "interrupted", .{});
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-            pending = self.evaluate(step_ctx, scratch.allocator(), args_json, copy);
+            step_ctx.call.saved_output = kept_output;
+            pending = self.evaluate(step_ctx, scratch.allocator(), args_json, accepted.state);
         }
         return owned.dupe(arena, pending) catch fail(arena, "out of memory", .{});
     }
+
+    const Accepted = struct {
+        state: []u8,
+        output: ?[]u8,
+    };
 
     fn accept(
         self: *const Tool,
@@ -953,15 +979,20 @@ pub const Tool = struct {
         backing: Allocator,
         result: Result,
         state: []const u8,
-    ) (Jobs.Handle.SetNextError || error{ InvalidState, MissingStep })![]u8 {
+    ) (Jobs.Handle.SetNextError || error{ InvalidState, MissingStep })!Accepted {
         if (result.is_error) return error.InvalidState;
         if (!self.hasSteps()) return error.MissingStep;
-        if (state.len > CallOutput.maxStateBytes(state)) return error.StateTooLarge;
+        if (state.len > max_continue_state_bytes) return error.StateTooLarge;
         if (!try std.json.validate(backing, state)) return error.InvalidState;
-        const copy = try backing.dupe(u8, state);
-        errdefer backing.free(copy);
-        if (owner) |job_handle| try job_handle.setNext(copy);
-        return copy;
+        const output = result.saved_output orelse "";
+        if (output.len > CallOutput.max_saved_bytes) return error.StateTooLarge;
+        if (output.len > 0 and !try std.json.validate(backing, output)) return error.InvalidState;
+        const copy_state = try backing.dupe(u8, state);
+        errdefer backing.free(copy_state);
+        const copy_output: ?[]u8 = if (output.len > 0) try backing.dupe(u8, output) else null;
+        errdefer if (copy_output) |buf| backing.free(buf);
+        if (owner) |job_handle| try job_handle.setNext(copy_state, copy_output orelse "");
+        return .{ .state = copy_state, .output = copy_output };
     }
 
     /// Reports whether calls of this tool take a `background` boolean flag

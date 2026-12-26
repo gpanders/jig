@@ -11,7 +11,8 @@ const tools = @import("tools.zig");
 const CallOutput = @This();
 
 const max_kept = 2 * tools.max_output_bytes;
-const saved_prefix = "{\"jig:output\":";
+/// Maximum serialized byte length for saved step output.
+pub const max_saved_bytes = 6 * tools.max_output_bytes + 1024;
 
 pub const Spilled = OutputFile.Spilled;
 
@@ -28,17 +29,12 @@ file: ?OutputFile = null,
 /// override message is supplied. Not written to the spill file.
 note: std.ArrayList(u8) = .empty,
 
-/// Serialized output state attached to a continue step's state JSON.
+/// Serialized output state carried alongside a continue step's state JSON.
 const Saved = struct {
     text: []const u8,
     total: u64,
     file_suffix: u16 = 0,
     file_bytes: u64 = 0,
-};
-
-const SavedState = struct {
-    @"jig:output": Saved,
-    state: std.json.Value,
 };
 
 /// Initializes empty output for `ctx`'s call, allocating any spill file path in `arena`.
@@ -256,9 +252,10 @@ pub fn unshownWithNotes(self: *const CallOutput, arena: Allocator, notes: []cons
     return std.mem.concat(arena, u8, &.{ partial, gap, notes });
 }
 
-/// Wraps `state_json` with output accumulated so far for the next continue step.
-pub fn save(self: *CallOutput, arena: Allocator, state_json: []const u8) Allocator.Error![]const u8 {
-    if (self.isEmpty()) return state_json;
+/// Serializes output accumulated so far for the next continue step, or returns
+/// null when no output has been written.
+pub fn save(self: *CallOutput, arena: Allocator) Allocator.Error!?[]const u8 {
+    if (self.isEmpty()) return null;
     try self.flush();
     const raw_tail = self.tail();
     const aligned = utf8AlignedTail(raw_tail);
@@ -269,22 +266,12 @@ pub fn save(self: *CallOutput, arena: Allocator, state_json: []const u8) Allocat
         .file_suffix = if (self.file) |file| file.suffix else 0,
         .file_bytes = if (self.file) |file| file.bytes else 0,
     };
-    const json = try std.json.Stringify.valueAlloc(arena, saved, .{});
-    return std.mem.concat(arena, u8, &.{ saved_prefix, json, ",\"state\":", state_json, "}" });
+    return try std.json.Stringify.valueAlloc(arena, saved, .{});
 }
 
-/// Maximum byte length allowed for `state_json`. Output embedded by `save` does
-/// not count toward the tool's own continue-state budget.
-pub fn maxStateBytes(state_json: []const u8) usize {
-    if (!std.mem.startsWith(u8, state_json, saved_prefix)) return tools.max_continue_state_bytes;
-    return tools.max_continue_state_bytes + 6 * tools.max_output_bytes + 1024;
-}
-
-/// Restores output embedded in `state_json` by `save` and returns the unwrapped
-/// tool state JSON.
-pub fn restore(self: *CallOutput, arena: Allocator, state_json: []const u8) Allocator.Error![]const u8 {
-    const saved = try parse(arena, state_json) orelse return state_json;
-    const output = saved.@"jig:output";
+/// Restores output serialized by `save`.
+pub fn restore(self: *CallOutput, arena: Allocator, saved_json: []const u8) Allocator.Error!void {
+    const output = try parse(arena, saved_json) orelse return;
     try self.kept.appendSlice(self.gpa, output.text);
     self.total = output.total;
     self.pending = self.kept.items.len;
@@ -292,25 +279,17 @@ pub fn restore(self: *CallOutput, arena: Allocator, state_json: []const u8) Allo
         file.suffix = output.file_suffix;
         file.bytes = output.file_bytes;
     }
-    return std.json.Stringify.valueAlloc(arena, saved.state, .{});
 }
 
-/// Returns the unwrapped tool state JSON when `state_json` carries embedded
-/// output from `save`, or `state_json` unchanged otherwise.
-pub fn unwrapState(arena: Allocator, state_json: []const u8) Allocator.Error![]const u8 {
-    const saved = try parse(arena, state_json) orelse return state_json;
-    return std.json.Stringify.valueAlloc(arena, saved.state, .{});
+/// Returns cleaned output serialized by `save`, or null if none.
+pub fn savedText(arena: Allocator, saved_json: []const u8) Allocator.Error!?[]const u8 {
+    const output = try parse(arena, saved_json) orelse return null;
+    return try clean(arena, output.text);
 }
 
-/// Returns cleaned output embedded in `state_json` by `save`, or null if none.
-pub fn savedText(arena: Allocator, state_json: []const u8) Allocator.Error!?[]const u8 {
-    const saved = try parse(arena, state_json) orelse return null;
-    return try clean(arena, saved.@"jig:output".text);
-}
-
-fn parse(arena: Allocator, state_json: []const u8) Allocator.Error!?SavedState {
-    if (!std.mem.startsWith(u8, state_json, saved_prefix)) return null;
-    return std.json.parseFromSliceLeaky(SavedState, arena, state_json, .{}) catch |err| switch (err) {
+fn parse(arena: Allocator, saved_json: []const u8) Allocator.Error!?Saved {
+    if (saved_json.len == 0) return null;
+    return std.json.parseFromSliceLeaky(Saved, arena, saved_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
@@ -525,19 +504,19 @@ test "output saved with a continue state is restored in the next step" {
 
     const line: [99]u8 = @splat('x');
     const long = line ++ "\n";
-    var state: []const u8 = "{\"n\":1}";
+    var saved_out: ?[]const u8 = null;
     {
         var first: CallOutput = try .init(testing.allocator, arena, ctx);
         defer first.deinit();
-        try testing.expectEqualStrings(state, try first.save(arena, state));
+        try testing.expectEqual(@as(?[]const u8, null), try first.save(arena));
         for (0..tools.max_output_bytes / long.len + 1) |_| try first.write(long);
-        state = try first.save(arena, state);
+        saved_out = try first.save(arena);
     }
-    try testing.expectStringEndsWith((try savedText(arena, state)).?, long);
+    try testing.expectStringEndsWith((try savedText(arena, saved_out.?)).?, long);
 
     var second: CallOutput = try .init(testing.allocator, arena, ctx);
     defer second.deinit();
-    try testing.expectEqualStrings("{\"n\":1}", try second.restore(arena, state));
+    try second.restore(arena, saved_out.?);
     try second.write("last\n");
     const text = try second.finish(arena, "failed");
     try testing.expectStringEndsWith(text.all, long ++ "last\nfailed");
@@ -566,12 +545,11 @@ test "CallOutput save aligns multibyte UTF-8 and sanitizes invalid bytes across 
     @memcpy(prefix[1..4], euro);
     try first.write(prefix);
     try first.write("\xffok\n");
-    const saved = try first.save(arena, "{\"step\":2}");
+    const saved = (try first.save(arena)).?;
 
     var second: CallOutput = try .init(testing.allocator, arena, ctx);
     defer second.deinit();
-    const restored_state = try second.restore(arena, saved);
-    try testing.expectEqualStrings("{\"step\":2}", restored_state);
+    try second.restore(arena, saved);
     try testing.expectEqual(first.total, second.total);
     try testing.expectStringEndsWith(second.kept.items, "\u{FFFD}ok\n");
 }

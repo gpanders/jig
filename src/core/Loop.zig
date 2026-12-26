@@ -4669,6 +4669,7 @@ fn continuingJobs(self: *Loop, arena: Allocator, agent: *const Node) Allocator.E
         .call_id = job.call_id,
         .args_json = job.args_json,
         .state = job.state,
+        .output = job.output,
     };
     return jobs;
 }
@@ -6167,7 +6168,7 @@ fn addResuming(self: *Loop, resuming: *Core.Resuming, owner: *Node, jobs: []cons
     const session = owner.session.require();
     var added: usize = 0;
     for (jobs) |job| {
-        tools.Jobs.validateCheckpoint(self.core.gpa, job.args_json, job.state) catch |err| {
+        tools.Jobs.validateCheckpoint(self.core.gpa, job.args_json, job.state, job.output) catch |err| {
             var buffer: [128]u8 = undefined;
             const warning = std.mem.print(&buffer, "job {d} cannot resume: {t}", .{ job.id, err }) catch
                 "invalid job checkpoint";
@@ -6186,6 +6187,7 @@ fn addResuming(self: *Loop, resuming: *Core.Resuming, owner: *Node, jobs: []cons
                 .call_id = copy.call_id,
                 .args_json = copy.args_json orelse unreachable,
                 .state = copy.state,
+                .output = copy.output,
             },
         }) catch {
             ctx.release();

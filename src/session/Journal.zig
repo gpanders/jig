@@ -427,6 +427,7 @@ pub const Restart = struct {
         call_id: []const u8 = "",
         args_json: ?[]const u8 = null,
         state: []const u8 = "",
+        output: []const u8 = "",
     };
 };
 
