@@ -447,12 +447,15 @@ fn appendInlines(
         .emphasis => |inner| try appendInlines(arena, runs, inner, merge(style, theme.emphasis), link, ctx),
         .strong => |inner| try appendInlines(arena, runs, inner, merge(style, theme.strong), link, ctx),
         .strike => |inner| try appendInlines(arena, runs, inner, merge(style, theme.strike), link, ctx),
-        .link => |target| try appendInlines(
+        .link, .image => |target| try appendInlines(
             arena,
             runs,
-            target.content,
+            if (piece == .image and target.content.len == 0) &.{.{ .text = .{
+                .text = target.url,
+                .pieces = &.{},
+            } }} else target.content,
             merge(style, theme.link),
-            .{ .uri = target.url },
+            if (piece == .image and link.uri.len > 0) link else .{ .uri = target.url },
             ctx,
         ),
         .soft_break => |span| try runs.append(
@@ -1275,6 +1278,23 @@ test "markup shows as styles, not as its characters" {
     try testing.expect(!cellAt(sub, 0, 0).?.style.bold);
     try testing.expectEqual(strong_fg, cellAt(sub, 2, 3).?.style.fg);
     try testing.expect(cellAt(sub, 2, 3).?.style.italic);
+}
+
+test "an image in a link opens the target of the link" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const surface = try drawText(arena_state.allocator(), "[![a cat](cat.png)](page)", 60);
+    try testing.expectEqualStrings("page", cellAt(surface, 0, 0).?.link.uri);
+}
+
+test "an image shows as a link with its description or its URL" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const surface = try drawText(arena, "see ![a cat](cat.png) and ![](dog.png)", 60);
+    try testing.expectEqualStrings("see a cat and dog.png", try rowText(arena, surface, 0));
+    try testing.expectEqualStrings("cat.png", cellAt(surface, 4, 0).?.link.uri);
+    try testing.expectEqualStrings("dog.png", cellAt(surface, 14, 0).?.link.uri);
 }
 
 test "paragraph wraps at width while soft breaks join lines" {

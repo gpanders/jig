@@ -74,3 +74,8 @@ test("a line end in a prompt is a line break", () => {
 test("a URL without markup is a link", () => {
   assert.match(renderMarkdownBlocks("see https://example.com/漢.")[0], /<a href="https:\/\/example.com\/%E6%BC%A2"[^>]*>https:\/\/example.com\/漢<\/a>\./);
 });
+
+test("an image shows only when its data is in the text", () => {
+  assert.match(renderMarkdownBlocks("![a](https://a.example/x.png)")[0], /^<p><a href="https:\/\/a.example\/x.png"[^>]*>a<\/a><\/p>\n$/);
+  assert.equal(renderMarkdownBlocks("![a](data:image/png;base64,QQ==)")[0], '<p><img src="data:image/png;base64,QQ==" alt="a" /></p>\n');
+});

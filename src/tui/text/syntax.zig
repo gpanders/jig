@@ -1063,7 +1063,7 @@ fn collectMarkdownInlines(
                 }
                 try collectMarkdownInlines(arena, code, children, raw, order);
             },
-            .link => |link| {
+            .link, .image => |link| {
                 if (inlinesSpan(link.content)) |span| {
                     try pushRawRange(arena, raw, order, span.start, span.end, .function, code.len);
                 }
@@ -1089,7 +1089,7 @@ fn inlinesSpan(inlines: []const markdown.Inline) ?md_source.Span {
         const span: ?md_source.Span = switch (item) {
             .text, .code => |t| textSpan(t),
             .strong, .emphasis, .strike => |children| inlinesSpan(children),
-            .link => |link| inlinesSpan(link.content),
+            .link, .image => |link| inlinesSpan(link.content),
             .soft_break, .hard_break => |s| if (s.start < s.end) s else null,
         };
         if (span) |s| {

@@ -68,6 +68,7 @@ fn write(arena: Allocator, text: []const u8, breaks: bool) !void {
         try html.appendSlice(arena, try markdown.toHtml(arena, &.{block}, .{
             .breaks = breaks,
             .link_attributes = " target=\"_blank\" rel=\"noopener noreferrer\"",
+            .remote_images = false,
             .code = &writeCode,
         }));
         end.* = @intCast(html.items.len);

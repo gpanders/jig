@@ -1,5 +1,5 @@
 //! CommonMark + GFM (tables and strikethrough) parser for model output. Omits
-//! raw HTML and images; unrecognized syntax stays
+//! raw HTML; unrecognized syntax stays
 //! as plain text so no content is dropped.
 
 const std = @import("std");
@@ -20,6 +20,8 @@ pub const Inline = union(enum) {
     strong: []const Inline,
     strike: []const Inline,
     link: Link,
+    /// The content is the description of the image.
+    image: Link,
     /// The span holds the line end and the markup around it.
     soft_break: Span,
     hard_break: Span,
@@ -992,7 +994,18 @@ const Token = union(enum) {
     /// A URL without markup. It is text inside another link.
     bare_link: struct { range: Range, url: []const u8 },
     /// A `[` that may start a link.
-    bracket: struct { at: u32, active: bool },
+    bracket: Bracket,
+};
+
+const Bracket = struct {
+    at: u32,
+    active: bool,
+    /// The bracket follows a `!`, where `at` points.
+    image: bool,
+
+    fn len(self: Bracket) u32 {
+        return if (self.image) 2 else 1;
+    }
 };
 
 fn isPunctuation(char: u8) bool {
@@ -1192,8 +1205,13 @@ const Inlines = struct {
                     continue;
                 },
                 '[' => {
-                    try self.flush(plain_start, index);
-                    try self.tokens.append(arena, .{ .bracket = .{ .at = @intCast(index), .active = true } });
+                    const image = index > plain_start and text[index - 1] == '!';
+                    const at = if (image) index - 1 else index;
+                    try self.flush(plain_start, at);
+                    try self.tokens.append(
+                        arena,
+                        .{ .bracket = .{ .at = @intCast(at), .active = true, .image = image } },
+                    );
                     index += 1;
                     plain_start = index;
                     continue;
@@ -1343,12 +1361,13 @@ const Inlines = struct {
             return index + 1;
         };
         const bracket = tokens.items[open].bracket;
+        const content_at = bracket.at + bracket.len();
         const destination = if (!bracket.active)
             null
         else
-            try linkDestination(arena, self.input.text, index + 1) orelse try self.reference(bracket.at, index);
+            try linkDestination(arena, self.input.text, index + 1) orelse try self.reference(content_at - 1, index);
         const found = destination orelse {
-            tokens.items[open] = .{ .text = range(bracket.at, bracket.at + 1) };
+            tokens.items[open] = .{ .text = range(bracket.at, content_at) };
             try tokens.append(arena, .{ .text = range(index, index + 1) });
             return index + 1;
         };
@@ -1360,19 +1379,13 @@ const Inlines = struct {
         }
         try self.processEmphasis(open + 1);
         const content = try self.toInlines(tokens.items[open + 1 ..]);
-        try self.node(bracket.at, found.end, bracket.at + 1, index);
+        try self.node(bracket.at, found.end, content_at, index);
         tokens.shrinkRetainingCapacity(open);
-        try tokens.append(
-            arena,
-            .{ .node = .{ .link = .{
-                .url = found.target.url,
-                .title = found.target.title,
-                .content = content,
-            } } },
-        );
-        // A link holds no other link.
+        const link: Inline.Link = .{ .url = found.target.url, .title = found.target.title, .content = content };
+        try tokens.append(arena, .{ .node = if (bracket.image) .{ .image = link } else .{ .link = link } });
+        if (bracket.image) return found.end;
         for (tokens.items[0..open]) |*token| {
-            if (token.* == .bracket) token.bracket.active = false;
+            if (token.* == .bracket and !token.bracket.image) token.bracket.active = false;
         }
         return found.end;
     }
@@ -1504,7 +1517,7 @@ const Inlines = struct {
                     .text => |text| text.end - text.start,
                     .replaced => |replaced| replaced.text.len,
                     .delimiter => |delimiter| delimiter.len,
-                    .bracket => 1,
+                    .bracket => |bracket| bracket.len(),
                     .node, .bare_link => unreachable,
                 };
             }
@@ -1532,7 +1545,7 @@ const Inlines = struct {
                 self.span(replaced.range.start, replaced.range.end),
             ),
             .delimiter => |delimiter| try out.appendFrom(arena, self.input, delimiter.at, delimiter.at + delimiter.len),
-            .bracket => |bracket| try out.appendFrom(arena, self.input, bracket.at, bracket.at + 1),
+            .bracket => |bracket| try out.appendFrom(arena, self.input, bracket.at, bracket.at + bracket.len()),
             .node, .bare_link => unreachable,
         };
         return out.finish();
@@ -1785,6 +1798,8 @@ pub const HtmlOptions = struct {
     breaks: bool = false,
     /// Attributes for the tag of each link, after a space.
     link_attributes: []const u8 = "",
+    /// Show images that need a request. When false, such an image is a link.
+    remote_images: bool = true,
     /// Appends the HTML of a code block.
     code: *const fn (Allocator, *std.ArrayList(u8), Block.Code) Allocator.Error!void = &htmlCode,
 };
@@ -1818,6 +1833,7 @@ const Html = struct {
     arena: Allocator,
     out: *std.ArrayList(u8),
     options: HtmlOptions,
+    in_link: bool = false,
 
     fn writeBlocks(self: Html, blocks: []const Block, tight: bool) Allocator.Error!void {
         const arena = self.arena;
@@ -1919,26 +1935,59 @@ const Html = struct {
             .emphasis => |inner| try self.wrap("em", inner),
             .strong => |inner| try self.wrap("strong", inner),
             .strike => |inner| try self.wrap("del", inner),
-            .link => |link| {
-                if (!isSafe(link.url)) {
-                    try self.writeInlines(link.content);
+            .link => |link| try self.writeLink(link),
+            .image => |image| {
+                const embedded = std.ascii.startsWithIgnoreCase(image.url, "data:image/");
+                if (!embedded and (!self.options.remote_images or !isSafe(image.url))) {
+                    const url: []const Inline = &.{.{ .text = .{ .text = image.url, .pieces = &.{} } }};
+                    const shown = if (image.content.len > 0) image.content else url;
+                    if (self.in_link) {
+                        try self.writeInlines(shown);
+                    } else {
+                        try self.writeLink(.{ .url = image.url, .title = image.title, .content = shown });
+                    }
                     continue;
                 }
-                try out.appendSlice(arena, "<a href=\"");
-                try escape(arena, out, link.url);
+                try out.appendSlice(arena, "<img src=\"");
+                try escape(arena, out, image.url);
+                try out.appendSlice(arena, "\" alt=\"");
+                try self.writePlain(image.content);
                 try out.append(arena, '"');
-                if (link.title.len > 0) {
-                    try out.appendSlice(arena, " title=\"");
-                    try escape(arena, out, link.title);
-                    try out.append(arena, '"');
-                }
-                try out.appendSlice(arena, self.options.link_attributes);
-                try out.append(arena, '>');
-                try self.writeInlines(link.content);
-                try out.appendSlice(arena, "</a>");
+                try self.writeTitle(image.title);
+                try out.appendSlice(arena, " />");
             },
             .soft_break => try out.appendSlice(arena, if (self.options.breaks) "<br />\n" else "\n"),
             .hard_break => try out.appendSlice(arena, "<br />\n"),
+        };
+    }
+
+    fn writeLink(self: Html, link: Inline.Link) Allocator.Error!void {
+        if (!isSafe(link.url)) return self.writeInlines(link.content);
+        try self.out.appendSlice(self.arena, "<a href=\"");
+        try escape(self.arena, self.out, link.url);
+        try self.out.append(self.arena, '"');
+        try self.writeTitle(link.title);
+        try self.out.appendSlice(self.arena, self.options.link_attributes);
+        try self.out.append(self.arena, '>');
+        const content: Html = .{ .arena = self.arena, .out = self.out, .options = self.options, .in_link = true };
+        try content.writeInlines(link.content);
+        try self.out.appendSlice(self.arena, "</a>");
+    }
+
+    fn writeTitle(self: Html, title: []const u8) Allocator.Error!void {
+        if (title.len == 0) return;
+        try self.out.appendSlice(self.arena, " title=\"");
+        try escape(self.arena, self.out, title);
+        try self.out.append(self.arena, '"');
+    }
+
+    /// Writes the text of `inlines` without its markup.
+    fn writePlain(self: Html, inlines: []const Inline) Allocator.Error!void {
+        for (inlines) |piece| switch (piece) {
+            .text, .code => |text| try escape(self.arena, self.out, text.text),
+            .emphasis, .strong, .strike => |inner| try self.writePlain(inner),
+            .link, .image => |link| try self.writePlain(link.content),
+            .soft_break, .hard_break => try self.out.append(self.arena, '\n'),
         };
     }
 
@@ -2039,6 +2088,35 @@ test "the parse matches CommonMark and GFM for each supported construct" {
         }
     }
     try testing.expectEqual(0, failed);
+}
+
+test "an image that needs a request is a link when remote images are off" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "![a *b*](https://a.com/x.png) ![](y.png) ![c](data:image/png;base64,QQ==) ![d](javascript:x)";
+    const blocks = (try parse(arena, text, .{})).blocks;
+    try testing.expectEqualStrings(
+        "<p><a href=\"https://a.com/x.png\">a <em>b</em></a> <a href=\"y.png\">y.png</a> " ++
+            "<img src=\"data:image/png;base64,QQ==\" alt=\"c\" /> d</p>\n",
+        try toHtml(arena, blocks, .{ .remote_images = false }),
+    );
+    try testing.expectEqualStrings(
+        "<p><img src=\"https://a.com/x.png\" alt=\"a b\" /> <img src=\"y.png\" alt=\"\" /> " ++
+            "<img src=\"data:image/png;base64,QQ==\" alt=\"c\" /> d</p>\n",
+        try toHtml(arena, blocks, .{}),
+    );
+}
+
+test "an image in a link shows its description in that link when remote images are off" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const blocks = (try parse(arena, "[![a](x.png) *![](y.png)*](z)", .{})).blocks;
+    try testing.expectEqualStrings(
+        "<p><a href=\"z\">a <em>y.png</em></a></p>\n",
+        try toHtml(arena, blocks, .{ .remote_images = false }),
+    );
 }
 
 test "a URL without markup is a link up to the punctuation at its end" {
@@ -2146,7 +2224,6 @@ const Missing = enum {
     raw_html,
     /// Only common named entities are known; the full list has over 2000.
     entity,
-    image,
     /// A tab right after the marker of a list item or a quote.
     tab_after_marker,
     /// A lazy line in a quote that looks like the underline of a heading.
@@ -2157,7 +2234,6 @@ const Missing = enum {
 const missing_sections = [_]struct { []const u8, Missing }{
     .{ "HTML blocks", .raw_html },
     .{ "Raw HTML", .raw_html },
-    .{ "Images", .image },
 };
 
 /// Examples in the other sections that need one of those constructs.
@@ -2170,9 +2246,6 @@ const missing_examples = [_]struct { why: Missing, examples: []const u32 }{
     } },
     .{ .why = .entity, .examples = &.{
         25, 31, 32, 33, 34, 503,
-    } },
-    .{ .why = .image, .examples = &.{
-        517, 520, 531,
     } },
     .{ .why = .tab_after_marker, .examples = &.{
         6, 7,
@@ -2225,7 +2298,7 @@ test "the parse matches every example of the CommonMark spec that needs only wha
         } else if (matches) passed += 1;
     }
     try testing.expectEqual(0, wrong);
-    try testing.expectEqual(538, passed);
+    try testing.expectEqual(563, passed);
 }
 
 const Mapper = struct {
@@ -2274,7 +2347,7 @@ const Mapper = struct {
         for (inlines) |piece| switch (piece) {
             .text, .code => |text| try self.checkText(text),
             .emphasis, .strong, .strike => |inner| try self.checkInlines(inner),
-            .link => |link| try self.checkInlines(link.content),
+            .link, .image => |link| try self.checkInlines(link.content),
             .soft_break, .hard_break => |span| {
                 try testing.expect(span.start >= self.end);
                 try testing.expect(span.start <= span.end and span.end <= self.text.len);
@@ -2399,7 +2472,7 @@ fn checkInlineSpans(inlines: []const Inline, input_len: usize) !void {
     for (inlines) |item| switch (item) {
         .text, .code => |shown| try checkTextSpans(shown, input_len),
         .emphasis, .strong, .strike => |children| try checkInlineSpans(children, input_len),
-        .link => |link| try checkInlineSpans(link.content, input_len),
+        .link, .image => |link| try checkInlineSpans(link.content, input_len),
         .soft_break, .hard_break => |span| {
             try testing.expect(span.start <= span.end);
             try testing.expect(span.end <= input_len);
