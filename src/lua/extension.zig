@@ -1111,6 +1111,12 @@ pub const Host = struct {
             c.lua_pushcclosure(state, entry[1], 1);
             c.lua_setglobal(state, entry[0]);
         }
+        if (c.lua_getglobal(state, "os") == c.LUA_TTABLE) {
+            c.lua_pushlightuserdata(state, self);
+            c.lua_pushcclosure(state, osGetenv, 1);
+            c.lua_setfield(state, -2, "getenv");
+        }
+        c.lua_settop(state, -2);
         _ = c.luaL_newmetatable(state, dialog_meta);
         c.lua_createtable(state, 0, 2);
         c.lua_pushlightuserdata(state, self);
@@ -8840,6 +8846,22 @@ fn readAt(state: State, comptime T: type, arena: Allocator, index: c_int, who: [
         error.MissingField => lua.raise(state, "{s}: a table in it lacks a required field", .{who}),
         else => lua.raise(state, "{s}: a field has a value of the wrong type ({t})", .{ who, err }),
     };
+}
+
+fn osGetenv(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    const host = Host.of(state);
+    const name = lua.checkString(state, 1);
+    const environ = host.environ orelse {
+        c.lua_pushnil(state);
+        return 1;
+    };
+    const value = environ.get(name) orelse {
+        c.lua_pushnil(state);
+        return 1;
+    };
+    lua.pushString(state, value);
+    return 1;
 }
 
 fn varsGet(state_or_null: ?State) callconv(.c) c_int {

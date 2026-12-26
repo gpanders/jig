@@ -1890,8 +1890,10 @@ test "built jig consumes the restart ID before init.lua and reloads UI options i
     try tc.init(testing.io);
     defer tc.deinit();
     try tc.environ.put("JIG_RESTART_ID", "123");
+    try tc.environ.put("JIG_TEST_ENV", "ok");
     try tc.writeInit(
         \\assert(os.getenv("JIG_RESTART_ID") == nil)
+        \\assert(os.getenv("JIG_TEST_ENV") == "ok")
         \\assert(jig.exec({"/bin/sh", "-c", 'test -z "$JIG_RESTART_ID"'}).ok)
         \\jig.vars.set("phase", "v1")
         \\jig.vars.set("stale", "gone")
@@ -2526,6 +2528,7 @@ test "built jig with --log-file writes structured HTTP and retry logs" {
         \\}}
         \\jig.agents.default = {{ model = "demo/fast" }}
     , .{port}));
+    try tc.environ.put("JIG_RESTART_ID", "123");
     try tc.start(&.{ "serve", "--stdio", "--no-session", "--log-file", "core.log" });
     try tc.attachAndRun("ping");
     try testing.expectEqualStrings("ok", try tc.messages.text(arena));

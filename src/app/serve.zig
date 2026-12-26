@@ -2,7 +2,6 @@ const std = @import("std");
 
 const vaxis = @import("vaxis");
 
-const base_env = @import("../base/env.zig");
 const Latch = @import("../base/Latch.zig");
 const paths = @import("../base/paths.zig");
 const RetireQueue = @import("../base/ref_counted.zig").RetireQueue;
@@ -1051,10 +1050,10 @@ pub const Reloader = struct {
 
 const restart_key = "JIG_RESTART_ID";
 
-pub fn takeRestartId(env: *std.process.Environ.Map) !?u64 {
+pub fn takeRestartId(env: *std.process.Environ.Map) ?u64 {
     const value = env.get(restart_key) orelse return null;
     const id = std.fmt.parseInt(u64, value, 10) catch null;
-    try base_env.unset(env, restart_key);
+    _ = env.swapRemove(restart_key);
     return id;
 }
 

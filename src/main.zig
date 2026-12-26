@@ -79,15 +79,9 @@ fn fail(comptime format: []const u8, args: anytype) noreturn {
 
 pub fn main(start: std.process.Init) !void {
     if (!start.environ_map.contains("JIG_RESTART_ID")) return run(start, null);
-    const id = try serve.takeRestartId(start.environ_map);
+    const id = serve.takeRestartId(start.environ_map);
     var init = start;
     init.minimal.environ = .{ .block = try init.environ_map.createPosixBlock(init.arena.allocator(), .{}) };
-    var threaded: std.Io.Threaded = .init(init.gpa, .{
-        .argv0 = .init(init.minimal.args),
-        .environ = init.minimal.environ,
-    });
-    defer threaded.deinit();
-    init.io = threaded.io();
     return run(init, id);
 }
 
@@ -716,7 +710,6 @@ test {
     _ = @import("testing/GuardAllocator.zig");
     _ = @import("base/browser.zig");
     _ = @import("base/cli.zig");
-    _ = @import("base/env.zig");
     _ = @import("base/paths.zig");
     _ = @import("base/pending.zig");
     _ = @import("runtime/peer.zig");
