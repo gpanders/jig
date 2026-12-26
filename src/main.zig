@@ -62,9 +62,8 @@ fn logTo(io: std.Io, path: []const u8) !void {
     const file = try std.Io.Dir.cwd().createFile(io, path, .{ .permissions = .fromMode(0o600) });
     defer if (file.handle != std.posix.STDERR_FILENO) file.close(io);
     // std.Io has no way to replace a standard stream; use std once it does.
-    const system = std.posix.system;
     while (true) {
-        switch (std.posix.errno(system.dup2(file.handle, std.posix.STDERR_FILENO))) {
+        switch (std.posix.errno(std.posix.system.dup2(file.handle, std.posix.STDERR_FILENO))) {
             .SUCCESS => return,
             .INTR => continue,
             else => return error.Unexpected,
@@ -78,7 +77,21 @@ fn fail(comptime format: []const u8, args: anytype) noreturn {
     std.process.exit(1);
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(start: std.process.Init) !void {
+    if (!start.environ_map.contains("JIG_RESTART_ID")) return run(start, null);
+    const id = try serve.takeRestartId(start.environ_map);
+    var init = start;
+    init.minimal.environ = .{ .block = try init.environ_map.createPosixBlock(init.arena.allocator(), .{}) };
+    var threaded: std.Io.Threaded = .init(init.gpa, .{
+        .argv0 = .init(init.minimal.args),
+        .environ = init.minimal.environ,
+    });
+    defer threaded.deinit();
+    init.io = threaded.io();
+    return run(init, id);
+}
+
+fn run(init: std.process.Init, restart_id: ?u64) !void {
     const gpa = init.gpa;
     const io = init.io;
 
@@ -563,8 +576,10 @@ pub fn main(init: std.process.Init) !void {
     agent_kinds.definitions = found_agents.definitions;
     agent_kinds.root_agent = found_agents.root;
     var replacer: serve.Replacer = .{
+        .env = init.environ_map,
+        .restart_id = restart_id,
         .io = io,
-        .arena = arena,
+        .gpa = gpa,
         .exe = exe,
         .args = own_args,
         .stdio = .init(parsed.stdio),

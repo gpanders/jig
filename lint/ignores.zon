@@ -9,7 +9,7 @@
         .{ .path = "base/log.zig", .bare = 4 },
         .{ .path = "base/pending.zig", .bare = 2 },
         .{ .path = "base/tripwire.zig", .bare = 1 },
-        .{ .path = "core/Loop.zig", .bare = 6 },
+        .{ .path = "core/Loop.zig", .bare = 4 },
         .{ .path = "core/Session.zig", .bare = 4 },
         .{ .path = "core/core.zig", .bare = 10 },
         .{ .path = "lua/extension.zig", .bare = 15 },

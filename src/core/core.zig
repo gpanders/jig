@@ -98,6 +98,7 @@ pub const Core = struct {
     surface_converters: SurfaceConverter,
     /// The root's jobs that the loop resumes when it starts.
     restart_jobs: []const Journal.Restart.Job = &.{},
+    restart_id: ?u64 = null,
     /// The loop changes it, `full_names` and the selections of `sessions`
     /// together while it holds `status_lock`. Other tasks read them while
     /// they hold it.
@@ -867,6 +868,7 @@ pub const Core = struct {
         /// The root's jobs to resume from the earlier core's restart record.
         /// The core keeps a copy.
         restart_jobs: []const Journal.Restart.Job = &.{},
+        restart_id: ?u64 = null,
         used: meter.Used = .{},
         /// The last request of the earlier conversation. The core keeps a
         /// copy.
@@ -995,7 +997,13 @@ pub const Core = struct {
     /// only on failure.
     pub const Restart = struct {
         ctx: *anyopaque,
-        run: *const fn (ctx: *anyopaque, session_id: []const u8, model: ?[]const u8, level: protocol.Level) anyerror,
+        run: *const fn (
+            ctx: *anyopaque,
+            session_id: []const u8,
+            model: ?[]const u8,
+            level: protocol.Level,
+            restart_id: ?u64,
+        ) anyerror,
         /// Stops reading client input before a latched restart broadcasts
         /// `restarting` and execs.
         pause: ?*const fn (ctx: *anyopaque) void = null,
@@ -1250,6 +1258,7 @@ pub const Core = struct {
         );
         defer freeInitialSurfaces(gpa, initial_surfaces);
         try self.surfaces.loadInitial(initial_surfaces);
+        self.restart_id = options.restart_id;
         self.restart_jobs = try owned_mem.dupe(gpa, options.restart_jobs);
         errdefer owned_mem.deinit(gpa, self.restart_jobs);
         self.places.inner.current_first = &self.first_place;
@@ -5942,7 +5951,7 @@ pub const Core = struct {
         var inherited = try resolveRestoredAgent(arena, parent, place, name);
         if (loaded.meta.limits) |saved| inherited.limits = .{ .turns = saved.turns, .time = saved.time };
         const selection = self.restoredSelection(&inherited, caller, parent.selection, loaded.selection);
-        const jobs = try owned_mem.dupe(gpa, loaded.restart_jobs);
+        const jobs = try owned_mem.dupe(gpa, loaded.jobsForRestart(self.restart_id));
         errdefer owned_mem.deinit(gpa, jobs);
         const resume_run = loaded.resume_run;
         const session = try Session.restore(self, .{
@@ -11445,6 +11454,7 @@ fn hasAction(hints: []const ui_status.Hint, name: []const u8) bool {
 const FailingRestart = struct {
     io: std.Io,
     asked: bool = false,
+    id: ?u64 = null,
     model: ?[]const u8 = null,
     level: ?protocol.Level = null,
     called: std.Io.Event = .unset,
@@ -11462,9 +11472,16 @@ const FailingRestart = struct {
         self.cancelled.set(self.io);
     }
 
-    fn run(ctx: *anyopaque, _: []const u8, model: ?[]const u8, level: protocol.Level) anyerror {
+    fn run(
+        ctx: *anyopaque,
+        _: []const u8,
+        model: ?[]const u8,
+        level: protocol.Level,
+        restart_id: ?u64,
+    ) anyerror {
         const self: *FailingRestart = @ptrCast(@alignCast(ctx));
         self.asked = true;
+        self.id = restart_id;
         self.model = model;
         self.level = level;
         self.called.set(self.io);
@@ -11811,6 +11828,7 @@ test "restart pauses a multi-turn child agent at turn boundary and resumes it wi
         options2.history = opened.history;
         options2.posts = opened.posts;
         opened.history = .empty;
+        options2.restart_id = opened.restart_id;
         options2.restart_jobs = opened.restart_jobs;
         options2.registry = &registry2;
         var resumed: Harness = undefined;
@@ -11976,6 +11994,7 @@ test "a restart resumes a job with its id and original arguments once its tool i
         options2.history = opened.history;
         options2.posts = opened.posts;
         opened.history = .empty;
+        options2.restart_id = opened.restart_id;
         options2.restart_jobs = &.{
             .{ .id = 2, .tool = "waiter", .state = "false" },
             .{ .id = 3, .tool = "waiter", .args_json = "{", .state = "false" },
@@ -12272,6 +12291,8 @@ test "restart preserves idle child's resuming continuing job before parent agent
             options.journal = journal;
             options.registry = &registry;
             options.restart = restart.hook();
+            var watcher: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+            defer watcher.deinit();
             var harness: Harness = undefined;
             try harness.initOptions(io, &.{
                 .{
@@ -12296,6 +12317,34 @@ test "restart preserves idle child's resuming continuing job before parent agent
             waiter.entered.waitUncancelable(io);
             try harness.script.waitForStep(3);
             try harness.waitIdle("1");
+            try harness.subscribeFrom(watcher.deliveries());
+            try watcher.waitFor(.replay_ended, 1);
+            defer Loop.restart_tw.reset();
+            var stale: ?u64 = null;
+            for (0..3) |index| {
+                const notices = watcher.count(.notice);
+                switch (index) {
+                    0 => Loop.restart_tw.errorAlways(.snapshot, error.OutOfMemory),
+                    1 => Loop.restart_tw.errorAlways(.session, error.AccessDenied),
+                    else => Loop.restart_tw.errorAfter(.write, error.NoSpaceLeft, 1),
+                }
+                try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+                try restart.cancelled.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+                try testing.expect(!restart.asked);
+                try watcher.waitFor(.notice, notices + 1);
+                const notice = watcher.events.items[watcher.events.items.len - 1].notice;
+                try testing.expectStringStartsWith(notice.text(), "cannot restart:");
+                try Loop.restart_tw.end(.reset);
+                restart.cancelled.reset();
+            }
+            {
+                const bytes = try tmp.dir.readFileAlloc(io, root_file, arena, .limited(256 * 1024));
+                var partial = try Journal.parse(testing.allocator, bytes);
+                defer partial.deinit(testing.allocator);
+                stale = partial.restart_id;
+                try testing.expect(stale != null);
+                try testing.expectEqual(0, partial.jobsForRestart(null).len);
+            }
             try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
             try restart.called.waitTimeout(
                 io,
@@ -12307,6 +12356,9 @@ test "restart preserves idle child's resuming continuing job before parent agent
             var child_loaded = try Journal.parse(testing.allocator, child_at_exec);
             defer child_loaded.deinit(testing.allocator);
             try testing.expect(!child_loaded.resume_run);
+            try testing.expectEqual(restart.id, child_loaded.restart_id);
+            try testing.expect(child_loaded.restart_id != stale);
+            try testing.expectEqual(0, child_loaded.jobsForRestart(stale).len);
             try testing.expectEqual(1, child_loaded.restart_jobs.len);
             root_at_exec = try tmp.dir.readFileAlloc(io, root_file, arena, .limited(256 * 1024));
         }
@@ -12348,6 +12400,7 @@ test "restart preserves idle child's resuming continuing job before parent agent
         options2.history = opened.history;
         options2.posts = opened.posts;
         opened.history = .empty;
+        options2.restart_id = opened.restart_id;
         options2.restart_jobs = &extra_jobs;
         options2.registry = &registry2;
         var resumed: Harness = undefined;
@@ -13496,52 +13549,73 @@ test "prompts submitted while a restart waits on a background job stay queued an
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var tmp: helpers.TempDir = try .init(io);
-        defer tmp.cleanup();
-        const journal = try testing.allocator.create(Journal);
-        try journal.create(io, tmp.dir, "20261202T190005-01234567", tmp.path());
+        for ([_]bool{ true, false }) |fail_flush| {
+            var tmp: helpers.TempDir = try .init(io);
+            defer tmp.cleanup();
+            const journal = try testing.allocator.create(Journal);
+            try journal.create(io, tmp.dir, "20261202T190005-01234567", tmp.path());
 
-        var kinds: tools.agent.Agents = .{};
-        const registry = try agentRegistry(arena, &kinds);
-        var restart: FailingRestart = .{ .io = io };
-        var options = testOptions(&.{});
-        options.session_id = "20261202T190005-01234567";
-        options.session_dir = tmp.dir;
-        options.registry = &registry;
-        options.restart = restart.hook();
-        options.journal = journal;
-        var harness: Harness = undefined;
-        try harness.initOptions(io, &.{
-            .{
-                .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
-                .finish = .tool_calls,
-                .prompt = "go",
-            },
-            .{ .text = &.{"waiting"}, .prompt = "go" },
-            .{ .text = &.{"found"}, .hold = true, .prompt = "look" },
-        }, options);
-        defer harness.deinit();
-        harness.log.skip = protocol_testing.isActionState;
+            var kinds: tools.agent.Agents = .{};
+            const registry = try agentRegistry(arena, &kinds);
+            var restart: FailingRestart = .{ .io = io };
+            var options = testOptions(&.{});
+            options.session_id = "20261202T190005-01234567";
+            options.session_dir = tmp.dir;
+            options.registry = &registry;
+            options.restart = restart.hook();
+            options.journal = journal;
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{
+                .{
+                    .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
+                    .finish = .tool_calls,
+                    .prompt = "go",
+                },
+                .{ .text = &.{"waiting"}, .prompt = "go" },
+                .{ .text = &.{"found"}, .hold = true, .prompt = "look" },
+                .{ .text = &.{"resumed"}, .prompt = "after restart" },
+                .{ .text = &.{"done"} },
+            }, options);
+            defer harness.deinit();
+            harness.log.skip = protocol_testing.isActionState;
 
-        try harness.run("go");
-        const prompts_before = harness.log.count(.prompt_started);
-        const queued_before = harness.log.count(.queued_prompt);
-        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
-        try harness.log.waitFor(.restart_pending, 1);
+            try harness.run("go");
+            const prompts_before = harness.log.count(.prompt_started);
+            const queued_before = harness.log.count(.queued_prompt);
+            try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+            try harness.log.waitFor(.restart_pending, 1);
 
-        try harness.submit("after restart");
-        try harness.log.waitFor(.queued_prompt, queued_before + 1);
-        _ = try harness.roundTrip(.{ .status = .{} });
-        try testing.expectEqual(prompts_before, harness.log.count(.prompt_started));
+            try harness.submit("after restart");
+            try harness.log.waitFor(.queued_prompt, queued_before + 1);
+            _ = try harness.roundTrip(.{ .status = .{} });
+            try testing.expectEqual(prompts_before, harness.log.count(.prompt_started));
 
-        harness.script.release();
-        try restart.called.waitTimeout(
-            io,
-            .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
-        );
-        try testing.expect(restart.asked);
-        try testing.expect(try journalResumeRun(harness.core.root.journal.?));
-        try harness.log.waitFor(.prompt_started, prompts_before + 1);
+            defer Loop.restart_tw.reset();
+            if (fail_flush) Loop.restart_tw.errorAlways(.input, error.OutOfMemory);
+            harness.script.release();
+            if (fail_flush) {
+                try harness.log.waitFor(.notice, 1);
+                try Loop.restart_tw.end(.reset);
+                try harness.waitIdle("");
+                const bytes = try harness.core.root.journal.?.snapshot(arena);
+                var loaded = try Journal.parse(testing.allocator, bytes);
+                defer loaded.deinit(testing.allocator);
+                var count: usize = 0;
+                for (loaded.history.items(.message)) |message| {
+                    if (message == .user and std.mem.eql(u8, message.user.text, "after restart")) count += 1;
+                }
+                try testing.expectEqual(1, count);
+                try testing.expect(!restart.asked);
+                continue;
+            }
+            try restart.called.waitTimeout(
+                io,
+                .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+            );
+            try testing.expect(restart.asked);
+            try testing.expect(try journalResumeRun(harness.core.root.journal.?));
+            try harness.log.waitFor(.prompt_started, prompts_before + 1);
+        }
     }
 }
 
@@ -34066,7 +34140,7 @@ test "restart prepares a script job before replacement and keeps the loop respon
     const Probe = struct {
         const Self = @This();
         const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
-        scenario: enum { cancel, replace, reject, late, quit },
+        scenario: enum { cancel, replace, journal, reject, late, quit },
         arrived: std.Io.Event = .unset,
         admit: std.Io.Event = .unset,
         entered: std.Io.Event = .unset,
@@ -34114,8 +34188,9 @@ test "restart prepares a script job before replacement and keeps the loop respon
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = try sim.io(0);
+        const simulated = try sim.io(0);
         for (std.meta.tags(@FieldType(Probe, "scenario"))) |scenario| {
+            const io = if (scenario == .journal) testing.io else simulated;
             var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
@@ -34132,6 +34207,19 @@ test "restart prepares a script job before replacement and keeps the loop respon
             var release: std.Io.Event = .unset;
             var restart: FailingRestart = .{ .io = io, .release = &release };
             var options = testOptions(&.{});
+            var tmp: ?helpers.TempDir = null;
+            defer if (tmp) |*dir| dir.cleanup();
+            defer Loop.restart_tw.reset();
+            if (scenario == .journal) {
+                tmp = try .init(io);
+                const sid = "20261211T190003-01234567";
+                const journal = try testing.allocator.create(Journal);
+                try journal.create(io, tmp.?.dir, sid, tmp.?.path());
+                options.session_id = sid;
+                options.session_dir = tmp.?.dir;
+                options.journal = journal;
+                Loop.restart_tw.errorAlways(.write, error.NoSpaceLeft);
+            }
             options.registry = &registry;
             options.restart = restart.hook();
             const script = "return assert(jig.tools.cooperative({background=true})).job";
@@ -34181,7 +34269,13 @@ test "restart prepares a script job before replacement and keeps the loop respon
                 try testing.expectEqual(0, (try jobs.continuing(arena, harness.core.id)).len);
                 continue;
             }
-            if (scenario != .cancel) {
+            if (scenario == .journal) {
+                try restart.cancelled.waitTimeout(io, Probe.timeout);
+                try Loop.restart_tw.end(.reset);
+                try harness.log.waitFor(.notice, 1);
+                try testing.expect(hasNotice(&harness, "cannot restart: NoSpaceLeft"));
+                try testing.expect(!restart.called.isSet());
+            } else if (scenario != .cancel) {
                 try restart.called.waitTimeout(io, Probe.timeout);
                 try testing.expect(jobs.preparation.isSet());
                 try testing.expect(!probe.resumed.isSet());

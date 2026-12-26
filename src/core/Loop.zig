@@ -4463,8 +4463,13 @@ fn tryPendingRestart(self: *Loop) void {
 fn beginRestart(self: *Loop, reply: ?Reply) void {
     self.core.jobs.setWatchSafeWait(false);
     self.core.jobs.setRestartYield(false);
+    self.flushPendingForRestart() catch |err| {
+        self.clearRestartState(true);
+        if (reply) |direct| self.fail(direct, .restart_failed);
+        var buffer: [128]u8 = undefined;
+        return self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
+    };
     self.failUiActions(true);
-    self.flushPendingForRestart();
     self.restart_pending = false;
     self.restart_broadcast_state = .none;
     self.restart_reason_len = 0;
@@ -4500,18 +4505,25 @@ fn beginRestart(self: *Loop, reply: ?Reply) void {
     }
 }
 
-fn flushPendingForRestart(self: *Loop) void {
+fn flushPendingForRestart(self: *Loop) !void {
     self.tree.lockPointers();
     defer self.tree.unlockPointers();
     var all = self.tree.iterate();
     while (all.next()) |agent| {
         if (agent.machine().paused_for_restart) agent.resume_on_restart = true;
         if (agent.events.items.len == 0 and agent.queued.items.len == 0) continue;
-        if (!self.load(agent)) continue;
+        if (!self.load(agent)) return error.SessionUnavailable;
         const should_resume = agent.queued.items.len > 0 or wakingEvents(agent) > 0;
+        const session = agent.session.require();
+        {
+            const guard = session.history_lock.lock(self.core.io);
+            defer guard.unlock(self.core.io);
+            try restart_tw.check(.input);
+            try session.history.ensureUnusedCapacity(self.core.gpa, agent.queued.items.len + agent.events.items.len);
+        }
+        try self.addEvents(agent);
         const queued = self.takeQueued(agent);
-        // ziglint-ignore: Z026
-        self.takeInput(agent, .{}, queued) catch {};
+        try session.addPrompts(queued.items(), queued.time);
         if (should_resume) agent.resume_on_restart = true;
     }
 }
@@ -4577,12 +4589,11 @@ fn restart(self: *Loop) void {
     const model = if (current.model) |index| self.core.full_names[index] else null;
     const has_file = if (self.core.root.journal) |journal| journal.hasFile() else false;
     const kept = if (self.core.recorded() and has_file) self.core.id else "";
-    if (kept.len > 0) {
-        self.flushPendingForRestart();
-        self.flushAllVars();
-        self.saveAllUsage();
-        self.recordRestartJournals();
-    }
+    const restart_id = if (kept.len > 0) self.recordRestartJournals() catch |err| {
+        replace.cancel(replace.ctx);
+        self.clearRestartState(true);
+        return self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
+    } else null;
     self.disarmCacheWarm();
     self.disarmIdleCompress();
     self.disarmWorkTimer();
@@ -4590,13 +4601,21 @@ fn restart(self: *Loop) void {
     self.idle_group.await(self.core.io) catch |err| switch (err) {
         error.Canceled => unreachable,
     };
-    const err = replace.run(replace.ctx, kept, model, current.wanted);
+    const err = replace.run(replace.ctx, kept, model, current.wanted, restart_id);
     self.syncWorkTimer();
     self.clearRestartState(false);
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
 }
 
-fn recordRestartJournals(self: *Loop) void {
+pub const restart_tw = tripwire.Module(
+    enum { input, snapshot, session, write },
+    error{ OutOfMemory, AccessDenied, NoSpaceLeft },
+);
+
+fn recordRestartJournals(self: *Loop) !u64 {
+    try self.flushPendingForRestart();
+    self.flushAllVars();
+    self.saveAllUsage();
     var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer arena_state.deinit();
     self.tree.lockPointers();
@@ -4607,17 +4626,22 @@ fn recordRestartJournals(self: *Loop) void {
     while (all.next()) |agent| {
         if (agent.lifetime != .session) continue;
         _ = arena_state.reset(.{ .retain_with_limit = 64 * 1024 });
-        const jobs = self.continuingJobs(arena_state.allocator(), agent) catch &.{};
+        try restart_tw.check(.snapshot);
+        const jobs = try self.continuingJobs(arena_state.allocator(), agent);
         if (agent.parent() != null and !agent.resume_on_restart and jobs.len == 0) continue;
-        if (!self.load(agent)) continue;
-        switch (agent.session.state) {
-            .owned => |session| if (session.journal) |journal| {
-                // ziglint-ignore: Z026
-                journal.restart(agent.resume_on_restart, restart_id, jobs) catch {};
-            },
-            .borrowed => {},
-        }
+        try restart_tw.check(.session);
+        if (!self.load(agent)) return error.SessionUnavailable;
+        agent.flushRecords();
+        const session = switch (agent.session.state) {
+            .owned => |owned| owned,
+            .borrowed => return error.SessionUnavailable,
+        };
+        if (session.unrecorded.load(.acquire)) return error.SessionUnavailable;
+        const journal = session.journal orelse return error.SessionUnavailable;
+        try restart_tw.check(.write);
+        try journal.restart(agent.resume_on_restart, restart_id, jobs);
     }
+    return restart_id;
 }
 
 /// The jobs of `agent` in a continue step, for its restart record.
@@ -5897,15 +5921,18 @@ fn takeInput(self: *Loop, agent: *Node, hook_prompts: Core.Prompts, queued: Core
 fn addEvents(self: *Loop, agent: *Node) !void {
     const gpa = self.core.gpa;
     const waiting = &agent.events;
-    defer waiting.clearRetainingCapacity();
+    var consumed: usize = 0;
+    defer {
+        const rest = waiting.items[consumed..];
+        @memmove(waiting.items[0..rest.len], rest);
+        waiting.shrinkRetainingCapacity(rest.len);
+    }
     waiting.lockPointers();
     defer waiting.unlockPointers();
-    for (waiting.items, 0..) |pending, index| {
-        defer pending.deinit(gpa);
-        agent.session.require().addPost(pending.post, pending.time) catch |err| {
-            for (waiting.items[index + 1 ..]) |rest| rest.deinit(gpa);
-            return err;
-        };
+    for (waiting.items) |pending| {
+        try agent.session.require().addPost(pending.post, pending.time);
+        pending.deinit(gpa);
+        consumed += 1;
     }
 }
 

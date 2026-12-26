@@ -1885,11 +1885,14 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
     }
 }
 
-test "built jig reloads init.lua and ui_attach options in place when binary is unchanged" {
+test "built jig consumes the restart ID before init.lua and reloads UI options in place" {
     var tc: TestCore = undefined;
     try tc.init(testing.io);
     defer tc.deinit();
+    try tc.environ.put("JIG_RESTART_ID", "123");
     try tc.writeInit(
+        \\assert(os.getenv("JIG_RESTART_ID") == nil)
+        \\assert(jig.exec({"/bin/sh", "-c", 'test -z "$JIG_RESTART_ID"'}).ok)
         \\jig.vars.set("phase", "v1")
         \\jig.vars.set("stale", "gone")
         \\jig.on("ui_attach", function(_, ui)

@@ -1047,9 +1047,25 @@ pub const Reloader = struct {
     }
 };
 
+const restart_key = "JIG_RESTART_ID";
+
+pub fn takeRestartId(env: *std.process.Environ.Map) !?u64 {
+    const value = env.get(restart_key) orelse return null;
+    defer _ = env.swapRemove(restart_key);
+    if (comptime std.process.Environ.Block == std.process.Environ.PosixBlock) {
+        const libc = struct {
+            extern "c" fn unsetenv(key: [*:0]const u8) c_int;
+        };
+        if (libc.unsetenv(restart_key) != 0) return error.EnvironmentUnavailable;
+    }
+    return std.fmt.parseInt(u64, value, 10) catch null;
+}
+
 pub const Replacer = struct {
+    env: *const std.process.Environ.Map,
+    restart_id: ?u64 = null,
     io: std.Io,
-    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
     exe: []const u8,
     args: []const []const u8,
     end: ?*remote.CoreEnd = null,
@@ -1069,7 +1085,13 @@ pub const Replacer = struct {
         if (self.end) |end| end.readOn();
     }
 
-    fn run(ctx: *anyopaque, session_id: []const u8, model: ?[]const u8, level: protocol.Level) anyerror {
+    fn run(
+        ctx: *anyopaque,
+        session_id: []const u8,
+        model: ?[]const u8,
+        level: protocol.Level,
+        restart_id: ?u64,
+    ) anyerror {
         const self: *Replacer = @ptrCast(@alignCast(ctx));
         defer if (self.end) |end| end.readOn();
         const selected: ?flags.Selected = if (model) |name| .{ .model = name, .level = level } else null;
@@ -1077,8 +1099,13 @@ pub const Replacer = struct {
             &.{ self.exe, "serve", "--stdio" }
         else
             &.{ self.exe, "serve" };
-        const argv = try flags.argsOf(self.arena, start, self.args, session_id, selected);
-        return std.process.replace(self.io, .{ .argv = argv });
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const argv = try flags.argsOf(arena, start, self.args, session_id, selected);
+        var env = try self.env.clone(arena);
+        if (restart_id) |id| try env.put(restart_key, try arena.print("{d}", .{id}));
+        return std.process.replace(self.io, .{ .argv = argv, .environ_map = &env });
     }
 };
 
@@ -1695,7 +1722,11 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .initial_vars = if (options.earlier.*) |loaded_session| loaded_session.vars else "",
         .initial_agent_vars = if (options.earlier.*) |loaded_session| loaded_session.agent_vars else "",
         .initial_surfaces = if (options.earlier.*) |loaded_session| loaded_session.surfaces else &.{},
-        .restart_jobs = if (options.earlier.*) |loaded_session| loaded_session.restart_jobs else &.{},
+        .restart_id = options.replacer.restart_id,
+        .restart_jobs = if (options.earlier.*) |loaded_session|
+            loaded_session.jobsForRestart(options.replacer.restart_id)
+        else
+            &.{},
         .caller = if (options.host) |host| host.caller() else null,
         .compaction = options.compaction,
         .limits = options.limits,
@@ -1829,16 +1860,19 @@ test "a restart that cannot start the program lets the core's end read on" {
         .out = .init(&out.writer),
         .log = &log.writer,
     };
+    var env: std.process.Environ.Map = .init(arena_state.allocator());
     var replacer: Replacer = .{
+        .env = &env,
         .io = testing.io,
-        .arena = arena_state.allocator(),
+        .gpa = testing.allocator,
         .exe = "/nonexistent/jig",
         .args = &.{"jig"},
         .end = &end,
     };
 
     _ = end.state.swap(testing.io, .{ .direct = .{ .settling = 1 } });
-    try testing.expectEqual(error.FileNotFound, Replacer.run(&replacer, "", null, .low));
+    try testing.expectEqual(error.FileNotFound, Replacer.run(&replacer, "", null, .low, 123));
+    try testing.expectEqual(0, arena_state.queryCapacity());
     try testing.expectEqual(remote.CoreEnd.State{ .direct = .open }, end.state.load(testing.io));
 }
 

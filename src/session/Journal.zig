@@ -744,6 +744,11 @@ pub const Loaded = struct {
     /// How many bytes of the text are whole lines.
     valid_len: usize,
 
+    pub fn jobsForRestart(self: *const Loaded, id: ?u64) []const Restart.Job {
+        if (id == null or id != self.restart_id) return &.{};
+        return self.restart_jobs;
+    }
+
     pub fn deinit(self: Loaded, gpa: Allocator) void {
         gpa.free(self.id);
         if (self.last_request) |last| gpa.free(last.model);
@@ -7794,16 +7799,22 @@ test "restart jobs own their arguments and states across session snapshots" {
                 else => return err,
             };
             defer restored.deinit(allocator);
-            try testing.expectEqual(3, restored.restart_jobs.len);
+            try testing.expectEqual(3, restored.jobsForRestart(318).len);
             try testing.expectEqualStrings("false", restored.restart_jobs[0].state);
             if (!failing.has_induced_failure) break;
         }
+        var reopened = try parse(testing.allocator, bytes);
+        defer reopened.deinit(testing.allocator);
+        try testing.expectEqual(0, reopened.jobsForRestart(null).len);
+        try testing.expectEqual(1, reopened.history.len);
         break :blk try parse(testing.allocator, bytes);
     };
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(318, loaded.restart_id.?);
     try testing.expectEqual(1, loaded.history.len);
-    try testing.expectEqual(3, loaded.restart_jobs.len);
+    try testing.expectEqual(3, loaded.jobsForRestart(318).len);
+    try testing.expectEqual(0, loaded.jobsForRestart(null).len);
+    try testing.expectEqual(0, loaded.jobsForRestart(319).len);
     const outer = loaded.restart_jobs[0];
     try testing.expectEqual(32, outer.id);
     try testing.expectEqualStrings("deploy", outer.tool);
