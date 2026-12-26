@@ -97,7 +97,7 @@ local ok = jig.time.sleep(0.5)                 -- true if elapsed, false if inte
 local elapsed = jig.time.monotonic() - start
 ```
 
-- `jig.time.sleep(seconds)` yields in host callbacks and inside `jig.async` tasks. It wakes immediately on interrupt or timeout.
+- `jig.time.sleep(seconds)` yields in host callbacks and tasks. It wakes immediately on interrupt or timeout.
 - `jig.time.date(format, timestamp)` prefixes `format` with `"!"` for UTC, or uses local time without `"!"`. Unknown format specifiers raise.
 
 ## Session store
@@ -161,7 +161,7 @@ if reply then print(reply.text) end
 - When `model` is omitted, the calling agent's model answers and its usage totals include the reply without changing its context window.
 - A callback without an agent, such as a `ui_attach` hook, must specify `model`. Its usage is not counted toward any agent.
 - Invalid argument types or values raise. Runtime and provider failures (such as no model, unknown or unavailable model, HTTP error, timeout, or abort) return `nil, err`.
-- In extensions, `jig.models.text` and `jig.models.transcribe` yield while waiting so other Lua hooks and `jig.async` tasks keep running. In the `lua` tool, calls run concurrently inside `jig.async` tasks and are capped by `jig.lua.model_calls` (default 50).
+- In extensions, `jig.models.text` and `jig.models.transcribe` yield while waiting so other Lua hooks and tasks keep running. In the `lua` tool, calls run concurrently inside `jig.async` tasks and are capped by `jig.lua.model_calls` (default 50).
 - `jig.models.transcribe(req)` transcribes raw audio bytes (`data`, `media_type`, optional `model`, `language`, `prompt`, `timeout`) with a configured transcription model and returns `{ text, model }` or `nil, err`. When `model` is omitted, Jig uses `jig.models.transcription` (`nil` uses `gpt-4o-transcribe` if it is usable, and otherwise the first usable transcription model, `false` disables default transcription, or a model name selects that model).
 - `jig.models.list()` returns read-only metadata for all available models (`name`, `provider`, `full_name`, `kind`, `context_window`, `max_output`, `images`, `thinking`, and optional `cost`).
 
@@ -189,37 +189,56 @@ tick:cancel()
 
 ## Structured concurrency
 
-`jig.async` is available in both extensions and the `lua` tool.
+Extensions use `ctx.async`, which every callback context has. Scripts of the `lua` tool use `jig.async`. Both have the functions `start`, `waitany`, `all`, `race`, and `timeout`.
 
 ```lua
-local results, errors = jig.async.all(
-  function() return jig.time.sleep(0.1) end,
-  function() return jig.models.text({ prompt = "summarize" }) end
-)
+jig.on("run_start", function(ctx)
+  local results, errors = ctx.async.all(
+    function() return jig.time.sleep(0.1) end,
+    function() return jig.models.text({ prompt = "summarize" }) end
+  )
 
-local winner, ok, val = jig.async.race(
-  function() return "fast" end,
-  function() jig.time.sleep(5); return "slow" end
-)
+  local winner, ok, val = ctx.async.race(
+    function() return "fast" end,
+    function() jig.time.sleep(5); return "slow" end
+  )
 
-local ok2, val2 = jig.async.timeout(1, function()
-  return jig.time.sleep(10)
+  local ok2, val2 = ctx.async.timeout(1, function()
+    return jig.time.sleep(10)
+  end)
+
+  ctx.async.start(function(ctx)
+    local reply = jig.models.text({ prompt = "Write a title" })
+    if reply then ctx.set("title", reply.text) end
+  end)
 end)
-
-local task <close> = jig.async.start(function()
-  return "work"
-end)
-local first = jig.async.waitany(task)
-local done_ok, result = first:wait()
 ```
 
-- Every task started with `jig.async.start(fn)` is bound to the enclosing request or script. When the enclosing request or script exits (normally, on error, or on abort), all unfinished tasks are canceled and joined before exit completes.
+- `all(...)` runs functions concurrently and returns `results, errors` tables indexed by position.
+- `race(...)` runs functions concurrently, cancels and joins all losers once the first finishes, and returns `winner_index, ok, ...`.
+- `timeout(seconds, fn)` races `fn` against `jig.time.sleep(seconds)`, cancels and joins the loser, and returns `ok, ...` or `false, "timeout"`.
+- Interrupting the callback or script cancels its `all`, `race`, and `timeout` functions.
+- `start(fn)` returns a task that runs `fn`.
+- `waitany(...)` yields until any of the given tasks finishes and returns that task.
 - `task:wait()` yields until the task completes and returns `true, ...` (preserving multiple return values and `nil` holes) or `false, err` (`false, "canceled"` if canceled before completion). Subsequent calls return the cached outcome.
-- `task:cancel()` cancels the task and its descendants without yielding. Calling it on a finished task is a no-op.
+- `task:cancel()` cancels the task without yielding. Calling it on a finished task is a no-op.
 - `task:done()` returns whether the task has reached its terminal state.
-- `task` implements `__close` so `local t <close> = jig.async.start(fn)` cancels the task and joins it on scope exit when yieldable.
-- `jig.async.waitany(...)` yields until any of the given tasks finishes and returns that task.
-- `jig.async.all(...)` runs functions concurrently and returns `results, errors` tables indexed by position.
-- `jig.async.race(...)` runs functions concurrently, cancels and joins all losers once the first finishes, and returns `winner_index, ok, ...`.
-- `jig.async.timeout(seconds, fn)` races `fn` against `jig.time.sleep(seconds)`, cancels and joins the loser, and returns `ok, ...` or `false, "timeout"`.
-- Live tasks are bounded to 256 per request or script, and concurrent background waits are capped at 16 (queueing excess waits FIFO).
+- `task` implements `__close`, so `local t <close> = ctx.async.start(fn)` cancels the task on scope exit and joins it when yieldable.
+- A callback, task, or script has at most 16 concurrent background waits. Excess waits run in FIFO order.
+
+### Tasks in extensions
+
+A task from `ctx.async.start(fn)` continues after the callback returns. Use it for work that must not delay the callback, such as a model request in a `run_start` hook.
+
+- `fn(ctx)` runs once the callback yields or returns. It receives a new context for the same agent.
+- The task belongs to `ctx`'s agent, or to the loaded configuration when `ctx` has no agent. A task that another task starts has the same owner and continues when the other task is canceled.
+- The task continues when the agent is interrupted or its run ends. Stopping the agent, reloading the configuration, and stopping the core cancel it.
+- The task does not delay requests or keep the agent busy.
+- An error in the task shows a notice, unless a callback is waiting for the task.
+- Any callback can wait for the task. Interrupting that callback ends the wait but not the task.
+- `ctx.tools` of the tool call that started the task does not work in the task.
+- Each task runs under the hook CPU budget. At most 256 tasks can run at once.
+
+### Tasks in scripts
+
+A task from `jig.async.start(fn)` belongs to the script. When the script exits (normally, on error, or on abort), all unfinished tasks are canceled and joined before the exit completes. A script can have at most 256 live tasks.

@@ -196,6 +196,8 @@ pub const Hook = struct {
         abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
+    /// Runs on the thread that stops an agent, so it must not block.
+    agent_stop: ?*const fn (ctx: ?*anyopaque, agent_id: []const u8) void = null,
     /// `abort` stops the hook when the agent of the run stops. Null leaves
     /// it to the host's latch.
     run_start: ?*const fn (
@@ -962,6 +964,11 @@ pub const Registry = struct {
         notify: ?tools.Notify,
     ) void {
         self.dispatchVoid("run_end", .{about}, notify);
+    }
+
+    /// Runs the `agent_stop` hooks for the agent `agent_id`.
+    pub fn agentStop(self: *const Registry, agent_id: []const u8) void {
+        for (self.hooks) |hook| if (hook.agent_stop) |stop| stop(hook.ctx, agent_id);
     }
 
     pub fn hasChangeDirectory(self: *const Registry) bool {

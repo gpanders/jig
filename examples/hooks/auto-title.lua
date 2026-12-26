@@ -48,18 +48,20 @@ jig.on("run_start", function(ctx)
   local entries, total = ctx.history({ kind = "user", from = 1, to = 1 })
   if not entries or total ~= 1 or not entries[1] then return end
 
-  local reply = jig.models.text({
-    model = M.model,
-    system = M.system,
-    prompt = entries[1].text,
-    thinking = "off",
-    max_output = M.max_output,
-    timeout = M.timeout,
-  })
-  if not reply then return end
+  ctx.async.start(function(task_ctx)
+    local reply = jig.models.text({
+      model = M.model,
+      system = M.system,
+      prompt = entries[1].text,
+      thinking = "off",
+      max_output = M.max_output,
+      timeout = M.timeout,
+    })
+    if not reply then return end
 
-  local title = clean(reply.text)
-  if title ~= "" then ctx.set("title", title) end
+    local title = clean(reply.text)
+    if title ~= "" then task_ctx.set("title", title) end
+  end)
 end)
 
 return M

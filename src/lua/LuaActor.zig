@@ -89,6 +89,12 @@ pub const Request = struct {
     cancel: Latch = .{},
     done: Io.Event = .unset,
 
+    /// Whether a cancel ends this root request's waits with an error, as for a
+    /// child request.
+    is_task: bool = false,
+    /// Whether another request waited for this one when it ended.
+    awaited: bool = false,
+
     parent: ?*Request = null,
     children: ?*Request = null,
     sibling: ?*Request = null,
@@ -138,6 +144,11 @@ pub const Request = struct {
         if (self.cancel.isSet()) return true;
         if (self.abort) |latch| return latch.isSet();
         return false;
+    }
+
+    /// Returns whether this request is a canceled task.
+    pub fn isCanceledTask(self: *const Request) bool {
+        return (self.is_task or self.parent != null) and self.isCanceled();
     }
 
     /// Returns whether this request has reached its terminal state.
@@ -344,7 +355,7 @@ pub fn wait(self: *LuaActor, state: State, work: *Wait, k: c.lua_KFunction, cont
         if (work.cancel_queued) |cb| cb(work.ctx);
         lua.raise(state, "cannot wait here", .{});
     }
-    if (request.parent != null and request.isCanceled()) {
+    if (request.isCanceledTask()) {
         if (work.cancel_queued) |cb| cb(work.ctx);
         self.vm.raiseIfStopped(state);
         lua.raise(state, "canceled", .{});
@@ -392,7 +403,7 @@ fn afterWaitTrampoline(state_or_null: ?State, status: c_int, context: c.lua_KCon
         lua.raise(state, "canceled", .{});
     }
     const results = if (work.k) |cont| cont(state, status, work.k_ctx) else 0;
-    if (request.parent != null and request.isCanceled()) {
+    if (request.isCanceledTask()) {
         self.vm.raiseIfStopped(state);
         lua.raise(state, "canceled", .{});
     }
@@ -597,6 +608,7 @@ fn wakeAwaitingFor(self: *LuaActor, target: *Request) void {
         for (aw.targets) |wanted| {
             if (wanted == target) {
                 aw.winner = target;
+                target.awaited = true;
                 self.unlinkAwait(aw);
                 aw.waiter.async_wait = null;
                 aw.waiter.phase = .resuming;
@@ -634,7 +646,7 @@ fn cancelQueuedWaits(self: *LuaActor, root_req: *Request) void {
     var cur = root_req.queued_waits_head;
     while (cur) |req| {
         const next = req.wait_next;
-        if (req.parent != null and req.isCanceled()) {
+        if (req.isCanceledTask()) {
             if (prev) |p| {
                 p.wait_next = next;
             } else {
@@ -667,7 +679,7 @@ fn dispatchQueuedWaits(self: *LuaActor, root_req: *Request) void {
         root_req.queued_waits_head = next_req.wait_next;
         if (root_req.queued_waits_head == null) root_req.queued_waits_tail = null;
         next_req.wait_next = null;
-        if (next_req.parent != null and next_req.isCanceled()) {
+        if (next_req.isCanceledTask()) {
             next_req.phase = .canceling;
             self.inbox.put(self.io, next_req);
             continue;
@@ -693,7 +705,7 @@ fn begin(self: *LuaActor, request: *Request) void {
     }
     if (request.cancel.isSet()) {
         request.stopped = .interrupted;
-        return self.finishLua(request, if (request.parent != null) "canceled" else "interrupted");
+        return self.finishLua(request, if (request.is_task or request.parent != null) "canceled" else "interrupted");
     }
     request.thread = self.vm.newThread() catch return self.fail(request);
     request.has_thread = true;

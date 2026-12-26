@@ -2107,7 +2107,7 @@ const Runner = struct {
         lua.c.lua_pushlightuserdata(state, self);
         lua.c.lua_pushcclosure(state, luaTimeSleep, 1);
         lua.c.lua_rotate(state, -3, 1);
-        library.installAsyncCombinators(state);
+        library.installAsyncCombinators(state, "jig.async");
         lua.c.lua_setfield(state, -2, "async");
 
         lua.c.lua_setglobal(state, "jig");

@@ -800,7 +800,7 @@ pub const Reloader = struct {
 
         fn stopHost(self: *Generation) void {
             if (self.host) |h| {
-                _ = h.stopTimers(null);
+                _ = h.stopBackground(null);
                 h.sink = null;
                 h.core = .{};
                 h.jobs = null;
@@ -842,8 +842,8 @@ pub const Reloader = struct {
     }
 
     fn readyToReap(self: *Reloader, gen: *Generation) bool {
-        const timers_idle = if (gen.host) |h| h.timersIdle() else true;
-        return self.core.?.placeUsers(&gen.first_place) == 0 and timers_idle;
+        const background_idle = if (gen.host) |h| h.backgroundIdle() else true;
+        return self.core.?.placeUsers(&gen.first_place) == 0 and background_idle;
     }
 
     fn destroyRetired(self: *Reloader, gen: *Generation) void {
@@ -1007,10 +1007,10 @@ pub const Reloader = struct {
         const self: *Reloader = @ptrCast(@alignCast(ctx));
         const gen: *Generation = @ptrCast(@alignCast(token));
         if (self.active_gen) |prev| {
-            if (prev.host) |h| _ = h.stopTimers(.zero);
+            if (prev.host) |h| _ = h.stopBackground(.zero);
             self.retired.retireAssumeCapacity(prev);
         } else if (self.initial_host) |h| {
-            _ = h.stopTimers(.zero);
+            _ = h.stopBackground(.zero);
         }
         self.active_gen = gen;
         if (self.servers) |servers| servers.refreshAllAsync();
@@ -1027,7 +1027,7 @@ pub const Reloader = struct {
             policies.swapRules(&gen.shim_rules);
         }
         if (self.auth_commands) |commands| commands.refresh();
-        if (gen.host) |h| h.startTimers();
+        if (gen.host) |h| h.startBackground();
     }
 
     fn reclaim(ctx: *anyopaque) bool {
@@ -1036,7 +1036,7 @@ pub const Reloader = struct {
             const policies: *shims.Policies = @ptrCast(@alignCast(set.decider.ctx));
             if (policies.inFlight() > 0) return false;
         }
-        if (self.initial_host) |h| if (!h.timersIdle()) return false;
+        if (self.initial_host) |h| if (!h.backgroundIdle()) return false;
         return self.retired.reap(self, readyToReap, destroyRetired);
     }
 
@@ -1720,7 +1720,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         core.sendNotice(.err, text);
     };
     defer if (options.host) |host| {
-        _ = host.stopTimers(null);
+        _ = host.stopBackground(null);
         host.sink = null;
         host.core = .{};
         host.jobs = null;
@@ -1750,9 +1750,9 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
 
     try core.start();
     defer core.stop();
-    if (options.host) |host| host.startTimers();
+    if (options.host) |host| host.startBackground();
     defer if (options.host) |host| {
-        _ = host.stopTimers(null);
+        _ = host.stopBackground(null);
     };
     defer if (options.reloader) |reloader| reloader.stop();
     if (options.servers) |servers| servers.start(core.notifier());

@@ -6067,9 +6067,10 @@ fn freeChild(self: *Loop, agent: *Node) void {
     gpa.destroy(agent);
 }
 
-/// Stops the jobs of a stopping agent and drops its input.
+/// Stops the jobs and tasks of a stopping agent and drops its input.
 fn stopJobs(self: *Loop, agent: *Node) void {
     self.core.jobs.stopFor(agent.id);
+    self.core.currentRegistry().agentStop(agent.id);
     self.dropInput(agent);
 }
 

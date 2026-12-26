@@ -89,12 +89,16 @@ var ui_call_state: u8 = 0;
 const dialog_meta = "jig.dialog";
 
 const task_meta = "jig.async.task";
+/// Registry key for the `ctx.async` functions shared by every context.
+var async_key: u8 = 0;
 
 /// The name of the metatable of the handle of a timer.
 const timer_meta = "jig.timer";
 
 /// Upper bound on active timers to catch timer leaks.
 pub const max_timers: u32 = 256;
+/// Upper bound on a host's running `ctx.async.start` tasks.
+pub const max_tasks: u32 = 256;
 
 /// The functions of the `jig.json` table.
 pub const json_functions = lua.json_functions;
@@ -186,9 +190,15 @@ pub const Host = struct {
         entries: std.ArrayList(Timer) = .empty,
         next_id: u32 = 1,
         running: u32 = 0,
+        /// Number of `ctx.async.start` tasks that have not ended.
+        tasks: u32 = 0,
         phase: Phase = .pending,
 
         const Phase = enum { pending, started, stopping };
+
+        fn idle(self: *const TimerState) bool {
+            return self.running == 0 and self.tasks == 0;
+        }
 
         fn now(self: *const TimerState, io: Io) Io.Timestamp {
             if (self.now_ns) |clock| return .{ .nanoseconds = clock.load(.acquire) };
@@ -287,12 +297,15 @@ pub const Host = struct {
             self.request.arena = self.scratch.allocator();
         }
 
-        pub fn deinit(self: *Job) void {
+        fn endOwned(self: *Job, io: Io) void {
             while (self.owned) |work| {
                 self.owned = work.next;
-                work.end(work, self.host.io);
+                work.end(work, io);
             }
+        }
 
+        pub fn deinit(self: *Job) void {
+            self.endOwned(self.host.io);
             self.scratch.deinit();
             self.* = undefined;
         }
@@ -323,12 +336,13 @@ pub const Host = struct {
     pub fn own(self: *Host, owned_work: *Job.Owned) void {
         const request = self.lua_actor.running orelse return;
         if (request.parent != null) {
-            const task: *AsyncTask = @fieldParentPtr("request", request);
+            const task: *ChildTask = @fieldParentPtr("request", request);
             task.own(owned_work);
             return;
         }
         const work: *Job = @fieldParentPtr("request", request);
         work.own(owned_work);
+        if (request.is_task) request.teardown = TaskRun.teardown;
     }
 
     /// Runs non-yielding `body` synchronously on `lua_actor`.
@@ -867,6 +881,7 @@ pub const Host = struct {
         errdefer self.lua_actor.deinit();
         try self.setSettings(.{});
         try builder.hook(.{ .name = "jig.prompt", .ctx = self, .turn_start = addPrompt });
+        try builder.hook(.{ .name = "jig.tasks", .ctx = self, .agent_stop = stopTasks });
         return self;
     }
 
@@ -924,7 +939,7 @@ pub const Host = struct {
     }
 
     /// Enables timer dispatch once the host is wired to its core.
-    pub fn startTimers(self: *Host) void {
+    pub fn startBackground(self: *Host) void {
         {
             const guard = self.timers.lock(self.io);
             defer guard.unlock(self.io);
@@ -934,48 +949,52 @@ pub const Host = struct {
         self.lua_actor.wake();
     }
 
-    /// Whether no timer callback is currently running on this host.
-    pub fn timersIdle(self: *Host) bool {
-        return self.timers.load(self.io).running == 0;
+    /// Whether no timer callback and no `ctx.async.start` task is running on
+    /// this host.
+    pub fn backgroundIdle(self: *Host) bool {
+        const guard = self.timers.lock(self.io);
+        defer guard.unlock(self.io);
+        return guard.value.idle();
     }
 
-    /// Stops all pending and in-flight timers. Returns whether all timer
-    /// callbacks are now idle.
-    /// - `null`: wait until all active timer callbacks finish.
+    /// Stops all timers and `ctx.async.start` tasks. Returns whether all timer
+    /// callbacks and tasks have ended.
+    /// - `null`: wait until all active callbacks finish.
     /// - `.zero`: signal stop and return immediately without blocking.
     /// - positive duration: wait up to `timeout` for active callbacks to finish.
-    pub fn stopTimers(self: *Host, timeout: ?Io.Duration) bool {
+    pub fn stopBackground(self: *Host, timeout: ?Io.Duration) bool {
         {
             const guard = self.timers.lock(self.io);
             defer guard.unlock(self.io);
             guard.value.phase = .stopping;
         }
         self.stopPosted(.timer);
+        self.stopPosted(.task);
         self.lua_actor.wake();
         const guard = self.timers.lock(self.io);
         defer guard.unlock(self.io);
         if (timeout) |dur| {
-            if (dur.nanoseconds == 0) return guard.value.running == 0;
+            if (dur.nanoseconds == 0) return guard.value.idle();
             const deadline = Io.Timeout.toDeadline(
                 .{ .duration = .{ .raw = dur, .clock = .awake } },
                 self.io,
             );
-            while (guard.value.running > 0) {
+            while (!guard.value.idle()) {
                 guard.waitTimeout(self.io, deadline) catch |err| switch (err) {
-                    error.Timeout => return guard.value.running == 0,
+                    error.Timeout => return guard.value.idle(),
                     error.Canceled => continue,
                 };
             }
             return true;
         }
-        while (guard.value.running > 0) {
+        while (!guard.value.idle()) {
             guard.waitUncancelable(self.io);
         }
         return true;
     }
 
     pub fn destroy(self: *Host) void {
-        _ = self.stopTimers(null);
+        _ = self.stopBackground(null);
         self.stopPosted(null);
         self.lua_actor.deinit();
         self.stage = .ending;
@@ -1062,8 +1081,10 @@ pub const Host = struct {
         c.lua_pushcclosure(state, taskCancel, 1);
         c.lua_pushlightuserdata(state, self);
         c.lua_pushcclosure(state, taskClose, 1);
-        library.installAsyncCombinators(state);
-        c.lua_setfield(state, -2, "async");
+        library.installAsyncCombinators(state, "ctx.async");
+        c.lua_pushnil(state);
+        c.lua_setfield(state, -2, "start");
+        c.lua_rawsetp(state, c.LUA_REGISTRYINDEX, &async_key);
         lua_store.pushTable(state, &self.core.store);
         c.lua_setfield(state, -2, "store");
         c.lua_createtable(state, 0, models_functions.len);
@@ -2279,13 +2300,13 @@ pub const Host = struct {
             .lookup = lookupCustomAction,
             .lookup_param = lookupCustomActionParam,
             .set_changed = setActionsChanged,
-            .idle = timersIdleCallback,
+            .idle = backgroundIdleCallback,
         };
     }
 
-    fn timersIdleCallback(ctx: *anyopaque) bool {
+    fn backgroundIdleCallback(ctx: *anyopaque) bool {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        return self.timersIdle();
+        return self.backgroundIdle();
     }
 
     fn setActionsChanged(ctx: *anyopaque, changed: ?actions.Caller.Changed) void {
@@ -2433,7 +2454,13 @@ pub const Host = struct {
         work: Job,
         node: std.DoublyLinkedList.Node = .{},
         ended: ?Ended,
-        run: union(enum) { key: BoundRun, delivery: DeliverRun, timer: TimerRun, ui_result: UiResultRun },
+        run: union(enum) {
+            key: BoundRun,
+            delivery: DeliverRun,
+            timer: TimerRun,
+            task: TaskRun,
+            ui_result: UiResultRun,
+        },
 
         fn create(host: *Host, kind: LuaActor.Kind, abort: ?*const Latch, ended: ?Ended) error{OutOfMemory}!*Posted {
             const self = try host.gpa.create(Posted);
@@ -2461,9 +2488,14 @@ pub const Host = struct {
                 .key, .ui_result => host.showLine(.err, work.message()),
                 .delivery => |delivery| host.failedDelivery(delivery.reply, work.message()),
                 .timer => if (!host.isTimersStopping()) host.showLine(.err, work.message()),
+                .task => |run| if (run.task.showsFailure()) host.showLine(.err, work.message()),
             };
             switch (self.run) {
                 .timer => |timer_run| host.finishTimer(timer_run.id),
+                .task => |run| {
+                    run.task.settle();
+                    host.releaseTask();
+                },
                 .key => |key_run| {
                     const outcome: actions.Caller.Outcome = if (request.failure != null)
                         .{ .err = work.message() }
@@ -2610,7 +2642,7 @@ pub const Host = struct {
             const timers = guard.value;
             assert(timers.running > 0);
             timers.running -= 1;
-            if (timers.running == 0) guard.broadcast(self.io);
+            if (timers.idle()) guard.broadcast(self.io);
             for (timers.entries.items, 0..) |*timer, idx| {
                 if (timer.id != id) continue;
                 if (timer.state == .running and timers.phase != .stopping) {
@@ -2658,6 +2690,44 @@ pub const Host = struct {
             }
         }
         if (signaled) self.lua_actor.wake();
+    }
+
+    /// Cancels the agent's `ctx.async.start` tasks.
+    fn stopTasks(ctx: ?*anyopaque, agent_id: []const u8) void {
+        const self: *Host = @ptrCast(@alignCast(ctx orelse return));
+        {
+            const guard = self.posted.lock(self.io);
+            defer guard.unlock(self.io);
+            var next = guard.value.first;
+            while (next) |node| : (next = node.next) {
+                const posted: *Posted = @alignCast(@fieldParentPtr("node", node));
+                if (posted.run != .task) continue;
+                const owner = posted.run.task.agent_id orelse continue;
+                if (std.mem.eql(u8, owner, agent_id)) posted.work.request.cancel.set(self.io);
+            }
+        }
+        self.lua_actor.wake();
+    }
+
+    const Admission = enum { ok, stopping, too_many };
+
+    /// Counts a new task, unless the host stops or has too many tasks. Pair
+    /// `ok` with `releaseTask`.
+    fn admitTask(self: *Host) Admission {
+        const guard = self.timers.lock(self.io);
+        defer guard.unlock(self.io);
+        if (guard.value.phase == .stopping) return .stopping;
+        if (guard.value.tasks >= max_tasks) return .too_many;
+        guard.value.tasks += 1;
+        return .ok;
+    }
+
+    fn releaseTask(self: *Host) void {
+        const guard = self.timers.lock(self.io);
+        defer guard.unlock(self.io);
+        assert(guard.value.tasks > 0);
+        guard.value.tasks -= 1;
+        if (guard.value.idle()) guard.broadcast(self.io);
     }
 
     fn failedDelivery(self: *Host, reply: dialogs.Reply, message: []const u8) void {
@@ -3772,7 +3842,8 @@ const ctx_meta = "jig.ctx";
 /// The key of the agent id in a ctx table.
 var ctx_agent_key: u8 = 0;
 
-/// `ctx.fs`, `ctx.exec`, `ctx.emit`, `ctx.vars`, `ctx.actions`, and `ctx.calls`, made on first use.
+/// `ctx.fs`, `ctx.exec`, `ctx.emit`, `ctx.vars`, `ctx.async`, `ctx.actions`, and
+/// `ctx.calls`, made on first use.
 fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     if (c.lua_type(state, 2) != c.LUA_TSTRING) return 0;
@@ -3792,6 +3863,23 @@ fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
         c.lua_pushlightuserdata(state, host);
         c.lua_pushvalue(state, 1);
         c.lua_pushcclosure(state, ctxEmit, 2);
+        c.lua_pushvalue(state, 2);
+        c.lua_pushvalue(state, -2);
+        c.lua_rawset(state, 1);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "async")) {
+        const host = Host.of(state);
+        _ = c.lua_rawgetp(state, 1, &ctx_agent_key);
+        const agent = lua.string(state, -1);
+        c.lua_createtable(state, 0, 5);
+        setAgentClosure(state, host, agent, ctxAsyncStart, "start");
+        _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &async_key);
+        for ([_][:0]const u8{ "all", "race", "timeout", "waitany" }) |name| {
+            _ = c.lua_getfield(state, -1, name);
+            c.lua_setfield(state, -3, name);
+        }
+        c.lua_settop(state, -2);
         c.lua_pushvalue(state, 2);
         c.lua_pushvalue(state, -2);
         c.lua_rawset(state, 1);
@@ -4866,9 +4954,9 @@ const Watching = struct {
         if (route == .through_hooks) hideCall(&call_ctx.call);
         call_ctx.call.written = null;
         const watched_list: *WatchedCall.List = if (current.parent != null) blk: {
-            const task: *AsyncTask = @fieldParentPtr("request", current);
+            const task: *ChildTask = @fieldParentPtr("request", current);
             call_ctx.call.abort = &current.cancel;
-            task.request.teardown = AsyncTask.teardown;
+            task.request.teardown = ChildTask.teardown;
             break :blk &task.watched;
         } else &running.watched;
         const watched = watched_list.open(work.host.gpa, call_ctx, .{
@@ -4928,7 +5016,7 @@ const Watching = struct {
         const state = state_or_null orelse return 0;
         const self: *Watching = @ptrFromInt(@as(usize, @intCast(context)));
         if (self.host.lua_actor.running) |req| {
-            if (req.parent != null and req.isCanceled()) {
+            if (req.isCanceledTask()) {
                 self.watched.cancel();
                 self.host.vm.raiseIfStopped(state);
                 lua.raise(state, "canceled", .{});
@@ -5038,7 +5126,7 @@ fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callco
     const nested: *NestedCall = @ptrFromInt(@as(usize, @intCast(context)));
     const host = Host.of(state);
     if (host.lua_actor.running) |req| {
-        if (req.parent != null and req.isCanceled()) {
+        if (req.isCanceledTask()) {
             host.vm.raiseIfStopped(state);
             lua.raise(state, "canceled", .{});
         }
@@ -6613,7 +6701,7 @@ fn dialogWait(state_or_null: ?State) callconv(.c) c_int {
         lua.raise(state, "dialog:wait: cannot wait here", .{});
     }
     const current = host.lua_actor.running orelse unreachable;
-    if (current.parent != null and current.isCanceled()) {
+    if (current.isCanceledTask()) {
         host.vm.raiseIfStopped(state);
         lua.raise(state, "canceled", .{});
     }
@@ -8660,18 +8748,14 @@ const TaskHandle = struct {
     task: ?*AsyncTask,
 };
 
+/// The state behind a `jig.Task` handle.
 const AsyncTask = struct {
     host: *Host,
-    scratch: std.heap.ArenaAllocator,
-    request: LuaActor.Request,
-    root_id: u64,
+    /// The request that runs the task. Valid until `done` is set.
+    request: *LuaActor.Request,
+    kind: enum { child, owned },
+    /// Keeps the handle alive until the task ends.
     ud_ref: c_int,
-    parent_cancel: *const Latch,
-    parent_abort: ?*const Latch,
-    on_parent_cancel: Latch.Listener = .{},
-    on_parent_abort: Latch.Listener = .{},
-    owned: ?*Host.Job.Owned = null,
-    watched: WatchedCall.List = .{},
     canceled: bool = false,
     done: bool = false,
     result_count: c_int = 0,
@@ -8680,26 +8764,30 @@ const AsyncTask = struct {
 
     const Outcome = enum { pending, ok, failed, canceled };
 
-    fn own(self: *AsyncTask, work: *Host.Job.Owned) void {
-        assert(work.next == null);
-        work.next = self.owned;
-        self.owned = work;
-        self.request.teardown = teardown;
+    fn cancel(self: *AsyncTask) void {
+        if (self.done) return;
+        self.canceled = true;
+        self.host.lua_actor.cancelRequest(self.request);
     }
 
-    fn start(ctx: *anyopaque, state: State) ?u16 {
-        const self: *AsyncTask = @ptrCast(@alignCast(ctx));
+    fn isCanceled(self: *const AsyncTask) bool {
+        return self.canceled or self.request.stopped == .interrupted or self.request.cancel.isSet();
+    }
+
+    fn showsFailure(self: *const AsyncTask) bool {
+        return !self.isCanceled() and !self.request.awaited;
+    }
+
+    fn pushFunction(self: *const AsyncTask, state: State) void {
         assert(self.ud_ref != c.LUA_NOREF);
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.ud_ref);
         _ = c.lua_getiuservalue(state, -1, 2);
         c.lua_pushnil(state);
         _ = c.lua_setiuservalue(state, -3, 2);
         c.lua_remove(state, -2);
-        return 0;
     }
 
-    fn finish(ctx: *anyopaque, state: State, results: c_int) void {
-        const self: *AsyncTask = @ptrCast(@alignCast(ctx));
+    fn keepResults(self: *AsyncTask, state: State, results: c_int) void {
         self.result_count = results;
         if (results <= 0) return;
         const first = c.lua_gettop(state) - results + 1;
@@ -8714,51 +8802,131 @@ const AsyncTask = struct {
         c.lua_settop(state, -2);
     }
 
-    fn teardown(ctx: *anyopaque, io: Io) void {
-        const self: *AsyncTask = @ptrCast(@alignCast(ctx));
-        while (self.owned) |work| {
-            self.owned = work.next;
-            work.end(work, io);
-        }
-        self.watched.deinit(self.host.gpa);
-        self.watched = .{};
-    }
-
-    fn ended(request: *LuaActor.Request) void {
-        const self: *AsyncTask = @fieldParentPtr("request", request);
-        const host = self.host;
-        const main = host.vm.main;
-        if (self.ud_ref != c.LUA_NOREF) {
-            _ = c.lua_rawgeti(main, c.LUA_REGISTRYINDEX, self.ud_ref);
-            c.lua_pushnil(main);
-            _ = c.lua_setiuservalue(main, -2, 2);
-            c.lua_settop(main, -2);
-        }
-        self.parent_cancel.unlisten(host.io, &self.on_parent_cancel);
-        if (self.parent_abort) |abort| abort.unlisten(host.io, &self.on_parent_abort);
-        if (self.canceled or request.stopped == .interrupted or request.cancel.isSet()) {
+    /// Sets the outcome from the ended request and releases the handle.
+    fn settle(self: *AsyncTask) void {
+        const main = self.host.vm.main;
+        const request = self.request;
+        _ = c.lua_rawgeti(main, c.LUA_REGISTRYINDEX, self.ud_ref);
+        c.lua_pushnil(main);
+        _ = c.lua_setiuservalue(main, -2, 2);
+        if (self.isCanceled()) {
             self.outcome = .canceled;
             self.result_count = 0;
-            if (self.ud_ref != c.LUA_NOREF) {
-                _ = c.lua_rawgeti(main, c.LUA_REGISTRYINDEX, self.ud_ref);
-                c.lua_pushnil(main);
-                _ = c.lua_setiuservalue(main, -2, 1);
-                c.lua_settop(main, -2);
-            }
+            c.lua_pushnil(main);
+            _ = c.lua_setiuservalue(main, -2, 1);
         } else if (request.failure) |failure| {
             self.outcome = .failed;
             self.result_count = 0;
             const msg = request.message() orelse failure;
-            self.err_text = host.gpa.dupe(u8, msg) catch null;
+            self.err_text = self.host.gpa.dupe(u8, msg) catch null;
         } else {
             self.outcome = .ok;
         }
-        if (self.ud_ref != c.LUA_NOREF) {
-            c.luaL_unref(main, c.LUA_REGISTRYINDEX, self.ud_ref);
-            self.ud_ref = c.LUA_NOREF;
-        }
+        c.lua_settop(main, -2);
+        c.luaL_unref(main, c.LUA_REGISTRYINDEX, self.ud_ref);
+        self.ud_ref = c.LUA_NOREF;
         self.done = true;
+    }
+
+    fn destroy(self: *AsyncTask) void {
+        const gpa = self.host.gpa;
+        if (self.err_text) |text| gpa.free(text);
+        switch (self.kind) {
+            .owned => gpa.destroy(self),
+            .child => {
+                const child: *ChildTask = @alignCast(@fieldParentPtr("task", self));
+                gpa.destroy(child);
+            },
+        }
+    }
+};
+
+/// A task started by `ctx.async.all`, `race`, or `timeout`. It ends before its
+/// caller.
+const ChildTask = struct {
+    task: AsyncTask,
+    scratch: std.heap.ArenaAllocator,
+    request: LuaActor.Request,
+    parent_cancel: *const Latch,
+    parent_abort: ?*const Latch,
+    on_parent_cancel: Latch.Listener = .{},
+    on_parent_abort: Latch.Listener = .{},
+    owned: ?*Host.Job.Owned = null,
+    watched: WatchedCall.List = .{},
+
+    fn own(self: *ChildTask, work: *Host.Job.Owned) void {
+        assert(work.next == null);
+        work.next = self.owned;
+        self.owned = work;
+        self.request.teardown = teardown;
+    }
+
+    fn start(ctx: *anyopaque, state: State) ?u16 {
+        const self: *ChildTask = @ptrCast(@alignCast(ctx));
+        self.task.pushFunction(state);
+        return 0;
+    }
+
+    fn finish(ctx: *anyopaque, state: State, results: c_int) void {
+        const self: *ChildTask = @ptrCast(@alignCast(ctx));
+        self.task.keepResults(state, results);
+    }
+
+    fn teardown(ctx: *anyopaque, io: Io) void {
+        const self: *ChildTask = @ptrCast(@alignCast(ctx));
+        while (self.owned) |work| {
+            self.owned = work.next;
+            work.end(work, io);
+        }
+        self.watched.deinit(self.task.host.gpa);
+        self.watched = .{};
+    }
+
+    fn ended(request: *LuaActor.Request) void {
+        const self: *ChildTask = @fieldParentPtr("request", request);
+        const io = self.task.host.io;
+        self.parent_cancel.unlisten(io, &self.on_parent_cancel);
+        if (self.parent_abort) |abort| abort.unlisten(io, &self.on_parent_abort);
+        self.task.settle();
         self.scratch.deinit();
+    }
+};
+
+/// A running `ctx.async.start` task.
+const TaskRun = struct {
+    host: *Host,
+    task: *AsyncTask,
+    agent_id: ?[]const u8,
+    arena: Allocator,
+
+    fn start(ctx: *anyopaque, state: State) ?u16 {
+        const self: *TaskRun = @ptrCast(@alignCast(ctx));
+        const meta = self.metadata(state) orelse {
+            self.task.canceled = true;
+            return null;
+        };
+        self.task.pushFunction(state);
+        pushBase(state, self.host, meta, 0);
+        return 1;
+    }
+
+    /// Returns null when the host stops or the agent is gone.
+    fn metadata(self: *TaskRun, state: State) ?tools.Context.Metadata {
+        if (self.host.isTimersStopping()) return null;
+        const owner = self.agent_id orelse return .{};
+        const get = self.host.core.agent_metadata orelse return null;
+        return get(self.host.core.ctx, self.arena, owner) catch outOfMemory(state);
+    }
+
+    fn finish(ctx: *anyopaque, state: State, results: c_int) void {
+        const self: *TaskRun = @ptrCast(@alignCast(ctx));
+        self.task.keepResults(state, results);
+    }
+
+    fn teardown(ctx: *anyopaque, io: Io) void {
+        const self: *TaskRun = @ptrCast(@alignCast(ctx));
+        const work: *Host.Job = @fieldParentPtr("request", self.task.request);
+        work.endOwned(io);
     }
 };
 
@@ -8809,60 +8977,112 @@ fn pushTaskOutcome(state: State, ud_index: c_int, task: *const AsyncTask) c_int 
     }
 }
 
-/// `jig.async.start(fn)`: spawns a child task owned by the current request.
-fn asyncStart(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null orelse return 0;
-    const host = Host.of(state);
-    if (c.lua_type(state, 1) != c.LUA_TFUNCTION) {
-        lua.raise(state, "jig.async.start expects a function", .{});
-    }
-    if (!host.lua_actor.canWait(state)) {
-        lua.raise(state, "jig.async.start: cannot wait here", .{});
-    }
-    const parent = host.lua_actor.running orelse lua.raise(state, "jig.async.start: cannot wait here", .{});
-    if (parent.parent != null and parent.isCanceled()) {
-        host.vm.raiseIfStopped(state);
-    }
-    const root_req = parent.root();
-    if (root_req.live_tasks >= LuaActor.max_live_tasks) {
-        lua.raise(state, "jig.async.start: too many live tasks", .{});
-    }
+/// Pushes a `jig.Task` handle for the function at index 1.
+fn pushTaskHandle(state: State) *TaskHandle {
     const handle: *TaskHandle = @ptrCast(@alignCast(c.lua_newuserdatauv(state, @sizeOf(TaskHandle), 2)));
     handle.* = .{ .task = null };
     _ = c.luaL_setmetatable(state, task_meta);
     c.lua_pushvalue(state, 1);
     _ = c.lua_setiuservalue(state, -2, 2);
+    return handle;
+}
+
+/// Starts the function at index 1 as a child task of the current request.
+fn asyncStart(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    const host = Host.of(state);
+    assert(c.lua_type(state, 1) == c.LUA_TFUNCTION);
+    if (!host.lua_actor.canWait(state)) {
+        lua.raise(state, "ctx.async: cannot wait here", .{});
+    }
+    const parent = host.lua_actor.running orelse lua.raise(state, "ctx.async: cannot wait here", .{});
+    if (parent.isCanceledTask()) {
+        host.vm.raiseIfStopped(state);
+    }
+    if (parent.root().live_tasks >= LuaActor.max_live_tasks) {
+        lua.raise(state, "ctx.async: too many live tasks", .{});
+    }
+    const handle = pushTaskHandle(state);
     c.lua_pushvalue(state, -1);
     const ud_ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
-    const task = host.gpa.create(AsyncTask) catch {
+    const child = host.gpa.create(ChildTask) catch {
         c.luaL_unref(state, c.LUA_REGISTRYINDEX, ud_ref);
         outOfMemory(state);
     };
-    task.* = .{
-        .host = host,
+    child.* = .{
+        .task = .{ .host = host, .request = &child.request, .kind = .child, .ud_ref = ud_ref },
         .scratch = .init(host.gpa),
         .request = .{
             .kind = parent.kind,
-            .ctx = task,
-            .start = AsyncTask.start,
-            .finish = AsyncTask.finish,
-            .ended = AsyncTask.ended,
+            .ctx = child,
+            .start = ChildTask.start,
+            .finish = ChildTask.finish,
+            .ended = ChildTask.ended,
             .arena = undefined,
         },
-        .root_id = root_req.root_id,
-        .ud_ref = ud_ref,
         .parent_cancel = &parent.cancel,
         .parent_abort = parent.abort,
     };
-    task.request.arena = task.scratch.allocator();
-    handle.task = task;
-    task.on_parent_cancel = .{ .latch = &task.request.cancel };
-    task.parent_cancel.listen(host.io, &task.on_parent_cancel);
-    if (task.parent_abort) |abort| {
-        task.on_parent_abort = .{ .latch = &task.request.cancel };
-        abort.listen(host.io, &task.on_parent_abort);
+    child.request.arena = child.scratch.allocator();
+    handle.task = &child.task;
+    child.on_parent_cancel = .{ .latch = &child.request.cancel };
+    child.parent_cancel.listen(host.io, &child.on_parent_cancel);
+    if (child.parent_abort) |abort| {
+        child.on_parent_abort = .{ .latch = &child.request.cancel };
+        abort.listen(host.io, &child.on_parent_abort);
     }
-    return host.lua_actor.spawnChildAndYield(state, parent, &task.request, afterAsyncStart, 0) catch unreachable;
+    return host.lua_actor.spawnChildAndYield(state, parent, &child.request, afterAsyncStart, 0) catch unreachable;
+}
+
+/// `ctx.async.start(fn)`: runs `fn(ctx)` as a task of the ctx's agent, or of
+/// the host when the ctx has no agent.
+fn ctxAsyncStart(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    const host = Host.of(state);
+    const owner = lua.string(state, c.lua_upvalueindex(2));
+    if (c.lua_type(state, 1) != c.LUA_TFUNCTION) {
+        lua.raise(state, "ctx.async.start expects a function", .{});
+    }
+    const handle = pushTaskHandle(state);
+    c.lua_pushvalue(state, -1);
+    const ud_ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
+    const posted = createTask(host, owner, ud_ref) catch {
+        c.luaL_unref(state, c.LUA_REGISTRYINDEX, ud_ref);
+        outOfMemory(state);
+    };
+    const task = posted.run.task.task;
+    switch (host.admitTask()) {
+        .ok => {
+            handle.task = task;
+            host.post(posted, TaskRun, &posted.run.task);
+        },
+        .stopping => {
+            handle.task = task;
+            task.canceled = true;
+            task.settle();
+            posted.destroy();
+        },
+        .too_many => {
+            posted.destroy();
+            task.destroy();
+            c.luaL_unref(state, c.LUA_REGISTRYINDEX, ud_ref);
+            lua.raise(state, "ctx.async.start: too many tasks (limit {d})", .{max_tasks});
+        },
+    }
+    return 1;
+}
+
+fn createTask(host: *Host, owner: ?[]const u8, ud_ref: c_int) Allocator.Error!*Host.Posted {
+    const posted: *Host.Posted = try .create(host, .hook, null, null);
+    errdefer posted.destroy();
+    const arena = posted.work.scratch.allocator();
+    const agent_id: ?[]const u8 = if (owner) |id| try arena.dupe(u8, id) else null;
+    const task = try host.gpa.create(AsyncTask);
+    task.* = .{ .host = host, .request = &posted.work.request, .kind = .owned, .ud_ref = ud_ref };
+    posted.work.blocks_agent = false;
+    posted.work.request.is_task = true;
+    posted.run = .{ .task = .{ .host = host, .task = task, .agent_id = agent_id, .arena = arena } };
+    return posted;
 }
 
 fn afterAsyncStart(_: ?State, _: c_int, _: c.lua_KContext) callconv(.c) c_int {
@@ -8881,9 +9101,7 @@ fn taskDone(state_or_null: ?State) callconv(.c) c_int {
 fn taskCancel(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null orelse return 0;
     const task = checkTaskHandle(state, 1, "task:cancel");
-    if (task.done) return 0;
-    task.canceled = true;
-    task.host.lua_actor.cancelRequest(&task.request);
+    task.cancel();
     return 0;
 }
 
@@ -8896,13 +9114,10 @@ fn taskWait(state_or_null: ?State) callconv(.c) c_int {
         lua.raise(state, "task:wait: cannot wait here", .{});
     }
     const current = host.lua_actor.running orelse lua.raise(state, "task:wait: cannot wait here", .{});
-    if (task.root_id != current.root().root_id) {
-        lua.raise(state, "task:wait: task belongs to a different request", .{});
-    }
-    if (&task.request == current) {
+    if (!task.done and task.request == current) {
         lua.raise(state, "task:wait: cannot wait on self", .{});
     }
-    if (current.parent != null and current.isCanceled()) {
+    if (current.isCanceledTask()) {
         host.vm.raiseIfStopped(state);
         lua.raise(state, "canceled", .{});
     }
@@ -8910,20 +9125,17 @@ fn taskWait(state_or_null: ?State) callconv(.c) c_int {
     c.lua_settop(state, 1);
     const wait_ctx = host.jobArena().create(TaskWaitCtx) catch outOfMemory(state);
     wait_ctx.* = .{
-        .targets = .{&task.request},
+        .targets = .{task.request},
         .aw = .{ .targets = undefined },
     };
     wait_ctx.aw.targets = &wait_ctx.targets;
     return host.lua_actor.awaitTasks(state, &wait_ctx.aw, afterTaskWait, @intCast(@intFromPtr(wait_ctx)));
 }
 
-fn afterTaskWait(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
+fn afterTaskWait(state_or_null: ?State, _: c_int, _: c.lua_KContext) callconv(.c) c_int {
     const state = state_or_null orelse return 0;
     const host = Host.of(state);
-    const wait_ctx: *TaskWaitCtx = @ptrFromInt(@as(usize, @intCast(context)));
-    if (wait_ctx.aw.winner == null) {
-        host.vm.raiseIfStopped(state);
-    }
+    host.vm.raiseIfStopped(state);
     const task = checkTaskHandle(state, 1, "task:wait");
     return pushTaskOutcome(state, 1, task);
 }
@@ -8936,17 +9148,16 @@ fn taskClose(state_or_null: ?State) callconv(.c) c_int {
     const handle: *TaskHandle = @ptrCast(@alignCast(raw));
     const task = handle.task orelse return 0;
     if (task.done) return 0;
-    task.canceled = true;
-    host.lua_actor.cancelRequest(&task.request);
+    task.cancel();
     if (task.done or !host.lua_actor.canWait(state)) return 0;
     const current = host.lua_actor.running orelse return 0;
-    if (task.root_id != current.root().root_id or &task.request == current) return 0;
+    if (task.request == current) return 0;
     const is_descendant = task.request.isDescendantOf(current);
     if (current.isCanceled() and !is_descendant) return 0;
     c.lua_settop(state, 1);
     const wait_ctx = host.jobArena().create(TaskWaitCtx) catch outOfMemory(state);
     wait_ctx.* = .{
-        .targets = .{&task.request},
+        .targets = .{task.request},
         .aw = .{
             .targets = undefined,
             .ignore_cancel = is_descendant,
@@ -8967,41 +9178,39 @@ fn taskGc(state_or_null: ?State) callconv(.c) c_int {
     const task = handle.task orelse return 0;
     handle.task = null;
     assert(task.done);
-    if (task.err_text) |text| task.host.gpa.free(text);
-    task.host.gpa.destroy(task);
+    task.destroy();
     return 0;
 }
 
-/// `jig.async.waitany(...)`: yields until any given task completes and returns it.
+/// `ctx.async.waitany(...)`: yields until any given task completes and returns it.
 fn asyncWaitAny(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null orelse return 0;
     const host = Host.of(state);
     const count = c.lua_gettop(state);
-    if (count == 0) lua.raise(state, "jig.async.waitany expects at least one task", .{});
-    if (!host.lua_actor.canWait(state)) lua.raise(state, "jig.async.waitany: cannot wait here", .{});
-    const current = host.lua_actor.running orelse lua.raise(state, "jig.async.waitany: cannot wait here", .{});
-    if (current.parent != null and current.isCanceled()) {
+    if (count == 0) lua.raise(state, "ctx.async.waitany expects at least one task", .{});
+    if (!host.lua_actor.canWait(state)) lua.raise(state, "ctx.async.waitany: cannot wait here", .{});
+    const current = host.lua_actor.running orelse lua.raise(state, "ctx.async.waitany: cannot wait here", .{});
+    if (current.isCanceledTask()) {
         host.vm.raiseIfStopped(state);
         lua.raise(state, "canceled", .{});
     }
-    const current_root_id = current.root().root_id;
     const arena = host.jobArena();
     const targets = arena.alloc(*LuaActor.Request, @intCast(count)) catch outOfMemory(state);
     var first_done: ?c_int = null;
     var i: c_int = 1;
     while (i <= count) : (i += 1) {
         const raw = c.luaL_testudata(state, i, task_meta) orelse
-            lua.raise(state, "jig.async.waitany expects task arguments", .{});
+            lua.raise(state, "ctx.async.waitany expects task arguments", .{});
         const handle: *TaskHandle = @ptrCast(@alignCast(raw));
-        const task = handle.task orelse lua.raise(state, "jig.async.waitany expects task arguments", .{});
-        if (task.root_id != current_root_id) {
-            lua.raise(state, "jig.async.waitany: task belongs to a different request", .{});
+        const task = handle.task orelse lua.raise(state, "ctx.async.waitany expects task arguments", .{});
+        if (!task.done and task.request == current) {
+            lua.raise(state, "ctx.async.waitany: cannot wait on self", .{});
         }
-        if (&task.request == current) {
-            lua.raise(state, "jig.async.waitany: cannot wait on self", .{});
+        if (task.done) {
+            if (first_done == null) first_done = i;
+        } else {
+            targets[@intCast(i - 1)] = task.request;
         }
-        if (task.done and first_done == null) first_done = i;
-        targets[@intCast(i - 1)] = &task.request;
     }
     if (first_done) |winner_idx| {
         c.lua_pushvalue(state, winner_idx);
@@ -9019,10 +9228,8 @@ fn afterWaitAny(state_or_null: ?State, _: c_int, context: c.lua_KContext) callco
     const state = state_or_null orelse return 0;
     const host = Host.of(state);
     const wait_ctx: *WaitAnyCtx = @ptrFromInt(@as(usize, @intCast(context)));
-    const winner = wait_ctx.aw.winner orelse {
-        host.vm.raiseIfStopped(state);
-        unreachable;
-    };
+    host.vm.raiseIfStopped(state);
+    const winner = wait_ctx.aw.winner orelse unreachable;
     for (wait_ctx.targets, 1..) |target, idx| {
         if (target == winner) {
             c.lua_pushvalue(state, @intCast(idx));
@@ -9048,7 +9255,7 @@ pub const TestHost = struct {
         self.builder = try .init(self.arena_state.allocator());
         self.host = try Host.create(testing.allocator, io, &self.builder, options);
         self.host.vm.hook_cost = .fromMicroseconds(10);
-        self.host.startTimers();
+        self.host.startBackground();
         self.dir = try .init(io);
     }
 
@@ -17013,9 +17220,6 @@ test "the type definitions have an entry for every function of jig" {
             \\for _ in pairs(jig.time) do count = count + 1 end
             \\assert(count == {d}, count)
             \\count = 0
-            \\for _ in pairs(jig.async) do count = count + 1 end
-            \\assert(count == 5, count)
-            \\count = 0
             \\for _ in pairs(jig.store) do count = count + 1 end
             \\assert(count == {d}, count)
             \\count = 0
@@ -17026,7 +17230,7 @@ test "the type definitions have an entry for every function of jig" {
             \\for _ in pairs(jig.platform) do count = count + 1 end
             \\assert(count == 2, count)
         , .{
-            functions.len + 15 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 2,
+            functions.len + 14 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 2,
             json_functions.len + 1,
             ui_functions.len + 1,
             ui_surfaces_functions.len,
@@ -18484,10 +18688,10 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
             fn run(
                 fn_io: Io,
                 initial_title: []const u8,
-                steps: []const provider_testing.Scripted.Step,
+                title_step: provider_testing.Scripted.Step,
                 prompts: []const []const u8,
                 expected_title: []const u8,
-                expected_requests: usize,
+                expected_title_requests: usize,
             ) !void {
                 var t: TestHost = undefined;
                 try t.init(fn_io, .{});
@@ -18496,28 +18700,35 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
                 try t.loadClean(
                     \\local auto = require("hooks.auto-title")
                     \\auto.max_length = 24
+                    \\auto.model = "titles/small"
                 );
                 const made = t.builder.registry();
-                var script: provider_testing.Scripted = .init(fn_io, steps);
+                var script: provider_testing.Scripted = .init(fn_io, &.{
+                    .{ .text = &.{"done 1"} },
+                    .{ .text = &.{"done 2"} },
+                });
                 defer script.deinit();
+                var titles: provider_testing.Scripted = .init(fn_io, &.{title_step});
+                defer titles.deinit();
                 var log: protocol_testing.EventLog(protocol.Message) = .{
                     .io = fn_io,
                     .skip = protocol_testing.isState,
                 };
                 defer log.deinit();
-                const model: models.Entry = .{
-                    .name = "model",
-                    .id = "provider/model",
-                    .provider = "fake",
-                    .max_output = 0,
+                const entries: [2]models.Entry = .{
+                    .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 },
+                    .{ .name = "small", .id = "provider/small", .provider = "titles", .max_output = 0 },
                 };
                 const sid = "20260102T030405-0123abdd";
                 const core = try Core.init(testing.allocator, fn_io, .{
                     .environ = .empty,
-                    .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+                    .providers = &.{
+                        .{ .name = "fake", .provider = script.asProvider() },
+                        .{ .name = "titles", .provider = titles.asProvider() },
+                    },
                     .base_prompt = "system",
                     .registry = &made,
-                    .models = (&model)[0..1],
+                    .models = &entries,
                     .model = 0,
                     .cwd = "/work",
                     .session_id = sid,
@@ -18547,45 +18758,31 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
                     }));
                     try log.waitForRunEnds(idx + 1);
                 }
+                while (!t.host.backgroundIdle()) try fn_io.sleep(.fromMilliseconds(1), .awake);
                 const actual = (try core.titleOf(sid, testing.allocator)).?;
                 defer testing.allocator.free(actual);
                 try testing.expectEqualStrings(expected_title, actual);
-                try testing.expectEqual(expected_requests, script.count());
+                try testing.expectEqual(prompts.len, script.count());
+                try testing.expectEqual(expected_title_requests, titles.count());
             }
         }.run;
 
         try runCase(
             io,
             "",
-            &.{
-                .{ .text = &.{"\"Fix session title persistence.\"\nextra line"} },
-                .{ .text = &.{"done 1"} },
-                .{ .text = &.{"done 2"} },
-            },
+            .{ .text = &.{"\"Fix session title persistence.\"\nextra line"} },
             &.{ "Fix session title persistence", "Follow up question" },
             "Fix session title persis",
-            3,
-        );
-
-        try runCase(
-            io,
-            "User chosen title",
-            &.{.{ .text = &.{"done"} }},
-            &.{"Do something"},
-            "User chosen title",
             1,
         );
-
+        try runCase(io, "User chosen title", .{}, &.{"Do something"}, "User chosen title", 0);
         try runCase(
             io,
             "",
-            &.{
-                .{ .fail = error.Provider, .detail = "temporary outage" },
-                .{ .text = &.{"still works"} },
-            },
+            .{ .fail = error.Provider, .detail = "temporary outage" },
             &.{"Hello"},
             "",
-            2,
+            1,
         );
     }
 }
@@ -18955,7 +19152,7 @@ test "timers reject bad arguments, enforce the active cap, and stop on host dest
     }
 }
 
-test "timers registered before startTimers do not fire until startTimers is called" {
+test "timers registered before startBackground do not fire until startBackground is called" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -18983,7 +19180,7 @@ test "timers registered before startTimers do not fire until startTimers is call
         host.lua_actor.wake();
         try host.loadSource("assert(fired == false)", "=check");
 
-        host.startTimers();
+        host.startBackground();
         try waiter.waitInfos(1);
         try host.loadSource("assert(fired == true)", "=check");
     }
@@ -19186,6 +19383,294 @@ test "ctx.after is absent without an agent and delivers agent context when bound
             \\assert(seen["sess-a"].has_after == true)
             \\assert(seen["sess-b"] == nil)
         );
+    }
+}
+
+/// Two agents with the IDs `sess-a` and `sess-b`.
+const TestAgents = struct {
+    def: agents.Definition = .{ .name = "default", .description = "root" },
+
+    fn metadata(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
+        const self: *TestAgents = @ptrCast(@alignCast(ctx));
+        if (!std.mem.startsWith(u8, id, "sess-")) return null;
+        return try self.of(arena, id);
+    }
+
+    fn of(self: *TestAgents, arena: Allocator, id: []const u8) Allocator.Error!tools.Context.Metadata {
+        const copy = try arena.dupe(u8, id);
+        return .{ .session = copy, .cwd = "/work", .agent = &self.def, .agent_id = copy };
+    }
+
+    fn endRun(self: *TestAgents, t: *TestHost, id: []const u8) !void {
+        const made = t.builder.registry();
+        made.runEnd(try self.of(t.dir.arena(), id), t.host.sink);
+    }
+};
+
+test "a task from ctx.async.start continues after its callback returns, with a new ctx for the agent" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var waiter: TestNoticeWaiter = .{ .io = io };
+        t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+        var fake: TestAgents = .{};
+        t.host.core = .{ .ctx = &fake, .agent_metadata = TestAgents.metadata };
+
+        try t.loadClean(
+            \\order = {}
+            \\jig.on("run_end", function(ctx)
+            \\  ctx.async.start(function(tctx)
+            \\    order[#order + 1] = "start"
+            \\    assert(tctx ~= ctx and tctx.agent.id == ctx.agent.id)
+            \\    jig.time.sleep(2)
+            \\    order[#order + 1] = "end"
+            \\    jig.notify("finished")
+            \\  end)
+            \\  order[#order + 1] = "hook"
+            \\end)
+        );
+        try fake.endRun(&t, "sess-a");
+        try t.loadClean("assert(order[1] == 'hook' and order[3] == nil)");
+        try waiter.waitInfos(1);
+        try t.loadClean("assert(table.concat(order, ' ') == 'hook start end')");
+    }
+}
+
+test "an agent stop cancels the tasks of that agent only" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var waiter: TestNoticeWaiter = .{ .io = io };
+        t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+        var fake: TestAgents = .{};
+        t.host.core = .{ .ctx = &fake, .agent_metadata = TestAgents.metadata };
+
+        try t.loadClean(
+            \\finished, tasks = {}, {}
+            \\jig.on("run_end", function(ctx)
+            \\  local id = ctx.agent.id
+            \\  tasks[id] = ctx.async.start(function()
+            \\    jig.time.sleep(2)
+            \\    finished[id] = true
+            \\    jig.notify(id)
+            \\  end)
+            \\end)
+        );
+        try fake.endRun(&t, "sess-a");
+        try fake.endRun(&t, "sess-b");
+        t.builder.registry().agentStop("sess-a");
+        try waiter.waitInfos(1);
+        try t.loadClean(
+            \\assert(finished["sess-b"] and not finished["sess-a"])
+            \\assert(tasks["sess-a"]:done())
+        );
+    }
+}
+
+test "stopping a host's background work cancels its tasks, and a later task is canceled at once" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        try t.loadClean(
+            \\closed, finished = false, false
+            \\jig.tool {
+            \\  name = "begin",
+            \\  execute = function(ctx)
+            \\    task = ctx.async.start(function()
+            \\      local guard <close> = setmetatable({}, { __close = function() closed = true end })
+            \\      jig.time.sleep(2)
+            \\      finished = true
+            \\    end)
+            \\    jig.time.sleep(0.01)
+            \\    return tostring(task:done())
+            \\  end,
+            \\}
+        );
+        try testing.expectEqualStrings("false", t.call("begin", "{}").text);
+        try testing.expect(!t.host.backgroundIdle());
+        try testing.expect(t.host.stopBackground(null));
+        try t.loadClean("assert(closed and not finished and task:done())");
+        try testing.expectEqualStrings("true", t.call("begin", "{}").text);
+        try testing.expect(t.host.backgroundIdle());
+    }
+}
+
+test "an interrupt of a tool call cancels its combinators and closed tasks, but not a task it waits for" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var waiter: TestNoticeWaiter = .{ .io = io };
+        t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+
+        try t.loadClean(
+            \\finished = {}
+            \\local function work(name, seconds)
+            \\  return function()
+            \\    jig.time.sleep(seconds)
+            \\    finished[name] = true
+            \\    if name == "started" then jig.notify("started") end
+            \\  end
+            \\end
+            \\jig.tool {
+            \\  name = "hold",
+            \\  execute = function(ctx, args)
+            \\    if args.how == "all" then
+            \\      ctx.async.all(work("all", 5))
+            \\    elseif args.how == "close" then
+            \\      local task <close> = ctx.async.start(work("close", 5))
+            \\      task:wait()
+            \\    else
+            \\      ctx.async.start(work("started", 3)):wait()
+            \\    end
+            \\  end,
+            \\}
+        );
+        const Aborter = struct {
+            fn run(run_io: Io, abort: *Latch) void {
+                run_io.sleep(.fromSeconds(1), .awake) catch return;
+                abort.set(run_io);
+            }
+        };
+        for ([_][]const u8{ "all", "close", "wait" }) |how| {
+            t.dir.abort = .{};
+            var aborter = try io.concurrent(Aborter.run, .{ io, &t.dir.abort });
+            defer aborter.cancel(io);
+            const args = try t.dir.arena().print("{{\"how\":\"{s}\"}}", .{how});
+            const result = t.call("hold", args);
+            try testing.expect(result.is_error);
+            try testing.expect(std.mem.find(u8, result.text, "interrupted") != null);
+        }
+        try waiter.waitInfos(1);
+        try t.loadClean("assert(finished.started and not finished.all and not finished.close)");
+    }
+}
+
+test "a canceled task does not block other callbacks while its background work stops" {
+    const Work = struct {
+        const Self = @This();
+        host: *Host,
+        owned: Host.Job.Owned = .{ .end = end },
+        gate: Io.Event = .unset,
+        timed_out: std.atomic.Value(bool) = .init(false),
+
+        fn hold(state_or_null: ?State) callconv(.c) c_int {
+            const state = state_or_null orelse return 0;
+            const self: *Self = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1)) orelse return 0));
+            self.host.own(&self.owned);
+            return 0;
+        }
+
+        fn end(ptr: *Host.Job.Owned, io: Io) void {
+            const self: *Self = @fieldParentPtr("owned", ptr);
+            self.gate.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
+                self.timed_out.store(true, .release);
+            };
+        }
+    };
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var work: Work = .{ .host = t.host };
+        c.lua_pushlightuserdata(t.host.vm.state, &work);
+        c.lua_pushcclosure(t.host.vm.state, Work.hold, 1);
+        c.lua_setglobal(t.host.vm.state, "hold");
+
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "cancel_task",
+            \\  execute = function(ctx)
+            \\    local task = ctx.async.start(function() hold(); jig.time.sleep(10) end)
+            \\    jig.time.sleep(0.01)
+            \\    task:cancel()
+            \\    return "canceled"
+            \\  end,
+            \\}
+            \\jig.tool { name = "ping", execute = function() jig.time.sleep(0.5); return "pong" end }
+        );
+        try testing.expectEqualStrings("canceled", t.call("cancel_task", "{}").text);
+        try testing.expectEqualStrings("pong", t.call("ping", "{}").text);
+        try testing.expect(!work.timed_out.load(.acquire));
+        work.gate.set(io);
+        try testing.expect(t.host.stopBackground(null));
+        try testing.expect(!work.timed_out.load(.acquire));
+    }
+}
+
+test "a failed task shows a notice unless a callback waits for it" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "fail",
+            \\  execute = function(ctx)
+            \\    local ok, err = ctx.async.start(function() error("waited", 0) end):wait()
+            \\    assert(not ok and err == "waited")
+            \\    local canceled = ctx.async.start(function() jig.time.sleep(5) end)
+            \\    canceled:cancel()
+            \\    ctx.async.start(function() error("alone", 0) end)
+            \\    jig.time.sleep(1)
+            \\    return "ok"
+            \\  end,
+            \\}
+        );
+        const before = t.host.notices.items.len;
+        try testing.expectEqualStrings("ok", t.call("fail", "{}").text);
+        const shown = t.host.notices.items[before..];
+        try testing.expectEqual(1, shown.len);
+        try testing.expectEqualStrings("alone", shown[0].text);
+    }
+}
+
+test "ctx.async works without an agent" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var waiter: TestNoticeWaiter = .{ .io = io };
+        t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+
+        try t.loadClean(
+            \\jig.after(0, function(ctx)
+            \\  assert(ctx.agent == nil)
+            \\  local results = ctx.async.all(function() return 1 end, function() return 2 end)
+            \\  assert(results[1] == 1 and results[2] == 2)
+            \\  ctx.async.start(function(tctx)
+            \\    assert(tctx.agent == nil)
+            \\    jig.notify("ran")
+            \\  end)
+            \\end)
+        );
+        try waiter.waitInfos(1);
     }
 }
 
@@ -19577,7 +20062,7 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
         t.host.core = .from(core);
         try core.start();
         defer core.stop();
-        defer _ = t.host.stopTimers(null);
+        defer _ = t.host.stopBackground(null);
         const link = try core.connect(log.deliveries(), null);
         defer link.close();
 
@@ -19666,7 +20151,7 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
             t.host.core = .from(core);
             try core.start();
             defer core.stop();
-            defer _ = t.host.stopTimers(null);
+            defer _ = t.host.stopBackground(null);
             const link = try core.connect(log.deliveries(), null);
             defer link.close();
 
@@ -21016,7 +21501,7 @@ test "extends wrapper forwarding to replaced tool does not increase nesting dept
     try testing.expectEqualStrings("1", nested.text);
 }
 
-test "extension jig.async runs concurrent ctx.tools, jig.exec, jig.models.text, and jig.time.sleep" {
+test "extension ctx.async runs concurrent ctx.tools, jig.exec, jig.models.text, and jig.time.sleep" {
     const BarrierTool = struct {
         const Self = @This();
         entered: std.atomic.Value(u32) = .init(0),
@@ -21070,7 +21555,7 @@ test "extension jig.async runs concurrent ctx.tools, jig.exec, jig.models.text, 
         \\jig.tool {
         \\  name = "fanout",
         \\  execute = function(ctx)
-        \\    local results, errors = jig.async.all(
+        \\    local results, errors = ctx.async.all(
         \\      function() return ctx.tools.sync_tool.execute({ id = 1 }) end,
         \\      function() return ctx.tools.sync_tool.execute({ id = 2 }) end,
         \\      function()
@@ -21098,7 +21583,7 @@ test "extension jig.async runs concurrent ctx.tools, jig.exec, jig.models.text, 
     try testing.expect(std.mem.find(u8, res.text, "hello|reply:hi|slept") != null);
 }
 
-test "extension jig.async cancels in-flight ctx.tools, jig.models.text, ctx.wait, and watched calls" {
+test "extension ctx.async cancels in-flight ctx.tools, jig.models.text, ctx.wait, and watched calls" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -21236,22 +21721,22 @@ test "extension jig.async cancels in-flight ctx.tools, jig.models.text, ctx.wait
             \\jig.tool {
             \\  name = "cancel_all",
             \\  execute = function(ctx)
-            \\    local ok1, err1 = jig.async.timeout(0.05, function()
+            \\    local ok1, err1 = ctx.async.timeout(0.05, function()
             \\      return ctx.tools.slow_tool.execute({})
             \\    end)
             \\    assert(ok1 == false and err1 == "timeout")
             \\
-            \\    local ok2, err2 = jig.async.timeout(0.05, function()
+            \\    local ok2, err2 = ctx.async.timeout(0.05, function()
             \\      return ctx.tools.slow_watched.execute({}, function() end)
             \\    end)
             \\    assert(ok2 == false and err2 == "timeout")
             \\
-            \\    local ok3, err3 = jig.async.timeout(0.05, function()
+            \\    local ok3, err3 = ctx.async.timeout(0.05, function()
             \\      return ctx.wait(1)
             \\    end)
             \\    assert(ok3 == false and err3 == "timeout")
             \\
-            \\    local ok4, err4 = jig.async.timeout(0.05, function()
+            \\    local ok4, err4 = ctx.async.timeout(0.05, function()
             \\      return jig.models.text({ prompt = "slow" })
             \\    end)
             \\    assert(ok4 == false and err4 == "timeout")
@@ -21273,15 +21758,15 @@ test "extension jig.async cancels in-flight ctx.tools, jig.models.text, ctx.wait
     }
 }
 
-test "extension jig.async cancels in-flight jig.exec promptly" {
+test "extension ctx.async cancels in-flight jig.exec promptly" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool {
         \\  name = "cancel_exec",
-        \\  execute = function()
-        \\    local ok, err = jig.async.timeout(0.05, function()
+        \\  execute = function(ctx)
+        \\    local ok, err = ctx.async.timeout(0.05, function()
         \\      return jig.exec({ "sleep", "10" })
         \\    end)
         \\    assert(ok == false and err == "timeout")
@@ -21294,7 +21779,7 @@ test "extension jig.async cancels in-flight jig.exec promptly" {
     try testing.expectEqualStrings("exec_canceled", res.text);
 }
 
-test "extension jig.async rejects cross-request task wait and implicit request exit drains unawaited tasks" {
+test "a later callback can wait for a task" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -21304,41 +21789,28 @@ test "extension jig.async rejects cross-request task wait and implicit request e
         defer t.deinit();
 
         try t.loadClean(
-            \\saved_task = nil
-            \\drained = false
             \\jig.tool {
-            \\  name = "leak_task",
-            \\  execute = function()
-            \\    local t = jig.async.start(function()
-            \\      local guard <close> = setmetatable({}, { __close = function() drained = true end })
-            \\      jig.time.sleep(10)
-            \\    end)
-            \\    saved_task = t
-            \\    return "returned"
+            \\  name = "begin",
+            \\  execute = function(ctx)
+            \\    saved = ctx.async.start(function() jig.time.sleep(10); return "late" end)
+            \\    return tostring(saved:done())
             \\  end,
             \\}
             \\jig.tool {
-            \\  name = "cross_wait",
-            \\  execute = function()
-            \\    assert(saved_task:done() == true)
-            \\    local ok, err = pcall(function() return saved_task:wait() end)
-            \\    assert(not ok and tostring(err):find("different request", 1, true), tostring(err))
-            \\    return "rejected"
+            \\  name = "join",
+            \\  execute = function(ctx)
+            \\    assert(ctx.async.waitany(saved) == saved)
+            \\    return select(2, saved:wait())
             \\  end,
             \\}
         );
-        const first = t.call("leak_task", "{}");
-        try testing.expect(!first.is_error);
-        try testing.expectEqualStrings("returned", first.text);
-        try t.loadClean("assert(drained == true)");
-
-        const second = t.call("cross_wait", "{}");
-        try testing.expect(!second.is_error);
-        try testing.expectEqualStrings("rejected", second.text);
+        try testing.expectEqualStrings("false", t.call("begin", "{}").text);
+        try testing.expectEqualStrings("late", t.call("join", "{}").text);
+        try testing.expectEqualStrings("late", t.call("join", "{}").text);
     }
 }
 
-test "extension jig.async preserves multiple returns, nil holes, error isolation, idempotent wait, and validation" {
+test "extension ctx.async preserves multiple returns, nil holes, error isolation, idempotent wait, and validation" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -21350,16 +21822,16 @@ test "extension jig.async preserves multiple returns, nil holes, error isolation
         try t.loadClean(
             \\jig.tool {
             \\  name = "semantics",
-            \\  execute = function()
-            \\    local ok, err = pcall(jig.async.start, "not a fn")
-            \\    assert(not ok and tostring(err):find("jig.async.start expects a function", 1, true), tostring(err))
+            \\  execute = function(ctx)
+            \\    local ok, err = pcall(ctx.async.start, "not a fn")
+            \\    assert(not ok and tostring(err):find("ctx.async.start expects a function", 1, true), tostring(err))
             \\
-            \\    local ok_co, err_co = pcall(coroutine.wrap(function()
-            \\      return jig.async.start(function() return 1 end)
-            \\    end))
-            \\    assert(not ok_co and tostring(err_co):find("cannot wait here", 1, true), tostring(err_co))
+            \\    local in_co = coroutine.wrap(function()
+            \\      return ctx.async.start(function() return 1 end)
+            \\    end)()
+            \\    assert(select(2, in_co:wait()) == 1)
             \\
-            \\    local multi = jig.async.start(function()
+            \\    local multi = ctx.async.start(function()
             \\      jig.time.sleep(0.05)
             \\      return 1, nil, "three", nil
             \\    end)
@@ -21374,10 +21846,10 @@ test "extension jig.async preserves multiple returns, nil holes, error isolation
             \\    assert(r2.n == 5 and r2[1] == true and r2[2] == 1 and r2[3] == nil)
             \\    assert(r2[4] == "three" and r2[5] == nil)
             \\
-            \\    local fail_t = jig.async.start(function()
+            \\    local fail_t = ctx.async.start(function()
             \\      error("boom", 0)
             \\    end)
-            \\    local sibling = jig.async.start(function()
+            \\    local sibling = ctx.async.start(function()
             \\      jig.time.sleep(0.05)
             \\      return "alive"
             \\    end)
@@ -21387,30 +21859,29 @@ test "extension jig.async preserves multiple returns, nil holes, error isolation
             \\    assert(sok == true and sval == "alive", tostring(sval))
             \\
             \\    local self_t
-            \\    self_t = jig.async.start(function()
+            \\    self_t = ctx.async.start(function()
             \\      jig.time.sleep(0.05)
             \\      return self_t:wait()
             \\    end)
             \\    local self_ok, self_err = self_t:wait()
             \\    assert(self_ok == false and tostring(self_err):find("cannot wait on self", 1, true))
             \\
-            \\    local grand_started = false
-            \\    local grand_closed = false
-            \\    local parent_t = jig.async.start(function()
-            \\      local gc = jig.async.start(function()
-            \\        grand_started = true
-            \\        local g <close> = setmetatable({}, { __close = function() grand_closed = true end })
+            \\    local inner_closed, nested = false, nil
+            \\    local outer = ctx.async.start(function(tctx)
+            \\      nested = tctx.async.start(function() jig.time.sleep(1); return "nested" end)
+            \\      tctx.async.all(function()
+            \\        local g <close> = setmetatable({}, { __close = function() inner_closed = true end })
             \\        jig.time.sleep(10)
             \\      end)
-            \\      return gc:wait()
             \\    end)
             \\    jig.time.sleep(0.05)
-            \\    assert(grand_started == true)
-            \\    parent_t:cancel()
-            \\    parent_t:cancel()
-            \\    local cok, cerr = parent_t:wait()
+            \\    outer:cancel()
+            \\    outer:cancel()
+            \\    local cok, cerr = outer:wait()
             \\    assert(cok == false and cerr == "canceled", tostring(cerr))
-            \\    assert(grand_closed == true)
+            \\    assert(inner_closed == true)
+            \\    local nok, nval = nested:wait()
+            \\    assert(nok == true and nval == "nested", tostring(nval))
             \\    return "ok"
             \\  end,
             \\}
@@ -21421,7 +21892,7 @@ test "extension jig.async preserves multiple returns, nil holes, error isolation
     }
 }
 
-test "extension jig.async waitany, race, all, timeout, and __close semantics" {
+test "extension ctx.async waitany, race, all, timeout, and __close semantics" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -21433,35 +21904,35 @@ test "extension jig.async waitany, race, all, timeout, and __close semantics" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "combinators",
-            \\  execute = function()
-            \\    assert(not pcall(jig.async.waitany))
-            \\    assert(not pcall(jig.async.waitany, 123))
-            \\    assert(not pcall(jig.async.race))
-            \\    assert(not pcall(jig.async.race, 123))
-            \\    assert(not pcall(jig.async.all, 123))
-            \\    assert(not pcall(jig.async.timeout, -1, function() end))
-            \\    assert(not pcall(jig.async.timeout, 0 / 0, function() end))
-            \\    assert(not pcall(jig.async.timeout, 1 / 0, function() end))
-            \\    assert(not pcall(jig.async.timeout, 1, "bad"))
+            \\  execute = function(ctx)
+            \\    assert(not pcall(ctx.async.waitany))
+            \\    assert(not pcall(ctx.async.waitany, 123))
+            \\    assert(not pcall(ctx.async.race))
+            \\    assert(not pcall(ctx.async.race, 123))
+            \\    assert(not pcall(ctx.async.all, 123))
+            \\    assert(not pcall(ctx.async.timeout, -1, function() end))
+            \\    assert(not pcall(ctx.async.timeout, 0 / 0, function() end))
+            \\    assert(not pcall(ctx.async.timeout, 1 / 0, function() end))
+            \\    assert(not pcall(ctx.async.timeout, 1, "bad"))
             \\
-            \\    local er, ee = jig.async.all()
+            \\    local er, ee = ctx.async.all()
             \\    assert(next(er) == nil and next(ee) == nil)
             \\
-            \\    local d1 = jig.async.start(function() return "first" end)
-            \\    local d2 = jig.async.start(function() return "second" end)
-            \\    assert(d1:done() and d2:done())
-            \\    assert(jig.async.waitany(d1, d2) == d1)
-            \\    assert(jig.async.waitany(d2, d1) == d2)
+            \\    local d1 = ctx.async.start(function() return "first" end)
+            \\    local d2 = ctx.async.start(function() return "second" end)
+            \\    assert(d1:wait() and d2:wait())
+            \\    assert(ctx.async.waitany(d1, d2) == d1)
+            \\    assert(ctx.async.waitany(d2, d1) == d2)
             \\
-            \\    local slow = jig.async.start(function() jig.time.sleep(10); return "slow" end)
-            \\    local fast = jig.async.start(function() jig.time.sleep(0.05); return "fast" end)
-            \\    assert(jig.async.waitany(slow, fast) == fast)
+            \\    local slow = ctx.async.start(function() jig.time.sleep(10); return "slow" end)
+            \\    local fast = ctx.async.start(function() jig.time.sleep(0.05); return "fast" end)
+            \\    assert(ctx.async.waitany(slow, fast) == fast)
             \\    slow:cancel()
             \\    local sok, serr = slow:wait()
             \\    assert(sok == false and serr == "canceled")
             \\
             \\    local loser_drained = false
-            \\    local idx, wok, a, b, c = jig.async.race(
+            \\    local idx, wok, a, b, c = ctx.async.race(
             \\      function()
             \\        local g <close> = setmetatable({}, { __close = function() loser_drained = true end })
             \\        jig.time.sleep(10)
@@ -21475,7 +21946,7 @@ test "extension jig.async waitany, race, all, timeout, and __close semantics" {
             \\    assert(idx == 2 and wok == true and a == "win" and b == nil and c == 3)
             \\    assert(loser_drained == true)
             \\
-            \\    local tok, ta, tb = jig.async.timeout(1, function()
+            \\    local tok, ta, tb = ctx.async.timeout(1, function()
             \\      jig.time.sleep(0.05)
             \\      return "done", 7
             \\    end)
@@ -21486,20 +21957,21 @@ test "extension jig.async waitany, race, all, timeout, and __close semantics" {
             \\      local outer <close> = setmetatable({}, {
             \\        __close = function() order[#order + 1] = "outer" end,
             \\      })
-            \\      local t <close> = jig.async.start(function()
+            \\      local t <close> = ctx.async.start(function()
             \\        local inner <close> = setmetatable({}, {
             \\          __close = function() order[#order + 1] = "inner" end,
             \\        })
             \\        jig.time.sleep(10)
             \\      end)
+            \\      jig.time.sleep(0.05)
             \\      error("unwind")
             \\    end)
             \\    assert(not ok_close)
             \\    assert(order[1] == "inner" and order[2] == "outer")
             \\
-            \\    local nr, ne = jig.async.all(
+            \\    local nr, ne = ctx.async.all(
             \\      function()
-            \\        local ir, ie = jig.async.all(
+            \\        local ir, ie = ctx.async.all(
             \\          function() jig.time.sleep(0.05); return 10 end,
             \\          function() jig.time.sleep(0.05); return 20 end
             \\        )
@@ -21519,7 +21991,7 @@ test "extension jig.async waitany, race, all, timeout, and __close semantics" {
     }
 }
 
-test "extension jig.async enforces live task cap and queues beyond 16 concurrent waits" {
+test "extension ctx.async enforces live task cap and queues beyond 16 concurrent waits" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -21531,7 +22003,7 @@ test "extension jig.async enforces live task cap and queues beyond 16 concurrent
         try t.loadClean(
             \\jig.tool {
             \\  name = "caps",
-            \\  execute = function()
+            \\  execute = function(ctx)
             \\    local fns = {}
             \\    for i = 1, 20 do
             \\      fns[i] = function()
@@ -21539,7 +22011,7 @@ test "extension jig.async enforces live task cap and queues beyond 16 concurrent
             \\        return i
             \\      end
             \\    end
-            \\    local r, e = jig.async.all(table.unpack(fns))
+            \\    local r, e = ctx.async.all(table.unpack(fns))
             \\    for i = 1, 20 do
             \\      assert(e[i] == nil and r[i] == i)
             \\    end
@@ -21552,10 +22024,10 @@ test "extension jig.async enforces live task cap and queues beyond 16 concurrent
             \\        end,
             \\      })
             \\      for i = 1, 260 do
-            \\        tasks[i] = jig.async.start(function() jig.time.sleep(10) end)
+            \\        tasks[i] = ctx.async.start(function() jig.time.sleep(10) end)
             \\      end
             \\    end)
-            \\    assert(not ok and tostring(err):find("too many live tasks", 1, true), tostring(err))
+            \\    assert(not ok and tostring(err):find("too many tasks", 1, true), tostring(err))
             \\    return "capped"
             \\  end,
             \\}
@@ -21603,7 +22075,7 @@ test "extension root ctx.tools image result survives work scratch teardown" {
     }
 }
 
-test "extension jig.async skips post-wait side effects, cancels queued waits safely, and cleans dialog waits" {
+test "extension ctx.async skips post-wait side effects, cancels queued waits safely, and cleans dialog waits" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -21615,14 +22087,15 @@ test "extension jig.async skips post-wait side effects, cancels queued waits saf
         try t.loadClean(
             \\jig.tool {
             \\  name = "regressions",
-            \\  execute = function()
+            \\  execute = function(ctx)
             \\    local post_wait_ran = false
             \\    local closed_child = false
-            \\    local t1 = jig.async.start(function()
+            \\    local t1 = ctx.async.start(function()
             \\      local g <close> = setmetatable({}, { __close = function() closed_child = true end })
             \\      jig.time.sleep(10)
             \\      post_wait_ran = true
             \\    end)
+            \\    jig.time.sleep(0.05)
             \\    t1:cancel()
             \\    local ok1, err1 = t1:wait()
             \\    assert(ok1 == false and err1 == "canceled")
@@ -21631,22 +22104,20 @@ test "extension jig.async skips post-wait side effects, cancels queued waits saf
             \\
             \\    local queued_closed = false
             \\    local queued_after = false
-            \\    local tasks = {}
-            \\    for i = 1, 16 do
-            \\      tasks[i] = jig.async.start(function() jig.time.sleep(10) end)
-            \\    end
-            \\    local queued = jig.async.start(function()
+            \\    local fns = {}
+            \\    for i = 1, 16 do fns[i] = function() jig.time.sleep(10) end end
+            \\    fns[17] = function()
             \\      local g <close> = setmetatable({}, { __close = function() queued_closed = true end })
             \\      jig.time.sleep(10)
             \\      queued_after = true
-            \\    end)
+            \\    end
+            \\    local queued = ctx.async.start(function() ctx.async.all(table.unpack(fns)) end)
+            \\    jig.time.sleep(0.05)
             \\    queued:cancel()
             \\    local qok, qerr = queued:wait()
             \\    assert(qok == false and qerr == "canceled")
             \\    assert(queued_closed == true)
             \\    assert(queued_after == false)
-            \\    for i = 1, 16 do tasks[i]:cancel() end
-            \\    for i = 1, 16 do tasks[i]:wait() end
             \\    return "clean"
             \\  end,
             \\}
@@ -21657,7 +22128,7 @@ test "extension jig.async skips post-wait side effects, cancels queued waits saf
     }
 }
 
-test "extension jig.async clears UI call waiting flag on queued cancel and stops self-canceled done waits" {
+test "extension ctx.async clears UI call waiting flag on queued cancel and stops self-canceled done waits" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -21672,42 +22143,40 @@ test "extension jig.async clears UI call waiting flag on queued cancel and stops
         try t.loadClean(
             \\jig.tool {
             \\  name = "check_queued_ui_and_done_cancel",
-            \\  execute = function()
+            \\  execute = function(ctx)
             \\    local call = assert(jig.ui.action("nvim.cursor"))
-            \\    local blockers = {}
-            \\    for i = 1, 16 do
-            \\      blockers[i] = jig.async.start(function() jig.time.sleep(10) end)
-            \\    end
-            \\    local queued = jig.async.start(function()
+            \\    local fns = {}
+            \\    for i = 1, 16 do fns[i] = function() jig.time.sleep(10) end end
+            \\    fns[17] = function()
             \\      local iter, s, v = call:results()
             \\      iter(s, v)
-            \\    end)
+            \\    end
+            \\    local queued = ctx.async.start(function() ctx.async.all(table.unpack(fns)) end)
+            \\    jig.time.sleep(0.05)
             \\    queued:cancel()
             \\    local qok, qerr = queued:wait()
             \\    assert(qok == false and qerr == "canceled")
             \\    local can_reopen = pcall(function() return call:results() end)
             \\    assert(can_reopen == true)
             \\    call:cancel()
-            \\    for i = 1, 16 do blockers[i]:cancel() end
-            \\    for i = 1, 16 do blockers[i]:wait() end
             \\
-            \\    local done_t = jig.async.start(function() return "done" end)
-            \\    assert(done_t:done() == true)
+            \\    local done_t = ctx.async.start(function() return "done" end)
+            \\    assert(done_t:wait())
             \\    local reached_after_wait = false
             \\    local reached_after_waitany = false
-            \\    local gate = jig.async.start(function() jig.time.sleep(0.05) end)
+            \\    local gate = ctx.async.start(function() jig.time.sleep(0.05) end)
             \\    local c1
-            \\    c1 = jig.async.start(function()
+            \\    c1 = ctx.async.start(function()
             \\      gate:wait()
             \\      c1:cancel()
             \\      done_t:wait()
             \\      reached_after_wait = true
             \\    end)
             \\    local c2
-            \\    c2 = jig.async.start(function()
+            \\    c2 = ctx.async.start(function()
             \\      gate:wait()
             \\      c2:cancel()
-            \\      jig.async.waitany(done_t)
+            \\      ctx.async.waitany(done_t)
             \\      reached_after_waitany = true
             \\    end)
             \\    local ok1, err1 = c1:wait()
@@ -21726,7 +22195,7 @@ test "extension jig.async clears UI call waiting flag on queued cancel and stops
     }
 }
 
-test "extension jig.async external abort breaks mutual task wait cycle and dialog wait leaves no dangling wait" {
+test "extension ctx.async external abort breaks mutual task wait cycle and dialog wait leaves no dangling wait" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -21754,16 +22223,16 @@ test "extension jig.async external abort breaks mutual task wait cycle and dialo
             \\  name = "cycle",
             \\  execute = function(ctx)
             \\    local a, b
-            \\    local gate = jig.async.start(function() jig.time.sleep(0.05) end)
-            \\    a = jig.async.start(function()
+            \\    local gate = ctx.async.start(function() jig.time.sleep(0.05) end)
+            \\    a = ctx.async.start(function()
             \\      gate:wait()
             \\      return b:wait()
             \\    end)
-            \\    b = jig.async.start(function()
+            \\    b = ctx.async.start(function()
             \\      gate:wait()
-            \\      ctx.tools.signal.execute({})
             \\      return a:wait()
             \\    end)
+            \\    ctx.tools.signal.execute({})
             \\    return a:wait()
             \\  end,
             \\}
@@ -21784,7 +22253,7 @@ test "extension jig.async external abort breaks mutual task wait cycle and dialo
     }
 }
 
-test "extension jig.async canceled child dialog wait cleans host waits and Host destroy drains awaiting" {
+test "extension ctx.async canceled child dialog wait cleans host waits and Host destroy drains awaiting" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -21799,13 +22268,13 @@ test "extension jig.async canceled child dialog wait cleans host waits and Host 
         try t.loadClean(
             \\jig.tool {
             \\  name = "canceled_dialog",
-            \\  execute = function()
+            \\  execute = function(ctx)
             \\    local dlg = jig.ui.dialog({
             \\      items = { { text = "Q?", options = { "a", "b" } } },
             \\    })
-            \\    local gate = jig.async.start(function() jig.time.sleep(0.05) end)
+            \\    local gate = ctx.async.start(function() jig.time.sleep(0.05) end)
             \\    local child
-            \\    child = jig.async.start(function()
+            \\    child = ctx.async.start(function()
             \\      gate:wait()
             \\      child:cancel()
             \\      return dlg:wait()
@@ -21813,19 +22282,14 @@ test "extension jig.async canceled child dialog wait cleans host waits and Host 
             \\    local ok, err = child:wait()
             \\    assert(ok == false and err == "canceled", tostring(err))
             \\
-            \\    local blockers = {}
-            \\    for i = 1, 16 do
-            \\      blockers[i] = jig.async.start(function() jig.time.sleep(10) end)
-            \\    end
-            \\    local queued_dlg = jig.async.start(function()
-            \\      return dlg:wait()
-            \\    end)
+            \\    local fns = {}
+            \\    for i = 1, 16 do fns[i] = function() jig.time.sleep(10) end end
+            \\    fns[17] = function() return dlg:wait() end
+            \\    local queued_dlg = ctx.async.start(function() ctx.async.all(table.unpack(fns)) end)
+            \\    jig.time.sleep(0.05)
             \\    queued_dlg:cancel()
             \\    local qok, qerr = queued_dlg:wait()
             \\    assert(qok == false and qerr == "canceled", tostring(qerr))
-            \\    for i = 1, 16 do blockers[i]:cancel() end
-            \\    for i = 1, 16 do blockers[i]:wait() end
-            \\
             \\    dlg:close()
             \\    return "ok"
             \\  end,

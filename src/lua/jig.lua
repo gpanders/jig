@@ -58,6 +58,7 @@ jig = {}
 ---@field stop fun(options?: jig.StopOptions): string?, string? Stops `options.agent` (defaulting to this context's agent), every busy agent below it, and their jobs, returning the result text (including any returned queued prompts), or nil and an error string.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set.
+---@field async jig.Async Runs functions concurrently and starts tasks that continue after the callback returns.
 ---@field vars? jig.AgentVars This context's agent variables. Nil when the context has no agent.
 ---@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core and extension actions available to this agent: `interrupt` while a run is active, `stop` while the agent or an agent below it runs or has running jobs, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, `mcp_refresh` while MCP servers are configured, `set_transcription_model` while another transcription model can be selected, and actions registered with `jig.action`. Nil when the context has no agent.
 ---@field calls? jig.RunningCall[] Read-only list of this agent's running calls, in the order they started. Nil when the context has no agent.
@@ -1271,7 +1272,7 @@ jig.models.catalog = { url = "https://models.dev/api.json" }
 jig.models.transcription = nil
 
 ---Runs a one-shot text completion without tools, agent history, or hooks.
----Yields while waiting so other Lua hooks or `jig.async` tasks keep running.
+---Yields while waiting so other Lua hooks and tasks keep running.
 ---Usage counts toward the calling agent's usage without changing its context window.
 ---Raises on invalid arguments; returns `nil, err` on runtime or provider errors.
 ---@param req jig.ModelTextRequest
@@ -1279,7 +1280,7 @@ jig.models.transcription = nil
 function jig.models.text(req) end
 
 ---Transcribes audio bytes with a configured transcription model.
----Yields while waiting so other Lua hooks or `jig.async` tasks keep running.
+---Yields while waiting so other Lua hooks and tasks keep running.
 ---Raises on invalid arguments; returns `nil, err` on runtime or provider errors.
 ---@param req jig.ModelTranscribeRequest
 ---@return jig.ModelTranscribeReply?, string?
@@ -1289,18 +1290,26 @@ function jig.models.transcribe(req) end
 ---@return jig.ModelInfo[]
 function jig.models.list() end
 
----@class jig.Task Handle to a concurrent task started with `jig.async.start`.
+---@class jig.Task Handle to a concurrent task started with `ctx.async.start` or `jig.async.start`.
 ---Implements `__close`: cancels the task and joins it when yieldable.
 ---@field wait fun(self: jig.Task): boolean, ... Yields until the task completes and returns `true, ...` or `false, err`.
 ---@field cancel fun(self: jig.Task) Cancels the task and its descendants without yielding.
 ---@field done fun(self: jig.Task): boolean Returns whether the task has reached its terminal state.
 
----Structured concurrency primitives scoped to the active request or script.
+---The `ctx.async` functions.
+---@class jig.Async
+---@field start fun(fn: fun(ctx: jig.Context): ...): jig.Task Starts `fn` as a task that continues after the current callback returns. `fn` runs once the callback yields or returns, with a new context for the same agent. The task belongs to that agent, or to the loaded configuration when the context has no agent. An interrupt does not cancel it. Stopping the agent, reloading the configuration, and stopping the core cancel it.
+---@field waitany fun(...: jig.Task): jig.Task Yields until any of the given tasks finishes and returns that task.
+---@field all fun(...: fun(): any): table, table Runs all functions concurrently and returns `results, errors` tables indexed by argument position. The functions are canceled with the current callback.
+---@field race fun(...: fun(): ...): integer, boolean, ... Runs all functions concurrently, cancels and joins all losers once the first finishes, and returns `winner_index, ok, ...`.
+---@field timeout fun(seconds: number, fn: fun(): ...): boolean, ... Returns `ok, ...` if `fn` finishes within `seconds`, or `false, "timeout"` after canceling and joining `fn`.
+
+---Structured concurrency primitives scoped to the active script. Available only
+---in scripts of the `lua` tool. Extensions use `ctx.async`.
 jig.async = {}
 
----Starts `fn` as a child task owned by the current request or script.
----Unfinished tasks are canceled and joined automatically when the enclosing
----request or script exits.
+---Starts `fn` as a child task owned by the current script. Unfinished tasks are
+---canceled and joined automatically when the script exits.
 ---@param fn fun(): ...
 ---@return jig.Task
 function jig.async.start(fn) end

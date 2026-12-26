@@ -1241,8 +1241,8 @@ test "examples/tui/editor.lua formats elapsed time on ticks and clears on run_en
         };
         try t.host.setModuleDirs(&.{"examples"});
         try t.loadClean("require(\"tui.editor\")");
-        t.host.startTimers();
-        defer _ = t.host.stopTimers(null);
+        t.host.startBackground();
+        defer _ = t.host.stopBackground(null);
 
         const made = t.builder.registry();
         const def: agents.Definition = .{ .name = "default", .description = "" };

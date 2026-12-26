@@ -876,7 +876,7 @@ const Streaming = struct {
         const state = state_or_null orelse return 0;
         const self: *Streaming = @ptrFromInt(@as(usize, @intCast(context)));
         if (self.host.lua_actor.running) |req| {
-            if (req.parent != null and req.isCanceled()) {
+            if (req.isCanceledTask()) {
                 self.host.vm.raiseIfStopped(state);
                 lua.raise(state, "canceled", .{});
             }
@@ -1263,13 +1263,14 @@ fn closeAllNext(raw: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_i
     return 0;
 }
 
-/// Installs `all`, `race`, and `timeout` onto the `jig.async` table.
+/// Installs `all`, `race`, and `timeout` onto the async table `name`, such
+/// as `jig.async`. Error messages include `name`.
 /// Expects stack `[..., async_tbl, sleep_fn, cancel_fn, close_fn]` with `start`
 /// and `waitany` already present on `async_tbl`. Pops `sleep_fn`, `cancel_fn`,
 /// and `close_fn`, leaving `async_tbl` on top of the stack.
-pub fn installAsyncCombinators(state: State) void {
+pub fn installAsyncCombinators(state: State, name: []const u8) void {
     const combinators_src =
-        \\local async_tbl, start, waitany, sleep, close_task, close_all = ...
+        \\local async_tbl, start, waitany, sleep, close_task, close_all, name = ...
         \\local select, type, error, setmetatable = select, type, error, setmetatable
         \\local unpack = table.unpack
         \\local math_huge = math.huge
@@ -1281,7 +1282,7 @@ pub fn installAsyncCombinators(state: State) void {
         \\  for i = 1, n do
         \\    local fn = select(i, ...)
         \\    if type(fn) ~= "function" then
-        \\      error("jig.async.all expects function arguments", 2)
+        \\      error(name .. ".all expects function arguments", 2)
         \\    end
         \\    fns[i] = fn
         \\  end
@@ -1308,13 +1309,13 @@ pub fn installAsyncCombinators(state: State) void {
         \\function async_tbl.race(...)
         \\  local n = select("#", ...)
         \\  if n == 0 then
-        \\    error("jig.async.race expects at least one function", 2)
+        \\    error(name .. ".race expects at least one function", 2)
         \\  end
         \\  local fns = {}
         \\  for i = 1, n do
         \\    local fn = select(i, ...)
         \\    if type(fn) ~= "function" then
-        \\      error("jig.async.race expects function arguments", 2)
+        \\      error(name .. ".race expects function arguments", 2)
         \\    end
         \\    fns[i] = fn
         \\  end
@@ -1341,10 +1342,10 @@ pub fn installAsyncCombinators(state: State) void {
         \\  local invalid = type(seconds) ~= "number" or seconds ~= seconds or
         \\    seconds < 0 or seconds == math_huge or seconds > max_timeout
         \\  if invalid then
-        \\    error("jig.async.timeout: seconds must be a finite non-negative number", 2)
+        \\    error(name .. ".timeout: seconds must be a finite non-negative number", 2)
         \\  end
         \\  if type(fn) ~= "function" then
-        \\    error("jig.async.timeout expects a function", 2)
+        \\    error(name .. ".timeout expects a function", 2)
         \\  end
         \\  local work <close> = start(fn)
         \\  local timer <close> = start(function()
@@ -1373,7 +1374,8 @@ pub fn installAsyncCombinators(state: State) void {
     c.lua_pushvalue(state, base + 2);
     c.lua_pushvalue(state, base + 3);
     c.lua_pushcclosure(state, luaCloseAllTasks, 2);
-    c.lua_callk(state, 6, 0, 0, null);
+    lua.pushString(state, name);
+    c.lua_callk(state, 7, 0, 0, null);
     c.lua_settop(state, base);
 }
 
