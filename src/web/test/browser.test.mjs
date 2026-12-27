@@ -2462,7 +2462,7 @@ test("on a phone the running jobs show under the title and open in a sheet", { s
       await until(`${jobs}?.textContent.trim() === "${count === 1 ? "1 job" : "2 jobs"} running"`);
       await until(`document.querySelector("footer .status").textContent.trim() === "Ready"`);
     }
-    assert.ok(await evaluate(`${jobs}.querySelector(".mark.background")`));
+    assert.equal(await evaluate(`Math.round(${jobs}.querySelector(".mark.background .ring").getBoundingClientRect().width)`), 10);
     assert.equal(await evaluate(`document.querySelector("footer .jobs")`), null);
     const tapped = (selector, offset) => evaluate(`(() => {
       const box = document.querySelector("${selector}").getBoundingClientRect();

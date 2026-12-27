@@ -563,7 +563,7 @@
     .name:disabled { color: inherit; }
     .name::after, .jobs-line::after { content: ""; position: absolute; }
     .name::after { inset: -8px 0 -20px; }
-    .jobs-line { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 0 10px; overflow: visible; }
+    .jobs-line { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 0 10px; overflow: visible; --ring-size: 10px; --ring-stroke: 2; }
     .jobs-line::after { inset: 0 -20px -20px; }
     .subtitle { min-height: 1.3em; color: var(--muted); font-size: var(--smaller); font-weight: 400; font-variant-numeric: tabular-nums; }
     .title-input { flex: 1; min-width: 0; width: 0; min-height: 44px; }
