@@ -1736,6 +1736,7 @@ pub const Tui = struct {
                                 try self.note(feed, .info, "The conversation above is what the session file recorded");
                             }
                             self.toBottom(feed);
+                            if (feed.hasGaps()) try self.findPrompts(feed, null);
                         }
                         self.syncTranscriptJobs(feed);
                         feed.transcript.finishReplay(std.Io.Clock.awake.now(self.io).toMilliseconds());
@@ -1983,6 +1984,10 @@ pub const Tui = struct {
         switch (response.outcome) {
             .err => |err| {
                 defer self.gpa.free(err.message);
+                for (self.workspace.feeds.items) |feed| if (feed.finding_prompts == response.id) {
+                    feed.finding_prompts = null;
+                    return false;
+                };
                 if (self.action_flow) |*flow| {
                     if (flow.pending_options_id == response.id) {
                         self.clearActionFlow();
@@ -2078,7 +2083,10 @@ pub const Tui = struct {
                 },
                 .action_run => |json| if (json.text.len > 0) self.gpa.free(json.text),
                 .content_read => |found| owned.deinit(self.gpa, found),
-                .search => |page| owned.deinit(self.gpa, page),
+                .search => |page| {
+                    defer owned.deinit(self.gpa, page);
+                    try self.takePrompts(response.id, page);
+                },
                 .action_options => |opts| {
                     defer opts.deinit(self.gpa);
                     try self.handleActionOptions(response.id, opts);
@@ -2237,6 +2245,7 @@ pub const Tui = struct {
         feed.transcript.discardPage();
         feed.replaying = false;
         feed.loading = null;
+        feed.finding_prompts = null;
         feed.clearPendingOpenCall(self.gpa);
         self.screen.dropFrame();
         for (self.workspace.panes.items) |pane| if (pane.feed == feed) {
@@ -2412,6 +2421,38 @@ pub const Tui = struct {
         if (pane.view.follow) return;
         const range = pane.view.wantedEntries() orelse return;
         try self.loadEntries(pane.feed, range);
+    }
+
+    /// Requests the ids of the user prompts before the cursor `before`, to mark
+    /// them on the scrollbar.
+    fn findPrompts(self: *Tui, feed: *Feed, before: ?[]const u8) !void {
+        if (self.session == null or !self.attached or !self.canRequest()) return;
+        const id = self.next_id;
+        const search = try owned.dupe(self.gpa, protocol.SearchRequest{
+            .agent = self.agentOf(feed),
+            .kinds = &.{.user_message},
+            .limit = protocol.SearchRequest.max_limit,
+            .before = before,
+        });
+        if (!self.request(.{ .search = search }, null)) return owned.deinit(self.gpa, search);
+        feed.finding_prompts = id;
+    }
+
+    /// Splits the gaps at the prompts in `page`, and requests the next page.
+    fn takePrompts(self: *Tui, id: protocol.RequestId, page: protocol.SearchResult) !void {
+        const feed = for (self.workspace.feeds.items) |feed| {
+            if (feed.finding_prompts == id) break feed;
+        } else return;
+        feed.finding_prompts = null;
+        const transcript = &feed.transcript;
+        for (page.hits) |hit| try transcript.notePrompt(hit.id);
+        var index = transcript.items.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (transcript.items.items[index] != .gap) continue;
+            if (try transcript.splitGap(index)) |splice| self.applySplice(feed, splice);
+        }
+        if (page.cursor) |cursor| if (page.hits.len > 0) try self.findPrompts(feed, cursor);
     }
 
     fn loadLastGap(self: *Tui, feed: *Feed) !void {
@@ -13230,6 +13271,7 @@ test "unloading history keeps the rows on screen, and scrolling back loads it ag
 
     try testing.expect(try tui.unloadCold(feed, 0));
     try testing.expect(feed.transcript.items.items[0] == .gap);
+    try testing.expect(feed.transcript.startsWithPrompt(feed.transcript.items.items[0].gap));
     try tui.draw(screen.win);
     try testing.expectEqual(row, try screenRow(&screen, arena, "entry 501."));
     try testing.expectEqual(total, view.row_cache.rowsBefore(@intCast(feed.transcript.items.items.len)));
@@ -14409,6 +14451,47 @@ test "a click on a scrollbar mark scrolls to its prompt and stops following" {
     try click(tui, marks[0], 39);
     try tui.draw(screen.win);
     try testing.expectEqualStrings("one", items[scroll.top].user.text);
+}
+
+test "a click on the mark of an unloaded prompt loads the prompt at the top of the view" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    var screen: Fixture = undefined;
+    try screen.init(20, 40);
+    defer screen.deinit();
+    try applyPage(&harness, .{ .from = 900, .to = 1000, .last = 1000 });
+
+    const search = harness.sent.requests.getLast();
+    try testing.expectEqual(.user_message, search.method.search.kinds.?[0]);
+    try harness.apply(.{ .response = .{ .id = search.id, .outcome = .{ .result = .{ .search = try owned.dupe(
+        testing.allocator,
+        protocol.SearchResult{
+            .hits = &.{
+                .{ .agent = "s1", .kind = .user_message, .time = 1, .id = 910 },
+                .{ .agent = "s1", .kind = .user_message, .time = 1, .id = 450 },
+            },
+            .cursor = "next",
+        },
+    ) } } } });
+    try testing.expectEqualStrings("next", harness.sent.requests.getLast().method.search.before.?);
+
+    try tui.draw(screen.win);
+    const view = &tui.pane.view;
+    const row = for (0..view.bars.last_frame_size.height) |row| {
+        if (std.mem.eql(u8, "\u{2501}", screen.win.readCell(39, @intCast(row)).?.char.grapheme)) break row;
+    } else return error.TestUnexpectedResult;
+    try click(tui, @intCast(row), 39);
+    try tui.draw(screen.win);
+    const wanted = harness.sent.requests.getLast().method.replay;
+    try testing.expectEqual(450, wanted.from);
+
+    try applyPage(&harness, .{ .from = 450, .to = 480, .last = 1000 });
+    try tui.draw(screen.win);
+    const top = view.bars.scroll_view.scroll.top;
+    try testing.expectEqualStrings("entry 450.", tui.pane.feed.transcript.items.items[top].user.text);
 }
 
 test "clicking the scrollbar track pages up from follow and pages down back to follow" {

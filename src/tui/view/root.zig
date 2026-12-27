@@ -1703,7 +1703,11 @@ pub const View = struct {
         const dividers = self.builder.dividers;
         var above_tool: ?bool = null;
         for (self.item_layouts.items, transcript.items.items, 0..) |*layout, *item, index| {
-            if (item.isUserPrompt()) try self.prompt_marks.append(self.row_cache.gpa, .{
+            const marked = switch (item.*) {
+                .gap => |gap| transcript.startsWithPrompt(gap),
+                else => item.isUserPrompt(),
+            };
+            if (marked) try self.prompt_marks.append(self.row_cache.gpa, .{
                 .position = .{ .item = @intCast(index) },
                 .cell = .{ .char = .{ .grapheme = prompt_mark, .width = 1 }, .style = self.theme.user_mark },
             });

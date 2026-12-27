@@ -354,6 +354,8 @@ pub const Transcript = struct {
     /// When each block of `seen_ids` ids last showed, as a count of `noteSeen` calls.
     seen: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     seen_count: u64 = 0,
+    /// The ids of user prompts that are known not to be loaded, in ascending order.
+    prompts: std.ArrayList(u32) = .empty,
     /// How the user opened or closed the items that are not loaded.
     opened_states: std.AutoHashMapUnmanaged(u64, OpenState) = .empty,
 
@@ -454,6 +456,7 @@ pub const Transcript = struct {
         self.images.deinit(self.gpa);
         self.tab_scroll.deinit(self.gpa);
         self.seen.deinit(self.gpa);
+        self.prompts.deinit(self.gpa);
         self.opened_states.deinit(self.gpa);
         if (self.part_input) |*pi| pi.deinit(self.gpa);
         self.* = undefined;
@@ -645,16 +648,57 @@ pub const Transcript = struct {
         self.items.shrinkRetainingCapacity(kept);
     }
 
-    /// Adds gaps for the ids from `from` to `to`.
+    /// Adds gaps for the ids from `from` to `to`. A gap ends before each known prompt.
     fn appendGaps(self: *const Transcript, gaps: *std.ArrayList(Item), from: u32, to: u32) !void {
         std.debug.assert(from <= to);
+        const known = self.prompts.items;
         var next = from;
         while (true) {
-            const end = @min(to, next / Gap.max_ids * Gap.max_ids + Gap.max_ids - 1);
+            const prompt = std.sort.upperBound(u32, known, next, orderIds);
+            const last = if (prompt < known.len) known[prompt] - 1 else to;
+            const end = @min(to, last, next / Gap.max_ids * Gap.max_ids + Gap.max_ids - 1);
             try gaps.append(self.gpa, .{ .gap = .{ .from = next, .to = end, .rows = @intCast(end - next + 1) } });
             if (end == to) return;
             next = end + 1;
         }
+    }
+
+    fn orderIds(wanted: u32, id: u32) std.math.Order {
+        return std.math.order(wanted, id);
+    }
+
+    /// Whether the first entry of `gap` is a user prompt.
+    pub fn startsWithPrompt(self: *const Transcript, gap: Gap) bool {
+        return std.sort.binarySearch(u32, self.prompts.items, gap.from, orderIds) != null;
+    }
+
+    /// Records that the entry `id` is a user prompt.
+    pub fn notePrompt(self: *Transcript, id: u32) std.mem.Allocator.Error!void {
+        const at = std.sort.lowerBound(u32, self.prompts.items, id, orderIds);
+        if (at < self.prompts.items.len and self.prompts.items[at] == id) return;
+        try self.prompts.insert(self.gpa, at, id);
+        self.generation +%= 1;
+    }
+
+    /// Splits the gap at `index` before each known prompt. Returns null when it has none.
+    pub fn splitGap(self: *Transcript, index: usize) std.mem.Allocator.Error!?Splice {
+        const whole = switch (self.items.items[index]) {
+            .gap => |gap| gap,
+            else => return null,
+        };
+        var gaps: std.ArrayList(Item) = .empty;
+        defer gaps.deinit(self.gpa);
+        try self.appendGaps(&gaps, whole.from, whole.to);
+        if (gaps.items.len == 1) return null;
+        for (gaps.items) |*item| {
+            item.gap.rows = @max(1, whole.rowOf(item.gap.to + 1) - whole.rowOf(item.gap.from));
+            item.gap.failed = whole.failed;
+        }
+        try self.items.replaceRange(self.gpa, index, 1, gaps.items);
+        self.markChangedFrom(index);
+        const splice: Splice = .{ .index = index, .removed = 1, .inserted = gaps.items.len };
+        self.shiftIndexes(splice);
+        return splice;
     }
 
     /// The last gap that can load, or null when there is none.
@@ -765,7 +809,7 @@ pub const Transcript = struct {
             const stays = self.staysLoaded(at, keep) or next_ids[at] >= live_from or
                 (item.entryId() orelse 0) >= live_from;
             if (whole) if (start) |first| {
-                if (stays or next_ids[at] - next_ids[first] >= segment_ids) {
+                if (stays or item.isUserPrompt() or next_ids[at] - next_ids[first] >= segment_ids) {
                     std.debug.assert(next_ids[at] != none);
                     if (start_seen < found_seen) {
                         found_seen = start_seen;
@@ -814,6 +858,7 @@ pub const Transcript = struct {
         std.debug.assert(!self.staging);
         std.debug.assert(segment.len > 0);
         const removed = self.items.items[segment.index..][0..segment.len];
+        if (removed[0].isUserPrompt()) try self.notePrompt(segment.from);
         try self.opened_states.ensureUnusedCapacity(self.gpa, @intCast(removed.len));
         for (removed) |*item| self.saveOpen(item);
         for (removed) |item| {
@@ -1331,6 +1376,7 @@ pub const Transcript = struct {
         }
         self.held.clearRetainingCapacity();
         self.seen.clearRetainingCapacity();
+        self.prompts.clearRetainingCapacity();
         self.opened_states.clearRetainingCapacity();
         self.images.clear(self.gpa);
         self.running = false;
@@ -4572,6 +4618,7 @@ test "the entries that showed least recently unload, and come back as the user l
     const splice = try transcript.unload(cold, 40);
     try testing.expectEqual(Transcript.Splice{ .index = 256, .removed = 128, .inserted = 1 }, splice);
     try testing.expectEqual(Transcript.Gap{ .from = 256, .to = 383, .rows = 40 }, transcript.items.items[256].gap);
+    try testing.expect(transcript.startsWithPrompt(transcript.items.items[256].gap));
     try testing.expectEqualStrings("384", transcript.items.items[257].user.text);
     try testing.expect(transcript.loadedBytes() < before);
 
@@ -4671,4 +4718,23 @@ test "the images of dropped items are freed" {
     transcript.beginPage();
     transcript.discardPage();
     try testing.expectEqual(0, transcript.images.entries.count());
+}
+
+test "a gap splits before each prompt that it holds" {
+    const gpa = testing.allocator;
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    try transcript.addGapsBefore(100);
+    const generation = transcript.generation;
+    try transcript.notePrompt(0);
+    try testing.expect(transcript.generation != generation);
+    for ([_]u32{ 60, 0, 25, 60 }) |id| try transcript.notePrompt(id);
+    const splice = try transcript.splitGap(0) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(Transcript.Splice{ .index = 0, .removed = 1, .inserted = 3 }, splice);
+    for ([_][2]u32{ .{ 0, 24 }, .{ 25, 59 }, .{ 60, 99 } }, transcript.items.items) |ids, item| {
+        try testing.expectEqual(ids, [2]u32{ item.gap.from, item.gap.to });
+        try testing.expectEqual(ids[1] - ids[0] + 1, item.gap.rows);
+        try testing.expect(transcript.startsWithPrompt(item.gap));
+    }
+    try testing.expectEqual(null, try transcript.splitGap(1));
 }
