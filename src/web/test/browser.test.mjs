@@ -1851,7 +1851,9 @@ test("tabs reorder by drag, sessions open in new tabs, and unread replies show d
   await until(`paneText(1).includes("pong") && (paneAt(0)?.querySelector(".list")?.textContent ?? "").includes("second tab seed")`);
 
   // Hover "Open in new tab" button opens a third tab.
-  await evaluate(`document.querySelector('.session-row:has(.session[data-session=${JSON.stringify(secondId)}]) .tab-session').click()`);
+  const openInTab = `document.querySelector('.session-row:has(.session[data-session=${JSON.stringify(secondId)}]) .tab-session')`;
+  await until(openInTab);
+  await evaluate(`${openInTab}.click()`);
   await until(`document.querySelectorAll('[role="tablist"] [role="tab"]').length === 3`);
 
   // Drag Tab 3 across Tab 1 to reorder it to index 0, verifying visual drag offset and sibling shift.
