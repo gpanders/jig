@@ -267,6 +267,8 @@ pub const Tui = struct {
     agent_picker_split: ?Split = null,
     /// The last pressed split separator, for double-click equalize.
     split_press: ?SplitPress = null,
+    /// The most bytes of history that each transcript keeps loaded.
+    max_loaded_bytes: usize = 16 * 1024 * 1024,
     /// True when state changed since the last rendered frame.
     dirty: bool = true,
     /// True when an interactive or non-streaming event should render without waiting for the 60fps window.
@@ -571,6 +573,7 @@ pub const Tui = struct {
     /// Frees the TUI, its state and the events nobody read.
     const replay_page_limit: u32 = 100;
     const replay_min_items: usize = 20;
+    /// The most bytes of a transcript that stay loaded, apart from what is on screen.
     const stream_frame_ns: i96 = 16 * std.time.ns_per_ms;
     const scroll_image_settle_ns: i96 = 75 * std.time.ns_per_ms;
 
@@ -1112,6 +1115,7 @@ pub const Tui = struct {
             }
             self.vx.setMouseShape(self.mouse_shape);
             try self.renderFrame(self.tty.writer(), now_ns);
+            try self.unloadHistory();
         }
     }
 
@@ -1494,7 +1498,6 @@ pub const Tui = struct {
                         const rows = pane.view.bars.scroll_view.wheel_scroll.step(button, now_ts);
                         if (button == .wheel_up) {
                             pane.view.scrollUp(rows);
-                            try self.maybeLoadEarlier(pane);
                         } else {
                             pane.view.scrollDown(rows);
                         }
@@ -1602,7 +1605,6 @@ pub const Tui = struct {
                     try self.route(mouse);
                     try self.equalizeSplit(mouse);
                     try self.showSender();
-                    try self.maybeLoadEarlier(self.pane);
                     if (self.dirty) self.urgent_frame = true;
                 },
             },
@@ -1710,12 +1712,12 @@ pub const Tui = struct {
                         }
                     },
                     .replay_started => |rs| {
-                        if (feed.isEarlier(rs)) {
-                            self.beginPrepend(feed);
+                        const at_end = rs.to != null and rs.to == rs.last;
+                        if (!at_end and (feed.loading != null or rs.to != null)) {
+                            feed.transcript.beginPage();
                         } else {
                             self.resetTranscript(feed, .keep_notices);
-                            feed.loaded_from = null;
-                            feed.loading_replay_id = null;
+                            feed.loading = null;
                             feed.transcript.running = self.feedRun(feed).started_ms != null;
                             if (feed == self.pane.feed) self.cancelPendingKeys();
                         }
@@ -1723,11 +1725,10 @@ pub const Tui = struct {
                     },
                     .replay_ended => |re| {
                         feed.replaying = false;
-                        feed.loaded_from = re.from;
-                        feed.loading_replay_id = null;
-                        if (feed.transcript.prepending) {
-                            try self.finishPrepend(feed);
+                        if (feed.transcript.staging) {
+                            try self.finishPage(feed, re);
                         } else {
+                            try feed.transcript.addGapsBefore(re.from orelse 0);
                             if (self.ended_notice) |text| {
                                 self.ended_notice = null;
                                 defer self.gpa.free(text);
@@ -1740,10 +1741,7 @@ pub const Tui = struct {
                         feed.transcript.finishReplay(std.Io.Clock.awake.now(self.io).toMilliseconds());
                         try self.syncAgentLines(feed);
                         try self.resolvePendingOpenCall(feed);
-                        const few = feed.transcript.items.items.len < replay_min_items;
-                        if (feed.hasEarlier() and few) {
-                            try self.loadEarlier(feed);
-                        }
+                        if (feed.transcript.items.items.len < replay_min_items) try self.loadLastGap(feed);
                     },
                     .user_message => |prompt| try self.takeMessage(feed, .{
                         .id = prompt.id,
@@ -1838,7 +1836,7 @@ pub const Tui = struct {
                         const id = call.call_id.ptr;
                         const was_present = feed.transcript.hasCall(call.call_id);
                         feed.transcript.apply(update);
-                        if (!was_present and !feed.transcript.prepending) {
+                        if (!was_present and !feed.transcript.staging) {
                             const items = feed.transcript.items.items;
                             var at = items.len;
                             while (at > 0) {
@@ -1919,10 +1917,9 @@ pub const Tui = struct {
             .core_ended => |output| {
                 self.cancelPendingKeys();
                 for (self.workspace.feeds.items) |feed| {
-                    feed.transcript.discardPrepend();
+                    feed.transcript.discardPage();
                     feed.replaying = false;
-                    feed.loaded_from = null;
-                    feed.loading_replay_id = null;
+                    feed.loading = null;
                     feed.clearPendingOpenCall(self.gpa);
                 }
                 if (self.end_reason) |old| self.gpa.free(old);
@@ -1976,9 +1973,11 @@ pub const Tui = struct {
             return false;
         }
         for (self.workspace.feeds.items) |feed| {
-            if (feed.loading_replay_id == sent.id) {
-                feed.loading_replay_id = null;
-                if (response.outcome == .err) feed.clearPendingOpenCall(self.gpa);
+            const loading = feed.loading orelse continue;
+            if (loading.id == sent.id and response.outcome == .err) {
+                feed.loading = null;
+                feed.transcript.failGaps(loading.range);
+                feed.clearPendingOpenCall(self.gpa);
             }
         }
         switch (response.outcome) {
@@ -2103,11 +2102,11 @@ pub const Tui = struct {
 
         for (self.workspace.feeds.items) |feed| {
             if (feed.pending_open_call != null and
-                feed.loading_replay_id == null and
+                feed.loading == null and
                 !feed.replaying and
-                feed.hasEarlier())
+                feed.hasGaps())
             {
-                try self.loadEarlier(feed);
+                try self.loadLastGap(feed);
             }
         }
 
@@ -2197,7 +2196,7 @@ pub const Tui = struct {
             if (state.queued) return;
             self.screen.dropFrame();
             self.dropFrames(feed);
-            feed.transcript.addMissing(state.time);
+            feed.transcript.addMissing(state.id, state.time);
             return;
         };
         if (state.queued) {
@@ -2207,12 +2206,14 @@ pub const Tui = struct {
         switch (entry.message) {
             .prompt => |*prompt| {
                 prompt.time = state.time;
+                prompt.id = state.id;
                 feed.transcript.release();
                 try feed.transcript.addUserPictures(prompt.*, entry.pictures);
                 if (waiting != null) self.toBottom(feed);
             },
             .post => |*post| {
                 post.time = state.time;
+                post.id = state.id;
                 self.screen.dropFrame();
                 self.dropFrames(feed);
                 feed.transcript.addPost(post.*);
@@ -2233,10 +2234,9 @@ pub const Tui = struct {
     }
 
     fn resetTranscript(self: *Tui, feed: *Feed, mode: enum { all, keep_notices }) void {
-        feed.transcript.discardPrepend();
+        feed.transcript.discardPage();
         feed.replaying = false;
-        feed.loaded_from = null;
-        feed.loading_replay_id = null;
+        feed.loading = null;
         feed.clearPendingOpenCall(self.gpa);
         self.screen.dropFrame();
         for (self.workspace.panes.items) |pane| if (pane.feed == feed) {
@@ -2316,8 +2316,7 @@ pub const Tui = struct {
 
     fn subscribe(self: *Tui, feed: *Feed) !void {
         if (self.session == null) return;
-        feed.loaded_from = null;
-        feed.loading_replay_id = null;
+        feed.loading = null;
         feed.clearPendingOpenCall(self.gpa);
         try self.enqueue(.{ .subscribe = .{ .agent = try self.gpa.dupe(u8, self.agentOf(feed)) } });
         try self.requestReplay(feed);
@@ -2355,45 +2354,87 @@ pub const Tui = struct {
         }
     }
 
-    fn beginPrepend(self: *Tui, feed: *Feed) void {
-        _ = self;
-        feed.transcript.beginPrepend();
+    fn finishPage(self: *Tui, feed: *Feed, page: protocol.ReplayPage) !void {
+        const settled = if (feed.loading) |loading| loading.settled(page) else page;
+        feed.loading = null;
+        const splice = try feed.transcript.finishPage(settled, self.feedRun(feed).started_ms != null);
+        self.applySplice(feed, splice);
     }
 
-    fn finishPrepend(self: *Tui, feed: *Feed) !void {
-        const added = try feed.transcript.finishPrepend(self.feedRun(feed).started_ms != null);
-        for (self.workspace.panes.items) |pane| {
-            if (pane.feed == feed) pane.view.prepended(&feed.transcript, added);
+    /// Unloads history from each transcript that grew past `max_loaded_bytes`.
+    /// Call it after the drawn frame is rendered, since the frame's cells
+    /// borrow text that unloading frees.
+    fn unloadHistory(self: *Tui) !void {
+        for (self.workspace.feeds.items) |feed| {
+            if (feed.checked_items == feed.transcript.items.items.len) continue;
+            if (try self.unloadCold(feed, self.max_loaded_bytes)) self.dirty = true;
+            if (feed.transcript.loadedBytes() > self.max_loaded_bytes) continue;
+            feed.checked_items = feed.transcript.items.items.len;
         }
-        if (self.wheel) |*wheel| if (wheel.pane.feed == feed) if (wheel.call) |*call| {
-            call.* += added;
+    }
+
+    /// Unloads what showed least recently until `feed` holds at most `limit` bytes.
+    /// Returns whether it unloaded anything.
+    fn unloadCold(self: *Tui, feed: *Feed, limit: usize) !bool {
+        if (feed.replaying or feed.transcript.document) return false;
+        var unloaded = false;
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        while (feed.transcript.loadedBytes() > limit) {
+            _ = arena_state.reset(.retain_capacity);
+            const arena = arena_state.allocator();
+            var needed: std.ArrayList(transcripts.Transcript.Span) = .empty;
+            var shown: ?*Pane = null;
+            for (self.workspace.panes.items) |pane| if (pane.feed == feed) {
+                try pane.view.neededItems(arena, &needed);
+                shown = shown orelse pane;
+            };
+            const segment = try feed.transcript.coldest(arena, needed.items) orelse break;
+            const rows = if (shown) |pane| pane.view.rowsOf(segment) else @as(u16, @intCast(segment.len));
+            const splice = try feed.transcript.unload(segment, rows);
+            self.applySplice(feed, splice);
+            unloaded = true;
+        }
+        return unloaded;
+    }
+
+    fn applySplice(self: *Tui, feed: *Feed, splice: transcripts.Transcript.Splice) void {
+        for (self.workspace.panes.items) |pane| {
+            if (pane.feed == feed) pane.view.spliced(&feed.transcript, splice);
+        }
+        if (self.wheel) |*wheel| if (wheel.pane.feed == feed) if (wheel.call) |call| {
+            wheel.call = transcripts.Transcript.shifted(call, splice);
         };
     }
 
-    fn maybeLoadEarlier(self: *Tui, pane: *Pane) !void {
-        const feed = pane.feed;
-        if (!feed.hasEarlier() or feed.loading_replay_id != null or feed.replaying or !self.attached) return;
-        if (!pane.view.follow and pane.view.bars.scroll_view.demand.before) {
-            try self.loadEarlier(pane.feed);
-        }
+    /// Requests the entries that `pane` shows or is about to show.
+    fn loadShown(self: *Tui, pane: *Pane) !void {
+        if (pane.view.follow) return;
+        const range = pane.view.wantedEntries() orelse return;
+        try self.loadEntries(pane.feed, range);
     }
 
-    fn loadEarlier(self: *Tui, feed: *Feed) !void {
-        const from = feed.loaded_from orelse return;
-        if (from == 0) return;
-        if (feed.loading_replay_id != null or feed.replaying or !self.attached) return;
+    fn loadLastGap(self: *Tui, feed: *Feed) !void {
+        const gap = feed.transcript.lastGap() orelse return;
+        try self.loadEntries(feed, .{ .to = gap.to });
+    }
+
+    /// Requests a page of `range`, unless a page is on its way.
+    fn loadEntries(self: *Tui, feed: *Feed, range: transcripts.Transcript.EntryRange) !void {
+        if (feed.loading != null or feed.replaying or !self.attached) return;
         if (self.session == null or !self.canRequest()) return;
         const id = self.next_id;
-        const rep: protocol.Request.Method = .{ .replay = .{
+        const method: protocol.Request.Method = .{ .replay = .{
             .agent = try self.gpa.dupe(u8, self.agentOf(feed)),
             .limit = replay_page_limit,
-            .to = from - 1,
+            .from = range.from,
+            .to = range.to,
         } };
-        if (!self.request(rep, null)) {
-            (protocol.Request{ .id = 0, .method = rep }).deinit(self.gpa);
+        if (!self.request(method, null)) {
+            (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
             return;
         }
-        feed.loading_replay_id = id;
+        feed.loading = .{ .id = id, .range = range };
     }
 
     fn resetConnection(self: *Tui) void {
@@ -2406,10 +2447,9 @@ pub const Tui = struct {
             pane.view.retry_text = null;
         }
         for (self.workspace.feeds.items) |feed| {
-            feed.transcript.discardPrepend();
+            feed.transcript.discardPage();
             feed.replaying = false;
-            feed.loaded_from = null;
-            feed.loading_replay_id = null;
+            feed.loading = null;
             feed.clearPendingOpenCall(self.gpa);
         }
         self.clearRuns();
@@ -4365,8 +4405,8 @@ pub const Tui = struct {
         changes_at: *?i64,
     ) std.mem.Allocator.Error!View.JobRow {
         const openable = job.call_id.len > 0 and (pane.feed.transcript.hasCall(job.call_id) or
-            pane.feed.hasEarlier() or
-            pane.feed.loading_replay_id != null or
+            pane.feed.hasGaps() or
+            pane.feed.loading != null or
             pane.feed.replaying);
         const stoppable = job.status == null;
         const row_hint = if (in_jobs_mode and selected)
@@ -4748,12 +4788,12 @@ pub const Tui = struct {
             return;
         }
         const can_page = job.call_id.len > 0 and
-            (pane.feed.hasEarlier() or pane.feed.loading_replay_id != null or pane.feed.replaying);
+            (pane.feed.hasGaps() or pane.feed.loading != null or pane.feed.replaying);
         if (can_page) {
             if (pane != self.pane) try self.focusPane(pane);
             self.popModeNamed("jobs");
             try pane.feed.setPendingOpenCall(self.gpa, job.call_id);
-            try self.loadEarlier(pane.feed);
+            try self.loadLastGap(pane.feed);
             return;
         }
         try self.showToast(.err, "Job call is not in this transcript", .{});
@@ -4787,8 +4827,8 @@ pub const Tui = struct {
             try self.focusOpenedCall(target, idx);
             return;
         }
-        if (feed.hasEarlier()) {
-            try self.loadEarlier(feed);
+        if (feed.hasGaps()) {
+            try self.loadLastGap(feed);
             return;
         }
         feed.clearPendingOpenCall(self.gpa);
@@ -7706,7 +7746,6 @@ pub const Tui = struct {
             .page_up => {
                 self.noteScroll();
                 self.pane.view.pageUp();
-                try self.maybeLoadEarlier(self.pane);
             },
             .page_down => {
                 self.noteScroll();
@@ -7754,11 +7793,9 @@ pub const Tui = struct {
             .focus_next => _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .next),
             .focus_prev => {
                 _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .prev);
-                try self.maybeLoadEarlier(self.pane);
             },
             .focus_first => {
                 _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .first);
-                try self.maybeLoadEarlier(self.pane);
             },
             .focus_last => _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .last),
             .toggle_focused => {
@@ -7986,7 +8023,11 @@ pub const Tui = struct {
         // Drawing an open call can highlight it, which can leave a notice.
         // The notice joins the transcript after the items are unlocked.
         if (self.drainSyntaxNotices()) self.dirty = true;
-        try self.maybeLoadEarlier(self.pane);
+        for (self.workspace.panes.items) |pane| {
+            const feed = pane.feed;
+            if (!feed.transcript.document) try feed.transcript.noteSeen(pane.view.nearItems());
+            try self.loadShown(pane);
+        }
     }
 
     fn render(self: *Tui, win: vaxis.Window) !void {
@@ -8015,7 +8056,6 @@ pub const Tui = struct {
         for (placed, panes) |entry, *out| {
             const pane = entry.leaf;
             pane.view.queued = pane.feed.queued.items;
-            pane.view.earlier_records = pane.feed.loaded_from orelse 0;
             out.* = .{
                 .view = &pane.view,
                 .transcript = &pane.feed.transcript,
@@ -12813,7 +12853,7 @@ test "the queue stays during a replay and clears after messages_dropped" {
     try testing.expectEqualStrings("next", queued.items[0].message.prompt.text);
 }
 
-test "a queued post moves into the transcript, and a message without content leaves a placeholder" {
+test "a queued post moves into the transcript, and a message without content leaves a gap or a placeholder" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -12833,7 +12873,9 @@ test "a queued post moves into the transcript, and a message without content lea
     try testing.expectEqual(9, feed.transcript.items.items[0].aside.time);
 
     try harness.apply(.{ .user_message = .{ .id = 6, .queue_ref = 2, .time = 10 } });
-    try testing.expectEqualStrings("A message is missing here", feed.transcript.items.items[1].aside.text);
+    try testing.expectEqual(6, feed.transcript.items.items[1].gap.from);
+    try harness.apply(.{ .user_message = .{ .queue_ref = 3, .time = 11 } });
+    try testing.expectEqualStrings("A message is missing here", feed.transcript.items.items[2].aside.text);
 }
 
 test "a replay updates running tools' action hints only on replay_ended" {
@@ -12978,7 +13020,7 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
         try harness.apply(.{ .user_message = .{ .text = msg, .time = @intCast(100 + i) } });
     }
     try harness.apply(.{ .replay_ended = .{ .from = 42, .to = 60, .last = 60 } });
-    try testing.expectEqual(@as(usize, 25), tui.pane.feed.transcript.items.items.len);
+    try testing.expectEqual(@as(usize, 26), tui.pane.feed.transcript.items.items.len);
     try testing.expect(tui.pane.view.follow);
 
     // Scroll near the top with a focused item; TUI requests the earlier page once.
@@ -13000,8 +13042,7 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
     try tui.draw(screen.win);
     try testing.expectEqual(before_count + 1, harness.sent.count(.replay));
 
-    // Deliver the earlier page; viewport scroll.top and focus shift by the prepended count.
-    const top = tui.pane.view.bars.scroll_view.scroll.top;
+    // Deliver the earlier page. The focus stays on its item.
     const focused = tui.pane.view.focus.?.index;
     try harness.apply(.{ .replay_started = .{ .from = 0, .to = 41, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("old 0"), .time = 1 } });
@@ -13016,8 +13057,7 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
     try testing.expectEqualStrings("old reply", items[2].assistant.text.items);
     try testing.expectEqualStrings("latest 0", items[3].user.text);
     try testing.expect(!tui.pane.view.follow);
-    try testing.expectEqual(top + 3, tui.pane.view.bars.scroll_view.scroll.top);
-    try testing.expectEqual(focused + 3, tui.pane.view.focus.?.index);
+    try testing.expectEqual(focused + 2, tui.pane.view.focus.?.index);
 
     // With the start loaded, further upward scrolls send no more replay requests.
     tui.pane.view.bars.scroll_view.scroll.top = 0;
@@ -13025,7 +13065,214 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
     try testing.expectEqual(before_count + 1, harness.sent.count(.replay));
 }
 
-test "prepend replay preserves queued prompts and live transcript items" {
+fn screenRow(screen: *Fixture, arena: std.mem.Allocator, text: []const u8) !u16 {
+    for (0..screen.win.height) |line| {
+        if (std.mem.find(u8, try screen.row(@intCast(line), arena), text) != null) return @intCast(line);
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn applyPage(harness: *Harness, page: protocol.ReplayPage) !void {
+    const from = page.from orelse return error.TestUnexpectedResult;
+    const to = page.to orelse return error.TestUnexpectedResult;
+    try harness.apply(.{ .replay_started = page });
+    var id = from;
+    while (id <= to) : (id += 1) {
+        try harness.apply(.{ .user_message = .{
+            .id = id,
+            .text = try testing.allocator.print("entry {d}.", .{id}),
+            .time = 1,
+        } });
+    }
+    try harness.apply(.{ .replay_ended = page });
+}
+
+test "a page that arrives after a refresh fills its gap" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const feed = harness.tui.pane.feed;
+    try harness.setSession("s1", "/tmp");
+    try applyPage(&harness, .{ .from = 90, .to = 99, .last = 99 });
+    feed.loading = null;
+    try applyPage(&harness, .{ .from = 40, .to = 49, .last = 99 });
+    const items = feed.transcript.items.items;
+    try testing.expectEqual(22, items.len);
+    try testing.expectEqual(39, items[0].gap.to);
+    try testing.expectEqualStrings("entry 40.", items[1].user.text);
+    try testing.expectEqual([2]u32{ 50, 89 }, [2]u32{ items[11].gap.from, items[11].gap.to });
+    try testing.expectEqualStrings("entry 99.", items[21].user.text);
+}
+
+test "a jump into unloaded history loads the entries there, and rows on screen keep their place" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    var screen: Fixture = undefined;
+    try screen.init(14, 40);
+    defer screen.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try applyPage(&harness, .{ .from = 5000, .to = 5030, .last = 5030 });
+    try tui.draw(screen.win);
+    const requests = harness.sent.count(.replay);
+    const view = &tui.pane.view;
+    const scroll = &view.bars.scroll_view.scroll;
+    view.follow = false;
+    scroll.* = .{ .top = 2, .vertical_offset = 500 };
+    try tui.draw(screen.win);
+    try testing.expectEqual(requests + 1, harness.sent.count(.replay));
+    const middle = harness.sent.requests.getLast().method.replay;
+    try testing.expectEqual(2048 + 500, middle.from);
+
+    try applyPage(&harness, .{ .from = 2540, .to = 2600, .last = 5030 });
+    try tui.draw(screen.win);
+    _ = try screenRow(&screen, arena, "entry 2548.");
+    try testing.expectEqual(requests + 1, harness.sent.count(.replay));
+
+    view.scrollUp(20);
+    try tui.draw(screen.win);
+    const above = harness.sent.requests.getLast().method.replay;
+    try testing.expectEqual(null, above.from);
+    try testing.expectEqual(2539, above.to);
+    const kept = try screenRow(&screen, arena, "entry 2541.");
+    try applyPage(&harness, .{ .from = 2500, .to = 2539, .last = 5030 });
+    try tui.draw(screen.win);
+    try testing.expectEqual(kept, try screenRow(&screen, arena, "entry 2541."));
+
+    const last = tui.pane.feed.transcript.indexOfEntry(2600) orelse return error.TestUnexpectedResult;
+    scroll.* = .{ .top = @intCast(last - 1) };
+    try tui.draw(screen.win);
+    const below = harness.sent.requests.getLast().method.replay;
+    try testing.expectEqual(2601, below.from);
+    const first = try screenRow(&screen, arena, "entry 2599.");
+    try applyPage(&harness, .{ .from = 2601, .to = 2640, .last = 5030 });
+    try tui.draw(screen.win);
+    try testing.expectEqual(first, try screenRow(&screen, arena, "entry 2599."));
+    _ = try screenRow(&screen, arena, "entry 2601.");
+}
+
+test "drawing a frame does not unload the history that it shows" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    var screen: Fixture = undefined;
+    try screen.init(14, 40);
+    defer screen.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    try applyPage(&harness, .{ .from = 0, .to = 999, .last = 999 });
+    try harness.apply(.{ .reply_started = .{ .time = 1 } });
+    try harness.apply(.{ .text_delta = try dupe("- a **bold** answer\n\n```zig\nconst answer = 42;\n```") });
+    try harness.apply(.{ .reply_finished = .{ .id = 1000 } });
+    tui.max_loaded_bytes = 0;
+    try tui.draw(screen.win);
+    _ = try screenRow(&screen, arena_state.allocator(), "a bold answer");
+    _ = try screenRow(&screen, arena_state.allocator(), "const answer = 42;");
+
+    try tui.unloadHistory();
+    try testing.expect(tui.pane.feed.hasGaps());
+    try testing.expect(tui.dirty);
+    try tui.draw(screen.win);
+    _ = try screenRow(&screen, arena_state.allocator(), "const answer = 42;");
+}
+
+test "history that could not unload during a replay unloads after it" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    var screen: Fixture = undefined;
+    try screen.init(14, 40);
+    defer screen.deinit();
+    try applyPage(&harness, .{ .from = 0, .to = 999, .last = 999 });
+    try tui.draw(screen.win);
+    tui.max_loaded_bytes = 0;
+    const feed = tui.pane.feed;
+
+    feed.replaying = true;
+    try tui.unloadHistory();
+    try testing.expect(!feed.hasGaps());
+    feed.replaying = false;
+    try tui.unloadHistory();
+    try testing.expect(feed.hasGaps());
+}
+
+test "unloading history keeps the rows on screen, and scrolling back loads it again" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    var screen: Fixture = undefined;
+    try screen.init(14, 40);
+    defer screen.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try applyPage(&harness, .{ .from = 0, .to = 999, .last = 999 });
+    const feed = tui.pane.feed;
+    const view = &tui.pane.view;
+    view.follow = false;
+    view.bars.scroll_view.scroll = .{ .top = 500 };
+    try tui.draw(screen.win);
+    const row = try screenRow(&screen, arena, "entry 501.");
+    const total = view.row_cache.rowsBefore(1000);
+
+    try testing.expect(try tui.unloadCold(feed, 0));
+    try testing.expect(feed.transcript.items.items[0] == .gap);
+    try tui.draw(screen.win);
+    try testing.expectEqual(row, try screenRow(&screen, arena, "entry 501."));
+    try testing.expectEqual(total, view.row_cache.rowsBefore(@intCast(feed.transcript.items.items.len)));
+
+    const requests = harness.sent.count(.replay);
+    view.scrollUp(40);
+    try tui.draw(screen.win);
+    try testing.expectEqual(requests + 1, harness.sent.count(.replay));
+    const wanted = harness.sent.requests.getLast().method.replay;
+    try testing.expect(wanted.to.? < 500);
+}
+
+test "a gap that the core cannot send shows that it did not load and is not requested again" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    var screen: Fixture = undefined;
+    try screen.init(14, 60);
+    defer screen.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    try applyPage(&harness, .{ .from = 100, .to = 130, .last = 130 });
+    tui.pane.view.follow = false;
+    tui.pane.view.bars.scroll_view.scroll = .{ .top = 1 };
+    try tui.draw(screen.win);
+    const requests = harness.sent.count(.replay);
+    try harness.apply(.{ .response = .{
+        .id = harness.sent.requests.getLast().id,
+        .outcome = .{ .err = .{ .code = .unknown_agent, .message = try dupe("cannot read it") } },
+    } });
+    tui.pane.view.bars.scroll_view.scroll = .{ .top = 0, .vertical_offset = 90 };
+    try tui.draw(screen.win);
+    _ = try screenRow(&screen, arena_state.allocator(), "did not load");
+    try testing.expectEqual(requests, harness.sent.count(.replay));
+
+    try applyPage(&harness, .{ .from = 100, .to = 130, .last = 130 });
+    try testing.expect(tui.pane.feed.hasGaps());
+}
+
+test "an earlier page keeps queued prompts and live transcript items" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -13034,19 +13281,21 @@ test "prepend replay preserves queued prompts and live transcript items" {
     try harness.apply(.{ .user_message = .{ .queue_ref = 9, .queued = true, .text = try dupe("waiting") } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("current"), .time = 50 } });
 
-    tui.pane.feed.loaded_from = 42;
+    try tui.pane.feed.transcript.addGapsBefore(42);
+    tui.pane.feed.loading = .{ .id = 0, .range = .{ .to = 41 } };
     try harness.apply(.{ .replay_started = .{ .from = 7, .to = 41, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 10 } });
     try harness.apply(.{ .replay_ended = .{ .from = 7, .to = 41, .last = 60 } });
 
     try testing.expectEqual(@as(usize, 1), tui.pane.feed.queued.items.len);
     try testing.expectEqualStrings("waiting", tui.pane.feed.queued.items[0].message.prompt.text);
-    try testing.expectEqual(@as(usize, 2), tui.pane.feed.transcript.items.items.len);
-    try testing.expectEqualStrings("earlier", tui.pane.feed.transcript.items.items[0].user.text);
-    try testing.expectEqualStrings("current", tui.pane.feed.transcript.items.items[1].user.text);
+    try testing.expectEqual(3, tui.pane.feed.transcript.items.items.len);
+    try testing.expectEqual(6, tui.pane.feed.transcript.items.items[0].gap.to);
+    try testing.expectEqualStrings("earlier", tui.pane.feed.transcript.items.items[1].user.text);
+    try testing.expectEqualStrings("current", tui.pane.feed.transcript.items.items[2].user.text);
 }
 
-test "core ending during a prepend replay frees staged items cleanly" {
+test "core ending during an earlier page frees staged items cleanly" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -13058,7 +13307,8 @@ test "core ending during a prepend replay frees staged items cleanly" {
         .name = try dupe("bash"),
         .summary = try .init(testing.allocator, &.{.{ .text = "sleep 10" }}),
     } });
-    tui.pane.feed.loaded_from = 42;
+    try tui.pane.feed.transcript.addGapsBefore(42);
+    tui.pane.feed.loading = .{ .id = 0, .range = .{ .to = 41 } };
     try harness.apply(.{ .replay_started = .{ .from = 0, .to = 41, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("partial earlier"), .time = 10 } });
 
@@ -15080,7 +15330,7 @@ test "mouse click after stream_discarded before redraw skips stale frame surface
     _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .release } });
 }
 
-test "mouse motion after prepend replay or syntax ready before redraw skips stale frame surface" {
+test "mouse motion after an earlier page or syntax ready before redraw skips stale frame surface" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -15097,7 +15347,8 @@ test "mouse motion after prepend replay or syntax ready before redraw skips stal
     try tui.screen.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
     try testing.expect(hits.items.len > 0);
 
-    tui.pane.feed.loaded_from = 42;
+    try tui.pane.feed.transcript.addGapsBefore(42);
+    tui.pane.feed.loading = .{ .id = 0, .range = .{ .to = 41 } };
     try harness.apply(.{ .replay_started = .{ .from = 0, .to = 41, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("earlier prompt"), .time = 1 } });
     try harness.apply(.{ .replay_ended = .{ .from = 0, .to = 41, .last = 60 } });
@@ -16846,14 +17097,12 @@ test "a jump to the bottom cancels a prompt jump that waits for earlier pages" {
     }
     try testing.expectEqual(0, scroll.top);
 
-    const items = &tui.pane.feed.transcript.items;
-    const loaded = items.items.len;
     try harness.apply(.{ .replay_started = .{ .from = 0, .to = 39, .last = 60 } });
-    try harness.apply(.{ .user_message = .{ .text = try dupe("question"), .time = 1 } });
-    try harness.apply(.{ .reply_started = .{ .time = 1 } });
-    try harness.apply(.{ .text_delta = try dupe("answer") });
+    try harness.apply(.{ .reply = .{ .id = 0, .time = 1, .thinking = "", .text = try dupe("oldest reply") } });
+    try harness.apply(.{ .user_message = .{ .id = 1, .text = try dupe("question"), .time = 1 } });
+    try harness.apply(.{ .reply = .{ .id = 2, .time = 1, .thinking = "", .text = try dupe("answer") } });
     try harness.apply(.{ .replay_ended = .{ .from = 0, .to = 39, .last = 60 } });
-    try testing.expectEqual(items.items.len - loaded, scroll.top);
+    try testing.expectEqual(0, scroll.top);
 }
 
 test "a jump to the previous prompt loads earlier pages until it finds one" {
@@ -16971,7 +17220,7 @@ test "openJob loads earlier replay pages until the job's tool call is found and 
     try harness.expectToast(.err, "Job call is not in this transcript");
 }
 
-test "prepend replay during an active run preserves running state and active tool grouping" {
+test "an earlier page during an active run preserves running state and active tool grouping" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -17005,7 +17254,8 @@ test "prepend replay during an active run preserves running state and active too
     } });
     try harness.showTools();
 
-    tui.pane.feed.loaded_from = 42;
+    try tui.pane.feed.transcript.addGapsBefore(42);
+    tui.pane.feed.loading = .{ .id = 0, .range = .{ .to = 41 } };
     try harness.apply(.{ .replay_started = .{ .from = 0, .to = 41, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 1 } });
     try harness.apply(.{ .replay_ended = .{ .from = 0, .to = 41, .last = 60 } });

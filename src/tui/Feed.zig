@@ -39,27 +39,37 @@ hints: []const protocol.Available = &.{},
 hints_timing: ui_status.Debounce = .{},
 /// True between the start and the end of a replay, which draws no frames.
 replaying: bool = false,
-/// The first id of the loaded history. 0 when its start is loaded, and null
-/// before the first replay ends.
-loaded_from: ?u32 = null,
-/// Request id of an in-flight earlier replay page, or null when idle.
-loading_replay_id: ?protocol.RequestId = null,
+/// How many items the transcript had when its size was last checked.
+checked_items: usize = 0,
+/// The request for a page of entries that are not loaded, or null when idle.
+loading: ?Loading = null,
 /// Tool call id waiting to open once earlier replay pages load it. Owned.
 pending_open_call: ?[]u8 = null,
 /// True when a run ended while this feed was not shown in the active tab or the terminal was unfocused.
 unseen: bool = false,
 
 /// Allocates a feed with `gpa`. `destroy` frees it.
-/// Whether history before the loaded part can be requested.
-pub fn hasEarlier(self: *const Feed) bool {
-    return (self.loaded_from orelse 0) > 0;
-}
+pub const Loading = struct {
+    id: protocol.RequestId,
+    range: transcripts.Transcript.EntryRange,
 
-/// Whether `page` comes before the loaded history.
-pub fn isEarlier(self: *const Feed, page: protocol.ReplayPage) bool {
-    const from = self.loaded_from orelse return false;
-    const to = page.to orelse return self.loading_replay_id != null;
-    return to < from;
+    /// The entries that `page` settles: those it holds, and requested ones
+    /// next to them that do not exist.
+    pub fn settled(self: Loading, page: protocol.ReplayPage) protocol.ReplayPage {
+        const first = page.from orelse {
+            return .{ .from = self.range.from orelse 0, .to = self.range.to, .last = page.last };
+        };
+        const last = page.to orelse first;
+        return if (self.range.from) |from|
+            .{ .from = @min(first, from), .to = last, .last = page.last }
+        else
+            .{ .from = first, .to = @max(last, self.range.to), .last = page.last };
+    }
+};
+
+/// Whether entries that are not loaded can be requested.
+pub fn hasGaps(self: *const Feed) bool {
+    return self.transcript.lastGap() != null;
 }
 
 pub fn create(gpa: std.mem.Allocator, languages: *syntax.Languages) std.mem.Allocator.Error!*Feed {

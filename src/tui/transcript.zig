@@ -16,11 +16,11 @@ const CopyButton = @import("view/copy_button.zig");
 
 pub const State = enum { running, ok, failed };
 
-/// A prompt in the transcript.
 /// A prompt with its content.
 pub const Prompt = struct {
     text: []const u8,
     images: []const ui_content.Image = &.{},
+    id: ?u32 = null,
     /// When it was recorded, in Unix milliseconds, or 0.
     time: i64 = 0,
 };
@@ -31,6 +31,7 @@ pub const Post = struct {
     text: []const u8,
     origin: protocol.PostOrigin = .jig,
     from_agent: []const u8 = "",
+    id: ?u32 = null,
     /// When it was recorded, in Unix milliseconds, or 0.
     time: i64 = 0,
 
@@ -44,6 +45,7 @@ pub const Post = struct {
 
 pub const User = struct {
     text: []const u8,
+    id: ?u32 = null,
     /// When it was recorded, in Unix milliseconds, or 0.
     time: i64 = 0,
     /// The id of the agent that sent the text, or empty for the user.
@@ -58,6 +60,8 @@ pub const ToolResult = struct {
     id: []const u8,
     /// The call that this call runs inside. Null for a call of the model.
     parent: ?[]const u8 = null,
+    /// The id of the transcript entry that holds the call.
+    entry: ?u32 = null,
     /// The name of the tool.
     name: []const u8,
     /// Opaque UI icon name for this tool call, or null when unset.
@@ -302,19 +306,24 @@ pub const Transcript = struct {
     presented_tools: std.ArrayList(*ToolResult) = .empty,
     /// Number of tool calls currently stored in `items`.
     tool_count: usize = 0,
-    /// True while staging messages for a prepended replay page.
-    prepending: bool = false,
-    prepend_tail: std.ArrayList(Item) = .empty,
-    prepend_held: std.ArrayList(Item) = .empty,
-    prepend_running: std.ArrayList(*ToolResult) = .empty,
-    prepend_tool_count: usize = 0,
+    /// True while the messages of a replayed page are staged in `items`.
+    staging: bool = false,
+    saved_items: std.ArrayList(Item) = .empty,
+    saved_held: std.ArrayList(Item) = .empty,
+    saved_running: std.ArrayList(*ToolResult) = .empty,
+    saved_tool_count: usize = 0,
+    saved_reply_start: ?usize = null,
+    saved_reply_time: i64 = 0,
+    saved_open_kind: ?TextKind = null,
     /// Optional syntax highlighter owned by the TUI.
     languages: ?*syntax.Languages = null,
     /// The time of the latest `reply_started`, in Unix milliseconds. The
     /// reply's text and thinking items get it.
     reply_time: i64 = 0,
     /// Kind of the currently open streaming block, cleared at reply boundaries.
-    open_kind: ?enum { assistant, thinking } = null,
+    open_kind: ?TextKind = null,
+    /// Where the items of the open reply start. Null between replies.
+    reply_start: ?usize = null,
     /// The data of the images in the items.
     images: images.Images = .{},
     /// Whether the items show one document, which starts at its top, instead of
@@ -341,7 +350,12 @@ pub const Transcript = struct {
     changed_generation: std.ArrayList(u64) = .empty,
     /// The generation at which a change affected every item.
     all_changed_generation: u64 = 0,
-    prepend_changed_generation: std.ArrayList(u64) = .empty,
+    saved_changed_generation: std.ArrayList(u64) = .empty,
+    /// When each block of `seen_ids` ids last showed, as a count of `noteSeen` calls.
+    seen: std.AutoHashMapUnmanaged(u32, u64) = .empty,
+    seen_count: u64 = 0,
+    /// How the user opened or closed the items that are not loaded.
+    opened_states: std.AutoHashMapUnmanaged(u64, OpenState) = .empty,
 
     pub const ToolActionClick = struct {
         call_id: []const u8,
@@ -416,7 +430,7 @@ pub const Transcript = struct {
         pool,
     }, std.mem.Allocator.Error);
 
-    pub const finish_prepend_tw = tripwire.Module(enum {
+    pub const finish_page_tw = tripwire.Module(enum {
         items,
         index,
         running,
@@ -427,7 +441,7 @@ pub const Transcript = struct {
     }
 
     pub fn deinit(self: *Transcript) void {
-        self.discardPrepend();
+        self.discardPage();
         for (self.items.items) |item| item.deinit(self.gpa);
         self.items.deinit(self.gpa);
         self.changed_generation.deinit(self.gpa);
@@ -439,21 +453,27 @@ pub const Transcript = struct {
         self.tool_pool.deinit(self.gpa);
         self.images.deinit(self.gpa);
         self.tab_scroll.deinit(self.gpa);
+        self.seen.deinit(self.gpa);
+        self.opened_states.deinit(self.gpa);
         if (self.part_input) |*pi| pi.deinit(self.gpa);
         self.* = undefined;
     }
 
-    /// Saves current items while staging an earlier prepended replay page.
-    pub fn beginPrepend(self: *Transcript) void {
-        self.discardPrepend();
+    /// Saves the current items and stages the items of a replayed page.
+    pub fn beginPage(self: *Transcript) void {
+        self.discardPage();
         self.markAllChanged();
         self.structure_generation +%= 1;
-        self.prepend_tail = self.items;
-        self.prepend_changed_generation = self.changed_generation;
+        self.saved_items = self.items;
+        self.saved_changed_generation = self.changed_generation;
         self.changed_generation = .empty;
-        self.prepend_held = self.held;
-        self.prepend_running = self.running_tools;
-        self.prepend_tool_count = self.tool_count;
+        self.saved_held = self.held;
+        self.saved_running = self.running_tools;
+        self.saved_tool_count = self.tool_count;
+        self.saved_reply_start = self.reply_start;
+        self.saved_reply_time = self.reply_time;
+        self.saved_open_kind = self.open_kind;
+        self.reply_start = null;
         self.items = .empty;
         self.held = .empty;
         self.running_tools = .empty;
@@ -461,31 +481,70 @@ pub const Transcript = struct {
         self.tools_by_id.clearRetainingCapacity();
         self.running = false;
         self.open_kind = null;
-        self.prepending = true;
+        self.staging = true;
     }
 
-    /// Joins the staged prepended page ahead of the saved tail and returns the
-    /// number of prepended items. On allocation failure, discards the saved tail.
-    pub fn finishPrepend(self: *Transcript, running: bool) std.mem.Allocator.Error!usize {
-        self.prepending = false;
+    /// Puts the staged items in place of the gaps that `page` overlaps. Drops
+    /// staged items that are loaded already. On allocation failure, discards the saved items.
+    pub fn finishPage(self: *Transcript, page: protocol.ReplayPage, running: bool) std.mem.Allocator.Error!Splice {
+        std.debug.assert(self.staging);
         self.release();
-        const added = self.items.items.len;
-        errdefer self.discardPrepend();
-        try finish_prepend_tw.check(.items);
-        try self.items.ensureUnusedCapacity(self.gpa, self.prepend_tail.items.len);
-        try finish_prepend_tw.check(.index);
-        try self.tools_by_id.ensureUnusedCapacity(self.gpa, @intCast(self.prepend_tool_count));
-        try finish_prepend_tw.check(.running);
-        try self.running_tools.ensureTotalCapacity(self.gpa, self.tool_count + self.prepend_tool_count);
+        errdefer self.discardPage();
+        const saved = self.saved_items.items;
+        const hole = self.holeOf(page);
+        self.keepStaged(hole);
+        for (self.items.items) |*item| self.restoreOpen(item);
 
-        self.items.appendSliceAssumeCapacity(self.prepend_tail.items);
-        self.markChangedFrom(added);
-        const kept = self.prepend_changed_generation.items;
+        var gaps: std.ArrayList(Item) = .empty;
+        defer gaps.deinit(self.gpa);
+        var before: usize = 0;
+        if (hole) |found| {
+            if (found.page_from > found.from) try self.appendGaps(&gaps, found.from, found.page_from - 1);
+            before = gaps.items.len;
+            if (found.page_to < found.to) try self.appendGaps(&gaps, found.page_to + 1, found.to);
+        }
+        const splice: Splice = if (hole) |found| .{
+            .index = found.index,
+            .removed = found.len,
+            .inserted = gaps.items.len + self.items.items.len,
+        } else .{ .index = 0, .removed = 0, .inserted = 0 };
+        const tail = splice.index + splice.removed;
+
+        try finish_page_tw.check(.items);
+        const total = saved.len - splice.removed + splice.inserted;
+        var items: std.ArrayList(Item) = try .initCapacity(self.gpa, total);
+        errdefer items.deinit(self.gpa);
+        try finish_page_tw.check(.index);
+        try self.tools_by_id.ensureUnusedCapacity(self.gpa, @intCast(self.saved_tool_count));
+        try finish_page_tw.check(.running);
+        try self.running_tools.ensureTotalCapacity(self.gpa, self.tool_count + self.saved_tool_count);
+
+        items.appendSliceAssumeCapacity(saved[0..splice.index]);
+        items.appendSliceAssumeCapacity(gaps.items[0..before]);
+        items.appendSliceAssumeCapacity(self.items.items);
+        items.appendSliceAssumeCapacity(gaps.items[before..]);
+        items.appendSliceAssumeCapacity(saved[tail..]);
+        std.debug.assert(items.items.len == total);
+        self.items.deinit(self.gpa);
+        self.items = items;
+        self.restoreSaved(splice, running);
+        return splice;
+    }
+
+    /// Makes the saved state current again around the items of `splice`.
+    fn restoreSaved(self: *Transcript, splice: Splice, running: bool) void {
+        const saved = self.saved_items.items;
+        const tail = splice.index + splice.removed;
+        self.staging = false;
+        self.changed_generation.clearRetainingCapacity();
+        self.markChangedFrom(0);
+        const kept = self.saved_changed_generation.items;
         const generations = self.changed_generation.items;
-        if (generations.len == added + kept.len) @memcpy(generations[added..], kept);
-        self.prepend_changed_generation.deinit(self.gpa);
-        self.prepend_changed_generation = .empty;
-        for (self.prepend_tail.items) |item| switch (item) {
+        if (kept.len == saved.len and generations.len == self.items.items.len) {
+            @memcpy(generations[0..splice.index], kept[0..splice.index]);
+            @memcpy(generations[splice.index + splice.inserted ..], kept[tail..]);
+        }
+        for (saved) |item| switch (item) {
             .tool => |tool| {
                 const entry = self.tools_by_id.getOrPutAssumeCapacity(tool.id);
                 entry.key_ptr.* = tool.id;
@@ -493,39 +552,382 @@ pub const Transcript = struct {
             },
             else => {},
         };
-        self.running_tools.appendSliceAssumeCapacity(self.prepend_running.items);
-        self.tool_count += self.prepend_tool_count;
-        self.prepend_tool_count = 0;
-        self.prepend_tail.deinit(self.gpa);
-        self.prepend_tail = .empty;
-        self.prepend_running.deinit(self.gpa);
-        self.prepend_running = .empty;
-        self.held = self.prepend_held;
-        self.prepend_held = .empty;
+        self.running_tools.appendSliceAssumeCapacity(self.saved_running.items);
+        self.tool_count += self.saved_tool_count;
+        self.held.deinit(self.gpa);
+        self.held = self.saved_held;
+        self.saved_held = .empty;
+        self.reply_start = self.saved_reply_start;
+        self.reply_time = self.saved_reply_time;
+        self.open_kind = self.saved_open_kind;
         self.running = running;
-        if (self.tool_action_hover) |*hover| hover.index += added;
-        if (self.opened) |*opened| opened.* += added;
-        if (self.part_input) |*pi| pi.index += added;
-        if (self.part_input_click) |*click| click.index += added;
-        if (self.part_input_hover) |*hover| hover.index += added;
-        if (self.part_input_feedback) |*fb| fb.index += added;
-        return added;
+        self.saved_items.clearRetainingCapacity();
+        self.discardPage();
+        self.shiftIndexes(splice);
     }
 
-    /// Discards items saved during an unfinished prepended replay page.
-    pub fn discardPrepend(self: *Transcript) void {
-        self.prepend_changed_generation.deinit(self.gpa);
-        self.prepend_changed_generation = .empty;
-        for (self.prepend_tail.items) |item| self.dropItem(item);
-        self.prepend_tail.deinit(self.gpa);
-        self.prepend_tail = .empty;
-        for (self.prepend_held.items) |item| self.dropItem(item);
-        self.prepend_held.deinit(self.gpa);
-        self.prepend_held = .empty;
-        self.prepend_running.deinit(self.gpa);
-        self.prepend_running = .empty;
-        self.prepend_tool_count = 0;
-        self.prepending = false;
+    fn shiftIndexes(self: *Transcript, splice: Splice) void {
+        shiftField(&self.reply_start, splice);
+        shiftField(&self.opened, splice);
+        if (self.part_input) |*input| {
+            if (shifted(input.index, splice)) |index| input.index = index else self.clearPartInput();
+        }
+        const held_names = .{
+            "tool_action_hover",
+            "tool_action_click",
+            "part_action_click",
+            "part_input_click",
+            "part_input_hover",
+            "part_input_feedback",
+            "tab_click",
+        };
+        inline for (held_names) |name| {
+            if (@field(self, name)) |*held| if (@hasField(@TypeOf(held.*), "index")) {
+                if (shifted(held.index, splice)) |index| held.index = index else @field(self, name) = null;
+            };
+        }
+    }
+
+    fn shiftField(field: *?usize, splice: Splice) void {
+        if (field.*) |index| field.* = shifted(index, splice);
+    }
+
+    /// Where the item at `index` is after `splice`, or null when it is gone.
+    pub fn shifted(index: usize, splice: Splice) ?usize {
+        if (index < splice.index) return index;
+        if (index < splice.index + splice.removed) return null;
+        return index - splice.removed + splice.inserted;
+    }
+
+    const Hole = struct { index: usize, len: usize, from: u32, to: u32, page_from: u32, page_to: u32 };
+
+    /// The adjacent saved gaps that `page` overlaps.
+    fn holeOf(self: *Transcript, page: protocol.ReplayPage) ?Hole {
+        const from = page.from orelse return null;
+        const to = page.to orelse return null;
+        var hole: ?Hole = null;
+        for (self.saved_items.items, 0..) |item, index| {
+            if (item != .gap or item.gap.to < from or item.gap.from > to) {
+                if (hole != null) break;
+                continue;
+            }
+            if (hole) |*found| {
+                found.len += 1;
+                found.to = item.gap.to;
+            } else hole = .{
+                .index = index,
+                .len = 1,
+                .from = item.gap.from,
+                .to = item.gap.to,
+                .page_from = from,
+                .page_to = to,
+            };
+        }
+        return hole;
+    }
+
+    /// Drops the staged items whose entries `hole` does not hold.
+    fn keepStaged(self: *Transcript, hole: ?Hole) void {
+        var kept: usize = 0;
+        for (self.items.items) |item| {
+            const keep = if (hole) |found| blk: {
+                const id = item.entryId() orelse break :blk true;
+                break :blk id >= found.from and id <= found.to;
+            } else false;
+            if (keep) {
+                self.items.items[kept] = item;
+                kept += 1;
+            } else {
+                if (item == .tool) self.tool_count -= 1;
+                self.dropItem(item);
+            }
+        }
+        self.items.shrinkRetainingCapacity(kept);
+    }
+
+    /// Adds gaps for the ids from `from` to `to`.
+    fn appendGaps(self: *const Transcript, gaps: *std.ArrayList(Item), from: u32, to: u32) !void {
+        std.debug.assert(from <= to);
+        var next = from;
+        while (true) {
+            const end = @min(to, next / Gap.max_ids * Gap.max_ids + Gap.max_ids - 1);
+            try gaps.append(self.gpa, .{ .gap = .{ .from = next, .to = end, .rows = @intCast(end - next + 1) } });
+            if (end == to) return;
+            next = end + 1;
+        }
+    }
+
+    /// The last gap that can load, or null when there is none.
+    pub fn lastGap(self: *const Transcript) ?Gap {
+        var index = self.items.items.len;
+        while (index > 0) {
+            index -= 1;
+            const item = self.items.items[index];
+            if (item == .gap and !item.gap.failed) return item.gap;
+        }
+        return null;
+    }
+
+    /// How many ids share one entry of `seen`.
+    const seen_ids = 64;
+    /// The entries at the end that always stay loaded.
+    const live_ids = 256;
+    /// The most entries that one `Segment` holds before it ends.
+    const segment_ids = 128;
+
+    /// Loaded items whose entries the core can send again. Ids are inclusive.
+    pub const Segment = struct { index: usize, len: usize, from: u32, to: u32 };
+
+    /// Item indexes, both inclusive.
+    pub const Span = struct { first: usize, last: usize };
+
+    const TextKind = enum { assistant, thinking };
+
+    const OpenState = struct { open: bool, full: bool = false, group_open: bool = false };
+
+    /// Records that the items of `span` are on screen.
+    pub fn noteSeen(self: *Transcript, span: Span) std.mem.Allocator.Error!void {
+        self.seen_count += 1;
+        if (self.items.items.len == 0) return;
+        for (self.items.items[span.first .. @min(span.last, self.items.items.len - 1) + 1]) |item| {
+            const id = item.entryId() orelse continue;
+            try self.seen.put(self.gpa, id / seen_ids, self.seen_count);
+        }
+    }
+
+    /// About how many bytes the loaded items hold.
+    pub fn loadedBytes(self: *const Transcript) usize {
+        var total: usize = self.imageBytes();
+        for (self.items.items) |item| total += @sizeOf(Item) + switch (item) {
+            .user => |user| user.text.len,
+            .assistant => |reply| reply.text.capacity,
+            .thinking => |thinking| thinking.text.capacity,
+            .tool => |tool| @sizeOf(ToolResult) + tool.output.capacity + tool.expanded.text.len +
+                tool.call_expanded.text.len + bodyBytes(tool.source) + bodyBytes(tool.call_source),
+            .aside => |aside| aside.text.len,
+            .display => |disp| disp.expanded.text.len + bodyBytes(disp.source),
+            .notice, .compaction, .gap => 0,
+        };
+        return total;
+    }
+
+    fn imageBytes(self: *const Transcript) usize {
+        var total: usize = 0;
+        var it = self.images.entries.valueIterator();
+        while (it.next()) |entry| total += entry.data.len;
+        return total;
+    }
+
+    fn bodyBytes(body: ui_content.Body) usize {
+        var total: usize = 0;
+        var walk: folding.Walk = .{ .body = body, .folds = null };
+        while (walk.next()) |node| for (node.part.bundle.entries) |entry| {
+            total += switch (entry.value) {
+                .text, .json => |text| text.len,
+                .segments => |block| block.text.len,
+            };
+        };
+        return total;
+    }
+
+    /// Finds the loaded entries that were on screen least recently. Leaves out
+    /// the items of `keep`, the end of the transcript, running calls, and
+    /// items that the core cannot send again.
+    pub fn coldest(
+        self: *const Transcript,
+        arena: std.mem.Allocator,
+        keep: []const Span,
+    ) std.mem.Allocator.Error!?Segment {
+        const items = self.items.items;
+        const none = std.math.maxInt(u32);
+        const next_ids = try arena.alloc(u32, items.len + 1);
+        next_ids[items.len] = none;
+        var last_id: u32 = 0;
+        var index = items.len;
+        while (index > 0) {
+            index -= 1;
+            const id = switch (items[index]) {
+                .gap => |gap| gap.from,
+                else => |item| item.entryId() orelse none,
+            };
+            next_ids[index] = @min(id, next_ids[index + 1]);
+            if (id != none) last_id = @max(last_id, id);
+        }
+        const live_from = last_id -| live_ids;
+
+        var found: ?Segment = null;
+        var found_seen: u64 = std.math.maxInt(u64);
+        var start: ?usize = null;
+        var start_seen: u64 = 0;
+        var latest: ?u32 = null;
+        for (items, 0..) |item, at| {
+            const whole = next_ids[at] > (latest orelse 0) or latest == null;
+            const stays = self.staysLoaded(at, keep) or next_ids[at] >= live_from or
+                (item.entryId() orelse 0) >= live_from;
+            if (whole) if (start) |first| {
+                if (stays or next_ids[at] - next_ids[first] >= segment_ids) {
+                    std.debug.assert(next_ids[at] != none);
+                    if (start_seen < found_seen) {
+                        found_seen = start_seen;
+                        found = .{
+                            .index = first,
+                            .len = at - first,
+                            .from = next_ids[first],
+                            .to = next_ids[at] - 1,
+                        };
+                    }
+                    start = null;
+                }
+            };
+            if (stays) {
+                start = null;
+            } else if (start == null and whole) {
+                start = at;
+                start_seen = 0;
+            }
+            const id = switch (item) {
+                .gap => |gap| gap.to,
+                else => item.entryId() orelse continue,
+            };
+            latest = @max(latest orelse id, id);
+            start_seen = @max(start_seen, self.seen.get(id / seen_ids) orelse 0);
+        }
+        return found;
+    }
+
+    fn staysLoaded(self: *const Transcript, index: usize, keep: []const Span) bool {
+        for (keep) |span| if (index >= span.first and index <= span.last) return true;
+        if (self.part_input) |input| if (input.index == index) return true;
+        return switch (self.items.items[index]) {
+            .gap => true,
+            .tool => |tool| tool.entry == null or isRunning(tool),
+            else => |item| item.entryId() == null,
+        };
+    }
+
+    /// Replaces the items of `segment` with a gap of `rows` rows.
+    pub fn unload(
+        self: *Transcript,
+        segment: Segment,
+        rows: u16,
+    ) std.mem.Allocator.Error!Splice {
+        std.debug.assert(!self.staging);
+        std.debug.assert(segment.len > 0);
+        const removed = self.items.items[segment.index..][0..segment.len];
+        try self.opened_states.ensureUnusedCapacity(self.gpa, @intCast(removed.len));
+        for (removed) |*item| self.saveOpen(item);
+        for (removed) |item| {
+            if (item == .tool) self.tool_count -= 1;
+            self.dropItem(item);
+        }
+        const splice: Splice = .{ .index = segment.index, .removed = segment.len, .inserted = 1 };
+        self.items.replaceRangeAssumeCapacity(segment.index, segment.len, &.{
+            .{ .gap = .{ .from = segment.from, .to = segment.to, .rows = @max(rows, 1) } },
+        });
+        self.generation +%= 1;
+        self.structure_generation +%= 1;
+        if (self.changed_generation.items.len == self.items.items.len + segment.len - 1) {
+            self.changed_generation.replaceRangeAssumeCapacity(segment.index, segment.len, &.{self.generation});
+        } else self.markChangedFrom(0);
+        self.shiftIndexes(splice);
+        return splice;
+    }
+
+    fn openKey(item: *const Item) ?u64 {
+        var hasher: std.hash.Wyhash = .init(@backingInt(std.meta.activeTag(item.*)));
+        switch (item.*) {
+            .tool => |tool| hasher.update(tool.id),
+            else => std.hash.autoHash(&hasher, item.entryId() orelse return null),
+        }
+        return hasher.final();
+    }
+
+    fn saveOpen(self: *Transcript, item: *const Item) void {
+        const state: OpenState = switch (item.*) {
+            .tool => |tool| .{ .open = tool.open, .full = tool.full, .group_open = tool.group_open },
+            .user => |user| .{ .open = user.open },
+            .thinking => |thinking| .{ .open = thinking.open },
+            .aside => |aside| .{ .open = aside.open },
+            .display => |disp| .{ .open = disp.open },
+            .assistant, .notice, .compaction, .gap => return,
+        };
+        const usual: ?bool = switch (item.*) {
+            .tool => self.tools == .expanded,
+            .thinking => self.thinking == .expanded,
+            .display => null,
+            else => false,
+        };
+        if (usual == state.open and !state.full and !state.group_open) return;
+        const key = openKey(item) orelse return;
+        self.opened_states.putAssumeCapacity(key, state);
+    }
+
+    fn restoreOpen(self: *Transcript, item: *Item) void {
+        if (self.opened_states.count() == 0) return;
+        const found = self.opened_states.fetchRemove(openKey(item) orelse return) orelse return;
+        const state = found.value;
+        switch (item.*) {
+            .tool => |tool| {
+                tool.open = state.open;
+                tool.full = state.full;
+                tool.group_open = state.group_open;
+            },
+            inline .user, .thinking, .aside, .display => |*part| part.open = state.open,
+            .assistant, .notice, .compaction, .gap => {},
+        }
+    }
+
+    /// Marks the gaps that overlap `range`, so that they are not requested again.
+    pub fn failGaps(self: *Transcript, range: EntryRange) void {
+        for (self.items.items, 0..) |*item, index| {
+            if (item.* != .gap or item.gap.from > range.to) continue;
+            if (item.gap.to < range.from orelse range.to) continue;
+            item.gap.failed = true;
+            self.markChanged(index);
+        }
+    }
+
+    /// The index of the first item whose entry has the id `id` or a later one,
+    /// or of the gap that holds it.
+    pub fn indexOfEntry(self: *const Transcript, id: u32) ?usize {
+        for (self.items.items, 0..) |item, index| {
+            if (item == .gap) {
+                if (item.gap.to >= id) return index;
+            } else if (item.entryId()) |found| {
+                if (found >= id) return index;
+            }
+        }
+        return null;
+    }
+
+    /// Adds gaps for the entries before the id `end`, above every item.
+    pub fn addGapsBefore(self: *Transcript, end: u32) std.mem.Allocator.Error!void {
+        std.debug.assert(!self.staging);
+        if (end == 0) return;
+        var gaps: std.ArrayList(Item) = .empty;
+        defer gaps.deinit(self.gpa);
+        try self.appendGaps(&gaps, 0, end - 1);
+        try self.items.insertSlice(self.gpa, 0, gaps.items);
+        self.markChangedFrom(0);
+        self.shiftIndexes(.{ .index = 0, .removed = 0, .inserted = gaps.items.len });
+    }
+
+    /// Discards the items saved while a page was staged.
+    pub fn discardPage(self: *Transcript) void {
+        self.saved_changed_generation.deinit(self.gpa);
+        self.saved_changed_generation = .empty;
+        for (self.saved_items.items) |item| self.dropItem(item);
+        self.saved_items.deinit(self.gpa);
+        self.saved_items = .empty;
+        for (self.saved_held.items) |item| self.dropItem(item);
+        self.saved_held.deinit(self.gpa);
+        self.saved_held = .empty;
+        self.saved_running.deinit(self.gpa);
+        self.saved_running = .empty;
+        self.saved_tool_count = 0;
+        self.saved_reply_start = null;
+        self.saved_open_kind = null;
+        self.staging = false;
     }
 
     /// Removes every item.
@@ -703,7 +1105,10 @@ pub const Transcript = struct {
     }
 
     fn shiftPartInputOnInsert(self: *Transcript, pos: usize) void {
-        if (self.prepending) return;
+        if (self.reply_start) |*start| if (pos < start.*) {
+            start.* += 1;
+        };
+        if (self.staging) return;
         if (self.part_input) |*pi| if (pos <= pi.index) {
             pi.index += 1;
         };
@@ -722,7 +1127,10 @@ pub const Transcript = struct {
     }
 
     fn shiftPartInputOnRemove(self: *Transcript, pos: usize) void {
-        if (self.prepending) return;
+        if (self.reply_start) |*start| if (pos < start.*) {
+            start.* -= 1;
+        };
+        if (self.staging) return;
         if (self.part_input) |*pi| {
             if (pi.index == pos) {
                 self.clearPartInput();
@@ -885,7 +1293,7 @@ pub const Transcript = struct {
     }
 
     fn clearWith(self: *Transcript, mode: enum { all, keep_notices }) void {
-        self.discardPrepend();
+        self.discardPage();
         self.structure_generation +%= 1;
         var kept: usize = 0;
         for (self.items.items) |item| {
@@ -922,9 +1330,12 @@ pub const Transcript = struct {
             }
         }
         self.held.clearRetainingCapacity();
+        self.seen.clearRetainingCapacity();
+        self.opened_states.clearRetainingCapacity();
         self.images.clear(self.gpa);
         self.running = false;
         self.open_kind = null;
+        self.reply_start = null;
         self.markChangedFrom(0);
         self.markAllChanged();
     }
@@ -983,14 +1394,28 @@ pub const Transcript = struct {
                 self.reply_time = reply.time;
                 self.open_kind = null;
                 self.release();
+                self.reply_start = self.items.items.len;
             },
             .reply => |reply| {
                 self.apply(.{ .reply_started = .{ .time = reply.time } });
                 if (reply.thinking.len > 0) self.appendThinking(reply.thinking);
                 if (reply.text.len > 0) self.appendText(reply.text);
+                self.apply(.{ .reply_finished = .{ .id = reply.id } });
                 self.open_kind = null;
             },
-            .reply_finished => {},
+            .reply_finished => |finished| {
+                const start = self.reply_start orelse return;
+                self.reply_start = null;
+                for (self.items.items[start..]) |*item| switch (item.*) {
+                    .tool => |tool| if (tool.parent == null and tool.entry == null) {
+                        tool.entry = finished.id;
+                    },
+                    inline .assistant, .thinking => |*part| if (part.id == null) {
+                        part.id = finished.id;
+                    },
+                    else => {},
+                };
+            },
             .text_delta => |text| self.appendText(text),
             .thinking_delta => |text| self.appendThinking(text),
             .stream_discarded => |discard| {
@@ -1014,6 +1439,7 @@ pub const Transcript = struct {
                 self.insertTool(pos, .{
                     .id = call.call_id,
                     .parent = call.parent,
+                    .entry = call.id,
                     .name = call.name,
                     .icon = call.icon,
                     .streaming = call.streaming,
@@ -1053,7 +1479,7 @@ pub const Transcript = struct {
                 tool.actions = &.{};
                 freeActionHints(self.gpa, tool.action_hints);
                 tool.action_hints = &.{};
-                if (!self.prepending) if (self.tool_action_hover) |hover| {
+                if (!self.staging) if (self.tool_action_hover) |hover| {
                     const items = self.items.items;
                     if (hover.index < items.len and items[hover.index] == .tool and items[hover.index].tool == tool) {
                         self.tool_action_hover = null;
@@ -1094,6 +1520,7 @@ pub const Transcript = struct {
                 .text = post.text orelse return owned.deinit(self.gpa, post),
                 .origin = post.origin,
                 .from_agent = post.from_agent,
+                .id = post.id,
                 .time = post.time orelse 0,
             }),
             .notice => |notice| self.addAside(.{ .notice = notice }),
@@ -1111,7 +1538,7 @@ pub const Transcript = struct {
                     single_part[0].fold = null;
                     break :blk &single_part;
                 } else disp.parts;
-                self.addDisplay(shown_parts, .{ .title = title, .time = disp.time, .open = open });
+                self.addDisplay(shown_parts, .{ .title = title, .id = disp.id, .time = disp.time, .open = open });
             },
             .compaction => |done| self.addAside(.{ .compaction = done }),
             .response,
@@ -1199,6 +1626,7 @@ pub const Transcript = struct {
         try self.items.ensureUnusedCapacity(self.gpa, 1);
         self.items.appendAssumeCapacity(.{ .user = .{
             .text = prompt.text,
+            .id = prompt.id,
             .time = prompt.time,
             .pictures = decoded_pictures,
             .image_count = prompt.images.len,
@@ -1215,6 +1643,7 @@ pub const Transcript = struct {
             self.gpa.free(post.name);
             self.addAside(.{ .user = .{
                 .text = post.text,
+                .id = post.id,
                 .time = post.time,
                 .from = post.from_agent,
             } });
@@ -1226,11 +1655,13 @@ pub const Transcript = struct {
             self.gpa.dupe(u8, @tagName(post.origin)) catch "";
         if (post.name.len == 0) self.gpa.free(post.name);
         self.gpa.free(post.from_agent);
-        self.addAside(.{ .aside = .{ .label = label, .text = post.text, .time = post.time } });
+        self.addAside(.{ .aside = .{ .label = label, .text = post.text, .id = post.id, .time = post.time } });
     }
 
-    /// Shows that a message is missing, recorded at `time`.
-    pub fn addMissing(self: *Transcript, time: i64) void {
+    /// Shows that a message is missing, recorded at `time`. An entry with an
+    /// `id` becomes a gap, which loads like any other.
+    pub fn addMissing(self: *Transcript, id: ?u32, time: i64) void {
+        if (id) |entry| return self.addAside(.{ .gap = .{ .from = entry, .to = entry, .rows = 1 } });
         const label = self.gpa.dupe(u8, @tagName(protocol.PostOrigin.jig)) catch return;
         const text = self.gpa.dupe(u8, "A message is missing here") catch return self.gpa.free(label);
         self.addAside(.{ .aside = .{ .label = label, .text = text, .time = time } });
@@ -1498,7 +1929,7 @@ pub const Transcript = struct {
                     const removed = self.items.orderedRemove(i);
                     self.dropItem(removed);
                     self.tool_count -|= 1;
-                    if (!self.prepending) {
+                    if (!self.staging) {
                         if (self.tool_action_hover) |*hover| {
                             if (hover.index == i) self.tool_action_hover = null else if (hover.index > i) {
                                 hover.index -= 1;
@@ -2135,7 +2566,7 @@ pub const Transcript = struct {
         const copy = try dupeActionHints(self.gpa, hints);
         freeActionHints(self.gpa, tool.action_hints);
         tool.action_hints = copy;
-        if (!self.prepending) if (self.tool_action_hover) |hover| {
+        if (!self.staging) if (self.tool_action_hover) |hover| {
             const items = self.items.items;
             const hovered = hover.index < items.len and items[hover.index] == .tool and items[hover.index].tool == tool;
             if (hovered and hover.action_index >= copy.len) self.tool_action_hover = null;
@@ -2285,7 +2716,7 @@ pub const Transcript = struct {
         if (isRunning(record)) self.running_tools.appendAssumeCapacity(record);
         self.items.insertAssumeCapacity(pos, .{ .tool = record });
         self.tool_count += 1;
-        if (!self.prepending) {
+        if (!self.staging) {
             if (self.tool_action_hover) |*hover| if (pos <= hover.index) {
                 hover.index += 1;
             };
@@ -2354,8 +2785,17 @@ pub const Transcript = struct {
         return self.running_tools.items;
     }
 
-    /// Removes `item` from the transcript's indexes and frees its resources.
+    /// Removes `item` from the transcript's indexes and frees its resources and images.
     fn dropItem(self: *Transcript, item: Item) void {
+        const shown: []const images.Picture = switch (item) {
+            .tool => |tool| tool.pictures,
+            .display => |disp| disp.pictures,
+            else => &.{},
+        };
+        for (shown) |picture| self.removeImage(picture.id);
+        if (item == .user) for (item.user.pictures) |maybe| {
+            if (maybe) |picture| self.removeImage(picture.id);
+        };
         switch (item) {
             .tool => |tool| {
                 if (self.tools_by_id.get(tool.id)) |found| {
@@ -2370,6 +2810,10 @@ pub const Transcript = struct {
             },
             else => item.deinit(self.gpa),
         }
+    }
+
+    fn removeImage(self: *Transcript, id: u32) void {
+        if (self.images.remove(self.gpa, id)) self.images.ids.release(id);
     }
 
     fn isRunning(tool: *const ToolResult) bool {
@@ -2395,8 +2839,44 @@ pub const Transcript = struct {
         self.running_tools.appendAssumeCapacity(tool);
     }
 
+    /// Entries that are not loaded. Ids are inclusive.
+    pub const Gap = struct {
+        from: u32,
+        to: u32,
+        /// The rows that the entries take, as an estimate.
+        rows: u16,
+        /// The core could not send the entries.
+        failed: bool = false,
+
+        /// The most ids in one gap, so that its rows fit the type.
+        pub const max_ids = 1024;
+
+        /// The row where the entry `id` starts, as an estimate.
+        pub fn rowOf(self: Gap, id: u32) u16 {
+            const count: u64 = self.to - self.from + 1;
+            return @intCast(@min((id -| self.from) * @as(u64, self.rows) / count, self.rows));
+        }
+
+        /// The entry at `row`, as an estimate.
+        pub fn entryAt(self: Gap, row: u32) u32 {
+            const count: u64 = self.to - self.from + 1;
+            return @min(self.to, self.from + @as(u32, @intCast(row * count / @max(self.rows, 1))));
+        }
+    };
+
+    /// The entries to request for a gap. Ids are inclusive.
+    pub const EntryRange = struct {
+        /// Null to load the entries just before `to`.
+        from: ?u32 = null,
+        to: u32,
+    };
+
+    /// `removed` items at `index` became `inserted` items.
+    pub const Splice = struct { index: usize, removed: usize, inserted: usize };
+
     pub const Thinking = struct {
         text: std.ArrayList(u8) = .empty,
+        id: ?u32 = null,
         /// Whether it shows in full or as one short label.
         open: bool,
         /// When the reply started, in Unix milliseconds.
@@ -2405,6 +2885,7 @@ pub const Transcript = struct {
 
     pub const Reply = struct {
         text: std.ArrayList(u8) = .empty,
+        id: ?u32 = null,
         /// When the reply started, in Unix milliseconds.
         time: i64 = 0,
     };
@@ -2412,6 +2893,7 @@ pub const Transcript = struct {
     pub const Aside = struct {
         label: []const u8,
         text: []const u8,
+        id: ?u32 = null,
         time: i64 = 0,
         open: bool = false,
 
@@ -2451,6 +2933,7 @@ pub const Transcript = struct {
         /// Differs for each rendering of a display in the transcript.
         revision: u32 = 0,
         pictures: []const images.Picture = &.{},
+        id: ?u32 = null,
         time: i64 = 0,
         open: bool = true,
 
@@ -2470,6 +2953,22 @@ pub const Transcript = struct {
         aside: Aside,
         /// User-facing visual or rich content displayed inline in the transcript.
         display: Display,
+        gap: Gap,
+
+        /// Whether the item is a prompt from the user.
+        pub fn isUserPrompt(self: Item) bool {
+            return self == .user and self.user.from.len == 0;
+        }
+
+        /// The id of the entry that the item shows, or null when the core
+        /// cannot send the item again.
+        pub fn entryId(self: Item) ?u32 {
+            return switch (self) {
+                .tool => |tool| tool.entry,
+                .notice, .gap => null,
+                inline else => |payload| payload.id,
+            };
+        }
 
         fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
@@ -2508,7 +3007,7 @@ pub const Transcript = struct {
                     gpa.free(tool.output.allocatedSlice());
                 },
                 .notice => |notice| notice.content.deinit(gpa),
-                .compaction => {},
+                .compaction, .gap => {},
                 .aside => |aside| {
                     gpa.free(aside.label);
                     gpa.free(aside.text);
@@ -3412,21 +3911,22 @@ test "tool_call OOM at every insertTool tripwire point frees call.body without d
     }
 }
 
-test "finishPrepend OOM at every tripwire point discards staged tail without leaks" {
+test "finishPage OOM at every tripwire point discards staged tail without leaks" {
     const gpa = testing.allocator;
-    for (std.enums.values(Transcript.finish_prepend_tw.FailPoint)) |point| {
-        defer Transcript.finish_prepend_tw.reset();
+    for (std.enums.values(Transcript.finish_page_tw.FailPoint)) |point| {
+        defer Transcript.finish_page_tw.reset();
         var transcript: Transcript = .init(gpa);
         defer transcript.deinit();
 
         transcript.apply(try makeCall(gpa, "live-1"));
-        transcript.beginPrepend();
+        try transcript.addGapsBefore(10);
+        transcript.beginPage();
         transcript.apply(try makeCall(gpa, "old-1"));
 
-        Transcript.finish_prepend_tw.errorAlways(point, error.OutOfMemory);
-        try testing.expectError(error.OutOfMemory, transcript.finishPrepend(true));
-        try Transcript.finish_prepend_tw.end(.reset);
-        try testing.expect(!transcript.prepending);
+        Transcript.finish_page_tw.errorAlways(point, error.OutOfMemory);
+        try testing.expectError(error.OutOfMemory, transcript.finishPage(.{ .from = 0, .to = 9, .last = 60 }, true));
+        try Transcript.finish_page_tw.end(.reset);
+        try testing.expect(!transcript.staging);
         try testing.expect(transcript.hasCall("old-1"));
         try testing.expect(!transcript.hasCall("live-1"));
         try testing.expectEqual(1, transcript.runningTools().len);
@@ -3434,7 +3934,7 @@ test "finishPrepend OOM at every tripwire point discards staged tail without lea
     }
 }
 
-test "prepend replay preserves running_tools order, newest-wins tools_by_id, and shifts hover" {
+test "a page keeps running_tools order, newest-wins tools_by_id, and shifts hover" {
     const gpa = testing.allocator;
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
@@ -3443,14 +3943,15 @@ test "prepend replay preserves running_tools order, newest-wins tools_by_id, and
     transcript.apply(try makeResult(gpa, "shared", "new-result", "new-result", false));
     transcript.apply(try makeCall(gpa, "live"));
     transcript.tool_action_hover = .{ .index = 1, .action_index = 0 };
+    try transcript.addGapsBefore(10);
 
-    transcript.beginPrepend();
+    transcript.beginPage();
     transcript.apply(try makeCall(gpa, "old-unfinished"));
     transcript.apply(try makeCall(gpa, "shared"));
     transcript.apply(try makeResult(gpa, "shared", "old-result", "old-result", false));
 
-    const added = try transcript.finishPrepend(true);
-    try testing.expectEqual(2, added);
+    const splice = try transcript.finishPage(.{ .from = 0, .to = 9, .last = 60 }, true);
+    try testing.expectEqual(2, splice.inserted);
     try testing.expectEqual(4, transcript.items.items.len);
     try testing.expectEqualStrings("new-result", transcript.findToolResult("shared").?.summary.text);
     try testing.expectEqual(2, transcript.runningTools().len);
@@ -3979,4 +4480,195 @@ test "tabbed surface preserves active tab, hides inactive images, and blurs outg
     const after_remove = transcript.primaryTabsSection().?;
     try testing.expectEqual(@as(usize, 1), after_remove.section.tabs.len);
     try testing.expect(after_remove.section.tabs[0].active);
+}
+
+test "a page fills the gaps that it overlaps and does not repeat loaded entries" {
+    const gpa = testing.allocator;
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    try transcript.addUser(.{ .text = try gpa.dupe(u8, "latest"), .id = 2000 }, false);
+    try transcript.addGapsBefore(2000);
+    try testing.expectEqual(3, transcript.items.items.len);
+
+    transcript.beginPage();
+    for ([_]u32{ 1000, 1010, 1040 }) |id| {
+        try transcript.addUser(.{ .text = try gpa.print("{d}", .{id}), .id = id }, false);
+    }
+    const middle = try transcript.finishPage(.{ .from = 1000, .to = 1049, .last = 2000 }, false);
+    try testing.expectEqual(Transcript.Splice{ .index = 0, .removed = 2, .inserted = 5 }, middle);
+    const items = transcript.items.items;
+    try testing.expectEqual(Transcript.Gap{ .from = 0, .to = 999, .rows = 1000 }, items[0].gap);
+    try testing.expectEqualStrings("1010", items[2].user.text);
+    try testing.expectEqual(Transcript.Gap{ .from = 1050, .to = 1999, .rows = 950 }, items[4].gap);
+    try testing.expectEqualStrings("latest", items[5].user.text);
+
+    transcript.beginPage();
+    for ([_]u32{ 990, 1000, 1010 }) |id| {
+        try transcript.addUser(.{ .text = try gpa.print("{d}", .{id}), .id = id }, false);
+    }
+    const overlapping = try transcript.finishPage(.{ .from = 990, .to = 1010, .last = 2000 }, false);
+    try testing.expectEqual(Transcript.Splice{ .index = 0, .removed = 1, .inserted = 2 }, overlapping);
+    try testing.expectEqual(989, transcript.items.items[0].gap.to);
+    try testing.expectEqualStrings("990", transcript.items.items[1].user.text);
+    try testing.expectEqualStrings("1000", transcript.items.items[2].user.text);
+
+    transcript.beginPage();
+    try transcript.addUser(.{ .text = try gpa.dupe(u8, "again"), .id = 1010 }, false);
+    const loaded = try transcript.finishPage(.{ .from = 1000, .to = 1049, .last = 2000 }, false);
+    try testing.expectEqual(Transcript.Splice{ .index = 0, .removed = 0, .inserted = 0 }, loaded);
+    try testing.expectEqual(7, transcript.items.items.len);
+}
+
+test "the parts of a streamed reply get its id when it finishes" {
+    const gpa = testing.allocator;
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    transcript.apply(.{ .reply_started = .{ .time = 1 } });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "lost") });
+    transcript.apply(.{ .reply_finished = .{ .id = null } });
+    transcript.apply(.{ .reply_started = .{ .time = 2 } });
+    transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "hm") });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "kept") });
+    transcript.apply(try makeCall(gpa, "c1"));
+    transcript.apply(.{ .reply_finished = .{ .id = 7 } });
+    const expected = [_]?u32{ null, 7, 7, 7 };
+    try testing.expectEqual(expected.len, transcript.items.items.len);
+    for (expected, transcript.items.items) |id, item| try testing.expectEqual(id, item.entryId());
+}
+
+test "the entries that showed least recently unload, and come back as the user left them" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    for (0..1000) |id| {
+        if (id == 300) {
+            transcript.addPost(.{
+                .text = try gpa.dupe(u8, "head\nbody"),
+                .name = try gpa.dupe(u8, "note"),
+                .id = 300,
+            });
+        } else {
+            const from = if (id == 256) "" else "agent-2";
+            try transcript.appendItem(.{ .user = .{
+                .text = try gpa.print("{d}", .{id}),
+                .time = 0,
+                .from = try gpa.dupe(u8, from),
+                .id = @intCast(id),
+            } });
+        }
+    }
+    transcript.toggleItem(300);
+    try testing.expect(transcript.items.items[300].aside.open);
+    try transcript.noteSeen(.{ .first = 256, .last = 383 });
+    try transcript.noteSeen(.{ .first = 0, .last = 255 });
+    try transcript.noteSeen(.{ .first = 384, .last = 999 });
+
+    const before = transcript.loadedBytes();
+    const cold = try transcript.coldest(arena, &.{}) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(Transcript.Segment{ .index = 256, .len = 128, .from = 256, .to = 383 }, cold);
+    const splice = try transcript.unload(cold, 40);
+    try testing.expectEqual(Transcript.Splice{ .index = 256, .removed = 128, .inserted = 1 }, splice);
+    try testing.expectEqual(Transcript.Gap{ .from = 256, .to = 383, .rows = 40 }, transcript.items.items[256].gap);
+    try testing.expectEqualStrings("384", transcript.items.items[257].user.text);
+    try testing.expect(transcript.loadedBytes() < before);
+
+    while (try transcript.coldest(arena, &.{.{ .first = 0, .last = 10 }})) |segment| {
+        _ = try transcript.unload(segment, 1);
+    }
+    try testing.expectEqualStrings("10", transcript.items.items[10].user.text);
+    try testing.expectEqualStrings("999", transcript.items.getLast().user.text);
+    try testing.expect(transcript.items.items.len < 300);
+
+    transcript.beginPage();
+    transcript.addPost(.{
+        .text = try gpa.dupe(u8, "head\nbody"),
+        .name = try gpa.dupe(u8, "note"),
+        .id = 300,
+    });
+    _ = try transcript.finishPage(.{ .from = 300, .to = 300, .last = 999 }, false);
+    const index = transcript.indexOfEntry(300) orelse return error.TestUnexpectedResult;
+    try testing.expect(transcript.items.items[index].aside.open);
+}
+
+test "running calls and items without an id stay loaded" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    transcript.apply(.{ .reply_started = .{ .time = 1 } });
+    transcript.apply(try makeCall(gpa, "running"));
+    transcript.apply(.{ .reply_finished = .{ .id = 0 } });
+    try transcript.addUser(.{ .text = try gpa.dupe(u8, "unsaved") }, false);
+    for (1..600) |id| try transcript.addUser(.{ .text = try gpa.dupe(u8, "x"), .id = @intCast(id) }, false);
+
+    while (try transcript.coldest(arena_state.allocator(), &.{})) |segment| {
+        _ = try transcript.unload(segment, 1);
+    }
+    try testing.expect(transcript.hasCall("running"));
+    try testing.expectEqualStrings("unsaved", transcript.items.items[1].user.text);
+    try testing.expectEqual(1, transcript.items.items[2].gap.from);
+}
+
+test "one of the latest entries stays loaded when an earlier entry follows it" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    for ([_]?u32{ 700, 0, null }) |id| {
+        try transcript.addUser(.{ .text = try gpa.dupe(u8, "x"), .id = id }, false);
+    }
+    try testing.expectEqual(null, try transcript.coldest(arena_state.allocator(), &.{}));
+}
+
+test "a streaming reply stays whole when an earlier page loads" {
+    const gpa = testing.allocator;
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    try transcript.addGapsBefore(10);
+    transcript.setRunning(true);
+    transcript.apply(.{ .reply_started = .{ .time = 5 } });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "one ") });
+
+    transcript.beginPage();
+    transcript.apply(.{ .reply_started = .{ .time = 1 } });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "earlier") });
+    transcript.apply(.{ .reply_finished = .{ .id = 4 } });
+    _ = try transcript.finishPage(.{ .from = 0, .to = 9, .last = 10 }, true);
+
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "two") });
+    transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "hm") });
+    const items = transcript.items.items;
+    try testing.expectEqual(3, items.len);
+    try testing.expectEqualStrings("earlier", items[0].assistant.text.items);
+    try testing.expectEqualStrings("one two", items[1].assistant.text.items);
+    try testing.expectEqual(5, items[2].thinking.time);
+}
+
+test "the images of dropped items are freed" {
+    const gpa = testing.allocator;
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    const addImage = struct {
+        fn add(to: *Transcript) !void {
+            const shown = try gpa.alloc(ui_content.Image, 1);
+            shown[0] = .{ .media_type = try gpa.dupe(u8, images.mime_png), .data = try gpa.dupe(u8, images.test_png) };
+            try to.addUser(.{ .text = try gpa.dupe(u8, "see"), .images = shown, .id = 5 }, true);
+        }
+    }.add;
+    try addImage(&transcript);
+    try testing.expectEqual(1, transcript.images.entries.count());
+
+    transcript.beginPage();
+    try addImage(&transcript);
+    _ = try transcript.finishPage(.{ .from = 0, .to = 5, .last = 5 }, false);
+    try testing.expectEqual(1, transcript.images.entries.count());
+
+    transcript.beginPage();
+    transcript.discardPage();
+    try testing.expectEqual(0, transcript.images.entries.count());
 }

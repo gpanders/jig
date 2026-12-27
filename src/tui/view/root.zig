@@ -294,15 +294,16 @@ pub const View = struct {
     rows_match: RowsMatch = .{},
     /// The transcript generation that the cached rows match.
     rows_generation: u64 = 0,
-    /// Journal records before the first loaded one.
-    earlier_records: u64 = 0,
+    /// The gaps to load, as of the last `prepare`.
+    gaps: []const GapSpot = &.{},
     prompt: Prompt,
     /// True while the view follows new output, i.e. while it sits at the bottom.
     follow: bool = true,
     /// True when new transcript output arrived while not following the bottom.
     unseen_below: bool = false,
-    /// True while a jump to the previous prompt waits at the top for earlier items.
-    seeking_prompt: bool = false,
+    /// The direction of a jump to a prompt that waits for a gap to load.
+    seeking_prompt: ?Direction = null,
+    seeking_place: ?Place = null,
     /// Bounds of the overlaid not-tailing pill from the last frame, if shown.
     pill: ?PillRect = null,
     /// A toast that shows as a pill over the transcript.
@@ -1488,6 +1489,7 @@ pub const View = struct {
             cache.width == text_width and
             cache.open_call_rows == self.look.open_call_rows;
         if (!cache_hit) {
+            self.gaps = &.{};
             _ = self.layout_arena.reset(.{ .retain_with_limit = frame_retain_bytes });
             const layout_alloc = self.layout_arena.allocator();
             const places = try transcript.places(layout_alloc);
@@ -1497,6 +1499,11 @@ pub const View = struct {
                 self.look.divider_ms,
                 self.builder.zone,
             );
+            var gaps: std.ArrayList(GapSpot) = .empty;
+            for (transcript.items.items, 0..) |item, index| if (item == .gap and !item.gap.failed) {
+                try gaps.append(layout_alloc, .{ .index = @intCast(index), .gap = item.gap });
+            };
+            self.gaps = gaps.items;
             cache.* = .{
                 .transcript = transcript,
                 .generation = transcript.generation,
@@ -1524,8 +1531,6 @@ pub const View = struct {
         view.row_cache = &self.row_cache;
         self.checkRows();
         if (!cache_hit or !std.meta.eql(self.rowsMatch(), self.rows_match)) try self.invalidateRows();
-        const pending = @as(u64, self.row_cache.averageRows()) * self.earlier_records;
-        view.pending_before = @intCast(@min(pending, std.math.maxInt(u32) / 2));
         if (self.follow) {
             view.scroll = .{ .top = count -| 1, .pending_lines = follow_rows };
         }
@@ -1698,7 +1703,7 @@ pub const View = struct {
         const dividers = self.builder.dividers;
         var above_tool: ?bool = null;
         for (self.item_layouts.items, transcript.items.items, 0..) |*layout, *item, index| {
-            if (isUserPrompt(item)) try self.prompt_marks.append(self.row_cache.gpa, .{
+            if (item.isUserPrompt()) try self.prompt_marks.append(self.row_cache.gpa, .{
                 .position = .{ .item = @intCast(index) },
                 .cell = .{ .char = .{ .grapheme = prompt_mark, .width = 1 }, .style = self.theme.user_mark },
             });
@@ -1720,32 +1725,186 @@ pub const View = struct {
         }
     }
 
-    /// Shifts transcript indices and scroll anchor when `count` earlier items are prepended to `transcript`.
-    pub fn prepended(self: *View, transcript: *const transcripts.Transcript, count: usize) void {
-        if (count == 0) return;
+    /// Moves the view's item indexes after `splice` in `transcript`. The rows
+    /// on screen keep their place.
+    pub fn spliced(
+        self: *View,
+        transcript: *const transcripts.Transcript,
+        splice: transcripts.Transcript.Splice,
+    ) void {
+        if (splice.removed == 0 and splice.inserted == 0) return;
+        const seeking = self.seeking_prompt;
+        const held = self.seeking_place != null and std.meta.eql(self.seeking_place, self.scrollPlace());
+        const anchor = self.anchorFor(splice);
         self.dropFrame();
         self.memo.clear();
-        const added = std.math.cast(u32, count) orelse std.math.maxInt(u32);
-        if (self.item_layouts.addManyAt(self.row_cache.gpa, 0, count)) |layouts| {
-            @memset(layouts, .{});
-        } else |_| self.item_layouts.clearRetainingCapacity();
-        if (self.follow) {
-            self.row_cache.inserted += added;
-        } else {
-            self.bars.scroll_view.insertedBefore(added);
+        self.spliceRows(splice);
+        self.gaps = &.{};
+        const shifted = transcripts.Transcript.shifted;
+        const scroll = &self.bars.scroll_view.scroll;
+        switch (anchor) {
+            .item => |item| {
+                scroll.top = @intCast(item.index);
+                scroll.vertical_offset = item.offset;
+                scroll.pending_lines -|= item.row;
+            },
+            .entry => |id| if (transcript.items.items.len > 0) {
+                const at = @min(transcript.indexOfEntry(id) orelse splice.index, transcript.items.items.len -| 1);
+                scroll.top = @intCast(at);
+                scroll.vertical_offset = switch (transcript.items.items[at]) {
+                    .gap => |gap| @intCast(@min(gap.rowOf(id), gap.rows - 1)),
+                    else => 0,
+                };
+            },
         }
+        self.bars.scroll_view.cursor = scroll.top;
         if (self.selection) |*selection| {
-            selection.anchor.item += count;
-            selection.head.item += count;
+            const from = shifted(selection.anchor.item, splice);
+            const to = shifted(selection.head.item, splice);
+            if (from != null and to != null) {
+                selection.anchor.item = from orelse unreachable;
+                selection.head.item = to orelse unreachable;
+            } else self.selection = null;
         }
-        if (self.pressed) |*spot| spot.item += count;
-        if (self.focus) |*focused| focused.index += count;
-        if (self.seeking_prompt) {
-            self.seeking_prompt = false;
-            const scroll = &self.bars.scroll_view.scroll;
-            const held = scroll.top == added and scroll.vertical_offset == 0 and scroll.pending_lines == 0;
-            if (held and !self.follow) self.prevPrompt(transcript);
+        if (self.pressed) |*spot| {
+            if (shifted(spot.item, splice)) |item| spot.item = item else self.pressed = null;
         }
+        if (self.focus) |*focused| {
+            if (shifted(focused.index, splice)) |index| focused.index = index else self.focus = null;
+        }
+        self.seeking_prompt = null;
+        self.seeking_place = null;
+        if (held and !self.follow) if (seeking) |direction| switch (direction) {
+            .prev => self.prevPrompt(transcript),
+            .next => self.nextPromptFrom(transcript, scroll.top),
+        };
+    }
+
+    const Anchor = union(enum) {
+        /// The item at `index`, `row` rows below the top of the view.
+        item: struct { index: usize, offset: i17, row: i17 },
+        /// The entry at the top of the view, when only gaps are in view.
+        entry: u32,
+    };
+
+    /// Finds an item in view that `splice` keeps, by its index after `splice`.
+    fn anchorFor(self: *const View, splice: transcripts.Transcript.Splice) Anchor {
+        const scroll = &self.bars.scroll_view.scroll;
+        const shifted = transcripts.Transcript.shifted;
+        if (shifted(scroll.top, splice)) |index| {
+            return .{ .item = .{ .index = index, .offset = scroll.vertical_offset, .row = 0 } };
+        }
+        const cache = &self.row_cache;
+        if (scroll.vertical_offset == 0 and scroll.pending_lines == 0) for (self.gaps) |gap| {
+            if (gap.index == scroll.top) return .{ .entry = gap.gap.from };
+        };
+        const top_row = @as(i64, cache.rowsBefore(scroll.top)) + scroll.vertical_offset;
+        const after = splice.index + splice.removed;
+        const row = @as(i64, cache.rowsBefore(@intCast(after))) - top_row;
+        if (row < @max(self.viewport, 1) or self.gaps.len == 0) {
+            return .{ .item = .{
+                .index = splice.index + splice.inserted,
+                .offset = 0,
+                .row = std.math.lossyCast(i17, row),
+            } };
+        }
+        for (self.gaps) |gap| if (gap.index == scroll.top) {
+            return .{ .entry = gap.gap.entryAt(@intCast(@max(scroll.vertical_offset, 0))) };
+        };
+        return .{ .entry = self.gaps[0].gap.from };
+    }
+
+    /// Clears the cached rows of the items that `splice` removed, and makes
+    /// room for the items that it inserted.
+    fn spliceRows(self: *View, splice: transcripts.Transcript.Splice) void {
+        const gpa = self.row_cache.gpa;
+        const end = splice.index + splice.removed;
+        const rows = &self.row_cache.rows;
+        if (end <= rows.items.len) {
+            for (splice.index..end) |index| self.row_cache.invalidate(@intCast(index));
+            if (rows.addManyAt(gpa, end, splice.inserted)) |added| {
+                @memset(added, std.math.maxInt(u32));
+                rows.replaceRangeAssumeCapacity(splice.index, splice.removed, &.{});
+                self.row_cache.dirty = true;
+            } else |_| self.row_cache.invalidateAll();
+        } else self.row_cache.invalidateAll();
+        const layouts = &self.item_layouts;
+        if (end <= layouts.items.len) {
+            if (layouts.addManyAt(gpa, end, splice.inserted)) |added| {
+                @memset(added, .{});
+                layouts.replaceRangeAssumeCapacity(splice.index, splice.removed, &.{});
+                return;
+            } else |_| {}
+        }
+        layouts.clearRetainingCapacity();
+    }
+
+    const Direction = enum { prev, next };
+
+    /// The items on screen and within two view heights of it.
+    pub fn nearItems(self: *const View) transcripts.Transcript.Span {
+        const rows = self.row_cache.rows.items;
+        const top: usize = self.bars.scroll_view.scroll.top;
+        const reach = 2 * @as(u64, @max(self.viewport, 1));
+        var first = @min(top, rows.len);
+        var above: u64 = 0;
+        while (first > 0 and above < reach) {
+            first -= 1;
+            above +|= rows[first];
+        }
+        var last = top;
+        var below: u64 = 0;
+        while (last + 1 < rows.len and below < 2 * reach) : (last += 1) below +|= rows[last];
+        return .{ .first = first, .last = last };
+    }
+
+    /// Adds the items that must stay loaded for this view to `spans`.
+    pub fn neededItems(
+        self: *const View,
+        arena: std.mem.Allocator,
+        spans: *std.ArrayList(transcripts.Transcript.Span),
+    ) std.mem.Allocator.Error!void {
+        try spans.append(arena, self.nearItems());
+        if (self.focus) |focused| try spans.append(arena, .{ .first = focused.index, .last = focused.index });
+        if (self.selection) |selection| try spans.append(arena, .{
+            .first = @min(selection.anchor.item, selection.head.item),
+            .last = @max(selection.anchor.item, selection.head.item),
+        });
+    }
+
+    /// The rows of the items of `segment`, as of the last draw.
+    pub fn rowsOf(self: *const View, segment: transcripts.Transcript.Segment) u16 {
+        const end = self.row_cache.rowsBefore(@intCast(segment.index + segment.len));
+        return std.math.lossyCast(u16, end -| self.row_cache.rowsBefore(@intCast(segment.index)));
+    }
+
+    /// A gap, with its item index as of the last `prepare`.
+    const GapSpot = struct { index: u32, gap: transcripts.Transcript.Gap };
+
+    /// The entries to load for the gap in view or nearest to it, at most one
+    /// view height away. Null when the view needs none.
+    pub fn wantedEntries(self: *const View) ?transcripts.Transcript.EntryRange {
+        if (self.gaps.len == 0 or self.viewport == 0) return null;
+        const scroll = &self.bars.scroll_view.scroll;
+        const cache = &self.row_cache;
+        const top = @as(i64, cache.rowsBefore(scroll.top)) + scroll.vertical_offset + scroll.pending_lines;
+        const height: i64 = self.viewport;
+        var nearest: ?transcripts.Transcript.EntryRange = null;
+        var distance: i64 = height;
+        for (self.gaps) |gap| {
+            const start: i64 = cache.rowsBefore(gap.index);
+            const end: i64 = cache.rowsBefore(gap.index + 1);
+            const away = @max(start - (top + height) + 1, top - end + 1, 0);
+            if (away > distance or (away == distance and nearest != null)) continue;
+            distance = away;
+            nearest = if (end <= top + height)
+                .{ .to = gap.gap.to }
+            else if (start >= top)
+                .{ .from = gap.gap.from, .to = gap.gap.to }
+            else
+                .{ .from = gap.gap.entryAt(@intCast(top - start)), .to = gap.gap.to };
+        }
+        return nearest;
     }
 
     pub fn clearFocus(self: *View) void {
@@ -2084,25 +2243,34 @@ pub const View = struct {
         var index = @min(top, items.len);
         while (index > 0) {
             index -= 1;
-            if (isUserPrompt(&items[index])) return self.showPrompt(index);
+            if (items[index].isUserPrompt()) return self.showPrompt(index);
+            if (items[index] == .gap and !items[index].gap.failed) return self.seekPrompt(.prev, index + 1);
         }
         self.scrollToItem(0);
-        self.seeking_prompt = self.earlier_records > 0;
+    }
+
+    /// Scrolls to the item at `index`, next to a gap, and continues in
+    /// `direction` once the gap's entries are loaded.
+    fn seekPrompt(self: *View, direction: Direction, index: usize) void {
+        self.scrollToItem(index);
+        self.seeking_prompt = direction;
+        self.seeking_place = self.scrollPlace();
     }
 
     /// Scrolls to the user prompt below the top of the view, or below the focused item.
     /// After the last prompt, jumps to the bottom.
     pub fn nextPrompt(self: *View, transcript: *const transcripts.Transcript) void {
         const top = if (self.focus) |focused| focused.index else self.bars.scroll_view.scroll.top;
-        const items = transcript.items.items;
-        for (items[@min(top + 1, items.len)..], top + 1..) |*item, index| {
-            if (isUserPrompt(item)) return self.showPrompt(index);
-        }
-        self.toBottom();
+        self.nextPromptFrom(transcript, top + 1);
     }
 
-    fn isUserPrompt(item: *const transcripts.Transcript.Item) bool {
-        return item.* == .user and item.user.from.len == 0;
+    fn nextPromptFrom(self: *View, transcript: *const transcripts.Transcript, first: usize) void {
+        const items = transcript.items.items;
+        for (items[@min(first, items.len)..], first..) |*item, index| {
+            if (item.isUserPrompt()) return self.showPrompt(index);
+            if (item.* == .gap and !item.gap.failed) return self.seekPrompt(.next, index);
+        }
+        self.toBottom();
     }
 
     fn showPrompt(self: *View, index: usize) void {
@@ -2114,7 +2282,7 @@ pub const View = struct {
         const scroll = &self.bars.scroll_view.scroll;
         self.follow = false;
         self.held = null;
-        self.seeking_prompt = false;
+        self.seeking_prompt = null;
         scroll.top = @intCast(index);
         scroll.vertical_offset = 0;
         scroll.pending_lines = 0;
@@ -2131,7 +2299,7 @@ pub const View = struct {
         self.pressed = null;
         self.dismissed = false;
         self.focus = null;
-        self.seeking_prompt = false;
+        self.seeking_prompt = null;
         self.drawn_place = self.scrollPlace();
         self.bars.scroll_view.scroll.pending_lines = 0;
         self.follow = true;
@@ -2472,7 +2640,7 @@ test "screen hitTest skips stale frame after memo clear, prepend, or transcript 
     try testing.expectEqual(@as(usize, 0), hits.items.len);
 
     try draw_state.redraw();
-    draw_state.view.prepended(&draw_state.transcript, 1);
+    draw_state.view.spliced(&draw_state.transcript, .{ .index = 0, .removed = 0, .inserted = 1 });
     hits.clearRetainingCapacity();
     try draw_state.screen.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
     try testing.expectEqual(@as(usize, 0), hits.items.len);

@@ -173,7 +173,7 @@ fn timeOf(item: *const transcripts.Transcript.Item) ?i64 {
         .tool => |tool| tool.ended_ms orelse tool.started_ms orelse 0,
         .display => |disp| disp.time,
         .aside => |aside| aside.time,
-        .notice, .compaction => 0,
+        .notice, .compaction, .gap => 0,
     };
     return if (time > 0) time else null;
 }
@@ -214,6 +214,7 @@ fn keyOf(
             std.hash.autoHash(&hasher, done.elapsed_ms orelse 0);
             key.revision = @truncate(hasher.final());
         },
+        .gap => {},
         .aside => |aside| {
             key.texts = .{ aside.label, aside.text, "" };
             key.open = aside.open;
@@ -763,6 +764,7 @@ const Item = struct {
         // A scroll view leaves the width open for scrolling sideways, and sets it as the least width.
         const width = ctx.max.width orelse ctx.min.width;
         if (width == 0 or self.hidden()) return vxfw.Surface.empty(self.widget());
+        if (self.item().* == .gap) return self.drawGap(ctx, width, self.item().gap);
         if (self.item().* == .tool and self.item().tool.open) self.transcript.highlight(self.index);
         const stamp = self.stampTime(width);
         const text_width = if (stamp != null) width - stamp_width else width;
@@ -787,6 +789,7 @@ const Item = struct {
     pub fn measure(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Size {
         const width = ctx.max.width orelse ctx.min.width;
         if (width == 0 or self.hidden()) return .{};
+        if (self.item().* == .gap) return .{ .width = width, .height = self.item().gap.rows };
         const paused = if (self.conversions) |conversions| conversions.paused else false;
         if (self.conversions) |conversions| conversions.paused = true;
         defer if (self.conversions) |conversions| {
@@ -813,6 +816,36 @@ const Item = struct {
         return .{
             .width = if (stamp != null) width else text_width,
             .height = inner.height + @intFromBool(self.separator) + @as(u16, if (divided) 2 else 0),
+        };
+    }
+
+    /// The rows between two labels in a gap, so that a label is always near.
+    const gap_label_rows = 8;
+
+    /// Draws a gap without cells, since it can be many times as tall as the view.
+    fn drawGap(
+        self: *const Item,
+        ctx: vxfw.DrawContext,
+        width: u16,
+        gap: transcripts.Transcript.Gap,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const text = if (gap.failed) "This part of the transcript did not load" else "Loading...";
+        const label = try textWidget(ctx.arena, text, self.theme.thinking, false);
+        const surface = try label.draw(ctx.withConstraints(
+            .{ .width = 0, .height = 0 },
+            .{ .width = width -| gutters.width, .height = 1 },
+        ));
+        const count = (gap.rows + gap_label_rows - 1) / gap_label_rows;
+        const labels = try ctx.arena.alloc(vxfw.SubSurface, count);
+        for (labels, 0..) |*child, index| child.* = .{
+            .origin = .{ .row = @intCast(index * gap_label_rows), .col = gutters.width },
+            .surface = surface,
+        };
+        return .{
+            .size = .{ .width = width, .height = gap.rows },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = labels,
         };
     }
 
@@ -862,7 +895,7 @@ const Item = struct {
             .assistant => |reply| reply.time,
             .tool => |tool| tool.started_ms orelse tool.ended_ms orelse 0,
             .display => |disp| disp.time,
-            .thinking, .notice, .compaction, .aside => 0,
+            .thinking, .notice, .compaction, .aside, .gap => 0,
         };
         return if (time > 0) time else null;
     }
@@ -1125,6 +1158,7 @@ const Item = struct {
                     try textWidget(arena, "Thinking...", self.theme.thinking, true);
                 return try gutters.gutter(arena, null, body);
             },
+            .gap => return null,
             .compaction => |done| {
                 const rule = try arena.create(Rule);
                 rule.* = .{
