@@ -66,40 +66,25 @@ pub const Diagram = struct {
             ctx.cell_size.height > 0 and
             self.resources.cache != null;
 
-        var glass_child: ?vxfw.SubSurface = null;
+        var placed_glass = false;
         if (use_glass) {
             if (self.resources.cache) |cache| {
                 const colors: canvas.Colors = .fromTheme(self.theme, self.resources.palette);
                 if (try cache.resolve(self.source, &drawn, colors, ctx.cell_size)) |placed| {
-                    const img = try ctx.arena.create(vxfw.Image);
-                    img.* = .{
-                        .image = .{
-                            .id = placed.id,
-                            .width = placed.px_w,
-                            .height = placed.px_h,
-                        },
-                        .max_size = .{ .width = placed.cols, .height = placed.rows },
-                        .scale = 1,
-                        .z_index = -1,
-                    };
-                    const img_ctx = ctx.withConstraints(
-                        .{ .width = 0, .height = 0 },
-                        .{ .width = surf_w, .height = surf_h },
-                    );
-                    glass_child = .{
-                        .origin = .{ .row = 0, .col = 0 },
-                        .surface = try img.draw(img_ctx),
-                    };
+                    var entry = vaxis.Image.init(placed.id, placed.px_w, placed.px_h)
+                        .entry(0, 0, placed.cols, placed.rows);
+                    entry.z_index = -1;
+                    try surface.addImage(ctx.arena, entry);
+                    placed_glass = true;
                 }
             }
         }
 
-        const placed_glass = glass_child != null;
         if (!placed_glass) {
             try line_art.draw(ctx.arena, &surface, &drawn, self.theme);
         }
 
-        surface.children = try buildChildren(ctx, &drawn, self.theme, surf_w, surf_h, glass_child);
+        surface.children = try buildTextChildren(ctx, &drawn, self.theme, surf_w, surf_h);
         return surface;
     }
 };
@@ -145,13 +130,12 @@ fn toneStyle(theme: *const Theme, tone: mermaid.drawing.Tone) vaxis.Style {
     };
 }
 
-fn buildChildren(
+fn buildTextChildren(
     ctx: vxfw.DrawContext,
     drawn: *const Drawing,
     theme: *const Theme,
     surf_w: u16,
     surf_h: u16,
-    glass_child: ?vxfw.SubSurface,
 ) Allocator.Error![]vxfw.SubSurface {
     var specs: std.ArrayList(Text) = try .initCapacity(ctx.arena, drawn.texts.len);
     for (drawn.texts) |text| {
@@ -164,9 +148,7 @@ fn buildChildren(
     }
     std.mem.sort(Text, specs.items, {}, textBefore);
 
-    const offset: usize = if (glass_child != null) 1 else 0;
-    var children = try ctx.arena.alloc(vxfw.SubSurface, specs.items.len + offset);
-    if (glass_child) |img_child| children[0] = img_child;
+    var children = try ctx.arena.alloc(vxfw.SubSurface, specs.items.len);
     for (specs.items, 0..) |spec, i| {
         const text_box = try ctx.arena.create(LinesBox);
         text_box.* = .{
@@ -182,7 +164,7 @@ fn buildChildren(
             .{ .width = spec.rect.width, .height = spec.rect.height },
         );
         const child_surf = try region_widget.draw(child_ctx);
-        children[i + offset] = .{
+        children[i] = .{
             .origin = .{ .row = spec.rect.row, .col = spec.rect.col },
             .surface = child_surf,
         };
@@ -267,9 +249,10 @@ test "Diagram renders Kitty z_index=-1 Glass Layer and isolates per-node selecti
         .now = .{ .nanoseconds = 0 },
     });
 
-    try testing.expect(surf.children.len >= 1);
-    try testing.expectEqual(@as(usize, 1), surf.children[0].surface.images.items.len);
-    try testing.expectEqual(@as(i32, -1), surf.children[0].surface.images.items[0].z_index);
+    try testing.expectEqual(@as(usize, 1), surf.images.items.len);
+    try testing.expectEqual(@as(i32, -1), surf.images.items[0].z_index);
+    try testing.expectEqual(surf.size.width, surf.images.items[0].cols);
+    try testing.expectEqual(surf.size.height, surf.images.items[0].rows);
 
     const frame: selections.Frame = try .init(arena.allocator(), &.{.{ .surface = surf }});
     try testing.expectEqual(@as(usize, 2), frame.regions.len);
@@ -312,6 +295,35 @@ test "Diagram falls back to Unicode box drawing when image_placeholders is activ
         try testing.expectEqual(@as(usize, 0), child.surface.images.items.len);
     }
     try testing.expectEqualStrings("╭", surf.readCell(1, 0).char.grapheme);
+}
+
+test "Diagram underlay spans full diagram cells when canvas downscales pixels" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    var cache: canvas.Cache = .init(testing.allocator);
+    defer cache.deinit();
+
+    const src =
+        \\flowchart LR
+        \\  A[Alpha] --> B[Beta]
+    ;
+    const cell_size: vxfw.Size = .{ .width = 200, .height = 400 };
+    const widget = (try parseWidget(arena.allocator(), src, &themes.default, .{ .cache = &cache })).?;
+    const surf = try widget.draw(.{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 80, .height = 20 },
+        .cell_size = cell_size,
+        .now = .{ .nanoseconds = 0 },
+    });
+
+    try testing.expectEqual(@as(usize, 1), surf.images.items.len);
+    const entry = surf.images.items[0];
+    try testing.expectEqual(@as(i32, -1), entry.z_index);
+    try testing.expect(entry.source.width < @as(u32, surf.size.width) * cell_size.width);
+    try testing.expectEqual(surf.size.width, entry.cols);
+    try testing.expectEqual(surf.size.height, entry.rows);
 }
 
 test "each type of diagram has its texts as selection regions" {
