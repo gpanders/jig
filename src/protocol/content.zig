@@ -287,6 +287,40 @@ pub fn mimeMatches(pattern: []const u8, mime: []const u8) bool {
     return std.mem.eql(u8, pattern, mime);
 }
 
+/// Content of a part that `content_read` returns.
+pub const Deferred = struct {
+    /// Opaque ID for `content_read`.
+    id: []const u8,
+    /// MIME type of the source.
+    mime: []const u8,
+    /// Size of the source in bytes.
+    bytes: u64,
+};
+
+/// Content in one MIME type.
+pub const ContentResult = struct {
+    /// MIME type of `value`.
+    mime: []const u8,
+    /// The content, encoded as in a part's `bundle`.
+    value: Bundle.Value,
+    /// Size of the decoded content in bytes.
+    bytes: u64,
+
+    pub fn jsonParseFromValue(
+        arena: std.mem.Allocator,
+        value: std.json.Value,
+        options: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!ContentResult {
+        const Wire = struct { mime: []const u8, value: std.json.Value, bytes: u64 };
+        const read = try std.json.innerParseFromValue(Wire, arena, value, options);
+        var object: std.json.ObjectMap = .empty;
+        try object.put(arena, read.mime, read.value);
+        const bundle: Bundle = try .jsonParseFromValue(arena, .{ .object = object }, options);
+        if (bundle.entries.len != 1) return error.UnexpectedToken;
+        return .{ .mime = read.mime, .value = bundle.entries[0].value, .bytes = read.bytes };
+    }
+};
+
 /// How an `accept` list matches a MIME type.
 pub const Acceptance = enum { none, wildcard, exact };
 
@@ -374,6 +408,7 @@ pub const Bundle = struct {
         }
     };
 
+    /// A value for one MIME type: a string, a `Block`, or any JSON value.
     pub const Value = union(enum) {
         /// Plain text, diff, markdown, base64 image data, or any string-valued MIME type.
         text: []const u8,
@@ -381,6 +416,22 @@ pub const Bundle = struct {
         segments: Block,
         /// Raw JSON value for any other structured MIME type.
         json: []const u8,
+
+        pub fn jsonStringify(self: Value, json: *std.json.Stringify) std.Io.Writer.Error!void {
+            switch (self) {
+                .text => |t| try json.write(t),
+                .segments => |b| try json.write(b),
+                .json => |raw| {
+                    if (raw.len == 0) {
+                        try json.write(null);
+                    } else {
+                        try json.beginWriteRaw();
+                        try json.writer.writeAll(raw);
+                        json.endWriteRaw();
+                    }
+                },
+            }
+        }
 
         pub fn dupe(self: Value, gpa: std.mem.Allocator) std.mem.Allocator.Error!Value {
             return deep.dupe(gpa, self);
@@ -395,19 +446,7 @@ pub const Bundle = struct {
         try json.beginObject();
         for (self.entries) |entry| {
             try json.objectField(entry.mime);
-            switch (entry.value) {
-                .text => |t| try json.write(t),
-                .segments => |b| try json.write(b),
-                .json => |raw| {
-                    if (raw.len == 0) {
-                        try json.write(null);
-                    } else {
-                        try json.beginWriteRaw();
-                        try json.writer.writeAll(raw);
-                        json.endWriteRaw();
-                    }
-                },
-            }
+            try json.write(entry.value);
         }
         try json.endObject();
     }
@@ -653,6 +692,9 @@ pub const Part = struct {
     actions: []const Action = &.{},
     /// Content by MIME type.
     bundle: Bundle = .{},
+    /// Set when `content_read` returns more content for the part. The bundle
+    /// holds the content to show until then.
+    deferred: ?Deferred = null,
     /// Nested child parts.
     parts: []const Part = &.{},
 
@@ -736,6 +778,10 @@ pub const Part = struct {
         }
         try json.objectField("bundle");
         try json.write(self.bundle);
+        if (self.deferred) |deferred| {
+            try json.objectField("deferred");
+            try json.write(deferred);
+        }
         if (self.parts.len > 0 and depth + 1 < max_depth) {
             try json.objectField("parts");
             try json.beginArray();
@@ -786,6 +832,8 @@ pub const Part = struct {
                 out.actions = try std.json.innerParse([]const Action, arena, source, options);
             } else if (std.mem.eql(u8, key, "bundle")) {
                 out.bundle = try std.json.innerParse(Bundle, arena, source, options);
+            } else if (std.mem.eql(u8, key, "deferred")) {
+                out.deferred = try std.json.innerParse(?Deferred, arena, source, options);
             } else if (std.mem.eql(u8, key, "parts")) {
                 if (try source.next() != .array_begin) return error.UnexpectedToken;
                 var children: std.ArrayList(Part) = .empty;
@@ -840,6 +888,8 @@ pub const Part = struct {
                 out.actions = try std.json.innerParseFromValue([]const Action, arena, val, options);
             } else if (std.mem.eql(u8, key, "bundle")) {
                 out.bundle = try std.json.innerParseFromValue(Bundle, arena, val, options);
+            } else if (std.mem.eql(u8, key, "deferred")) {
+                out.deferred = try std.json.innerParseFromValue(?Deferred, arena, val, options);
             } else if (std.mem.eql(u8, key, "parts")) {
                 if (val != .array) return error.UnexpectedToken;
                 const children = try arena.alloc(Part, val.array.items.len);
@@ -968,7 +1018,9 @@ fn negotiateBodyDepth(
         else
             &.{};
         errdefer deinitBody(gpa, children);
-        if (part.bundle.entries.len == 0 and part.heading() == null and part.actions.len == 0 and children.len == 0) {
+        if (part.bundle.entries.len == 0 and part.deferred == null and part.heading() == null and
+            part.actions.len == 0 and children.len == 0)
+        {
             deinitBody(gpa, children);
             continue;
         }
@@ -1881,6 +1933,23 @@ test "splitForModel stores a body part once when the model text holds it" {
     try testing.expectEqual(Audience.both, nested_split[0].parts[2].audience);
     const nested_proj = try projectForModel(arena, nested_split);
     try testing.expectEqualStrings(nested_text, nested_proj.text);
+}
+
+test "a part with deferred content keeps it through negotiation and JSON" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body: Body = &.{.{ .deferred = .{ .id = "c1", .mime = "text/csv", .bytes = 12 } }};
+    const kept = try negotiateBody(arena, body, &.{"text/*"});
+    try testing.expectEqualDeep(body, kept);
+    const json = try std.json.Stringify.valueAlloc(arena, kept[0], .{});
+    try testing.expectEqualStrings(
+        "{\"bundle\":{},\"deferred\":{\"id\":\"c1\",\"mime\":\"text/csv\",\"bytes\":12}}",
+        json,
+    );
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+    try testing.expectEqualDeep(body[0], try std.json.parseFromSliceLeaky(Part, arena, json, .{}));
+    try testing.expectEqualDeep(body[0], try std.json.parseFromValueLeaky(Part, arena, value, .{}));
 }
 
 test "acceptance prefers an exact type over a wildcard and never matches HTML with a wildcard" {

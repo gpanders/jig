@@ -1,24 +1,28 @@
-//! Conversions of fenced code blocks that UIs requested with the `convert`
-//! action. Only the loop accesses the queue. Conversions run on the pool and
-//! share the cache of `SurfaceConverter`.
+//! Content that clients requested with `content_read` or the `convert` action.
+//! Only the loop accesses the queue. Requests run on the pool and share the
+//! cache of `SurfaceConverter`.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Allocator = std.mem.Allocator;
 
+const deep = @import("../base/owned.zig");
 const actions = @import("../protocol/actions.zig");
 const content = @import("../protocol/content.zig");
 const registry = @import("../tools/registry.zig");
 const Registry = registry.Registry;
 const Core = @import("core.zig").Core;
+const DeferredContent = @import("DeferredContent.zig");
 const Loop = @import("Loop.zig");
 const SurfaceConverter = @import("SurfaceConverter.zig");
 
-const BlockConverter = @This();
+const ContentQueue = @This();
 
-/// How many conversions run at once.
-pub const max_running: u32 = 8;
+/// Requests that need no converter do not wait for conversions.
+pub const Lane = enum { read, convert };
+/// How many requests of each lane run at once.
+pub const limits: std.EnumArray(Lane, u32) = .init(.{ .read = 4, .convert = 8 });
 /// How many requests can wait for a response at once.
 pub const max_waiting: u32 = 128;
 /// Maximum size of a block's text.
@@ -26,7 +30,7 @@ pub const max_data_bytes: usize = 256 * 1024;
 /// Maximum size of the JSON options of a request.
 pub const max_options_bytes: usize = 16 * 1024;
 
-/// One conversion and the requests that wait for it. While it runs, the worker
+/// Equal requests that wait for one result. While it runs, the worker
 /// owns it and the loop changes only `waiters`.
 pub const Job = struct {
     arena: ArenaAllocator,
@@ -37,8 +41,19 @@ pub const Job = struct {
     generation: u32 = 0,
     running: bool = false,
     waiters: std.ArrayList(Loop.Reply) = .empty,
-    /// JSON `ConvertResult` once the worker ended, or null without a render.
-    result: ?[]const u8 = null,
+    lane: Lane = .convert,
+    task: Task,
+
+    pub const Task = union(enum) {
+        /// JSON `ConvertResult` once the worker ended, or null without a render.
+        block: ?[]const u8,
+        content: struct {
+            source: DeferredContent.Source.Body,
+            result: ?content.ContentResult = null,
+            /// Whether a converter produced `result`.
+            converted: bool = false,
+        },
+    };
 
     pub fn destroy(self: *Job, gpa: Allocator) void {
         self.waiters.deinit(gpa);
@@ -55,6 +70,24 @@ pub const Asked = struct {
     args: actions.ConvertArgs,
 };
 
+pub const Read = struct {
+    id: []const u8,
+    ui: []const u8,
+    /// MIME types that the client accepts.
+    accept: []const []const u8,
+    options: []const u8,
+};
+
+pub const ReadOutcome = union(enum) {
+    /// The reply arrives when the content is ready.
+    pending,
+    /// The caller owns it.
+    ready: ?content.ContentResult,
+    busy,
+    /// The options are too large, or no content has the ID.
+    invalid,
+};
+
 pub const Outcome = union(enum) {
     /// The reply arrives when the conversion ends.
     pending,
@@ -66,7 +99,7 @@ pub const Outcome = union(enum) {
 };
 
 jobs: std.ArrayList(*Job) = .empty,
-running: u32 = 0,
+running: std.EnumArray(Lane, u32) = .initFill(0),
 waiting: u32 = 0,
 /// Changes on each reload, so results from replaced converters are not cached.
 generation: u32 = 0,
@@ -75,7 +108,7 @@ listed: ?Listed = null,
 
 const Listed = struct { arena: ArenaAllocator, action: actions.Available };
 
-pub fn deinit(self: *BlockConverter, gpa: Allocator) void {
+pub fn deinit(self: *ContentQueue, gpa: Allocator) void {
     assert(self.waiting == 0);
     for (self.jobs.items) |job| if (!job.running) job.destroy(gpa);
     self.jobs.deinit(gpa);
@@ -84,12 +117,12 @@ pub fn deinit(self: *BlockConverter, gpa: Allocator) void {
 }
 
 /// The `convert` action, or null when no converter accepts a language.
-pub fn available(self: *const BlockConverter) ?actions.Available {
+pub fn available(self: *const ContentQueue) ?actions.Available {
     return if (self.listed) |listed| listed.action else null;
 }
 
 /// Uses the converters of `reg` for new requests.
-pub fn reload(self: *BlockConverter, gpa: Allocator, reg: *const Registry) Allocator.Error!void {
+pub fn reload(self: *ContentQueue, gpa: Allocator, reg: *const Registry) Allocator.Error!void {
     self.generation += 1;
     const next = try list(gpa, reg);
     if (self.listed) |*listed| listed.arena.deinit();
@@ -117,7 +150,7 @@ fn list(gpa: Allocator, reg: *const Registry) Allocator.Error!?Listed {
 }
 
 /// Answers from the cache, joins an equal conversion, or adds a new one.
-pub fn request(self: *BlockConverter, core: *Core, reply: Loop.Reply, asked: Asked) Allocator.Error!Outcome {
+pub fn request(self: *ContentQueue, core: *Core, reply: Loop.Reply, asked: Asked) Allocator.Error!Outcome {
     const gpa = core.gpa;
     const args = asked.args;
     if (args.data.len > max_data_bytes or args.options.text.len > max_options_bytes) return .invalid;
@@ -129,52 +162,132 @@ pub fn request(self: *BlockConverter, core: *Core, reply: Loop.Reply, asked: Ask
         return .{ .ready = hit.value };
     }
     if (self.waiting >= max_waiting) return .busy;
+    if (try self.join(gpa, reply, digest)) return .pending;
+    try self.add(gpa, reply, try create(gpa, asked, digest));
+    return .pending;
+}
+
+/// Answers from the cache, joins an equal request, or adds a new one.
+pub fn read(self: *ContentQueue, core: *Core, reply: Loop.Reply, asked: Read) Allocator.Error!ReadOutcome {
+    const gpa = core.gpa;
+    if (asked.options.len > max_options_bytes) return .invalid;
+    var arena_state: ArenaAllocator = .init(gpa);
+    errdefer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source = try core.deferred.find(arena, asked.id) orelse {
+        arena_state.deinit();
+        return .invalid;
+    };
+    const lane: Lane = switch (SurfaceConverter.plan(core.currentRegistry(), source.mime, asked.accept)) {
+        .source => .read,
+        .convert => .convert,
+        .none => {
+            arena_state.deinit();
+            return .{ .ready = null };
+        },
+    };
+    const digest = digestOfRead(asked, source);
+    if (lane == .convert) if (try core.surface_converters.lookup(gpa, cache_content, digest)) |hit| {
+        arena_state.deinit();
+        return .{ .ready = .{
+            .mime = hit.mime,
+            .value = .{ .text = hit.value },
+            .bytes = SurfaceConverter.sizeOf(hit.mime, hit.value),
+        } };
+    };
+    if (self.waiting >= max_waiting) {
+        arena_state.deinit();
+        return .busy;
+    }
+    if (try self.join(gpa, reply, digest)) {
+        arena_state.deinit();
+        return .pending;
+    }
+    const accept = try deep.dupe(arena, asked.accept);
+    const converting: registry.Converter.Request = .{
+        .source = .{ .mime = source.mime },
+        .data = "",
+        .options = if (asked.options.len > 0) try arena.dupe(u8, asked.options) else null,
+        .ui = if (asked.ui.len > 0) try arena.dupe(u8, asked.ui) else null,
+    };
+    const job = try gpa.create(Job);
+    job.* = .{
+        .arena = arena_state,
+        .request = converting,
+        .accept = accept,
+        .agent_id = source.agent,
+        .digest = digest,
+        .lane = lane,
+        .task = .{ .content = .{ .source = source.body } },
+    };
+    arena_state = .init(gpa);
+    try self.add(gpa, reply, job);
+    return .pending;
+}
+
+/// Adds `reply` to an equal request. Returns false when none waits or runs.
+fn join(self: *ContentQueue, gpa: Allocator, reply: Loop.Reply, digest: SurfaceConverter.Digest) Allocator.Error!bool {
     for (self.jobs.items) |job| {
         if (job.running and job.generation != self.generation) continue;
         if (!std.mem.eql(u8, &job.digest, &digest)) continue;
         try job.waiters.append(gpa, reply);
         self.waiting += 1;
-        return .pending;
+        return true;
     }
+    return false;
+}
 
-    const job = try create(gpa, asked, digest);
+/// Takes ownership of `job`.
+fn add(self: *ContentQueue, gpa: Allocator, reply: Loop.Reply, job: *Job) Allocator.Error!void {
     errdefer job.destroy(gpa);
     try job.waiters.append(gpa, reply);
     try self.jobs.append(gpa, job);
     self.waiting += 1;
-    return .pending;
 }
 
-/// Starts the oldest conversions that wait, up to `max_running`. Returns false
-/// when conversions wait and none could start.
-pub fn start(self: *BlockConverter, core: *Core) bool {
+/// Starts the oldest requests that wait, up to the limit of each lane. Returns
+/// false when requests wait and none could start.
+pub fn start(self: *ContentQueue, core: *Core) bool {
     for (self.jobs.items) |job| {
-        if (self.running >= max_running) break;
-        if (job.running) continue;
+        const running = self.running.getPtr(job.lane);
+        if (job.running or running.* >= limits.get(job.lane)) continue;
         job.running = true;
         job.generation = self.generation;
-        core.surface_converters.startBlock(core, job) catch {
+        core.surface_converters.start(core, job) catch {
             job.running = false;
-            return self.running > 0;
+            return self.anyRunning();
         };
-        self.running += 1;
+        running.* += 1;
     }
     return true;
 }
 
-/// Removes `job` after its worker ended and caches its result. The caller
-/// answers its waiters and destroys it.
-pub fn finish(self: *BlockConverter, core: *Core, job: *Job) void {
-    assert(job.running);
-    self.running -= 1;
-    self.remove(job);
-    const result = job.result orelse return;
-    if (job.generation == self.generation) core.surface_converters.store(cache_source, job.digest, result);
+fn anyRunning(self: *const ContentQueue) bool {
+    for (self.running.values) |count| if (count > 0) return true;
+    return false;
 }
 
-/// Removes the oldest conversion that does not run. The caller answers its
+/// Removes `job` after its worker ended and caches its result. The caller
+/// answers its waiters and destroys it.
+pub fn finish(self: *ContentQueue, core: *Core, job: *Job) void {
+    assert(job.running);
+    self.running.getPtr(job.lane).* -= 1;
+    self.remove(job);
+    if (job.generation != self.generation) return;
+    switch (job.task) {
+        .block => |json| if (json) |result| {
+            core.surface_converters.store(cache_source, job.digest, .{ .mime = "", .value = result });
+        },
+        .content => |done| if (done.result) |result| if (done.converted) {
+            const made: SurfaceConverter.Cached = .{ .mime = result.mime, .value = result.value.text };
+            core.surface_converters.store(cache_content, job.digest, made);
+        },
+    }
+}
+
+/// Removes the oldest request that does not run. The caller answers its
 /// waiters and destroys it.
-pub fn takeQueued(self: *BlockConverter) ?*Job {
+pub fn takeQueued(self: *ContentQueue) ?*Job {
     for (self.jobs.items) |job| {
         if (job.running) continue;
         self.remove(job);
@@ -184,22 +297,25 @@ pub fn takeQueued(self: *BlockConverter) ?*Job {
 }
 
 /// Removes one request of the connection `serial`, or any request when null.
-/// Drops a conversion that waits and has no other request.
-pub fn takeWaiter(self: *BlockConverter, gpa: Allocator, serial: ?u32) ?Loop.Reply {
+/// Drops a job that waits and has no other request.
+pub fn takeWaiter(self: *ContentQueue, gpa: Allocator, serial: ?u32) ?Waiter {
     for (self.jobs.items) |job| for (job.waiters.items, 0..) |waiter, index| {
         if (serial) |wanted| if (waiter.to.serial != wanted) continue;
         _ = job.waiters.orderedRemove(index);
         self.waiting -= 1;
+        const taken: Waiter = .{ .reply = waiter, .task = job.task };
         if (job.waiters.items.len == 0 and !job.running) {
             self.remove(job);
             job.destroy(gpa);
         }
-        return waiter;
+        return taken;
     };
     return null;
 }
 
-fn remove(self: *BlockConverter, job: *Job) void {
+pub const Waiter = struct { reply: Loop.Reply, task: std.meta.Tag(Job.Task) };
+
+fn remove(self: *ContentQueue, job: *Job) void {
     const index = std.mem.findScalar(*Job, self.jobs.items, job) orelse unreachable;
     _ = self.jobs.orderedRemove(index);
     self.waiting -= @intCast(job.waiters.items.len);
@@ -207,6 +323,8 @@ fn remove(self: *BlockConverter, job: *Job) void {
 
 /// Cache source of block results. Has no `/`, so no MIME type equals it.
 const cache_source = "block";
+/// Cache source of `content_read` results.
+const cache_content = "content";
 
 fn create(gpa: Allocator, asked: Asked, digest: SurfaceConverter.Digest) Allocator.Error!*Job {
     const job = try gpa.create(Job);
@@ -230,6 +348,7 @@ fn create(gpa: Allocator, asked: Asked, digest: SurfaceConverter.Digest) Allocat
         .accept = if (accept.len > 0) accept else &.{content.mime_plain},
         .agent_id = agent_id,
         .digest = digest,
+        .task = .{ .block = null },
     };
     return job;
 }
@@ -240,6 +359,22 @@ fn digestOf(asked: Asked) SurfaceConverter.Digest {
     addLength(&hasher, lang.len);
     while (lang.len > 0) : (lang = lang[1..]) hasher.update(&.{std.ascii.toLower(lang[0])});
     for ([_][]const u8{ asked.args.data, asked.args.options.text, asked.ui, asked.agent_id }) |field| {
+        addLength(&hasher, field.len);
+        hasher.update(field);
+    }
+    for (asked.accept) |mime| {
+        addLength(&hasher, mime.len);
+        hasher.update(mime);
+    }
+    var digest: SurfaceConverter.Digest = undefined;
+    hasher.final(&digest);
+    return digest;
+}
+
+fn digestOfRead(asked: Read, source: DeferredContent.Source) SurfaceConverter.Digest {
+    var hasher: std.crypto.hash.sha2.Sha256 = .init(.{});
+    hasher.update(cache_content);
+    for ([_][]const u8{ asked.id, source.mime, asked.options, asked.ui, source.agent }) |field| {
         addLength(&hasher, field.len);
         hasher.update(field);
     }

@@ -14,7 +14,7 @@ const Journal = @import("../session/Journal.zig");
 const registry = @import("../tools/registry.zig");
 const Registry = registry.Registry;
 const tools = @import("../tools/tools.zig");
-const BlockConverter = @import("BlockConverter.zig");
+const ContentQueue = @import("ContentQueue.zig");
 const Core = @import("core.zig").Core;
 const Session = @import("Session.zig");
 
@@ -521,45 +521,35 @@ pub fn lookup(
 }
 
 /// Caches `value` as the conversion of `digest`.
-pub fn store(self: *SurfaceConverter, source: []const u8, digest: Digest, value: []const u8) void {
+pub fn store(self: *SurfaceConverter, source: []const u8, digest: Digest, value: Cached) void {
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     if (guard.value.stopped) return;
-    guard.value.putCache(self.gpa, source, digest, "", value) catch |err| {
+    guard.value.putCache(self.gpa, source, digest, value.mime, value.value) catch |err| {
         log.warn("cannot cache a conversion: {t}", .{err});
     };
 }
 
-/// Starts the conversion of a code block. Posts `block_converted` to the loop
-/// when it ends.
-pub fn startBlock(self: *SurfaceConverter, core: *Core, job: *BlockConverter.Job) error{Unavailable}!void {
+/// Starts the work of a queued request. Posts `content_ready` to the loop when
+/// it ends.
+pub fn start(self: *SurfaceConverter, core: *Core, job: *ContentQueue.Job) error{Unavailable}!void {
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     if (guard.value.stopped) return error.Unavailable;
-    self.group.concurrent(self.io, runBlock, .{ self, core, job }) catch return error.Unavailable;
+    self.group.concurrent(self.io, runQueued, .{ self, core, job }) catch return error.Unavailable;
     guard.value.active += 1;
 }
 
-fn runBlock(self: *SurfaceConverter, core: *Core, job: *BlockConverter.Job) void {
-    {
+fn runQueued(self: *SurfaceConverter, core: *Core, job: *ContentQueue.Job) void {
+    if (!core.stopping.isSet()) {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        if (!core.stopping.isSet()) switch (self.choose(
-            arena,
-            core.currentRegistry(),
-            snapshotMetadata(arena, core, job.agent_id),
-            job.request,
-            job.accept,
-            &core.stopping,
-            core.notifier(),
-        )) {
-            .converted => |converted| {
-                const result: actions.ConvertResult = .{ .mime = converted.mime, .data = converted.value };
-                job.result = std.json.Stringify.valueAlloc(job.arena.allocator(), result, .{}) catch null;
-            },
-            .source, .none => {},
+        const failed = switch (job.task) {
+            .block => |*result| self.runBlock(arena, core, job, result),
+            .content => |*task| self.runContent(arena, core, job, task),
         };
+        failed catch |err| log.warn("cannot read or convert content: {t}", .{err});
     }
     {
         const guard = self.state.lock(self.io);
@@ -567,7 +557,89 @@ fn runBlock(self: *SurfaceConverter, core: *Core, job: *BlockConverter.Job) void
         assert(guard.value.active > 0);
         guard.value.active -= 1;
     }
-    core.blockConverted(job);
+    core.contentReady(job);
+}
+
+fn runBlock(
+    self: *SurfaceConverter,
+    arena: Allocator,
+    core: *Core,
+    job: *ContentQueue.Job,
+    result: *?[]const u8,
+) Allocator.Error!void {
+    switch (self.chooseFor(arena, core, job)) {
+        .converted => |converted| {
+            const made: actions.ConvertResult = .{ .mime = converted.mime, .data = converted.value };
+            result.* = try std.json.Stringify.valueAlloc(job.arena.allocator(), made, .{});
+        },
+        .source, .none => {},
+    }
+}
+
+fn runContent(
+    self: *SurfaceConverter,
+    arena: Allocator,
+    core: *Core,
+    job: *ContentQueue.Job,
+    task: *@FieldType(ContentQueue.Job.Task, "content"),
+) !void {
+    job.request.data = switch (task.source) {
+        .bytes, .json => |data| data,
+        .artifact => |name| artifact: {
+            const dir = core.session_dir orelse return error.FileNotFound;
+            job.request.path = try core.artifactPath(job.arena.allocator(), name);
+            break :artifact try Journal.readArtifact(arena, self.io, dir, core.id, name, content.max_image_bytes);
+        },
+    };
+    defer job.request.data = "";
+    const out = job.arena.allocator();
+    switch (self.chooseFor(arena, core, job)) {
+        .none => {},
+        .converted => |converted| {
+            task.converted = true;
+            task.result = .{
+                .mime = try out.dupe(u8, converted.mime),
+                .value = .{ .text = try out.dupe(u8, converted.value) },
+                .bytes = sizeOf(converted.mime, converted.value),
+            };
+        },
+        .source => {
+            const data = job.request.data;
+            const mime = job.request.source.mime;
+            const binary = Journal.isBinaryArtifactMime(mime);
+            task.result = .{
+                .mime = if (job.accept.len > 0) mime else content.mime_plain,
+                .value = if (task.source == .json and job.accept.len > 0)
+                    .{ .json = try out.dupe(u8, data) }
+                else
+                    .{ .text = if (binary) try encodeBase64(out, data) else try out.dupe(u8, data) },
+                .bytes = data.len,
+            };
+        },
+    }
+}
+
+fn chooseFor(self: *SurfaceConverter, arena: Allocator, core: *Core, job: *const ContentQueue.Job) Choice {
+    return self.choose(
+        arena,
+        core.currentRegistry(),
+        snapshotMetadata(arena, core, job.agent_id),
+        job.request,
+        job.accept,
+        &core.stopping,
+        core.notifier(),
+    );
+}
+
+fn encodeBase64(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+    const encoded = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
+    return std.base64.standard.Encoder.encode(encoded, bytes);
+}
+
+/// Size of the content that `value` encodes for the wire.
+pub fn sizeOf(mime: []const u8, value: []const u8) u64 {
+    if (!Journal.isBinaryArtifactMime(mime)) return value.len;
+    return std.base64.standard.Decoder.calcSizeForSlice(value) catch value.len;
 }
 
 /// The content that a UI receives for a source.
@@ -594,12 +666,7 @@ pub fn choose(
     notify: ?tools.Notify,
 ) Choice {
     const accepted: content.Acceptance = switch (request.source) {
-        .mime => |mime| if (std.mem.eql(u8, mime, content.mime_plain))
-            .exact
-        else if (accept.len == 0)
-            return if (isText(mime)) .source else .none
-        else
-            content.acceptance(accept, mime),
+        .mime => |mime| sourceAcceptance(mime, accept),
         .lang => .none,
     };
     if (accepted == .exact) return .source;
@@ -620,6 +687,50 @@ pub fn choose(
     if (accepted == .wildcard) return .source;
     if (search.reach(.wildcard) catch return .none) |converted| return .{ .converted = converted };
     return .none;
+}
+
+fn sourceAcceptance(mime: []const u8, accept: []const []const u8) content.Acceptance {
+    if (std.mem.eql(u8, mime, content.mime_plain)) return .exact;
+    if (accept.len == 0) return if (isText(mime)) .exact else .none;
+    return content.acceptance(accept, mime);
+}
+
+/// What `choose` returns for a source with the type `mime`, if every converter
+/// succeeds.
+pub fn plan(reg: *const Registry, mime: []const u8, accept: []const []const u8) enum { source, convert, none } {
+    const accepted = sourceAcceptance(mime, accept);
+    if (accepted == .exact) return .source;
+    if (reaches(reg.converters, mime, accept, .exact)) return .convert;
+    if (accepted == .wildcard) return .source;
+    return if (reaches(reg.converters, mime, accept, .wildcard)) .convert else .none;
+}
+
+fn reaches(
+    converters: []const registry.Converter,
+    mime: []const u8,
+    accept: []const []const u8,
+    level: content.Acceptance,
+) bool {
+    for (converters) |*entry| {
+        if (entry.match(.{ .mime = mime }, &.{}) == null) continue;
+        if (content.acceptance(accept, entry.to) == level or leads(converters, entry.to, accept, level)) return true;
+    }
+    return false;
+}
+
+/// Whether a converter accepts `mime` and returns a type that `accept` matches
+/// at `level`.
+fn leads(
+    converters: []const registry.Converter,
+    mime: []const u8,
+    accept: []const []const u8,
+    level: content.Acceptance,
+) bool {
+    for (converters) |*next| {
+        if (content.acceptance(accept, next.to) != level) continue;
+        if (next.match(.{ .mime = mime }, &.{}) != null) return true;
+    }
+    return false;
 }
 
 fn isText(mime: []const u8) bool {
@@ -653,21 +764,14 @@ const Search = struct {
             if (self.encode(output, level)) |encoded| return encoded;
         }
         for (self.converters, 0..) |*entry, index| {
-            if (content.acceptance(self.accept, entry.to) == level or !self.leads(entry, level)) continue;
+            if (content.acceptance(self.accept, entry.to) == level) continue;
+            if (entry.match(self.request.source, &.{}) == null) continue;
+            if (!leads(self.converters, entry.to, self.accept, level)) continue;
             const between = try self.runFirst(index) orelse continue;
             if (self.encode(between, level)) |encoded| return encoded;
             if (try self.convertAgain(between, level)) |encoded| return encoded;
         }
         return null;
-    }
-
-    fn leads(self: *const Search, entry: *const registry.Converter, level: content.Acceptance) bool {
-        if (entry.match(self.request.source, &.{}) == null) return false;
-        for (self.converters) |*next| {
-            if (content.acceptance(self.accept, next.to) != level) continue;
-            if (next.match(.{ .mime = entry.to }, &.{}) != null) return true;
-        }
-        return false;
     }
 
     fn runFirst(self: *Search, index: usize) error{Interrupted}!?registry.Converter.Output {
@@ -830,8 +934,7 @@ fn encode(
     if (content.acceptance(accept, output.mime) == .none) return null;
     const bytes = self.outputBytes(arena, about, output) orelse return null;
     if (!Journal.isBinaryArtifactMime(output.mime)) return .{ .mime = output.mime, .value = bytes };
-    const encoded = arena.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len)) catch return null;
-    return .{ .mime = output.mime, .value = std.base64.standard.Encoder.encode(encoded, bytes) };
+    return .{ .mime = output.mime, .value = encodeBase64(arena, bytes) catch return null };
 }
 
 fn snapshotMetadata(arena: Allocator, core: *Core, agent_id: []const u8) tools.Context.Metadata {

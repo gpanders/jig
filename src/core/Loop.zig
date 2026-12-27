@@ -25,9 +25,9 @@ const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
 const SurfaceViewChange = @import("../tools/registry.zig").SurfaceViewChange;
 const tools = @import("../tools/tools.zig");
 const Agent = @import("Agent.zig");
-const BlockConverter = @import("BlockConverter.zig");
 const cache = @import("cache.zig");
 const connection = @import("connection.zig");
+const ContentQueue = @import("ContentQueue.zig");
 const Core = @import("core.zig").Core;
 const Outbox = @import("Outbox.zig");
 const replay_records = @import("replay.zig");
@@ -108,8 +108,8 @@ deliveries: u32 = 0,
 calls: Calls = .{},
 /// Cached extension actions, refreshed at startup and on `.actions_changed`.
 custom_actions: []const actions.Scoped = &.{},
-/// The code blocks that UIs asked to convert.
-blocks: BlockConverter = .{},
+/// The content that clients requested.
+requested: ContentQueue = .{},
 open_dialogs: Dialogs = .{},
 /// The UI actions that wait for a reply, in the order they were sent.
 open_actions: std.ArrayList(OpenAction) = .empty,
@@ -1773,8 +1773,8 @@ pub fn main(core: *Core, root: *Session) void {
         actions.freeScopedList(core.gpa, self.custom_actions);
     }
     defer actions.freeList(core.gpa, root_agent.published);
-    defer self.blocks.deinit(core.gpa);
-    self.reloadBlocks();
+    defer self.requested.deinit(core.gpa);
+    self.reloadContent();
     _ = self.refreshCustomActions();
     self.publish();
     self.syncAllIdleCompress();
@@ -2052,10 +2052,10 @@ pub fn main(core: *Core, root: *Session) void {
                 self.flushSurfaces();
                 self.syncIdleCompress(self.rootAgent());
             },
-            .block_converted => |job| {
-                self.blocks.finish(core, job);
-                self.answerBlock(job);
-                self.startBlocks();
+            .content_ready => |job| {
+                self.requested.finish(core, job);
+                self.answerContent(job);
+                self.startContent();
             },
             .resume_run => |resume_root| {
                 if (!self.tree.stopping) {
@@ -2157,9 +2157,10 @@ pub fn main(core: *Core, root: *Session) void {
         }
         if (self.restart_pending) self.tryPendingRestart();
     }
-    while (self.blocks.takeWaiter(core.gpa, null)) |reply| {
-        self.failMessage(reply, .action_failed, "jig is stopping");
-    }
+    while (self.requested.takeWaiter(core.gpa, null)) |waiter| switch (waiter.task) {
+        .block => self.failMessage(waiter.reply, .action_failed, "jig is stopping"),
+        .content => self.fail(waiter.reply, .busy),
+    };
     self.disarmCacheWarm();
     self.disarmIdleCompress();
     self.disarmWorkTimer();
@@ -2216,7 +2217,7 @@ fn drop(self: *Loop, serial: u32) void {
     const had_owner_or_ui = self.hasOwnerOrUi();
     if (self.core.owner.load(.acquire) == serial) self.core.owner.store(Core.no_owner, .release);
     self.clients.drop(self.core.gpa, serial);
-    while (self.blocks.takeWaiter(self.core.gpa, serial)) |_| {}
+    while (self.requested.takeWaiter(self.core.gpa, serial)) |_| {}
     self.clearClientSurfaceViews(serial);
     if (self.clients.uis.items.len == 0) self.disarmCacheWarm();
     var all = self.tree.iterate();
@@ -3144,7 +3145,7 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
             buffer[count] = actions.set_transcription_model;
             count += 1;
         }
-        if (self.blocks.available()) |convert| {
+        if (self.requested.available()) |convert| {
             buffer[count] = convert;
             count += 1;
         }
@@ -3179,7 +3180,7 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         buffer[count] = actions.set_transcription_model;
         count += 1;
     }
-    if (self.blocks.available()) |convert| {
+    if (self.requested.available()) |convert| {
         buffer[count] = convert;
         count += 1;
     }
@@ -3562,7 +3563,7 @@ fn parseOptionalServerArg(gpa: Allocator, args_json: []const u8) error{ Invalid,
 
 fn convertBlock(self: *Loop, agent: *const Node, args_json: []const u8, reply: Reply) ActionRun {
     const core = self.core;
-    if (self.blocks.available() == null) return .unknown;
+    if (self.requested.available() == null) return .unknown;
     if (self.tree.stopping) return .busy;
     const parsed = std.json.parseFromSlice(actions.ConvertArgs, core.gpa, args_json, .{
         .ignore_unknown_fields = true,
@@ -3571,14 +3572,14 @@ fn convertBlock(self: *Loop, agent: *const Node, args_json: []const u8, reply: R
         else => .invalid,
     };
     defer parsed.deinit();
-    const outcome = self.blocks.request(core, reply, .{
+    const outcome = self.requested.request(core, reply, .{
         .agent_id = agent.id,
         .ui = self.clients.uiName(reply.to.serial) orelse "",
         .accept = self.clients.acceptOf(reply.to.serial),
         .args = parsed.value,
     }) catch return .busy;
     switch (outcome) {
-        .pending => self.startBlocks(),
+        .pending => self.startContent(),
         .ready => |json| self.answer(reply, .{ .action_run = .{ .text = json } }),
         .busy => return .busy,
         .invalid => return .invalid,
@@ -3586,29 +3587,48 @@ fn convertBlock(self: *Loop, agent: *const Node, args_json: []const u8, reply: R
     return .pending;
 }
 
-/// Starts the conversions that wait, or refuses them when none can start.
-fn startBlocks(self: *Loop) void {
-    if (self.blocks.start(self.core)) return;
-    while (self.blocks.takeQueued()) |job| {
+fn readContent(self: *Loop, reply: Reply, id: []const u8, options: []const u8) void {
+    if (self.tree.stopping) return self.fail(reply, .busy);
+    const outcome = self.requested.read(self.core, reply, .{
+        .id = id,
+        .ui = self.clients.uiName(reply.to.serial) orelse "",
+        .accept = self.clients.acceptOf(reply.to.serial),
+        .options = options,
+    }) catch return self.fail(reply, .busy);
+    switch (outcome) {
+        .pending => self.startContent(),
+        .ready => |result| self.answer(reply, .{ .content_read = result }),
+        .busy => self.fail(reply, .busy),
+        .invalid => self.fail(reply, .invalid),
+    }
+}
+
+/// Starts the requests that wait, or refuses them when none can start.
+fn startContent(self: *Loop) void {
+    if (self.requested.start(self.core)) return;
+    while (self.requested.takeQueued()) |job| {
         for (job.waiters.items) |reply| self.fail(reply, .busy);
         job.destroy(self.core.gpa);
     }
 }
 
-fn answerBlock(self: *Loop, job: *BlockConverter.Job) void {
+fn answerContent(self: *Loop, job: *ContentQueue.Job) void {
     const gpa = self.core.gpa;
     defer job.destroy(gpa);
-    for (job.waiters.items) |reply| {
-        const json = gpa.dupe(u8, job.result orelse "") catch {
-            self.fail(reply, .busy);
-            continue;
-        };
-        self.answer(reply, .{ .action_run = .{ .text = json } });
-    }
+    for (job.waiters.items) |reply| switch (job.task) {
+        .block => |json| if (gpa.dupe(u8, json orelse "")) |copy|
+            self.answer(reply, .{ .action_run = .{ .text = copy } })
+        else |_|
+            self.fail(reply, .busy),
+        .content => |done| if (deep.dupe(gpa, done.result)) |copy|
+            self.answer(reply, .{ .content_read = copy })
+        else |_|
+            self.fail(reply, .busy),
+    };
 }
 
-fn reloadBlocks(self: *Loop) void {
-    self.blocks.reload(self.core.gpa, self.core.currentRegistry()) catch self.lose(self.rootAgent(), .actions);
+fn reloadContent(self: *Loop) void {
+    self.requested.reload(self.core.gpa, self.core.currentRegistry()) catch self.lose(self.rootAgent(), .actions);
 }
 
 fn startMcpRefresh(self: *Loop, args_json: []const u8, reply: ?Reply) ActionRun {
@@ -4058,6 +4078,10 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 .unknown => self.fail(reply, .unknown_action),
             }
         },
+        .content_read => |req| {
+            defer deep.deinit(self.core.gpa, req);
+            self.readContent(reply, req.id, req.options.text);
+        },
         .action_options => |req| {
             defer self.core.gpa.free(req.agent);
             defer self.core.gpa.free(req.name);
@@ -4382,7 +4406,7 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
         if (changed.len > 0) self.send(.{ .vars = .{ .text = changed } }) else core.gpa.free(changed);
     } else |_| {}
 
-    self.reloadBlocks();
+    self.reloadContent();
     self.publish();
     self.refreshAttachedUis();
     self.answer(event.reply, .{ .restart = .reloaded });
@@ -5471,7 +5495,7 @@ fn detach(self: *Loop, reply: Reply) void {
     const gpa = self.core.gpa;
     if (self.clients.pendingIndex(reply.to.serial)) |index| self.clients.dropAttach(gpa, index);
     self.clients.removeUi(gpa, reply.to.serial);
-    while (self.blocks.takeWaiter(gpa, reply.to.serial)) |waiter| self.fail(waiter, .detached);
+    while (self.requested.takeWaiter(gpa, reply.to.serial)) |waiter| self.fail(waiter.reply, .detached);
     self.clearClientSurfaceViews(reply.to.serial);
     if (self.clients.uis.items.len == 0) self.disarmCacheWarm();
     self.syncAttachedUis();

@@ -118,6 +118,28 @@ Jig defines two vendor MIME types:
 
 See [Custom MIME types](ui.md#custom-mime-types) for full field schemas, limits, and UI behavior.
 
+## Deferred content
+
+A part can have a `deferred` field with an `id`, and the `mime` type and size in `bytes` of its source. Its `bundle` holds content to show in the meantime. Request the rest with `content_read` when the part becomes visible:
+
+```json
+{"id":10,"method":"content_read","params":{"id":"<deferred id>","options":{"theme_mode":"dark"}}}
+{"id":10,"result":{"mime":"image/svg+xml","value":"<svg>...</svg>","bytes":14}}
+```
+
+- `value` has the same encoding as an entry of `bundle`. Binary data is base64.
+- `options` is any JSON value up to 16 KiB for [converters](tools-and-hooks.md#converters-jigconverter). See [Convert code blocks](#convert-code-blocks) for the fields that the bundled UIs send.
+- The core uses the first of these that produces content:
+  1. The source, when `attach.accept` lists its type exactly or it is `text/plain`.
+  2. A conversion to a type that `accept` lists exactly.
+  3. The source, when a wildcard in `accept` matches its type.
+  4. A conversion to a type that a wildcard matches.
+- The result is `null` when none does, or when the source cannot be read. Keep the content of `bundle` in that case.
+- A client that is not attached, or that attached without `accept`, receives text sources as `text/plain` and `null` for images and HTML.
+- The error code is `invalid` when no content has the ID, `busy` when too many requests wait, and `detached` when the client detaches before the response.
+
+Equal requests share one conversion, and the core caches recent conversions until the configuration is reloaded. Request a conversion again after the theme or the configuration changes. For a client that sent `accept`, the result is a conversion when its `mime` differs from `deferred.mime`.
+
 ## Convert code blocks
 
 An extension can register [converters](tools-and-hooks.md#converters-jigconverter) for the languages of fenced code blocks, such as `dot`. While one is registered, `actions` lists the hidden core action `convert`. The options of its `lang` parameter are the languages. An attached UI that shows a block in one of them can request a converted form:

@@ -180,6 +180,7 @@ pub const Content = ui_content.Content;
 pub const Part = ui_content.Part;
 pub const Body = ui_content.Body;
 pub const Bundle = ui_content.Bundle;
+pub const ContentResult = ui_content.ContentResult;
 pub const Usage = meter.Usage;
 pub const Used = meter.Used;
 
@@ -608,6 +609,9 @@ pub const Response = struct {
         action_run: Json,
         /// Dynamic parameter choices and defaults for an action parameter.
         action_options: ActionOptions,
+        /// The content, or null when it cannot be read or no form of it has an
+        /// accepted type.
+        content_read: ?ContentResult,
         /// The core accepted the stop request. Track completion with `job_ended`.
         job_stop,
         /// The surface is absent.
@@ -649,7 +653,8 @@ pub const Response = struct {
             already_attached,
             /// To `attach`: the client has another protocol version than the core.
             incompatible,
-            /// To `attach`: the client detached before the attach was done.
+            /// To `attach`, `action_run`, and `content_read`: the client
+            /// detached before the core could respond.
             detached,
             /// To `action_run`, `action_options`, `dialog_reply`, `action_reply`, and
             /// `surface_view`: the sender is not attached.
@@ -687,7 +692,8 @@ pub const Response = struct {
             /// The params do not fit the method. To `agent_update`: `cwd`
             /// is not a directory. To `surface_remove`: `id` is empty. To
             /// `surface_view`: `surface` is empty, too many views, or a view has
-            /// invalid dimensions.
+            /// invalid dimensions. To `content_read`: no content has this ID, or
+            /// `options` is too large.
             invalid,
             /// The client could not read the result. The core never sends it.
             unreadable,
@@ -1466,6 +1472,15 @@ pub const Request = struct {
             param: []const u8,
             /// JSON arguments collected for earlier parameters.
             args: Json = .{},
+        },
+        /// Requests the content of a part with `deferred`, in a type that the
+        /// sender's `attach.accept` matches. The core converts the source with
+        /// the converters of extensions if needed. Does not require `attach`.
+        content_read: struct {
+            /// The part's `deferred.id`.
+            id: []const u8,
+            /// JSON options for converters, up to 16 KiB.
+            options: Json = .{},
         },
         /// Stops the running background job with this `<session>/<n>` id.
         job_stop: []const u8,

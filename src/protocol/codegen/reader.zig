@@ -133,7 +133,7 @@ pub fn fromTypes(comptime named: []const NamedType, arena: Allocator) ![]const N
 }
 
 fn custom(comptime T: type) bool {
-    if (T == content.Bundle or T == content.Audience) return true;
+    if (T == content.Bundle or T == content.Bundle.Value or T == content.Audience) return true;
     if (std.mem.findScalar(type, &omit_defaults, T) != null) return false;
     if (mapValue(T) != null) return false;
     if (std.meta.hasFn(T, "jsonStringify")) @compileError("missing encoding for " ++ @typeName(T));
@@ -252,7 +252,7 @@ fn Reader(comptime names: []const NamedType, comptime received: []const type) ty
         }
 
         fn shape(self: *const Self, comptime T: type, key: Text) Allocator.Error!Node {
-            if (T == protocol.Json) return .{ .kind = .json };
+            if (T == protocol.Json or T == content.Bundle.Value) return .{ .kind = .json };
             if (T == content.Bundle) return .{ .kind = .map, .fields = &.{.{ .kind = .json }} };
             if (T == content.Audience) return .{ .kind = .array, .fields = &.{.{ .kind = .enumeration, .fields = &.{
                 .{ .kind = .literal, .name = "model" }, .{ .kind = .literal, .name = "ui" },

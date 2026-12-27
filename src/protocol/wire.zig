@@ -308,6 +308,7 @@ fn testMethodOf(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Me
         17 => .status,
         20, 21 => .action_run,
         22 => .action_options,
+        23, 24 => .content_read,
         std.math.maxInt(protocol.RequestId) => .interrupt,
         else => null,
     };
@@ -406,6 +407,12 @@ test "every message is one line and reads back as the same message" {
             .value = "init",
             .placeholder = "Pick one",
         } } } } },
+        .{ .response = .{ .id = 23, .outcome = .{ .result = .{ .content_read = .{
+            .mime = "image/svg+xml",
+            .value = .{ .text = tricky },
+            .bytes = 7,
+        } } } } },
+        .{ .response = .{ .id = 24, .outcome = .{ .result = .{ .content_read = null } } } },
         .{ .response = .{ .id = 3, .outcome = .{ .err = .{ .code = .already_attached } } } },
         .{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy, .message = tricky } } } },
         .{ .replay_started = .{} },
@@ -759,6 +766,7 @@ test "every request is one line and reads back as the same request" {
                 .args = .{ .text = "{\"region\":\"us\"}" },
             } },
         },
+        .{ .id = 27, .method = .{ .content_read = .{ .id = tricky, .options = .{ .text = "{\"dark\":true}" } } } },
         .{ .id = 8, .method = .{ .dialog_reply = .{ .id = 4, .answer = .{ .chosen = &.{&.{.{ .index = 0 }}} } } } },
         .{ .id = 10, .method = .{ .dialog_reply = .{ .id = 5, .answer = .{ .chosen = &.{
             &.{ .{ .index = 0 }, .{ .index = 1 } },
@@ -1100,6 +1108,7 @@ test "any line reads as a delivery or fails with Invalid" {
             const result = switch (method) {
                 .attach => "{\"snapshot\":{\"session\":{\"model\":\"m\",\"cwd\":\"/\"}}}",
                 .action_run => "{\"count\":42}",
+                .content_read => "{\"mime\":\"text/plain\",\"value\":\"a\",\"bytes\":1}",
                 .action_options => "{\"options\":[{\"label\":\"A\"}]}",
                 .sandbox_run => "{\"deny\":\"no\"}",
                 .restart => "{\"pending\":\"busy\"}",

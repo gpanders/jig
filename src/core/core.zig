@@ -46,9 +46,10 @@ const SurfaceViewChange = @import("../tools/registry.zig").SurfaceViewChange;
 const Ui = @import("../tools/registry.zig").Ui;
 const tools = @import("../tools/tools.zig");
 const Jobs = tools.Jobs;
-const BlockConverter = @import("BlockConverter.zig");
 const compaction = @import("compaction.zig");
 const connection = @import("connection.zig");
+const ContentQueue = @import("ContentQueue.zig");
+const DeferredContent = @import("DeferredContent.zig");
 const Loop = @import("Loop.zig");
 const Place = @import("Place.zig");
 const Run = @import("Run.zig");
@@ -97,6 +98,8 @@ pub const Core = struct {
     surfaces: Surfaces,
     /// Content-hash cached asynchronous MIME converter for surface parts.
     surface_converters: SurfaceConverter,
+    /// Sources of the content that `content_read` returns.
+    deferred: DeferredContent,
     /// The root's jobs that the loop resumes when it starts.
     restart_jobs: []const Journal.Restart.Job = &.{},
     restart_id: ?u64 = null,
@@ -377,7 +380,7 @@ pub const Core = struct {
         /// Session surfaces changed and should be journaled and broadcast.
         surfaces_changed,
         /// The conversion of a code block ended.
-        block_converted: *BlockConverter.Job,
+        content_ready: *ContentQueue.Job,
         /// The last history query of a session whose unload waited for it
         /// ended.
         history_released,
@@ -1255,12 +1258,14 @@ pub const Core = struct {
             .owned_vars = .init(gpa, io),
             .surfaces = .init(gpa, io),
             .surface_converters = .init(gpa, io),
+            .deferred = .init(gpa, io),
             .caller = options.caller,
             .runtime_gate = runtime_gate,
         };
         errdefer self.owned_vars.deinit();
         errdefer self.surfaces.deinit();
         errdefer self.surface_converters.deinit();
+        errdefer self.deferred.deinit();
         if (self.vars.load(io) == null) _ = self.vars.swap(io, &self.owned_vars);
         if (options.initial_vars.len > 0) try self.vars.load(io).?.seedFromJson(options.initial_vars);
         const initial_surfaces = try hydrateInitialSurfaces(
@@ -2939,7 +2944,7 @@ pub const Core = struct {
             },
             .dialog_closed, .catalog, .models => {},
             .action_ended => |ended| ended.outcome.deinit(self.gpa),
-            .block_converted => |job| job.destroy(self.gpa),
+            .content_ready => |job| job.destroy(self.gpa),
             .transcribe_prompt_done => |done| done.deinit(self.gpa),
             .delivered,
             .stale,
@@ -3049,6 +3054,7 @@ pub const Core = struct {
         self.owned_vars.deinit();
         owned_mem.deinit(self.gpa, self.attached_uis);
         self.surface_converters.deinit();
+        self.deferred.deinit();
         self.surfaces.deinit();
         owned_mem.deinit(self.gpa, self.restart_jobs);
         self.root.deinit();
@@ -3339,8 +3345,8 @@ pub const Core = struct {
     }
 
     /// Returns `job` to the loop, or destroys it after the loop ended.
-    pub fn blockConverted(self: *Core, job: *BlockConverter.Job) void {
-        _ = self.postEvent(.{ .block_converted = job });
+    pub fn contentReady(self: *Core, job: *ContentQueue.Job) void {
+        _ = self.postEvent(.{ .content_ready = job });
     }
 
     /// Wakes the loop to process pending surface changes or reload reclamation.
@@ -3554,6 +3560,16 @@ pub const Core = struct {
             try out_parts.append(arena, stripped);
         }
         return out_parts.items;
+    }
+
+    /// The absolute path of the session artifact `name`, or null when no
+    /// uncompressed copy is on disk.
+    pub fn artifactPath(self: *Core, arena: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?[]const u8 {
+        const dir = self.session_dir orelse return null;
+        const relative = try arena.print("{s}/artifacts/{s}", .{ self.id, name });
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const len = dir.realPathFile(self.io, relative, &buffer) catch return null;
+        return try arena.dupe(u8, buffer[0..len]);
     }
 
     fn decodeArtifactPayload(
@@ -34966,7 +34982,7 @@ test "convert requests above the limit wait, and a disconnect removes those that
         try BlockConversions.attach(&harness, &second, "web", &.{"image/svg+xml"});
 
         blocks.release.reset();
-        const limit = BlockConverter.max_running;
+        const limit = ContentQueue.limits.get(.convert);
         var buffer: [64]u8 = undefined;
         for (0..limit + 2) |index| {
             const args = try std.mem.print(&buffer, "{{\"lang\":\"dot\",\"data\":\"{d}\"}}", .{index});
@@ -35029,4 +35045,279 @@ test "a running conversion continues after an interrupt and does not block a cha
     try web.waitFor(.response, 2);
     const svg = "{\"mime\":\"image/svg+xml\",\"data\":\"<a>\"}";
     try testing.expectEqualStrings(svg, BlockConversions.lastResult(&web));
+}
+
+const ContentReads = struct {
+    const web_accept: []const []const u8 = &.{ tools.content.mime_html, tools.content.mime_svg, "text/*", "image/*" };
+    const kitty_accept: []const []const u8 = &.{ tools.content.mime_markdown, "image/png", "text/*" };
+
+    fn register(blocks: *BlockConversions, builder: *Registry.Builder) !void {
+        try builder.converter(.{
+            .name = "graphviz-to-svg",
+            .ctx = blocks,
+            .from = .{ .mime = &.{"text/vnd.graphviz"} },
+            .to = tools.content.mime_svg,
+            .convert = BlockConversions.convert,
+        });
+        try builder.converter(.{
+            .name = "svg-to-png",
+            .ctx = blocks,
+            .from = .{ .mime = &.{tools.content.mime_svg} },
+            .to = "image/png",
+            .convert = BlockConversions.convert,
+        });
+    }
+
+    fn put(harness: *Harness, id: []const u8, mime: []const u8, text: []const u8) !void {
+        try harness.core.deferred.put(id, .{ .agent = "s", .mime = mime, .body = .{ .bytes = text } });
+    }
+
+    fn request(id: []const u8, options: []const u8) !Request.Method {
+        return .{ .content_read = .{
+            .id = try testing.allocator.dupe(u8, id),
+            .options = .{ .text = try testing.allocator.dupe(u8, options) },
+        } };
+    }
+
+    fn read(harness: *Harness, log: *EventLog, id: []const u8, options: []const u8) !?protocol.ContentResult {
+        try testing.expectEqual(.ok, try harness.roundTripOn(log, try request(id, options)));
+        return last(log);
+    }
+
+    fn last(log: *EventLog) ?protocol.ContentResult {
+        var index = log.events.items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (log.events.items[index]) {
+                .response => |response| return response.outcome.result.content_read,
+                else => {},
+            }
+        }
+        unreachable;
+    }
+
+    fn expect(got: ?protocol.ContentResult, mime: []const u8, text: []const u8, bytes: u64) !void {
+        const result = got orelse return error.TestExpectedEqual;
+        try testing.expectEqualStrings(mime, result.mime);
+        try testing.expectEqualStrings(text, result.value.text);
+        try testing.expectEqual(bytes, result.bytes);
+    }
+};
+
+test "content_read returns the source or a conversion that the client accepts" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var blocks: BlockConversions = .init(io);
+        defer blocks.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try ContentReads.register(&blocks, &builder);
+        const reg = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &reg;
+        var web: EventLog = .{ .io = io };
+        defer web.deinit();
+        var kitty: EventLog = .{ .io = io };
+        defer kitty.deinit();
+        var watcher: EventLog = .{ .io = io };
+        defer watcher.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+        try BlockConversions.attach(&harness, &web, "web", ContentReads.web_accept);
+        try BlockConversions.attach(&harness, &kitty, "tui", ContentReads.kitty_accept);
+        try ContentReads.put(&harness, "graph", "text/vnd.graphviz", "a");
+        try ContentReads.put(&harness, "note", tools.content.mime_markdown, "# b");
+        try ContentReads.put(&harness, "photo", "image/jpeg", "abcd");
+
+        const light = "{\"theme_mode\":\"light\"}";
+        const svg = try ContentReads.read(&harness, &web, "graph", light);
+        try ContentReads.expect(svg, tools.content.mime_svg, "<a>", 3);
+        try testing.expectEqualStrings(light, blocks.seen.items[0].options);
+        try testing.expectEqualStrings("web", blocks.seen.items[0].ui);
+        try testing.expectEqualStrings("text/vnd.graphviz", blocks.seen.items[0].source);
+
+        const png = try ContentReads.read(&harness, &kitty, "graph", light);
+        try ContentReads.expect(png, "image/png", "PDxhPj4=", 5);
+        try testing.expectEqual(3, blocks.count());
+        try testing.expectEqualStrings(light, blocks.seen.items[2].options);
+        try testing.expectEqualStrings("tui", blocks.seen.items[2].ui);
+
+        const note = try ContentReads.read(&harness, &web, "note", "");
+        try ContentReads.expect(note, tools.content.mime_markdown, "# b", 3);
+        const photo = try ContentReads.read(&harness, &web, "photo", "");
+        try ContentReads.expect(photo, "image/jpeg", "YWJjZA==", 4);
+        try testing.expectEqual(null, try ContentReads.read(&harness, &kitty, "photo", ""));
+
+        const plain = try ContentReads.read(&harness, &watcher, "graph", "");
+        try ContentReads.expect(plain, tools.content.mime_plain, "a", 1);
+        try testing.expectEqual(null, try ContentReads.read(&harness, &watcher, "photo", ""));
+        try testing.expectEqual(3, blocks.count());
+
+        const unknown = try ContentReads.request("missing", "");
+        try testing.expectEqual(.invalid, try harness.roundTripOn(&web, unknown));
+        const long = try testing.allocator.alloc(u8, ContentQueue.max_options_bytes + 1);
+        defer testing.allocator.free(long);
+        @memset(long, ' ');
+        try testing.expectEqual(.invalid, try harness.roundTripOn(&web, try ContentReads.request("graph", long)));
+    }
+}
+
+test "content_read returns a source at once while conversions run" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var blocks: BlockConversions = .init(io);
+        defer blocks.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try ContentReads.register(&blocks, &builder);
+        const reg = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &reg;
+        var web: EventLog = .{ .io = io };
+        defer web.deinit();
+        var other: EventLog = .{ .io = io };
+        defer other.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+        try BlockConversions.attach(&harness, &web, "web", ContentReads.web_accept);
+        try BlockConversions.attach(&harness, &other, "web", ContentReads.web_accept);
+        try ContentReads.put(&harness, "note", tools.content.mime_markdown, "# b");
+
+        blocks.release.reset();
+        const limit = ContentQueue.limits.get(.convert);
+        var name: [16]u8 = undefined;
+        for (0..limit + 1) |index| {
+            const id = try std.mem.print(&name, "graph-{d}", .{index});
+            try ContentReads.put(&harness, id, "text/vnd.graphviz", id);
+            try harness.sendFrom(web.deliveries(), try ContentReads.request(id, ""));
+        }
+        try harness.sendFrom(other.deliveries(), try ContentReads.request("graph-0", ""));
+        try blocks.waitForCount(limit);
+        const note = try ContentReads.read(&harness, &other, "note", "");
+        try ContentReads.expect(note, tools.content.mime_markdown, "# b", 3);
+        try testing.expectEqual(limit, blocks.count());
+
+        blocks.release.set(io);
+        try web.waitFor(.response, 1 + limit + 1);
+        try other.waitFor(.response, 3);
+        try testing.expectEqual(limit + 1, blocks.count());
+        const again = try ContentReads.read(&harness, &web, "graph-0", "");
+        try ContentReads.expect(again, tools.content.mime_svg, "<graph-0>", 9);
+        try testing.expectEqual(limit + 1, blocks.count());
+    }
+}
+
+test "content_read uses the converters of a reloaded configuration" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var blocks: BlockConversions = .init(io);
+        defer blocks.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try ContentReads.register(&blocks, &builder);
+        const reg = builder.registry();
+        var swap: BlockConversions.Swap = .{ .next = &reg };
+        var options = testOptions(&.{});
+        options.reload = swap.reload();
+        var web: EventLog = .{ .io = io };
+        defer web.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+        try BlockConversions.attach(&harness, &web, "web", ContentReads.web_accept);
+        try ContentReads.put(&harness, "graph", "text/vnd.graphviz", "a");
+
+        const before = try ContentReads.read(&harness, &web, "graph", "");
+        try ContentReads.expect(before, "text/vnd.graphviz", "a", 1);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        const after = try ContentReads.read(&harness, &web, "graph", "");
+        try ContentReads.expect(after, tools.content.mime_svg, "<a>", 3);
+        blocks.mark = "!";
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        const next = try ContentReads.read(&harness, &web, "graph", "");
+        try ContentReads.expect(next, tools.content.mime_svg, "<a!>", 4);
+    }
+}
+
+test "content_read converts a large artifact and passes its path" {
+    const Paths = struct {
+        path: [std.Io.Dir.max_path_bytes]u8 = undefined,
+        len: usize = 0,
+        size: usize = 0,
+
+        const Self = @This();
+
+        fn convert(
+            ctx: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: tools.Context.Metadata,
+            input: Converter.Input,
+            _: ?*const Latch,
+            _: *Diagnostics,
+        ) anyerror!?Converter.Output {
+            const self: *Self = @ptrCast(@alignCast(ctx orelse return null));
+            const path = input.request.path orelse "";
+            @memcpy(self.path[0..path.len], path);
+            self.len = path.len;
+            self.size = input.request.data.len;
+            return .{ .mime = input.to, .data = "<svg/>" };
+        }
+    };
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Registry.Builder = try .init(arena);
+    try builder.converter(.{
+        .name = "graphviz-to-svg",
+        .ctx = &paths,
+        .from = .{ .mime = &.{"text/vnd.graphviz"} },
+        .to = tools.content.mime_svg,
+        .convert = Paths.convert,
+    });
+    const reg = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &reg;
+    options.session_dir = tmp.dir;
+    var web: EventLog = .{ .io = io };
+    defer web.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, options);
+    defer harness.deinit();
+    try BlockConversions.attach(&harness, &web, "web", ContentReads.web_accept);
+
+    const large = try arena.alloc(u8, ContentQueue.max_data_bytes + 1);
+    @memset(large, 'a');
+    try Journal.writeArtifact(io, tmp.dir, harness.core.id, "a7.txt", large);
+    try harness.core.deferred.put("graph", .{
+        .agent = "s",
+        .mime = "text/vnd.graphviz",
+        .body = .{ .artifact = "a7.txt" },
+    });
+    const svg = try ContentReads.read(&harness, &web, "graph", "");
+    try ContentReads.expect(svg, tools.content.mime_svg, "<svg/>", 6);
+    try testing.expectEqual(large.len, paths.size);
+    try testing.expect(std.Io.Dir.path.isAbsolute(paths.path[0..paths.len]));
+    try testing.expectStringEndsWith(paths.path[0..paths.len], "/artifacts/a7.txt");
+
+    try harness.core.deferred.put("gone", .{
+        .agent = "s",
+        .mime = tools.content.mime_markdown,
+        .body = .{ .artifact = "a8.md" },
+    });
+    try testing.expectEqual(null, try ContentReads.read(&harness, &web, "gone", ""));
 }

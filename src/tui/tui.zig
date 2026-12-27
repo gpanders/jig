@@ -2075,6 +2075,7 @@ pub const Tui = struct {
                     }
                 },
                 .action_run => |json| if (json.text.len > 0) self.gpa.free(json.text),
+                .content_read => |found| owned.deinit(self.gpa, found),
                 .action_options => |opts| {
                     defer opts.deinit(self.gpa);
                     try self.handleActionOptions(response.id, opts);
