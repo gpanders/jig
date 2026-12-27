@@ -114,7 +114,7 @@ Content parts form a recursive tree via `parts` (nested up to 16 levels deep) an
 Jig defines two vendor MIME types:
 
 - `application/vnd.jig.segments+json`: styled text encoded as a `Block` object (`{ "text", "runs" }`).
-- `application/vnd.jig.input+json`: declarative single-line text input (`{ "action", "placeholder"?, "label"?, "value"?, "field"?, "args"? }`). Submitting merges `args` with `{ [field]: typed_text }` (`field` defaults to `"text"`) and sends `action_run`.
+- `application/vnd.jig.input+json`: declarative text input (`{ "action", "placeholder"?, "label"?, "icon"?, "value"?, "field"?, "args"? }`). Submitting merges `args` with `{ [field]: typed_text }` (`field` defaults to `"text"`) and sends `action_run`.
 
 See [Custom MIME types](ui.md#custom-mime-types) for full field schemas, limits, and UI behavior.
 

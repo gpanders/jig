@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
   import type { PartInput } from "./render.ts";
 
   let { input, onSubmit }: {
@@ -36,7 +37,7 @@
 </script>
 
 <!-- Can sit inside a <pre>, so the markup has no whitespace between tags. -->
-<form class="part-input-bar" onsubmit={submit}><input type="text" class="part-input-field" bind:value={text} placeholder={input.placeholder ?? ""} disabled={busy} /><button type="submit" class="part-input-submit" disabled={busy} title={buttonTitle}>{buttonLabel}</button></form>
+<form class="part-input-bar" onsubmit={submit}><input type="text" class="part-input-field" bind:value={text} placeholder={input.placeholder ?? ""} disabled={busy} /><button type="submit" class="part-input-submit" disabled={busy} title={buttonTitle}>{#if input.icon}<Icon name={input.icon} class="part-input-icon" />{/if}<span>{buttonLabel}</span></button></form>
 
 <style>
   .part-input-bar {
@@ -68,6 +69,9 @@
   }
   .part-input-submit {
     flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     padding: 4px 10px;
     border: 1px solid var(--line);
     border-radius: 6px;
@@ -76,6 +80,11 @@
     font: var(--small)/1.4 var(--sans);
     cursor: pointer;
     white-space: nowrap;
+  }
+  .part-input-submit :global(.part-input-icon) {
+    width: 13px;
+    height: 13px;
+    flex: none;
   }
   .part-input-submit:hover:not(:disabled) {
     color: var(--fg);

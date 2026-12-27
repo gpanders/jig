@@ -221,7 +221,7 @@ pub const mime_mermaid = "text/vnd.mermaid";
 pub const mime_html = "text/html";
 pub const mime_svg = "image/svg+xml";
 
-/// Declarative single-line text input payload (`application/vnd.jig.input+json`).
+/// Declarative text input payload (`application/vnd.jig.input+json`).
 pub const PartInput = struct {
     /// Registered action name to invoke via `action_run`.
     action: []const u8,
@@ -229,6 +229,8 @@ pub const PartInput = struct {
     placeholder: ?[]const u8 = null,
     /// Optional submit button label. UIs fall back to `"Submit"`.
     label: ?[]const u8 = null,
+    /// Optional submit button icon name.
+    icon: ?[]const u8 = null,
     /// Optional initial text value.
     value: ?[]const u8 = null,
     /// Optional key under which submitted text is merged into `args`. Defaults to `"text"`.
@@ -247,6 +249,10 @@ pub const PartInput = struct {
         if (self.label) |label| {
             try json.objectField("label");
             try json.write(label);
+        }
+        if (self.icon) |icon| {
+            try json.objectField("icon");
+            try json.write(icon);
         }
         if (self.value) |value| {
             try json.objectField("value");

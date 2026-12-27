@@ -294,6 +294,8 @@ pub const Transcript = struct {
     tab_click: ?TabClick = null,
     tab_scroll: std.AutoHashMapUnmanaged(folding.Key, u32) = .empty,
     part_input: ?PartInput = null,
+    part_input_hover: ?PartInputHover = null,
+    part_input_feedback: ?PartInputFeedback = null,
     tool_action_hover: ?ToolActionHover = null,
     /// Monotonic counter incremented on every transcript mutation so views can
     /// reuse cached layout across unchanged frames.
@@ -339,12 +341,28 @@ pub const Transcript = struct {
         editor: editors.Editor,
         focused: bool = false,
         synced_value: []const u8 = &.{},
+        wrap_width: u16 = 0,
 
         pub fn deinit(self: *PartInput, gpa: std.mem.Allocator) void {
             self.editor.deinit();
             if (self.synced_value.len > 0) gpa.free(self.synced_value);
             self.* = undefined;
         }
+    };
+
+    pub const PartInputHover = struct {
+        index: usize,
+        key: folding.Key,
+
+        pub fn eql(self: PartInputHover, other: PartInputHover) bool {
+            return self.index == other.index and self.key == other.key;
+        }
+    };
+
+    pub const PartInputFeedback = struct {
+        index: usize,
+        key: folding.Key,
+        feedback: CopyButton.Feedback = .{},
     };
 
     pub const ToolActionHover = struct {
@@ -454,6 +472,8 @@ pub const Transcript = struct {
         if (self.opened) |*opened| opened.* += added;
         if (self.part_input) |*pi| pi.index += added;
         if (self.part_input_click) |*click| click.index += added;
+        if (self.part_input_hover) |*hover| hover.index += added;
+        if (self.part_input_feedback) |*fb| fb.index += added;
         return added;
     }
 
@@ -502,9 +522,12 @@ pub const Transcript = struct {
             retainTabScroll(self.gpa, &saved_scroll, parts);
         }
         var saved_input: ?PartInput = null;
+        var saved_feedback: ?PartInputFeedback = null;
         if (self.document) {
             saved_input = self.part_input;
             self.part_input = null;
+            saved_feedback = self.part_input_feedback;
+            self.part_input_feedback = null;
         }
         self.clear();
         self.tab_scroll = saved_scroll;
@@ -531,6 +554,11 @@ pub const Transcript = struct {
                 pi.deinit(self.gpa);
             }
         }
+        if (saved_feedback) |fb| {
+            if (self.findPartInputSpec(0, fb.key) != null) {
+                self.part_input_feedback = .{ .index = 0, .key = fb.key, .feedback = fb.feedback };
+            }
+        }
     }
 
     fn retainTabScroll(
@@ -553,18 +581,24 @@ pub const Transcript = struct {
         scroll.* = kept;
     }
 
-    fn insertSanitizedSingleLine(
+    fn insertNormalizedMultiline(
         gpa: std.mem.Allocator,
         editor: *editors.Editor,
         text: []const u8,
     ) std.mem.Allocator.Error!void {
         if (text.len == 0) return;
-        const clean = try gpa.dupe(u8, text);
-        defer gpa.free(clean);
-        for (clean) |*ch| {
-            if (ch.* == '\r' or ch.* == '\n') ch.* = ' ';
+        var normalized: std.ArrayList(u8) = try .initCapacity(gpa, text.len);
+        defer normalized.deinit(gpa);
+        var i: usize = 0;
+        while (i < text.len) : (i += 1) {
+            if (text[i] == '\r') {
+                normalized.appendAssumeCapacity('\n');
+                if (i + 1 < text.len and text[i + 1] == '\n') i += 1;
+            } else {
+                normalized.appendAssumeCapacity(text[i]);
+            }
         }
-        try editor.insert(clean);
+        try editor.insert(normalized.items);
     }
 
     fn syncPartInputValue(self: *Transcript, pi: *PartInput, next_val: []const u8) void {
@@ -574,7 +608,7 @@ pub const Transcript = struct {
         else
             &.{};
         pi.editor.clear();
-        insertSanitizedSingleLine(self.gpa, &pi.editor, next_val) catch {
+        insertNormalizedMultiline(self.gpa, &pi.editor, next_val) catch {
             if (owned_val.len > 0) self.gpa.free(owned_val);
             return;
         };
@@ -596,6 +630,12 @@ pub const Transcript = struct {
         if (self.part_input_click) |click| {
             if (self.findPartInputSpec(click.index, click.key) == null) self.part_input_click = null;
         }
+        if (self.part_input_hover) |hover| {
+            if (self.findPartInputSpec(hover.index, hover.key) == null) self.part_input_hover = null;
+        }
+        if (self.part_input_feedback) |fb| {
+            if (self.findPartInputSpec(fb.index, fb.key) == null) self.part_input_feedback = null;
+        }
     }
 
     fn shiftPartInputOnInsert(self: *Transcript, pos: usize) void {
@@ -605,6 +645,12 @@ pub const Transcript = struct {
         };
         if (self.part_input_click) |*click| if (pos <= click.index) {
             click.index += 1;
+        };
+        if (self.part_input_hover) |*hover| if (pos <= hover.index) {
+            hover.index += 1;
+        };
+        if (self.part_input_feedback) |*fb| if (pos <= fb.index) {
+            fb.index += 1;
         };
         if (self.tab_click) |*click| if (pos <= click.index) {
             click.index += 1;
@@ -625,6 +671,20 @@ pub const Transcript = struct {
                 self.part_input_click = null;
             } else if (click.index > pos) {
                 click.index -= 1;
+            }
+        }
+        if (self.part_input_hover) |*hover| {
+            if (hover.index == pos) {
+                self.part_input_hover = null;
+            } else if (hover.index > pos) {
+                hover.index -= 1;
+            }
+        }
+        if (self.part_input_feedback) |*fb| {
+            if (fb.index == pos) {
+                self.part_input_feedback = null;
+            } else if (fb.index > pos) {
+                fb.index -= 1;
             }
         }
         if (self.tab_click) |*click| {
@@ -776,6 +836,8 @@ pub const Transcript = struct {
         self.tool_action_click = null;
         self.part_action_click = null;
         self.part_input_click = null;
+        self.part_input_hover = null;
+        self.part_input_feedback = null;
         self.tab_click = null;
         self.tab_scroll.clearRetainingCapacity();
         if (self.part_input) |*pi| {
@@ -1849,6 +1911,64 @@ pub const Transcript = struct {
         return null;
     }
 
+    /// Returns a mutable pointer to the draft editor state for `(index, key)`, if active.
+    pub fn partInputDraftMut(self: *Transcript, index: usize, key: folding.Key) ?*PartInput {
+        const pi = &(self.part_input orelse return null);
+        if (pi.index == index and pi.key == key) return pi;
+        return null;
+    }
+
+    /// Reports whether the submit button for `(index, key)` is currently hovered.
+    pub fn isPartInputHovered(self: *const Transcript, index: usize, key: folding.Key) bool {
+        const hover = self.part_input_hover orelse return false;
+        return hover.index == index and hover.key == key;
+    }
+
+    /// Updates which inline part input submit button is hovered, invalidating affected items.
+    pub fn setPartInputHover(self: *Transcript, next: ?PartInputHover) bool {
+        const same = if (self.part_input_hover) |prev|
+            if (next) |cur| prev.eql(cur) else false
+        else
+            next == null;
+        if (same) return false;
+        if (self.part_input_hover) |prev| self.bumpItemRevision(prev.index);
+        self.part_input_hover = next;
+        if (next) |cur| self.bumpItemRevision(cur.index);
+        return true;
+    }
+
+    /// Returns the submit confirmation animation state for `(index, key)`.
+    pub fn partInputFeedback(self: *const Transcript, index: usize, key: folding.Key) CopyButton.Feedback {
+        const fb = self.part_input_feedback orelse return .{};
+        if (fb.index == index and fb.key == key) return fb.feedback;
+        return .{};
+    }
+
+    /// Triggers the submit confirmation animation on `(index, key)`.
+    pub fn triggerPartInputFeedback(self: *Transcript, index: usize, key: folding.Key) void {
+        if (self.part_input_feedback) |*fb| {
+            if (fb.index == index and fb.key == key) {
+                fb.feedback.trigger();
+                self.bumpItemRevision(index);
+                return;
+            }
+            const prev_index = fb.index;
+            self.part_input_feedback = null;
+            self.bumpItemRevision(prev_index);
+        }
+        var feedback: CopyButton.Feedback = .{};
+        feedback.trigger();
+        self.part_input_feedback = .{ .index = index, .key = key, .feedback = feedback };
+        self.bumpItemRevision(index);
+    }
+
+    /// Clears any active submit confirmation animation on inline part inputs.
+    pub fn clearPartInputFeedback(self: *Transcript) void {
+        const fb = self.part_input_feedback orelse return;
+        self.part_input_feedback = null;
+        self.bumpItemRevision(fb.index);
+    }
+
     /// Focuses the inline part input at `(index, key)`, seeding its draft from `spec.value`.
     pub fn focusPartInput(self: *Transcript, index: usize, key: folding.Key) std.mem.Allocator.Error!void {
         const spec = self.findPartInputSpec(index, key) orelse return;
@@ -1868,7 +1988,7 @@ pub const Transcript = struct {
         var editor: editors.Editor = .init(self.gpa);
         errdefer editor.deinit();
         const initial = spec.value orelse "";
-        try insertSanitizedSingleLine(self.gpa, &editor, initial);
+        try insertNormalizedMultiline(self.gpa, &editor, initial);
         const synced: []const u8 = if (initial.len > 0) try self.gpa.dupe(u8, initial) else &.{};
         self.part_input = .{
             .index = index,

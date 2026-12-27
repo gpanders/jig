@@ -15804,6 +15804,16 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', icon = string.rep('i', 65) } } } } })",
+            "jig.ui.surfaces.set: input icon exceeds 64 bytes",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
+                "['application/vnd.jig.input+json'] = { action = 'ok', icon = 'a\\nb' } } } } })",
+            "jig.ui.surfaces.set: input icon must be valid UTF-8 without control characters",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', value = string.rep('v', 4097) } } } } })",
             "jig.ui.surfaces.set: input value exceeds 4096 bytes",
         },
@@ -15821,11 +15831,6 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', field = '   ' } } } } })",
             "jig.ui.surfaces.set: input field must be a non-empty string",
-        },
-        .{
-            "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
-                "['application/vnd.jig.input+json'] = { action = 'ok', value = 'a\\nb' } } } } })",
-            "jig.ui.surfaces.set: input value must be valid UTF-8 without control characters",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++

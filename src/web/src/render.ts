@@ -290,6 +290,7 @@ export type PartInput = {
   action: string;
   placeholder?: string;
   label?: string;
+  icon?: string;
   value?: string;
   field?: string;
   args?: Record<string, unknown>;
@@ -317,6 +318,9 @@ export function parsePartInput(raw: unknown): PartInput | null {
   }
   if (typeof record.label === "string" && record.label.length > 0) {
     result.label = record.label;
+  }
+  if (typeof record.icon === "string" && record.icon.length > 0) {
+    result.icon = record.icon;
   }
   if (typeof record.value === "string") {
     result.value = record.value;

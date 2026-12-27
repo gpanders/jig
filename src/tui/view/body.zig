@@ -424,6 +424,9 @@ fn parsePartInput(arena: Allocator, raw: []const u8) ?content.PartInput {
     if (obj.get("label")) |v| if (v == .string and v.string.len > 0) {
         spec.label = v.string;
     };
+    if (obj.get("icon")) |v| if (v == .string and v.string.len > 0) {
+        spec.icon = v.string;
+    };
     if (obj.get("value")) |v| if (v == .string) {
         spec.value = v.string;
     };

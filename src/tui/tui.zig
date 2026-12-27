@@ -1508,6 +1508,7 @@ pub const Tui = struct {
                         if (mouse.row < 0 or mouse.col < 0) return true;
                         for (self.workspace.panes.items) |pane| {
                             if (pane.feed.transcript.setToolActionHover(null)) self.dirty = true;
+                            if (pane.feed.transcript.setPartInputHover(null)) self.dirty = true;
                         }
                         const row: u16 = @intCast(mouse.row);
                         const col: u16 = @intCast(mouse.col);
@@ -3743,6 +3744,7 @@ pub const Tui = struct {
             try self.leaveSplits(&.{});
             for (self.workspace.panes.items) |pane| {
                 if (pane.feed.transcript.setToolActionHover(null)) self.dirty = true;
+                if (pane.feed.transcript.setPartInputHover(null)) self.dirty = true;
             }
             self.showShape(if (self.dialogs.hoverModal(@intCast(mouse.row), @intCast(mouse.col)))
                 .pointer
@@ -3765,6 +3767,10 @@ pub const Tui = struct {
             feed: *Feed,
             hover: transcripts.Transcript.ToolActionHover,
         } = null;
+        var prev_input_hover: ?struct {
+            feed: *Feed,
+            hover: transcripts.Transcript.PartInputHover,
+        } = null;
         if (mouse.type == .motion) {
             for (self.workspace.panes.items) |pane| {
                 if (pane.view.job_hover) |hover| prev_hover = .{ .pane = pane, .hover = hover };
@@ -3775,6 +3781,10 @@ pub const Tui = struct {
                     prev_tool_hover = .{ .feed = pane.feed, .hover = hover };
                 }
                 pane.feed.transcript.tool_action_hover = null;
+                if (pane.feed.transcript.part_input_hover) |hover| {
+                    prev_input_hover = .{ .feed = pane.feed, .hover = hover };
+                }
+                pane.feed.transcript.part_input_hover = null;
             }
         }
         defer {
@@ -3785,11 +3795,18 @@ pub const Tui = struct {
                     feed: *Feed,
                     hover: transcripts.Transcript.ToolActionHover,
                 } = null;
+                var next_input_hover: ?struct {
+                    feed: *Feed,
+                    hover: transcripts.Transcript.PartInputHover,
+                } = null;
                 for (self.workspace.panes.items) |pane| {
                     if (pane.view.job_hover) |hover| next_hover = .{ .pane = pane, .hover = hover };
                     if (pane.view.queued_hint_hover) |index| next_queued_hover = .{ .pane = pane, .index = index };
                     if (pane.feed.transcript.tool_action_hover) |hover| {
                         next_tool_hover = .{ .feed = pane.feed, .hover = hover };
+                    }
+                    if (pane.feed.transcript.part_input_hover) |hover| {
+                        next_input_hover = .{ .feed = pane.feed, .hover = hover };
                     }
                 }
                 const hover_changed = if (prev_hover) |prev|
@@ -3808,6 +3825,15 @@ pub const Tui = struct {
                 if (tool_hover_changed) {
                     if (prev_tool_hover) |prev| prev.feed.transcript.bumpToolRevision(prev.hover.index);
                     if (next_tool_hover) |next| next.feed.transcript.bumpToolRevision(next.hover.index);
+                    self.dirty = true;
+                }
+                const input_hover_changed = if (prev_input_hover) |prev|
+                    if (next_input_hover) |next| prev.feed != next.feed or !prev.hover.eql(next.hover) else true
+                else
+                    next_input_hover != null;
+                if (input_hover_changed) {
+                    if (prev_input_hover) |prev| prev.feed.transcript.bumpItemRevision(prev.hover.index);
+                    if (next_input_hover) |next| next.feed.transcript.bumpItemRevision(next.hover.index);
                     self.dirty = true;
                 }
             }
@@ -6506,12 +6532,19 @@ pub const Tui = struct {
             try self.submitPartInput(self.pane);
             return .handled;
         }
-        if (key.codepoint == vaxis.Key.enter or key.codepoint == vaxis.Key.tab) return .handled;
         const pi = &(self.pane.feed.transcript.part_input orelse return .handled);
-        if (key.matches('a', .{ .ctrl = true }) or key.matches(vaxis.Key.home, .{})) {
-            pi.editor.cursor = 0;
+        const wrap_w: u16 = if (pi.wrap_width > 0) pi.wrap_width else 80;
+        const is_newline = key.matches(vaxis.Key.enter, .{ .shift = true }) or
+            key.matches(vaxis.Key.enter, .{ .alt = true }) or
+            key.matches('j', .{ .ctrl = true });
+        if (is_newline) {
+            try pi.editor.newline();
+        } else if (key.codepoint == vaxis.Key.enter or key.codepoint == vaxis.Key.tab) {
+            return .handled;
+        } else if (key.matches('a', .{ .ctrl = true }) or key.matches(vaxis.Key.home, .{})) {
+            try pi.editor.cursorHome(wrap_w);
         } else if (key.matches('e', .{ .ctrl = true }) or key.matches(vaxis.Key.end, .{})) {
-            pi.editor.cursor = pi.editor.text.items.len;
+            try pi.editor.cursorEnd(wrap_w);
         } else if (key.matches('u', .{ .ctrl = true })) {
             pi.editor.deleteToStart();
         } else if (key.matches('k', .{ .ctrl = true })) {
@@ -6523,8 +6556,9 @@ pub const Tui = struct {
         } else if (key.matches(vaxis.Key.right, .{ .alt = true }) or key.matches(vaxis.Key.right, .{ .ctrl = true })) {
             pi.editor.wordRight();
         } else {
-            _ = try pi.editor.handleUnboundKey(key, std.math.maxInt(u16));
+            _ = try pi.editor.handleUnboundKey(key, wrap_w);
         }
+        self.pane.feed.transcript.clearPartInputFeedback();
         self.pane.feed.transcript.bumpItemRevision(pi.index);
         self.dirty = true;
         return .handled;
@@ -6542,6 +6576,7 @@ pub const Tui = struct {
         const owned_args = try buildPartInputArgsJson(self.gpa, spec, pi.editor.text.items);
         defer self.gpa.free(owned_args);
         const target_agent = self.partActionAgent(pane.feed);
+        pane.feed.transcript.triggerPartInputFeedback(pi.index, pi.key);
         pane.feed.transcript.clearPartInputDraft();
         self.dirty = true;
         try self.runCoreActionForAgent(target_agent, owned_name, "", owned_args);
@@ -7733,12 +7768,19 @@ pub const Tui = struct {
         if (!self.dialogs.isEmpty()) return self.dialogs.paste(text);
         if (self.pane.feed.transcript.hasFocusedPartInput()) {
             const pi = &(self.pane.feed.transcript.part_input orelse return);
-            const clean = try self.gpa.dupe(u8, text);
-            defer self.gpa.free(clean);
-            for (clean) |*ch| {
-                if (ch.* == '\r' or ch.* == '\n') ch.* = ' ';
+            var normalized: std.ArrayList(u8) = try .initCapacity(self.gpa, text.len);
+            defer normalized.deinit(self.gpa);
+            var i: usize = 0;
+            while (i < text.len) : (i += 1) {
+                if (text[i] == '\r') {
+                    normalized.appendAssumeCapacity('\n');
+                    if (i + 1 < text.len and text[i + 1] == '\n') i += 1;
+                } else {
+                    normalized.appendAssumeCapacity(text[i]);
+                }
             }
-            try pi.editor.insert(clean);
+            try pi.editor.insert(normalized.items);
+            self.pane.feed.transcript.clearPartInputFeedback();
             self.pane.feed.transcript.bumpItemRevision(pi.index);
             self.dirty = true;
             return;
@@ -17629,7 +17671,27 @@ test "mime_input part focuses on click, edits UTF-8, dispatches merged action_ru
     } });
     try testing.expect(tui.pane.feed.transcript.hasFocusedPartInput());
     try tui.draw(screen.win);
-    try testing.expect(try find(&screen, arena, "hi there") != null);
+    const line1_pos = (try find(&screen, arena, "hi")).?;
+    const line2_pos = (try find(&screen, arena, "there")).?;
+    try testing.expectEqual(line1_pos.row + 1, line2_pos.row);
+    const ask_chip2 = (try find(&screen, arena, "[Ask]")).?;
+    try testing.expectEqual(line2_pos.row, ask_chip2.row);
+
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } } });
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = '!', .text = "!" } });
+    try tui.draw(screen.win);
+    const ask_chip3 = (try find(&screen, arena, "[Ask]")).?;
+    try testing.expectEqual(line2_pos.row + 1, ask_chip3.row);
+
+    _ = try tui.handle(.{ .mouse = .{
+        .col = @intCast(ask_chip3.col + 1),
+        .row = @intCast(ask_chip3.row),
+        .button = .none,
+        .mods = .{},
+        .type = .motion,
+    } });
+    try testing.expect(tui.pane.feed.transcript.part_input_hover != null);
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
 
     _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } });
     try testing.expect(!tui.pane.feed.transcript.hasFocusedPartInput());
@@ -17637,8 +17699,8 @@ test "mime_input part focuses on click, edits UTF-8, dispatches merged action_ru
     const before_chip = harness.sent.count(.action_run);
     for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
         _ = try tui.handle(.{ .mouse = .{
-            .col = @intCast(ask_chip.col + 1),
-            .row = @intCast(ask_chip.row),
+            .col = @intCast(ask_chip3.col + 1),
+            .row = @intCast(ask_chip3.row),
             .button = .left,
             .mods = .{},
             .type = kind,
@@ -17646,8 +17708,9 @@ test "mime_input part focuses on click, edits UTF-8, dispatches merged action_ru
     }
     try testing.expectEqual(before_chip + 1, harness.sent.count(.action_run));
     const req2 = lastMethod(&harness).action_run;
-    try testing.expectEqualStrings("{\"surface_id\":\"ask-board\",\"question\":\"hi there\"}", req2.args.text);
+    try testing.expectEqualStrings("{\"surface_id\":\"ask-board\",\"question\":\"hi\\nthere\\n!\"}", req2.args.text);
     try testing.expect(!tui.pane.feed.transcript.hasFocusedPartInput());
+    try testing.expect(tui.pane.feed.transcript.part_input_feedback != null);
 
     for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
         _ = try tui.handle(.{ .mouse = .{

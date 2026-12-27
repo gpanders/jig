@@ -105,14 +105,16 @@ test("parsePartInput and bundleView parse application/vnd.jig.input+json and rej
     action: "review.ask",
     placeholder: "Ask...",
     label: "Ask",
-    value: "draft",
+    icon: "send",
+    value: "draft\nline 2",
     field: "question",
     args: { surface_id: "mr:1", rev: 3 },
   }), {
     action: "review.ask",
     placeholder: "Ask...",
     label: "Ask",
-    value: "draft",
+    icon: "send",
+    value: "draft\nline 2",
     field: "question",
     args: { surface_id: "mr:1", rev: 3 },
   });
@@ -121,6 +123,7 @@ test("parsePartInput and bundleView parse application/vnd.jig.input+json and rej
     action: "review.ping",
     placeholder: "",
     label: "",
+    icon: "",
     field: "   ",
     args: [1, 2],
   }), {

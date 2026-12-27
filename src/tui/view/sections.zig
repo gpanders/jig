@@ -8,20 +8,25 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const content = @import("../../protocol/content.zig");
+const editors = @import("../editor.zig");
 const folding = @import("../folds.zig");
+const tui_icons = @import("../icons.zig");
 const images = @import("../images.zig");
 const syntax = @import("../text/syntax.zig");
 const transcripts = @import("../transcript.zig");
 const body_view = @import("body.zig");
 const Section = body_view.Section;
+const CopyButton = @import("copy_button.zig");
 const view_diagram = @import("diagram.zig");
 const view_markdown = @import("markdown.zig");
 const mouse_view = @import("mouse.zig");
 const selections = @import("selection.zig");
 const view_text = @import("text.zig");
-const Theme = @import("theme.zig").Theme;
+const themes = @import("theme.zig");
+const Theme = themes.Theme;
 
 const indent = "  ";
+const max_input_rows: u16 = 6;
 
 /// A body in the transcript.
 pub const Place = struct {
@@ -69,7 +74,13 @@ pub fn widget(
             try sectionWidget(arena, block, tokens, section, options) orelse continue;
         if (child == null and section.actions.len == 0 and section.input == null and section.tabs.len == 0) continue;
         const row = try arena.create(Row);
-        row.* = .{ .section = section, .child = child, .theme = options.theme, .place = options.place };
+        row.* = .{
+            .section = section,
+            .child = child,
+            .theme = options.theme,
+            .place = options.place,
+            .visuals = options.visuals,
+        };
         rows.appendAssumeCapacity(row.widget());
     }
     const column = try arena.create(view_text.Column);
@@ -231,6 +242,14 @@ const InputClickTarget = struct {
             .submit = self.submit,
         };
     }
+
+    fn hover(self: *InputClickTarget, _: *vxfw.EventContext) !void {
+        if (!self.submit) return;
+        self.place.transcript.part_input_hover = .{
+            .index = self.place.index,
+            .key = self.key,
+        };
+    }
 };
 
 const TabClickTarget = struct {
@@ -247,78 +266,230 @@ const TabClickTarget = struct {
     }
 };
 
-const InputFieldLayout = struct {
-    start_byte: usize,
-    cursor_col: u16,
-};
-
-fn computeInputWindow(ctx: vxfw.DrawContext, text: []const u8, cursor: usize, inner_w: u16) InputFieldLayout {
-    if (inner_w == 0 or text.len == 0) return .{ .start_byte = 0, .cursor_col = 0 };
-    const clamped_cursor = @min(cursor, text.len);
-    const prefix_w = ctx.stringWidth(text[0..clamped_cursor]);
-    const limit: usize = if (inner_w > 1) inner_w - 1 else 0;
-    if (prefix_w <= limit) {
-        return .{ .start_byte = 0, .cursor_col = @intCast(@min(prefix_w, inner_w - 1)) };
+fn contrastingRgb(bg: [3]u8, palette: *const vaxis.Palette) [3]u8 {
+    const luma: u32 = @as(u32, bg[0]) * 299 + @as(u32, bg[1]) * 587 + @as(u32, bg[2]) * 114;
+    if (luma > 145_000) {
+        if (palette.bg) |term_bg| {
+            const term_luma: u32 = @as(u32, term_bg[0]) * 299 + @as(u32, term_bg[1]) * 587 + @as(u32, term_bg[2]) * 114;
+            if (term_luma < 120_000) return term_bg;
+        }
+        return .{ 16, 18, 24 };
     }
-    const target_skip = prefix_w - limit;
-    var skipped: usize = 0;
-    var start_byte: usize = 0;
-    var iter = ctx.graphemeIterator(text[0..clamped_cursor]);
-    while (iter.next()) |grapheme| {
-        const bytes = grapheme.bytes(text[0..clamped_cursor]);
-        skipped += ctx.stringWidth(bytes);
-        start_byte = grapheme.start + grapheme.len;
-        if (skipped >= target_skip) break;
-    }
-    const cursor_col = ctx.stringWidth(text[start_byte..clamped_cursor]);
-    return .{ .start_byte = start_byte, .cursor_col = @intCast(@min(cursor_col, inner_w - 1)) };
+    return .{ 250, 250, 252 };
 }
 
-fn drawInputField(
+fn inputBorderBg(theme: *const Theme, palette: *const vaxis.Palette) ?[3]u8 {
+    const normal = theme.role(.normal);
+    return if (normal.bg != .default) tui_icons.colorToRgb(normal.bg, palette) else palette.bg;
+}
+
+fn drawInputBorder(
     ctx: vxfw.DrawContext,
-    widget_owner: vxfw.Widget,
+    surface: *vxfw.Surface,
     theme: *const Theme,
-    text: []const u8,
-    placeholder: []const u8,
-    cursor: usize,
-    is_focused: bool,
-    width: u16,
-) Allocator.Error!vxfw.Surface {
-    var surf = try vxfw.Surface.init(ctx.arena, widget_owner, .{ .width = width, .height = 1 });
-    if (width < 2) return surf;
-    const border_style = if (is_focused) theme.role(.accent) else theme.decoration;
-    surf.writeCell(0, 0, .{ .char = .{ .grapheme = "[", .width = 1 }, .style = border_style });
-    surf.writeCell(width - 1, 0, .{ .char = .{ .grapheme = "]", .width = 1 }, .style = border_style });
-    const inner_w = width -| 4;
-    if (inner_w == 0) {
-        if (is_focused) surf.cursor = .{ .row = 0, .col = 1, .shape = .default };
-        return surf;
+    visuals: view_markdown.Visuals,
+    border_style: vaxis.Style,
+) Allocator.Error!void {
+    const w = surface.size.width;
+    const h = surface.size.height;
+    if (w < 2 or h < 2) return;
+    if (visuals.icons) |icons| {
+        if (icons.enabled) {
+            if (inputBorderBg(theme, visuals.palette)) |fill| {
+                const border_fg = tui_icons.styleForeground(border_style, visuals.palette);
+                const line = tui_icons.colorToRgb(border_fg, visuals.palette);
+                if (try drawGraphicalBorder(ctx, surface, icons, line, fill)) return;
+            }
+        }
     }
-    const showing_placeholder = text.len == 0;
-    const shown_text = if (showing_placeholder) placeholder else text;
-    const text_style = if (showing_placeholder) theme.role(.muted) else theme.role(.normal);
-    const window: InputFieldLayout = if (showing_placeholder or !is_focused)
-        .{ .start_byte = 0, .cursor_col = 0 }
+    const right = w - 1;
+    const bottom = h - 1;
+    surface.writeCell(0, 0, .{ .char = .{ .grapheme = "╭", .width = 1 }, .style = border_style });
+    surface.writeCell(right, 0, .{ .char = .{ .grapheme = "╮", .width = 1 }, .style = border_style });
+    surface.writeCell(0, bottom, .{ .char = .{ .grapheme = "╰", .width = 1 }, .style = border_style });
+    surface.writeCell(right, bottom, .{ .char = .{ .grapheme = "╯", .width = 1 }, .style = border_style });
+    for (1..right) |c| {
+        surface.writeCell(@intCast(c), 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = border_style });
+        surface.writeCell(@intCast(c), bottom, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = border_style });
+    }
+    for (1..bottom) |r| {
+        surface.writeCell(0, @intCast(r), .{ .char = .{ .grapheme = "│", .width = 1 }, .style = border_style });
+        surface.writeCell(right, @intCast(r), .{ .char = .{ .grapheme = "│", .width = 1 }, .style = border_style });
+    }
+}
+
+fn drawGraphicalBorder(
+    ctx: vxfw.DrawContext,
+    surface: *vxfw.Surface,
+    icons: *tui_icons.Icons,
+    line: [3]u8,
+    fill: [3]u8,
+) Allocator.Error!bool {
+    const right = surface.size.width - 1;
+    const bottom = surface.size.height - 1;
+    const tl = try icons.resolveBorder(.top_left, line, fill, ctx.cell_size) orelse return false;
+    const tr = try icons.resolveBorder(.top_right, line, fill, ctx.cell_size) orelse return false;
+    const bl = try icons.resolveBorder(.bottom_left, line, fill, ctx.cell_size) orelse return false;
+    const br = try icons.resolveBorder(.bottom_right, line, fill, ctx.cell_size) orelse return false;
+    surface.transparent = true;
+    try placeBorderPart(ctx, surface, tl, 0, 0, 1, 1);
+    try placeBorderPart(ctx, surface, tr, 0, right, 1, 1);
+    try placeBorderPart(ctx, surface, bl, bottom, 0, 1, 1);
+    try placeBorderPart(ctx, surface, br, bottom, right, 1, 1);
+    if (right > 1) {
+        const top = try icons.resolveBorder(.top, line, fill, ctx.cell_size) orelse return false;
+        const bot = try icons.resolveBorder(.bottom, line, fill, ctx.cell_size) orelse return false;
+        try placeBorderPart(ctx, surface, top, 0, 1, 1, right - 1);
+        try placeBorderPart(ctx, surface, bot, bottom, 1, 1, right - 1);
+    }
+    if (bottom > 1) {
+        const left = try icons.resolveBorder(.left, line, fill, ctx.cell_size) orelse return false;
+        const right_edge = try icons.resolveBorder(.right, line, fill, ctx.cell_size) orelse return false;
+        try placeBorderPart(ctx, surface, left, 1, 0, bottom - 1, 1);
+        try placeBorderPart(ctx, surface, right_edge, 1, right, bottom - 1, 1);
+    }
+    return true;
+}
+
+fn placeBorderPart(
+    ctx: vxfw.DrawContext,
+    surface: *vxfw.Surface,
+    icon: tui_icons.Placement,
+    row: u16,
+    col: u16,
+    rows: u16,
+    cols: u16,
+) Allocator.Error!void {
+    for (row..row + rows) |r| {
+        @memset(surface.buffer[r * surface.size.width + col ..][0..cols], .{ .transparent = true });
+    }
+    var img = icon.image(col, row);
+    img.rows = rows;
+    img.cols = cols;
+    try surface.addImage(ctx.arena, img);
+}
+
+fn sendButtonWidth(
+    label: []const u8,
+    icon_name: ?[]const u8,
+    ctx: vxfw.DrawContext,
+    visuals: view_markdown.Visuals,
+    max_w: u16,
+) u16 {
+    const label_w: u16 = @intCast(@min(std.math.maxInt(u16), ctx.stringWidth(label)));
+    const graphical = if (visuals.icons) |cache| cache.enabled else false;
+    const has_icon = if (visuals.icons) |cache|
+        if (icon_name) |name| cache.enabled and cache.sourceFor(name) != null else false
     else
-        computeInputWindow(ctx, shown_text, cursor, inner_w);
-    const slice = try ctx.arena.dupe(u8, shown_text[window.start_byte..]);
-    var col: u16 = 0;
-    var iter = ctx.graphemeIterator(slice);
-    while (iter.next()) |grapheme| {
-        const bytes = grapheme.bytes(slice);
-        const w = ctx.stringWidth(bytes);
-        if (w == 0) continue;
-        if (@as(usize, col) + w > inner_w) break;
-        surf.writeCell(2 + col, 0, .{
-            .char = .{ .grapheme = bytes, .width = @intCast(w) },
-            .style = text_style,
-        });
-        col += @intCast(w);
+        false;
+    const raw: u16 = if (graphical)
+        (if (has_icon) label_w +| 5 else label_w +| 4)
+    else
+        label_w +| 2;
+    return @min(raw, max_w);
+}
+
+fn drawSendButton(
+    ctx: vxfw.DrawContext,
+    owner: vxfw.Widget,
+    theme: *const Theme,
+    visuals: view_markdown.Visuals,
+    label: []const u8,
+    icon_name: ?[]const u8,
+    hovered: bool,
+    feedback: CopyButton.Feedback,
+    max_w: u16,
+) Allocator.Error!vxfw.Surface {
+    if (max_w == 0) return vxfw.Surface.empty(owner);
+    if (visuals.icons) |cache| {
+        if (cache.enabled and max_w >= 4) {
+            const palette = visuals.palette;
+            const accent_color = tui_icons.styleForeground(theme.role(.accent), palette);
+            const accent_rgb = tui_icons.colorToRgb(accent_color, palette);
+            const pill_bg_rgb: [3]u8 = if (hovered)
+                accent_rgb
+            else if (inputBorderBg(theme, palette)) |base|
+                vaxis.Palette.blend(base, accent_rgb, 0.24)
+            else
+                accent_rgb;
+            const pill_bg: vaxis.Color = .{ .rgb = pill_bg_rgb };
+            const pill_fg: vaxis.Color = if (hovered or inputBorderBg(theme, palette) == null)
+                .{ .rgb = contrastingRgb(pill_bg_rgb, palette) }
+            else
+                accent_color;
+            const left_cap = try cache.resolveBleed("pill-left", 1, pill_bg, palette, ctx.cell_size);
+            const right_cap = try cache.resolveBleed("pill-right", 1, pill_bg, palette, ctx.cell_size);
+            const icon_placed: ?tui_icons.Placement = if (icon_name) |name| blk: {
+                if (cache.sourceFor(name) == null) break :blk null;
+                if (feedback.active and cache.native_animation) {
+                    break :blk try cache.resolveTransition(
+                        name,
+                        "check",
+                        pill_fg,
+                        theme.role(.added).fg,
+                        palette,
+                        ctx.cell_size,
+                        feedback.seq,
+                    );
+                }
+                break :blk try cache.resolve(name, pill_fg, palette, ctx.cell_size);
+            } else null;
+
+            if (left_cap != null and right_cap != null) {
+                const label_w: u16 = @intCast(@min(std.math.maxInt(u16), ctx.stringWidth(label)));
+                const fill_style: vaxis.Style = .{ .fg = pill_fg, .bg = pill_bg, .bold = true };
+                if (icon_placed) |placed| {
+                    const show_label = max_w >= 6 and label_w > 0;
+                    const btn_w: u16 = if (show_label) @min(label_w +| 5, max_w) else 4;
+                    var surf = try vxfw.Surface.init(ctx.arena, owner, .{ .width = btn_w, .height = 1 });
+                    surf.transparent = true;
+                    @memset(surf.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = fill_style });
+                    surf.buffer[0] = .{ .transparent = true };
+                    surf.buffer[btn_w - 1] = .{ .transparent = true };
+                    if (left_cap) |cap| try surf.addImage(ctx.arena, cap.image(0, 0));
+                    if (right_cap) |cap| try surf.addImage(ctx.arena, cap.image(btn_w - 1, 0));
+                    try surf.addImage(ctx.arena, placed.image(1, 0));
+                    if (show_label) {
+                        const owned_label = try ctx.arena.dupe(u8, label);
+                        view_text.writeClipped(&surf, ctx, 4, 0, btn_w - 1, owned_label, fill_style);
+                    }
+                    return surf;
+                }
+                const btn_w: u16 = @min(@max(label_w +| 4, 4), max_w);
+                var surf = try vxfw.Surface.init(ctx.arena, owner, .{ .width = btn_w, .height = 1 });
+                surf.transparent = true;
+                @memset(surf.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = fill_style });
+                surf.buffer[0] = .{ .transparent = true };
+                surf.buffer[btn_w - 1] = .{ .transparent = true };
+                if (left_cap) |cap| try surf.addImage(ctx.arena, cap.image(0, 0));
+                if (right_cap) |cap| try surf.addImage(ctx.arena, cap.image(btn_w - 1, 0));
+                if (btn_w > 4) {
+                    const owned_label = try ctx.arena.dupe(u8, label);
+                    view_text.writeClipped(&surf, ctx, 2, 0, btn_w - 2, owned_label, fill_style);
+                }
+                return surf;
+            }
+        }
     }
-    if (is_focused) {
-        surf.cursor = .{ .row = 0, .col = 2 + window.cursor_col, .shape = .default };
-    }
-    return surf;
+
+    const bracket_style: vaxis.Style = if (hovered) blk: {
+        var st = theme.role(.accent);
+        st.reverse = true;
+        st.bold = true;
+        break :blk st;
+    } else theme.decoration;
+    const label_style: vaxis.Style = if (hovered) bracket_style else theme.role(.accent);
+    const segs = try ctx.arena.dupe(vaxis.Segment, &.{
+        .{ .text = "[", .style = bracket_style },
+        .{ .text = label, .style = label_style },
+        .{ .text = "]", .style = bracket_style },
+    });
+    const rich = try ctx.arena.create(vxfw.RichText);
+    rich.* = .{ .text = segs, .softwrap = false, .overflow = .clip, .width_basis = .longest_line };
+    var chip_ctx = ctx;
+    chip_ctx.min = .{ .width = 0, .height = 0 };
+    chip_ctx.max = .{ .width = max_w, .height = 1 };
+    return rich.widget().draw(chip_ctx);
 }
 
 /// One section's rows. A click on a title that folds opens or closes the part;
@@ -328,6 +499,7 @@ const Row = struct {
     child: ?vxfw.Widget,
     theme: *const Theme,
     place: ?Place,
+    visuals: view_markdown.Visuals = .{},
 
     fn widget(self: *const Row) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = draw };
@@ -421,42 +593,6 @@ const Row = struct {
         };
     }
 
-    fn appendInputChip(
-        self: *const Row,
-        label: []const u8,
-        ctx: vxfw.DrawContext,
-        children: *std.ArrayList(vxfw.SubSurface),
-        col: u16,
-        max_w: u16,
-    ) Allocator.Error!u16 {
-        const segs = try ctx.arena.dupe(vaxis.Segment, &.{
-            .{ .text = "[", .style = self.theme.decoration },
-            .{ .text = label, .style = self.theme.role(.accent) },
-            .{ .text = "]", .style = self.theme.decoration },
-        });
-        const rich = try ctx.arena.create(vxfw.RichText);
-        rich.* = .{ .text = segs, .softwrap = false, .overflow = .clip, .width_basis = .longest_line };
-        var chip_ctx = ctx;
-        chip_ctx.min = .{ .width = 0, .height = 0 };
-        chip_ctx.max = .{ .width = max_w -| col, .height = 1 };
-        const chip_surf = try rich.widget().draw(chip_ctx);
-        try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = @intCast(col) }, .surface = chip_surf });
-        if (self.place) |place| {
-            const target = try ctx.arena.create(InputClickTarget);
-            target.* = .{ .place = place, .key = self.section.key, .submit = true };
-            try children.append(ctx.arena, .{
-                .origin = .{ .row = 0, .col = @intCast(col) },
-                .surface = .{
-                    .size = chip_surf.size,
-                    .widget = mouse_view.clickable(InputClickTarget, target, .{ .click = InputClickTarget.click }),
-                    .buffer = &.{},
-                    .children = &.{},
-                },
-            });
-        }
-        return col +| chip_surf.size.width;
-    }
-
     fn drawInput(
         self: *const Row,
         spec: content.PartInput,
@@ -465,60 +601,155 @@ const Row = struct {
     ) Allocator.Error!vxfw.Surface {
         const pad: u16 = @intCast(@min(max_w, indent.len * self.section.depth));
         const avail = max_w -| pad;
-        if (avail < 4) return vxfw.Surface.empty(self.widget());
+        if (avail < 6) return vxfw.Surface.empty(self.widget());
         const label = spec.label orelse "Submit";
-        const chip_w: u16 = @intCast(@min(avail, ctx.stringWidth(label) + 2));
-        const gap: u16 = if (avail > chip_w + 5) 1 else 0;
-        const field_w: u16 = if (gap > 0) @min(avail - chip_w - gap, 60) else 0;
+        const box_w = avail;
+        const inner_w = box_w -| 4;
+        const max_btn_w = inner_w;
+        const btn_w = sendButtonWidth(label, spec.icon, ctx, self.visuals, max_btn_w);
+        const inline_btn = btn_w > 0 and inner_w >= btn_w + 10;
+        const text_w: u16 = if (inline_btn) inner_w - btn_w - 1 else @max(inner_w, 1);
+
         var is_focused = false;
+        var is_hovered = false;
+        var feedback: CopyButton.Feedback = .{};
         var text: []const u8 = spec.value orelse "";
         var cursor: usize = 0;
+        var scroll: usize = 0;
+        var width_method: vaxis.gwidth.Method = .wcwidth;
+        var draft_mut: ?*transcripts.Transcript.PartInput = null;
         if (self.place) |place| {
-            if (place.transcript.partInputDraft(place.index, self.section.key)) |draft| {
+            is_hovered = place.transcript.isPartInputHovered(place.index, self.section.key);
+            feedback = place.transcript.partInputFeedback(place.index, self.section.key);
+            if (place.transcript.partInputDraftMut(place.index, self.section.key)) |draft| {
+                draft_mut = draft;
+                draft.wrap_width = text_w;
                 text = draft.editor.text.items;
                 cursor = draft.editor.cursor;
+                scroll = draft.editor.scroll;
+                width_method = draft.editor.width_method;
                 is_focused = draft.focused;
             }
         }
-        var children: std.ArrayList(vxfw.SubSurface) = .empty;
-        var col = pad;
-        if (field_w >= 4) {
-            const owner = if (is_focused)
-                if (self.place) |place| focusedInputWidget(place.transcript) else self.widget()
-            else
-                self.widget();
-            const field_surf = try drawInputField(
-                ctx,
-                owner,
-                self.theme,
-                text,
-                spec.placeholder orelse "",
-                cursor,
-                is_focused,
-                field_w,
+
+        const showing_placeholder = text.len == 0;
+        const shown_text = if (showing_placeholder) (spec.placeholder orelse "") else text;
+        const text_style = if (showing_placeholder) self.theme.role(.muted) else self.theme.role(.normal);
+        const owned_text = try ctx.arena.dupe(u8, shown_text);
+        const wrapped = try editors.wrap(ctx.arena, owned_text, text_w, width_method);
+        const total_rows = @max(wrapped.len, 1);
+        const visible_rows: u16 = @intCast(@min(total_rows, max_input_rows));
+        const clamped_cursor = @min(cursor, owned_text.len);
+        const cursor_row = if (showing_placeholder) 0 else editors.rowOf(wrapped, clamped_cursor);
+        if (is_focused and !showing_placeholder) {
+            if (cursor_row < scroll) scroll = cursor_row;
+            if (cursor_row >= scroll + visible_rows) scroll = cursor_row + 1 - visible_rows;
+            if (scroll > total_rows -| visible_rows) scroll = total_rows -| visible_rows;
+            if (draft_mut) |draft| draft.editor.scroll = scroll;
+        } else {
+            scroll = 0;
+        }
+
+        const content_rows: u16 = if (inline_btn) visible_rows else visible_rows + 1;
+        const box_h: u16 = content_rows + 2;
+        const owner = if (is_focused)
+            if (self.place) |place| focusedInputWidget(place.transcript) else self.widget()
+        else
+            self.widget();
+        var box_surf = try vxfw.Surface.init(ctx.arena, owner, .{ .width = box_w, .height = box_h });
+        const border_style = if (is_focused) self.theme.editor_border else self.theme.editor_border_unfocused;
+        try drawInputBorder(ctx, &box_surf, self.theme, self.visuals, border_style);
+
+        for (0..visible_rows) |r| {
+            const idx = scroll + r;
+            if (idx >= wrapped.len) break;
+            const slice = owned_text[wrapped[idx].start..wrapped[idx].end];
+            view_text.writeClipped(&box_surf, ctx, 2, @intCast(1 + r), 2 + text_w, slice, text_style);
+        }
+
+        if (is_focused) {
+            if (showing_placeholder) {
+                box_surf.cursor = .{ .row = 1, .col = 2, .shape = .beam_blink };
+            } else if (cursor_row >= scroll and cursor_row < scroll + visible_rows) {
+                const line_row = wrapped[cursor_row];
+                const col_w = ctx.stringWidth(owned_text[line_row.start..clamped_cursor]);
+                const cursor_col: u16 = @intCast(@min(col_w, text_w -| 1));
+                box_surf.cursor = .{
+                    .row = @intCast(1 + (cursor_row - scroll)),
+                    .col = 2 + cursor_col,
+                    .shape = .beam_blink,
+                };
+            }
+        }
+
+        var box_children: std.ArrayList(vxfw.SubSurface) = .empty;
+        if (self.place) |place| {
+            const focus_target = try ctx.arena.create(InputClickTarget);
+            focus_target.* = .{ .place = place, .key = self.section.key, .submit = false };
+            var focus_widget = mouse_view.clickable(
+                InputClickTarget,
+                focus_target,
+                .{ .click = InputClickTarget.click },
             );
-            try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = @intCast(col) }, .surface = field_surf });
+            focus_widget.mouse_shape = .text;
+            try box_children.append(ctx.arena, .{
+                .origin = .{ .row = 0, .col = 0 },
+                .surface = .{
+                    .size = box_surf.size,
+                    .widget = focus_widget,
+                    .buffer = &.{},
+                    .children = &.{},
+                },
+            });
+        }
+
+        if (btn_w > 0) {
+            const btn_surf = try drawSendButton(
+                ctx,
+                self.widget(),
+                self.theme,
+                self.visuals,
+                label,
+                spec.icon,
+                is_hovered,
+                feedback,
+                max_btn_w,
+            );
+            const btn_row: u16 = if (inline_btn) visible_rows else visible_rows + 1;
+            const btn_col: u16 = box_w -| 2 -| btn_surf.size.width;
+            try box_children.append(ctx.arena, .{
+                .origin = .{ .row = @intCast(btn_row), .col = @intCast(btn_col) },
+                .surface = btn_surf,
+            });
             if (self.place) |place| {
-                const target = try ctx.arena.create(InputClickTarget);
-                target.* = .{ .place = place, .key = self.section.key, .submit = false };
-                try children.append(ctx.arena, .{
-                    .origin = .{ .row = 0, .col = @intCast(col) },
+                const submit_target = try ctx.arena.create(InputClickTarget);
+                submit_target.* = .{ .place = place, .key = self.section.key, .submit = true };
+                try box_children.append(ctx.arena, .{
+                    .origin = .{ .row = @intCast(btn_row), .col = @intCast(btn_col) },
                     .surface = .{
-                        .size = field_surf.size,
-                        .widget = mouse_view.clickable(InputClickTarget, target, .{ .click = InputClickTarget.click }),
+                        .size = btn_surf.size,
+                        .widget = mouse_view.clickable(
+                            InputClickTarget,
+                            submit_target,
+                            .{ .click = InputClickTarget.click, .hover = InputClickTarget.hover },
+                        ),
                         .buffer = &.{},
                         .children = &.{},
                     },
                 });
             }
-            col +|= field_w + gap;
         }
-        const end_col = try self.appendInputChip(label, ctx, &children, col, max_w);
+
+        box_surf.children = box_children.items;
+        if (pad == 0) return box_surf;
+        const wrapped_children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = @intCast(pad) }, .surface = box_surf },
+        });
         return .{
-            .size = .{ .width = end_col, .height = 1 },
+            .size = .{ .width = pad +| box_w, .height = box_h },
             .widget = self.widget(),
             .buffer = &.{},
-            .children = children.items,
+            .children = wrapped_children,
         };
     }
 
@@ -723,7 +954,6 @@ pub fn findTitle(arena: Allocator, surface: vxfw.Surface, key: folding.Key) Allo
 
 test "drawTabs sizes to measured width when unconstrained and clips safely at narrow widths" {
     const testing = std.testing;
-    const themes = @import("theme.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -767,4 +997,202 @@ test "drawTabs sizes to measured width when unconstrained and clips safely at na
         const surf = try row.drawTabs(narrow_ctx);
         try testing.expectEqual(w, surf.size.width);
     }
+}
+
+test "drawInput stretches to full available width and wraps multiline text" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const long_text =
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa " ++
+        "lambda mu nu xi omicron pi rho sigma tau upsilon";
+    const sec: Section = .{
+        .kind = .input,
+        .key = 20,
+        .part = 0,
+        .depth = 0,
+        .fold = .none,
+        .first_run = 0,
+        .end_run = 0,
+        .input = .{
+            .action = "chat.send",
+            .label = "Send",
+            .value = long_text,
+        },
+    };
+    var row: Row = .{ .section = sec, .child = null, .theme = &themes.default, .place = null };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 96, .height = 20 },
+        .now = .zero,
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    const surf = try row.drawInput(sec.input.?, ctx, 96);
+    try testing.expectEqual(@as(u16, 96), surf.size.width);
+    try testing.expect(surf.size.height >= 4);
+}
+
+test "drawInput renders graphical rounded pill send button when icons are enabled and falls back to [Send]" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    icons.enabled = true;
+    icons.native_animation = true;
+
+    const palette: vaxis.Palette = .{ .bg = .{ 20, 22, 28 }, .fg = .{ 230, 234, 240 } };
+    const sec: Section = .{
+        .kind = .input,
+        .key = 21,
+        .part = 0,
+        .depth = 0,
+        .fold = .none,
+        .first_run = 0,
+        .end_run = 0,
+        .input = .{
+            .action = "chat.send",
+            .label = "Send",
+            .placeholder = "Write a reply...",
+        },
+    };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 80, .height = 10 },
+        .now = .zero,
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+
+    var row_gfx: Row = .{
+        .section = sec,
+        .child = null,
+        .theme = &themes.default,
+        .place = null,
+        .visuals = .{ .icons = &icons, .palette = &palette },
+    };
+    const gfx = try row_gfx.drawInput(sec.input.?, ctx, 80);
+    try testing.expectEqual(@as(u16, 80), gfx.size.width);
+    try testing.expect(gfx.size.height >= 3);
+    var total_images: usize = gfx.images.items.len;
+    for (gfx.children) |child| total_images += child.surface.images.items.len;
+    try testing.expect(total_images >= 2);
+
+    const pill_idle = try drawSendButton(
+        ctx,
+        row_gfx.widget(),
+        &themes.default,
+        row_gfx.visuals,
+        "Send",
+        null,
+        false,
+        .{},
+        40,
+    );
+    const pill_hover = try drawSendButton(
+        ctx,
+        row_gfx.widget(),
+        &themes.default,
+        row_gfx.visuals,
+        "Send",
+        null,
+        true,
+        .{},
+        40,
+    );
+    try testing.expectEqual(@as(usize, 2), pill_idle.images.items.len);
+    try testing.expectEqualStrings("S", pill_idle.buffer[2].char.grapheme);
+    try testing.expectEqualStrings("d", pill_idle.buffer[5].char.grapheme);
+    try testing.expect(!pill_idle.buffer[2].style.eql(pill_hover.buffer[2].style));
+
+    _ = try icons.configure(true, &.{.{
+        .name = "send",
+        .source = "M22 2L11 13M22 2L15 22L11 13L2 9L22 2Z",
+    }});
+    const idle_btn = try drawSendButton(
+        ctx,
+        row_gfx.widget(),
+        &themes.default,
+        row_gfx.visuals,
+        "Send",
+        "send",
+        false,
+        .{},
+        40,
+    );
+    const hover_btn = try drawSendButton(
+        ctx,
+        row_gfx.widget(),
+        &themes.default,
+        row_gfx.visuals,
+        "Send",
+        "send",
+        true,
+        .{},
+        40,
+    );
+    try testing.expectEqual(@as(usize, 3), idle_btn.images.items.len);
+    try testing.expectEqualStrings("S", idle_btn.buffer[4].char.grapheme);
+    try testing.expectEqualStrings("d", idle_btn.buffer[7].char.grapheme);
+    try testing.expect(!idle_btn.buffer[4].style.eql(hover_btn.buffer[4].style));
+
+    var fb: CopyButton.Feedback = .{};
+    fb.trigger();
+    const anim_btn = try drawSendButton(
+        ctx,
+        row_gfx.widget(),
+        &themes.default,
+        row_gfx.visuals,
+        "Send",
+        "send",
+        false,
+        fb,
+        40,
+    );
+    var saw_animated = false;
+    for (anim_btn.images.items) |entry| {
+        if (icons.isAnimatedImage(entry.img_id)) saw_animated = true;
+    }
+    try testing.expect(saw_animated);
+
+    var row_plain: Row = .{
+        .section = sec,
+        .child = null,
+        .theme = &themes.default,
+        .place = null,
+    };
+    const plain = try row_plain.drawInput(sec.input.?, ctx, 80);
+    try testing.expectEqual(@as(u16, 80), plain.size.width);
+    try testing.expect(plain.size.height >= 3);
+    const plain_btn = try drawSendButton(
+        ctx,
+        row_plain.widget(),
+        &themes.default,
+        row_plain.visuals,
+        "Send",
+        "send",
+        false,
+        .{},
+        40,
+    );
+    const plain_hover = try drawSendButton(
+        ctx,
+        row_plain.widget(),
+        &themes.default,
+        row_plain.visuals,
+        "Send",
+        "send",
+        true,
+        .{},
+        40,
+    );
+    try testing.expectEqual(@as(usize, 0), plain_btn.images.items.len);
+    try testing.expect(!plain_btn.buffer[1].style.eql(plain_hover.buffer[1].style));
 }

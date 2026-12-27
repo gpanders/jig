@@ -24,6 +24,8 @@ pub const max_action_args_bytes = 64 * 1024;
 pub const max_input_placeholder_bytes = 256;
 /// Maximum byte length of an input part's optional `label`.
 pub const max_input_label_bytes = 64;
+/// Maximum byte length of an input part's optional `icon`.
+pub const max_input_icon_bytes = max_action_icon_bytes;
 /// Maximum byte length of an input part's optional `value`.
 pub const max_input_value_bytes = 4096;
 /// Maximum byte length of an input part's optional `field`.
@@ -141,8 +143,9 @@ fn readHead(state: State, arena: Allocator, table: c_int, who: []const u8, part:
     }
 }
 
-fn hasControlChar(bytes: []const u8) bool {
+fn hasControlChar(bytes: []const u8, allow_newlines: bool) bool {
     for (bytes) |ch| {
+        if (allow_newlines and (ch == '\n' or ch == '\r')) continue;
         if (ch < 0x20 or ch == 0x7f) return true;
     }
     return false;
@@ -162,7 +165,7 @@ fn readActionText(
         c.LUA_TNIL => null,
         c.LUA_TSTRING => blk: {
             const raw = lua.string(state, -1) orelse "";
-            if (!std.unicode.utf8ValidateSlice(raw) or hasControlChar(raw)) {
+            if (!std.unicode.utf8ValidateSlice(raw) or hasControlChar(raw, false)) {
                 lua.raise(
                     state,
                     "{s}: part action {d} {s} must be valid UTF-8 without control characters",
@@ -298,6 +301,7 @@ fn checkInputKeys(state: State, item: c_int, who: []const u8) void {
         if (!std.mem.eql(u8, key, "action") and
             !std.mem.eql(u8, key, "placeholder") and
             !std.mem.eql(u8, key, "label") and
+            !std.mem.eql(u8, key, "icon") and
             !std.mem.eql(u8, key, "value") and
             !std.mem.eql(u8, key, "field") and
             !std.mem.eql(u8, key, "args"))
@@ -310,6 +314,7 @@ fn checkInputKeys(state: State, item: c_int, who: []const u8) void {
 const InputTextOpts = struct {
     max_bytes: usize,
     reject_controls: bool = true,
+    allow_newlines: bool = false,
     keep_empty: bool = false,
 };
 
@@ -332,7 +337,7 @@ fn readInputText(
                 }
                 lua.raise(state, "{s}: input {s} must be valid UTF-8", .{ who, field });
             }
-            if (opts.reject_controls and hasControlChar(raw)) {
+            if (opts.reject_controls and hasControlChar(raw, opts.allow_newlines)) {
                 lua.raise(state, "{s}: input {s} must be valid UTF-8 without control characters", .{ who, field });
             }
             if (raw.len > opts.max_bytes) {
@@ -395,8 +400,12 @@ fn readInputEntry(state: State, arena: Allocator, index: c_int, who: []const u8)
     const label = readInputText(state, arena, item, who, "label", .{
         .max_bytes = max_input_label_bytes,
     });
+    const icon = readInputText(state, arena, item, who, "icon", .{
+        .max_bytes = max_input_icon_bytes,
+    });
     const value = readInputText(state, arena, item, who, "value", .{
         .max_bytes = max_input_value_bytes,
+        .allow_newlines = true,
         .keep_empty = true,
     });
     const field_raw = readInputText(state, arena, item, who, "field", .{
@@ -414,6 +423,7 @@ fn readInputEntry(state: State, arena: Allocator, index: c_int, who: []const u8)
         .action = action,
         .placeholder = placeholder,
         .label = label,
+        .icon = icon,
         .value = value,
         .field = field,
         .args = .{ .text = args_json },

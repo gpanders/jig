@@ -188,7 +188,7 @@ Styled text segments rendered inline in transcripts, tool bodies, notices, and s
 
 #### `application/vnd.jig.input+json`
 
-A declarative single-line text input that dispatches a registered action via `action_run` when submitted.
+A declarative text input that dispatches a registered action via `action_run` when submitted.
 
 ```lua
 {
@@ -197,6 +197,7 @@ A declarative single-line text input that dispatches a registered action via `ac
       action = "review.ask",
       placeholder = "Ask a follow-up question...",
       label = "Ask",
+      icon = "send",
       field = "question",
       args = { surface_id = "mr:42" },
     },
@@ -210,7 +211,8 @@ A declarative single-line text input that dispatches a registered action via `ac
 | `action` | `string` | Yes | 128 bytes | Registered action name invoked via `action_run`. Must be non-empty UTF-8 with no ASCII control characters. |
 | `placeholder` | `string` | No | 256 bytes | Hint text shown when the field is empty. No ASCII control characters. |
 | `label` | `string` | No | 64 bytes | Submit button label. Defaults to `"Submit"` when omitted. No ASCII control characters. |
-| `value` | `string` | No | 4096 bytes | Initial single-line text in the input field. No ASCII control characters. Updating a surface preserves the user's draft unless `value` changes. |
+| `icon` | `string` | No | 64 bytes | Optional submit button icon name (built-in or registered via `ui.options.icons`). No ASCII control characters. |
+| `value` | `string` | No | 4096 bytes | Initial text in the input field (newlines allowed; other ASCII control characters rejected). Updating a surface preserves the user's draft unless `value` changes. |
 | `field` | `string` | No | 64 bytes | Argument key holding the submitted text. Defaults to `"text"`. Must be non-empty with no ASCII control characters. |
 | `args` | `table` (JSON object) | No | 64 KB | Base arguments merged before `[field]`. The submitted text replaces any existing key with the same name as `field`. |
 
@@ -219,7 +221,7 @@ Unknown keys and non-object `args` (such as Lua arrays) are rejected when constr
 Submitting merges `args` with `{ [field] = typed_text }` and sends `action_run` targeting the surface's owning agent (or the pane's agent in a transcript).
 
 - **Web UI:** Renders an inline form with a text field and submit button. Pressing `Enter` or clicking the button submits the action, disables the controls while the request runs, and clears the field on success. On error, the web UI shows an error toast and keeps the typed text.
-- **TUI:** Renders `[ text or placeholder ] [label]` on one row. Clicking the field focuses it and routes text entry, single-line editing shortcuts, and paste into it. Pressing `Enter` or clicking `[label]` submits the action, clears the draft, and returns focus to normal TUI keys. Pressing `Esc` or clicking outside blurs the field while keeping the draft.
+- **TUI:** Renders a full-width, wrapping multiline bordered input box with a hoverable rounded pill submit button (or `[label]` when vector icons are disabled). When `icon` resolves in the icon cache, the button shows the vector icon and plays a one-shot checkmark transition on submit. Clicking the field focuses it and routes text entry, multiline editing shortcuts (`Shift+Enter`, `Alt+Enter`, `Ctrl+J` for newlines), and multiline paste into it. Pressing `Enter` or clicking the submit button dispatches the action, clears the draft, and returns focus to normal TUI keys. Pressing `Esc` or clicking outside blurs the field while keeping the draft.
 - **Fallback:** UIs that do not list `application/vnd.jig.input+json` in `attach.accept` receive the part's `text/plain` (or other accepted) bundle entry instead.
 
 ## Surfaces
