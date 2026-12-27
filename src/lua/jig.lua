@@ -305,10 +305,10 @@ jig.tool.namespaces = {}
 ---@field mime? string Source MIME type (for example `"text/html"` or `"image/svg+xml"`), or `nil` for a fenced code block.
 ---@field lang? string Lowercase language of a fenced code block (for example `"dot"`), or `nil` for a MIME source.
 ---@field data string Raw source bytes. For a fenced code block, its text.
----@field path? string Path to the source artifact on disk, or `nil` for code blocks, surface conversions, and memory-only (`--no-session`) sessions.
+---@field path? string Path to the source artifact on disk, or `nil` for code blocks, surfaces, and memory-only (`--no-session`) sessions.
 ---@field to string Target MIME type the converter declared in `to`.
----@field options? any Options from the UI that requested the conversion, decoded from JSON. The bundled UIs send `{ theme_mode = "dark"|"light", roles = { normal = "#rrggbb", ... } }`, without the roles whose color is unknown. `nil` for surfaces.
----@field ui? string Name of the UI that requested the conversion (for example `"tui"`). `nil` for surfaces.
+---@field options? any Options from the UI that requested the conversion, decoded from JSON. The bundled UIs send `{ theme_mode = "dark"|"light", roles = { normal = "#rrggbb", ... } }`, without the roles whose color is unknown.
+---@field ui? string Name of the UI that requested the conversion (for example `"tui"`).
 
 ---@class jig.ConverterResult Converted representation returned by a converter.
 ---@field mime? string Output MIME type (defaults to the converter's `to`). Jig chooses converters by their declared `to`, so declare the type that the converter usually returns.

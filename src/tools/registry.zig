@@ -925,23 +925,6 @@ pub const Registry = struct {
         return false;
     }
 
-    /// Runs matching converters in registration order until one returns output.
-    pub fn convert(
-        self: *const Registry,
-        arena: Allocator,
-        about: tools.Context.Metadata,
-        request: Converter.Request,
-        accept: []const []const u8,
-        abort: ?*const Latch,
-        notify: ?tools.Notify,
-    ) ?Converter.Output {
-        for (self.converters) |*entry| {
-            const output = runConverter(entry, arena, about, request, accept, abort, notify) catch break;
-            if (output) |res| return res;
-        }
-        return null;
-    }
-
     /// Runs `entry` when it matches. A failure emits a notice and returns null.
     pub fn runConverter(
         entry: *const Converter,

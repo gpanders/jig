@@ -11,6 +11,7 @@ const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
 const Journal = @import("../session/Journal.zig");
 const Runtime = @import("../tools/Runtime.zig");
+const DeferredContent = @import("DeferredContent.zig");
 
 const Surfaces = @This();
 
@@ -52,21 +53,8 @@ pub const CommitInput = struct {
     open: bool = false,
     reuse_body: bool = false,
     reuse_data: bool = false,
-    expected_version: ?u64 = null,
     journal_parts: []const Journal.Display.Part = &.{},
     data_file: []const u8 = "",
-};
-
-/// Owned snapshot of a stored surface, its persistence flag, and its journal parts.
-pub const Snapshot = struct {
-    surface: protocol.Surface,
-    persist: bool,
-    journal_parts: []const Journal.Display.Part = &.{},
-
-    pub fn deinit(self: Snapshot, gpa: Allocator) void {
-        self.surface.deinit(gpa);
-        Journal.freeDisplayParts(gpa, self.journal_parts);
-    }
 };
 
 pub const CommitError = Allocator.Error || error{Retry};
@@ -88,6 +76,7 @@ pub const Change = union(enum) {
 
     pub const Update = struct {
         surface: protocol.Surface,
+        content_ids: []const DeferredContent.Id,
         journal: JournalOp = .none,
     };
 
@@ -101,6 +90,7 @@ pub const Change = union(enum) {
         switch (self) {
             .update => |upd| {
                 upd.surface.deinit(gpa);
+                gpa.free(upd.content_ids);
                 switch (upd.journal) {
                     .none, .remove => {},
                     .upsert => |j| {
@@ -115,8 +105,21 @@ pub const Change = union(enum) {
     }
 };
 
+/// A copy of a surface, and the IDs of its content as `DeferredContent.idsOf`
+/// returns them.
+pub const Listed = struct {
+    surface: protocol.Surface,
+    content_ids: []const DeferredContent.Id,
+
+    pub fn deinit(self: Listed, gpa: Allocator) void {
+        self.surface.deinit(gpa);
+        gpa.free(self.content_ids);
+    }
+};
+
 const Entry = struct {
     surface: protocol.Surface,
+    content_ids: []const DeferredContent.Id,
     persist: bool,
     updated_seq: u64 = 0,
     journal_parts: []const Journal.Display.Part = &.{},
@@ -124,6 +127,7 @@ const Entry = struct {
 
     fn deinit(self: Entry, gpa: Allocator) void {
         self.surface.deinit(gpa);
+        gpa.free(self.content_ids);
         Journal.freeDisplayParts(gpa, self.journal_parts);
         if (self.data_file.len > 0) gpa.free(self.data_file);
     }
@@ -273,6 +277,8 @@ pub fn loadInitial(self: *Surfaces, initial: []const Initial) Allocator.Error!vo
         var surf = try item.surface.dupe(self.gpa);
         surf.open = false;
         errdefer surf.deinit(self.gpa);
+        const content_ids = try DeferredContent.idsOf(self.gpa, surf.agent, surf.parts);
+        errdefer self.gpa.free(content_ids);
         const jparts = try Journal.dupeDisplayParts(self.gpa, item.journal_parts);
         errdefer Journal.freeDisplayParts(self.gpa, jparts);
         const dfile: []const u8 = if (item.data_file.len > 0) try self.gpa.dupe(u8, item.data_file) else "";
@@ -280,6 +286,7 @@ pub fn loadInitial(self: *Surfaces, initial: []const Initial) Allocator.Error!vo
         state.seq += 1;
         try state.entries.append(self.gpa, .{
             .surface = surf,
+            .content_ids = content_ids,
             .persist = true,
             .updated_seq = state.seq,
             .journal_parts = jparts,
@@ -305,20 +312,23 @@ pub fn matchPersisted(self: *Surfaces, id: []const u8, parts: protocol.Body, dat
 /// Commits a surface create or update, enforces per-group LRU limits, and queues loop changes.
 pub fn commitSet(self: *Surfaces, input: CommitInput) CommitError!void {
     assert(input.id.len > 0);
+    const content_ids = try DeferredContent.idsOf(self.gpa, input.agent, input.parts);
+    defer self.gpa.free(content_ids);
     const notify_cb = blk: {
         const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        break :blk try self.commitSetLocked(guard.value, input);
+        break :blk try self.commitSetLocked(guard.value, input, content_ids);
     };
     if (notify_cb) |cb| cb.notify(cb.ctx);
 }
 
-fn commitSetLocked(self: *Surfaces, state: *State, input: CommitInput) CommitError!?Changed {
+fn commitSetLocked(
+    self: *Surfaces,
+    state: *State,
+    input: CommitInput,
+    content_ids: []const DeferredContent.Id,
+) CommitError!?Changed {
     var existing_idx = state.findIndex(input.id);
-    if (input.expected_version) |expected| {
-        const idx = existing_idx orelse return error.Retry;
-        if (state.entries.items[idx].surface.version != expected) return error.Retry;
-    }
     if (input.persist and (input.reuse_body or input.reuse_data)) {
         const idx = existing_idx orelse return error.Retry;
         const entry = state.entries.items[idx];
@@ -342,7 +352,7 @@ fn commitSetLocked(self: *Surfaces, state: *State, input: CommitInput) CommitErr
     else
         input.data_file;
 
-    var new_entry = try buildEntry(self.gpa, input, version, jparts_src, dfile_src);
+    var new_entry = try buildEntry(self.gpa, input, content_ids, version, jparts_src, dfile_src);
     errdefer new_entry.deinit(self.gpa);
 
     const upd_change = try buildUpdateChange(self.gpa, new_entry, was_persisted, input.open);
@@ -417,23 +427,6 @@ fn removeInternal(self: *Surfaces, id: []const u8, time: i64, notify: bool) Allo
     return true;
 }
 
-/// Returns an owned copy of surface `id`, its persistence flag, and its journal parts, or null when absent.
-pub fn snapshot(self: *Surfaces, gpa: Allocator, id: []const u8) Allocator.Error!?Snapshot {
-    const guard = self.state.lock(self.io);
-    defer guard.unlock(self.io);
-    const state = guard.value;
-    const idx = state.findIndex(id) orelse return null;
-    const entry = state.entries.items[idx];
-    const surface = try entry.surface.dupe(gpa);
-    errdefer surface.deinit(gpa);
-    const jparts = try Journal.dupeDisplayParts(gpa, entry.journal_parts);
-    return .{
-        .surface = surface,
-        .persist = entry.persist,
-        .journal_parts = jparts,
-    };
-}
-
 /// Returns an owned copy of surface `id`, or null when absent.
 pub fn get(self: *Surfaces, gpa: Allocator, id: []const u8) Allocator.Error!?protocol.Surface {
     const guard = self.state.lock(self.io);
@@ -444,22 +437,39 @@ pub fn get(self: *Surfaces, gpa: Allocator, id: []const u8) Allocator.Error!?pro
 }
 
 /// Returns owned copies of all active surfaces in creation order.
-pub fn list(self: *Surfaces, gpa: Allocator) Allocator.Error![]const protocol.Surface {
+pub fn list(self: *Surfaces, gpa: Allocator) Allocator.Error![]const Listed {
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     const state = guard.value;
-    if (state.entries.items.len == 0) return &.{};
-    const out = try gpa.alloc(protocol.Surface, state.entries.items.len);
+    const out = try gpa.alloc(Listed, state.entries.items.len);
     var made: usize = 0;
     errdefer {
         for (out[0..made]) |item| item.deinit(gpa);
         gpa.free(out);
     }
     for (state.entries.items) |entry| {
-        out[made] = try entry.surface.dupe(gpa);
+        const surface = try entry.surface.dupe(gpa);
+        errdefer surface.deinit(gpa);
+        out[made] = .{ .surface = surface, .content_ids = try gpa.dupe(DeferredContent.Id, entry.content_ids) };
         made += 1;
     }
     return out;
+}
+
+/// A copy of the source with this ID in `arena`, or null when no surface has it.
+pub fn findContent(self: *Surfaces, arena: Allocator, id: []const u8) Allocator.Error!?DeferredContent.Source {
+    const found = blk: {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        for (guard.value.entries.items) |entry| {
+            const match = DeferredContent.entryOf(entry.surface.parts, entry.content_ids, id) orelse continue;
+            break :blk .{ try arena.dupe(u8, entry.surface.agent), try match.dupe(arena) };
+        }
+        return null;
+    };
+    const agent, const entry = found;
+    const body = try DeferredContent.bodyOf(arena, entry) orelse return null;
+    return .{ .agent = agent, .mime = entry.mime, .body = body };
 }
 
 /// Replaces `client`'s active views for `surface_id`. Returns whether the
@@ -610,27 +620,6 @@ fn equalViews(a: []const protocol.SurfaceView, b: []const protocol.SurfaceView) 
     return true;
 }
 
-/// Returns owned copies of all active surfaces with parts negotiated for `accept`.
-pub fn describeAll(
-    self: *Surfaces,
-    gpa: Allocator,
-    accept: []const []const u8,
-) Allocator.Error![]const protocol.Surface {
-    const raw = try self.list(gpa);
-    if (raw.len == 0) return raw;
-    const out: []protocol.Surface = @constCast(raw);
-    errdefer {
-        for (out) |item| item.deinit(gpa);
-        gpa.free(out);
-    }
-    for (out) |*item| {
-        const filtered = try content.negotiateBody(gpa, item.parts, accept);
-        content.deinitBody(gpa, item.parts);
-        item.parts = filtered;
-    }
-    return out;
-}
-
 /// Reports whether surface `surface_id` allows invoking action `name`.
 pub fn allowsAction(self: *Surfaces, surface_id: []const u8, name: []const u8) bool {
     const guard = self.state.lock(self.io);
@@ -657,6 +646,7 @@ pub fn drainPending(self: *Surfaces) std.ArrayList(Change) {
 fn buildEntry(
     gpa: Allocator,
     input: CommitInput,
+    content_ids: []const DeferredContent.Id,
     version: u64,
     jparts_src: []const Journal.Display.Part,
     dfile_src: []const u8,
@@ -672,11 +662,14 @@ fn buildEntry(
         .updated_ms = input.time,
     }).dupe(gpa);
     errdefer surf.deinit(gpa);
+    const ids = try gpa.dupe(DeferredContent.Id, content_ids);
+    errdefer gpa.free(ids);
     const jparts = try Journal.dupeDisplayParts(gpa, jparts_src);
     errdefer Journal.freeDisplayParts(gpa, jparts);
     const dfile: []const u8 = if (dfile_src.len > 0) try gpa.dupe(u8, dfile_src) else "";
     return .{
         .surface = surf,
+        .content_ids = ids,
         .persist = input.persist,
         .journal_parts = jparts,
         .data_file = dfile,
@@ -692,6 +685,8 @@ fn buildUpdateChange(
     var surf = try entry.surface.dupe(gpa);
     errdefer surf.deinit(gpa);
     surf.open = open;
+    const ids = try gpa.dupe(DeferredContent.Id, entry.content_ids);
+    errdefer gpa.free(ids);
     const journal_op: Change.JournalOp = if (entry.persist) blk: {
         const jparts = try Journal.dupeDisplayParts(gpa, entry.journal_parts);
         errdefer Journal.freeDisplayParts(gpa, jparts);
@@ -706,7 +701,7 @@ fn buildUpdateChange(
         .remove
     else
         .none;
-    return .{ .surface = surf, .journal = journal_op };
+    return .{ .surface = surf, .content_ids = ids, .journal = journal_op };
 }
 
 test "separate LRU eviction limits keep persisted and non-persisted groups isolated" {
@@ -897,14 +892,6 @@ test "commitSet emits open hint only on live change and keeps stored surface ope
         testing.allocator.free(listed);
     }
     try testing.expectEqual(@as(usize, 2), listed.len);
-    try testing.expect(!listed[0].open);
-    try testing.expect(!listed[1].open);
-
-    const described = try store.describeAll(testing.allocator, &.{});
-    defer {
-        for (described) |item| item.deinit(testing.allocator);
-        testing.allocator.free(described);
-    }
-    try testing.expectEqual(@as(usize, 2), described.len);
-    try testing.expect(!described[1].open);
+    try testing.expect(!listed[0].surface.open);
+    try testing.expect(!listed[1].surface.open);
 }

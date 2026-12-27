@@ -568,9 +568,7 @@ end)
 
 ### Converters (`jig.converter`)
 
-Register converters during `init.lua` with `jig.converter`. A converter accepts MIME types, languages of fenced code blocks, or both. Jig runs them when a UI requests [content that it cannot show](protocol.md#deferred-content), such as an item of the `display` tool, with the options of that UI.
-
-For the parts of a surface, Jig runs matching converters in registration order when `jig.ui.surfaces.set` stores a part whose MIME type is not already `image/png`, `text/markdown`, `text/plain`, `text/x-diff`, or `application/vnd.jig.*`, no `image/png` or `text/markdown` sibling is present, and a converter targets one of these two types. These conversions run asynchronously with a content-hash cache and patch the stored surface with a quiet `surface_updated` once ready.
+Register converters during `init.lua` with `jig.converter`. A converter accepts MIME types, languages of fenced code blocks, or both. Jig runs them with the options of a UI when that UI requests [deferred content](protocol.md#deferred-content), such as an item of the `display` tool or a part of a surface.
 
 ```lua
 jig.converter {

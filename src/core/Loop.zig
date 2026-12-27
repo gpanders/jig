@@ -21,6 +21,7 @@ const models = @import("../providers/models.zig");
 const provider = @import("../providers/provider.zig");
 const session_dirs = @import("../session/dirs.zig");
 const Journal = @import("../session/Journal.zig");
+const Converter = @import("../tools/registry.zig").Converter;
 const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
 const SurfaceViewChange = @import("../tools/registry.zig").SurfaceViewChange;
 const tools = @import("../tools/tools.zig");
@@ -29,10 +30,12 @@ const cache = @import("cache.zig");
 const connection = @import("connection.zig");
 const ContentQueue = @import("ContentQueue.zig");
 const Core = @import("core.zig").Core;
+const DeferredContent = @import("DeferredContent.zig");
 const Outbox = @import("Outbox.zig");
 const replay_records = @import("replay.zig");
 const Run = @import("Run.zig");
 const Session = @import("Session.zig");
+const Surfaces = @import("Surfaces.zig");
 const agent_tree = @import("tree.zig");
 const Vars = @import("Vars.zig");
 
@@ -208,6 +211,8 @@ const Clients = struct {
     returned: ?ReturnedPrompts = null,
     /// Borrowed from `Loop.custom_actions`, used to filter `.actions` per UI.
     custom_actions: []const actions.Scoped = &.{},
+    /// Content of the surface that is being sent.
+    offer: ?DeferredContent.Offer = null,
     /// Whether the results sent now belong to calls of a reply that the
     /// session did not record.
     dropping: bool = false,
@@ -837,7 +842,7 @@ const Clients = struct {
                 disp.parts = filtered;
             },
             .surface_updated => |*surf| {
-                const filtered = tools.content.negotiateBody(gpa, surf.parts, accept) catch return out;
+                const filtered = offeredBody(gpa, surf.parts, accept, self.offer) catch return out;
                 tools.content.deinitBody(gpa, surf.parts);
                 surf.parts = filtered;
             },
@@ -894,7 +899,7 @@ const Clients = struct {
             .job_ended => |*v| &v.result,
             else => return copy,
         };
-        const filtered = try tools.content.negotiateBody(gpa, body_ptr.*, accept);
+        const filtered = try offeredBody(gpa, body_ptr.*, accept, if (copy == .surface_updated) self.offer else null);
         tools.content.deinitBody(gpa, body_ptr.*);
         body_ptr.* = filtered;
         return copy;
@@ -2638,7 +2643,8 @@ fn flushSurfaces(self: *Loop) void {
                     .remove => self.journalSurfaceRemove(upd.surface.id, upd.surface.updated_ms),
                     .upsert => |j| self.journalSurfaceUpsert(upd.surface, j.parts, j.data, j.data_file),
                 }
-                self.send(.{ .surface_updated = upd.surface });
+                defer self.core.gpa.free(upd.content_ids);
+                self.sendSurface(upd.surface, upd.content_ids);
             },
         }
     }
@@ -2736,12 +2742,100 @@ fn sendSurfaces(self: *Loop) void {
     const items = self.core.surfaces.list(gpa) catch return;
     defer gpa.free(items);
     for (items) |item| {
-        self.send(.{ .surface_updated = item });
+        defer gpa.free(item.content_ids);
+        self.sendSurface(item.surface, item.content_ids);
     }
 }
 
+fn sendSurface(self: *Loop, surface: protocol.Surface, ids: []const DeferredContent.Id) void {
+    self.clients.offer = .{ .ids = ids, .converters = self.core.currentRegistry().converters };
+    defer self.clients.offer = null;
+    self.send(.{ .surface_updated = surface });
+}
+
+/// Surfaces for which a client receives other references with the converters
+/// `next`.
+fn surfacesChangedBy(self: *Loop, next: []const Converter) Allocator.Error![]const Surfaces.Listed {
+    const gpa = self.core.gpa;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const items = try self.core.surfaces.list(gpa);
+    defer gpa.free(items);
+    var changed: std.ArrayList(Surfaces.Listed) = .empty;
+    errdefer {
+        for (changed.items) |item| item.deinit(gpa);
+        changed.deinit(gpa);
+    }
+    var rest: usize = 0;
+    errdefer for (items[rest..]) |item| item.deinit(gpa);
+    while (rest < items.len) {
+        const item = items[rest];
+        const same = try self.sameReferences(&arena_state, item, next);
+        if (!same) try changed.append(gpa, item) else item.deinit(gpa);
+        rest += 1;
+    }
+    return changed.toOwnedSlice(gpa);
+}
+
+fn sameReferences(
+    self: *Loop,
+    arena_state: *std.heap.ArenaAllocator,
+    item: Surfaces.Listed,
+    next: []const Converter,
+) Allocator.Error!bool {
+    const offer: DeferredContent.Offer = .{
+        .ids = item.content_ids,
+        .converters = self.core.currentRegistry().converters,
+    };
+    for (self.clients.uis.items) |ui| {
+        defer _ = arena_state.reset(.retain_capacity);
+        const accept = self.clients.acceptOf(ui.peer.serial);
+        if (!try offer.sameWith(arena_state.allocator(), next, item.surface.parts, accept)) return false;
+    }
+    return true;
+}
+
+/// Copy of `body` with the content that a client accepts, and references to
+/// the content of `offer` that the client can request.
+fn offeredBody(
+    gpa: Allocator,
+    body: tools.content.Body,
+    accept: []const []const u8,
+    offer: ?DeferredContent.Offer,
+) Allocator.Error!tools.content.Body {
+    const offered = offer orelse return tools.content.negotiateBody(gpa, body, accept);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const referred = try offered.refer(arena_state.allocator(), body, accept);
+    return tools.content.negotiateBody(gpa, referred, accept);
+}
+
 fn describeSurfaces(self: *Loop, accept: []const []const u8) Allocator.Error![]const protocol.Surface {
-    return self.core.surfaces.describeAll(self.core.gpa, accept);
+    const gpa = self.core.gpa;
+    const items = try self.core.surfaces.list(gpa);
+    defer {
+        for (items) |item| item.deinit(gpa);
+        gpa.free(items);
+    }
+    const out = try gpa.alloc(protocol.Surface, items.len);
+    var made: usize = 0;
+    errdefer {
+        for (out[0..made]) |surface| surface.deinit(gpa);
+        gpa.free(out);
+    }
+    for (items) |item| {
+        var head = item.surface;
+        head.parts = &.{};
+        var surface = try head.dupe(gpa);
+        errdefer surface.deinit(gpa);
+        surface.parts = try offeredBody(gpa, item.surface.parts, accept, .{
+            .ids = item.content_ids,
+            .converters = self.core.currentRegistry().converters,
+        });
+        out[made] = surface;
+        made += 1;
+    }
+    return out;
 }
 
 fn status(self: *Loop, reply: Reply, req: protocol.StatusRequest) void {
@@ -4358,8 +4452,13 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     if (core.caller) |old_caller| if (old_caller.set_changed) |set| set(old_caller.ctx, null);
     if (old_vars) |vars| vars.setChanged(null);
 
+    const converted: []const Surfaces.Listed = self.surfacesChangedBy(ready.registry.converters) catch blk: {
+        self.lose(self.rootAgent(), .surface_updated);
+        break :blk &.{};
+    };
+    defer core.gpa.free(converted);
     core.setRegistry(ready.registry);
-    core.surface_converters.clearCache();
+    core.converter_pool.clearCache();
     const next_vars = ready.vars orelse &core.owned_vars;
     if (old_vars) |prev| if (prev != next_vars) {
         // ziglint-ignore: Z026
@@ -4407,6 +4506,10 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     } else |_| {}
 
     self.reloadContent();
+    for (converted) |item| {
+        defer core.gpa.free(item.content_ids);
+        self.sendSurface(item.surface, item.content_ids);
+    }
     self.publish();
     self.refreshAttachedUis();
     self.answer(event.reply, .{ .restart = .reloaded });
@@ -4423,7 +4526,7 @@ fn ensureFreshPlace(agent: *Node) bool {
 }
 
 fn maybeReclaimReload(self: *Loop) void {
-    if (!self.atSafePointWith(true) or !self.quiescent_workers.idle() or !self.core.surface_converters.idle()) return;
+    if (!self.atSafePointWith(true) or !self.quiescent_workers.idle() or !self.core.converter_pool.idle()) return;
     const caller_idle = if (self.core.caller) |caller|
         if (caller.idle) |is_idle| is_idle(caller.ctx) else true
     else

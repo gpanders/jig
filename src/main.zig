@@ -741,8 +741,8 @@ test {
     _ = @import("core/compaction.zig");
     _ = @import("core/cache.zig");
     _ = @import("core/ContentQueue.zig");
+    _ = @import("core/ConverterPool.zig");
     _ = @import("core/DeferredContent.zig");
-    _ = @import("core/SurfaceConverter.zig");
     _ = @import("providers/config.zig");
     _ = @import("providers/auth.zig");
     _ = @import("providers/catalog.zig");

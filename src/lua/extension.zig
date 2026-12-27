@@ -15063,7 +15063,8 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
 
         var abort: Latch = .{};
         const arena = t.dir.arena();
-        const html_res = made.convert(
+        const html_res = firstConversion(
+            made,
             arena,
             .{},
             .{ .source = .{ .mime = "text/html" }, .data = "<h1>Hi</h1>" },
@@ -15074,7 +15075,8 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
         try testing.expectEqualStrings("image/png", html_res.mime);
         try testing.expectEqualStrings("\x89PNG\r\n\x1a\nfrom-string", html_res.data);
 
-        const fallback_res = made.convert(
+        const fallback_res = firstConversion(
+            made,
             arena,
             .{},
             .{ .source = .{ .mime = "text/html" }, .data = "skip" },
@@ -15085,7 +15087,8 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
         try testing.expectEqualStrings("image/png", fallback_res.mime);
         try testing.expectEqualStrings("\x89PNG\r\n\x1a\nfallback-data", fallback_res.data);
 
-        const svg_res = made.convert(
+        const svg_res = firstConversion(
+            made,
             arena,
             .{},
             .{ .source = .{ .mime = "image/svg+xml" }, .data = "<svg/>" },
@@ -15098,7 +15101,8 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
 
         try testing.expectEqual(
             null,
-            made.convert(
+            firstConversion(
+                made,
                 arena,
                 .{},
                 .{ .source = .{ .mime = "text/plain" }, .data = "hi" },
@@ -15158,7 +15162,7 @@ test "jig.converter matches the language of a fenced code block without regard t
 
         var abort: Latch = .{};
         const arena = t.dir.arena();
-        const from_block = made.convert(arena, .{}, .{
+        const from_block = firstConversion(made, arena, .{}, .{
             .source = .{ .lang = "DOT" },
             .data = "digraph {}",
             .options = "{\"colors\":[\"#fff\"],\"scale\":2}",
@@ -15166,7 +15170,7 @@ test "jig.converter matches the language of a fenced code block without regard t
         }, &accept_svg, &abort, notices.sink()).?;
         try testing.expectEqualStrings("image/svg+xml", from_block.mime);
         try testing.expectEqualStrings("<svg/>", from_block.data);
-        _ = made.convert(arena, .{}, .{
+        _ = firstConversion(made, arena, .{}, .{
             .source = .{ .mime = "text/vnd.graphviz" },
             .data = "graph {}",
         }, &accept_svg, &abort, notices.sink()).?;
@@ -15184,6 +15188,24 @@ test "jig.converter matches the language of a fenced code block without regard t
             \\assert(input.options == nil and input.ui == nil)
         );
     }
+}
+
+/// The output of the first converter that returns one.
+fn firstConversion(
+    reg: registry.Registry,
+    arena: Allocator,
+    about: tools.Context.Metadata,
+    request: registry.Converter.Request,
+    accept: []const []const u8,
+    abort: *const Latch,
+    sink: tools.Notify,
+) ?registry.Converter.Output {
+    for (reg.converters) |*entry| {
+        const run = registry.Registry.runConverter;
+        const output = run(entry, arena, about, request, accept, abort, sink) catch return null;
+        if (output) |made| return made;
+    }
+    return null;
 }
 
 test "a converter fails with a notice when the options are invalid JSON" {
@@ -15206,7 +15228,7 @@ test "a converter fails with a notice when the options are invalid JSON" {
             var notices: Notices = .{};
             defer notices.deinit();
             var abort: Latch = .{};
-            try testing.expectEqual(null, made.convert(t.dir.arena(), .{}, .{
+            try testing.expectEqual(null, firstConversion(made, t.dir.arena(), .{}, .{
                 .source = .{ .lang = "dot" },
                 .data = "digraph {}",
                 .options = options,
@@ -23231,7 +23253,7 @@ test "extension ctx.async canceled child dialog wait cleans host waits and Host 
     }
 }
 
-test "surface converter runs Lua jig.converter from Lua jig.action without deadlocking" {
+test "a Lua converter converts the content of a surface that a Lua action sets" {
     const io = testing.io;
     var t: TestHost = undefined;
     try t.init(io, .{});
@@ -23331,40 +23353,31 @@ test "surface converter runs Lua jig.converter from Lua jig.action without deadl
         } },
     }));
     try log.waitFor(.response, 3);
-    try log.waitFor(.surface_updated, 2);
+    try log.waitFor(.surface_updated, 1);
     log.collect();
+    const surface = for (log.events.items) |event| {
+        if (event == .surface_updated) break event.surface_updated;
+    } else return error.TestExpectedEqual;
+    try testing.expect(surface.open);
+    try testing.expectEqualStrings("Circle diagram", surface.parts[0].bundle.plain().?);
 
-    var saw_open = false;
-    var saw_png = false;
-    for (log.events.items) |ev| {
-        if (ev != .surface_updated) continue;
-        const surf = ev.surface_updated;
-        if (surf.open) saw_open = true;
-        if (surf.parts[0].bundle.get("image/png")) |val| {
-            try testing.expect(!surf.open);
-            var want_buf: [64]u8 = undefined;
-            const want = std.base64.standard.Encoder.encode(&want_buf, "\x89PNG\r\n\x1a\nfrom-lua");
-            try testing.expectEqualStrings(want, val.text);
-            saw_png = true;
-        }
+    for (3..5) |id| {
+        try testing.expect(link.requests().send(.{ .id = @intCast(id), .method = .{ .content_read = .{
+            .id = try testing.allocator.dupe(u8, surface.parts[0].deferred.?.id),
+        } } }));
+        try log.waitFor(.response, id + 1);
+        log.collect();
+        const result = log.events.items[log.events.items.len - 1].response.outcome.result.content_read.?;
+        try testing.expectEqualStrings("image/png", result.mime);
+        var want_buf: [64]u8 = undefined;
+        const want = std.base64.standard.Encoder.encode(&want_buf, "\x89PNG\r\n\x1a\nfrom-lua");
+        try testing.expectEqualStrings(want, result.value.text);
     }
-    try testing.expect(saw_open);
-    try testing.expect(saw_png);
-
-    try testing.expect(link.requests().send(.{
-        .id = 3,
-        .method = .{ .action_run = .{
-            .agent = try testing.allocator.dupe(u8, "s"),
-            .name = try testing.allocator.dupe(u8, "demo.show_diagram"),
-        } },
-    }));
-    try log.waitFor(.response, 4);
-    try log.waitFor(.surface_updated, 3);
     const count_res = t.call("convert_count", "{}");
     try testing.expectEqualStrings("1", count_res.text);
 }
 
-test "surface converter interrupts blocking Lua jig.converter on core stop without panicking" {
+test "a core that stops interrupts a running Lua converter" {
     const io = testing.io;
     var t: TestHost = undefined;
     try t.init(io, .{});
@@ -23421,8 +23434,11 @@ test "surface converter interrupts blocking Lua jig.converter on core stop witho
 
     const link = try core.connect(log.deliveries(), null);
     defer link.close();
+    const accept = try testing.allocator.alloc([]const u8, 1);
+    accept[0] = try testing.allocator.dupe(u8, "image/png");
     try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{
         .version = protocol.version,
+        .accept = accept,
     } } }));
     try testing.expect(link.requests().send(.{
         .id = 1,
@@ -23436,6 +23452,12 @@ test "surface converter interrupts blocking Lua jig.converter on core stop witho
         } },
     }};
     try core.setSurface(.{ .id = "blocking", .title = "Blocking", .parts = &parts });
+    try log.waitFor(.surface_updated, 1);
+    log.collect();
+    const surface = log.events.items[log.events.items.len - 1].surface_updated;
+    try testing.expect(link.requests().send(.{ .id = 2, .method = .{ .content_read = .{
+        .id = try testing.allocator.dupe(u8, surface.parts[0].deferred.?.id),
+    } } }));
     try log.waitFor(.notice, 1);
 
     core.stop();

@@ -1,4 +1,4 @@
-//! Content-hash cached asynchronous MIME converter for session surface parts.
+//! Runs converters in background tasks and caches their recent results.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -9,7 +9,6 @@ const Latch = @import("../base/Latch.zig");
 const Locked = @import("../base/locked.zig").Locked;
 const actions = @import("../protocol/actions.zig");
 const content = @import("../protocol/content.zig");
-const protocol = @import("../protocol/protocol.zig");
 const Journal = @import("../session/Journal.zig");
 const registry = @import("../tools/registry.zig");
 const Registry = registry.Registry;
@@ -17,18 +16,12 @@ const tools = @import("../tools/tools.zig");
 const ContentQueue = @import("ContentQueue.zig");
 const Core = @import("core.zig").Core;
 
-const SurfaceConverter = @This();
+const ConverterPool = @This();
 
 const log = std.log.scoped(.core);
 
-/// Target MIME types produced by automatic surface converters.
-pub const display_targets = [_][]const u8{ "image/png", content.mime_markdown };
-
-/// SHA-256 digest of a convertible part's raw payload bytes.
+/// SHA-256 digest that identifies a conversion.
 pub const Digest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
-
-/// Maximum concurrent background surface conversion tasks.
-pub const max_in_flight: u32 = 16;
 
 const max_cache_entries: u32 = 64;
 const max_cache_bytes: usize = 32 * 1024 * 1024;
@@ -37,19 +30,6 @@ const max_cache_bytes: usize = 32 * 1024 * 1024;
 pub const Cached = struct {
     mime: []const u8,
     value: []const u8,
-};
-
-/// Uncached convertible payload discovered in a surface body.
-pub const Pending = struct {
-    source_mime: []const u8,
-    digest: Digest,
-    raw_bytes: []const u8,
-};
-
-/// Result of preparing a surface body against the conversion cache.
-pub const Prepared = struct {
-    parts: protocol.Body,
-    missing: []const Pending = &.{},
 };
 
 const CacheEntry = struct {
@@ -70,83 +50,15 @@ const CacheEntry = struct {
     }
 };
 
-const InFlight = struct {
-    source_mime: []const u8,
-    digest: Digest,
-    waiting_surfaces: std.ArrayList([]const u8) = .empty,
-
-    fn addSurface(self: *InFlight, gpa: Allocator, surface_id: []const u8) Allocator.Error!void {
-        for (self.waiting_surfaces.items) |existing| {
-            if (std.mem.eql(u8, existing, surface_id)) return;
-        }
-        const copy = try gpa.dupe(u8, surface_id);
-        errdefer gpa.free(copy);
-        try self.waiting_surfaces.append(gpa, copy);
-    }
-
-    fn deinit(self: *InFlight, gpa: Allocator) void {
-        gpa.free(self.source_mime);
-        freeStringList(gpa, &self.waiting_surfaces);
-        self.* = undefined;
-    }
-};
-
-const Job = struct {
-    source_mime: []const u8,
-    digest: Digest,
-    raw_bytes: []const u8,
-    agent_id: []const u8,
-
-    fn create(
-        gpa: Allocator,
-        source_mime: []const u8,
-        digest: Digest,
-        raw_bytes: []const u8,
-        agent_id: []const u8,
-    ) Allocator.Error!*Job {
-        const job = try gpa.create(Job);
-        errdefer gpa.destroy(job);
-        const mime_copy = try gpa.dupe(u8, source_mime);
-        errdefer gpa.free(mime_copy);
-        const raw_copy = try gpa.dupe(u8, raw_bytes);
-        errdefer gpa.free(raw_copy);
-        const agent_copy: []const u8 = if (agent_id.len > 0) try gpa.dupe(u8, agent_id) else "";
-        job.* = .{
-            .source_mime = mime_copy,
-            .digest = digest,
-            .raw_bytes = raw_copy,
-            .agent_id = agent_copy,
-        };
-        return job;
-    }
-
-    fn deinit(self: *Job, gpa: Allocator) void {
-        gpa.free(self.source_mime);
-        gpa.free(self.raw_bytes);
-        if (self.agent_id.len > 0) gpa.free(self.agent_id);
-        gpa.destroy(self);
-    }
-};
-
 const State = struct {
     cache: std.ArrayList(CacheEntry) = .empty,
     cache_bytes: usize = 0,
     tick: u64 = 0,
-    in_flight: std.ArrayList(InFlight) = .empty,
     active: u32 = 0,
     stopped: bool = false,
 
     fn findCache(self: *const State, source_mime: []const u8, digest: Digest) ?usize {
         for (self.cache.items, 0..) |entry, idx| {
-            if (std.mem.eql(u8, entry.source_mime, source_mime) and std.mem.eql(u8, &entry.digest, &digest)) {
-                return idx;
-            }
-        }
-        return null;
-    }
-
-    fn findInFlight(self: *const State, source_mime: []const u8, digest: Digest) ?usize {
-        for (self.in_flight.items, 0..) |entry, idx| {
             if (std.mem.eql(u8, entry.source_mime, source_mime) and std.mem.eql(u8, &entry.digest, &digest)) {
                 return idx;
             }
@@ -242,28 +154,26 @@ io: Io,
 group: Io.Group = .init,
 state: Locked(State) = .init(.{}),
 
-pub fn init(gpa: Allocator, io: Io) SurfaceConverter {
+pub fn init(gpa: Allocator, io: Io) ConverterPool {
     return .{ .gpa = gpa, .io = io };
 }
 
-pub fn deinit(self: *SurfaceConverter) void {
+pub fn deinit(self: *ConverterPool) void {
     assert(self.state.inner.active == 0);
-    assert(self.state.inner.in_flight.items.len == 0);
     for (self.state.inner.cache.items) |entry| entry.deinit(self.gpa);
     self.state.inner.cache.deinit(self.gpa);
-    self.state.inner.in_flight.deinit(self.gpa);
     self.* = undefined;
 }
 
 /// Reports whether no background conversion tasks are currently running.
-pub fn idle(self: *SurfaceConverter) bool {
+pub fn idle(self: *ConverterPool) bool {
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     return guard.value.active == 0;
 }
 
 /// Drops all cached conversions, for example after reloading extension converters.
-pub fn clearCache(self: *SurfaceConverter) void {
+pub fn clearCache(self: *ConverterPool) void {
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     const state = guard.value;
@@ -273,243 +183,22 @@ pub fn clearCache(self: *SurfaceConverter) void {
 }
 
 /// Prevents new background conversion tasks from starting.
-pub fn beginStop(self: *SurfaceConverter) void {
+pub fn beginStop(self: *ConverterPool) void {
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     guard.value.stopped = true;
 }
 
 /// Stops accepting new conversions, cancels in-flight tasks, and waits for them to exit.
-pub fn cancelAndJoin(self: *SurfaceConverter) void {
+pub fn cancelAndJoin(self: *ConverterPool) void {
     self.beginStop();
     self.group.cancel(self.io);
     assert(self.idle());
 }
 
-/// Reports whether `mime` is rendered natively without conversion.
-pub fn isNativeMime(mime: []const u8) bool {
-    return std.mem.eql(u8, mime, "image/png") or
-        std.mem.eql(u8, mime, content.mime_markdown) or
-        std.mem.eql(u8, mime, content.mime_mermaid) or
-        std.mem.eql(u8, mime, content.mime_plain) or
-        std.mem.eql(u8, mime, content.mime_diff) or
-        std.mem.startsWith(u8, mime, "application/vnd.jig.");
-}
-
-/// Reports whether `bundle` already contains a target MIME representation.
-pub fn hasTargetSibling(bundle: content.Bundle) bool {
-    for (bundle.entries) |entry| {
-        for (display_targets) |target| {
-            if (std.mem.eql(u8, entry.mime, target)) return true;
-        }
-    }
-    return false;
-}
-
-/// Decodes `entry` into raw bytes for hashing and converter input, or null when unsupported or empty.
-pub fn extractRawBytes(arena: Allocator, entry: content.Bundle.Entry) Allocator.Error!?[]const u8 {
-    const raw_text = switch (entry.value) {
-        .text => |t| t,
-        .json => |j| j,
-        .segments => return null,
-    };
-    if (raw_text.len == 0) return null;
-    if (!Journal.isBinaryArtifactMime(entry.mime)) return raw_text;
-    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(raw_text) catch return null;
-    if (dec_len == 0) return null;
-    const buf = try arena.alloc(u8, dec_len);
-    std.base64.standard.Decoder.decode(buf, raw_text) catch return null;
-    return buf;
-}
-
-/// Computes the SHA-256 content hash of `bytes`.
-pub fn sha256(bytes: []const u8) Digest {
-    var out: Digest = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
-    return out;
-}
-
-/// Attaches cached conversions to `body` synchronously and returns any uncached items to run asynchronously.
-pub fn prepare(
-    self: *SurfaceConverter,
-    arena: Allocator,
-    reg: *const Registry,
-    body: protocol.Body,
-) Allocator.Error!Prepared {
-    if (reg.converters.len == 0 or body.len == 0) return .{ .parts = body };
-    var missing: std.ArrayList(Pending) = .empty;
-    const res = try self.prepareParts(arena, reg, body, &missing, 0);
-    return .{ .parts = res.parts, .missing = missing.items };
-}
-
-const PreparedSlice = struct {
-    parts: protocol.Body,
-    changed: bool,
-};
-
-fn prepareParts(
-    self: *SurfaceConverter,
-    arena: Allocator,
-    reg: *const Registry,
-    body: protocol.Body,
-    missing: *std.ArrayList(Pending),
-    depth: usize,
-) Allocator.Error!PreparedSlice {
-    if (body.len == 0 or depth >= content.max_depth) return .{ .parts = body, .changed = false };
-    const hits = try arena.alloc(?Cached, body.len);
-    @memset(hits, null);
-    const child_slices = try arena.alloc(protocol.Body, body.len);
-    var any_change = false;
-
-    for (body, 0..) |part, idx| {
-        if (try findConvertibleEntry(arena, reg, part.bundle)) |candidate| {
-            if (try self.lookup(arena, candidate.source_mime, candidate.digest)) |cached| {
-                hits[idx] = cached;
-                any_change = true;
-            } else if (!containsPending(missing.items, candidate.source_mime, candidate.digest)) {
-                try missing.append(arena, candidate);
-            }
-        }
-        if (part.parts.len > 0) {
-            const sub = try self.prepareParts(arena, reg, part.parts, missing, depth + 1);
-            child_slices[idx] = sub.parts;
-            if (sub.changed) any_change = true;
-        } else {
-            child_slices[idx] = part.parts;
-        }
-    }
-    if (!any_change) return .{ .parts = body, .changed = false };
-
-    const patched = try arena.alloc(content.Part, body.len);
-    for (body, hits, child_slices, patched) |part, maybe_hit, children, *dst| {
-        dst.* = part;
-        dst.parts = children;
-        if (maybe_hit) |hit| {
-            dst.bundle = try appendBundleEntry(arena, part.bundle, hit.mime, hit.value);
-        }
-    }
-    return .{ .parts = patched, .changed = true };
-}
-
-/// Schedules background conversion tasks for `missing` after `surface_id` has been committed.
-pub fn schedule(
-    self: *SurfaceConverter,
-    core: *Core,
-    surface_id: []const u8,
-    agent_id: []const u8,
-    missing: []const Pending,
-) Allocator.Error!void {
-    if (missing.len == 0) return;
-    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    for (missing) |item| {
-        const late_hit: ?Cached = blk: {
-            const guard = self.state.lock(self.io);
-            defer guard.unlock(self.io);
-            const state = guard.value;
-            if (state.stopped) return;
-            if (try state.lookupCopy(arena, item.source_mime, item.digest)) |hit| {
-                break :blk hit;
-            }
-            if (state.findInFlight(item.source_mime, item.digest)) |idx| {
-                try state.in_flight.items[idx].addSurface(self.gpa, surface_id);
-                break :blk null;
-            }
-            if (state.active >= max_in_flight) break :blk null;
-
-            var flight: InFlight = .{
-                .source_mime = try self.gpa.dupe(u8, item.source_mime),
-                .digest = item.digest,
-            };
-            errdefer flight.deinit(self.gpa);
-            try flight.addSurface(self.gpa, surface_id);
-
-            const job = try Job.create(self.gpa, item.source_mime, item.digest, item.raw_bytes, agent_id);
-            errdefer job.deinit(self.gpa);
-            try state.in_flight.append(self.gpa, flight);
-            self.group.concurrent(self.io, runJob, .{ self, core, job }) catch {
-                var dropped = state.in_flight.pop();
-                if (dropped) |*entry| entry.deinit(self.gpa);
-                job.deinit(self.gpa);
-                break :blk null;
-            };
-            state.active += 1;
-            break :blk null;
-        };
-        if (late_hit) |hit| {
-            core.patchSurfaceConverted(surface_id, item.source_mime, item.digest, hit.mime, hit.value) catch |err| {
-                log.warn("cannot patch cached surface conversion for {s}: {t}", .{ surface_id, err });
-            };
-        }
-    }
-}
-
-/// Patched body plus pre-order DFS per-part mask of parts that received the converted entry.
-pub const PatchedBody = struct {
-    parts: protocol.Body,
-    patched: []const bool,
-};
-
-/// Returns a copy of `body` with `(target_mime, wire_value)` attached to parts matching `(source_mime, digest)`,
-/// or null when no part matched.
-pub fn patchBody(
-    arena: Allocator,
-    body: protocol.Body,
-    source_mime: []const u8,
-    digest: Digest,
-    target_mime: []const u8,
-    wire_value: []const u8,
-) Allocator.Error!?PatchedBody {
-    var flags: std.ArrayList(bool) = .empty;
-    var matched_any = false;
-    const out = try patchParts(arena, body, source_mime, digest, target_mime, wire_value, &flags, &matched_any, 0);
-    return if (matched_any) .{ .parts = out, .patched = flags.items } else null;
-}
-
-fn patchParts(
-    arena: Allocator,
-    body: protocol.Body,
-    source_mime: []const u8,
-    digest: Digest,
-    target_mime: []const u8,
-    wire_value: []const u8,
-    flags: *std.ArrayList(bool),
-    matched_any: *bool,
-    depth: usize,
-) Allocator.Error!protocol.Body {
-    if (body.len == 0 or depth >= content.max_depth) return body;
-    const out = try arena.alloc(content.Part, body.len);
-    for (body, out) |part, *dst| {
-        dst.* = part;
-        const flag_idx = flags.items.len;
-        try flags.append(arena, false);
-        if (!hasTargetSibling(part.bundle) and try bundleMatches(arena, part.bundle, source_mime, digest)) {
-            dst.bundle = try appendBundleEntry(arena, part.bundle, target_mime, wire_value);
-            flags.items[flag_idx] = true;
-            matched_any.* = true;
-        }
-        if (part.parts.len > 0) {
-            dst.parts = try patchParts(
-                arena,
-                part.parts,
-                source_mime,
-                digest,
-                target_mime,
-                wire_value,
-                flags,
-                matched_any,
-                depth + 1,
-            );
-        }
-    }
-    return out;
-}
-
 /// Returns a copy of a cached conversion.
 pub fn lookup(
-    self: *SurfaceConverter,
+    self: *ConverterPool,
     arena: Allocator,
     source_mime: []const u8,
     digest: Digest,
@@ -520,7 +209,7 @@ pub fn lookup(
 }
 
 /// Caches `value` as the conversion of `digest`.
-pub fn store(self: *SurfaceConverter, source: []const u8, digest: Digest, value: Cached) void {
+pub fn store(self: *ConverterPool, source: []const u8, digest: Digest, value: Cached) void {
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     if (guard.value.stopped) return;
@@ -531,7 +220,7 @@ pub fn store(self: *SurfaceConverter, source: []const u8, digest: Digest, value:
 
 /// Starts the work of a queued request. Posts `content_ready` to the loop when
 /// it ends.
-pub fn start(self: *SurfaceConverter, core: *Core, job: *ContentQueue.Job) error{Unavailable}!void {
+pub fn start(self: *ConverterPool, core: *Core, job: *ContentQueue.Job) error{Unavailable}!void {
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     if (guard.value.stopped) return error.Unavailable;
@@ -539,7 +228,7 @@ pub fn start(self: *SurfaceConverter, core: *Core, job: *ContentQueue.Job) error
     guard.value.active += 1;
 }
 
-fn runQueued(self: *SurfaceConverter, core: *Core, job: *ContentQueue.Job) void {
+fn runQueued(self: *ConverterPool, core: *Core, job: *ContentQueue.Job) void {
     if (!core.stopping.isSet()) {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
@@ -560,7 +249,7 @@ fn runQueued(self: *SurfaceConverter, core: *Core, job: *ContentQueue.Job) void 
 }
 
 fn runBlock(
-    self: *SurfaceConverter,
+    self: *ConverterPool,
     arena: Allocator,
     core: *Core,
     job: *ContentQueue.Job,
@@ -576,7 +265,7 @@ fn runBlock(
 }
 
 fn runContent(
-    self: *SurfaceConverter,
+    self: *ConverterPool,
     arena: Allocator,
     core: *Core,
     job: *ContentQueue.Job,
@@ -618,7 +307,7 @@ fn runContent(
     }
 }
 
-fn chooseFor(self: *SurfaceConverter, arena: Allocator, core: *Core, job: *const ContentQueue.Job) Choice {
+fn chooseFor(self: *ConverterPool, arena: Allocator, core: *Core, job: *const ContentQueue.Job) Choice {
     return self.choose(
         arena,
         core.currentRegistry(),
@@ -668,7 +357,7 @@ pub const Choice = union(enum) {
 /// accepts `text/plain`. A conversion takes at most two converters. Without
 /// accepted types, runs no converter and chooses only text sources.
 pub fn choose(
-    self: *SurfaceConverter,
+    self: *ConverterPool,
     arena: Allocator,
     reg: *const Registry,
     about: tools.Context.Metadata,
@@ -717,7 +406,9 @@ pub fn plan(reg: *const Registry, mime: []const u8, accept: []const []const u8) 
     return if (reaches(reg.converters, mime, accept, .wildcard)) .convert else .none;
 }
 
-fn reaches(
+/// Whether at most two converters turn `mime` into a type that `accept` matches
+/// at `level`.
+pub fn reaches(
     converters: []const registry.Converter,
     mime: []const u8,
     accept: []const []const u8,
@@ -753,7 +444,7 @@ fn isText(mime: []const u8) bool {
 
 /// Runs each converter on the source at most once.
 const Search = struct {
-    pool: *SurfaceConverter,
+    pool: *ConverterPool,
     arena: Allocator,
     converters: []const registry.Converter,
     about: tools.Context.Metadata,
@@ -843,83 +534,9 @@ const Search = struct {
     }
 };
 
-fn runJob(self: *SurfaceConverter, core: *Core, job: *Job) void {
-    defer job.deinit(self.gpa);
-    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const converted: ?Cached = if (!core.stopping.isSet())
-        self.convertPayload(arena, core, job)
-    else
-        null;
-
-    var waiting: std.ArrayList([]const u8) = .empty;
-    {
-        const guard = self.state.lock(self.io);
-        defer guard.unlock(self.io);
-        const state = guard.value;
-        if (state.findInFlight(job.source_mime, job.digest)) |idx| {
-            const removed = state.in_flight.orderedRemove(idx);
-            self.gpa.free(removed.source_mime);
-            waiting = removed.waiting_surfaces;
-        }
-        if (converted) |res| {
-            if (!state.stopped) {
-                state.putCache(self.gpa, job.source_mime, job.digest, res.mime, res.value) catch |err| {
-                    log.warn("cannot cache surface conversion for {s}: {t}", .{ job.source_mime, err });
-                };
-            }
-        }
-    }
-    defer {
-        freeStringList(self.gpa, &waiting);
-        const became_idle = blk: {
-            const guard = self.state.lock(self.io);
-            defer guard.unlock(self.io);
-            assert(guard.value.active > 0);
-            guard.value.active -= 1;
-            break :blk guard.value.active == 0;
-        };
-        if (became_idle and !core.stopping.isSet()) {
-            core.notifySurfacesChanged();
-        }
-    }
-
-    if (converted) |res| {
-        if (!core.stopping.isSet()) {
-            for (waiting.items) |sid| {
-                core.patchSurfaceConverted(sid, job.source_mime, job.digest, res.mime, res.value) catch |err| {
-                    log.warn("cannot patch surface conversion for {s}: {t}", .{ sid, err });
-                };
-            }
-        }
-    }
-}
-
-fn convertPayload(
-    self: *SurfaceConverter,
-    arena: Allocator,
-    core: *Core,
-    job: *const Job,
-) ?Cached {
-    const about = snapshotMetadata(arena, core, job.agent_id);
-    const reg = core.currentRegistry();
-    const res = reg.convert(
-        arena,
-        about,
-        .{ .source = .{ .mime = job.source_mime }, .data = job.raw_bytes },
-        &display_targets,
-        &core.stopping,
-        core.notifier(),
-    ) orelse return null;
-    if (std.mem.eql(u8, res.mime, job.source_mime)) return null;
-    return self.encode(arena, about, res, &display_targets);
-}
-
 /// Reads the bytes of `output`, or returns null when they are not valid for its type.
 fn outputBytes(
-    self: *SurfaceConverter,
+    self: *ConverterPool,
     arena: Allocator,
     about: tools.Context.Metadata,
     output: registry.Converter.Output,
@@ -937,7 +554,7 @@ fn outputBytes(
 
 /// Encodes `output` for the wire, or returns null when `accept` has no match for it.
 fn encode(
-    self: *SurfaceConverter,
+    self: *ConverterPool,
     arena: Allocator,
     about: tools.Context.Metadata,
     output: registry.Converter.Output,
@@ -960,134 +577,16 @@ fn snapshotMetadata(arena: Allocator, core: *Core, agent_id: []const u8) tools.C
     };
 }
 
-fn findConvertibleEntry(
-    arena: Allocator,
-    reg: *const Registry,
-    bundle: content.Bundle,
-) Allocator.Error!?Pending {
-    if (hasTargetSibling(bundle)) return null;
-    for (bundle.entries) |entry| {
-        if (isNativeMime(entry.mime)) continue;
-        if (!reg.hasConverter(.{ .mime = entry.mime }, &display_targets)) continue;
-        const raw_bytes = (try extractRawBytes(arena, entry)) orelse continue;
-        return .{
-            .source_mime = entry.mime,
-            .digest = sha256(raw_bytes),
-            .raw_bytes = raw_bytes,
-        };
-    }
-    return null;
-}
-
-fn bundleMatches(
-    arena: Allocator,
-    bundle: content.Bundle,
-    source_mime: []const u8,
-    digest: Digest,
-) Allocator.Error!bool {
-    for (bundle.entries) |entry| {
-        if (!std.mem.eql(u8, entry.mime, source_mime)) continue;
-        const raw_bytes = (try extractRawBytes(arena, entry)) orelse continue;
-        const actual = sha256(raw_bytes);
-        if (std.mem.eql(u8, &actual, &digest)) return true;
-    }
-    return false;
-}
-
-/// Reports whether `mime` is one of `display_targets`.
-pub fn isDisplayTarget(mime: []const u8) bool {
-    for (display_targets) |target| {
-        if (std.mem.eql(u8, mime, target)) return true;
-    }
-    return false;
-}
-
-fn appendBundleEntry(
-    arena: Allocator,
-    bundle: content.Bundle,
-    mime: []const u8,
-    value: []const u8,
-) Allocator.Error!content.Bundle {
-    if (bundle.get(mime) != null) return bundle;
-    const entries = try arena.alloc(content.Bundle.Entry, bundle.entries.len + 1);
-    @memcpy(entries[0..bundle.entries.len], bundle.entries);
-    entries[bundle.entries.len] = .{ .mime = mime, .value = .{ .text = value } };
-    return .{ .entries = entries };
-}
-
-fn containsPending(items: []const Pending, source_mime: []const u8, digest: Digest) bool {
-    for (items) |item| {
-        if (std.mem.eql(u8, item.source_mime, source_mime) and std.mem.eql(u8, &item.digest, &digest)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-fn freeStringList(gpa: Allocator, list: *std.ArrayList([]const u8)) void {
-    for (list.items) |item| gpa.free(item);
-    list.deinit(gpa);
-}
-
 const testing = std.testing;
 
-test "SurfaceConverter classifies native MIME types, target siblings, and patches matching parts" {
-    try testing.expect(isNativeMime("image/png"));
-    try testing.expect(isNativeMime(content.mime_markdown));
-    try testing.expect(isNativeMime(content.mime_mermaid));
-    try testing.expect(isNativeMime(content.mime_plain));
-    try testing.expect(isNativeMime(content.mime_diff));
-    try testing.expect(isNativeMime(content.mime_segments));
-    try testing.expect(isNativeMime("application/vnd.jig.custom+json"));
-    try testing.expect(!isNativeMime(content.mime_svg));
-    try testing.expect(!isNativeMime(content.mime_html));
-    try testing.expect(!isNativeMime("image/webp"));
-
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const svg_a = "<svg id=\"a\"/>";
-    const svg_b = "<svg id=\"b\"/>";
-    const body = [_]content.Part{
-        .{ .bundle = .{ .entries = &.{
-            .{ .mime = content.mime_svg, .value = .{ .text = svg_a } },
-            .{ .mime = content.mime_plain, .value = .{ .text = "A" } },
-        } } },
-        .{ .bundle = .{ .entries = &.{
-            .{ .mime = content.mime_svg, .value = .{ .text = svg_a } },
-            .{ .mime = "image/png", .value = .{ .text = "already" } },
-        } } },
-        .{ .bundle = .{ .entries = &.{
-            .{ .mime = content.mime_svg, .value = .{ .text = svg_b } },
-        } } },
-    };
-
-    try testing.expect(!hasTargetSibling(body[0].bundle));
-    try testing.expect(hasTargetSibling(body[1].bundle));
-
-    const patched = (try patchBody(arena, &body, content.mime_svg, sha256(svg_a), "image/png", "NEWPNG")).?;
-    try testing.expect(patched.patched[0]);
-    try testing.expect(!patched.patched[1]);
-    try testing.expect(!patched.patched[2]);
-    try testing.expectEqualStrings("NEWPNG", patched.parts[0].bundle.get("image/png").?.text);
-    try testing.expectEqualStrings("already", patched.parts[1].bundle.get("image/png").?.text);
-    try testing.expectEqual(@as(?content.Bundle.Value, null), patched.parts[2].bundle.get("image/png"));
-    try testing.expectEqual(
-        @as(?PatchedBody, null),
-        try patchBody(arena, patched.parts, content.mime_svg, sha256(svg_a), "image/png", "DUP"),
-    );
-
-    try testing.expect(isDisplayTarget("image/png"));
-    try testing.expect(isDisplayTarget(content.mime_markdown));
-    try testing.expect(!isDisplayTarget(content.mime_html));
-    const dedup = try appendBundleEntry(arena, patched.parts[0].bundle, "image/png", "IGNORED");
-    try testing.expectEqual(patched.parts[0].bundle.entries.len, dedup.entries.len);
-    try testing.expectEqualStrings("NEWPNG", dedup.get("image/png").?.text);
+fn sha256(bytes: []const u8) Digest {
+    var out: Digest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    return out;
 }
 
-test "SurfaceConverter cache evicts by byte budget, rejects oversized entries, and clears cleanly" {
-    var converter: SurfaceConverter = .init(testing.allocator, testing.io);
+test "the conversion cache evicts by byte budget, rejects oversized entries, and clears cleanly" {
+    var converter: ConverterPool = .init(testing.allocator, testing.io);
     defer converter.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1158,8 +657,8 @@ test "SurfaceConverter cache evicts by byte budget, rejects oversized entries, a
     try testing.expectEqual(@as(?Cached, null), try converter.lookup(arena, content.mime_svg, sha256("c")));
 }
 
-test "SurfaceConverter cache evicts least-recently-used entries at max_cache_entries" {
-    var converter: SurfaceConverter = .init(testing.allocator, testing.io);
+test "the conversion cache evicts least-recently-used entries at max_cache_entries" {
+    var converter: ConverterPool = .init(testing.allocator, testing.io);
     defer converter.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1190,88 +689,9 @@ test "SurfaceConverter cache evicts least-recently-used entries at max_cache_ent
     try testing.expectEqualStrings("EXTRA", extra.value);
 }
 
-test "SurfaceConverter prepare and patchBody traverse nested Part.parts" {
-    var converter: SurfaceConverter = .init(testing.allocator, testing.io);
-    defer converter.deinit();
-
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const svg_cached = "<svg id=\"cached\"/>";
-    const svg_missing = "<svg id=\"missing\"/>";
-    {
-        const guard = converter.state.lock(testing.io);
-        defer guard.unlock(testing.io);
-        try guard.value.putCache(
-            testing.allocator,
-            content.mime_svg,
-            sha256(svg_cached),
-            "image/png",
-            "CACHEDPNG",
-        );
-    }
-
-    const DummyConverter = struct {
-        fn run(
-            _: ?*anyopaque,
-            _: Allocator,
-            _: tools.Context.Metadata,
-            _: registry.Converter.Input,
-            _: ?*const Latch,
-            _: *registry.Diagnostics,
-        ) anyerror!?registry.Converter.Output {
-            return null;
-        }
-    };
-    var builder: Registry.Builder = try .init(arena);
-    try builder.converter(.{
-        .name = "svg-to-png",
-        .from = .{ .mime = &.{content.mime_svg} },
-        .to = "image/png",
-        .convert = DummyConverter.run,
-    });
-    const reg = builder.registry();
-
-    const nested_body = [_]content.Part{.{
-        .title = .{ .text = "Group" },
-        .parts = &.{
-            .{
-                .title = .{ .text = "Cached child" },
-                .bundle = .{ .entries = &.{
-                    .{ .mime = content.mime_svg, .value = .{ .text = svg_cached } },
-                } },
-            },
-            .{
-                .title = .{ .text = "Missing child" },
-                .bundle = .{ .entries = &.{
-                    .{ .mime = content.mime_svg, .value = .{ .text = svg_missing } },
-                } },
-            },
-        },
-    }};
-
-    const prep = try converter.prepare(arena, &reg, &nested_body);
-    try testing.expectEqual(@as(usize, 1), prep.missing.len);
-    try testing.expectEqualStrings(svg_missing, prep.missing[0].raw_bytes);
-    try testing.expectEqualStrings("CACHEDPNG", prep.parts[0].parts[0].bundle.get("image/png").?.text);
-    try testing.expectEqual(@as(?content.Bundle.Value, null), prep.parts[0].parts[1].bundle.get("image/png"));
-
-    const patched = (try patchBody(
-        arena,
-        prep.parts,
-        content.mime_svg,
-        sha256(svg_missing),
-        "image/png",
-        "PATCHEDPNG",
-    )).?;
-    try testing.expectEqualSlices(bool, &.{ false, false, true }, patched.patched);
-    try testing.expectEqualStrings("PATCHEDPNG", patched.parts[0].parts[1].bundle.get("image/png").?.text);
-}
-
 const TestConverters = struct {
     arena_state: std.heap.ArenaAllocator,
-    pool: SurfaceConverter,
+    pool: ConverterPool,
     reg: Registry,
     entries: []Entry,
 

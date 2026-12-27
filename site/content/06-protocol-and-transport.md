@@ -30,6 +30,8 @@ A file or chart shown with the `display` tool can be several megabytes. The mess
 
 The request is also the point where the core converts content. Each UI lists the types that it can show. When an extension has a converter for the content, one UI can receive a diagram as SVG and another as PNG, each in its own colors. Nothing is converted for a UI that does not ask.
 
+Surfaces work the same way, but content that a UI can show arrives with the surface. Only a part that needs a converter arrives with an ID. The core stores the source and never the converted forms.
+
 ## State, not changes
 
 Messages about an agent's state carry the full state. When an agent's title, model, or run state changes, the core sends a complete `agent_updated`, not only the field that changed. A UI that attaches late, or that lost messages, does not need the history of changes to show the current state.

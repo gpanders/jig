@@ -1,6 +1,6 @@
 //! Content that clients requested with `content_read` or the `convert` action.
 //! Only the loop accesses the queue. Requests run on the pool and share the
-//! cache of `SurfaceConverter`.
+//! cache of `ConverterPool`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -12,10 +12,10 @@ const actions = @import("../protocol/actions.zig");
 const content = @import("../protocol/content.zig");
 const registry = @import("../tools/registry.zig");
 const Registry = registry.Registry;
+const ConverterPool = @import("ConverterPool.zig");
 const Core = @import("core.zig").Core;
 const DeferredContent = @import("DeferredContent.zig");
 const Loop = @import("Loop.zig");
-const SurfaceConverter = @import("SurfaceConverter.zig");
 
 const ContentQueue = @This();
 
@@ -37,7 +37,7 @@ pub const Job = struct {
     request: registry.Converter.Request,
     accept: []const []const u8,
     agent_id: []const u8,
-    digest: SurfaceConverter.Digest,
+    digest: ConverterPool.Digest,
     generation: u32 = 0,
     running: bool = false,
     waiters: std.ArrayList(Loop.Reply) = .empty,
@@ -157,7 +157,7 @@ pub fn request(self: *ContentQueue, core: *Core, reply: Loop.Reply, asked: Asked
     if (!core.currentRegistry().hasConverter(.{ .lang = args.lang }, &.{})) return .invalid;
 
     const digest = digestOf(asked);
-    if (try core.surface_converters.lookup(gpa, cache_source, digest)) |hit| {
+    if (try core.converter_pool.lookup(gpa, cache_source, digest)) |hit| {
         gpa.free(hit.mime);
         return .{ .ready = hit.value };
     }
@@ -174,11 +174,12 @@ pub fn read(self: *ContentQueue, core: *Core, reply: Loop.Reply, asked: Read) Al
     var arena_state: ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
-    const source = try core.deferred.find(arena, asked.id) orelse {
+    const source = try core.deferred.find(arena, asked.id) orelse
+        try core.surfaces.findContent(arena, asked.id) orelse {
         arena_state.deinit();
         return .invalid;
     };
-    const lane: Lane = switch (SurfaceConverter.plan(core.currentRegistry(), source.mime, asked.accept)) {
+    const lane: Lane = switch (ConverterPool.plan(core.currentRegistry(), source.mime, asked.accept)) {
         .source => .read,
         .convert => .convert,
         .none => {
@@ -187,12 +188,12 @@ pub fn read(self: *ContentQueue, core: *Core, reply: Loop.Reply, asked: Read) Al
         },
     };
     const digest = digestOfRead(asked, source);
-    if (lane == .convert) if (try core.surface_converters.lookup(gpa, cache_content, digest)) |hit| {
+    if (lane == .convert) if (try core.converter_pool.lookup(gpa, cache_content, digest)) |hit| {
         arena_state.deinit();
         return .{ .ready = .{
             .mime = hit.mime,
             .value = .{ .text = hit.value },
-            .bytes = SurfaceConverter.sizeOf(hit.mime, hit.value),
+            .bytes = ConverterPool.sizeOf(hit.mime, hit.value),
         } };
     };
     if (self.waiting >= max_waiting) {
@@ -226,7 +227,7 @@ pub fn read(self: *ContentQueue, core: *Core, reply: Loop.Reply, asked: Read) Al
 }
 
 /// Adds `reply` to an equal request. Returns false when none waits or runs.
-fn join(self: *ContentQueue, gpa: Allocator, reply: Loop.Reply, digest: SurfaceConverter.Digest) Allocator.Error!bool {
+fn join(self: *ContentQueue, gpa: Allocator, reply: Loop.Reply, digest: ConverterPool.Digest) Allocator.Error!bool {
     for (self.jobs.items) |job| {
         if (job.running and job.generation != self.generation) continue;
         if (!std.mem.eql(u8, &job.digest, &digest)) continue;
@@ -253,7 +254,7 @@ pub fn start(self: *ContentQueue, core: *Core) bool {
         if (job.running or running.* >= limits.get(job.lane)) continue;
         job.running = true;
         job.generation = self.generation;
-        core.surface_converters.start(core, job) catch {
+        core.converter_pool.start(core, job) catch {
             job.running = false;
             return self.anyRunning();
         };
@@ -276,11 +277,11 @@ pub fn finish(self: *ContentQueue, core: *Core, job: *Job) void {
     if (job.generation != self.generation) return;
     switch (job.task) {
         .block => |json| if (json) |result| {
-            core.surface_converters.store(cache_source, job.digest, .{ .mime = "", .value = result });
+            core.converter_pool.store(cache_source, job.digest, .{ .mime = "", .value = result });
         },
         .content => |done| if (done.result) |result| if (done.converted) {
-            const made: SurfaceConverter.Cached = .{ .mime = result.mime, .value = result.value.text };
-            core.surface_converters.store(cache_content, job.digest, made);
+            const made: ConverterPool.Cached = .{ .mime = result.mime, .value = result.value.text };
+            core.converter_pool.store(cache_content, job.digest, made);
         },
     }
 }
@@ -326,7 +327,7 @@ const cache_source = "block";
 /// Cache source of `content_read` results.
 const cache_content = "content";
 
-fn create(gpa: Allocator, asked: Asked, digest: SurfaceConverter.Digest) Allocator.Error!*Job {
+fn create(gpa: Allocator, asked: Asked, digest: ConverterPool.Digest) Allocator.Error!*Job {
     const job = try gpa.create(Job);
     errdefer gpa.destroy(job);
     var arena_state: ArenaAllocator = .init(gpa);
@@ -353,7 +354,7 @@ fn create(gpa: Allocator, asked: Asked, digest: SurfaceConverter.Digest) Allocat
     return job;
 }
 
-fn digestOf(asked: Asked) SurfaceConverter.Digest {
+fn digestOf(asked: Asked) ConverterPool.Digest {
     var hasher: std.crypto.hash.sha2.Sha256 = .init(.{});
     var lang = asked.args.lang;
     addLength(&hasher, lang.len);
@@ -366,12 +367,12 @@ fn digestOf(asked: Asked) SurfaceConverter.Digest {
         addLength(&hasher, mime.len);
         hasher.update(mime);
     }
-    var digest: SurfaceConverter.Digest = undefined;
+    var digest: ConverterPool.Digest = undefined;
     hasher.final(&digest);
     return digest;
 }
 
-fn digestOfRead(asked: Read, source: DeferredContent.Source) SurfaceConverter.Digest {
+fn digestOfRead(asked: Read, source: DeferredContent.Source) ConverterPool.Digest {
     var hasher: std.crypto.hash.sha2.Sha256 = .init(.{});
     hasher.update(cache_content);
     for ([_][]const u8{ asked.id, source.mime, asked.options, asked.ui, source.agent }) |field| {
@@ -382,7 +383,7 @@ fn digestOfRead(asked: Read, source: DeferredContent.Source) SurfaceConverter.Di
         addLength(&hasher, mime.len);
         hasher.update(mime);
     }
-    var digest: SurfaceConverter.Digest = undefined;
+    var digest: ConverterPool.Digest = undefined;
     hasher.final(&digest);
     return digest;
 }
