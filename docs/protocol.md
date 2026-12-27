@@ -206,7 +206,7 @@ To watch every agent, omit `agent`. The subscription includes agents that start 
 
 `events` filters live messages and the current state that follows `subscribe` and `messages_dropped`. It does not filter responses, `messages_dropped`, or the result of a `replay`. An unknown name is an error. Without `agent` and `events`, the client receives every message of every agent.
 
-A connection can combine one subscription for each agent with one for every agent. Each message arrives once if any of them selects it. For an agent with a subscription, that subscription's `stream` applies. Subscribing again to the same agent replaces `events` and `stream`. To end the subscription to every agent, send `unsubscribe` without `params`.
+A connection can combine one subscription for each agent with one for every agent. Each message arrives once if any of them selects it. For an agent with a subscription, that subscription's `stream` applies, also to a `replay`. Subscribing again to the same agent replaces `events` and `stream`. To end the subscription to every agent, send `unsubscribe` without `params`.
 
 To leave, send `{"id":7,"method":"detach"}` if attached. Close the connection after the response. On EOF, fail outstanding requests. Their effects may already have occurred. Reconnect and reload state before deciding whether to retry.
 

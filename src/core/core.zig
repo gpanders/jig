@@ -10463,6 +10463,46 @@ test "an attach during a streaming reply replays the reply so far" {
     }
 }
 
+test "a subscriber's replay during a reply follows the stream of its subscription" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var whole: EventLog = .{ .io = io };
+        defer whole.deinit();
+        var streamed: EventLog = .{ .io = io };
+        defer streamed.deinit();
+        var harness: Harness = undefined;
+        try harness.init(io, &.{.{ .text = &.{ "par", "tial" }, .hold = true }});
+        defer harness.deinit();
+
+        try harness.submit("go");
+        try harness.log.waitFor(.text_delta, 1);
+        for ([_]*EventLog{ &whole, &streamed }, [_]bool{ false, true }) |client, stream| {
+            try harness.sendFrom(client.deliveries(), .{ .subscribe = .{
+                .agent = try testing.allocator.dupe(u8, harness.core.id),
+                .stream = stream,
+            } });
+            try harness.sendFrom(client.deliveries(), .{ .replay = .{
+                .agent = try testing.allocator.dupe(u8, harness.core.id),
+                .stream = !stream,
+            } });
+            try client.waitFor(.replay_ended, 1);
+        }
+        harness.script.release();
+        try whole.waitFor(.reply, 1);
+        try streamed.waitFor(.reply_finished, 1);
+
+        try expectNoStream(&whole);
+        try testing.expectEqualStrings("partial", whole.events.items[indexOf(&whole, .reply, 0).?].reply.text);
+        try testing.expectEqual(1, streamed.count(.reply_started));
+        try testing.expectEqual(1, streamed.count(.reply_finished));
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        try testing.expectEqualStrings("partial", try streamed.text(arena_state.allocator()));
+    }
+}
+
 /// Holds its call until the test sets `open`.
 const HeldTool = struct {
     io: std.Io,

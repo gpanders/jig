@@ -982,10 +982,16 @@ const Clients = struct {
     }
 
     /// Whether the connection `serial`, which subscribes to `agent`, gets its
-    /// replies as they stream. A subscription to every agent decides only
-    /// without one to `agent`.
+    /// replies as they stream.
     fn streams(self: *const Clients, serial: u32, agent: []const u8) bool {
-        var every = true;
+        return self.streamOf(serial, agent) orelse true;
+    }
+
+    /// The `stream` that applies to `agent` for the connection `serial`, or
+    /// null when it does not subscribe to `agent`. A subscription to every
+    /// agent decides only without one to `agent`.
+    fn streamOf(self: *const Clients, serial: u32, agent: []const u8) ?bool {
+        var every: ?bool = null;
         for (self.subscriptions.items) |subscription| {
             if (subscription.isFor(serial, agent)) return subscription.stream;
             if (subscription.isFor(serial, null)) every = subscription.stream;
@@ -5175,12 +5181,13 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
 
 /// Replays the entries of `agent` that `request` selects. Its active run
 /// follows when the page reaches the end.
-fn replay(self: *Loop, agent: *Node, request: *const protocol.ReplayRequest) void {
+/// Streams the reply in progress when `stream` is true.
+fn replay(self: *Loop, agent: *Node, request: *const protocol.ReplayRequest, stream: bool) void {
     var sink: ReplaySink = .{ .loop = self };
     self.replayFile(agent, request, &sink) catch |err| self.cannotReplay(err);
     if (sink.page == null) sink.start(.{});
     const page = sink.page orelse unreachable;
-    if (page.to == page.last) self.replayLiveState(agent, request.stream);
+    if (page.to == page.last) self.replayLiveState(agent, stream);
     self.send(.{ .replay_ended = page });
 }
 
@@ -8089,7 +8096,7 @@ fn respond(self: *Loop, reply: Reply, outcome: protocol.Response.Outcome) void {
 fn replayTo(self: *Loop, peer: Peer, agent: *Node, request: *const protocol.ReplayRequest) void {
     const prev = self.clients.focus(peer, agent.id, .full);
     defer self.clients.unfocus(prev);
-    self.replay(agent, request);
+    self.replay(agent, request, self.clients.streamOf(peer.serial, agent.id) orelse request.stream);
 }
 
 /// Subscribes the client to a live agent, or to every agent.

@@ -732,7 +732,8 @@ pub const ReplayRequest = struct {
     /// Whether the replay includes the reply in progress and `tool_output`.
     /// The reply in progress comes as `reply_started`, its deltas, and its
     /// `tool_call` and `tool_progress` messages. Each finished reply comes as
-    /// one `reply` in either case.
+    /// one `reply` in either case. For a client that subscribes to the agent,
+    /// the subscription's `stream` applies instead.
     stream: bool = true,
 };
 
