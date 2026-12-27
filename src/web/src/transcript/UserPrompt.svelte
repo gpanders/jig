@@ -2,18 +2,22 @@
   import { untrack, type Snippet } from "svelte";
   import { usePane } from "../context.ts";
   import Markdown from "./Markdown.svelte";
+  import type { User } from "./model.svelte.ts";
+  import { shows } from "./shown.ts";
   import Stamp from "./Stamp.svelte";
 
   type PromptImage = { media_type: string; data: string };
   type UserPart = { kind: "text"; text: string } | { kind: "image"; image: PromptImage };
 
   let {
+    item,
     text,
     images = [],
     time = 0,
     queued = false,
     children,
   }: {
+    item?: User;
     text: string;
     images?: PromptImage[];
     time?: number;
@@ -50,7 +54,7 @@
   }
 </script>
 
-<div class="user" class:queued class:arriving onanimationend={() => arriving && pane.transcriptShown()}>
+<div class="user" use:shows={item} class:queued class:arriving onanimationend={() => arriving && pane.transcriptShown()}>
   {#if time > 0}<Stamp {time} />{/if}
   {#each splitUserContent(text, images) as part, index (index)}
     {#if part.kind === "text"}

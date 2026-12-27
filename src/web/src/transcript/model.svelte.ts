@@ -6,21 +6,46 @@ import { app } from "../state.svelte.ts";
 import { formatElapsed } from "../time.svelte.ts";
 import { Fade } from "./fade.ts";
 import { Flow } from "./flow.ts";
+import {
+  coldest, eachTool, gapsFor, idsOf, regroup, sizeOf, trimGap, ungroup, type EntryRange,
+} from "./pages.ts";
+
+export type { EntryRange };
 
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
 type Call = Notifications["tool_call"];
 
-export class User {
+/** An item for an entry of the transcript. */
+class Entry {
+  /** The entry's id, or null when the core cannot send the entry again. */
+  id: number | null = null;
+  /** When the item last showed, as a count of `Transcript.see` calls. */
+  seen = 0;
+}
+
+/** Entries that are not loaded. */
+export class Gap {
+  readonly kind = "gap";
+  /** Whether the core could not send the entries. */
+  failed = $state(false);
+  constructor(readonly from: number, readonly to: number, readonly height: number) {}
+}
+
+export class User extends Entry {
   readonly kind = "user";
   open = $state(false);
   /** `from` is the id of the agent that sent the text, or empty for the user. */
-  constructor(readonly text: string, readonly time: number, readonly from = "", readonly images: Image[] = []) {}
+  constructor(readonly text: string, readonly time: number, readonly from = "", readonly images: Image[] = []) {
+    super();
+  }
 }
 
-export class Divider {
+export class Divider extends Entry {
   readonly kind = "divider";
-  constructor(readonly text: string) {}
+  constructor(readonly text: string) {
+    super();
+  }
 }
 
 export function bundlePlainText(bundle: Bundle): string {
@@ -67,21 +92,25 @@ export class Notice {
   }
 }
 
-export class Post {
+export class Post extends Entry {
   readonly kind = "post";
   open = $state(false);
-  constructor(readonly label: string, readonly text: string) {}
+  constructor(readonly label: string, readonly text: string) {
+    super();
+  }
 }
 
-export class Display {
+export class Display extends Entry {
   readonly kind = "display";
   open = $state(true);
-  readonly folds = new Folds();
-  readonly tabs = new Tabs();
-  constructor(readonly parts: Part[], readonly time: number) {}
+  folds = new Folds();
+  tabs = new Tabs();
+  constructor(readonly parts: Part[], readonly time: number) {
+    super();
+  }
 }
 
-export class Text {
+export class Text extends Entry {
   text = $state("");
   open = $state(app.options.thinking === "expanded");
   /** The whole text, ahead of `text` while it streams. */
@@ -91,7 +120,9 @@ export class Text {
   #flowing = false;
   /** Whether no more text arrives. */
   ended = $state(false);
-  constructor(readonly kind: "assistant" | "thinking", readonly time: number) {}
+  constructor(readonly kind: "assistant" | "thinking", readonly time: number) {
+    super();
+  }
 
   /** Whether `text` shows the whole text and no more arrives. */
   get complete(): boolean {
@@ -149,8 +180,10 @@ export function presentation(seen: number, done: number | null, now: number, gro
   return now < until ? { held: "running", next: until } : { held: "none", next: null };
 }
 
-export class Tool {
+export class Tool extends Entry {
   readonly kind = "tool";
+  /** The id of the result, or null before it arrives. */
+  resultId: number | null = null;
   call = $state.raw<Call>(undefined!);
   streaming = $state(false);
   state = $state<"pending" | "running" | "done" | "failed">("pending");
@@ -168,10 +201,10 @@ export class Tool {
   body = $state.raw<Part[]>([]);
   output = $state("");
   raw = "";
-  readonly inputFolds = new Folds();
-  readonly outputFolds = new Folds();
-  readonly inputTabs = new Tabs();
-  readonly outputTabs = new Tabs();
+  inputFolds = new Folds();
+  outputFolds = new Folds();
+  inputTabs = new Tabs();
+  outputTabs = new Tabs();
   actions = $state.raw<Available[]>([]);
   children = $state<Tool[]>([]);
   group: Group | null = null;
@@ -182,6 +215,8 @@ export class Tool {
   doneAt: number | null = null;
   timer: ReturnType<typeof setTimeout> | undefined;
   constructor(call: Call, live = true) {
+    super();
+    this.id = call.id ?? null;
     this.call = call;
     this.live = live;
     this.streaming = Boolean(call.streaming);
@@ -223,18 +258,17 @@ export class Group {
   current = $state(true);
 }
 
-export type Item = User | Divider | Notice | Post | Display | Text | Tool | Group;
+export type Item = User | Divider | Notice | Post | Display | Text | Tool | Group | Gap;
 
-// The messages that build the transcript. A replay keeps them and builds the
-// newest first, so a long session shows without building all of it.
+/** The messages that build the transcript. */
 const METHODS = new Set<string>([
-  "user_message", "reply_started", "reply", "thinking_delta", "text_delta", "stream_discarded",
+  "user_message", "reply_started", "reply", "reply_finished", "thinking_delta", "text_delta", "stream_discarded",
   "tool_call", "tool_started", "tool_output", "tool_progress", "tool_result", "notice", "post", "display", "compaction",
 ]);
 
 type Built = Extract<Notification, {
   method:
-    | "user_message" | "reply_started" | "reply" | "thinking_delta" | "text_delta" | "stream_discarded"
+    | "user_message" | "reply_started" | "reply" | "reply_finished" | "thinking_delta" | "text_delta" | "stream_discarded"
     | "tool_call" | "tool_started" | "tool_output" | "tool_progress" | "tool_result" | "notice" | "post" | "display" | "compaction";
 }>;
 
@@ -242,14 +276,8 @@ export type TranscriptMessage = Built | Extract<Notification, { method: "replay_
 
 // Display records requested per replay page.
 export const REPLAY_PAGE = 120;
-// How many messages the end of a replay builds at once.
-const REPLAY_TAIL = 200;
-
-interface Chunk {
-  messages: Built[];
-  /** The latest time before the chunk, for the dividers between prompts. */
-  latest: number;
-}
+/** The most bytes of a transcript that stay loaded, apart from what is on screen. */
+export const MAX_LOADED_BYTES = 16 * 1024 * 1024;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -299,6 +327,8 @@ class Builder {
   held: Item[] = [];
   run: { calls: Tool[]; group: Group | null } | null = null;
   replyTime = 0;
+  /** The items of the reply that has no id yet. */
+  parts: (Text | Tool)[] = [];
 
   constructor(
     readonly owner: Transcript,
@@ -333,10 +363,12 @@ class Builder {
         if (message.params.thinking.trim()) this.delta("thinking", message.params.thinking);
         if (message.params.text.trim()) this.delta("assistant", message.params.text);
         this.open = null;
+        this.#finishReply(message.params.id ?? null);
         break;
+      case "reply_finished": this.#finishReply(message.params.id ?? null); break;
       case "user_message": {
-        const { text, time, images } = message.params;
-        this.user(text ?? "", time ?? 0, "", images);
+        const { id, text, time, images } = message.params;
+        this.user(id ?? null, text ?? "", time ?? 0, "", images);
         break;
       }
       case "text_delta": this.delta("assistant", message.params); break;
@@ -361,10 +393,10 @@ class Builder {
       case "post": this.post(message.params); break;
       case "display":
         this.seen(message.params.time);
-        this.aside(new Display(message.params.parts, message.params.time));
+        this.aside(new Display(message.params.parts, message.params.time), message.params.id);
         break;
       case "compaction":
-        this.aside(new Divider(formatCompaction(message.params)));
+        this.aside(new Divider(formatCompaction(message.params)), message.params.id);
         break;
     }
   }
@@ -373,7 +405,12 @@ class Builder {
     this.open = null;
     this.release();
     this.replyTime = time;
+    this.parts = [];
     this.seen(time);
+  }
+
+  #finishReply(id: number | null) {
+    for (const part of this.parts.splice(0)) part.id ??= id;
   }
 
   seen(time: number) {
@@ -385,7 +422,8 @@ class Builder {
   }
 
   // A notice that arrives while a reply streams waits below it.
-  aside(item: Item) {
+  aside(item: Notice | Post | Display | Divider | User, id: number | null = null) {
+    if (item.kind !== "notice") item.id = id ?? null;
     this.settle();
     if (this.streaming && this.owner.host.running() && this.open) {
       this.held.push(item);
@@ -402,26 +440,30 @@ class Builder {
     if (origin === "agent" && !name && from) {
       if (this.streaming && this.owner.host.running() && this.open) {
         this.seen(time);
-        this.aside(new User(text, time, from));
+        this.aside(new User(text, time, from), post.id);
         return;
       }
-      return this.user(text, time, from);
+      return this.user(post.id ?? null, text, time, from);
     }
     this.seen(time);
-    this.aside(new Post(name || origin, text));
+    this.aside(new Post(name || origin, text), post.id);
   }
 
-  user(text: string, time: number, from = "", images: Image[] = []) {
+  user(id: number | null, text: string, time: number, from = "", images: Image[] = []) {
     this.open = null;
     this.release();
     this.settle();
     const divider = app.options.divider;
     if (divider > 0 && this.latest > 0 && time - this.latest > divider * 1000) {
       const newDay = new Date(this.latest).toDateString() !== new Date(time).toDateString();
-      this.items.push(new Divider(clock(time, newDay)));
+      const line = new Divider(clock(time, newDay));
+      line.id = id;
+      this.items.push(line);
     }
     this.seen(time);
-    this.items.push(new User(text, time, from, images));
+    const user = new User(text, time, from, images);
+    user.id = id;
+    this.items.push(user);
   }
 
   delta(kind: Text["kind"], text: string) {
@@ -431,6 +473,7 @@ class Builder {
       this.release();
       this.open = new Text(kind, kind === "assistant" ? this.replyTime : 0);
       this.items.push(this.open);
+      this.parts.push(this.open);
     }
     this.open.append(text);
     if (this.streaming) schedule(this.open);
@@ -496,6 +539,7 @@ class Builder {
   call(call: Call) {
     const existing = this.tools.get(call.call_id);
     if (existing && (existing.state === "pending" || existing.state === "running")) {
+      existing.id ??= call.id ?? null;
       existing.call = call;
       existing.inputFolds.retain(call.body);
       existing.streaming = Boolean(call.streaming);
@@ -508,6 +552,7 @@ class Builder {
     existing?.dispose();
     const tool = new Tool(call, this.streaming);
     this.tools.set(call.call_id, tool);
+    if (!call.parent) this.parts.push(tool);
     const parent = call.parent ? this.tools.get(call.parent) : undefined;
     if (parent) {
       parent.children.push(tool);
@@ -562,6 +607,7 @@ class Builder {
   result(result: Notifications["tool_result"]) {
     const tool = this.tools.get(result.call_id);
     if (!tool) return;
+    tool.resultId = result.id ?? null;
     tool.time ||= result.time;
     tool.elapsedMs = result.elapsed_ms;
     tool.actions = [];
@@ -623,8 +669,8 @@ export function jobFailed(job: Job) {
 export interface TranscriptHost {
   /** Whether the agent runs. */
   running(): boolean;
-  /** Requests a page of the replay that ends at the id `to`. `failed` runs when the request fails. */
-  fetch(to: number, failed: () => void): void;
+  /** Requests a page of the entries in `range`. `failed` runs when the request fails. */
+  fetch(range: EntryRange, failed: () => void): void;
 }
 
 /** The transcript of one agent, built from its messages. */
@@ -634,24 +680,21 @@ export class Transcript {
   replaying = $state(false);
   /** Counts the text, thinking, and tool results that arrive outside a replay. Hidden thinking does not count. */
   outputs = $state(0);
-  /** Older chunks that wait to be built, or -1 when there are none and none to fetch. */
-  older = $state(-1);
-  /** Increments on each change of the older history, so that the edge observer checks again. */
-  olderTick = $state(0);
   /** Counts the times the transcript started again, after which a view goes to its end. */
   resets = $state(0);
-  /** Counts reconnect refreshes that update items without resetting scroll. */
-  refreshes = $state(0);
+  /** Counts the changes to loaded entries and gaps, after which a view restores its place. */
+  placed = $state(0);
   readonly tools = new Map<string, Tool>();
 
   #main: Builder;
-  #prepending = false;
-  #refreshing = false;
   #buffer: Built[] | null = null;
-  #chunks: Chunk[] = [];
-  /** The id where the loaded history starts, or null when nothing is loaded. */
-  #from: number | null = null;
-  #fetching = false;
+  /** The entries that the pending request asks for. */
+  #loading: EntryRange | null = null;
+  /** The last id that the end of the transcript covers. */
+  #last: number | null = null;
+  #seenCount = 0;
+  /** How the user left the items that are not loaded. */
+  readonly #left = new Map<string, Left>();
   #stop: () => void;
 
   constructor(readonly host: TranscriptHost) {
@@ -693,11 +736,13 @@ export class Transcript {
   }
 
   handle(message: TranscriptMessage) {
-    if (message.method === "replay_started") return this.#replayStart(message.params);
+    if (message.method === "replay_started") return this.#replayStart();
     if (message.method === "replay_ended") return this.#replayEnd(message.params);
     if (this.#buffer) this.#buffer.push(message);
     else {
       this.#main.handle(message);
+      const id = idOf(message);
+      if (id !== null) this.#last = Math.max(this.#last ?? 0, id);
       if (isOutput(message)) this.outputs += 1;
     }
   }
@@ -710,13 +755,10 @@ export class Transcript {
     this.replaying = false;
     this.resets += 1;
     this.#main = new Builder(this, this.items, 0, true);
-    this.#prepending = false;
-    this.#refreshing = false;
     this.#buffer = null;
-    this.#chunks = [];
-    this.#from = null;
-    this.#fetching = false;
-    this.#countOlder();
+    this.#loading = null;
+    this.#last = null;
+    this.#left.clear();
   }
 
   note(level: string, text: string) {
@@ -731,12 +773,16 @@ export class Transcript {
   }
 
   prompt(text: string, time: number, images: Image[] = []) {
-    this.#main.user(text, time, "", images);
+    this.#main.user(null, text, time, "", images);
   }
 
-  /** Shows that a message is missing. */
-  missing() {
-    this.#main.aside(new Post("jig", "A message is missing here"));
+  /** Shows that a message with the id `id` is missing. An id leaves a gap, which can load. */
+  missing(id: number | null) {
+    if (id === null) return this.#main.aside(new Post("jig", "A message is missing here"));
+    this.endRun();
+    this.items.push(...gapsFor(id, id));
+    this.#last = Math.max(this.#last ?? 0, id);
+    this.placed += 1;
   }
 
   /** Opens the call `id` and scrolls it into view within `root`. */
@@ -748,188 +794,278 @@ export class Transcript {
     root.querySelector(`[data-call="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest" });
   }
 
+  /** Requests a page of `range` unless a request is pending or the core cannot send its end. */
+  load(range: EntryRange) {
+    if (this.#loading) return;
+    const at = range.from ?? range.to;
+    if (!this.items.some((item) => item.kind === "gap" && !item.failed && item.from <= at && item.to >= at)) return;
+    this.#loading = range;
+    this.host.fetch(range, () => {
+      if (this.#loading !== range) return;
+      this.#loading = null;
+      for (const item of this.items) if (item.kind === "gap" && item.from <= at && item.to >= at) item.failed = true;
+      this.placed += 1;
+    });
+  }
+
+  /** Records that `items` are on screen. */
+  see(items: Iterable<Item>) {
+    this.#seenCount += 1;
+    for (const item of items) {
+      if (item.kind === "group") for (const call of item.calls) call.seen = this.#seenCount;
+      else if (item.kind !== "gap" && item.kind !== "notice") item.seen = this.#seenCount;
+    }
+  }
+
+  /** About how many bytes the loaded items hold. */
+  size() {
+    return this.items.reduce((total, item) => total + sizeOf(item), 0);
+  }
+
   /**
-   * Builds the next batch of older chunks above the transcript, or fetches
-   * the next page. Returns whether the transcript grew.
+   * Replaces the items that showed least recently with gaps until at most
+   * `limit` bytes stay loaded. Leaves the items of `keep`. `measure` returns
+   * the height of items in pixels.
    */
-  buildOlder(): boolean {
-    if (this.#chunks.length === 0) {
-      if (this.#from && !this.#fetching) {
-        this.#fetching = true;
-        this.host.fetch(this.#from - 1, () => (this.#fetching = false));
-      }
-      return false;
+  unload(limit: number, keep: Set<Item>, measure: (items: Item[]) => number | undefined) {
+    let size = this.size();
+    if (size <= limit) return;
+    let changed = false;
+    while (size > limit) {
+      const cold = coldest(this.items, keep);
+      if (!cold) break;
+      const removed = this.items.slice(cold.index, cold.index + cold.count);
+      const gap = new Gap(cold.from, cold.to, measure(removed) ?? gapsFor(cold.from, cold.to)[0].height);
+      const keys = keysOf(ungroup(removed));
+      for (const [key, item] of keys) if (wasChanged(item)) this.#left.set(key, leftOf(item));
+      this.#dropTools(removed);
+      this.items.splice(cold.index, cold.count, gap);
+      size -= removed.reduce((total, item) => total + sizeOf(item), 0);
+      changed = true;
     }
-    const built: Item[] = [];
-    for (let count = 0; this.#chunks.length > 0 && (built.length === 0 || count < REPLAY_PAGE);) {
-      const chunk = this.#chunks.pop()!;
-      const items: Item[] = [];
-      const builder = new Builder(this, items, chunk.latest, false, new Map());
-      for (const message of chunk.messages) builder.handle(message);
-      builder.settle();
-      for (const [id, tool] of builder.tools) if (!this.tools.has(id)) this.tools.set(id, tool);
-      join(items, built, null);
-      built.unshift(...items);
-      count += chunk.messages.length;
-    }
-    join(built, this.items, this.#main.run);
-    this.items.unshift(...built);
-    this.#countOlder();
-    return true;
+    if (changed) this.placed += 1;
   }
 
-  #countOlder() {
-    this.older = this.#chunks.length > 0 || this.#from ? this.#chunks.length : -1;
-    this.olderTick += 1;
+  #dropTools(items: Item[]) {
+    eachTool(items, (tool) => {
+      tool.dispose();
+      if (this.tools.get(tool.call.call_id) === tool) this.tools.delete(tool.call.call_id);
+    });
   }
 
-  #replayStart({ to }: ReplayPage) {
-    const prepend = this.#from !== null && (to === null ? this.#fetching : to < this.#from);
-    if (!prepend) {
-      this.#refreshing = this.items.length > 0;
-      if (!this.#refreshing) {
-        const notices = this.items.concat(this.#main.held).filter((item) => item.kind === "notice");
-        this.clear();
-        this.#main.held = notices;
-        this.replaying = true;
-      }
-    }
-    this.#prepending = prepend;
+  #replayStart() {
+    this.replaying = this.items.every((item) => item.kind === "notice");
     this.#buffer = [];
   }
 
-  #replayEnd({ from }: ReplayPage) {
-    const chunks = chunkReplay(this.#buffer ?? []);
+  #replayEnd(page: ReplayPage) {
+    const messages = this.#buffer ?? [];
     this.#buffer = null;
-    if (this.#prepending) {
-      this.#from = from;
-      this.#prepending = false;
-      this.#fetching = false;
-      this.#chunks = chunks.concat(this.#chunks);
-      this.#countOlder();
-      return;
+    const wanted = this.#loading;
+    if (page.to === null ? wanted !== null : page.to !== page.last) {
+      this.#loading = null;
+      this.#fill(settled(wanted, page), messages);
+    } else {
+      const at = wanted?.from ?? wanted?.to;
+      if (at !== undefined && at >= (page.from ?? 0)) this.#loading = null;
+      this.#replaceEnd(page, messages);
     }
-    let first = chunks.length;
-    for (let count = 0; first > 0 && count < REPLAY_TAIL;) count += chunks[--first].messages.length;
-    const refreshing = this.#refreshing;
-    this.#refreshing = false;
-    if (!refreshing) {
-      this.#from = from;
-      this.#chunks = chunks.slice(0, first);
-      const main = this.#main;
-      if (first < chunks.length) main.latest = chunks[first].latest;
-      main.streaming = false;
-      for (const chunk of chunks.slice(first)) for (const message of chunk.messages) main.handle(message);
-      main.streaming = true;
-      this.replaying = false;
-      main.release();
-      this.resets += 1;
-      this.#countOlder();
-      return;
-    }
-    this.#applyRefresh(chunks, first, from);
+    this.replaying = false;
   }
 
-  #applyRefresh(chunks: Chunk[], first: number, from: number | null) {
+  /** Fills the gaps that `page` overlaps with its entries. */
+  #fill(page: { from: number; to: number }, messages: Built[]) {
+    const items = ungroup(this.items);
+    const overlaps = (item: Item): item is Gap => item.kind === "gap" && item.from <= page.to && item.to >= page.from;
+    const start = items.findIndex(overlaps);
+    if (start < 0) return;
+    const end = items.findLastIndex(overlaps) + 1;
+    const first = items[start] as Gap;
+    const last = items[end - 1] as Gap;
+    const builder = new Builder(this, [], latestBefore(items, start), false, new Map());
+    for (const message of messages) {
+      builder.handle(message);
+      if (message.method !== "tool_result") continue;
+      const { id, call_id } = message.params;
+      if (this.tools.get(call_id)?.resultId === null && id !== null && id >= first.from && id <= last.to) {
+        this.#main.handle(message);
+      }
+    }
+    builder.release();
+    const built = ungroup(builder.items).filter((item) => {
+      const ids = idsOf(item);
+      return ids && ids.from >= first.from && ids.from <= last.to;
+    });
+    this.#place(items, start, end, built, [
+      trimGap(first, first.from, page.from - 1),
+      trimGap(last, page.to + 1, last.to),
+    ], builder.tools);
+  }
+
+  /** Replaces the entries from the start of `page` to the end of the transcript. */
+  #replaceEnd(page: ReplayPage, messages: Built[]) {
     flush();
-    const nextItems: Item[] = [];
-    const nextTools = new Map<string, Tool>();
-    const nextMain = new Builder(this, nextItems, first < chunks.length ? chunks[first].latest : 0, false, nextTools);
-    nextMain.held = this.items.concat(this.#main.held).filter((item) => item.kind === "notice");
-    for (const chunk of chunks.slice(first)) for (const message of chunk.messages) nextMain.handle(message);
-    nextMain.streaming = true;
-    nextMain.release();
+    const fresh = this.items.every((item) => item.kind === "notice");
+    const from = page.from ?? 0;
+    const items = ungroup(this.items.concat(this.#main.held));
+    const ids = items.map(idsOf);
+    let start = ids.findIndex((range) => range && range.to >= from);
+    if (from === 0) start = 0;
+    else if (start < 0) start = ids.findLastIndex((range) => range !== null) + 1;
+
+    const builder = new Builder(this, [], latestBefore(items, start), false, new Map());
+    for (const message of messages) builder.handle(message);
+    builder.release();
+    builder.streaming = true;
     if (!this.host.running()) {
-      nextMain.open = null;
-      nextMain.settle();
+      builder.open = null;
+      builder.settle();
     }
+    const first = items[start];
+    const covered = this.#last === null ? 0 : this.#last + 1;
+    const before = first?.kind === "gap" && first.from < from
+      ? trimGap(first, first.from, from - 1)
+      : covered < from ? gapsFor(covered, from - 1) : [];
+    this.#main = builder;
+    this.#last = page.last ?? null;
+    for (const item of items) if (item.kind === "gap") item.failed = false;
+    this.#place(items, start, items.length, ungroup(builder.items), [before, []], builder.tools);
+    builder.tools = this.tools;
+    if (fresh) this.resets += 1;
+  }
 
-    for (const [id, nextTool] of nextTools) {
-      const prev = this.tools.get(id);
-      if (!prev) continue;
-      nextTool.open = prev.open;
-      nextTool.groupOpen = prev.groupOpen;
-      nextTool.inputFull = prev.inputFull;
-      nextTool.outputFull = prev.outputFull;
+  /**
+   * Replaces the items from `start` to `end` with `built` between two lists
+   * of gaps. Keeps the items that `built` repeats, and how the user left them.
+   */
+  #place(items: Item[], start: number, end: number, built: Item[], [before, after]: Gap[][], tools: Map<string, Tool>) {
+    const removed = items.slice(start, end);
+    const old = keysOf(removed);
+    let added = false;
+    const next: Item[] = [];
+    const reused = new Set<Item>();
+    const byItem = new Map([...keysOf(built)].map(([key, item]) => [item, key]));
+    for (const item of built) {
+      const key = byItem.get(item);
+      const previous = key === undefined ? undefined : old.get(key);
+      if (previous && !isActiveTail(this.#main, item) && sameItem(previous, item)) {
+        reused.add(previous);
+        eachTool([item], (tool) => {
+          tool.dispose();
+          tools.delete(tool.call.call_id);
+        });
+        next.push(previous);
+        continue;
+      }
+      if (previous) restore(item, leftOf(previous));
+      else if (key !== undefined) {
+        const left = this.#left.get(key);
+        if (left) restore(item, left);
+        this.#left.delete(key);
+      }
+      added ||= isOutputItem(item);
+      next.push(item);
     }
-
-    const base = findOverlap(this.items, nextItems, (from ?? 0) > 0 || first > 0);
-    if (base >= 0) {
-      let matched = 0;
-      while (
-        base + matched < this.items.length &&
-        matched < nextItems.length &&
-        !isActiveTail(nextMain, nextItems[matched]) &&
-        sameItem(this.items[base + matched], nextItems[matched])
-      ) {
-        matched += 1;
-      }
-
-      if (base + matched === this.items.length && matched === nextItems.length) {
-        for (const tool of nextTools.values()) tool.dispose();
-        nextMain.items = this.items;
-        nextMain.tools = this.tools;
-        this.#main = nextMain;
-        return;
-      }
-
-      const removed = this.items.slice(base + matched);
-      const skipped = nextItems.slice(0, matched);
-      const added = nextItems.slice(matched);
-      restoreAgentMessageExpansion(removed, added);
-      collectTools(removed, (tool) => {
-        tool.dispose();
-        this.tools.delete(tool.call.call_id);
-      });
-      collectTools(skipped, (tool) => tool.dispose());
-      collectTools(added, (tool) => this.tools.set(tool.call.call_id, tool));
-
-      this.items.splice(base + matched, removed.length, ...added);
-      this.refreshes += 1;
-      nextMain.items = this.items;
-      nextMain.tools = this.tools;
-      this.#main = nextMain;
-      if (base === 0) {
-        this.#chunks = chunks.slice(0, first);
-        this.#from = from;
-        this.#countOlder();
-      }
-      if (added.some(isOutputItem)) this.outputs += 1;
+    const kept = removed.filter((item) => item.kind === "notice");
+    if (before.length + after.length === 0 && next.length + kept.length === removed.length && next.every((item, index) => item === removed[index])) {
+      this.#main.items = this.items;
       return;
     }
+    if (added && end === items.length) this.outputs += 1;
+    this.#dropTools(removed.filter((item) => !reused.has(item)));
+    for (const [id, tool] of tools) if (!this.tools.has(id)) this.tools.set(id, tool);
+    items.splice(start, end - start, ...before, ...next, ...kept, ...after);
+    this.items = regroup(items);
+    this.#main.items = this.items;
+    this.#continueRun();
+    this.placed += 1;
+  }
 
-    restoreAgentMessageExpansion(this.items, nextItems);
-    for (const tool of this.tools.values()) tool.dispose();
-    this.tools.clear();
-    for (const [id, tool] of nextTools) this.tools.set(id, tool);
-    this.items.splice(0, this.items.length, ...nextItems);
-    this.refreshes += 1;
-    nextMain.items = this.items;
-    nextMain.tools = this.tools;
-    this.#main = nextMain;
-    this.#chunks = chunks.slice(0, first);
-    this.#from = from;
-    this.#countOlder();
+  /** Continues the unfinished run of calls in the group that now holds them. */
+  #continueRun() {
+    const { run } = this.#main;
+    const tool = run?.calls.at(-1);
+    if (!run || !tool) return;
+    run.group = tool.group;
+    run.calls = tool.group ? [...tool.group.calls] : [tool];
+    if (run.group) run.group.current = true;
   }
 }
 
-function restoreAgentMessageExpansion(previous: Item[], incoming: Item[]) {
-  const byTime = new Map<number, User[]>();
-  for (const item of previous) {
-    if (item.kind !== "user" || !item.from) continue;
-    const messages = byTime.get(item.time);
-    if (messages) messages.push(item);
-    else byTime.set(item.time, [item]);
+/** How the user left an item. */
+type Left = Partial<Pick<Tool, "open" | "groupOpen" | "inputFull" | "outputFull" | "inputFolds" | "outputFolds" | "inputTabs" | "outputTabs">
+  & Pick<Display, "folds" | "tabs">>;
+
+function leftOf(item: Item): Left {
+  switch (item.kind) {
+    case "tool": {
+      const { open, groupOpen, inputFull, outputFull, inputFolds, outputFolds, inputTabs, outputTabs } = item;
+      return { open, groupOpen, inputFull, outputFull, inputFolds, outputFolds, inputTabs, outputTabs };
+    }
+    case "display": return { open: item.open, folds: item.folds, tabs: item.tabs };
+    case "user": case "post": case "thinking": return { open: item.open };
+    default: return {};
   }
-  for (const item of incoming) {
-    if (item.kind !== "user" || !item.from) continue;
-    const messages = byTime.get(item.time);
-    if (!messages) continue;
-    const index = messages.findIndex((message) => sameItem(message, item));
-    if (index < 0) continue;
-    item.open = messages[index].open;
-    messages.splice(index, 1);
+}
+
+function restore(item: Item, left: Left) {
+  if (item.kind === "gap" || item.kind === "group" || item.kind === "notice" || item.kind === "divider") return;
+  Object.assign(item, left);
+  if (item.kind !== "tool") return;
+  item.inputFolds.retain(item.call.body);
+  item.outputFolds.retain(item.body);
+}
+
+function wasChanged(item: Item): boolean {
+  switch (item.kind) {
+    case "tool":
+      return item.open !== (app.options.tools === "expanded") || item.groupOpen || item.inputFull || item.outputFull ||
+        [item.inputFolds, item.outputFolds, item.inputTabs, item.outputTabs].some((choices) => choices.size > 0);
+    case "display": return !item.open || item.folds.size > 0 || item.tabs.size > 0;
+    case "thinking": return item.open !== (app.options.thinking === "expanded");
+    case "user": case "post": return item.open;
+    default: return false;
   }
+}
+
+/** Identifies each item and nested call by its call id, or by its entry id, kind, and place in the entry. */
+function keysOf(items: Item[]): Map<string, Item> {
+  const keys = new Map<string, Item>();
+  const add = (base: string, item: Item) => {
+    let key = base;
+    for (let count = 1; keys.has(key); count += 1) key = `${base} ${count}`;
+    keys.set(key, item);
+  };
+  eachTool(items, (tool) => add(`tool ${tool.call.call_id}`, tool));
+  for (const item of items) {
+    if (item.kind === "tool" || item.kind === "group" || item.kind === "gap" || item.kind === "notice") continue;
+    if (item.id !== null) add(`${item.kind} ${item.id}`, item);
+  }
+  return keys;
+}
+
+/** The ids that `page` settles: those it holds, and requested ones next to them that do not exist. */
+function settled(wanted: EntryRange | null, page: ReplayPage) {
+  if (page.from === null || page.to === null) return { from: wanted?.from ?? 0, to: wanted?.to ?? 0 };
+  if (!wanted) return { from: page.from, to: page.to };
+  return wanted.from === undefined
+    ? { from: page.from, to: Math.max(page.to, wanted.to) }
+    : { from: Math.min(page.from, wanted.from), to: page.to };
+}
+
+/** The latest time among the items right before `index`. */
+function latestBefore(items: Item[], index: number): number {
+  for (let at = index - 1; at >= 0; at -= 1) {
+    const item = items[at];
+    if (item.kind === "gap") return 0;
+    if ("time" in item && item.time > 0) return item.time;
+  }
+  return 0;
+}
+
+function idOf(message: Built): number | null {
+  const { params } = message;
+  return params && typeof params === "object" && "id" in params ? (params.id ?? null) : null;
 }
 
 function isActiveTail(main: Builder, item: Item): boolean {
@@ -937,17 +1073,6 @@ function isActiveTail(main: Builder, item: Item): boolean {
   if (!main.run) return false;
   if (item === main.run.group) return true;
   return item.kind === "tool" && main.run.calls.includes(item);
-}
-
-function collectTools(items: Item[], visit: (tool: Tool) => void) {
-  const walk = (tool: Tool) => {
-    visit(tool);
-    for (const child of tool.children) walk(child);
-  };
-  for (const item of items) {
-    if (item.kind === "tool") walk(item);
-    else if (item.kind === "group") for (const call of item.calls) walk(call);
-  }
 }
 
 function isOutputItem(item: Item): boolean {
@@ -963,21 +1088,6 @@ function isOutputItem(item: Item): boolean {
     default:
       return false;
   }
-}
-
-function findOverlap(existing: Item[], incoming: Item[], hasOlder: boolean): number {
-  if (existing.length === 0 || incoming.length === 0) return -1;
-  if (sameItem(existing[0], incoming[0])) return 0;
-  if (!hasOlder) return -1;
-  for (let i = existing.length - 1; i >= 1; i -= 1) {
-    if (!sameItem(existing[i], incoming[0])) continue;
-    if (incoming.length >= 2) {
-      if (i + 1 < existing.length && sameItem(existing[i + 1], incoming[1])) return i;
-    } else if (i === existing.length - 1) {
-      return i;
-    }
-  }
-  return -1;
 }
 
 function sameJson(a: unknown, b: unknown): boolean {
@@ -1011,12 +1121,11 @@ function sameTool(a: Tool, b: Tool): boolean {
 }
 
 function sameItem(a: Item, b: Item): boolean {
-  if (a.kind !== b.kind) return false;
+  if (a.kind !== b.kind || a.kind === "gap") return false;
   switch (a.kind) {
     case "user": {
       const other = b as User;
-      const sameTime = a.from ? a.time === other.time : Math.abs(a.time - other.time) < 60_000;
-      return a.text === other.text && a.from === other.from && sameTime && sameJson(a.images, other.images);
+      return a.text === other.text && a.from === other.from && sameJson(a.images, other.images);
     }
     case "divider":
       return a.text === (b as Divider).text;
@@ -1054,85 +1163,6 @@ function isOutput(message: Built) {
       return Boolean(message.params.text.trim()) ||
         (Boolean(message.params.thinking.trim()) && app.options.thinking !== "hidden");
     default: return false;
-  }
-}
-
-// Puts the calls at the start of `newer` in one group with the calls at the
-// end of `older`, as a single build of both would. `run` is the run that
-// `newer` builds into, if any.
-function join(older: Item[], newer: Item[], run: Builder["run"]) {
-  const quiet = (item: Item) => item.kind === "thinking" && app.options.thinking === "hidden";
-  let last = older.length - 1;
-  while (last >= 0 && quiet(older[last])) last -= 1;
-  let first = 0;
-  while (first < newer.length && quiet(newer[first])) first += 1;
-  const before = older[last];
-  const after = newer[first];
-  if (!before || !after) return;
-  if (before.kind !== "tool" && before.kind !== "group") return;
-  if (after.kind !== "tool" && after.kind !== "group") return;
-
-  const calls = before.kind === "group" ? before.calls : [before];
-  let group: Group;
-  if (after.kind === "group") group = after;
-  else {
-    group = new Group();
-    group.current = run?.calls[0] === after;
-    group.calls.push(after);
-  }
-
-  group.calls.unshift(...calls);
-  for (const tool of group.calls) tool.group = group;
-  if (run && run.calls[0] === group.calls[calls.length]) {
-    run.calls.unshift(...calls);
-    run.group = group;
-  }
-  older[last] = group;
-  newer.splice(first, 1);
-}
-
-// Splits the messages where the builder's state starts again: at a prompt,
-// or at a reply after assistant text and before any call, so that no text
-// item or group of calls spans two chunks.
-function chunkReplay(messages: Built[]): Chunk[] {
-  const chunks: Chunk[] = [];
-  let start = 0;
-  let latestBefore = 0;
-  let latestSeen = 0;
-  let afterText = false;
-  messages.forEach((message, index) => {
-    const prompt = message.method === "user_message";
-    if (index > start && (prompt || (startsReply(message) && afterText))) {
-      chunks.push({ messages: messages.slice(start, index), latest: latestBefore });
-      start = index;
-      latestBefore = latestSeen;
-    }
-    if (hasReplyText(message) || message.method === "compaction" || message.method === "display") afterText = true;
-    else if (message.method === "tool_call" || prompt) afterText = false;
-    const time = messageTime(message);
-    if (time > 0) latestSeen = Math.max(latestSeen, time);
-  });
-  if (start < messages.length) chunks.push({ messages: messages.slice(start), latest: latestBefore });
-  return chunks;
-}
-
-function startsReply(message: Built) {
-  return message.method === "reply_started" || message.method === "reply";
-}
-
-function hasReplyText(message: Built) {
-  switch (message.method) {
-    case "text_delta": return message.params.trim().length > 0;
-    case "reply": return message.params.text.trim().length > 0;
-    default: return false;
-  }
-}
-
-function messageTime(message: Built) {
-  switch (message.method) {
-    case "tool_started": return message.params.started_ms;
-    case "user_message": case "reply_started": case "reply": case "tool_result": case "display": return message.params.time ?? 0;
-    default: return 0;
   }
 }
 

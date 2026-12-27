@@ -7,6 +7,7 @@
   import { workspace } from "../stream.ts";
   import Markdown from "./Markdown.svelte";
   import type { User } from "./model.svelte.ts";
+  import { shows } from "./shown.ts";
   import Stamp from "./Stamp.svelte";
 
   let { item }: { item: User } = $props();
@@ -21,7 +22,7 @@
   }
 </script>
 
-<div class="agent-message">
+<div class="agent-message" use:shows={item}>
   <div class="row">
     <button type="button" class="toggle" aria-expanded={item.open} onclick={() => (item.open = !item.open)}>
       <span class="sender">From agent {number}</span>

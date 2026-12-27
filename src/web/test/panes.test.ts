@@ -284,7 +284,7 @@ test("a prompt sends its images and shows them in the transcript", async () => {
   assert.deepEqual(shown?.kind === "user" && shown.images, [image]);
 });
 
-test("a queued post moves into the transcript, and a message without content leaves a placeholder", () => {
+test("a queued post moves into the transcript, and a message without content leaves a gap or a placeholder", () => {
   const { connection, open, attach } = setup();
   const pane = open("s");
   attach();
@@ -293,9 +293,11 @@ test("a queued post moves into the transcript, and a message without content lea
   assert.deepEqual(pane.feed.transcript.items, []);
   connection.handle({ method: "post", params: { queue_ref: 1, id: 5, time: 9 }, agent: "s" });
   connection.handle({ method: "user_message", params: { queue_ref: 2, id: 6, time: 10 }, agent: "s" });
+  connection.handle({ method: "user_message", params: { queue_ref: 3, id: null, time: 11 }, agent: "s" });
   assert.deepEqual(pane.feed.queued, []);
-  const shown = pane.feed.transcript.items.map((item) => item.kind === "post" && [item.label, item.text]);
-  assert.deepEqual(shown, [["bg.ended", "job 1 ended"], ["jig", "A message is missing here"]]);
+  const shown = pane.feed.transcript.items.map((item) =>
+    item.kind === "post" ? [item.label, item.text] : item.kind === "gap" ? [item.from, item.to] : item.kind);
+  assert.deepEqual(shown, [["bg.ended", "job 1 ended"], [6, 6], ["jig", "A message is missing here"]]);
 });
 
 test("panes on one agent share one subscription", () => {

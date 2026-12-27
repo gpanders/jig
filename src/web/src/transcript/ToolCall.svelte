@@ -13,6 +13,7 @@
   import Body from "./Body.svelte";
   import { inputSource, jobOf, partsText, shownState, toolElapsedMs } from "./model.svelte.ts";
   import type { Tool } from "./model.svelte.ts";
+  import { shows } from "./shown.ts";
   import Region from "./Region.svelte";
   import Self from "./ToolCall.svelte";
   import Stamp from "./Stamp.svelte";
@@ -96,7 +97,7 @@
 </script>
 
 {#if tool.held !== "hidden"}
-<div class="tool" data-call={tool.call.call_id}>
+<div class="tool" use:shows={tool} data-call={tool.call.call_id}>
   <div class="row">
     <button
       type="button"

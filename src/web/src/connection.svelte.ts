@@ -118,8 +118,8 @@ export class Connection {
     this.#counts.set(key, (this.#counts.get(key) ?? 0) + 1);
     let feed = this.feeds.get(key);
     if (feed) return feed;
-    feed = new Feed(key, (to, failed) =>
-      this.request("replay", { agent: key, to, limit: REPLAY_PAGE }, (_, error) => error && failed()));
+    feed = new Feed(key, (range, failed) =>
+      this.request("replay", { agent: key, ...range, limit: REPLAY_PAGE }, (_, error) => error && failed()));
     feed.selection = this.#selectionOf(key);
     feed.running = this.runs.get(key)?.started_ms != null;
     this.feeds.set(key, feed);
@@ -504,7 +504,7 @@ export class Connection {
     const known = ref == null ? undefined : feed.queued.find((entry) => entry.ref === ref);
     if (message.params.text == null && !known) {
       console.warn("a message without content arrived", message);
-      if (!queued) feed.transcript.missing();
+      if (!queued) feed.transcript.missing(id);
       return;
     }
     if (queued && ref != null) {

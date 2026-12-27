@@ -111,7 +111,7 @@ test("replayed and older paginated calls show immediately without scheduling tim
   const perf = mock.method(performance, "now", () => Date.now());
   try {
     const transcript = new Transcript({ running: () => true, fetch: () => {} });
-    transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
+    transcript.handle({ method: "replay_started", params: { from: 10, to: 60, last: 60 } });
     transcript.handle({
       method: "tool_call",
       params: { call_id: "done-replayed", parent: null, name: "read", summary: empty, body: [] },
@@ -124,7 +124,7 @@ test("replayed and older paginated calls show immediately without scheduling tim
       method: "tool_call",
       params: { call_id: "running-replayed", parent: null, name: "bash", summary: empty, body: [] },
     });
-    transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
+    transcript.handle({ method: "replay_ended", params: { from: 10, to: 60, last: 60 } });
 
     const doneTool = transcript.tools.get("done-replayed") as Tool;
     const runningTool = transcript.tools.get("running-replayed") as Tool;
@@ -141,13 +141,13 @@ test("replayed and older paginated calls show immediately without scheduling tim
     assert.equal(live.held, "hidden");
     assert.notEqual(live.timer, undefined);
 
-    transcript.handle({ method: "replay_started", params: { from: 0, to: -1, last: 60 } });
+    transcript.load({ to: 9 });
+    transcript.handle({ method: "replay_started", params: { from: 0, to: 9, last: 60 } });
     transcript.handle({
       method: "tool_call",
-      params: { call_id: "older-call", parent: null, name: "read", summary: empty, body: [] },
+      params: { id: 3, call_id: "older-call", parent: null, name: "read", summary: empty, body: [] },
     });
-    transcript.handle({ method: "replay_ended", params: { from: 0, to: -1, last: 60 } });
-    assert.equal(transcript.buildOlder(), true);
+    transcript.handle({ method: "replay_ended", params: { from: 0, to: 9, last: 60 } });
     const olderTool = transcript.tools.get("older-call") as Tool;
     assert.equal(olderTool.held, "none");
     assert.equal(olderTool.timer, undefined);
@@ -233,7 +233,7 @@ test("active groups survive model waits and settle on visible prose or idle", ()
 test("paged replay groups calls as a single replay does", () => {
   app.set("tools", "coalesced");
   const messages: TranscriptMessage[] = [
-    { method: "user_message", params: { text: "go", time: 1, images: [] } },
+    { method: "user_message", params: { id: 0, text: "go", time: 1, images: [] } },
   ];
   const starts = [1];
   for (let index = 1; index <= 13; index += 1) {
@@ -242,16 +242,21 @@ test("paged replay groups calls as a single replay does", () => {
       starts.push(messages.length);
       messages.push({ method: "reply_started", params: { time: 1 } });
       messages.push({ method: "thinking_delta", params: "hmm" });
+      messages.push({ method: "reply_finished", params: { id: index } });
     }
     if (index % 3 !== 1) starts.push(messages.length);
-    messages.push({ method: "tool_call", params: { call_id: id, parent: null, name: "bash", summary: empty, body: [] } });
+    messages.push({ method: "tool_call", params: { id: index, call_id: id, parent: null, name: "bash", summary: empty, body: [] } });
     messages.push({
       method: "tool_result",
-      params: { call_id: id, is_error: index === 7, summary: empty, body: [], time: 0, elapsed_ms: null },
+      params: { id: index, call_id: id, is_error: index === 7, summary: empty, body: [], time: 0, elapsed_ms: null },
     });
   }
-  messages.push({ method: "reply", params: { text: "done", thinking: "", time: 2 } });
+  messages.push({ method: "reply", params: { id: 14, text: "done", thinking: "", time: 2 } });
 
+  const idAt = (at: number) => {
+    const message = messages.slice(at).find(({ params }) => params && typeof params === "object" && "id" in params);
+    return (message!.params as { id: number }).id;
+  };
   const shape = (transcript: Transcript) => transcript.items.map((item) =>
     item.kind === "group" ? `group:${item.calls.map((tool) => tool.call.call_id).join(",")}:${item.current}`
     : item.kind === "tool" ? `tool:${item.call.call_id}`
@@ -272,29 +277,16 @@ test("paged replay groups calls as a single replay does", () => {
     for (const first of starts) {
       for (const second of starts.filter((start) => start > first)) {
         const paged = new Transcript({ running: () => true, fetch: () => {} });
-        replay(paged, messages.slice(second, end), 20, 60);
-        replay(paged, messages.slice(first, second), 10, 19);
-        while (paged.buildOlder());
-        replay(paged, messages.slice(0, first), 0, 9);
-        while (paged.buildOlder());
+        replay(paged, messages.slice(second, end), idAt(second), 60);
+        paged.load({ to: idAt(second) - 1 });
+        replay(paged, messages.slice(first, second), idAt(first), idAt(second) - 1);
+        paged.load({ to: idAt(first) - 1 });
+        replay(paged, messages.slice(0, first), 0, idAt(first) - 1);
         assert.deepEqual(shape(paged), expected, `pages at ${first} and ${second}, end ${end}`);
         paged.dispose();
       }
     }
   }
-});
-
-test("a long replay builds only its last replies until older ones are requested", () => {
-  const transcript = new Transcript({ running: () => false, fetch: () => {} });
-  transcript.handle({ method: "replay_started", params: { from: 0, to: 499, last: 499 } });
-  for (let index = 0; index < 500; index += 1) {
-    transcript.handle({ method: "reply", params: { id: index, text: `reply ${index}`, thinking: "", time: index + 1 } });
-  }
-  transcript.handle({ method: "replay_ended", params: { from: 0, to: 499, last: 499 } });
-  assert.equal(transcript.items.length, 200);
-  while (transcript.buildOlder());
-  assert.equal(transcript.items.length, 500);
-  transcript.dispose();
 });
 
 test("formatToolElapsed hides durations that would render as zero", () => {

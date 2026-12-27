@@ -1,6 +1,6 @@
 import { SvelteMap } from "svelte/reactivity";
 import type { Available, Level, Notifications, UsageReport } from "$protocol";
-import { Transcript } from "./transcript/model.svelte.ts";
+import { Transcript, type EntryRange } from "./transcript/model.svelte.ts";
 
 /** A message that waits for the agent. */
 export type Queued =
@@ -17,7 +17,7 @@ export class Feed {
   usage = $state<UsageReport | null>(null);
   vars = $state<Record<string, unknown> | null>(null);
 
-  constructor(readonly agent: string, fetch: (to: number, failed: () => void) => void) {
+  constructor(readonly agent: string, fetch: (range: EntryRange, failed: () => void) => void) {
     this.transcript = new Transcript({ running: () => this.running, fetch });
   }
 

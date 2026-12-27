@@ -5,6 +5,7 @@
   import { partitionToolGroup } from "./group.ts";
   import { shownState } from "./model.svelte.ts";
   import type { Group, Tool } from "./model.svelte.ts";
+  import { shows } from "./shown.ts";
   import Stamp from "./Stamp.svelte";
   import ToolCall from "./ToolCall.svelte";
 
@@ -30,7 +31,7 @@
 
 {#if app.options.tools === "coalesced"}
   {#if visible}
-    <div class="flat">
+    <div class="flat" use:shows={group}>
       {#each segments as segment (segment.kind === "single" ? segment.tool : segment.calls[0])}
         {#if segment.kind === "single"}
           <ToolCall tool={segment.tool} />
@@ -57,7 +58,7 @@
     </div>
   {/if}
 {:else if visible}
-  <div class="flat">
+  <div class="flat" use:shows={group}>
     {#each group.calls as tool (tool)}<ToolCall {tool} />{/each}
   </div>
 {/if}

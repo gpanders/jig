@@ -50,6 +50,11 @@ function canFold(part: Part): boolean {
 export class Folds {
   readonly #chosen = new SvelteMap<string, boolean>();
 
+  /** How many parts the user opened or closed. */
+  get size() {
+    return this.#chosen.size;
+  }
+
   isOpen(node: PartNode): boolean {
     return this.#chosen.get(node.key) ?? node.part.fold !== "collapsed";
   }
@@ -69,6 +74,11 @@ export class Folds {
 /** Active tab selections for `layout = "tabs"` containers in one body. */
 export class Tabs {
   readonly #selected = new SvelteMap<string, string>();
+
+  /** How many containers have a selected tab. */
+  get size() {
+    return this.#selected.size;
+  }
 
   active(containerKey: string, children: PartNode[]): PartNode | undefined {
     if (children.length === 0) return undefined;

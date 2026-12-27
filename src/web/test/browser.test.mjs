@@ -818,6 +818,37 @@ test("a jump to the previous prompt loads older history until it finds one", { s
   })()`);
 });
 
+test("scrolling into unloaded history loads it and keeps the text in view in place", { skip }, async () => {
+  await load();
+  const ready = `document.querySelector("footer .status")?.textContent.trim() === "Ready"`;
+  const prompts = `document.querySelectorAll(".list > .user:not(.queued)")`;
+  const frames = `new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`;
+  const turns = 60;
+  for (let turn = 1; turn <= turns; turn++) {
+    await evaluate(`send(0, "turn ${turn}\\n\\ntools")`);
+    await until(`${prompts}.length === ${turn} && ${ready}`);
+  }
+  await evaluate(`location.reload()`);
+  await until(`document.querySelector(".list > .gap") && ${ready}`);
+  await evaluate(frames);
+
+  const view = `document.querySelector("#transcript")`;
+  const offset = `shown.getBoundingClientRect().top - ${view}.getBoundingClientRect().top`;
+  const [count, before] = await evaluate(`(() => {
+    const gap = [...document.querySelectorAll(".list > .gap")].at(-1);
+    window.shown = gap.nextElementSibling;
+    ${view}.scrollTop += ${offset} - 50;
+    return [${prompts}.length, ${offset}];
+  })()`);
+  await until(`${prompts}.length > ${count}`);
+  await evaluate(frames);
+  const moved = Math.abs((await evaluate(offset)) - before);
+  assert.ok(moved < 2, `the text in view moved by ${moved}px`);
+
+  await evaluate(`${view}.scrollTop = 0`);
+  await until(`Number(${prompts}[0]?.innerText.match(/turn (\\d+)/)?.[1]) === 1`);
+});
+
 test("short tool output has no footer", { skip }, async () => {
   await load();
   await evaluate(`send(0, "$ echo hi")`);

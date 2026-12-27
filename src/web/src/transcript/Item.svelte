@@ -9,6 +9,7 @@
   import Markdown from "./Markdown.svelte";
   import type { Item } from "./model.svelte.ts";
   import Reply from "./Reply.svelte";
+  import { shows } from "./shown.ts";
   import Stamp from "./Stamp.svelte";
   import ToolCall from "./ToolCall.svelte";
   import ToolGroup from "./ToolGroup.svelte";
@@ -21,13 +22,13 @@
   {#if item.from}
     <AgentMessage {item} />
   {:else}
-    <UserPrompt text={item.text} images={item.images} time={item.time} />
+    <UserPrompt {item} text={item.text} images={item.images} time={item.time} />
   {/if}
 {:else if item.kind === "assistant"}
   <Reply {item} />
 {:else if item.kind === "thinking"}
   {#if app.options.thinking !== "hidden" && item.text.trim().length > 0}
-    <details class="thinking" bind:open={item.open}>
+    <details class="thinking" use:shows={item} bind:open={item.open}>
       <summary>
         <span>Thinking...</span>
         <Icon name={item.open ? "chevron-down" : "chevron-right"} class="chevron" />
@@ -43,11 +44,11 @@
   {@const md = typeof item.content["text/markdown"] === "string" ? item.content["text/markdown"] : null}
   {@const segs = (item.content["application/vnd.jig.segments+json"] as ProtocolBlock | undefined) ?? null}
   {#if md}
-    <div class="notice {item.level} md"><Markdown text={md} breaks /></div>
+    <div class="notice {item.level} md" use:shows={item}><Markdown text={md} breaks /></div>
   {:else if segs && segs.runs.length > 0}
-    <div class="notice {item.level}"><Block block={segs} /></div>
+    <div class="notice {item.level}" use:shows={item}><Block block={segs} /></div>
   {:else}
-    <div class="notice {item.level}">
+    <div class="notice {item.level}" use:shows={item}>
       {#each linkifyParts(item.text) as part, index (index)}{#if part.href}<a
             href={part.href}
             target="_blank"
@@ -56,10 +57,14 @@
     </div>
   {/if}
 {:else if item.kind === "divider"}
-  <div class="divider">{item.text}</div>
+  <div class="divider" use:shows={item}>{item.text}</div>
+{:else if item.kind === "gap"}
+  <div class="gap" class:failed={item.failed} style:height="{item.height}px" use:shows={item}>
+    <span>{item.failed ? "This part of the transcript did not load" : "Loading..."}</span>
+  </div>
 {:else if item.kind === "display"}
   {@const title = item.parts.find((p) => p.title?.text)?.title?.text ?? "Display"}
-  <details class="display" bind:open={item.open}>
+  <details class="display" use:shows={item} bind:open={item.open}>
     <summary>
       <span class="display-title">{title}</span>
       <Stamp time={item.time} />
@@ -72,7 +77,7 @@
   {@const newline = item.text.indexOf("\n")}
   {@const rest = newline >= 0 ? item.text.slice(newline + 1).replace(/^[\r\n]+/, "") : ""}
   {#if rest}
-    <details class="post" bind:open={item.open}>
+    <details class="post" use:shows={item} bind:open={item.open}>
       <summary>
         <span>{item.label}: {item.text.slice(0, newline).replace(/\r$/, "")}</span>
         <Icon name={item.open ? "chevron-down" : "chevron-right"} class="chevron" />
@@ -80,7 +85,7 @@
       <div class="rest">{rest}</div>
     </details>
   {:else}
-    <div class="post">{item.label}: {item.text}</div>
+    <div class="post" use:shows={item}>{item.label}: {item.text}</div>
   {/if}
 {/if}
 
@@ -149,6 +154,8 @@
     overflow-wrap: anywhere;
     font: var(--code-size)/1.5 var(--mono);
   }
+  .gap { flex: none; color: var(--hint); font-size: var(--small); text-align: center; }
+  .gap > span { position: sticky; top: 45%; }
   .rest { margin-top: 4px; color: var(--muted); white-space: pre-wrap; }
   .divider { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: var(--smaller); }
   .divider::before, .divider::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
