@@ -1606,7 +1606,7 @@ pub fn branchSnapshots(
 ) ParseError![]const Snapshot {
     const file = try readLines(false, arena, text, null, at);
     var entries: std.ArrayList(Snapshot) = .empty;
-    for (file.path) |record| {
+    for (try inCallOrder(arena, file.path)) |record| {
         const posted: ?Post = switch (record) {
             .post => |post| post,
             .event => |event| eventPost(event),
@@ -1804,6 +1804,10 @@ pub const HistoryIndex = struct {
     synced_bytes: u64 = 0,
     header_checked: bool = false,
     nodes: std.ArrayList(IndexedNode) = .empty,
+    /// The reply that `call_hashes` belongs to.
+    reply: ?u32 = null,
+    /// Hashes of the call ids of `reply`, in order.
+    call_hashes: std.ArrayList(u64) = .empty,
     bytes_read: usize = 0,
 
     const SourceKind = enum { none, open, memory };
@@ -1816,9 +1820,15 @@ pub const HistoryIndex = struct {
         snapshot_kind: ?SnapshotKind,
         model_visible: bool,
         kept: u32 = 0,
+        /// Hash of the id of the call that a result answers.
+        call_hash: u64 = 0,
+        /// Position of that call in its reply. Set when the reply has more
+        /// than one result.
+        call: u32 = 0,
     };
 
     pub fn deinit(self: *HistoryIndex, gpa: Allocator) void {
+        self.call_hashes.deinit(gpa);
         self.nodes.deinit(gpa);
         self.* = undefined;
     }
@@ -1828,10 +1838,14 @@ pub const HistoryIndex = struct {
         self.inode = 0;
         self.synced_bytes = 0;
         self.header_checked = false;
+        self.reply = null;
         self.nodes.clearRetainingCapacity();
     }
 
     pub fn release(self: *HistoryIndex, gpa: Allocator) void {
+        self.call_hashes.deinit(gpa);
+        self.call_hashes = .empty;
+        self.reply = null;
         self.nodes.deinit(gpa);
         self.nodes = .empty;
         self.source_kind = .none;
@@ -1943,6 +1957,7 @@ fn indexJournalLine(
     var snapshot_kind: ?SnapshotKind = null;
     var model_visible = false;
     var kept: u32 = 0;
+    var call_hash: u64 = 0;
 
     switch (meta.tag) {
         .assistant => {
@@ -1959,6 +1974,12 @@ fn indexJournalLine(
             if (!has_parent) {
                 snapshot_kind = .tool_result;
                 model_visible = true;
+                const call_id = stringField(prefix, "call_id") orelse blk: {
+                    const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
+                    full_line = line;
+                    break :blk (try parseLine(struct { call_id: []const u8 }, scratch, line)).call_id;
+                };
+                call_hash = std.hash.Wyhash.hash(0, call_id);
             }
         },
         .user => {
@@ -2021,7 +2042,42 @@ fn indexJournalLine(
         .snapshot_kind = snapshot_kind,
         .model_visible = model_visible,
         .kept = kept,
+        .call_hash = call_hash,
     });
+    if (snapshot_kind == .tool_result) try indexCallPosition(gpa, scratch, src, index, meta.id);
+}
+
+/// Sets the call position of the result `id`, and of the results before it in
+/// the same reply, when `id` is not the reply's first result.
+fn indexCallPosition(gpa: Allocator, scratch: Allocator, src: IndexSource, index: *HistoryIndex, id: u32) !void {
+    const nodes = index.nodes.items;
+    var results: std.ArrayList(u32) = .empty;
+    try results.append(scratch, id);
+    var next = nodes[id].parent;
+    const reply = while (next) |above| : (next = nodes[above].parent) {
+        switch (nodes[above].snapshot_kind orelse continue) {
+            .assistant => break above,
+            .tool_result => try results.append(scratch, above),
+            .post => {},
+            .user, .summary => return,
+        }
+    } else return;
+    if (results.items.len == 1) return;
+    if (index.reply != reply) {
+        index.reply = null;
+        index.call_hashes.clearRetainingCapacity();
+        const Head = struct { calls: []const struct { id: []const u8 } = &.{} };
+        const line = try src.readSlice(scratch, index, nodes[reply].offset, nodes[reply].len);
+        const head = try parseLine(Head, scratch, line);
+        try index.call_hashes.ensureTotalCapacity(gpa, head.calls.len);
+        for (head.calls) |call| index.call_hashes.appendAssumeCapacity(std.hash.Wyhash.hash(0, call.id));
+        index.reply = reply;
+    }
+    const hashes = index.call_hashes.items;
+    for (results.items) |result| {
+        const position = std.mem.findScalar(u64, hashes, nodes[result].call_hash) orelse hashes.len;
+        nodes[result].call = @intCast(position);
+    }
 }
 
 fn syncHistoryIndexFromBytes(
@@ -2223,6 +2279,7 @@ fn indexedBranch(scratch: Allocator, nodes: []const HistoryIndex.IndexedNode, qu
         if (nodes[id].snapshot_kind != null) try path.append(scratch, id);
     }
     std.mem.reverse(u32, path.items);
+    try orderIndexedResults(scratch, nodes, path.items);
     if (!query.context) return path.items;
 
     var visible: std.ArrayList(u32) = .empty;
@@ -2237,6 +2294,40 @@ fn indexedBranch(scratch: Allocator, nodes: []const HistoryIndex.IndexedNode, qu
         }
     }
     return visible.items;
+}
+
+/// Puts the results of each reply in `path` in the order of its calls. Entries
+/// of other kinds keep their places.
+fn orderIndexedResults(scratch: Allocator, nodes: []const HistoryIndex.IndexedNode, path: []u32) !void {
+    const Results = struct {
+        nodes: []const HistoryIndex.IndexedNode,
+        path: []u32,
+        places: []const usize,
+
+        const Self = @This();
+
+        pub fn lessThan(self: Self, a: usize, b: usize) bool {
+            return self.nodes[self.path[self.places[a]]].call < self.nodes[self.path[self.places[b]]].call;
+        }
+
+        pub fn swap(self: Self, a: usize, b: usize) void {
+            std.mem.swap(u32, &self.path[self.places[a]], &self.path[self.places[b]]);
+        }
+    };
+    var places: std.ArrayList(usize) = .empty;
+    for (path, 0..) |id, place| switch (nodes[id].snapshot_kind orelse continue) {
+        .tool_result => try places.append(scratch, place),
+        .assistant => {
+            std.sort.insertionContext(0, places.items.len, Results{
+                .nodes = nodes,
+                .path = path,
+                .places = places.items,
+            });
+            places.clearRetainingCapacity();
+        },
+        else => {},
+    };
+    std.sort.insertionContext(0, places.items.len, Results{ .nodes = nodes, .path = path, .places = places.items });
 }
 
 /// The fields that `query` filters on. Reads the record only when the index
@@ -2326,7 +2417,7 @@ pub fn branchEntriesWithArtifacts(
 ) ParseError![]const Entry {
     const file = try readLines(false, arena, text, null, at);
     var entries: std.ArrayList(Entry) = .empty;
-    for (file.path) |record| {
+    for (try inCallOrder(arena, file.path)) |record| {
         if (try recordToMessage(arena, record, source)) |item| {
             try entries.append(arena, .{ .id = item.id, .message = item.message });
         } else if (record == .compaction) {
@@ -2683,9 +2774,9 @@ fn lineOf(id: u32) usize {
     return @as(usize, id) + 2;
 }
 
-/// Checks that the results at the end of the conversation answer the calls
-/// before them in order, so that the calls left without one are known.
-fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
+/// Checks that each result at the end of the conversation answers a different
+/// call of the reply before it.
+fn checkLastResults(arena: Allocator, path: []const Record, damage: ?*Damage) ParseError!void {
     var calls: []const Assistant.Call = &.{};
     var first = path.len;
     while (first > 0) : (first -= 1) switch (path[first - 1]) {
@@ -2710,15 +2801,141 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
         },
         else => break,
     };
-    var answered: usize = 0;
+    var answered: std.ArrayList([]const u8) = .empty;
     for (path[first..]) |record| if (record == .tool_result and record.tool_result.parent_call_id == null) {
         const result = record.tool_result;
-        if (answered >= calls.len or !std.mem.eql(u8, calls[answered].id, result.call_id)) {
+        if (!awaitsResult(calls, answered.items, result.call_id)) {
             if (damage) |found| found.line = lineOf(result.id);
             return error.Invalid;
         }
-        answered += 1;
+        try answered.append(arena, result.call_id);
     };
+}
+
+/// Whether `calls` has a call `id` that none of the results in `answered` answers.
+fn awaitsResult(calls: anytype, answered: []const []const u8, id: []const u8) bool {
+    var open_calls: usize = 0;
+    for (calls) |call| open_calls += @intFromBool(std.mem.eql(u8, call.id, id));
+    for (answered) |other| open_calls -|= @intFromBool(std.mem.eql(u8, other, id));
+    return open_calls > 0;
+}
+
+/// The position of the call `id` in `calls`, or their count when it is not there.
+fn callPosition(calls: anytype, id: []const u8) usize {
+    for (calls, 0..) |call, position| if (std.mem.eql(u8, call.id, id)) return position;
+    return calls.len;
+}
+
+/// A copy of `path` with the results of each reply in the order of its calls.
+/// Records of other kinds keep their places.
+fn inCallOrder(arena: Allocator, path: []const Record) Allocator.Error![]const Record {
+    const Results = struct {
+        records: []Record,
+        places: []const usize,
+        calls: []const Assistant.Call,
+
+        const Self = @This();
+
+        pub fn lessThan(self: Self, a: usize, b: usize) bool {
+            return self.position(a) < self.position(b);
+        }
+
+        pub fn swap(self: Self, a: usize, b: usize) void {
+            std.mem.swap(Record, &self.records[self.places[a]], &self.records[self.places[b]]);
+        }
+
+        fn position(self: Self, index: usize) usize {
+            return callPosition(self.calls, self.records[self.places[index]].tool_result.call_id);
+        }
+    };
+    const records = try arena.dupe(Record, path);
+    var places: std.ArrayList(usize) = .empty;
+    var calls: []const Assistant.Call = &.{};
+    for (path, 0..) |record, place| switch (record) {
+        .tool_result => |result| if (result.parent_call_id == null) try places.append(arena, place),
+        .assistant => |reply| {
+            const results: Results = .{ .records = records, .places = places.items, .calls = calls };
+            std.sort.insertionContext(0, places.items.len, results);
+            places.clearRetainingCapacity();
+            calls = reply.calls;
+        },
+        else => {},
+    };
+    const results: Results = .{ .records = records, .places = places.items, .calls = calls };
+    std.sort.insertionContext(0, places.items.len, results);
+    return records;
+}
+
+/// Puts the results of each reply in `snapshots` in the order of its calls.
+/// Entries of other kinds keep their places.
+pub fn orderSnapshots(scratch: Allocator, snapshots: []Snapshot) Allocator.Error!void {
+    const Results = struct {
+        snapshots: []Snapshot,
+        places: []const usize,
+        calls: []const provider.ToolCall,
+
+        const Self = @This();
+
+        pub fn lessThan(self: Self, a: usize, b: usize) bool {
+            return self.position(a) < self.position(b);
+        }
+
+        pub fn swap(self: Self, a: usize, b: usize) void {
+            std.mem.swap(Snapshot, &self.snapshots[self.places[a]], &self.snapshots[self.places[b]]);
+        }
+
+        fn position(self: Self, index: usize) usize {
+            return callPosition(self.calls, self.snapshots[self.places[index]].body.tool_result.call_id);
+        }
+    };
+    var places: std.ArrayList(usize) = .empty;
+    defer places.deinit(scratch);
+    var calls: []const provider.ToolCall = &.{};
+    for (snapshots, 0..) |snap, place| switch (snap.body) {
+        .tool_result => try places.append(scratch, place),
+        .assistant => |reply| {
+            const results: Results = .{ .snapshots = snapshots, .places = places.items, .calls = calls };
+            std.sort.insertionContext(0, places.items.len, results);
+            places.clearRetainingCapacity();
+            calls = reply.calls;
+        },
+        else => {},
+    };
+    const results: Results = .{ .snapshots = snapshots, .places = places.items, .calls = calls };
+    std.sort.insertionContext(0, places.items.len, results);
+}
+
+/// Puts the results of each reply in `history` in the order of its calls.
+fn orderResults(history: *History) void {
+    const Results = struct {
+        messages: []Message,
+        ids: []u32,
+        calls: []const provider.ToolCall,
+
+        const Self = @This();
+
+        pub fn lessThan(self: Self, a: usize, b: usize) bool {
+            return callPosition(self.calls, self.messages[a].tool_result.call_id) <
+                callPosition(self.calls, self.messages[b].tool_result.call_id);
+        }
+
+        pub fn swap(self: Self, a: usize, b: usize) void {
+            std.mem.swap(Message, &self.messages[a], &self.messages[b]);
+            std.mem.swap(u32, &self.ids[a], &self.ids[b]);
+        }
+    };
+    const messages = history.items(.message);
+    const ids = history.items(.id);
+    for (messages, 1..) |message, start| {
+        if (message != .assistant) continue;
+        var end = start;
+        while (end < messages.len and messages[end] == .tool_result) end += 1;
+        std.sort.insertionContext(0, end - start, Results{
+            .messages = messages[start..end],
+            .ids = ids[start..end],
+            .calls = message.assistant.tool_calls,
+        });
+    }
 }
 
 /// The token counts of a usage record.
@@ -3196,10 +3413,15 @@ fn parseLinearReader(
         messages[index].assistant.tool_calls
     else
         &.{};
-    for (messages[trailing_start..], history.items(.id)[trailing_start..], 0..) |message, result_id, index| {
-        if (index < calls.len and std.mem.eql(u8, calls[index].id, message.tool_result.call_id)) continue;
-        if (damage) |found| found.line = lineOf(result_id);
-        return error.Invalid;
+    var answered: std.ArrayList([]const u8) = .empty;
+    defer answered.deinit(gpa);
+    for (messages[trailing_start..], history.items(.id)[trailing_start..]) |message, result_id| {
+        const call_id = message.tool_result.call_id;
+        if (!awaitsResult(calls, answered.items, call_id)) {
+            if (damage) |found| found.line = lineOf(result_id);
+            return error.Invalid;
+        }
+        try answered.append(gpa, call_id);
     }
 
     const complete = history.len;
@@ -3207,6 +3429,7 @@ fn parseLinearReader(
     const next_id: u32 = node_count;
     try addMissingResults(gpa, &history, next_id);
     const added = history.len - complete;
+    orderResults(&history);
 
     const vars_json = try serializeVarMap(gpa, var_maps.getPtrConst(.session));
     errdefer if (vars_json.len > 0) gpa.free(vars_json);
@@ -3255,7 +3478,7 @@ fn parseBranched(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const file = try readLines(false, arena, text, damage, null);
-    try checkLastResults(file.path, damage);
+    try checkLastResults(arena, file.path, damage);
 
     var history: History = .empty;
     errdefer deinitHistory(gpa, &history);
@@ -3340,6 +3563,8 @@ fn parseBranched(
     const complete = history.len;
     const next_id: u32 = if (file.leaf) |leaf| leaf + 1 else 0;
     try addMissingResults(gpa, &history, next_id);
+    const added = history.len - complete;
+    orderResults(&history);
 
     const id = try gpa.dupe(u8, file.id);
     errdefer gpa.free(id);
@@ -3355,7 +3580,6 @@ fn parseBranched(
     errdefer if (vars_json.len > 0) gpa.free(vars_json);
     const agent_vars_json = try serializeVarMap(gpa, var_maps.getPtrConst(.agent));
     errdefer if (agent_vars_json.len > 0) gpa.free(agent_vars_json);
-    const added = history.len - complete;
     var used = try meter.cloneUsed(gpa, file.used);
     errdefer meter.freeUsed(gpa, &used);
     const last_request: ?Request = if (file.last_request) |last|
@@ -3442,8 +3666,12 @@ fn addMissingResults(gpa: Allocator, history: *History, start_id: u32) Allocator
     if (results >= calls.len) {
         return;
     }
+    var answered: std.ArrayList([]const u8) = try .initCapacity(gpa, results);
+    defer answered.deinit(gpa);
+    for (messages[last..]) |message| answered.appendAssumeCapacity(message.tool_result.call_id);
     var next_id = start_id;
-    for (calls[results..]) |call| {
+    for (calls, 1..) |call, count| {
+        if (!awaitsResult(calls[0..count], answered.items, call.id)) continue;
         try appendOwned(gpa, history, next_id, .{ .tool_result = .{ .call_id = call.id, .text = result_unknown } });
         next_id += 1;
     }
@@ -4494,10 +4722,9 @@ fn openPath(
         try file.setLength(io, loaded.valid_len);
     }
     self.begin(io, file, loaded.valid_len, loaded.leaf);
-    const added_start = loaded.history.len - loaded.added;
-    const added_messages = loaded.history.items(.message)[added_start..];
-    const added_ids = loaded.history.items(.id)[added_start..];
-    for (added_messages, added_ids) |message, expected_id| {
+    const first_added = self.next_id;
+    for (loaded.history.items(.message), loaded.history.items(.id)) |message, expected_id| {
+        if (expected_id < first_added) continue;
         const unknown_parts = [_]content.Part{.{
             .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = result_unknown } }} },
         }};
@@ -6502,6 +6729,74 @@ test "dangling tool calls get synthetic error results persisted on reopen" {
     try testing.expectEqualStrings("interrupted", written.summary.text);
 }
 
+test "results load in call order when the calls finished in another order" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const first = [_]provider.ToolCall{ toolCall("a-1", "read", "{}"), toolCall("a-2", "bash", "{}") };
+    const last = [_]provider.ToolCall{
+        toolCall("b-1", "read", "{}"),
+        toolCall("b-2", "bash", "{}"),
+        toolCall("b-3", "bash", "{}"),
+    };
+    const expected = [_]Message{
+        .{ .assistant = .{ .text = "", .tool_calls = &first } },
+        .{ .tool_result = .{ .call_id = "a-1", .text = "slow" } },
+        .{ .tool_result = .{ .call_id = "a-2", .text = "fast" } },
+        .{ .assistant = .{ .text = "", .tool_calls = &last } },
+        .{ .tool_result = .{ .call_id = "b-1", .text = "slow" } },
+        .{ .tool_result = .{ .call_id = "b-2", .text = "result unknown: the core stopped" } },
+        .{ .tool_result = .{ .call_id = "b-3", .text = "fast" } },
+    };
+    const ids = [_]u32{ 0, 2, 1, 3, 5, 6, 4 };
+
+    var journal: Journal = undefined;
+    try journal.create(testing.io, tmp.dir, test_id, "/work");
+    _ = try journal.assistant("fake", .{ .text = "", .tool_calls = &first }, &.{}, 0);
+    _ = try journal.toolResult("a-2", false, .{}, &plainParts("fast"), 0);
+    _ = try journal.toolResult("a-1", false, .{}, &plainParts("slow"), 0);
+    _ = try journal.assistant("fake", .{ .text = "", .tool_calls = &last }, &.{}, 0);
+    _ = try journal.toolResult("b-3", false, .{}, &plainParts("fast"), 0);
+    _ = try journal.toolResult("b-1", false, .{}, &plainParts("slow"), 0);
+    journal.close();
+
+    for ([_]usize{ 1, 0 }) |added| {
+        var again: Journal = undefined;
+        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, null);
+        defer loaded.deinit(testing.allocator);
+        defer again.close();
+        try testing.expectEqualSlices(u32, &ids, loaded.history.items(.id));
+        try expectHistory(&expected, loaded.history.items(.message));
+        try testing.expectEqual(added, loaded.added);
+    }
+
+    const text = try readSession(testing.allocator, testing.io, tmp.dir);
+    defer testing.allocator.free(text);
+    const loaded = try parse(testing.allocator, text);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqualSlices(u32, &ids, loaded.history.items(.id));
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]bool{ false, true }) |context| {
+        const snaps = try branchSnapshots(arena, text, null, context, null);
+        try testing.expectEqual(ids.len, snaps.len);
+        for (ids, snaps) |id, snap| try testing.expectEqual(id, snap.id);
+    }
+
+    var reader: Journal = undefined;
+    const opened = try reader.open(testing.allocator, testing.io, tmp.dir, test_id, null);
+    defer opened.deinit(testing.allocator);
+    defer reader.close();
+    var index: HistoryIndex = .{};
+    defer index.deinit(testing.allocator);
+    for ([_]bool{ false, true }) |context| {
+        const page = try reader.querySnapshots(testing.allocator, arena, &index, .{ .context = context }, null);
+        try testing.expectEqual(ids.len, page.entries.len);
+        for (ids, page.entries) |id, snap| try testing.expectEqual(id, snap.id);
+    }
+}
+
 test "invalid complete record fails open with line number without altering file" {
     const header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n";
     const prompt = "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2,\"text\":\"one\"}\n";
@@ -6522,7 +6817,7 @@ test "invalid complete record fails open with line number without altering file"
         .{
             5,
             header ++ prompt ++ calls ++ used ++ "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3," ++
-                "\"call_id\":\"c2\",\"is_error\":false,\"parts\":[]}\n",
+                "\"call_id\":\"c3\",\"is_error\":false,\"parts\":[]}\n",
         },
         .{ 6, header ++ prompt ++ calls ++ used ++
             "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3,\"call_id\":\"c1\",\"is_error\":false," ++
