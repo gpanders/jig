@@ -1397,6 +1397,33 @@ test("typing in an application/vnd.jig.input+json part and pressing Enter dispat
   assert.equal(childCall.name, "surface.echo");
   assert.deepEqual(childCall.args, { text: "from child surface" });
 
+  // A surface with one HTML frame and a bottom input bar keeps frame-fill height with the input pinned at the bottom.
+  await evaluate(`send(0, ${JSON.stringify(
+    'lua jig.ui.surfaces.set("frame-with-input", { title = "Thread", body = { { bundle = { ["text/html"] = "<p>hello</p>" } }, { bundle = { ["application/vnd.jig.input+json"] = { action = "surface.echo", placeholder = "Reply...", label = "Send" } } } } }, { open = true })',
+  )})`);
+  await until(`document.querySelector(".surface-view.frame-fill iframe.artifact-frame") !== null && document.querySelector('.surface-view input[placeholder="Reply..."]') !== null`);
+  const fillLayout = await evaluate(`(() => {
+    const view = document.querySelector(".surface-view");
+    const frame = view.querySelector("iframe.artifact-frame");
+    const form = view.querySelector("form.part-input-bar");
+    const inputPart = form.closest(".part");
+    const vr = view.getBoundingClientRect();
+    const fr = frame.getBoundingClientRect();
+    const ir = form.getBoundingClientRect();
+    return {
+      hasFrameFill: view.classList.contains("frame-fill"),
+      viewHeight: vr.height,
+      frameHeight: fr.height,
+      inputHeight: ir.height,
+      bottomGap: vr.bottom - ir.bottom,
+      inputFlexGrow: getComputedStyle(inputPart).flexGrow,
+    };
+  })()`);
+  assert.equal(fillLayout.hasFrameFill, true);
+  assert.equal(fillLayout.inputFlexGrow, "0");
+  assert.ok(fillLayout.frameHeight > fillLayout.viewHeight * 0.6, `expected frame to fill pane: ${JSON.stringify(fillLayout)}`);
+  assert.ok(fillLayout.bottomGap >= 0 && fillLayout.bottomGap < 40, `expected input pinned near bottom: ${JSON.stringify(fillLayout)}`);
+
   // PartInput inside a transcript tool result (Body.svelte) renders and dispatches action_run.
   await evaluate(`send(0, 'lua jig.store.set("input_render_result", true)')`);
   await until(`!document.querySelector(".running")`);

@@ -335,6 +335,53 @@ export function parsePartInput(raw: unknown): PartInput | null {
   return result;
 }
 
+export type SurfaceFillNode = {
+  key: string;
+  foldable: boolean;
+  part: {
+    layout?: string;
+    bundle?: Record<string, unknown>;
+    file?: File | null;
+  };
+  children: SurfaceFillNode[];
+};
+
+/**
+ * Returns whether a surface can expand a single non-foldable HTML/SVG frame to fill
+ * the remaining pane height, optionally alongside one or more compact input bars.
+ */
+export function isFrameFillSurface(
+  nodes: readonly SurfaceFillNode[],
+  activeTabOf?: (node: SurfaceFillNode) => SurfaceFillNode | undefined,
+): boolean {
+  if (nodes.length === 0) return false;
+  let frameCount = 0;
+  for (const node of nodes) {
+    if (node.foldable) return false;
+    if (node.part.layout === "tabs" && node.children.length > 0 && activeTabOf) {
+      if (Object.keys(node.part.bundle ?? {}).length > 0) return false;
+      const active = activeTabOf(node);
+      if (!active || active.children.length > 0) return false;
+      const view = bundleView(active.part.bundle ?? {}, true, active.part.file);
+      if (view != null && "frame" in view) {
+        frameCount += 1;
+        continue;
+      }
+      return false;
+    }
+    if (node.children.length > 0) return false;
+    const view = bundleView(node.part.bundle ?? {}, true, node.part.file);
+    if (view != null && "frame" in view) {
+      frameCount += 1;
+    } else if (view != null && "input" in view) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return frameCount === 1;
+}
+
 /**
  * The representation of a bundle that the UI shows, or null for none.
  * `file` is the file on disk that the bundle shows, if any.

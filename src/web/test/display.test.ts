@@ -9,7 +9,7 @@ Object.assign(globalThis, {
   },
 });
 
-const { bundleView, parsePartInput, wrapArtifactDocument, wrapStandaloneTabDocument } = await import("../src/render.ts");
+const { bundleView, isFrameFillSurface, parsePartInput, wrapArtifactDocument, wrapStandaloneTabDocument } = await import("../src/render.ts");
 
 const host = { running: () => false, fetch: () => {} };
 
@@ -155,6 +155,36 @@ test("parsePartInput and bundleView parse application/vnd.jig.input+json and rej
     "text/plain": "fallback",
   }, true);
   assert.deepEqual(badView, { text: "fallback" });
+});
+
+test("isFrameFillSurface enables full-height fill for a frame alone or paired with input parts", () => {
+  const frameNode = {
+    key: "thread",
+    foldable: false,
+    part: { bundle: { "text/html": "<p>thread</p>" } },
+    children: [],
+  };
+  const inputNode = {
+    key: "reply",
+    foldable: false,
+    part: { bundle: { "application/vnd.jig.input+json": { action: "chat.send", label: "Send" } } },
+    children: [],
+  };
+  const mdNode = {
+    key: "notes",
+    foldable: false,
+    part: { bundle: { "text/markdown": "extra notes" } },
+    children: [],
+  };
+
+  assert.equal(isFrameFillSurface([frameNode]), true);
+  assert.equal(isFrameFillSurface([frameNode, inputNode]), true);
+  assert.equal(isFrameFillSurface([inputNode, frameNode, inputNode]), true);
+  assert.equal(isFrameFillSurface([inputNode]), false);
+  assert.equal(isFrameFillSurface([frameNode, frameNode]), false);
+  assert.equal(isFrameFillSurface([frameNode, mdNode]), false);
+  assert.equal(isFrameFillSurface([{ ...frameNode, foldable: true }, inputNode]), false);
+  assert.equal(isFrameFillSurface([frameNode, { ...inputNode, foldable: true }]), false);
 });
 
 test("wrapArtifactDocument handles fragments, full documents, script tags, nonces, and CSS sanitization", () => {

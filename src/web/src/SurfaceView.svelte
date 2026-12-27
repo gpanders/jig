@@ -6,7 +6,7 @@
   import PartInputBar from "./PartInputBar.svelte";
   import Parts from "./Parts.svelte";
   import { partTree } from "./parts.svelte.ts";
-  import { type PartInput, bundleView } from "./render.ts";
+  import { type PartInput, bundleView, isFrameFillSurface } from "./render.ts";
   import ArtifactFrame from "./transcript/ArtifactFrame.svelte";
   import Markdown from "./transcript/Markdown.svelte";
 
@@ -16,20 +16,12 @@
   const nodes = $derived(surface ? partTree(surface.parts) : []);
   const tabs = $derived(surface ? pane.connection.tabsOf(surface.id) : undefined);
   const hasData = $derived(surface != null && surface.data !== undefined && surface.data !== null);
-  const singleFrame = $derived.by(() => {
-    if (!surface || surface.parts.length !== 1 || nodes[0].foldable) return false;
-    const node = nodes[0];
-    if (node.part.layout === "tabs" && node.children.length > 0 && tabs) {
-      if (Object.keys(node.part.bundle ?? {}).length > 0) return false;
-      const active = tabs.active(node.key, node.children);
-      if (!active || active.children.length > 0) return false;
-      const view = bundleView(active.part.bundle ?? {}, true, active.part.file);
-      return view != null && "frame" in view;
-    }
-    if (node.children.length > 0) return false;
-    const part = surface.parts[0];
-    const view = bundleView(part.bundle ?? {}, true, part.file);
-    return view != null && "frame" in view;
+  const frameFill = $derived.by(() => {
+    if (!surface || nodes.length === 0) return false;
+    return isFrameFillSurface(
+      nodes,
+      tabs ? (node) => tabs.active(node.key, node.children as typeof nodes) : undefined,
+    );
   });
   const surfaceVersion = $derived(surface?.version ?? 0);
 
@@ -171,7 +163,7 @@
   }
 </script>
 
-<div class="surface-view" class:frame-fill={singleFrame} bind:this={container}>
+<div class="surface-view" class:frame-fill={frameFill} bind:this={container}>
   {#if !surface}
     <div class="empty">Waiting for surface "{pane.surface}"…</div>
   {:else if nodes.length === 0}
@@ -188,7 +180,7 @@
             kind={view.kind}
             caption={view.caption}
             heading={surface.title || surface.id}
-            fill={singleFrame}
+            fill={frameFill}
             data={surface.data}
             hasData={hasData}
             dataVersion={surface.version}
@@ -224,6 +216,7 @@
   .surface-view.frame-fill {
     overflow: hidden;
     padding: 10px 14px 14px;
+    --part-gap: 10px;
   }
   .surface-view { --part-gap: 16px; }
   .frame-fill > :global(.part) {
@@ -231,6 +224,9 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
+  }
+  .frame-fill > :global(.part:has(> .part-input-bar)) {
+    flex: 0 0 auto;
   }
   .surface-md {
     max-width: 78ch;
