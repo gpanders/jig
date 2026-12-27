@@ -1,6 +1,6 @@
 # Command line
 
-This page lists the `jig` commands and their options. It also explains how to control a session from a script.
+This page lists the `jig` commands and their options. It also explains how to message another session and how to control a session from a script.
 
 ## Commands and options
 
@@ -19,11 +19,43 @@ This page lists the `jig` commands and their options. It also explains how to co
 | `jig attach <session> [options]` | Attach the TUI to a running core with session ID `<session>`, or resume that saved session from disk in its original directory. |
 | `jig attach fd://<n> [options]` | Attach the TUI to a core on socket file descriptor `<n>` (`>= 3`). When the core is a child of the TUI's process, the TUI reads its `pid` file after attaching so it can collect its exit status. Additional options apply if the TUI starts a replacement core. |
 | `jig attach unix://<path> [options]` | Attach the TUI to the core that listens on the socket at the absolute path `<path>`. |
-| `jig session <subcommand> [options]` | Inspect and control live cores over their Unix sockets without the TUI: `ls`, `start`, `status`, `inspect`, `send`, `tail`, `wait`, `events`, `interrupt`, `title`, `restart`, `stop`, and `rpc`. Targets accept an exact session ID, unique substring, `SESSION/N` for a child agent, or `unix://PATH`. Pass `--json` for structured JSON output (or NDJSON from `events`). Exit code `124` indicates a `--timeout` expiry. See [Control sessions from a script](#control-sessions-from-a-script). |
+| `jig session <subcommand> [options]` | Inspect and control live cores over their Unix sockets without the TUI: `ls`, `start`, `status`, `inspect`, `send`, `tail`, `wait`, `events`, `interrupt`, `title`, `restart`, `stop`, and `rpc`. Targets accept an exact session ID, unique substring, `SESSION/N` for a child agent, or `unix://PATH`. Pass `--json` for structured JSON output (or NDJSON from `events`). Exit code `124` indicates a `--timeout` expiry. See [Message another session](#message-another-session) and [Control sessions from a script](#control-sessions-from-a-script). |
 | `jig auth login <provider\|mcp:server>` | Store a provider API key and the values its URL and headers use, or run OAuth 2.1 login for an MCP server. |
 | `jig auth logout <provider\|mcp:server>` | Remove stored credentials for a provider or MCP server. |
 | `jig docs [topic...]` | Open the installed docs in a web browser, at the search results for `topic`. |
 | `jig web [options] [-- CORE ARGS...]` | Serve the built-in browser UI over localhost (`127.0.0.1`). Connects to all live and saved sessions, or scopes to a single target with `--attach <session\|unix://PATH>`. |
+
+## Message another session
+
+An agent can use `jig session` to send a message to an agent in another session. To message an agent in the same session, use the [`agent__message`](configuration.md#child-agents) tool instead.
+
+1. Find the session. `ls` prints the ID, state, title, and working directory of each running session. Add `--all` to include saved sessions.
+
+   ```sh
+   jig session ls
+   ```
+
+2. Send the message as a post. Include your session ID, because the recipient does not receive it automatically. Jig sets `JIG_SESSION_ID` in the environment of the `bash` tool.
+
+   ```sh
+   jig session send "$id" --name session.message \
+     "From session $JIG_SESSION_ID: is the parser change ready? Reply with: jig session send $JIG_SESSION_ID --name session.message TEXT"
+   ```
+
+3. If you need the reply before you continue, add `--wait` and a `--timeout` shorter than the `bash` tool's timeout. The command prints the recipient's last reply.
+
+   ```sh
+   jig session send "$id" --name session.message --wait --timeout 100 \
+     "From session $JIG_SESSION_ID: is the parser change ready?"
+   ```
+
+With `--name`, the recipient's model receives the text in `<message name="session.message">` tags. Without `--name`, the text arrives as a prompt from the user.
+
+An idle recipient starts a run. A running recipient reads the message before its next request. Use `--interrupt` to end its current turn so that it reads the message at once, or `--no-run` to leave the message for its next run.
+
+`send` works only with a running session. To message a saved session, first resume it with `jig session start --session ID`.
+
+If the wait times out, the recipient keeps the message. Do not send it again. Run `jig session wait "$id"` to continue waiting, then `jig session tail "$id"` to read the reply.
 
 ## Control sessions from a script
 

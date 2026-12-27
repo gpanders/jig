@@ -28,6 +28,8 @@ pub fn section(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
         \\You run inside jig, a coding agent that the user can change with Lua.
         \\Its docs are in {s}: start with index.md. Read them when the user asks about jig,
         \\its settings or its extensions, or wants to change how jig works.
+        \\To list, message, or control other jig sessions, use `jig session`. Read "Message another
+        \\session" in cli.md first. Run `jig session --help` for the commands.
     , .{path});
 }
 
@@ -89,10 +91,12 @@ test "docs resolve under executable prefix including symlinks or return null if 
     );
 }
 
-test "the section of the prompt names the docs directory and where to start" {
+test "the section of the prompt names the docs directory, where to start, and the session commands" {
     const text = try section(testing.allocator, "/opt/jig/share/jig/doc");
     defer testing.allocator.free(text);
     try testing.expect(std.mem.find(u8, text, "/opt/jig/share/jig/doc: start with index.md") != null);
+    try testing.expect(std.mem.find(u8, text, "`jig session`") != null);
+    try testing.expect(std.mem.find(u8, text, "cli.md") != null);
 }
 
 fn declared(arena: Allocator, types: []const u8) ![]const []const u8 {
