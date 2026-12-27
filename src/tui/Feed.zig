@@ -39,8 +39,9 @@ hints: []const protocol.Available = &.{},
 hints_timing: ui_status.Debounce = .{},
 /// True between the start and the end of a replay, which draws no frames.
 replaying: bool = false,
-/// Cursor for the next earlier replay page, or null when history start is loaded.
-replay_cursor: ?u64 = null,
+/// The first id of the loaded history. 0 when its start is loaded, and null
+/// before the first replay ends.
+loaded_from: ?u32 = null,
 /// Request id of an in-flight earlier replay page, or null when idle.
 loading_replay_id: ?protocol.RequestId = null,
 /// Tool call id waiting to open once earlier replay pages load it. Owned.
@@ -49,6 +50,18 @@ pending_open_call: ?[]u8 = null,
 unseen: bool = false,
 
 /// Allocates a feed with `gpa`. `destroy` frees it.
+/// Whether history before the loaded part can be requested.
+pub fn hasEarlier(self: *const Feed) bool {
+    return (self.loaded_from orelse 0) > 0;
+}
+
+/// Whether `page` comes before the loaded history.
+pub fn isEarlier(self: *const Feed, page: protocol.ReplayPage) bool {
+    const from = self.loaded_from orelse return false;
+    const to = page.to orelse return self.loading_replay_id != null;
+    return to < from;
+}
+
 pub fn create(gpa: std.mem.Allocator, languages: *syntax.Languages) std.mem.Allocator.Error!*Feed {
     const self = try gpa.create(Feed);
     self.* = .{ .transcript = .init(gpa) };

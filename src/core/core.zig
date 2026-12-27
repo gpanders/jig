@@ -10480,7 +10480,7 @@ const HeldTool = struct {
     }
 };
 
-test "an attach during a call gets the call, its start and its output so far, then its result once" {
+test "an attach during a call gets the call, its start and its output so far, and a page before the end does not" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -10522,13 +10522,19 @@ test "an attach during a call gets the call, its start and its output so far, th
         try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
+        const first_id = second.events.items[4].user_message.id orelse return error.TestUnexpectedResult;
+        try harness.sendFrom(second.deliveries(), .{
+            .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id), .to = first_id },
+        });
+        try second.waitFor(.replay_ended, 2);
         held.open.set(io);
         try second.waitForRunEnds(1);
 
         try testing.expectEqualSlices(Tag, &.{
             .response,     .response,       .response,    .replay_started,
             .user_message, .reply,          .tool_call,   .tool_started,
-            .tool_output,  .replay_ended,   .tool_result, .reply_started,
+            .tool_output,  .replay_ended,   .response,    .replay_started,
+            .user_message, .replay_ended,   .tool_result, .reply_started,
             .text_delta,   .reply_finished,
         }, try withoutRunState(arena, try joinedTags(arena, &second)));
         const events = second.events.items;
@@ -10541,7 +10547,7 @@ test "an attach during a call gets the call, its start and its output so far, th
         try testing.expectEqualStrings("call-1", events[7].tool_started.call_id);
         try testing.expectEqual(live_start.?, events[7].tool_started.started_ms);
         try testing.expectEqualStrings("half\n", events[8].tool_output.text);
-        try testing.expectEqualStrings("call-1", events[10].tool_result.call_id);
+        try testing.expectEqualStrings("call-1", events[14].tool_result.call_id);
     }
 }
 
@@ -29252,7 +29258,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
     }
 }
 
-test "replay paginates with before and limit and sets prepend and cursor" {
+test "replay returns a page of ids, and the page before it" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -29287,8 +29293,8 @@ test "replay paginates with before and limit and sets prepend and cursor" {
         });
         try viewer.waitFor(.replay_ended, 1);
 
-        var first_start: ?protocol.ReplayStart = null;
-        var first_end: ?protocol.ReplayEnd = null;
+        var first_start: ?protocol.ReplayPage = null;
+        var first_end: ?protocol.ReplayPage = null;
         var page1_users: usize = 0;
         for (viewer.events.items) |ev| switch (ev) {
             .replay_started => |s| first_start = s,
@@ -29300,17 +29306,18 @@ test "replay paginates with before and limit and sets prepend and cursor" {
             else => {},
         };
         try testing.expectEqual(@as(usize, 1), page1_users);
-        try testing.expect(!first_start.?.prepend);
-        const cursor1 = first_end.?.cursor orelse return error.ExpectedCursor;
+        try testing.expectEqual(first_start.?, first_end.?);
+        try testing.expectEqual(first_end.?.last.?, first_end.?.to.?);
+        const from = first_end.?.from orelse return error.TestUnexpectedResult;
 
         const before_page2 = viewer.events.items.len;
         try harness.sendFrom(viewer.deliveries(), .{
-            .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id), .before = cursor1, .limit = 4 },
+            .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id), .to = from - 1, .limit = 4 },
         });
         try viewer.waitFor(.replay_ended, 2);
 
-        var page2_start: ?protocol.ReplayStart = null;
-        var page2_end: ?protocol.ReplayEnd = null;
+        var page2_start: ?protocol.ReplayPage = null;
+        var page2_end: ?protocol.ReplayPage = null;
         var saw_u1 = false;
         var saw_u2 = false;
         for (viewer.events.items[before_page2..]) |ev| switch (ev) {
@@ -29322,8 +29329,9 @@ test "replay paginates with before and limit and sets prepend and cursor" {
             },
             else => {},
         };
-        try testing.expect(page2_start.?.prepend);
-        try testing.expectEqual(@as(?u64, null), page2_end.?.cursor);
+        try testing.expectEqual(page2_start.?, page2_end.?);
+        try testing.expectEqual(0, page2_end.?.from.?);
+        try testing.expectEqual(from - 1, page2_end.?.to.?);
         try testing.expect(saw_u1 and saw_u2);
     }
 }

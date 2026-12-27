@@ -1710,11 +1710,11 @@ pub const Tui = struct {
                         }
                     },
                     .replay_started => |rs| {
-                        if (rs.prepend) {
+                        if (feed.isEarlier(rs)) {
                             self.beginPrepend(feed);
                         } else {
                             self.resetTranscript(feed, .keep_notices);
-                            feed.replay_cursor = null;
+                            feed.loaded_from = null;
                             feed.loading_replay_id = null;
                             feed.transcript.running = self.feedRun(feed).started_ms != null;
                             if (feed == self.pane.feed) self.cancelPendingKeys();
@@ -1723,7 +1723,7 @@ pub const Tui = struct {
                     },
                     .replay_ended => |re| {
                         feed.replaying = false;
-                        feed.replay_cursor = re.cursor;
+                        feed.loaded_from = re.from;
                         feed.loading_replay_id = null;
                         if (feed.transcript.prepending) {
                             try self.finishPrepend(feed);
@@ -1741,7 +1741,7 @@ pub const Tui = struct {
                         try self.syncAgentLines(feed);
                         try self.resolvePendingOpenCall(feed);
                         const few = feed.transcript.items.items.len < replay_min_items;
-                        if (feed.replay_cursor != null and few) {
+                        if (feed.hasEarlier() and few) {
                             try self.loadEarlier(feed);
                         }
                     },
@@ -1921,7 +1921,7 @@ pub const Tui = struct {
                 for (self.workspace.feeds.items) |feed| {
                     feed.transcript.discardPrepend();
                     feed.replaying = false;
-                    feed.replay_cursor = null;
+                    feed.loaded_from = null;
                     feed.loading_replay_id = null;
                     feed.clearPendingOpenCall(self.gpa);
                 }
@@ -2105,7 +2105,7 @@ pub const Tui = struct {
             if (feed.pending_open_call != null and
                 feed.loading_replay_id == null and
                 !feed.replaying and
-                feed.replay_cursor != null)
+                feed.hasEarlier())
             {
                 try self.loadEarlier(feed);
             }
@@ -2235,7 +2235,7 @@ pub const Tui = struct {
     fn resetTranscript(self: *Tui, feed: *Feed, mode: enum { all, keep_notices }) void {
         feed.transcript.discardPrepend();
         feed.replaying = false;
-        feed.replay_cursor = null;
+        feed.loaded_from = null;
         feed.loading_replay_id = null;
         feed.clearPendingOpenCall(self.gpa);
         self.screen.dropFrame();
@@ -2316,7 +2316,7 @@ pub const Tui = struct {
 
     fn subscribe(self: *Tui, feed: *Feed) !void {
         if (self.session == null) return;
-        feed.replay_cursor = null;
+        feed.loaded_from = null;
         feed.loading_replay_id = null;
         feed.clearPendingOpenCall(self.gpa);
         try self.enqueue(.{ .subscribe = .{ .agent = try self.gpa.dupe(u8, self.agentOf(feed)) } });
@@ -2372,21 +2372,22 @@ pub const Tui = struct {
 
     fn maybeLoadEarlier(self: *Tui, pane: *Pane) !void {
         const feed = pane.feed;
-        if (feed.replay_cursor == null or feed.loading_replay_id != null or feed.replaying or !self.attached) return;
+        if (!feed.hasEarlier() or feed.loading_replay_id != null or feed.replaying or !self.attached) return;
         if (!pane.view.follow and pane.view.bars.scroll_view.demand.before) {
             try self.loadEarlier(pane.feed);
         }
     }
 
     fn loadEarlier(self: *Tui, feed: *Feed) !void {
-        const cursor = feed.replay_cursor orelse return;
+        const from = feed.loaded_from orelse return;
+        if (from == 0) return;
         if (feed.loading_replay_id != null or feed.replaying or !self.attached) return;
         if (self.session == null or !self.canRequest()) return;
         const id = self.next_id;
         const rep: protocol.Request.Method = .{ .replay = .{
             .agent = try self.gpa.dupe(u8, self.agentOf(feed)),
             .limit = replay_page_limit,
-            .before = cursor,
+            .to = from - 1,
         } };
         if (!self.request(rep, null)) {
             (protocol.Request{ .id = 0, .method = rep }).deinit(self.gpa);
@@ -2407,7 +2408,7 @@ pub const Tui = struct {
         for (self.workspace.feeds.items) |feed| {
             feed.transcript.discardPrepend();
             feed.replaying = false;
-            feed.replay_cursor = null;
+            feed.loaded_from = null;
             feed.loading_replay_id = null;
             feed.clearPendingOpenCall(self.gpa);
         }
@@ -4364,7 +4365,7 @@ pub const Tui = struct {
         changes_at: *?i64,
     ) std.mem.Allocator.Error!View.JobRow {
         const openable = job.call_id.len > 0 and (pane.feed.transcript.hasCall(job.call_id) or
-            pane.feed.replay_cursor != null or
+            pane.feed.hasEarlier() or
             pane.feed.loading_replay_id != null or
             pane.feed.replaying);
         const stoppable = job.status == null;
@@ -4747,7 +4748,7 @@ pub const Tui = struct {
             return;
         }
         const can_page = job.call_id.len > 0 and
-            (pane.feed.replay_cursor != null or pane.feed.loading_replay_id != null or pane.feed.replaying);
+            (pane.feed.hasEarlier() or pane.feed.loading_replay_id != null or pane.feed.replaying);
         if (can_page) {
             if (pane != self.pane) try self.focusPane(pane);
             self.popModeNamed("jobs");
@@ -4786,7 +4787,7 @@ pub const Tui = struct {
             try self.focusOpenedCall(target, idx);
             return;
         }
-        if (feed.replay_cursor != null) {
+        if (feed.hasEarlier()) {
             try self.loadEarlier(feed);
             return;
         }
@@ -8014,7 +8015,7 @@ pub const Tui = struct {
         for (placed, panes) |entry, *out| {
             const pane = entry.leaf;
             pane.view.queued = pane.feed.queued.items;
-            pane.view.earlier_records = pane.feed.replay_cursor orelse 0;
+            pane.view.earlier_records = pane.feed.loaded_from orelse 0;
             out.* = .{
                 .view = &pane.view,
                 .transcript = &pane.feed.transcript,
@@ -11256,7 +11257,7 @@ test "a running call from replay stays visible immediately after replay_ended" {
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
 
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
     try harness.apply(.{ .tool_call = .{
         .call_id = try dupe("replayed"),
         .name = try dupe("bash"),
@@ -12486,7 +12487,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try testing.expectEqualStrings("next", tui.session.?.model);
     try testing.expectEqual(1, next.count(.subscribe));
     try testing.expectEqual(1, next.count(.replay));
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 0 } });
     try harness.apply(.{ .replay_ended = .{} });
     const items = tui.pane.feed.transcript.items.items;
@@ -12502,7 +12503,7 @@ test "a core that ends during a replay draws again" {
     try harness.init(testing.io);
     defer harness.deinit();
 
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
     try testing.expect(!try harness.tui.handle(.{ .core_ended = try dupe("") }));
 
     try testing.expect(harness.tui.needsFrame());
@@ -12799,7 +12800,7 @@ test "the queue stays during a replay and clears after messages_dropped" {
     const queued = &harness.tui.pane.feed.queued;
     try harness.apply(.{ .user_message = .{ .queue_ref = 7, .queued = true, .text = try dupe("old") } });
 
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
     try harness.apply(.{ .replay_ended = .{} });
     try testing.expectEqual(1, queued.items.len);
 
@@ -12841,7 +12842,7 @@ test "a replay updates running tools' action hints only on replay_ended" {
     defer harness.deinit();
     try harness.allow(&.{ "tool_stop", "interrupt" });
 
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
     try harness.apply(.{ .tool_call = .{
         .call_id = try dupe("c1"),
         .name = try dupe("bash"),
@@ -12867,7 +12868,7 @@ test "messages_dropped mid-replay clears replaying and restores chrome updates" 
     try harness.init(testing.io);
     defer harness.deinit();
 
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
     try testing.expect(harness.tui.pane.feed.replaying);
 
     try harness.apply(.messages_dropped);
@@ -12913,7 +12914,7 @@ test "agent messages collapse on replay and keep independent state during live u
     const transcript = &harness.tui.pane.feed.transcript;
 
     for ([_]bool{ false, true }) |replay| {
-        if (replay) try harness.apply(.{ .replay_started = .{} });
+        if (replay) try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
         try harness.apply(.{ .post = .{
             .text = try dupe("first agent message"),
             .origin = .agent,
@@ -12944,7 +12945,7 @@ test "replay_started replaces pre-replay transcript items without dropping notic
     try harness.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .warning, "startup warning") });
     try harness.apply(.{ .text_delta = try dupe("live before replay") });
 
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
     try harness.apply(.{ .text_delta = try dupe("live before replay") });
     try harness.apply(.{ .replay_ended = .{} });
 
@@ -12968,15 +12969,15 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
         return error.TestUnexpectedResult;
     };
     try testing.expect(initial.limit != null);
-    try testing.expectEqual(@as(?u64, null), initial.before);
+    try testing.expectEqual(null, initial.to);
 
-    // Deliver an initial page of 25 items with an earlier cursor.
-    try harness.apply(.{ .replay_started = .{} });
+    // Deliver an initial page of 25 items that starts at id 42.
+    try harness.apply(.{ .replay_started = .{ .from = 42, .to = 60, .last = 60 } });
     for (0..25) |i| {
         const msg = try testing.allocator.print("latest {d}", .{i});
         try harness.apply(.{ .user_message = .{ .text = msg, .time = @intCast(100 + i) } });
     }
-    try harness.apply(.{ .replay_ended = .{ .cursor = 42 } });
+    try harness.apply(.{ .replay_ended = .{ .from = 42, .to = 60, .last = 60 } });
     try testing.expectEqual(@as(usize, 25), tui.pane.feed.transcript.items.items.len);
     try testing.expect(tui.pane.view.follow);
 
@@ -12991,7 +12992,7 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
     try tui.draw(screen.win);
     try testing.expectEqual(before_count + 1, harness.sent.count(.replay));
     const page_req = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.replay;
-    try testing.expectEqual(@as(?u64, 42), page_req.before);
+    try testing.expectEqual(41, page_req.to);
     try testing.expectEqual(initial.limit, page_req.limit);
 
     // Repeating page_up while the page is in flight must not send a duplicate replay request.
@@ -13002,11 +13003,11 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
     // Deliver the earlier page; viewport scroll.top and focus shift by the prepended count.
     const top = tui.pane.view.bars.scroll_view.scroll.top;
     const focused = tui.pane.view.focus.?.index;
-    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 41, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("old 0"), .time = 1 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("old 1"), .time = 2 } });
     try harness.apply(.{ .text_delta = try dupe("old reply") });
-    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
+    try harness.apply(.{ .replay_ended = .{ .from = 0, .to = 41, .last = 60 } });
 
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 28), items.len);
@@ -13018,7 +13019,7 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
     try testing.expectEqual(top + 3, tui.pane.view.bars.scroll_view.scroll.top);
     try testing.expectEqual(focused + 3, tui.pane.view.focus.?.index);
 
-    // With cursor exhausted (null), further upward scrolls send no more replay requests.
+    // With the start loaded, further upward scrolls send no more replay requests.
     tui.pane.view.bars.scroll_view.scroll.top = 0;
     try harness.key(vaxis.Key.page_up);
     try testing.expectEqual(before_count + 1, harness.sent.count(.replay));
@@ -13033,9 +13034,10 @@ test "prepend replay preserves queued prompts and live transcript items" {
     try harness.apply(.{ .user_message = .{ .queue_ref = 9, .queued = true, .text = try dupe("waiting") } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("current"), .time = 50 } });
 
-    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    tui.pane.feed.loaded_from = 42;
+    try harness.apply(.{ .replay_started = .{ .from = 7, .to = 41, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 10 } });
-    try harness.apply(.{ .replay_ended = .{ .cursor = 7 } });
+    try harness.apply(.{ .replay_ended = .{ .from = 7, .to = 41, .last = 60 } });
 
     try testing.expectEqual(@as(usize, 1), tui.pane.feed.queued.items.len);
     try testing.expectEqualStrings("waiting", tui.pane.feed.queued.items[0].message.prompt.text);
@@ -13056,7 +13058,8 @@ test "core ending during a prepend replay frees staged items cleanly" {
         .name = try dupe("bash"),
         .summary = try .init(testing.allocator, &.{.{ .text = "sleep 10" }}),
     } });
-    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    tui.pane.feed.loaded_from = 42;
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 41, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("partial earlier"), .time = 10 } });
 
     try testing.expect(!try tui.handle(.{ .core_ended = try dupe("") }));
@@ -13114,7 +13117,7 @@ test "after messages_dropped, the TUI requests a replay that replaces the transc
     const before = harness.sent.count(.replay);
     try harness.apply(.messages_dropped);
     try testing.expectEqual(before + 1, harness.sent.count(.replay));
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
     try testing.expectEqual(0, tui.pane.feed.transcript.items.items.len);
     try harness.apply(.{ .user_message = .{ .text = try dupe("go"), .time = 10 } });
     try harness.apply(.{ .text_delta = try dupe("done") });
@@ -13154,7 +13157,7 @@ test "messages_dropped clears stale usage from the footer while later usage rest
     try testing.expect(tui.screen.footer_rows[0][0].len > 0);
 
     try harness.apply(.messages_dropped);
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
     try harness.apply(.{ .replay_ended = .{} });
     try testing.expectEqual(@as(usize, 0), tui.screen.footer_rows[0][0].len);
 
@@ -13181,7 +13184,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try tui.pane.editor.insert("draft");
 
     try harness.apply(.messages_dropped);
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("go"), .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("par") });
     try harness.apply(.{ .user_message = .{ .queue_ref = 8, .queued = true, .text = try dupe("next") } });
@@ -15094,9 +15097,10 @@ test "mouse motion after prepend replay or syntax ready before redraw skips stal
     try tui.screen.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
     try testing.expect(hits.items.len > 0);
 
-    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    tui.pane.feed.loaded_from = 42;
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 41, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("earlier prompt"), .time = 1 } });
-    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
+    try harness.apply(.{ .replay_ended = .{ .from = 0, .to = 41, .last = 60 } });
     hits.clearRetainingCapacity();
     try tui.screen.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
     try testing.expectEqual(@as(usize, 0), hits.items.len);
@@ -15258,7 +15262,7 @@ test "opening a dialog, messages_dropped, or session switch cancels a pending ke
 
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
     try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
     try harness.apply(.{ .replay_ended = .{} });
 
@@ -16820,12 +16824,12 @@ test "a jump to the bottom cancels a prompt jump that waits for earlier pages" {
     defer harness.deinit();
     const tui = harness.tui;
     try harness.setSession("s1", "/tmp");
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 40, .to = 60, .last = 60 } });
     for (0..25) |_| {
         try harness.apply(.{ .reply_started = .{ .time = 1 } });
         try harness.apply(.{ .text_delta = try dupe("reply") });
     }
-    try harness.apply(.{ .replay_ended = .{ .cursor = 40 } });
+    try harness.apply(.{ .replay_ended = .{ .from = 40, .to = 60, .last = 60 } });
     var screen: Fixture = undefined;
     try screen.init(12, 40);
     defer screen.deinit();
@@ -16844,11 +16848,11 @@ test "a jump to the bottom cancels a prompt jump that waits for earlier pages" {
 
     const items = &tui.pane.feed.transcript.items;
     const loaded = items.items.len;
-    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 39, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("question"), .time = 1 } });
     try harness.apply(.{ .reply_started = .{ .time = 1 } });
     try harness.apply(.{ .text_delta = try dupe("answer") });
-    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
+    try harness.apply(.{ .replay_ended = .{ .from = 0, .to = 39, .last = 60 } });
     try testing.expectEqual(items.items.len - loaded, scroll.top);
 }
 
@@ -16858,12 +16862,12 @@ test "a jump to the previous prompt loads earlier pages until it finds one" {
     defer harness.deinit();
     const tui = harness.tui;
     try harness.setSession("s1", "/tmp");
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 40, .to = 60, .last = 60 } });
     for (0..25) |_| {
         try harness.apply(.{ .reply_started = .{ .time = 1 } });
         try harness.apply(.{ .text_delta = try dupe("reply") });
     }
-    try harness.apply(.{ .replay_ended = .{ .cursor = 40 } });
+    try harness.apply(.{ .replay_ended = .{ .from = 40, .to = 60, .last = 60 } });
     var screen: Fixture = undefined;
     try screen.init(12, 40);
     defer screen.deinit();
@@ -16875,20 +16879,20 @@ test "a jump to the previous prompt loads earlier pages until it finds one" {
     try tui.draw(screen.win);
     try testing.expectEqual(requests + 1, harness.sent.count(.replay));
 
-    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .replay_started = .{ .from = 20, .to = 39, .last = 60 } });
     try harness.apply(.{ .reply_started = .{ .time = 1 } });
     try harness.apply(.{ .text_delta = try dupe("older reply") });
-    try harness.apply(.{ .replay_ended = .{ .cursor = 20 } });
+    try harness.apply(.{ .replay_ended = .{ .from = 20, .to = 39, .last = 60 } });
     try tui.draw(screen.win);
     try testing.expectEqual(requests + 2, harness.sent.count(.replay));
 
-    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 19, .last = 60 } });
     try harness.apply(.{ .reply_started = .{ .time = 1 } });
     try harness.apply(.{ .text_delta = try dupe("oldest reply") });
     try harness.apply(.{ .user_message = .{ .text = try dupe("question"), .time = 1 } });
     try harness.apply(.{ .reply_started = .{ .time = 1 } });
     try harness.apply(.{ .text_delta = try dupe("answer") });
-    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
+    try harness.apply(.{ .replay_ended = .{ .from = 0, .to = 19, .last = 60 } });
     try tui.draw(screen.win);
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqualStrings("question", items[scroll.top].user.text);
@@ -16902,12 +16906,12 @@ test "openJob loads earlier replay pages until the job's tool call is found and 
     const gpa = testing.allocator;
     try harness.setSession("s1", "/tmp");
 
-    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_started = .{ .from = 40, .to = 60, .last = 60 } });
     for (0..25) |i| {
         const msg = try gpa.print("latest {d}", .{i});
         try harness.apply(.{ .user_message = .{ .text = msg, .time = @intCast(100 + i) } });
     }
-    try harness.apply(.{ .replay_ended = .{ .cursor = 40 } });
+    try harness.apply(.{ .replay_ended = .{ .from = 40, .to = 60, .last = 60 } });
 
     const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
     var job = try makeJob(gpa, "j1", "old-call", "bash", "sleep 60", now_ms);
@@ -16924,16 +16928,16 @@ test "openJob loads earlier replay pages until the job's tool call is found and 
     try testing.expect(!tui.hasActiveMode("jobs"));
     try testing.expectEqual(replays_before + 1, harness.sent.count(.replay));
     const page1_req = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.replay;
-    try testing.expectEqual(@as(?u64, 40), page1_req.before);
+    try testing.expectEqual(39, page1_req.to);
 
-    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .replay_started = .{ .from = 20, .to = 39, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("mid"), .time = 50 } });
-    try harness.apply(.{ .replay_ended = .{ .cursor = 20 } });
+    try harness.apply(.{ .replay_ended = .{ .from = 20, .to = 39, .last = 60 } });
     try testing.expectEqual(replays_before + 2, harness.sent.count(.replay));
     const page2_req = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.replay;
-    try testing.expectEqual(@as(?u64, 20), page2_req.before);
+    try testing.expectEqual(19, page2_req.to);
 
-    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 19, .last = 60 } });
     try harness.apply(.{ .tool_call = .{
         .call_id = try dupe("old-call"),
         .name = try dupe("bash"),
@@ -16945,7 +16949,7 @@ test "openJob loads earlier replay pages until the job's tool call is found and 
         .summary = try .init(gpa, &.{}),
         .time = 10,
     } });
-    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
+    try harness.apply(.{ .replay_ended = .{ .from = 0, .to = 19, .last = 60 } });
 
     try testing.expect(tui.hasActiveMode("transcript"));
     const focused_idx = tui.pane.view.focus.?.index;
@@ -16955,14 +16959,14 @@ test "openJob loads earlier replay pages until the job's tool call is found and 
     try testing.expect(opened.job_running);
     try testing.expectEqualStrings("running step 2", opened.progress);
 
-    try harness.apply(.{ .replay_started = .{} });
-    try harness.apply(.{ .replay_ended = .{ .cursor = 10 } });
+    try harness.apply(.{ .replay_started = .{ .from = 10, .to = 60, .last = 60 } });
+    try harness.apply(.{ .replay_ended = .{ .from = 10, .to = 60, .last = 60 } });
     var missing = try makeJob(gpa, "j2", "absent-call", "bash", "echo x", now_ms);
     missing.started_ms = now_ms - 500;
     try harness.apply(.{ .job_started = missing });
     try tui.openJob(tui.pane, "j2");
-    try harness.apply(.{ .replay_started = .{ .prepend = true } });
-    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 9, .last = 60 } });
+    try harness.apply(.{ .replay_ended = .{ .from = 0, .to = 9, .last = 60 } });
     try testing.expectEqual(@as(?[]u8, null), tui.pane.feed.pending_open_call);
     try harness.expectToast(.err, "Job call is not in this transcript");
 }
@@ -17001,9 +17005,10 @@ test "prepend replay during an active run preserves running state and active too
     } });
     try harness.showTools();
 
-    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    tui.pane.feed.loaded_from = 42;
+    try harness.apply(.{ .replay_started = .{ .from = 0, .to = 41, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 1 } });
-    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
+    try harness.apply(.{ .replay_ended = .{ .from = 0, .to = 41, .last = 60 } });
 
     try testing.expect(tui.pane.feed.transcript.running);
     const places = try tui.pane.feed.transcript.places(arena);

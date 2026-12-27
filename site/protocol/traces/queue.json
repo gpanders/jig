@@ -247,7 +247,7 @@
     "queued": false,
     "text": "$ sleep 1",
     "images": [],
-    "time": 1767268800003
+    "time": 1767268800002
    }
   }
  },
@@ -339,7 +339,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "call_id": "call-command",
-    "started_ms": 1767268800011,
+    "started_ms": 1767268800010,
     "actions": [
      {
       "name": "tool_stop",
@@ -449,8 +449,8 @@
      "runs": []
     },
     "body": [],
-    "time": 1767268801022,
-    "elapsed_ms": 1011
+    "time": 1767268801023,
+    "elapsed_ms": 1012
    }
   }
  },
@@ -490,7 +490,7 @@
     "queued": false,
     "text": null,
     "images": [],
-    "time": 1767268801025
+    "time": 1767268801026
    }
   }
  },
@@ -500,7 +500,7 @@
    "method": "reply_started",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268801034
+    "time": 1767268801036
    }
   }
  },
@@ -576,13 +576,13 @@
      "started_ms": null,
      "ended": {
       "reason": "completed",
-      "time": 1767268801035,
+      "time": 1767268801037,
       "error": null
      },
      "activity": null,
      "retry": null,
      "calls": 1,
-     "active_ms": 1767268801035
+     "active_ms": 1767268801037
     }
    }
   }

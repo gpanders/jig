@@ -416,11 +416,11 @@ test "every message is one line and reads back as the same message" {
         .{ .response = .{ .id = 3, .outcome = .{ .err = .{ .code = .already_attached } } } },
         .{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy, .message = tricky } } } },
         .{ .replay_started = .{} },
-        .{ .replay_started = .{ .prepend = true } },
+        .{ .replay_started = .{ .from = 3, .to = 41, .last = 60 } },
         .{ .user_message = .{ .text = tricky, .time = 1_794_000_000_000 } },
         .{ .reply_started = .{ .time = 1_794_000_000_001 } },
         .{ .replay_ended = .{} },
-        .{ .replay_ended = .{ .cursor = 42 } },
+        .{ .replay_ended = .{ .from = 3, .to = 41, .last = 60 } },
         .messages_dropped,
         .{ .response = .{ .id = std.math.maxInt(protocol.RequestId), .outcome = .{ .result = .interrupt } } },
         .{ .text_delta = tricky },
@@ -755,7 +755,12 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 5, .method = .{ .unsubscribe = "" } },
         .{ .id = 5, .method = .{ .unsubscribe = null } },
         .{ .id = 6, .method = .{ .replay = .{ .agent = "20260102T030405-0123abcd" } } },
-        .{ .id = 7, .method = .{ .replay = .{ .agent = "20260102T030405-0123abcd", .before = 120, .limit = 50 } } },
+        .{ .id = 7, .method = .{ .replay = .{
+            .agent = "20260102T030405-0123abcd",
+            .from = 70,
+            .to = 120,
+            .limit = 50,
+        } } },
         .{ .id = 7, .method = .{ .search = .{} } },
         .{ .id = 7, .method = .{ .search = .{
             .agent = "20260102T030405-0123abcd",
@@ -861,12 +866,12 @@ test "the lines have the documented form" {
         try encodeMessage(arena, .{ .text_delta = "hi" }),
     );
     try testing.expectEqualStrings(
-        "{\"method\":\"replay_ended\",\"params\":{\"cursor\":null}}\n",
+        "{\"method\":\"replay_ended\",\"params\":{\"from\":null,\"to\":null,\"last\":null}}\n",
         try encodeMessage(arena, .{ .replay_ended = .{} }),
     );
     try testing.expectEqualStrings(
-        "{\"method\":\"replay_ended\",\"params\":{\"cursor\":42}}\n",
-        try encodeMessage(arena, .{ .replay_ended = .{ .cursor = 42 } }),
+        "{\"method\":\"replay_ended\",\"params\":{\"from\":3,\"to\":41,\"last\":60}}\n",
+        try encodeMessage(arena, .{ .replay_ended = .{ .from = 3, .to = 41, .last = 60 } }),
     );
 }
 

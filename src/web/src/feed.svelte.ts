@@ -17,7 +17,7 @@ export class Feed {
   usage = $state<UsageReport | null>(null);
   vars = $state<Record<string, unknown> | null>(null);
 
-  constructor(readonly agent: string, fetch: (cursor: number, failed: () => void) => void) {
+  constructor(readonly agent: string, fetch: (to: number, failed: () => void) => void) {
     this.transcript = new Transcript({ running: () => this.running, fetch });
   }
 

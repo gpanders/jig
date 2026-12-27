@@ -30,154 +30,121 @@ pub const Options = struct {
     page_bytes: usize = default_page_bytes,
 };
 
-/// Replays a page of records directly from an open journal file without reading
-/// the entire file into memory. Indexes record offsets with a fixed buffer, then
-/// reads and parses only the display records inside the requested window.
+const Page = protocol.ReplayPage;
+
+/// The entries to replay. Ids are inclusive.
+pub const Range = struct {
+    /// Null counts `limit` back from `to`. Otherwise `limit` counts forward.
+    from: ?u32 = null,
+    /// Null means the last record.
+    to: ?u32 = null,
+    /// The number of display records. Null means every one in the range.
+    limit: ?u32 = null,
+};
+
+/// Replays a page of an open journal file without reading the whole file into
+/// memory. Calls `sink.start` with the page, then `sink.send` for each message.
 pub fn fromFile(
     gpa: Allocator,
     io: std.Io,
     file: std.Io.File,
-    before: ?u64,
-    limit: ?u32,
+    range: Range,
     options: Options,
     sink: anytype,
-) !?u64 {
-    if (limit) |n| if (n == 0) return null;
-    var index_arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer index_arena_state.deinit();
-    const index_arena = index_arena_state.allocator();
-    const index = try Journal.readFileIndex(gpa, index_arena, io, file);
-
-    const end: usize = if (before) |b| @intCast(@min(b, index.branch.len)) else index.branch.len;
-    var start: usize = computeStart(Journal.FileLineRef, index.branch, end, limit);
-    std.debug.assert(start <= end);
-    std.debug.assert(end <= index.branch.len);
-
-    var line_arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer line_arena_state.deinit();
-    if (options.page_bytes > 0 and start < end) {
-        start = try clampStartForBytes(
-            Journal.FileLineRef,
-            index.branch,
-            start,
-            end,
-            options.page_bytes,
-            FileTurnReader{ .gpa = gpa, .io = io, .file = file, .arena = &line_arena_state },
-        );
-    }
-
-    var hidden: std.ArrayList([]const u8) = .empty;
-    const window = index.branch[start..end];
-    if (window.len > 0) {
-        const first_offset = window[0].offset;
-        const last = window[window.len - 1];
-        const span_end = last.offset + last.len;
-        const can_batch = span_end >= first_offset and (span_end - first_offset) <= (4 << 20);
-        if (can_batch) {
-            const span_len: usize = @intCast(span_end - first_offset);
-            const buf = try gpa.alloc(u8, span_len);
-            defer gpa.free(buf);
-            const got = try file.readPositionalAll(io, buf, first_offset);
-            if (got < span_len) return error.Invalid;
-            for (window) |entry| {
-                if (!isDisplayRecord(@TypeOf(entry), entry)) continue;
-                defer _ = line_arena_state.reset(.retain_capacity);
-                std.debug.assert(entry.offset >= first_offset);
-                std.debug.assert(entry.offset + entry.len <= span_end);
-                const rel: usize = @intCast(entry.offset - first_offset);
-                const line = buf[rel .. rel + entry.len];
-                const record = try Journal.parseRecord(line_arena_state.allocator(), entry.tag, line);
-                try emitRecord(gpa, index_arena, io, options, &record, &hidden, sink);
-            }
-        } else {
-            var line_buf: std.ArrayList(u8) = .empty;
-            defer line_buf.deinit(gpa);
-            for (window) |entry| {
-                if (!isDisplayRecord(@TypeOf(entry), entry)) continue;
-                defer _ = line_arena_state.reset(.retain_capacity);
-                try line_buf.resize(gpa, entry.len);
-                const got = try file.readPositionalAll(io, line_buf.items, entry.offset);
-                if (got < entry.len) return error.Invalid;
-                const record = try Journal.parseRecord(line_arena_state.allocator(), entry.tag, line_buf.items);
-                try emitRecord(gpa, index_arena, io, options, &record, &hidden, sink);
-            }
-        }
-    }
-
-    return if (start > 0) @as(u64, @intCast(start)) else null;
+) !Page {
+    var index_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer index_arena.deinit();
+    const index = try Journal.readFileIndex(gpa, index_arena.allocator(), io, file);
+    return fromLines(gpa, io, file, index.branch, range, options, sink);
 }
 
-/// Replays a page of records directly from raw JSONL session text, parsing
-/// only the display records inside the requested window. Returns the next
-/// `before` cursor, or null when no earlier display records remain.
-pub fn fromText(
+/// Like `fromFile`, for a file whose active branch is `branch`.
+pub fn fromLines(
     gpa: Allocator,
-    text: []const u8,
-    before: ?u64,
-    limit: ?u32,
+    io: std.Io,
+    file: std.Io.File,
+    branch: []const Journal.FileLineRef,
+    range: Range,
     options: Options,
     sink: anytype,
-) !?u64 {
-    if (limit) |n| if (n == 0) return null;
-    var index_arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer index_arena_state.deinit();
-    const index_arena = index_arena_state.allocator();
-    const index = try Journal.readIndex(index_arena, text);
+) !Page {
+    var line_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer line_arena.deinit();
+    const reader: FileTurnReader = .{ .gpa = gpa, .io = io, .file = file, .arena = &line_arena };
+    const window = try windowOf(Journal.FileLineRef, branch, range, options.page_bytes, reader);
+    const page = pageOf(Journal.FileLineRef, branch, window);
+    sink.start(page);
+    const lines = branch[window.start..window.end];
+    if (lines.len == 0) return page;
 
-    const end: usize = if (before) |b| @intCast(@min(b, index.branch.len)) else index.branch.len;
-    var start: usize = computeStart(Journal.LineRef, index.branch, end, limit);
-    std.debug.assert(start <= end);
-    std.debug.assert(end <= index.branch.len);
-
-    var line_arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer line_arena_state.deinit();
-    if (options.page_bytes > 0 and start < end) {
-        start = try clampStartForBytes(
-            Journal.LineRef,
-            index.branch,
-            start,
-            end,
-            options.page_bytes,
-            TextTurnReader{ .arena = &line_arena_state },
-        );
-    }
-
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
     var hidden: std.ArrayList([]const u8) = .empty;
-    for (index.branch[start..end]) |entry| {
-        if (!isDisplayRecord(@TypeOf(entry), entry)) continue;
-        defer _ = line_arena_state.reset(.retain_capacity);
-        const record = try Journal.parseRecord(line_arena_state.allocator(), entry.tag, entry.line);
-        try emitRecord(gpa, index_arena, options.io, options, &record, &hidden, sink);
+    const first_offset = lines[0].offset;
+    const span_end = lines[lines.len - 1].offset + lines[lines.len - 1].len;
+    std.debug.assert(span_end >= first_offset);
+    const batched = span_end - first_offset <= max_batch_bytes;
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(gpa);
+    if (batched) try readSpan(gpa, io, file, &buffer, first_offset, @intCast(span_end - first_offset));
+    for (lines) |entry| {
+        if (!isDisplayRecord(Journal.FileLineRef, entry)) continue;
+        defer _ = line_arena.reset(.retain_capacity);
+        if (!batched) try readSpan(gpa, io, file, &buffer, entry.offset, entry.len);
+        const start: usize = if (batched) @intCast(entry.offset - first_offset) else 0;
+        const record = try Journal.parseRecord(line_arena.allocator(), entry.tag, buffer.items[start..][0..entry.len]);
+        try emitRecord(gpa, arena_state.allocator(), io, options, &record, &hidden, sink);
     }
-
-    return if (start > 0) @as(u64, @intCast(start)) else null;
+    return page;
 }
 
-/// Turns records in `file.path` before `before` (or through the end when null)
-/// into UI messages, taking the last `limit` display records and extending
-/// back to the enclosing turn boundary so tool results stay paired with their
-/// calls. Returns the next `before` cursor, or null when no earlier display
-/// records remain.
-pub fn messages(
-    gpa: Allocator,
-    arena: Allocator,
-    file: *const Journal.File,
-    before: ?u64,
-    limit: ?u32,
-    sink: anytype,
-) !?u64 {
-    if (limit) |n| if (n == 0) return null;
-    const end: usize = if (before) |b| @intCast(@min(b, file.path.len)) else file.path.len;
-    const start: usize = computeStart(Journal.Record, file.path, end, limit);
-    std.debug.assert(start <= end);
-    std.debug.assert(end <= file.path.len);
+const max_batch_bytes = 4 << 20;
 
+fn readSpan(
+    gpa: Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    buffer: *std.ArrayList(u8),
+    offset: u64,
+    len: usize,
+) !void {
+    try buffer.ensureTotalCapacityPrecise(gpa, len);
+    buffer.items.len = len;
+    if (try file.readPositionalAll(io, buffer.items, offset) < len) return error.Invalid;
+}
+
+/// Like `fromFile`, for the text of a journal.
+pub fn fromText(gpa: Allocator, text: []const u8, range: Range, options: Options, sink: anytype) !Page {
+    var index_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer index_arena.deinit();
+    const index = try Journal.readIndex(index_arena.allocator(), text);
+
+    var line_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer line_arena.deinit();
+    const reader: TextTurnReader = .{ .arena = &line_arena };
+    const window = try windowOf(Journal.LineRef, index.branch, range, options.page_bytes, reader);
+    const page = pageOf(Journal.LineRef, index.branch, window);
+    sink.start(page);
     var hidden: std.ArrayList([]const u8) = .empty;
-    for (file.path[start..end]) |*record| {
+    for (index.branch[window.start..window.end]) |entry| {
+        if (!isDisplayRecord(Journal.LineRef, entry)) continue;
+        defer _ = line_arena.reset(.retain_capacity);
+        const record = try Journal.parseRecord(line_arena.allocator(), entry.tag, entry.line);
+        try emitRecord(gpa, index_arena.allocator(), options.io, options, &record, &hidden, sink);
+    }
+    return page;
+}
+
+/// Like `fromFile`, for the parsed records of `file`, without a byte budget.
+pub fn messages(gpa: Allocator, arena: Allocator, file: *const Journal.File, range: Range, sink: anytype) !Page {
+    const window = try windowOf(Journal.Record, file.path, range, 0, {});
+    const page = pageOf(Journal.Record, file.path, window);
+    sink.start(page);
+    var hidden: std.ArrayList([]const u8) = .empty;
+    for (file.path[window.start..window.end]) |*record| {
         try emitRecord(gpa, arena, null, .{}, record, &hidden, sink);
     }
-
-    return if (start > 0) @as(u64, @intCast(start)) else null;
+    return page;
 }
 
 fn emitRecord(
@@ -356,25 +323,21 @@ fn isDisplayRecord(comptime T: type, item: T) bool {
     };
 }
 
-fn isTurnBoundary(comptime T: type, item: T) bool {
-    if (!isShown(T, item)) return false;
-    return switch (tagOf(T, item)) {
-        .user, .assistant, .event, .compaction, .post => true,
-        .tool_call,
-        .tool_result,
-        .display,
-        .surface,
-        .surface_remove,
-        .selection,
-        .usage,
-        .cwd,
-        .title,
-        .@"var",
-        .transcription_model,
-        .restart,
-        .unknown,
-        => false,
+/// Whether a page can start at `position` without separating a call from its
+/// result. A post can come between them.
+fn isTurnStart(comptime T: type, branch: []const T, position: usize) bool {
+    if (!isShown(T, branch[position])) return false;
+    switch (tagOf(T, branch[position])) {
+        .user, .assistant, .compaction => return true,
+        .event, .post => {},
+        else => return false,
+    }
+    for (branch[position + 1 ..]) |entry| switch (tagOf(T, entry)) {
+        .tool_call, .tool_result => return false,
+        .user, .assistant, .compaction => return true,
+        else => {},
     };
+    return false;
 }
 
 fn artifactWireBytes(mime: []const u8, bytes: u64) usize {
@@ -432,41 +395,121 @@ const TextTurnReader = struct {
     }
 };
 
-fn clampStartForBytes(
+/// Positions in a branch. `end` is exclusive.
+const Window = struct { start: usize, end: usize };
+
+/// The whole turns that `range` selects, cut to `budget` bytes unless it is 0.
+/// Keeps at least one turn, at the end that `range` counts from.
+fn windowOf(comptime T: type, branch: []const T, range: Range, budget: usize, reader: anytype) !Window {
+    const empty: Window = .{ .start = 0, .end = 0 };
+    if (branch.len == 0 or range.limit == 0) return empty;
+    var start = if (range.from) |from| positionOf(T, branch, from) else 0;
+    var end = if (range.to) |to| positionOf(T, branch, to +| 1) else branch.len;
+    if (start >= end) return empty;
+
+    var count = range.limit orelse std.math.maxInt(u32);
+    end = turnEnd(T, branch, end);
+    if (range.from != null) {
+        start = turnStart(T, branch, start);
+        var limited = start;
+        while (limited < end and count > 0) : (limited += 1) {
+            if (isDisplayRecord(T, branch[limited])) count -= 1;
+        }
+        end = turnEnd(T, branch, limited);
+    } else if (range.limit != null) {
+        start = end;
+        while (start > 0 and count > 0) {
+            start -= 1;
+            if (isDisplayRecord(T, branch[start])) count -= 1;
+        }
+        start = turnStart(T, branch, start);
+    }
+
+    var window: Window = .{ .start = start, .end = end };
+    if (T != Journal.Record and budget > 0) {
+        window = try cutToBudget(T, branch, window, range.from != null, budget, reader);
+    }
+    const has_earlier = for (branch[0..window.start]) |entry| {
+        if (isDisplayRecord(T, entry)) break true;
+    } else false;
+    if (!has_earlier) window.start = 0;
+    std.debug.assert(window.start < window.end);
+    std.debug.assert(window.end <= branch.len);
+    return window;
+}
+
+fn cutToBudget(
     comptime T: type,
     branch: []const T,
-    start: usize,
-    end: usize,
+    window: Window,
+    forward: bool,
     budget: usize,
     reader: anytype,
-) !usize {
+) !Window {
     var line_buf: std.ArrayList(u8) = .empty;
     defer if (@hasField(@TypeOf(reader), "gpa")) line_buf.deinit(reader.gpa);
+    var kept: Window = if (forward)
+        .{ .start = window.start, .end = window.start }
+    else
+        .{ .start = window.end, .end = window.end };
     var total: usize = 0;
-    var kept_start = end;
-    var cursor = end;
-    while (cursor > start) {
-        var turn_start = cursor - 1;
-        while (turn_start > start and !isTurnBoundary(T, branch[turn_start])) {
-            turn_start -= 1;
+    while (if (forward) kept.end < window.end else kept.start > window.start) {
+        const turn: Window = if (forward)
+            .{ .start = kept.end, .end = turnEnd(T, branch, kept.end + 1) }
+        else
+            .{ .start = turnStart(T, branch, kept.start - 1), .end = kept.start };
+        var bytes: usize = 0;
+        for (branch[turn.start..turn.end]) |entry| {
+            if (isDisplayRecord(T, entry)) bytes +|= try reader.entryBytes(&line_buf, entry);
         }
-        var turn_bytes: usize = 0;
-        for (branch[turn_start..cursor]) |entry| {
-            if (!isDisplayRecord(@TypeOf(entry), entry)) continue;
-            turn_bytes +|= try reader.entryBytes(&line_buf, entry);
-        }
-        if (turn_bytes > 0 and kept_start < end and total +| turn_bytes > budget) break;
-        total +|= turn_bytes;
-        kept_start = turn_start;
-        cursor = turn_start;
+        if (total > 0 and bytes > 0 and total +| bytes > budget) break;
+        total +|= bytes;
+        if (forward) kept.end = turn.end else kept.start = turn.start;
     }
-    if (kept_start > 0) {
-        const has_earlier = for (branch[0..kept_start]) |entry| {
-            if (isDisplayRecord(@TypeOf(entry), entry)) break true;
-        } else false;
-        if (!has_earlier) return 0;
+    return kept;
+}
+
+fn pageOf(comptime T: type, branch: []const T, window: Window) Page {
+    if (branch.len == 0) return .{};
+    const last = idOf(T, branch[branch.len - 1]);
+    if (window.start == window.end) return .{ .last = last };
+    return .{
+        .from = if (window.start == 0) 0 else idOf(T, branch[window.start]),
+        .to = idOf(T, branch[window.end - 1]),
+        .last = last,
+    };
+}
+
+/// The position of the first entry with `id` or a later id.
+fn positionOf(comptime T: type, branch: []const T, id: u32) usize {
+    var low: usize = 0;
+    var high = branch.len;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        if (idOf(T, branch[middle]) < id) low = middle + 1 else high = middle;
     }
-    return kept_start;
+    return low;
+}
+
+/// The start of the turn that holds `position`.
+fn turnStart(comptime T: type, branch: []const T, position: usize) usize {
+    var start = position;
+    while (start > 0 and !isTurnStart(T, branch, start)) start -= 1;
+    return start;
+}
+
+/// The first turn start at `position` or after it, or the branch's end.
+fn turnEnd(comptime T: type, branch: []const T, position: usize) usize {
+    var end = position;
+    while (end < branch.len and !isTurnStart(T, branch, end)) end += 1;
+    return end;
+}
+
+fn idOf(comptime T: type, item: T) u32 {
+    if (T != Journal.Record) return item.id;
+    return switch (item) {
+        inline else => |record| record.id,
+    };
 }
 
 fn isShown(comptime T: type, item: T) bool {
@@ -482,31 +525,29 @@ fn tagOf(comptime T: type, item: T) RecordTag {
     return if (T == Journal.LineRef or T == Journal.FileLineRef) item.tag else std.meta.activeTag(item);
 }
 
-fn computeStart(comptime T: type, path: []const T, end: usize, limit: ?u32) usize {
-    std.debug.assert(end <= path.len);
-    const max_records = limit orelse return 0;
-    std.debug.assert(max_records > 0);
-    if (end == 0) return 0;
-
-    var idx = end;
-    var count: u32 = 0;
-    while (idx > 0 and count < max_records) {
-        idx -= 1;
-        if (isDisplayRecord(T, path[idx])) count += 1;
-    }
-    // Extend back to the enclosing turn boundary so tool_call and tool_result
-    // records always follow the assistant turn that issued them.
-    while (idx > 0 and !isTurnBoundary(T, path[idx])) {
-        idx -= 1;
-    }
-    // If only metadata records precede `idx`, start at 0 so the caller gets a null cursor.
-    for (path[0..idx]) |rec| {
-        if (isDisplayRecord(T, rec)) return idx;
-    }
-    return 0;
-}
-
 const testing = std.testing;
+
+const Collector = struct {
+    gpa: Allocator,
+    started: ?Page = null,
+    items: std.ArrayList(protocol.Message) = .empty,
+
+    pub fn start(self: *Collector, page: Page) void {
+        std.debug.assert(self.started == null);
+        std.debug.assert(self.items.items.len == 0);
+        self.started = page;
+    }
+
+    pub fn send(self: *Collector, message: protocol.Message) void {
+        self.items.append(self.gpa, message) catch unreachable;
+    }
+
+    fn deinit(self: *Collector) void {
+        for (self.items.items) |message| message.deinit(self.gpa);
+        self.items.deinit(self.gpa);
+        self.* = undefined;
+    }
+};
 
 test "messages paginates on turn boundaries without orphaning tool results" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -538,31 +579,15 @@ test "messages paginates on turn boundaries without orphaning tool results" {
         .valid_len = 0,
     };
 
-    const Collector = struct {
-        const Self = @This();
-        gpa: Allocator,
-        items: std.ArrayList(protocol.Message) = .empty,
-
-        pub fn send(self: *Self, msg: protocol.Message) void {
-            self.items.append(self.gpa, msg) catch unreachable;
-        }
-
-        fn deinit(self: *Self) void {
-            for (self.items.items) |m| m.deinit(self.gpa);
-            self.items.deinit(self.gpa);
-            self.* = undefined;
-        }
-    };
-
     var zero: Collector = .{ .gpa = testing.allocator };
     defer zero.deinit();
-    try testing.expectEqual(@as(?u64, null), try messages(testing.allocator, arena, &file, null, 0, &zero));
+    try testing.expectEqual(Page{ .last = 7 }, try messages(testing.allocator, arena, &file, .{ .limit = 0 }, &zero));
     try testing.expectEqual(@as(usize, 0), zero.items.items.len);
 
     var page1: Collector = .{ .gpa = testing.allocator };
     defer page1.deinit();
-    const cursor1 = try messages(testing.allocator, arena, &file, null, 2, &page1);
-    try testing.expectEqual(@as(?u64, 4), cursor1);
+    const last = try messages(testing.allocator, arena, &file, .{ .limit = 2 }, &page1);
+    try testing.expectEqual(Page{ .from = 5, .to = 7, .last = 7 }, last);
     try testing.expectEqual(@as(usize, 4), page1.items.items.len);
     try testing.expectEqualStrings("", page1.items.items[0].reply.text);
     try testing.expectEqual(.tool_call, std.meta.activeTag(page1.items.items[1]));
@@ -571,8 +596,8 @@ test "messages paginates on turn boundaries without orphaning tool results" {
 
     var page2: Collector = .{ .gpa = testing.allocator };
     defer page2.deinit();
-    const cursor2 = try messages(testing.allocator, arena, &file, cursor1, 3, &page2);
-    try testing.expectEqual(@as(?u64, null), cursor2);
+    const first = try messages(testing.allocator, arena, &file, .{ .to = 4, .limit = 3 }, &page2);
+    try testing.expectEqual(Page{ .from = 0, .to = 4, .last = 7 }, first);
     try testing.expectEqual(@as(usize, 3), page2.items.items.len);
     try testing.expectEqualStrings("u1", page2.items.items[0].user_message.text.?);
     try testing.expectEqualStrings("a1", page2.items.items[1].reply.text);
@@ -631,27 +656,11 @@ test "fromText paginates large sessions without parsing records outside the page
         id += 1;
     }
 
-    const Collector = struct {
-        const Self = @This();
-        gpa: Allocator,
-        items: std.ArrayList(protocol.Message) = .empty,
-
-        pub fn send(self: *Self, msg: protocol.Message) void {
-            self.items.append(self.gpa, msg) catch unreachable;
-        }
-
-        fn deinit(self: *Self) void {
-            for (self.items.items) |m| m.deinit(self.gpa);
-            self.items.deinit(self.gpa);
-            self.* = undefined;
-        }
-    };
-
     var counting: CountingAllocator = .init(testing.allocator);
     var page1: Collector = .{ .gpa = testing.allocator };
     defer page1.deinit();
-    const cursor1 = try fromText(counting.allocator(), text.items, null, 2, .{}, &page1);
-    try testing.expectEqual(@as(?u64, 317), cursor1);
+    const page = try fromText(counting.allocator(), text.items, .{ .limit = 2 }, .{}, &page1);
+    try testing.expectEqual(Page{ .from = 317, .to = 319, .last = 319 }, page);
     try testing.expectEqual(@as(usize, 3), page1.items.items.len);
     try testing.expectEqualStrings("a79", page1.items.items[0].reply.text);
     try testing.expectEqual(.tool_call, std.meta.activeTag(page1.items.items[1]));
@@ -672,26 +681,10 @@ test "fromText follows active branch with reordered keys and hides omitted calls
         "\"is_error\":false,\"parts\":[{\"bundle\":{\"text/plain\":\"hidden\"}}]}\n" ++
         "{\"type\":\"tool_result\",\"id\":5,\"parent\":4,\"time\":6,\"call_id\":\"v1\"," ++
         "\"is_error\":false,\"summary\":{\"text\":\"v1-ok\"},\"parts\":[{\"bundle\":{\"text/plain\":\"shown\"}}]}\n";
-    const Collector = struct {
-        const Self = @This();
-        gpa: Allocator,
-        items: std.ArrayList(protocol.Message) = .empty,
-
-        pub fn send(self: *Self, msg: protocol.Message) void {
-            self.items.append(self.gpa, msg) catch unreachable;
-        }
-
-        fn deinit(self: *Self) void {
-            for (self.items.items) |m| m.deinit(self.gpa);
-            self.items.deinit(self.gpa);
-            self.* = undefined;
-        }
-    };
-
     var out: Collector = .{ .gpa = testing.allocator };
     defer out.deinit();
-    const cursor = try fromText(testing.allocator, text, null, 10, .{}, &out);
-    try testing.expectEqual(@as(?u64, null), cursor);
+    const page = try fromText(testing.allocator, text, .{ .limit = 10 }, .{}, &out);
+    try testing.expectEqual(Page{ .from = 0, .to = 5, .last = 5 }, page);
     try testing.expectEqual(@as(usize, 5), out.items.items.len);
     try testing.expectEqualStrings("root", out.items.items[0].user_message.text.?);
     try testing.expectEqualStrings("branch", out.items.items[1].user_message.text.?);
@@ -703,22 +696,6 @@ test "fromText follows active branch with reordered keys and hides omitted calls
 
 test "fromText pages skip posts that the UI does not show" {
     const head = "{\"type\":\"session\",\"version\":1,\"id\":\"20260102T030405-0123abcd\",\"cwd\":\"/w\",\"time\":1}\n";
-    const Collector = struct {
-        const Self = @This();
-        gpa: Allocator,
-        items: std.ArrayList(protocol.Message) = .empty,
-
-        pub fn send(self: *Self, msg: protocol.Message) void {
-            self.items.append(self.gpa, msg) catch unreachable;
-        }
-
-        fn deinit(self: *Self) void {
-            for (self.items.items) |m| m.deinit(self.gpa);
-            self.items.deinit(self.gpa);
-            self.* = undefined;
-        }
-    };
-
     const trailing = head ++
         "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":1,\"text\":\"first\"}\n" ++
         "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":2,\"model\":\"m\",\"text\":\"one\"}\n" ++
@@ -728,7 +705,7 @@ test "fromText pages skip posts that the UI does not show" {
         "{\"type\":\"post\",\"id\":5,\"parent\":4,\"time\":6,\"name\":\"eval.result\"}\n";
     var page: Collector = .{ .gpa = testing.allocator };
     defer page.deinit();
-    try testing.expectEqual(@as(?u64, 2), try fromText(testing.allocator, trailing, null, 2, .{}, &page));
+    try testing.expectEqual(2, (try fromText(testing.allocator, trailing, .{ .limit = 2 }, .{}, &page)).from);
     try testing.expectEqualStrings("second", page.items.items[0].user_message.text.?);
 
     const between = head ++
@@ -740,7 +717,7 @@ test "fromText pages skip posts that the UI does not show" {
         "\"is_error\":false,\"parts\":[{\"bundle\":{\"text/plain\":\"ok\"}}]}\n";
     var paired: Collector = .{ .gpa = testing.allocator };
     defer paired.deinit();
-    try testing.expectEqual(@as(?u64, 1), try fromText(testing.allocator, between, null, 1, .{}, &paired));
+    try testing.expectEqual(1, (try fromText(testing.allocator, between, .{ .limit = 1 }, .{}, &paired)).from);
     try testing.expectEqualStrings("c1", paired.items.items[1].tool_call.call_id);
 }
 
@@ -748,7 +725,7 @@ test "fromFile paginates a large journal file without reading the whole file int
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const payload = try testing.allocator.alloc(u8, 4096);
+    const payload = try testing.allocator.alloc(u8, 8192);
     defer testing.allocator.free(payload);
     @memset(payload, 'b');
 
@@ -795,27 +772,11 @@ test "fromFile paginates a large journal file without reading the whole file int
     const file = try tmp.dir.openFile(testing.io, "session.jsonl", .{ .mode = .read_only });
     defer file.close(testing.io);
 
-    const Collector = struct {
-        const Self = @This();
-        gpa: Allocator,
-        items: std.ArrayList(protocol.Message) = .empty,
-
-        pub fn send(self: *Self, msg: protocol.Message) void {
-            self.items.append(self.gpa, msg) catch unreachable;
-        }
-
-        fn deinit(self: *Self) void {
-            for (self.items.items) |m| m.deinit(self.gpa);
-            self.items.deinit(self.gpa);
-            self.* = undefined;
-        }
-    };
-
     var counting: CountingAllocator = .init(testing.allocator);
     var page1: Collector = .{ .gpa = testing.allocator };
     defer page1.deinit();
-    const cursor1 = try fromFile(counting.allocator(), testing.io, file, null, 2, .{}, &page1);
-    try testing.expectEqual(@as(?u64, 238), cursor1);
+    const last = try fromFile(counting.allocator(), testing.io, file, .{ .limit = 2 }, .{}, &page1);
+    try testing.expectEqual(Page{ .from = 238, .to = 239, .last = 239 }, last);
     try testing.expectEqual(@as(usize, 3), page1.items.items.len);
     try testing.expectEqualStrings("a79", page1.items.items[0].reply.text);
     try testing.expect(counting.counts().peak < text.items.len / 4);
@@ -823,8 +784,8 @@ test "fromFile paginates a large journal file without reading the whole file int
 
     var page2: Collector = .{ .gpa = testing.allocator };
     defer page2.deinit();
-    const cursor2 = try fromFile(testing.allocator, testing.io, file, cursor1, 3, .{}, &page2);
-    try testing.expectEqual(@as(?u64, 235), cursor2);
+    const earlier = try fromFile(testing.allocator, testing.io, file, .{ .to = 236, .limit = 2 }, .{}, &page2);
+    try testing.expectEqual(Page{ .from = 235, .to = 236, .last = 239 }, earlier);
     try testing.expectEqualStrings("a78", page2.items.items[0].reply.text);
 }
 
@@ -840,26 +801,10 @@ test "fromText page budget counts externalized user and tool_result image artifa
         "{\"type\":\"tool_result\",\"id\":4,\"parent\":3,\"time\":5,\"call_id\":\"c1\"," ++
         "\"is_error\":false,\"parts\":[{\"bundle\":{}}]," ++
         "\"artifacts\":[{\"part\":0,\"mime\":\"image/png\",\"file\":\"a2.png\",\"bytes\":2097152}]}\n";
-    const Collector = struct {
-        const Self = @This();
-        gpa: Allocator,
-        items: std.ArrayList(protocol.Message) = .empty,
-
-        pub fn send(self: *Self, msg: protocol.Message) void {
-            self.items.append(self.gpa, msg) catch unreachable;
-        }
-
-        fn deinit(self: *Self) void {
-            for (self.items.items) |m| m.deinit(self.gpa);
-            self.items.deinit(self.gpa);
-            self.* = undefined;
-        }
-    };
-
     var out: Collector = .{ .gpa = testing.allocator };
     defer out.deinit();
-    const cursor = try fromText(testing.allocator, text, null, 10, .{}, &out);
-    try testing.expectEqual(@as(?u64, 1), cursor);
+    const page = try fromText(testing.allocator, text, .{ .limit = 10 }, .{}, &out);
+    try testing.expectEqual(Page{ .from = 1, .to = 4, .last = 4 }, page);
     try testing.expectEqualStrings("a0", out.items.items[0].reply.text);
 }
 
@@ -883,27 +828,13 @@ test "a replayed display defers its artifact without opening the file" {
     const file = try tmp.dir.openFile(io, sid ++ Journal.extension, .{ .mode = .read_only });
     defer file.close(io);
 
-    const Collector = struct {
-        const Self = @This();
-        gpa: Allocator,
-        items: std.ArrayList(protocol.Message) = .empty,
-
-        pub fn send(self: *Self, msg: protocol.Message) void {
-            self.items.append(self.gpa, msg) catch unreachable;
-        }
-
-        fn deinit(self: *Self) void {
-            for (self.items.items) |m| m.deinit(self.gpa);
-            self.items.deinit(self.gpa);
-            self.* = undefined;
-        }
-    };
     var index: DeferredContent = .init(testing.allocator, io);
     defer index.deinit();
     var page: Collector = .{ .gpa = testing.allocator };
     defer page.deinit();
     const opts: Options = .{ .dir = tmp.dir, .session_id = sid, .agent = sid, .deferred = &index };
-    try testing.expectEqual(null, try fromFile(testing.allocator, io, file, null, 20, opts, &page));
+    const sent = try fromFile(testing.allocator, io, file, .{ .limit = 20 }, opts, &page);
+    try testing.expectEqual(0, sent.from);
     try testing.expectEqual(4, page.items.items.len);
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -979,26 +910,11 @@ test "replay strips nested model_only parts of a tool_result and defers nested d
     const file = try tmp.dir.openFile(io, sid ++ Journal.extension, .{ .mode = .read_only });
     defer file.close(io);
 
-    const Collector = struct {
-        const Self = @This();
-        gpa: Allocator,
-        items: std.ArrayList(protocol.Message) = .empty,
-
-        pub fn send(self: *Self, msg: protocol.Message) void {
-            self.items.append(self.gpa, msg) catch unreachable;
-        }
-
-        fn deinit(self: *Self) void {
-            for (self.items.items) |m| m.deinit(self.gpa);
-            self.items.deinit(self.gpa);
-            self.* = undefined;
-        }
-    };
-
     const opts: Options = .{ .dir = tmp.dir, .session_id = sid };
     var page1: Collector = .{ .gpa = testing.allocator };
     defer page1.deinit();
-    try testing.expectEqual(null, try fromFile(testing.allocator, io, file, null, 20, opts, &page1));
+    const page = try fromFile(testing.allocator, io, file, .{ .limit = 20 }, opts, &page1);
+    try testing.expectEqual(0, page.from);
 
     var found_tool = false;
     for (page1.items.items) |msg| {
@@ -1015,4 +931,42 @@ test "replay strips nested model_only parts of a tool_result and defers nested d
     const drawn = page1.items.items[page1.items.items.len - 1].display.parts[0];
     try testing.expectEqualStrings("Nested two", drawn.parts[0].bundle.plain().?);
     try testing.expectEqualStrings(&DeferredContent.artifactId(sid, "n2.html"), drawn.parts[0].deferred.?.id);
+}
+
+test "a page covers whole turns around the requested ids and reports the ids it covers" {
+    const text =
+        "{\"type\":\"session\",\"version\":1,\"id\":\"20260102T030405-0123abcd\",\"cwd\":\"/w\",\"time\":1}\n" ++
+        "{\"type\":\"cwd\",\"id\":0,\"parent\":null,\"time\":1,\"cwd\":\"/w\"}\n" ++
+        "{\"type\":\"user\",\"id\":1,\"parent\":0,\"time\":1,\"text\":\"u1\"}\n" ++
+        "{\"type\":\"assistant\",\"id\":2,\"parent\":1,\"time\":2,\"model\":\"m\",\"text\":\"\"," ++
+        "\"calls\":[{\"id\":\"c1\",\"name\":\"read\",\"args\":\"{}\"}]}\n" ++
+        "{\"type\":\"post\",\"id\":3,\"parent\":2,\"time\":3,\"text\":\"note\",\"visibility\":\"user\"}\n" ++
+        "{\"type\":\"tool_result\",\"id\":4,\"parent\":3,\"time\":4,\"call_id\":\"c1\"," ++
+        "\"is_error\":false,\"parts\":[{\"bundle\":{\"text/plain\":\"ok\"}}]}\n" ++
+        "{\"type\":\"user\",\"id\":5,\"parent\":4,\"time\":5,\"text\":\"u2\"}\n" ++
+        "{\"type\":\"assistant\",\"id\":6,\"parent\":5,\"time\":6,\"model\":\"m\",\"text\":\"a2\"}\n";
+    const cases = [_]struct { range: Range, budget: usize = default_page_bytes, from: ?u32, to: ?u32 }{
+        .{ .range = .{}, .from = 0, .to = 6 },
+        .{ .range = .{ .limit = 1 }, .from = 6, .to = 6 },
+        .{ .range = .{ .limit = 2, .to = 4 }, .from = 2, .to = 4 },
+        .{ .range = .{ .limit = 1, .to = 3 }, .from = 2, .to = 4 },
+        .{ .range = .{ .limit = 3, .to = 4 }, .from = 2, .to = 4 },
+        .{ .range = .{ .limit = 4, .to = 4 }, .from = 0, .to = 4 },
+        .{ .range = .{ .from = 3, .limit = 1 }, .from = 2, .to = 4 },
+        .{ .range = .{ .from = 5, .limit = 1 }, .from = 5, .to = 5 },
+        .{ .range = .{ .from = 2, .to = 5 }, .from = 2, .to = 5 },
+        .{ .range = .{ .from = 1, .to = 6 }, .budget = 1, .from = 0, .to = 1 },
+        .{ .range = .{ .to = 6 }, .budget = 1, .from = 6, .to = 6 },
+        .{ .range = .{ .from = 7 }, .from = null, .to = null },
+        .{ .range = .{ .from = 5, .to = 4 }, .from = null, .to = null },
+        .{ .range = .{ .limit = 0 }, .from = null, .to = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("range: {any}\n", .{case.range});
+        var out: Collector = .{ .gpa = testing.allocator };
+        defer out.deinit();
+        const page = try fromText(testing.allocator, text, case.range, .{ .page_bytes = case.budget }, &out);
+        try testing.expectEqual(Page{ .from = case.from, .to = case.to, .last = 6 }, page);
+        try testing.expectEqual(page, out.started.?);
+    }
 }

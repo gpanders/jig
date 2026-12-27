@@ -247,7 +247,7 @@
     "queued": false,
     "text": "agent",
     "images": [],
-    "time": 1767268800002
+    "time": 1767268800003
    }
   }
  },
@@ -257,7 +257,7 @@
    "method": "reply_started",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800007
+    "time": 1767268800008
    }
   }
  },
@@ -347,7 +347,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "call_id": "call-agent",
-    "started_ms": 1767268800010,
+    "started_ms": 1767268800011,
     "actions": [
      {
       "name": "tool_stop",
@@ -391,7 +391,7 @@
      "activity": null,
      "retry": null,
      "calls": 0,
-     "active_ms": 1767268800012
+     "active_ms": 1767268800013
     }
    }
   }
@@ -413,7 +413,7 @@
      "hidden": false
     },
     "state": {
-     "started_ms": 1767268800012,
+     "started_ms": 1767268800013,
      "ended": null,
      "activity": {
       "text": "Working",
@@ -421,7 +421,7 @@
      },
      "retry": null,
      "calls": 0,
-     "active_ms": 1767268800012
+     "active_ms": 1767268800013
     }
    }
   }
@@ -442,7 +442,7 @@
      "text": "",
      "runs": []
     },
-    "started_ms": 1767268800015,
+    "started_ms": 1767268800017,
     "status": null,
     "result": [],
     "ended_ms": null
@@ -479,8 +479,8 @@
       }
      }
     ],
-    "time": 1767268800017,
-    "elapsed_ms": 5
+    "time": 1767268800018,
+    "elapsed_ms": 6
    }
   }
  },
@@ -522,7 +522,7 @@
    "method": "reply_started",
    "agent": "20260101T120000-5e55a1d0/1",
    "params": {
-    "time": 1767268800020
+    "time": 1767268800021
    }
   }
  },
@@ -540,7 +540,7 @@
    "method": "reply_started",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800023
+    "time": 1767268800024
    }
   }
  },
@@ -624,13 +624,13 @@
      "started_ms": null,
      "ended": {
       "reason": "completed",
-      "time": 1767268800024,
+      "time": 1767268800025,
       "error": null
      },
      "activity": null,
      "retry": null,
      "calls": 1,
-     "active_ms": 1767268800024
+     "active_ms": 1767268800025
     }
    }
   }
@@ -681,7 +681,7 @@
      "20260101T120000-5e55a1d0/1"
     ],
     "alert": null,
-    "time": 1767268801025
+    "time": 1767268801026
    }
   }
  },
@@ -739,13 +739,13 @@
      "started_ms": null,
      "ended": {
       "reason": "interrupted",
-      "time": 1767268801027,
+      "time": 1767268801028,
       "error": null
      },
      "activity": null,
      "retry": null,
      "calls": 0,
-     "active_ms": 1767268801027
+     "active_ms": 1767268801028
     }
    }
   }
@@ -764,7 +764,7 @@
       }
      }
     ],
-    "ended_ms": 1767268801028
+    "ended_ms": 1767268801029
    }
   }
  }

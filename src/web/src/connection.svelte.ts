@@ -118,8 +118,8 @@ export class Connection {
     this.#counts.set(key, (this.#counts.get(key) ?? 0) + 1);
     let feed = this.feeds.get(key);
     if (feed) return feed;
-    feed = new Feed(key, (cursor, failed) =>
-      this.request("replay", { agent: key, before: cursor, limit: REPLAY_PAGE }, (_, error) => error && failed()));
+    feed = new Feed(key, (to, failed) =>
+      this.request("replay", { agent: key, to, limit: REPLAY_PAGE }, (_, error) => error && failed()));
     feed.selection = this.#selectionOf(key);
     feed.running = this.runs.get(key)?.started_ms != null;
     this.feeds.set(key, feed);

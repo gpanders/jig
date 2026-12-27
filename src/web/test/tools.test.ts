@@ -111,7 +111,7 @@ test("replayed and older paginated calls show immediately without scheduling tim
   const perf = mock.method(performance, "now", () => Date.now());
   try {
     const transcript = new Transcript({ running: () => true, fetch: () => {} });
-    transcript.handle({ method: "replay_started", params: { prepend: false } });
+    transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
     transcript.handle({
       method: "tool_call",
       params: { call_id: "done-replayed", parent: null, name: "read", summary: empty, body: [] },
@@ -124,7 +124,7 @@ test("replayed and older paginated calls show immediately without scheduling tim
       method: "tool_call",
       params: { call_id: "running-replayed", parent: null, name: "bash", summary: empty, body: [] },
     });
-    transcript.handle({ method: "replay_ended", params: { cursor: null } });
+    transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
 
     const doneTool = transcript.tools.get("done-replayed") as Tool;
     const runningTool = transcript.tools.get("running-replayed") as Tool;
@@ -141,12 +141,12 @@ test("replayed and older paginated calls show immediately without scheduling tim
     assert.equal(live.held, "hidden");
     assert.notEqual(live.timer, undefined);
 
-    transcript.handle({ method: "replay_started", params: { prepend: true } });
+    transcript.handle({ method: "replay_started", params: { from: 0, to: -1, last: 60 } });
     transcript.handle({
       method: "tool_call",
       params: { call_id: "older-call", parent: null, name: "read", summary: empty, body: [] },
     });
-    transcript.handle({ method: "replay_ended", params: { cursor: null } });
+    transcript.handle({ method: "replay_ended", params: { from: 0, to: -1, last: 60 } });
     assert.equal(transcript.buildOlder(), true);
     const olderTool = transcript.tools.get("older-call") as Tool;
     assert.equal(olderTool.held, "none");
@@ -208,13 +208,13 @@ test("active groups survive model waits and settle on visible prose or idle", ()
   app.set("tools", "coalesced");
   for (const replay of [false, true]) {
     const transcript = new Transcript({ running: () => true, fetch: () => {} });
-    if (replay) transcript.handle({ method: "replay_started", params: { prepend: false } });
+    if (replay) transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
     for (const id of ["1", "2", "3", "4", "5"]) {
       call(transcript, id);
       result(transcript, id);
     }
     transcript.handle({ method: "reply_started", params: { time: 1 } });
-    if (replay) transcript.handle({ method: "replay_ended", params: { cursor: null } });
+    if (replay) transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
     const group = transcript.items[0];
     assert.equal(group.kind, "group");
     if (group.kind !== "group") throw new Error("expected a group");
@@ -257,25 +257,25 @@ test("paged replay groups calls as a single replay does", () => {
     : item.kind === "tool" ? `tool:${item.call.call_id}`
     : item.kind
   );
-  const replay = (transcript: Transcript, page: TranscriptMessage[], prepend: boolean, cursor: number | null) => {
-    transcript.handle({ method: "replay_started", params: { prepend } });
+  const replay = (transcript: Transcript, page: TranscriptMessage[], from: number, to: number) => {
+    transcript.handle({ method: "replay_started", params: { from, to, last: 60 } });
     for (const message of page) transcript.handle(message);
-    transcript.handle({ method: "replay_ended", params: { cursor } });
+    transcript.handle({ method: "replay_ended", params: { from, to, last: 60 } });
   };
 
   for (const end of [messages.length, messages.length - 1]) {
     const whole = new Transcript({ running: () => true, fetch: () => {} });
-    replay(whole, messages.slice(0, end), false, null);
+    replay(whole, messages.slice(0, end), 0, 60);
     const expected = shape(whole);
     whole.dispose();
 
     for (const first of starts) {
       for (const second of starts.filter((start) => start > first)) {
         const paged = new Transcript({ running: () => true, fetch: () => {} });
-        replay(paged, messages.slice(second, end), false, 1);
-        replay(paged, messages.slice(first, second), true, 0);
+        replay(paged, messages.slice(second, end), 20, 60);
+        replay(paged, messages.slice(first, second), 10, 19);
         while (paged.buildOlder());
-        replay(paged, messages.slice(0, first), true, null);
+        replay(paged, messages.slice(0, first), 0, 9);
         while (paged.buildOlder());
         assert.deepEqual(shape(paged), expected, `pages at ${first} and ${second}, end ${end}`);
         paged.dispose();
@@ -286,11 +286,11 @@ test("paged replay groups calls as a single replay does", () => {
 
 test("a long replay builds only its last replies until older ones are requested", () => {
   const transcript = new Transcript({ running: () => false, fetch: () => {} });
-  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "replay_started", params: { from: 0, to: 499, last: 499 } });
   for (let index = 0; index < 500; index += 1) {
-    transcript.handle({ method: "reply", params: { text: `reply ${index}`, thinking: "", time: index + 1 } });
+    transcript.handle({ method: "reply", params: { id: index, text: `reply ${index}`, thinking: "", time: index + 1 } });
   }
-  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  transcript.handle({ method: "replay_ended", params: { from: 0, to: 499, last: 499 } });
   assert.equal(transcript.items.length, 200);
   while (transcript.buildOlder());
   assert.equal(transcript.items.length, 500);
@@ -309,14 +309,14 @@ test("formatToolElapsed hides durations that would render as zero", () => {
 
 test("whitespace-only replies and deltas do not insert empty items or split tool groups", () => {
   const transcript = new Transcript({ running: () => true, fetch: () => {} });
-  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
   transcript.handle({ method: "tool_call", params: { call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_result", params: { call_id: "c1", is_error: false, summary: empty, body: [], time: 1, elapsed_ms: null } });
   transcript.handle({ method: "reply", params: { text: "\n", thinking: "  \n", time: 2 } });
   transcript.handle({ method: "reply", params: { text: "   \n\n", thinking: "", time: 3 } });
   transcript.handle({ method: "tool_call", params: { call_id: "c2", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_result", params: { call_id: "c2", is_error: false, summary: empty, body: [], time: 4, elapsed_ms: null } });
-  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
 
   assert.deepEqual(
     transcript.items.map((item) => item.kind),

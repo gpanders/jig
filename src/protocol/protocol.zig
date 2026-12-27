@@ -720,12 +720,14 @@ pub const Response = struct {
 pub const ReplayRequest = struct {
     /// Agent id to replay (`<session id>/<n>`, or `<session id>` for the root).
     agent: []const u8 = "",
-    /// Cursor from an earlier `replay_ended` to fetch the preceding page.
-    /// Null replays through the latest history and any active run.
-    before: ?u64 = null,
-    /// Target number of history records to replay, extended back to an
-    /// enclosing turn boundary so tool results stay paired with their calls.
-    /// Null replays from the agent's first record.
+    /// Id of the first entry, inclusive. Null counts `limit` back from `to`.
+    from: ?u32 = null,
+    /// Id of the last entry, inclusive. Null replays through the last entry
+    /// and any active run.
+    to: ?u32 = null,
+    /// Target number of entries, counted forward when `from` is set. Null
+    /// replays the whole range. A page is extended to whole turns so that tool
+    /// results stay with their calls, and can end early when it is large.
     limit: ?u32 = null,
     /// Whether the replay includes the reply in progress and `tool_output`.
     /// The reply in progress comes as `reply_started`, its deltas, and its
@@ -798,9 +800,9 @@ pub const SearchResult = struct {
         call_id: []const u8 = "",
         /// The text around the match.
         snippet: Snippet = .{},
-        /// Pass as `before` to `replay` for a page that ends with the record
-        /// that holds the entry.
-        replay_before: u64,
+        /// The id of the entry. To show the history around it, request a
+        /// `replay` whose range includes the id.
+        id: u32,
     };
 
     /// An excerpt. `…` marks where `before` or `after` leaves text out.
@@ -893,17 +895,17 @@ pub const Subscription = struct {
     stream: bool = true,
 };
 
-/// Payload of `replay_started`.
-pub const ReplayStart = struct {
-    /// True when the replay carries an older page requested with `before`.
-    prepend: bool = false,
-};
-
-/// Payload of `replay_ended`.
-pub const ReplayEnd = struct {
-    /// Pass as `before` to fetch the preceding page, or null when no earlier
-    /// history remains.
-    cursor: ?u64 = null,
+/// The ids that a replayed page covers. A page can cover ids without an entry.
+pub const ReplayPage = struct {
+    /// The first id, or 0 when nothing comes before the page. Null when the
+    /// page is empty.
+    from: ?u32 = null,
+    /// The last id. Null when the page is empty. The agent's active run
+    /// follows the page when `to` equals `last`.
+    to: ?u32 = null,
+    /// The agent's last id. Null when the agent has no history. Entries that
+    /// are sent later have higher ids.
+    last: ?u32 = null,
 };
 
 /// Parameters for `restart`.
@@ -1118,13 +1120,13 @@ pub const Delivery = struct {
 pub const Message = union(enum) {
     /// A request result or error with the original request id. Uses the response envelope.
     response: Response,
-    /// Begins replaying an agent's transcript: earlier conversation and, when
-    /// `prepend` is false, any active run. Sent after the response to `replay`.
-    /// When `prepend` is false, the replay replaces any earlier transcript
-    /// items.
-    replay_started: ReplayStart,
-    /// Ends the replay for this agent. The cursor identifies the preceding page.
-    replay_ended: ReplayEnd,
+    /// Begins a page of an agent's transcript. Sent after the response to
+    /// `replay`. The page replaces the entries with the ids that it covers.
+    /// When `to` equals `last`, it also replaces everything after them.
+    replay_started: ReplayPage,
+    /// Ends the page, with the same values as `replay_started`. To get the
+    /// entries before or after it, request the ids below `from` or above `to`.
+    replay_ended: ReplayPage,
     /// The core dropped messages for this client. The current state follows,
     /// as after `subscribe`. An attached UI also gets the session, its agents,
     /// surfaces, models, and variables, and must clear its published variables

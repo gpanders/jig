@@ -265,7 +265,7 @@ fn scan(gpa: Allocator, arena: Allocator, source: anytype, query: *const Query, 
                     .time = time,
                     .call_id = entry.call_id,
                     .snippet = try snippetOf(scratch, matches[match].text, matches[match].range),
-                    .replay_before = next.record + 1,
+                    .id = ref.id,
                 };
                 try hits.append(arena, try ownHit(arena, hit, scope));
                 try places.append(arena, .{ .record = next.record, .entry = left, .match = match });
@@ -651,7 +651,7 @@ test "a search finds the shown entries that contain the text, latest first" {
         .time = 30,
         .call_id = "c1",
         .snippet = .{ .before = "error: ", .match = "timeout", .after = " after 5s" },
-        .replay_before = 3,
+        .id = 2,
     }, hits[1]);
     try testing.expectEqualStrings("Timeout", hits[4].snippet.match);
     try testing.expectEqualStrings(" in the parser", hits[4].snippet.after);

@@ -1,5 +1,5 @@
 import { tick, untrack } from "svelte";
-import type { Available, Block, Bundle, Compaction, Image, Job, Notifications, Part } from "$protocol";
+import type { Available, Block, Bundle, Compaction, Image, Job, Notifications, Part, ReplayPage } from "$protocol";
 import { Folds, Tabs } from "../parts.svelte.ts";
 import type { Notification } from "../rpc.ts";
 import { app } from "../state.svelte.ts";
@@ -623,8 +623,8 @@ export function jobFailed(job: Job) {
 export interface TranscriptHost {
   /** Whether the agent runs. */
   running(): boolean;
-  /** Requests the page of the replay before `cursor`. `failed` runs when the request fails. */
-  fetch(cursor: number, failed: () => void): void;
+  /** Requests a page of the replay that ends at the id `to`. `failed` runs when the request fails. */
+  fetch(to: number, failed: () => void): void;
 }
 
 /** The transcript of one agent, built from its messages. */
@@ -649,7 +649,8 @@ export class Transcript {
   #refreshing = false;
   #buffer: Built[] | null = null;
   #chunks: Chunk[] = [];
-  #cursor: number | null = null;
+  /** The id where the loaded history starts, or null when nothing is loaded. */
+  #from: number | null = null;
   #fetching = false;
   #stop: () => void;
 
@@ -692,8 +693,8 @@ export class Transcript {
   }
 
   handle(message: TranscriptMessage) {
-    if (message.method === "replay_started") return this.#replayStart(message.params.prepend);
-    if (message.method === "replay_ended") return this.#replayEnd(message.params.cursor);
+    if (message.method === "replay_started") return this.#replayStart(message.params);
+    if (message.method === "replay_ended") return this.#replayEnd(message.params);
     if (this.#buffer) this.#buffer.push(message);
     else {
       this.#main.handle(message);
@@ -713,7 +714,7 @@ export class Transcript {
     this.#refreshing = false;
     this.#buffer = null;
     this.#chunks = [];
-    this.#cursor = null;
+    this.#from = null;
     this.#fetching = false;
     this.#countOlder();
   }
@@ -753,9 +754,9 @@ export class Transcript {
    */
   buildOlder(): boolean {
     if (this.#chunks.length === 0) {
-      if (this.#cursor !== null && !this.#fetching) {
+      if (this.#from && !this.#fetching) {
         this.#fetching = true;
-        this.host.fetch(this.#cursor, () => (this.#fetching = false));
+        this.host.fetch(this.#from - 1, () => (this.#fetching = false));
       }
       return false;
     }
@@ -778,11 +779,12 @@ export class Transcript {
   }
 
   #countOlder() {
-    this.older = this.#chunks.length > 0 || this.#cursor !== null ? this.#chunks.length : -1;
+    this.older = this.#chunks.length > 0 || this.#from ? this.#chunks.length : -1;
     this.olderTick += 1;
   }
 
-  #replayStart(prepend: boolean) {
+  #replayStart({ to }: ReplayPage) {
+    const prepend = this.#from !== null && (to === null ? this.#fetching : to < this.#from);
     if (!prepend) {
       this.#refreshing = this.items.length > 0;
       if (!this.#refreshing) {
@@ -796,11 +798,11 @@ export class Transcript {
     this.#buffer = [];
   }
 
-  #replayEnd(next: number | null) {
+  #replayEnd({ from }: ReplayPage) {
     const chunks = chunkReplay(this.#buffer ?? []);
     this.#buffer = null;
     if (this.#prepending) {
-      this.#cursor = next;
+      this.#from = from;
       this.#prepending = false;
       this.#fetching = false;
       this.#chunks = chunks.concat(this.#chunks);
@@ -812,7 +814,7 @@ export class Transcript {
     const refreshing = this.#refreshing;
     this.#refreshing = false;
     if (!refreshing) {
-      this.#cursor = next;
+      this.#from = from;
       this.#chunks = chunks.slice(0, first);
       const main = this.#main;
       if (first < chunks.length) main.latest = chunks[first].latest;
@@ -825,10 +827,10 @@ export class Transcript {
       this.#countOlder();
       return;
     }
-    this.#applyRefresh(chunks, first, next);
+    this.#applyRefresh(chunks, first, from);
   }
 
-  #applyRefresh(chunks: Chunk[], first: number, next: number | null) {
+  #applyRefresh(chunks: Chunk[], first: number, from: number | null) {
     flush();
     const nextItems: Item[] = [];
     const nextTools = new Map<string, Tool>();
@@ -851,7 +853,7 @@ export class Transcript {
       nextTool.outputFull = prev.outputFull;
     }
 
-    const base = findOverlap(this.items, nextItems, next !== null || first > 0);
+    const base = findOverlap(this.items, nextItems, (from ?? 0) > 0 || first > 0);
     if (base >= 0) {
       let matched = 0;
       while (
@@ -889,7 +891,7 @@ export class Transcript {
       this.#main = nextMain;
       if (base === 0) {
         this.#chunks = chunks.slice(0, first);
-        this.#cursor = next;
+        this.#from = from;
         this.#countOlder();
       }
       if (added.some(isOutputItem)) this.outputs += 1;
@@ -906,7 +908,7 @@ export class Transcript {
     nextMain.tools = this.tools;
     this.#main = nextMain;
     this.#chunks = chunks.slice(0, first);
-    this.#cursor = next;
+    this.#from = from;
     this.#countOlder();
   }
 }

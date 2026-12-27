@@ -11,7 +11,6 @@
         .{ .path = "core/Session.zig", .lines = 2 },
         .{ .path = "core/compaction.zig", .lines = 2 },
         .{ .path = "core/core.zig", .lines = 75 },
-        .{ .path = "core/replay.zig", .lines = 3 },
         .{ .path = "lua/extension.zig", .lines = 29 },
         .{ .path = "lua/library.zig", .lines = 6 },
         .{ .path = "lua/lua.zig", .lines = 7 },

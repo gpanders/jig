@@ -1819,6 +1819,8 @@ pub const HistoryIndex = struct {
         tag: std.meta.Tag(Record),
         snapshot_kind: ?SnapshotKind,
         model_visible: bool,
+        /// False for a post that UIs do not display.
+        shown: bool,
         kept: u32 = 0,
         /// Hash of the id of the call that a result answers.
         call_hash: u64 = 0,
@@ -1956,6 +1958,7 @@ fn indexJournalLine(
 
     var snapshot_kind: ?SnapshotKind = null;
     var model_visible = false;
+    var shown = true;
     var kept: u32 = 0;
     var call_hash: u64 = 0;
 
@@ -2011,13 +2014,15 @@ fn indexJournalLine(
             }, scratch, line);
             snapshot_kind = .post;
             model_visible = parsed.visibility != .user and parsed.text.len > 0;
+            shown = parsed.visibility != .agent and parsed.text.len > 0;
         },
         .event => {
             const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
             full_line = line;
-            const parsed = try parseLine(struct { text: []const u8 = "" }, scratch, line);
+            const parsed = try parseLine(struct { text: []const u8 = "", visible: bool = false }, scratch, line);
             snapshot_kind = .post;
             model_visible = parsed.text.len > 0;
+            shown = parsed.visible and parsed.text.len > 0;
         },
         .selection,
         .cwd,
@@ -2041,6 +2046,7 @@ fn indexJournalLine(
         .tag = meta.tag,
         .snapshot_kind = snapshot_kind,
         .model_visible = model_visible,
+        .shown = shown,
         .kept = kept,
         .call_hash = call_hash,
     });
@@ -4881,6 +4887,43 @@ pub fn openFile(self: *Journal) ?Io.File {
         .open => |file| file,
         else => null,
     };
+}
+
+/// An open journal file and the lines of its active branch.
+pub const OpenBranch = struct { file: Io.File, lines: []const FileLineRef };
+
+/// The active branch of the open journal file, or null when no plain file is
+/// open. Reads only the lines that `index` does not hold yet. The lines are in
+/// `arena`.
+pub fn openBranch(self: *Journal, gpa: Allocator, arena: Allocator, index: *HistoryIndex) !?OpenBranch {
+    const guard = self.lock.lock(self.io);
+    defer guard.unlock(self.io);
+    const file = switch (self.storage) {
+        .open => |file| file,
+        else => return null,
+    };
+    try syncHistoryIndexFromFile(gpa, self.io, file, index);
+    const nodes = index.nodes.items;
+    if (nodes.len == 0) return .{ .file = file, .lines = &.{} };
+
+    var len: usize = 0;
+    var next: ?u32 = @intCast(nodes.len - 1);
+    while (next) |id| : (next = nodes[id].parent) len += 1;
+    const lines = try arena.alloc(FileLineRef, len);
+    next = @intCast(nodes.len - 1);
+    while (next) |id| : (next = nodes[id].parent) {
+        len -= 1;
+        lines[len] = .{
+            .tag = nodes[id].tag,
+            .id = id,
+            .parent = nodes[id].parent,
+            .offset = nodes[id].offset,
+            .len = nodes[id].len,
+            .shown = nodes[id].shown,
+        };
+    }
+    std.debug.assert(len == 0);
+    return .{ .file = file, .lines = lines };
 }
 
 /// Whether a session file has been created on disk for this journal (plain or compressed).

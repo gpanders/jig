@@ -22,7 +22,7 @@ The figure below runs the real journal on a simulated disk. The disk writes in 1
 
 A session can grow large. jig never reads all of it into memory to show it.
 
-To replay, jig scans the journal once and records where each record of the active path starts. It then parses only the page that the client asked for. A page always starts at a turn boundary, so a tool result is never shown without its call.
+To replay, jig records where each record of the active path starts. While the journal is open, jig keeps this index and extends it, so a later page does not scan the file again. Jig then parses only the page that the client requested. A page always starts at a turn boundary, so a tool result is never shown without its call.
 
 A quiescent child agent can release its conversation from memory (section 4). The journal holds it, and jig reads it back when the child receives more work.
 

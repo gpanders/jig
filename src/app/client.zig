@@ -1446,7 +1446,7 @@ test "after messages_dropped, Tracker matches only once the target's replay ends
     try testing.expect(tracker.check(.idle, true) == null);
     try testing.expect(tracker.check(.any, true) == null);
 
-    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_started = .{ .prepend = false } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_started = .{} } });
     try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 101, .thinking = "", .text = "early" } } });
     try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 105, .thinking = "", .text = "final" } } });
     try testing.expect(tracker.check(.idle, true) == null);
@@ -1484,7 +1484,7 @@ test "messages_dropped keeps running jobs ahead of replay_ended so quiescent wai
         .tool = "bash",
         .started_ms = 100,
     } } });
-    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_started = .{ .prepend = false } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_started = .{} } });
     try tracker.apply(.{ .agent = "s1", .message = .{ .replay_ended = .{} } });
     try testing.expect(tracker.check(.quiescent, false) == null);
     try testing.expect(tracker.check(.any, false) == null);
@@ -1527,7 +1527,7 @@ test "Tracker clears reply on user_message and counts new ended time across mess
         .agent = root_agent,
         .state = .{ .ended = .{ .reason = .completed, .time = 200 } },
     } } });
-    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_started = .{ .prepend = false } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_started = .{} } });
     try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 90, .thinking = "", .text = "prior" } } });
     try tracker.apply(.{ .agent = "s1", .message = .{ .user_message = .{ .text = "next", .time = 150 } } });
     try tracker.apply(.{ .agent = "s1", .message = .{ .replay_ended = .{} } });

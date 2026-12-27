@@ -83,9 +83,7 @@ fn tuiRun(ctx: *Context) !void {
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    try core.deliver(.{ .replay_started = .{} });
-    _ = try replay.messages(gpa, arena_state.allocator(), &ctx.file, null, null, &core);
-    try core.deliver(.{ .replay_ended = .{} });
+    try core.deliver(.{ .replay_ended = try replay.messages(gpa, arena_state.allocator(), &ctx.file, .{}, &core) });
     if (core.failure) |err| return err;
 
     var screen = try vaxis.Screen.init(gpa, .{ .rows = rows, .cols = cols, .x_pixel = 0, .y_pixel = 0 });
@@ -107,17 +105,17 @@ fn pagesRun(ctx: *Context) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
 
-    try core.deliver(.{ .replay_started = .{} });
-    var cursor = try replay.messages(gpa, arena_state.allocator(), &ctx.file, null, page_limit, &core);
-    try core.deliver(.{ .replay_ended = .{ .cursor = cursor } });
+    const arena = arena_state.allocator();
+    var page = try replay.messages(gpa, arena, &ctx.file, .{ .limit = page_limit }, &core);
+    try core.deliver(.{ .replay_ended = page });
     try draw(ui, &screen);
     ui.pane.view.follow = false;
-    while (cursor) |before| {
+    while (page.from) |from| {
+        if (from == 0) break;
         ui.pane.view.bars.scroll_view.scroll = .{ .top = 0 };
         _ = arena_state.reset(.retain_capacity);
-        try core.deliver(.{ .replay_started = .{ .prepend = true } });
-        cursor = try replay.messages(gpa, arena_state.allocator(), &ctx.file, before, page_limit, &core);
-        try core.deliver(.{ .replay_ended = .{ .cursor = cursor } });
+        page = try replay.messages(gpa, arena, &ctx.file, .{ .to = from - 1, .limit = page_limit }, &core);
+        try core.deliver(.{ .replay_ended = page });
         if (core.failure) |err| return err;
         try draw(ui, &screen);
     }
@@ -179,6 +177,10 @@ const Core = struct {
 
     fn deliver(self: *Core, message: protocol.Message) !void {
         _ = try self.ui.handle(.{ .core = .{ .message = message } });
+    }
+
+    pub fn start(self: *Core, page: protocol.ReplayPage) void {
+        self.send(.{ .replay_started = page });
     }
 
     pub fn send(self: *Core, message: protocol.Message) void {

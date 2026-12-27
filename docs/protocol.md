@@ -49,7 +49,12 @@ Send these requests in order. Wait for each response before sending the next req
    {"id":3,"method":"replay","params":{"agent":"SESSION","stream":true}}
    ```
 
-   Each finished reply comes as one `reply` message with its complete `text` and `thinking`. With `stream:true`, a reply in progress comes as `reply_started`, `text_delta` and `thinking_delta`, as in live streaming. At `replay_started`, replace the transcript unless `params.prepend` is true. In that case, collect the page and insert it before the existing transcript in arrival order. To load a page at a time, set `limit` on the first request. Pass a non-null `replay_ended.params.cursor` as `before` on the next request. A null cursor means you have reached the beginning.
+   Each finished reply comes as one `reply` message with its complete `text` and `thinking`. With `stream:true`, a reply in progress comes as `reply_started`, `text_delta` and `thinking_delta`, as in live streaming. `replay_started` and `replay_ended` have the same `params`:
+
+   - `from` and `to` are the first and last ID that the page covers. The page replaces the entries that you have for those IDs.
+   - `last` is the agent's last ID. When `to` equals `last`, the active run follows the entries. Replace everything after the page too.
+
+   To load a page at a time, set `limit` on the first request. For the page before it, send `replay` with `to` set to one less than `from`. When `from` is 0, you have reached the beginning. For a page that starts at a given ID, set `from` and `limit`. The core extends each page to whole turns and can end a large page early.
 
 ## Send a prompt and stream the reply
 
@@ -129,10 +134,10 @@ An entry must pass every filter. Without `agent`, the search covers every agent 
 The result holds the latest hits first:
 
 ```json
-{"id":9,"result":{"hits":[{"agent":"abc","kind":"reply","time":1700000000000,"call_id":"","snippet":{"before":"The ","match":"timeout","after":" is too short"},"replay_before":42}],"cursor":"0:41.0.0"}}
+{"id":9,"result":{"hits":[{"agent":"abc","kind":"reply","time":1700000000000,"call_id":"","snippet":{"before":"The ","match":"timeout","after":" is too short"},"id":41}],"cursor":"0:41.0.0"}}
 ```
 
-When `cursor` is set, more hits remain. Send the same filters with `before` set to that cursor to get the next page. Do not parse the cursor. To show the history around a hit, pass its `agent` and `replay_before` to `replay` as `agent` and `before`.
+When `cursor` is set, more hits remain. Send the same filters with `before` set to that cursor to get the next page. Do not parse the cursor. To show the history around a hit, send `replay` with its `agent` and a range that includes its `id`.
 
 ## Custom MIME types
 

@@ -24,9 +24,9 @@ test("incoming agent messages fold independently in live and replayed transcript
   ];
   for (const replay of [false, true]) {
     const transcript = new Transcript(host);
-    if (replay) transcript.handle({ method: "replay_started", params: { prepend: false } });
+    if (replay) transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
     for (const message of messages) transcript.handle(message);
-    if (replay) transcript.handle({ method: "replay_ended", params: { cursor: null } });
+    if (replay) transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
     const [human, first, second, named, external] = transcript.items;
     assert.ok(human.kind === "user" && human.from === "" && human.text === "human prompt");
     assert.ok(first.kind === "user" && first.from === "s/1" && first.time === 2);
@@ -281,12 +281,12 @@ test("Transcript handles live and replayed display items and breaks coalesced to
   assert.equal(transcript.items[2].kind, "tool");
 
   transcript.clear();
-  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
   transcript.handle({
     method: "display",
     params: { parts: [{ title: { text: "Replayed", runs: [] }, bundle: { "text/plain": "Body" } }], time: 5000 },
   });
-  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
   assert.equal(transcript.items.length, 1);
   assert.ok(transcript.items[0] instanceof Display);
   assert.equal(transcript.items[0].time, 5000);
@@ -383,10 +383,10 @@ test("Transcript counts display, post, and non-empty reply as new output", () =>
 test("Transcript refresh replay keeps items visible, preserves unchanged objects, and avoids resetting scroll", () => {
   const transcript = new Transcript({ running: () => false });
   const empty = { text: "", spans: [] };
-  const replay = (messages: Parameters<Transcript["handle"]>[0][], cursor: number | null = null) => {
-    transcript.handle({ method: "replay_started", params: { prepend: false } });
+  const replay = (messages: Parameters<Transcript["handle"]>[0][], from = 0) => {
+    transcript.handle({ method: "replay_started", params: { from, to: 60, last: 60 } });
     for (const msg of messages) transcript.handle(msg);
-    transcript.handle({ method: "replay_ended", params: { cursor } });
+    transcript.handle({ method: "replay_ended", params: { from, to: 60, last: 60 } });
   };
 
   const base: Parameters<Transcript["handle"]>[0][] = [
@@ -402,11 +402,11 @@ test("Transcript refresh replay keeps items visible, preserves unchanged objects
   const toolBefore = transcript.tools.get("c1")!;
   toolBefore.open = true;
 
-  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
   assert.equal(transcript.items.length, before.length);
   assert.equal(transcript.replaying, false);
   for (const msg of base) transcript.handle(msg);
-  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
 
   assert.equal(transcript.resets, resetsBefore);
   assert.equal(transcript.outputs, outputsBefore);
@@ -422,25 +422,25 @@ test("Transcript refresh replay preserves loaded older pages and appends new out
     { method: "user_message", params: { text: "recent q", time: 2000, images: [] } },
     { method: "reply", params: { text: "recent a", thinking: "", time: 2001 } },
   ];
-  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "replay_started", params: { from: 10, to: 60, last: 60 } });
   for (const msg of recent) transcript.handle(msg);
-  transcript.handle({ method: "replay_ended", params: { cursor: 10 } });
+  transcript.handle({ method: "replay_ended", params: { from: 10, to: 60, last: 60 } });
 
-  transcript.handle({ method: "replay_started", params: { prepend: true } });
+  transcript.handle({ method: "replay_started", params: { from: 0, to: 9, last: 60 } });
   transcript.handle({ method: "user_message", params: { text: "older q", time: 1000, images: [] } });
   transcript.handle({ method: "reply", params: { text: "older a", thinking: "", time: 1001 } });
-  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  transcript.handle({ method: "replay_ended", params: { from: 0, to: 9, last: 60 } });
   assert.equal(transcript.buildOlder(), true);
 
   const before = [...transcript.items];
   const resetsBefore = transcript.resets;
   const outputsBefore = transcript.outputs;
 
-  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "replay_started", params: { from: 10, to: 60, last: 60 } });
   for (const msg of recent) transcript.handle(msg);
   transcript.handle({ method: "user_message", params: { text: "newest q", time: 3000, images: [] } });
   transcript.handle({ method: "reply", params: { text: "newest a", thinking: "", time: 3001 } });
-  transcript.handle({ method: "replay_ended", params: { cursor: 10 } });
+  transcript.handle({ method: "replay_ended", params: { from: 10, to: 60, last: 60 } });
 
   assert.equal(transcript.resets, resetsBefore);
   assert.ok(transcript.outputs > outputsBefore);
@@ -455,23 +455,23 @@ test("Transcript refresh replay carries open state on updated tool calls and swa
   const transcript = new Transcript({ running: () => false });
   const empty = { text: "", spans: [] };
 
-  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
   transcript.handle({ method: "user_message", params: { text: "run", time: 1000, images: [] } });
   transcript.handle({ method: "tool_call", params: { call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_started", params: { call_id: "c1", started_ms: 1001, actions: [] } });
-  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
 
   const userBefore = transcript.items[0];
   transcript.tools.get("c1")!.open = true;
   const resetsBefore = transcript.resets;
 
-  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
   transcript.handle({ method: "user_message", params: { text: "run", time: 1000, images: [] } });
   transcript.handle({ method: "tool_call", params: { call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_started", params: { call_id: "c1", started_ms: 1001, actions: [] } });
   transcript.handle({ method: "tool_result", params: { call_id: "c1", is_error: false, summary: empty, body: [], time: 1005, elapsed_ms: 4 } });
   transcript.handle({ method: "reply", params: { text: "done", thinking: "", time: 1006 } });
-  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
 
   assert.equal(transcript.resets, resetsBefore);
   assert.equal(transcript.items[0], userBefore);
@@ -481,11 +481,11 @@ test("Transcript refresh replay carries open state on updated tool calls and swa
   assert.equal(updatedTool.open, true);
   assert.equal(transcript.items[1], updatedTool);
 
-  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
   assert.equal(transcript.items.length, 3);
   transcript.handle({ method: "compaction", params: { tokens_before: 100000, tokens_after: 20000, elapsed_ms: 1000 } });
   transcript.handle({ method: "user_message", params: { text: "after", time: 2000, images: [] } });
-  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
 
   assert.equal(transcript.resets, resetsBefore);
   assert.equal(transcript.items.length, 2);
@@ -503,9 +503,9 @@ test("refresh replay retains expansion for agent messages in rebuilt items", () 
     { method: "post", params: post },
   ];
   const replay = (transcript: Transcript, entries: readonly TranscriptMessage[]) => {
-    transcript.handle({ method: "replay_started", params: { prepend: false } });
+    transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
     for (const entry of entries) transcript.handle(entry);
-    transcript.handle({ method: "replay_ended", params: { cursor: null } });
+    transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
   };
 
   for (const replaceAll of [false, true]) {
@@ -544,9 +544,9 @@ test("refresh replay treats repeated agent text at a new time as a new message",
   assert.ok(previous.kind === "user");
   previous.open = true;
 
-  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
   transcript.handle({ method: "post", params: { ...post, time: 1001 } });
-  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
   const replacement = transcript.items[0];
   assert.ok(replacement.kind === "user");
   assert.equal(replacement.time, 1001);
@@ -572,12 +572,12 @@ test("Transcript refresh replay matches live-streamed items against replayed jou
   const resetsBefore = transcript.resets;
   const refreshesBefore = transcript.refreshes;
 
-  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
   transcript.handle({ method: "user_message", params: { text: "run", time: 1003, images: [] } });
   transcript.handle({ method: "tool_call", params: { call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_result", params: { call_id: "c1", is_error: false, summary: empty, body, time: 1050, elapsed_ms: 49 } });
   transcript.handle({ method: "reply", params: { text: "done", thinking: "", time: 1090 } });
-  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
 
   assert.equal(transcript.resets, resetsBefore);
   assert.equal(transcript.refreshes, refreshesBefore);

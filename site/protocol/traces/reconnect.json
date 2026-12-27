@@ -149,7 +149,9 @@
    "method": "replay_started",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "prepend": false
+    "from": 0,
+    "to": 4,
+    "last": 4
    }
   }
  },
@@ -175,7 +177,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "id": 2,
-    "time": 1767268800005,
+    "time": 1767268800006,
     "thinking": "",
     "text": ""
    }
@@ -232,7 +234,7 @@
       }
      }
     ],
-    "time": 1767268800012,
+    "time": 1767268800013,
     "elapsed_ms": 3
    }
   }
@@ -244,7 +246,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "id": 4,
-    "time": 1767268800016,
+    "time": 1767268800017,
     "thinking": "",
     "text": "done"
    }
@@ -256,7 +258,9 @@
    "method": "replay_ended",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "cursor": null
+    "from": 0,
+    "to": 4,
+    "last": 4
    }
   }
  }

@@ -799,7 +799,7 @@ test "the core's end writes each message as one line with its agent and frees it
 
     try testing.expectEqualStrings(
         "{\"method\":\"text_delta\",\"agent\":\"s/1\",\"params\":\"a\\nb\"}\n" ++
-            "{\"method\":\"replay_ended\",\"params\":{\"cursor\":null}}\n",
+            "{\"method\":\"replay_ended\",\"params\":{\"from\":null,\"to\":null,\"last\":null}}\n",
         fixture.out.written(),
     );
 }
@@ -952,7 +952,8 @@ test "the client's end stops when the client refuses a message" {
     defer end.deinit();
 
     var in: Io.Reader = .fixed(
-        "{\"method\":\"text_delta\",\"params\":\"hi\"}\n{\"method\":\"replay_ended\",\"params\":{\"cursor\":null}}\n",
+        "{\"method\":\"text_delta\",\"params\":\"hi\"}\n" ++
+            "{\"method\":\"replay_ended\",\"params\":{\"from\":null,\"to\":null,\"last\":null}}\n",
     );
     try end.pump(&in, .{ .ctx = undefined, .sendFn = refuseMessage });
 
