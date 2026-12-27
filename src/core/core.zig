@@ -29048,7 +29048,7 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
                 _: ?*const Latch,
                 _: *Diagnostics,
             ) anyerror!?Converter.Output {
-                if (std.mem.eql(u8, input.mime, tools.content.mime_html)) {
+                if (std.mem.eql(u8, input.request.source.mime, tools.content.mime_html)) {
                     return .{
                         .mime = input.to,
                         .data = try arena.dupe(u8, "\x89PNG\r\n\x1a\nfake"),
@@ -29068,7 +29068,7 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.converter(.{
             .name = "html-to-png",
-            .from = &.{tools.content.mime_html},
+            .from = .{ .mime = &.{tools.content.mime_html} },
             .to = "image/png",
             .execute = Renderer.convert,
         });
@@ -32829,7 +32829,7 @@ test "surface converter converts image/svg+xml asynchronously, updates journal, 
             _: *Diagnostics,
         ) anyerror!?Converter.Output {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
-            if (std.mem.eql(u8, input.mime, tools.content.mime_svg)) {
+            if (std.mem.eql(u8, input.request.source.mime, tools.content.mime_svg)) {
                 _ = self.calls.fetchAdd(1, .monotonic);
                 self.entered.set(self.io);
                 self.gate.waitUncancelable(self.io);
@@ -32838,8 +32838,8 @@ test "surface converter converts image/svg+xml asynchronously, updates journal, 
                     .data = try arena.dupe(u8, fake_png),
                 };
             }
-            if (std.mem.eql(u8, input.mime, "image/webp")) {
-                if (!std.mem.eql(u8, input.data, webp_raw)) return error.UnexpectedPayload;
+            if (std.mem.eql(u8, input.request.source.mime, "image/webp")) {
+                if (!std.mem.eql(u8, input.request.data, webp_raw)) return error.UnexpectedPayload;
                 _ = self.webp_calls.fetchAdd(1, .monotonic);
                 return .{
                     .mime = input.to,
@@ -32867,7 +32867,7 @@ test "surface converter converts image/svg+xml asynchronously, updates journal, 
         try builder.converter(.{
             .name = "svg-and-webp-to-png",
             .ctx = &state,
-            .from = &.{ tools.content.mime_svg, "image/webp" },
+            .from = .{ .mime = &.{ tools.content.mime_svg, "image/webp" } },
             .to = "image/png",
             .execute = ConvertState.convert,
         });
@@ -33084,7 +33084,7 @@ test "surface converter cancels and drains cleanly on surface removal and core s
         try builder.converter(.{
             .name = "slow-svg",
             .ctx = &blocker,
-            .from = &.{tools.content.mime_svg},
+            .from = .{ .mime = &.{tools.content.mime_svg} },
             .to = "image/png",
             .execute = ConvertBlocker.convert,
         });
@@ -33116,7 +33116,7 @@ test "surface converter cancels and drains cleanly on surface removal and core s
         try builder.converter(.{
             .name = "abort-svg",
             .ctx = &blocker,
-            .from = &.{tools.content.mime_svg},
+            .from = .{ .mime = &.{tools.content.mime_svg} },
             .to = "image/png",
             .execute = ConvertBlocker.convert,
         });
@@ -33153,7 +33153,7 @@ test "surface converter converts nested image/svg+xml child part asynchronously 
             _: ?*const Latch,
             _: *Diagnostics,
         ) anyerror!?Converter.Output {
-            if (!std.mem.eql(u8, input.mime, tools.content.mime_svg)) return null;
+            if (!std.mem.eql(u8, input.request.source.mime, tools.content.mime_svg)) return null;
             return .{ .mime = input.to, .data = try arena.dupe(u8, fake_png) };
         }
     };
@@ -33173,7 +33173,7 @@ test "surface converter converts nested image/svg+xml child part asynchronously 
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.converter(.{
             .name = "nested-svg-to-png",
-            .from = &.{tools.content.mime_svg},
+            .from = .{ .mime = &.{tools.content.mime_svg} },
             .to = "image/png",
             .execute = NestedConverter.convert,
         });

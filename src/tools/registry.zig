@@ -109,7 +109,7 @@ pub const Ui = struct {
 pub const Converter = struct {
     name: []const u8,
     ctx: ?*anyopaque = null,
-    from: []const []const u8,
+    from: From,
     to: []const u8,
     execute: *const fn (
         ctx: ?*anyopaque,
@@ -120,10 +120,34 @@ pub const Converter = struct {
         diagnostics: *Diagnostics,
     ) anyerror!?Output,
 
-    pub const Input = struct {
+    /// The sources that a converter accepts. Any one of them matches.
+    pub const From = struct {
+        /// MIME types or patterns.
+        mime: []const []const u8 = &.{},
+        /// Lowercase languages of fenced code blocks.
+        lang: []const []const u8 = &.{},
+    };
+
+    pub const Source = union(enum) {
         mime: []const u8,
-        path: ?[]const u8 = null,
+        /// Language of a fenced code block, matched without regard to case.
+        lang: []const u8,
+    };
+
+    pub const Request = struct {
+        source: Source,
         data: []const u8,
+        path: ?[]const u8 = null,
+        /// JSON options from the UI that requested the conversion.
+        options: ?[]const u8 = null,
+        /// Name of the UI that requested the conversion.
+        ui: ?[]const u8 = null,
+    };
+
+    pub const Input = struct {
+        /// The request, with a `lang` source in lowercase.
+        request: Request,
+        /// MIME type that the converter declares in `to`.
         to: []const u8,
     };
 
@@ -133,19 +157,27 @@ pub const Converter = struct {
         path: ?[]const u8 = null,
     };
 
-    /// Returns whether this converter accepts `source_mime` and produces a MIME
-    /// type accepted by `accept` (or any MIME type when `accept` is empty).
-    pub fn matches(self: *const Converter, source_mime: []const u8, accept: []const []const u8) bool {
-        if (std.mem.eql(u8, self.to, source_mime)) return false;
-        const from_ok = for (self.from) |pattern| {
-            if (tools.content.mimeMatches(pattern, source_mime)) break true;
-        } else false;
-        if (!from_ok) return false;
-        if (accept.len == 0) return true;
-        for (accept) |pattern| {
-            if (tools.content.mimeMatches(pattern, self.to)) return true;
+    /// Returns `source`, with a `lang` in lowercase, when this converter accepts
+    /// it and produces a MIME type accepted by `accept` (or any MIME type when
+    /// `accept` is empty).
+    pub fn match(self: *const Converter, source: Source, accept: []const []const u8) ?Source {
+        if (accept.len > 0) {
+            for (accept) |pattern| {
+                if (tools.content.mimeMatches(pattern, self.to)) break;
+            } else return null;
         }
-        return false;
+        switch (source) {
+            .mime => |mime| {
+                if (std.mem.eql(u8, self.to, mime)) return null;
+                for (self.from.mime) |pattern| {
+                    if (tools.content.mimeMatches(pattern, mime)) return source;
+                }
+            },
+            .lang => |lang| for (self.from.lang) |entry| {
+                if (std.ascii.eqlIgnoreCase(entry, lang)) return .{ .lang = entry };
+            },
+        }
+        return null;
     }
 };
 
@@ -889,9 +921,9 @@ pub const Registry = struct {
         return self.has("run_end");
     }
 
-    pub fn hasConverter(self: *const Registry, source_mime: []const u8, accept: []const []const u8) bool {
+    pub fn hasConverter(self: *const Registry, source: Converter.Source, accept: []const []const u8) bool {
         for (self.converters) |*entry| {
-            if (entry.matches(source_mime, accept)) return true;
+            if (entry.match(source, accept) != null) return true;
         }
         return false;
     }
@@ -901,22 +933,16 @@ pub const Registry = struct {
         self: *const Registry,
         arena: Allocator,
         about: tools.Context.Metadata,
-        source_mime: []const u8,
-        path: ?[]const u8,
-        data: []const u8,
+        request: Converter.Request,
         accept: []const []const u8,
         abort: ?*const Latch,
         notify: ?tools.Notify,
     ) ?Converter.Output {
         for (self.converters) |*entry| {
-            if (!entry.matches(source_mime, accept)) continue;
+            const source = entry.match(request.source, accept) orelse continue;
             var diagnostics: Diagnostics = .{};
-            const input: Converter.Input = .{
-                .mime = source_mime,
-                .path = path,
-                .data = data,
-                .to = entry.to,
-            };
+            var input: Converter.Input = .{ .request = request, .to = entry.to };
+            input.request.source = source;
             const output = entry.execute(entry.ctx, arena, about, input, abort, &diagnostics) catch |err| {
                 const aborted = if (abort) |latch| latch.isSet() else false;
                 if (err == error.Interrupted and aborted) break;

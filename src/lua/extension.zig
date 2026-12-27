@@ -7188,6 +7188,113 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
+/// Reads the `from` value on the top of the stack.
+fn converterFrom(state: State, arena: Allocator) registry.Converter.From {
+    const index = c.lua_gettop(state);
+    switch (c.lua_type(state, index)) {
+        c.LUA_TSTRING => return .{ .mime = converterSources("from", .mime, state, arena, index) },
+        c.LUA_TTABLE => {},
+        else => lua.raise(state, "jig.converter: from must be a string or a table", .{}),
+    }
+
+    var named = false;
+    var listed = false;
+    c.lua_pushnil(state);
+    while (c.lua_next(state, index) != 0) {
+        c.lua_settop(state, index + 1);
+        if (c.lua_type(state, index + 1) != c.LUA_TSTRING) {
+            listed = true;
+            continue;
+        }
+        const key = lua.string(state, index + 1).?;
+        if (!std.mem.eql(u8, key, "mime") and !std.mem.eql(u8, key, "lang")) {
+            lua.raise(state, "jig.converter: from has unknown field {s}", .{key});
+        }
+        named = true;
+    }
+    if (named and listed) {
+        lua.raise(state, "jig.converter: from must be a list or a table with mime or lang, not both", .{});
+    }
+    if (!named) return .{ .mime = converterSources("from", .mime, state, arena, index) };
+
+    var from: registry.Converter.From = .{};
+    if (c.lua_getfield(state, index, "mime") != c.LUA_TNIL) {
+        from.mime = converterSources("from.mime", .mime, state, arena, index + 1);
+    }
+    c.lua_settop(state, index);
+    if (c.lua_getfield(state, index, "lang") != c.LUA_TNIL) {
+        from.lang = converterSources("from.lang", .lang, state, arena, index + 1);
+    }
+    c.lua_settop(state, index);
+    return from;
+}
+
+const ConverterSource = std.meta.Tag(registry.Converter.Source);
+
+/// Reads a string or a list of strings at `index`.
+fn converterSources(
+    comptime label: []const u8,
+    comptime kind: ConverterSource,
+    state: State,
+    arena: Allocator,
+    index: c_int,
+) []const []const u8 {
+    switch (c.lua_type(state, index)) {
+        c.LUA_TSTRING => {
+            const sources = arena.alloc([]const u8, 1) catch outOfMemory(state);
+            sources[0] = converterSource(label, kind, state, arena, index);
+            return sources;
+        },
+        c.LUA_TTABLE => {},
+        else => lua.raise(state, "jig.converter: " ++ label ++ " must be a string or a list of strings", .{}),
+    }
+
+    var entries: usize = 0;
+    c.lua_pushnil(state);
+    while (c.lua_next(state, index) != 0) {
+        entries += 1;
+        c.lua_settop(state, index + 1);
+    }
+    if (entries == 0) lua.raise(state, "jig.converter: " ++ label ++ " must not be empty", .{});
+    if (entries != c.lua_rawlen(state, index)) {
+        lua.raise(state, "jig.converter: " ++ label ++ " must be a list of strings without gaps", .{});
+    }
+
+    const sources = arena.alloc([]const u8, entries) catch outOfMemory(state);
+    for (sources, 1..) |*source, position| {
+        if (c.lua_rawgeti(state, index, @intCast(position)) != c.LUA_TSTRING) {
+            lua.raise(state, "jig.converter: " ++ label ++ " entries must be strings", .{});
+        }
+        source.* = converterSource(label, kind, state, arena, index + 1);
+        c.lua_settop(state, index);
+    }
+    return sources;
+}
+
+fn converterSource(
+    comptime label: []const u8,
+    comptime kind: ConverterSource,
+    state: State,
+    arena: Allocator,
+    index: c_int,
+) []const u8 {
+    const raw = lua.string(state, index).?;
+    switch (kind) {
+        .mime => {
+            if (!tools.display.isValidMimePattern(raw)) {
+                lua.raise(state, "jig.converter: " ++ label ++ ": invalid MIME type or pattern '{s}'", .{raw});
+            }
+            return arena.dupe(u8, raw) catch outOfMemory(state);
+        },
+        .lang => {
+            if (raw.len == 0 or std.mem.findAny(u8, raw, "/" ++ std.ascii.whitespace) != null) {
+                lua.raise(state, "jig.converter: " ++ label ++ ": invalid language '{s}'", .{raw});
+            }
+            return std.ascii.allocLowerString(arena, raw) catch outOfMemory(state);
+        },
+    }
+}
+
 fn registerConverter(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -7195,28 +7302,8 @@ fn registerConverter(state_or_null: ?State) callconv(.c) c_int {
     const arena = host.kept.allocator();
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
 
-    const from_kind = c.lua_getfield(state, 1, "from");
-    var from_list: std.ArrayList([]const u8) = .empty;
-    if (from_kind == c.LUA_TSTRING) {
-        const raw = lua.string(state, -1).?;
-        if (raw.len == 0) lua.raise(state, "jig.converter: from must not be empty", .{});
-        from_list.append(arena, arena.dupe(u8, raw) catch outOfMemory(state)) catch outOfMemory(state);
-    } else if (from_kind == c.LUA_TTABLE) {
-        const list_idx = c.lua_gettop(state);
-        const count = c.lua_rawlen(state, list_idx);
-        if (count == 0) lua.raise(state, "jig.converter: from must not be empty", .{});
-        for (1..count + 1) |i| {
-            if (c.lua_rawgeti(state, list_idx, @intCast(i)) != c.LUA_TSTRING) {
-                lua.raise(state, "jig.converter: from entries must be strings", .{});
-            }
-            const raw = lua.string(state, -1).?;
-            if (raw.len == 0) lua.raise(state, "jig.converter: from entries must not be empty", .{});
-            from_list.append(arena, arena.dupe(u8, raw) catch outOfMemory(state)) catch outOfMemory(state);
-            c.lua_settop(state, list_idx);
-        }
-    } else {
-        lua.raise(state, "jig.converter: from must be a string or list of strings", .{});
-    }
+    _ = c.lua_getfield(state, 1, "from");
+    const from = converterFrom(state, arena);
     c.lua_settop(state, 1);
 
     if (c.lua_getfield(state, 1, "to") != c.LUA_TSTRING) {
@@ -7238,7 +7325,7 @@ fn registerConverter(state_or_null: ?State) callconv(.c) c_int {
     builder.converter(.{
         .name = name,
         .ctx = kept,
-        .from = from_list.items,
+        .from = from,
         .to = to_mime,
         .execute = convertWithLua,
     }) catch outOfMemory(state);
@@ -8189,11 +8276,24 @@ const HookRun = struct {
     fn converterStart(self: *HookRun, state: State) u16 {
         const input = self.converter_input.?;
         self.function(state);
-        c.lua_createtable(state, 0, 4);
-        setString(state, "mime", input.mime);
-        if (input.path) |p| setString(state, "path", p);
-        setString(state, "data", input.data);
+        c.lua_createtable(state, 0, 6);
+        const request = input.request;
+        switch (request.source) {
+            .mime => |mime| setString(state, "mime", mime),
+            .lang => |lang| setString(state, "lang", lang),
+        }
+        if (request.path) |p| setString(state, "path", p);
+        setString(state, "data", request.data);
         setString(state, "to", input.to);
+        if (request.options) |options| {
+            const value = std.json.parseFromSliceLeaky(std.json.Value, self.arena, options, .{}) catch |err| {
+                if (err == error.OutOfMemory) outOfMemory(state);
+                lua.raise(state, "converter: options are not valid JSON", .{});
+            };
+            lua.pushJson(state, value);
+            c.lua_setfield(state, -2, "options");
+        }
+        if (request.ui) |ui| setString(state, "ui", ui);
         return 2;
     }
 
@@ -14956,19 +15056,17 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
         try t.loadClean(script.items);
         const made = t.builder.registry();
         const accept_png = [_][]const u8{"image/png"};
-        try testing.expect(made.hasConverter("text/html", &accept_png));
-        try testing.expect(made.hasConverter("image/svg+xml", &accept_png));
-        try testing.expect(!made.hasConverter("image/png", &accept_png));
-        try testing.expect(!made.hasConverter("text/plain", &accept_png));
+        try testing.expect(made.hasConverter(.{ .mime = "text/html" }, &accept_png));
+        try testing.expect(made.hasConverter(.{ .mime = "image/svg+xml" }, &accept_png));
+        try testing.expect(!made.hasConverter(.{ .mime = "image/png" }, &accept_png));
+        try testing.expect(!made.hasConverter(.{ .mime = "text/plain" }, &accept_png));
 
         var abort: Latch = .{};
         const arena = t.dir.arena();
         const html_res = made.convert(
             arena,
             .{},
-            "text/html",
-            null,
-            "<h1>Hi</h1>",
+            .{ .source = .{ .mime = "text/html" }, .data = "<h1>Hi</h1>" },
             &accept_png,
             &abort,
             notices.sink(),
@@ -14979,9 +15077,7 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
         const fallback_res = made.convert(
             arena,
             .{},
-            "text/html",
-            null,
-            "skip",
+            .{ .source = .{ .mime = "text/html" }, .data = "skip" },
             &accept_png,
             &abort,
             notices.sink(),
@@ -14992,9 +15088,7 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
         const svg_res = made.convert(
             arena,
             .{},
-            "image/svg+xml",
-            null,
-            "<svg/>",
+            .{ .source = .{ .mime = "image/svg+xml" }, .data = "<svg/>" },
             &accept_png,
             &abort,
             notices.sink(),
@@ -15004,17 +15098,172 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
 
         try testing.expectEqual(
             null,
-            made.convert(arena, .{}, "text/plain", null, "hi", &accept_png, &abort, notices.sink()),
+            made.convert(
+                arena,
+                .{},
+                .{ .source = .{ .mime = "text/plain" }, .data = "hi" },
+                &accept_png,
+                &abort,
+                notices.sink(),
+            ),
         );
         try t.loadClean("assert(called == 4)");
 
         try t.loadClean(
             \\local ok1, e1 = pcall(jig.converter, { from = "text/html", to = "image/*", execute = function() end })
             \\assert(not ok1 and e1:find("valid concrete MIME type", 1, true))
-            \\local ok2, e2 = pcall(jig.converter, { from = {}, to = "image/png", execute = function() end })
-            \\assert(not ok2 and e2:find("from must not be empty", 1, true))
             \\local ok3, e3 = pcall(jig.converter, { from = "text/html", to = "image/png", execute = 1 })
             \\assert(not ok3 and e3:find("execute must be a function", 1, true))
+        );
+    }
+}
+
+test "jig.converter matches the language of a fenced code block without regard to case" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var notices: Notices = .{};
+        defer notices.deinit();
+        try t.loadClean(
+            \\inputs = {}
+            \\jig.converter {
+            \\  from = { lang = "Dot" },
+            \\  to = "image/svg+xml",
+            \\  execute = function(_, input)
+            \\    inputs[#inputs + 1] = input
+            \\    return nil
+            \\  end,
+            \\}
+            \\jig.converter {
+            \\  from = { lang = { "dot", "graphviz" }, mime = "text/vnd.graphviz" },
+            \\  to = "image/svg+xml",
+            \\  execute = function(_, input)
+            \\    inputs[#inputs + 1] = input
+            \\    return "<svg/>"
+            \\  end,
+            \\}
+        );
+        const made = t.builder.registry();
+        const accept_svg = [_][]const u8{"image/svg+xml"};
+        try testing.expect(made.hasConverter(.{ .lang = "GraphViz" }, &accept_svg));
+        try testing.expect(made.hasConverter(.{ .mime = "text/vnd.graphviz" }, &accept_svg));
+        try testing.expect(!made.hasConverter(.{ .lang = "dot" }, &.{"image/png"}));
+        try testing.expect(!made.hasConverter(.{ .lang = "d2" }, &.{}));
+        try testing.expect(!made.hasConverter(.{ .mime = "dot" }, &.{}));
+        try testing.expect(!made.hasConverter(.{ .lang = "text/vnd.graphviz" }, &.{}));
+
+        var abort: Latch = .{};
+        const arena = t.dir.arena();
+        const from_block = made.convert(arena, .{}, .{
+            .source = .{ .lang = "DOT" },
+            .data = "digraph {}",
+            .options = "{\"colors\":[\"#fff\"],\"scale\":2}",
+            .ui = "web",
+        }, &accept_svg, &abort, notices.sink()).?;
+        try testing.expectEqualStrings("image/svg+xml", from_block.mime);
+        try testing.expectEqualStrings("<svg/>", from_block.data);
+        _ = made.convert(arena, .{}, .{
+            .source = .{ .mime = "text/vnd.graphviz" },
+            .data = "graph {}",
+        }, &accept_svg, &abort, notices.sink()).?;
+        try t.loadClean(
+            \\assert(#inputs == 3, #inputs)
+            \\for i = 1, 2 do
+            \\  local input = inputs[i]
+            \\  assert(input.lang == "dot" and input.mime == nil, input.lang)
+            \\  assert(input.data == "digraph {}" and input.to == "image/svg+xml")
+            \\  assert(input.ui == "web")
+            \\  assert(input.options.scale == 2 and input.options.colors[1] == "#fff")
+            \\end
+            \\local input = inputs[3]
+            \\assert(input.mime == "text/vnd.graphviz" and input.lang == nil)
+            \\assert(input.options == nil and input.ui == nil)
+        );
+    }
+}
+
+test "a converter fails with a notice when the options are invalid JSON" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.converter {
+            \\  from = { lang = "dot" },
+            \\  to = "image/svg+xml",
+            \\  execute = function() return "<svg/>" end,
+            \\}
+        );
+        const made = t.builder.registry();
+        for ([_][]const u8{ "", "{", "{\"a\":1,\"a\":2}" }) |options| {
+            var notices: Notices = .{};
+            defer notices.deinit();
+            var abort: Latch = .{};
+            try testing.expectEqual(null, made.convert(t.dir.arena(), .{}, .{
+                .source = .{ .lang = "dot" },
+                .data = "digraph {}",
+                .options = options,
+            }, &.{}, &abort, notices.sink()));
+            try testing.expectEqual(1, notices.lines.items.len);
+            const notice = notices.lines.items[0].text;
+            try testing.expect(std.mem.find(u8, notice, "converter: options are not valid JSON") != null);
+        }
+    }
+}
+
+test "jig.converter validates from" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\local function register(from)
+            \\  return pcall(jig.converter, { from = from, to = "image/png", execute = function() end })
+            \\end
+            \\for _, from in ipairs {
+            \\  "image/svg+xml", "image/*", "*/*", { "text/html", "image/*" },
+            \\  { mime = "text/html" }, { mime = { "text/html", "image/*" } },
+            \\  { lang = "d2" }, { lang = { "dot", "graphviz" } }, { lang = "c++", mime = "text/x-c++" },
+            \\} do
+            \\  local ok, err = register(from)
+            \\  assert(ok, err)
+            \\end
+            \\for _, case in ipairs {
+            \\  { nil, "from must be a string or a table" },
+            \\  { 1, "from must be a string or a table" },
+            \\  { {}, "from must not be empty" },
+            \\  { "", "from: invalid MIME type or pattern ''" },
+            \\  { "html", "from: invalid MIME type or pattern 'html'" },
+            \\  { "*/png", "from: invalid MIME type or pattern '*/png'" },
+            \\  { { "text/html", "html" }, "from: invalid MIME type or pattern 'html'" },
+            \\  { { "text/html", 1 }, "from entries must be strings" },
+            \\  { { "text/html", nil, "image/png" }, "from must be a list of strings without gaps" },
+            \\  { { "text/html", lang = "dot" }, "from must be a list or a table with mime or lang, not both" },
+            \\  { { language = "dot" }, "from has unknown field language" },
+            \\  { { mime = "html" }, "from.mime: invalid MIME type or pattern 'html'" },
+            \\  { { mime = {} }, "from.mime must not be empty" },
+            \\  { { lang = {} }, "from.lang must not be empty" },
+            \\  { { lang = 1 }, "from.lang must be a string or a list of strings" },
+            \\  { { lang = { "dot", 1 } }, "from.lang entries must be strings" },
+            \\  { { lang = { name = "dot" } }, "from.lang must be a list of strings without gaps" },
+            \\  { { lang = "" }, "from.lang: invalid language ''" },
+            \\  { { lang = "a/b" }, "from.lang: invalid language 'a/b'" },
+            \\  { { lang = "a b" }, "from.lang: invalid language 'a b'" },
+            \\  { { lang = "a\nb" }, "from.lang: invalid language" },
+            \\} do
+            \\  local ok, err = register(case[1])
+            \\  assert(not ok and err:find(case[2], 1, true), tostring(err) .. " / " .. case[2])
+            \\end
         );
     }
 }

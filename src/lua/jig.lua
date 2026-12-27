@@ -301,22 +301,29 @@ jig.tool.namespaces = {}
 ---@field views jig.SurfaceView[] Active UI views displaying the surface.
 
 ---@class jig.ConverterInput Input passed to a registered converter's `execute` callback.
----@field mime string Source MIME type (for example `"text/html"` or `"image/svg+xml"`).
----@field data string Raw source bytes.
----@field path? string Path to the source artifact on disk, or `nil` for surface conversions and memory-only (`--no-session`) sessions.
+---@field mime? string Source MIME type (for example `"text/html"` or `"image/svg+xml"`), or `nil` for a fenced code block.
+---@field lang? string Lowercase language of a fenced code block (for example `"dot"`), or `nil` for a MIME source.
+---@field data string Raw source bytes. For a fenced code block, its text.
+---@field path? string Path to the source artifact on disk, or `nil` for code blocks, surface conversions, and memory-only (`--no-session`) sessions.
 ---@field to string Target MIME type the converter declared in `to`.
+---@field options? any Options from the UI that requested the conversion, decoded from JSON. Each UI defines its own options. `nil` for `display` items and surfaces.
+---@field ui? string Name of the UI that requested the conversion (for example `"tui"`). `nil` for `display` items and surfaces.
 
 ---@class jig.ConverterResult Converted representation returned by a converter.
 ---@field mime? string Output MIME type (defaults to the converter's `to`).
 ---@field data? string Raw bytes of the converted output (up to 5 MiB). Provide `data` or `path`.
 ---@field path? string Path to a file holding the converted output (up to 5 MiB), resolved relative to the calling agent's working directory. Provide `data` or `path`.
 
----@class jig.Converter MIME-to-MIME converter registered with `jig.converter`.
----@field from string|string[] Source MIME type or pattern(s) this converter accepts (for example `"text/html"`, `"image/*"`, or `{ "text/html", "image/svg+xml" }`).
+---@class jig.ConverterFrom Sources that a converter accepts. Requires `mime`, `lang`, or both. With both, either one can match.
+---@field mime? string|string[] MIME type or pattern(s).
+---@field lang? string|string[] Fenced code block language(s), matched without regard to case. A language cannot contain `/` or whitespace.
+
+---@class jig.Converter Converter registered with `jig.converter`.
+---@field from string|string[]|jig.ConverterFrom Source MIME type or pattern(s) this converter accepts (for example `"text/html"`, `"image/*"`, or `{ "text/html", "image/svg+xml" }`), or a table with `mime` and `lang` (for example `{ lang = "dot" }`).
 ---@field to string Concrete target MIME type this converter produces (for example `"image/png"` or `"text/markdown"`).
 ---@field execute fun(ctx: jig.Context, input: jig.ConverterInput): (string|jig.ConverterResult)? Runs to convert `input` into `to`. Return raw bytes, `{ data = ... }`, `{ path = ... }`, or `nil` to pass to the next matching converter.
 
----Registers a MIME type converter. Only available during init.
+---Registers a converter for MIME types or fenced code blocks. Only available during init.
 ---Matching converters run in registration order until one returns a result.
 ---@param converter jig.Converter
 function jig.converter(converter) end

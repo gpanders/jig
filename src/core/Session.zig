@@ -1958,13 +1958,11 @@ fn emitDisplayImpl(
         std.mem.eql(u8, item.mime, tools.content.mime_plain) or
         std.mem.eql(u8, item.mime, tools.content.mime_diff);
     const reg = core.currentRegistry();
-    if (!native_display and reg.hasConverter(item.mime, &display_targets)) {
+    if (!native_display and reg.hasConverter(.{ .mime = item.mime }, &display_targets)) {
         if (reg.convert(
             arena,
             about,
-            item.mime,
-            disk_path,
-            item.data,
+            .{ .source = .{ .mime = item.mime }, .data = item.data, .path = disk_path },
             &display_targets,
             abort,
             notifier_cb,

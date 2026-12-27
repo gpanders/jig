@@ -423,6 +423,15 @@ pub fn isValidMime(mime: []const u8) bool {
     return true;
 }
 
+/// Returns whether `pattern` is a valid MIME type, `type/*`, or `*/*`.
+pub fn isValidMimePattern(pattern: []const u8) bool {
+    if (std.mem.eql(u8, pattern, "*/*")) return true;
+    const major = std.mem.cutSuffix(u8, pattern, "/*") orelse return isValidMime(pattern);
+    if (major.len == 0) return false;
+    for (major) |c| if (!isMimeTokenChar(c)) return false;
+    return true;
+}
+
 fn isMimeTokenChar(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or
         c == '-' or c == '+' or c == '.' or c == '_';

@@ -577,9 +577,7 @@ fn convertPayload(
     const res = reg.convert(
         arena,
         about,
-        job.source_mime,
-        null,
-        job.raw_bytes,
+        .{ .source = .{ .mime = job.source_mime }, .data = job.raw_bytes },
         &display_targets,
         &core.stopping,
         core.notifier(),
@@ -623,7 +621,7 @@ fn findConvertibleEntry(
     if (hasTargetSibling(bundle)) return null;
     for (bundle.entries) |entry| {
         if (isNativeMime(entry.mime)) continue;
-        if (!reg.hasConverter(entry.mime, &display_targets)) continue;
+        if (!reg.hasConverter(.{ .mime = entry.mime }, &display_targets)) continue;
         const raw_bytes = (try extractRawBytes(arena, entry)) orelse continue;
         return .{
             .source_mime = entry.mime,
@@ -882,7 +880,7 @@ test "SurfaceConverter prepare and patchBody traverse nested Part.parts" {
     var builder: Registry.Builder = try .init(arena);
     try builder.converter(.{
         .name = "svg-to-png",
-        .from = &.{content.mime_svg},
+        .from = .{ .mime = &.{content.mime_svg} },
         .to = "image/png",
         .execute = DummyConverter.run,
     });
