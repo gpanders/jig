@@ -1315,12 +1315,13 @@ test("typing in an application/vnd.jig.input+json part and pressing Enter dispat
 
   const initial = await evaluate(`(() => {
     const form = document.querySelector(".surface-view form.part-input-bar");
-    const input = form.querySelector("input");
+    const input = form.querySelector("textarea");
     const btn = form.querySelector("button");
     return {
       placeholder: input.getAttribute("placeholder"),
       label: btn.textContent.trim(),
       title: btn.getAttribute("title"),
+      height: input.getBoundingClientRect().height,
     };
   })()`);
   assert.equal(initial.placeholder, "Ask something...");
@@ -1340,11 +1341,43 @@ test("typing in an application/vnd.jig.input+json part and pressing Enter dispat
       return origFetch(input, init);
     };
     const form = document.querySelector(".surface-view form.part-input-bar");
-    const input = form.querySelector("input");
+    const input = form.querySelector("textarea");
     input.focus();
-    input.value = "How does this work?";
+    input.value = "Line one";
     input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.setSelectionRange(input.value.length, input.value.length);
   })()`);
+  await devtools.send("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key: "Enter",
+    code: "Enter",
+    modifiers: 8,
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 13,
+    text: "\r",
+  }, session);
+  await devtools.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "Enter",
+    code: "Enter",
+    modifiers: 8,
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 13,
+  }, session);
+  await devtools.send("Input.insertText", { text: "Line two" }, session);
+
+  const afterShiftEnter = await evaluate(`(() => {
+    const input = document.querySelector(".surface-view form.part-input-bar textarea");
+    return {
+      calls: window.__inputActionCalls.length,
+      value: input.value,
+      height: input.getBoundingClientRect().height,
+    };
+  })()`);
+  assert.equal(afterShiftEnter.calls, 0);
+  assert.equal(afterShiftEnter.value, "Line one\nLine two");
+  assert.ok(afterShiftEnter.height > initial.height, `expected textarea to grow: ${JSON.stringify({ initial: initial.height, after: afterShiftEnter.height })}`);
+
   await devtools.send("Input.dispatchKeyEvent", {
     type: "keyDown",
     key: "Enter",
@@ -1361,32 +1394,32 @@ test("typing in an application/vnd.jig.input+json part and pressing Enter dispat
     nativeVirtualKeyCode: 13,
   }, session);
 
-  await until(`window.__inputActionCalls.length === 1 && document.querySelector(".surface-view form.part-input-bar input").value === ""`);
+  await until(`window.__inputActionCalls.length === 1 && document.querySelector(".surface-view form.part-input-bar textarea").value === ""`);
   const firstCall = await evaluate(`window.__inputActionCalls[0]`);
   assert.equal(firstCall.name, "surface.echo");
-  assert.deepEqual(firstCall.args, { surface_id: "input-part", question: "How does this work?" });
+  assert.deepEqual(firstCall.args, { surface_id: "input-part", question: "Line one\nLine two" });
 
   // When the action fails, the typed text stays intact.
   await evaluate(`(() => {
     const form = document.querySelectorAll(".surface-view form.part-input-bar")[1];
-    const input = form.querySelector("input");
+    const input = form.querySelector("textarea");
     input.focus();
     input.value = "keep my draft";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     form.requestSubmit();
   })()`);
   await until(`window.__inputActionCalls.length === 2 && document.querySelectorAll(".surface-view form.part-input-bar")[1].querySelector("button").disabled === false`);
-  const keptValue = await evaluate(`document.querySelectorAll(".surface-view form.part-input-bar")[1].querySelector("input").value`);
+  const keptValue = await evaluate(`document.querySelectorAll(".surface-view form.part-input-bar")[1].querySelector("textarea").value`);
   assert.equal(keptValue, "keep my draft");
 
   // Surface owned by a child agent routes PartInput action_run to that child agent.
   await evaluate(`send(0, ${JSON.stringify(
     'lua jig.tools.agent.spawn({ title = "child", prompt = \'lua jig.ui.surfaces.set("child-input", { title = "Child Ask", body = { { bundle = { ["application/vnd.jig.input+json"] = { action = "surface.echo", placeholder = "Child prompt...", label = "ChildAsk" } } } } }, { open = true })\', background = false })',
   )})`);
-  await until(`document.querySelector('.surface-view input[placeholder="Child prompt..."]') !== null`);
+  await until(`document.querySelector('.surface-view textarea[placeholder="Child prompt..."]') !== null`);
   await evaluate(`(() => {
-    const form = document.querySelector('.surface-view input[placeholder="Child prompt..."]').closest("form");
-    const input = form.querySelector("input");
+    const form = document.querySelector('.surface-view textarea[placeholder="Child prompt..."]').closest("form");
+    const input = form.querySelector("textarea");
     input.value = "from child surface";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     form.requestSubmit();
@@ -1401,7 +1434,7 @@ test("typing in an application/vnd.jig.input+json part and pressing Enter dispat
   await evaluate(`send(0, ${JSON.stringify(
     'lua jig.ui.surfaces.set("frame-with-input", { title = "Thread", body = { { bundle = { ["text/html"] = "<p>hello</p>" } }, { bundle = { ["application/vnd.jig.input+json"] = { action = "surface.echo", placeholder = "Reply...", label = "Send" } } } } }, { open = true })',
   )})`);
-  await until(`document.querySelector(".surface-view.frame-fill iframe.artifact-frame") !== null && document.querySelector('.surface-view input[placeholder="Reply..."]') !== null`);
+  await until(`document.querySelector(".surface-view.frame-fill iframe.artifact-frame") !== null && document.querySelector('.surface-view textarea[placeholder="Reply..."]') !== null`);
   const fillLayout = await evaluate(`(() => {
     const view = document.querySelector(".surface-view");
     const frame = view.querySelector("iframe.artifact-frame");
@@ -1433,10 +1466,10 @@ test("typing in an application/vnd.jig.input+json part and pressing Enter dispat
     const tool = [...document.querySelectorAll(".tool")].find((el) => el.textContent.includes("Input card"));
     tool.querySelector(".toggle").click();
   })()`);
-  await until(`document.querySelector('.tool form.part-input-bar input[placeholder="Transcript ask..."]') !== null`);
+  await until(`document.querySelector('.tool form.part-input-bar textarea[placeholder="Transcript ask..."]') !== null`);
   await evaluate(`(() => {
-    const form = document.querySelector('.tool form.part-input-bar input[placeholder="Transcript ask..."]').closest("form");
-    const input = form.querySelector("input");
+    const form = document.querySelector('.tool form.part-input-bar textarea[placeholder="Transcript ask..."]').closest("form");
+    const input = form.querySelector("textarea");
     input.value = "in transcript";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     form.requestSubmit();
