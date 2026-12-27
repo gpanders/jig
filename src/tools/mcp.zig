@@ -2288,7 +2288,6 @@ const Connection = struct {
             const event = Subscription.string(item, "name") orelse continue;
             const source: EventSource = .{ .connection = self, .name = event, .arguments = .null };
             if (source.mode() == null) continue;
-            if (!self.isEventKept(event)) continue;
             const remote_name = try scratch.print("watch_{s}", .{event});
             const tool = try self.eventTool(arena, item, try toolName(arena, self.name, remote_name));
             if ((try names.getOrPut(scratch, tool.name)).found_existing) {
@@ -2380,13 +2379,15 @@ const Connection = struct {
         return false;
     }
 
-    /// The event type for an item of `events/list`, or null when jig cannot follow it.
+    /// The event type for an item of `events/list`, or null when it is not
+    /// kept or jig cannot follow it.
     fn eventOf(self: *Connection, arena: Allocator, item: std.json.Value) Allocator.Error!?EventType {
         if (item != .object) return null;
         const name = item.object.get("name") orelse return null;
         if (name != .string) return null;
+        if (!self.isEventKept(name.string)) return null;
         const mode = deliveryMode(item.object.get("delivery") orelse .null) orelse {
-            self.notify(
+            if (self.keep_events != null) self.notify(
                 .warning,
                 "MCP server {s}: the event {s} is not available because it supports neither push nor poll delivery",
                 .{ self.name, name.string },
@@ -6014,7 +6015,7 @@ test "MCP event tools obey the server events list independently of tools and avo
     try expectToolNames(default_events, "work__search\nwork__watch_a_b\nwork__watch_c\n");
 }
 
-test "an MCP event type that jig cannot follow is left out with a notice" {
+test "a notice about an MCP event that jig cannot follow obeys the events setting" {
     var fake: FakeServer = undefined;
     try fake.start(testing.io);
     defer fake.deinit();
@@ -6024,20 +6025,36 @@ test "an MCP event type that jig cannot follow is left out with a notice" {
         \\{"name":"header","delivery":["push"],"inputSchema":{"x-mcp-header":"A"}},
         \\{"name":"good","delivery":["push"]}]
     ;
-    var notices: Notices = .{ .io = testing.io };
-    defer notices.deinit();
-    const servers = try connected(testing.io, &fake, notices.notify(), .{});
-    defer servers.deinit();
-    const expected = [_][]const u8{
-        "MCP server work: the event hook is not available because it supports neither push nor poll delivery",
-        "MCP server work: the event none is not available because it supports neither push nor poll delivery",
-        "MCP server work: the event header is not available because its x-mcp-header annotations are not valid",
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const undeliverable = " is not available because it supports neither push nor poll delivery";
+    const hook = "MCP server work: the event hook" ++ undeliverable;
+    const none = "MCP server work: the event none" ++ undeliverable;
+    const header = "MCP server work: the event header is not available because " ++
+        "its x-mcp-header annotations are not valid";
+    const Case = struct { events: ?[]const []const u8, notices: []const []const u8 };
+    const cases = [_]Case{
+        .{ .events = null, .notices = &.{header} },
+        .{ .events = &.{"good"}, .notices = &.{} },
+        .{ .events = &.{ "hook", "none", "header", "good" }, .notices = &.{ hook, none, header } },
     };
-    try testing.expectEqual(expected.len, notices.count());
-    for (expected, notices.texts.inner.items) |text, notice| try testing.expectEqualStrings(text, notice);
-    for ([_][]const u8{ "hook", "none", "header", "good" }) |name| {
-        const source: EventSource = .{ .connection = &servers.connections[0], .name = name, .arguments = .null };
-        try testing.expectEqual(std.mem.eql(u8, name, "good"), source.mode() != null);
+    for (cases) |case| {
+        var notices: Notices = .{ .io = testing.io };
+        defer notices.deinit();
+        const servers = try Servers.init(testing.allocator, testing.io, &.{.{
+            .name = "work",
+            .transport = .{ .http = .{ .url = fake.url() } },
+            .events = case.events,
+        }}, &env, .{});
+        defer servers.deinit();
+        servers.start(notices.notify());
+        settled(servers);
+        try testing.expectEqual(case.notices.len, notices.count());
+        for (case.notices, notices.texts.inner.items) |text, notice| try testing.expectEqualStrings(text, notice);
+        for ([_][]const u8{ "hook", "none", "header", "good" }) |name| {
+            const source: EventSource = .{ .connection = &servers.connections[0], .name = name, .arguments = .null };
+            try testing.expectEqual(std.mem.eql(u8, name, "good"), source.mode() != null);
+        }
     }
 }
 
