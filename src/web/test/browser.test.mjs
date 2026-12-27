@@ -1457,9 +1457,26 @@ test("typing in an application/vnd.jig.input+json part and pressing Enter dispat
   assert.ok(fillLayout.frameHeight > fillLayout.viewHeight * 0.6, `expected frame to fill pane: ${JSON.stringify(fillLayout)}`);
   assert.ok(fillLayout.bottomGap >= 0 && fillLayout.bottomGap < 40, `expected input pinned near bottom: ${JSON.stringify(fillLayout)}`);
 
+  // Long surface title in PaneHeader's surface switcher expands to available width without arbitrary truncation and switches via popover.
+  const beforeLongDone = await evaluate(`paneText(0).split("done").length`);
+  await evaluate(`send(0, ${JSON.stringify(
+    'lua jig.ui.surfaces.set("long-title-surface", { title = "Prevent retry storms from cold image pulls in region", body = "ok" }, { open = true })',
+  )})`);
+  await until(`document.querySelector(".pane .header .surface-select-label")?.textContent === "Prevent retry storms from cold image pulls in region" && paneText(0).split("done").length > ${beforeLongDone} && !document.querySelector(".running")`);
+  const switcherCheck = await evaluate(`(() => {
+    const label = document.querySelector(".pane .header .surface-select-label");
+    return { scrollWidth: label.scrollWidth, clientWidth: label.clientWidth };
+  })()`);
+  assert.ok(switcherCheck.scrollWidth <= switcherCheck.clientWidth + 1, `expected full title without truncation: ${JSON.stringify(switcherCheck)}`);
+  await evaluate(`document.querySelector(".pane .header .surface-select").click()`);
+  await until(`document.querySelectorAll(".pane .header .surface-option").length >= 2`);
+  await evaluate(`[...document.querySelectorAll(".pane .header .surface-option")].find((el) => el.textContent.includes("Thread")).click()`);
+  await until(`document.querySelector(".pane .header .surface-select-label")?.textContent === "Thread" && document.querySelector(".pane .header .surface-dropdown") === null`);
+
   // PartInput inside a transcript tool result (Body.svelte) renders and dispatches action_run.
+  const beforeStoreDone = await evaluate(`paneText(0).split("done").length`);
   await evaluate(`send(0, 'lua jig.store.set("input_render_result", true)')`);
-  await until(`!document.querySelector(".running")`);
+  await until(`paneText(0).split("done").length > ${beforeStoreDone} && !document.querySelector(".running")`);
   await evaluate(`send(0, "question")`);
   await until(`[...document.querySelectorAll(".tool")].some((el) => el.textContent.includes("Input card")) && !document.querySelector(".running")`);
   await evaluate(`(() => {

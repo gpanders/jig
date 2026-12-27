@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { usePane } from "./context.ts";
   import { drag } from "./drag.svelte.ts";
   import { listen } from "./listen.ts";
@@ -21,18 +22,100 @@
   const focused = $derived(workspace.focused === pane);
   const zoomed = $derived(workspace.tab?.zoomed ?? false);
   let confirmingDelete = $state(false);
+  let menuOpen = $state(false);
   let headerEl: HTMLDivElement | undefined = $state();
+  let triggerEl: HTMLButtonElement | undefined = $state();
+  let menuEl: HTMLDivElement | undefined = $state();
 
   $effect(() => {
     void pane.surface;
     confirmingDelete = false;
+    menuOpen = false;
+  });
+
+  $effect(() => {
+    if (surfaceList.length <= 1) menuOpen = false;
+  });
+
+  $effect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && (triggerEl?.contains(target) || menuEl?.contains(target))) return;
+      menuOpen = false;
+    };
+    const onBlur = () => {
+      menuOpen = false;
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("blur", onBlur);
+    };
   });
 
   const movable = $derived(!small.current);
 
   function press(event: PointerEvent) {
-    if ((event.target as Element).closest("button, select")) return;
+    if ((event.target as Element).closest("button, select, .surface-dropdown")) return;
     drag.press(event, { source: { pane: pane.id }, label: title || info?.name || "Untitled" });
+  }
+
+  async function openMenu() {
+    menuOpen = true;
+    await tick();
+    const active = menuEl?.querySelector<HTMLButtonElement>('[aria-selected="true"]') ?? menuEl?.querySelector<HTMLButtonElement>('[role="option"]');
+    active?.focus({ preventScroll: true });
+  }
+
+  function toggleMenu() {
+    if (menuOpen) {
+      menuOpen = false;
+    } else {
+      void openMenu();
+    }
+  }
+
+  function selectSurface(id: string) {
+    menuOpen = false;
+    if (id !== pane.surface) pane.showSurface(id, connection);
+    triggerEl?.focus({ preventScroll: true });
+  }
+
+  function handleTriggerKeydown(event: KeyboardEvent) {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (!menuOpen) void openMenu();
+    } else if (event.key === "Escape" && menuOpen) {
+      event.preventDefault();
+      menuOpen = false;
+    }
+  }
+
+  function handleMenuKeydown(event: KeyboardEvent) {
+    const items = [...(menuEl?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? [])];
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === "Escape") {
+      event.preventDefault();
+      menuOpen = false;
+      triggerEl?.focus({ preventScroll: true });
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      items[(current + 1) % items.length]?.focus({ preventScroll: true });
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(current - 1 + items.length) % items.length]?.focus({ preventScroll: true });
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus({ preventScroll: true });
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus({ preventScroll: true });
+    } else if (event.key === "Tab") {
+      menuOpen = false;
+    }
   }
 
   function confirmDeleteSurface() {
@@ -54,18 +137,61 @@
   {#if pane.surface != null}
     <span class="surface-badge">surface</span>
     {#if surfaceList.length > 1}
-      <select
+      <button
+        type="button"
         class="surface-select"
+        class:open={menuOpen}
         aria-label="Switch surface"
-        value={pane.surface}
-        onchange={(event) => pane.showSurface((event.currentTarget as HTMLSelectElement).value, connection)}
+        aria-haspopup="listbox"
+        aria-expanded={menuOpen}
+        title={title}
+        bind:this={triggerEl}
+        onclick={toggleMenu}
+        onkeydown={handleTriggerKeydown}
       >
-        {#each surfaceList as item (item.id)}
-          <option value={item.id}>{item.title || item.id}</option>
-        {/each}
-      </select>
+        <span class="surface-select-label">{title}</span>
+        <svg class="surface-select-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4 6 4 4 4-4" />
+        </svg>
+      </button>
+      {#if menuOpen}
+        <div
+          class="surface-dropdown"
+          role="listbox"
+          tabindex="-1"
+          aria-label="Switch surface"
+          bind:this={menuEl}
+          onkeydown={handleMenuKeydown}
+        >
+          {#each surfaceList as item (item.id)}
+            {@const active = item.id === pane.surface}
+            <button
+              type="button"
+              role="option"
+              aria-selected={active}
+              class="surface-option"
+              class:active
+              onclick={() => selectSurface(item.id)}
+            >
+              <span class="surface-option-check" aria-hidden="true">
+                {#if active}
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m3.5 8.5 3 3 6-6.5" />
+                  </svg>
+                {/if}
+              </span>
+              <span class="surface-option-body">
+                <span class="surface-option-title">{item.title || item.id}</span>
+                {#if (item.title && item.title !== item.id) || item.version > 1}
+                  <span class="surface-option-meta">{item.title && item.title !== item.id ? item.id : ""}{item.title && item.title !== item.id && item.version > 1 ? " · " : ""}{item.version > 1 ? `v${item.version}` : ""}</span>
+                {/if}
+              </span>
+            </button>
+          {/each}
+        </div>
+      {/if}
     {:else}
-      <span class="name">{title}</span>
+      <span class="name" title={title}>{title}</span>
     {/if}
     {#if surface && surface.version > 1}<span class="version">v{surface.version}</span>{/if}
     <span class="grow"></span>
@@ -131,6 +257,7 @@
 
 <style>
   .header {
+    position: relative;
     display: flex; align-items: center; gap: 8px; padding: 3px 8px 3px 12px; min-height: 30px;
     border-bottom: 1px solid var(--line); font-size: var(--smaller); color: var(--muted); background: var(--panel);
   }
@@ -144,9 +271,112 @@
     border-radius: 4px; padding: 1px 5px; font-weight: 600; flex-shrink: 0;
   }
   .surface-select {
-    font: inherit; font-weight: 600; color: inherit; background: transparent;
-    border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px;
-    min-width: 0; flex: 0 1 auto; max-width: 28ch;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font: inherit;
+    font-weight: 600;
+    color: inherit;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 2px 6px;
+    margin-left: -4px;
+    min-width: 0;
+    flex: 0 1 auto;
+    cursor: pointer;
+    text-align: left;
+  }
+  .surface-select:hover, .surface-select.open {
+    background: var(--hover);
+    border-color: var(--line);
+  }
+  .surface-select-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .surface-select-chevron {
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+    color: var(--muted);
+    transition: transform 120ms ease;
+  }
+  .surface-select.open .surface-select-chevron {
+    transform: rotate(180deg);
+  }
+  .surface-dropdown {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 8px;
+    min-width: min(260px, calc(100% - 16px));
+    max-width: min(480px, calc(100% - 16px));
+    max-height: 60vh;
+    overflow-y: auto;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 5px;
+    background: var(--bg);
+    color: var(--fg);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    box-shadow: 0 8px 24px rgb(0 0 0 / 16%);
+    white-space: normal;
+  }
+  .surface-option {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    width: 100%;
+    border: 0;
+    border-radius: 7px;
+    padding: 6px 8px;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .surface-option:hover, .surface-option:focus-visible {
+    background: var(--soft);
+    outline: none;
+  }
+  .surface-option.active {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+  .surface-option-check {
+    width: 14px;
+    height: 16px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--accent);
+  }
+  .surface-option-check svg { width: 13px; height: 13px; }
+  .surface-option-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .surface-option-title {
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .surface-option.active .surface-option-title { font-weight: 600; }
+  .surface-option-meta {
+    font-size: 0.72rem;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .version { color: var(--faint); font-variant-numeric: tabular-nums; flex-shrink: 0; }
   .title { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
@@ -162,7 +392,7 @@
     .header { gap: 4px; padding: 3px 6px 3px 10px; }
     .surface-badge { display: none; }
     .grow { display: none; }
-    .surface-select { flex: 1 1 auto; max-width: none; }
+    .surface-select { flex: 1 1 auto; margin-left: 0; }
     .name { flex: 1 1 auto; }
   }
   .mark { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex-shrink: 0; }
