@@ -25,8 +25,9 @@
 
   $effect(() => {
     void blocks;
-    if (!pane || !conversions || conversions.languages.size === 0) return;
-    const source = { conversions, generation: conversions.generation, agent: pane.agent || pane.connection.root, dark: app.dark, complete };
+    const { colors } = app;
+    if (!pane || !conversions || conversions.languages.size === 0 || !colors) return;
+    const source = { conversions, generation: conversions.generation, agent: pane.agent || pane.connection.root, colors, complete };
     for (const diagram of root.querySelectorAll<Diagram>("jig-diagram[lang]")) diagram.convert(source);
   });
 

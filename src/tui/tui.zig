@@ -368,8 +368,8 @@ pub const Tui = struct {
     window_title: ?[]u8 = null,
     /// Terminal RGB palette discovered via OSC 4/10/11 color reports.
     palette: vaxis.Palette = .{},
-    /// Whether the terminal had enough time to report its colors.
-    colors_late: bool = false,
+    /// Whether the terminal can still report colors that the TUI requested.
+    colors_pending: bool = false,
 
     const max_editor_bytes: usize = 16 * 1024 * 1024;
     const palette_kinds: [18]vaxis.Color.Kind = blk: {
@@ -736,7 +736,10 @@ pub const Tui = struct {
 
     fn applyTerminalColors(self: *Tui, writer: *std.Io.Writer) !void {
         try self.syncTerminalColors(writer);
-        if (self.vx.caps.rgb) self.queryPalette(writer);
+        if (!self.vx.caps.rgb) return;
+        self.queryPalette(writer);
+        self.colors_pending = true;
+        self.conversions.colors = null;
     }
 
     fn syncTerminalColors(self: *Tui, writer: *std.Io.Writer) !void {
@@ -1622,6 +1625,7 @@ pub const Tui = struct {
             },
             .color_report => |report| {
                 self.palette.record(report);
+                if (std.meta.eql(report.kind, palette_kinds[palette_kinds.len - 1])) self.colors_pending = false;
                 _ = self.vx.recordColor(report);
                 self.screen.palette = &self.palette;
                 self.dirty = true;
@@ -3445,38 +3449,48 @@ pub const Tui = struct {
         self.dirty = true;
     }
 
-    /// Whether the terminal has dark colors, or null while its colors are
-    /// unknown and it can still report them.
-    fn darkColors(self: *const Tui) ?bool {
-        const normal = self.screen.look.theme.role(.normal);
+    /// The theme's colors, or null while the terminal can still report them.
+    fn formColors(self: *const Tui) ?Conversions.Colors {
+        if (self.colors_pending) return null;
+        const theme = &self.screen.look.theme;
+        const normal = theme.role(.normal);
         const background = if (normal.reverse)
             self.palette.resolve(normal.fg, .fg)
         else
             self.palette.resolve(normal.bg, .bg);
-        if (background) |rgb| {
-            const luma = 299 * @as(u32, rgb[0]) + 587 * @as(u32, rgb[1]) + 114 * @as(u32, rgb[2]);
-            return luma < 128 * 1000;
+        const rgb = background orelse .{ 0, 0, 0 };
+        const luma = 299 * @as(u32, rgb[0]) + 587 * @as(u32, rgb[1]) + 114 * @as(u32, rgb[2]);
+        var colors: Conversions.Colors = .{ .theme_mode = if (luma < 128 * 1000) .dark else .light };
+        for (std.enums.values(content.Role)) |role| colors.roles.set(role, self.textColor(theme.role(role)));
+        return colors;
+    }
+
+    /// The color of text in `style`, or null if it is unknown.
+    fn textColor(self: *const Tui, style: vaxis.Style) ?[3]u8 {
+        if (style.dim) {
+            const flat = self.palette.flatten(style) orelse return null;
+            return self.palette.resolve(flat.fg, .fg);
         }
-        const waits = self.opened and self.vx.caps.rgb and !self.colors_late;
-        return if (waits) null else true;
+        return if (style.reverse) self.palette.resolve(style.bg, .bg) else self.palette.resolve(style.fg, .fg);
     }
 
     /// How long to wait for the terminal to report its colors, in milliseconds.
     const color_wait_ms = 500;
 
     fn onColorsLate(self: *Tui, _: *vxfw.EventContext) anyerror!void {
-        self.colors_late = true;
+        self.colors_pending = false;
         self.dirty = true;
     }
 
     /// Requests the forms of the code blocks that were drawn.
     fn requestConversions(self: *Tui) !void {
         while (self.canRequest()) {
+            const colors = self.conversions.colors orelse return;
             const entry = self.conversions.next() orelse return;
             const args = try std.json.Stringify.valueAlloc(self.gpa, .{
                 .lang = entry.language,
                 .data = entry.text,
-                .options = .{ .theme_mode = if (self.conversions.dark orelse true) "dark" else "light" },
+                .options = colors,
             }, .{});
             defer self.gpa.free(args);
             const method = try owned.dupe(self.gpa, protocol.Request.Method{ .action_run = .{
@@ -3660,6 +3674,7 @@ pub const Tui = struct {
             const next_normal = self.screen.look.theme.role(.normal);
             if (self.opened and !std.meta.eql(prev_normal, next_normal)) {
                 try self.applyTerminalColors(self.tty.writer());
+                try self.armTimer(color_wait_ms, onColorsLate);
             }
         }
         if (options.thinking != self.options.thinking) {
@@ -7847,7 +7862,7 @@ pub const Tui = struct {
     }
 
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
-        if (self.darkColors()) |dark| if (self.conversions.setDark(dark)) self.relayout();
+        if (self.formColors()) |colors| if (self.conversions.setColors(colors)) self.relayout();
         self.dirty = false;
         try self.render(win);
         try self.requestConversions();
@@ -18799,7 +18814,7 @@ test "a closed code block shows the form that its converter returns" {
     try testing.expectEqual(1, harness.sent.count(.action_run));
     const request = lastMethod(&harness).action_run;
     try testing.expectEqualStrings(
-        "{\"lang\":\"dot\",\"data\":\"a -> b\",\"options\":{\"theme_mode\":\"dark\"}}",
+        "{\"lang\":\"dot\",\"data\":\"a -> b\",\"options\":{\"theme_mode\":\"dark\",\"roles\":{}}}",
         request.args.text,
     );
     try answerConvert(&harness, "{\"mime\":\"text/plain\",\"data\":\"[a]-[b]\"}");
@@ -18824,6 +18839,36 @@ test "a code block keeps its converted form while the form for new colors is req
     try answerConvert(&harness, "{\"mime\":\"text/plain\",\"data\":\"light form\"}");
     try expectShown(&harness, "light form", true);
     try testing.expectEqual(2, harness.sent.count(.action_run));
+}
+
+test "a conversion request has the color of each role and is sent again when a color changes" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    harness.tui.palette = .{ .fg = .{ 200, 200, 200 }, .bg = .{ 0, 0, 0 } };
+    for ([_]u8{ 1, 2, 3, 4, 8 }) |index| harness.tui.palette.ansi[index] = .{ index, 0, 255 };
+    harness.tui.screen.look.theme.roles.set(.added, .{ .fg = .{ .index = 7 } });
+    harness.tui.screen.look.theme.roles.set(.hint, .{
+        .fg = .{ .index = 7 },
+        .bg = .{ .rgb = .{ 1, 2, 3 } },
+        .reverse = true,
+    });
+    try listConverters(&harness, &.{"dot"});
+    try harness.apply(.{ .text_delta = try dupe("```dot\na -> b\n```\n") });
+    try expectShown(&harness, "a -> b", true);
+    try testing.expectEqualStrings(
+        "{\"lang\":\"dot\",\"data\":\"a -> b\",\"options\":{\"theme_mode\":\"dark\",\"roles\":{" ++
+            "\"normal\":\"#c8c8c8\",\"muted\":\"#646464\",\"accent\":\"#0400ff\",\"removed\":\"#0100ff\"," ++
+            "\"warning\":\"#0300ff\",\"error\":\"#0100ff\",\"hint\":\"#010203\"}}}",
+        lastMethod(&harness).action_run.args.text,
+    );
+    try answerConvert(&harness, "null");
+
+    const report: vaxis.Color.Report = .{ .kind = .{ .index = 4 }, .value = .{ 9, 9, 9 } };
+    try testing.expect(try harness.tui.handle(.{ .color_report = report }));
+    try expectShown(&harness, "a -> b", true);
+    try testing.expectEqual(2, harness.sent.count(.action_run));
+    try testing.expect(std.mem.find(u8, lastMethod(&harness).action_run.args.text, "\"accent\":\"#090909\"") != null);
 }
 
 test "an outdated conversion that fails reports no problem" {
@@ -18862,18 +18907,48 @@ test "a code block whose conversion fails stays as code and reports no problem" 
     try expectShown(&harness, "Start", true);
 }
 
-test "no conversion is requested until the terminal's colors are known" {
+test "a theme change requests conversions once the terminal reports its new colors" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    defer env_map.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    harness.tui.vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
+    defer harness.tui.vx.deinit(testing.allocator, &out.writer);
+    harness.tui.vx.caps.rgb = true;
+    harness.tui.palette.bg = .{ 0, 0, 0 };
+    try listConverters(&harness, &.{"dot"});
+    try harness.apply(.{ .text_delta = try dupe("```dot\na -> b\n```\n") });
+    try expectShown(&harness, "a -> b", true);
+    try answerConvert(&harness, "null");
+
+    try harness.tui.applyTerminalColors(&out.writer);
+    harness.tui.conversions.renew();
+    try expectShown(&harness, "a -> b", true);
+    const background: vaxis.Color.Report = .{ .kind = .bg, .value = .{ 255, 255, 255 } };
+    try testing.expect(try harness.tui.handle(.{ .color_report = background }));
+    try expectShown(&harness, "a -> b", true);
+    try testing.expectEqual(1, harness.sent.count(.action_run));
+    const last: vaxis.Color.Report = .{ .kind = .{ .index = 15 }, .value = .{ 1, 1, 1 } };
+    try testing.expect(try harness.tui.handle(.{ .color_report = last }));
+    try expectShown(&harness, "a -> b", true);
+    try testing.expectEqual(2, harness.sent.count(.action_run));
+    try testing.expect(std.mem.find(u8, lastMethod(&harness).action_run.args.text, "\"light\"") != null);
+}
+
+test "conversions are requested without the colors that the terminal does not report in time" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
     try listConverters(&harness, &.{"dot"});
     try harness.apply(.{ .text_delta = try dupe("```dot\na -> b\n```\n") });
-    harness.tui.opened = true;
-    defer harness.tui.opened = false;
-    harness.tui.vx.caps = .{ .rgb = true };
+    harness.tui.colors_pending = true;
     try expectShown(&harness, "a -> b", true);
     try testing.expectEqual(0, harness.sent.count(.action_run));
-    harness.tui.colors_late = true;
+    var ctx: vxfw.EventContext = undefined;
+    try harness.tui.onColorsLate(&ctx);
     try expectShown(&harness, "a -> b", true);
     try testing.expectEqual(1, harness.sent.count(.action_run));
 }

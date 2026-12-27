@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const vaxis = @import("vaxis");
 
 const actions = @import("../protocol/actions.zig");
+const Role = @import("../protocol/content.zig").Role;
 const protocol = @import("../protocol/protocol.zig");
 const images = @import("images.zig");
 
@@ -23,8 +24,8 @@ store: images.Images = .{},
 entries: std.ArrayList(*Entry) = .empty,
 /// The languages with converters. Owned.
 languages: []const []const u8 = &.{},
-/// Whether the terminal has dark colors. No request is sent while it is null.
-dark: ?bool = null,
+/// The colors to request. No request is sent while they are null.
+colors: ?Colors = null,
 /// While set, drawing a block does not request its form.
 paused: bool = false,
 clock: u64 = 0,
@@ -32,6 +33,28 @@ clock: u64 = 0,
 generation: u32 = 0,
 /// Images that the terminal can still hold and no block shows.
 retired: std.ArrayList(u32) = .empty,
+
+/// The `options` of a `convert` request.
+pub const Colors = struct {
+    theme_mode: enum { dark, light },
+    roles: std.EnumArray(Role, ?[3]u8) = .initFill(null),
+
+    /// Leaves out the roles without a color.
+    pub fn jsonStringify(self: Colors, json: *std.json.Stringify) std.Io.Writer.Error!void {
+        try json.beginObject();
+        try json.objectField("theme_mode");
+        try json.write(self.theme_mode);
+        try json.objectField("roles");
+        try json.beginObject();
+        for (std.enums.values(Role)) |role| {
+            const rgb = self.roles.get(role) orelse continue;
+            try json.objectField(role.name());
+            try json.print("\"#{x:0>2}{x:0>2}{x:0>2}\"", .{ rgb[0], rgb[1], rgb[2] });
+        }
+        try json.endObject();
+        try json.endObject();
+    }
+};
 
 /// A form of a code block that the TUI can draw.
 pub const Form = union(enum) {
@@ -136,10 +159,10 @@ fn freeLanguages(self: *Conversions) void {
     self.languages = &.{};
 }
 
-/// Sets whether the terminal has dark colors. Returns whether that changed.
-pub fn setDark(self: *Conversions, dark: bool) bool {
-    if (self.dark == dark) return false;
-    self.dark = dark;
+/// Sets the colors to request. Returns whether they changed.
+pub fn setColors(self: *Conversions, colors: Colors) bool {
+    if (std.meta.eql(self.colors, colors)) return false;
+    self.colors = colors;
     self.renew();
     return true;
 }
@@ -192,10 +215,10 @@ pub fn draw(self: *Conversions, language: []const u8, text: []const u8) Allocato
     return entry.form;
 }
 
-/// The block to request next, or null when none waits or no more requests can
-/// be open. The caller sets its state to `open`.
+/// The block to request next, or null when none waits, no more requests can be
+/// open, or the colors are unknown. The caller sets its state to `open`.
 pub fn next(self: *Conversions) ?*Entry {
-    if (self.dark == null) return null;
+    if (self.colors == null) return null;
     var open: usize = 0;
     var latest: ?*Entry = null;
     for (self.entries.items) |entry| switch (entry.state) {
@@ -344,7 +367,7 @@ fn testConversions() !Conversions {
         .label = "",
         .params = &.{.{ .name = "lang", .options = &.{.{ .label = "dot" }} }},
     }}));
-    _ = self.setDark(true);
+    _ = self.setColors(.{ .theme_mode = .dark });
     return self;
 }
 
@@ -373,7 +396,7 @@ test "a block keeps its form until a request for new colors ends" {
     try testing.expectEqual(true, try self.settle(1, "{\"mime\":\"text/plain\",\"data\":\"dark\"}"));
     try testing.expectEqual(null, self.next());
 
-    try testing.expect(self.setDark(false));
+    try testing.expect(self.setColors(.{ .theme_mode = .light }));
     try testing.expectEqual(null, self.next());
     try testing.expectEqualStrings("dark", (try self.draw("DOT", "a")).?.text.data);
     self.next().?.state = .{ .open = .{ .id = 2 } };
@@ -394,7 +417,7 @@ test "a request that is open during a renewal still counts, and its result is di
         _ = try self.draw("dot", text);
         self.next().?.state = .{ .open = .{ .id = @intCast(id) } };
     }
-    try testing.expect(self.setDark(false));
+    try testing.expect(self.setColors(.{ .theme_mode = .light }));
     _ = try self.draw("dot", "a");
     try testing.expectEqual(null, self.next());
     const result = "{\"mime\":\"text/plain\",\"data\":\"dark\"}";

@@ -5,11 +5,14 @@ import { test } from "node:test";
 const { Connection } = await import("../src/connection.svelte.ts");
 const { Conversions } = await import("../src/conversions.svelte.ts");
 const { createBlockRenderer, useMarkdown } = await import("../src/render.ts");
+import type { Colors } from "../src/conversions.svelte.ts";
 import type { Available } from "$protocol";
 useMarkdown(new WebAssembly.Module(readFileSync(new URL("../generated/markdown.wasm", import.meta.url))));
 
 const listing = (...languages: string[]) =>
   [{ name: "convert", params: [{ name: "lang", options: languages.map((label) => ({ label, detail: "", value: null })) }] }] as unknown as Available[];
+
+const dark: Colors = { theme_mode: "dark", roles: { normal: "#eeeeee" } };
 
 function setup() {
   const sent: { params: any; done: (result: unknown, error?: unknown) => unknown }[] = [];
@@ -17,7 +20,7 @@ function setup() {
   const state = { live: true };
   const conversions = new Conversions(request, () => state.live);
   conversions.listed(listing("dot"));
-  const block = (text: string, dark = true) => ({ agent: "s1", language: "dot", text, dark });
+  const block = (text: string, colors = dark) => ({ agent: "s1", language: "dot", text, colors });
   return { sent, state, conversions, block };
 }
 
@@ -29,13 +32,14 @@ test("equal code blocks share one convert request and its cached result", () => 
   conversions.convert(block("a"), (render) => got.push(render));
   conversions.convert(block("a"), (render) => got.push(render));
   assert.deepEqual(sent.map(({ params }) => params), [
-    { agent: "s1", name: "convert", args: { lang: "dot", data: "a", options: { theme_mode: "dark" } } },
+    { agent: "s1", name: "convert", args: { lang: "dot", data: "a", options: dark } },
   ]);
   assert.equal(sent[0].done(svg), true);
   conversions.convert(block("a"), (render) => got.push(render));
   assert.deepEqual(got, [svg, svg, svg]);
-  conversions.convert(block("a", false), () => {});
-  assert.deepEqual(sent[1].params.args.options, { theme_mode: "light" });
+  const warm: Colors = { theme_mode: "dark", roles: { normal: "#e8e4da" } };
+  conversions.convert(block("a", warm), () => {});
+  assert.deepEqual(sent[1].params.args.options, warm);
 });
 
 test("at most four convert requests are open, and a canceled one is not sent", () => {

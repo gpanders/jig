@@ -7,12 +7,18 @@ export interface Render {
   data: string;
 }
 
+/** The page's colors, as the `options` of a `convert` request. `roles` maps role names to `#rrggbb`. */
+export interface Colors {
+  theme_mode: "dark" | "light";
+  roles: Record<string, string>;
+}
+
 export interface Block {
   /** The agent whose text holds the block, or the session's ID. */
   agent: string;
   language: string;
   text: string;
-  dark: boolean;
+  colors: Colors;
 }
 
 /** Receives a render, null when no converter returns one, or undefined when the request fails. */
@@ -69,7 +75,7 @@ export class Conversions {
    * form is cached. The returned function cancels the call.
    */
   convert(block: Block, done: Done): () => void {
-    const key = JSON.stringify([block.agent, block.language, block.text, block.dark]);
+    const key = JSON.stringify([block.agent, block.language, block.text, block.colors]);
     const cached = this.#cache.get(key);
     if (cached !== undefined) {
       this.#cache.delete(key);
@@ -94,8 +100,8 @@ export class Conversions {
       if (this.#open.size >= MAX_OPEN) return;
       this.#waiting.delete(key);
       this.#open.set(key, job);
-      const { agent, language, text, dark } = job.block;
-      const args = { lang: language, data: text, options: { theme_mode: dark ? "dark" : "light" } };
+      const { agent, language, text, colors } = job.block;
+      const args = { lang: language, data: text, options: colors };
       this.#request("action_run", { agent, name: "convert", args }, (result, error) => {
         this.#settle(key, job, error ? undefined : ((result as Render | null | undefined) ?? null));
         return true;

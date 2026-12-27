@@ -295,7 +295,7 @@ before(async () => {
       '  to = "image/svg+xml",',
       "  execute = function(_, input)",
       '    if input.data:find("none") then return nil end',
-      '    local fill = input.options.theme_mode == "dark" and "white" or "black"',
+      '    local fill = input.options.roles.normal',
       `    return '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><title>' .. fill .. '</title><script>parent.hacked = true</script><rect width="120" height="40" fill="' .. fill .. '"/></svg>'`,
       "  end,",
       "}",
@@ -2904,15 +2904,34 @@ test("a code block shows the form that its converter returns", { skip }, async (
   assert.equal(await evaluate(`shown("page").getAttribute("sandbox")`), "allow-scripts");
   assert.equal(await evaluate(`window.hacked`), undefined);
 
-  const mode = await evaluate(`converts[0].options.theme_mode`);
-  await devtools.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: mode === "dark" ? "light" : "dark" }] }, session);
+  const sources = `converts.filter(({ lang }) => lang === "boxes")`;
+  const { options } = await evaluate(`converts[0]`);
+  const names = ["normal", "muted", "accent", "added", "removed", "warning", "error", "hint"];
+  assert.deepEqual(Object.keys(options.roles), names);
+  for (const color of Object.values(options.roles)) assert.match(color, /^#[0-9a-f]{6}$/);
+  const mode = options.theme_mode === "dark" ? "light" : "dark";
+  await devtools.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: mode }] }, session);
   try {
-    await until(`decodeURIComponent(shown("boxes").src).includes("${mode === "dark" ? "black" : "white"}")`);
+    await until(`${sources}.length === 2`);
+    const changed = (await evaluate(`${sources}[1]`)).options;
+    assert.equal(changed.theme_mode, mode);
+    assert.notEqual(changed.roles.normal, options.roles.normal);
+    await until(`decodeURIComponent(shown("boxes").src).includes("${changed.roles.normal}")`);
   } finally {
     await devtools.send("Emulation.setEmulatedMedia", { features: [] }, session);
   }
-  await until(`decodeURIComponent(shown("boxes").src).includes("${mode === "dark" ? "white" : "black"}")`);
-  assert.equal(await evaluate(`converts.filter(({ lang }) => lang === "boxes").length`), 2);
+  await until(`decodeURIComponent(shown("boxes").src).includes("${options.roles.normal}")`);
+  assert.equal(await evaluate(`${sources}.length`), 2);
+
+  await openSettings("Look");
+  await evaluate(`${settingsButton("Warm")}.click()`);
+  await until(`${sources}.length === 3`);
+  const warm = (await evaluate(`${sources}[2]`)).options;
+  assert.equal(warm.theme_mode, options.theme_mode);
+  await until(`decodeURIComponent(shown("boxes").src).includes("${warm.roles.normal}")`);
+  await evaluate(`${settingsButton("Neutral")}.click()`);
+  await until(`decodeURIComponent(shown("boxes").src).includes("${options.roles.normal}")`);
+  await evaluate(`${settingsButton("Close settings")}.click()`);
 
   await evaluate(`say("text_delta", "\\n\\n\`\`\`boxes\\nnone\\n\`\`\`\\n\\nend")`);
   await until(`converts.some(({ data }) => data.includes("none")) && paneText(0).includes("end")`);

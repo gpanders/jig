@@ -1,4 +1,4 @@
-import type { Conversions, Render } from "./conversions.svelte.ts";
+import type { Colors, Conversions, Render } from "./conversions.svelte.ts";
 import { type Measure, Mermaid } from "./mermaid.ts";
 import { readThemeVars, renderMarkdownBlocks, wrapArtifactDocument } from "./render.ts";
 
@@ -46,7 +46,7 @@ export interface Source {
   conversions: Conversions;
   generation: number;
   agent: string;
-  dark: boolean;
+  colors: Colors;
   /** Whether the text that holds the block is complete. */
   complete: boolean;
 }
@@ -125,11 +125,11 @@ function define() {
     #ask() {
       const source = this.#source;
       if (!source || !this.#visible || (this.hasAttribute("partial") && !source.complete)) return;
-      const { conversions, generation, agent, dark } = source;
-      if (this.#asked?.conversions === conversions && this.#asked.generation === generation && this.#asked.dark === dark) return;
+      const { conversions, generation, agent, colors } = source;
+      if (this.#asked?.conversions === conversions && this.#asked.generation === generation && this.#asked.colors === colors) return;
       this.#asked = source;
       this.#cancel();
-      const block = { agent, language: this.getAttribute("lang")!, text: this.textContent.replace(/\n+$/, ""), dark };
+      const block = { agent, language: this.getAttribute("lang")!, text: this.textContent.replace(/\n+$/, ""), colors };
       this.#cancel = conversions.convert(block, (render) => {
         if (render !== undefined) this.#show(render, source);
       });

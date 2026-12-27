@@ -1,5 +1,6 @@
 import { MediaQuery } from "svelte/reactivity";
 import type { Available, Level, SessionChoice } from "$protocol";
+import type { Colors } from "./conversions.svelte.ts";
 import { changed, fits, parseDevice, resolve, type Options, type Path, type Values } from "./options.ts";
 import { narrow } from "./sidebar/store.svelte.ts";
 
@@ -85,6 +86,8 @@ class App {
   readonly options: Options = new OptionsView(() => resolve(this.given, this.device, small.current));
   /** Whether the page has dark colors. */
   readonly dark = $derived(this.options.scheme === "dark" || (this.options.scheme === "system" && systemDark.current));
+  /** The page's colors, once its theme is applied. */
+  colors = $state.raw<Colors | null>(null);
   look = $state(loadLook());
   settingsOpen = $state(false);
   paletteOpen = $state(false);

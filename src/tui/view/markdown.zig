@@ -1985,7 +1985,7 @@ test "a converted code block shows as a picture that copies as its source" {
         .label = "",
         .params = &.{.{ .name = "lang", .options = &.{.{ .label = "dot" }} }},
     }});
-    _ = conversions.setDark(true);
+    _ = conversions.setColors(.{ .theme_mode = .dark });
 
     const md = "one\n\n```dot\na -> b\n```\n\ntwo";
     var ctx = testContext(arena, 60);

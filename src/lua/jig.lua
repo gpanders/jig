@@ -306,7 +306,7 @@ jig.tool.namespaces = {}
 ---@field data string Raw source bytes. For a fenced code block, its text.
 ---@field path? string Path to the source artifact on disk, or `nil` for code blocks, surface conversions, and memory-only (`--no-session`) sessions.
 ---@field to string Target MIME type the converter declared in `to`.
----@field options? any Options from the UI that requested the conversion, decoded from JSON. Each UI defines its own options. `nil` for `display` items and surfaces.
+---@field options? any Options from the UI that requested the conversion, decoded from JSON. The bundled UIs send `{ theme_mode = "dark"|"light", roles = { normal = "#rrggbb", ... } }`, without the roles whose color is unknown. `nil` for `display` items and surfaces.
 ---@field ui? string Name of the UI that requested the conversion (for example `"tui"`). `nil` for `display` items and surfaces.
 
 ---@class jig.ConverterResult Converted representation returned by a converter.

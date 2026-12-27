@@ -479,6 +479,17 @@ export function readThemeVars(): Record<string, string> {
   return vars;
 }
 
+/** The page's role colors, as `#rrggbb`. */
+export function readRoleColors(): Record<string, string> {
+  const style = getComputedStyle(document.body);
+  const colors: Record<string, string> = {};
+  for (const role of ["normal", "muted", "accent", "added", "removed", "warning", "error", "hint"]) {
+    const color = style.getPropertyValue(role === "normal" ? "--fg" : `--${role}`).trim();
+    if (/^#[0-9a-f]{6}$/i.test(color)) colors[role] = color;
+  }
+  return colors;
+}
+
 /** Wraps an artifact in a static host page with a full-viewport sandboxed iframe for opening in a tab. */
 export function wrapStandaloneTabDocument(
   content: string,

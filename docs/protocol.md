@@ -123,12 +123,12 @@ See [Custom MIME types](ui.md#custom-mime-types) for full field schemas, limits,
 An extension can register [converters](tools-and-hooks.md#converters-jigconverter) for the languages of fenced code blocks, such as `dot`. While one is registered, `actions` lists the hidden core action `convert`. The options of its `lang` parameter are the languages. An attached UI that shows a block in one of them can request a converted form:
 
 ```json
-{"id":9,"method":"action_run","params":{"agent":"<agent id>","name":"convert","args":{"lang":"dot","data":"digraph { a -> b }","options":{"theme_mode":"dark"}}}}
+{"id":9,"method":"action_run","params":{"agent":"<agent id>","name":"convert","args":{"lang":"dot","data":"digraph { a -> b }","options":{"theme_mode":"dark","roles":{"normal":"#ececec","muted":"#9a9a9a"}}}}}
 {"id":9,"result":{"mime":"image/svg+xml","data":"<svg>...</svg>"}}
 ```
 
 - `lang` and `data` are the block's language and text. `data` can have up to 256 KiB.
-- `options` is any JSON value up to 16 KiB. The core passes it to the converter without reading it. The bundled UIs send `theme_mode`, which is `"dark"` or `"light"`.
+- `options` is any JSON value up to 16 KiB. The core passes it to the converter without reading it. The bundled UIs send `theme_mode`, which is `"dark"` or `"light"`, and `roles`, which maps [role](ui.md#styled-text) names to `#rrggbb` colors. Send the same fields so that converters work with your UI. Leave out a role whose color is unknown.
 - The result has a type that the UI listed in `attach.accept`. Binary data is base64. When no converter returns one directly, the core runs a second converter on the output of the first.
 - The result is `null` when no converter returns an accepted type. Show the code block in that case, and while the request is pending.
 

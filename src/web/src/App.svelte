@@ -15,6 +15,7 @@
   import Sidebar from "./sidebar/Sidebar.svelte";
   import { connectSidebar, markRead, narrow, sidebar, type SessionAgentInfo } from "./sidebar/store.svelte.ts";
   import Panes from "./Panes.svelte";
+  import { readRoleColors } from "./render.ts";
   import { app, small, startsOpen } from "./state.svelte.ts";
   import { focusedConnection, newTab, openSession, report, showInHash, showSidebar, split, start, unloadSession, view, workspace } from "./stream.ts";
   import TabBar from "./TabBar.svelte";
@@ -52,6 +53,11 @@
     body.style.setProperty("--reply-size", `${font.size / 16}rem`);
     body.style.setProperty("--sidebar-width", `${app.look.sidebarWidth}px`);
     localStorage.setItem("jig.web.look", JSON.stringify(app.look));
+  });
+
+  $effect(() => {
+    void app.options.theme;
+    app.colors = { theme_mode: app.dark ? "dark" : "light", roles: readRoleColors() };
   });
 
   $effect(() => {
