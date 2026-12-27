@@ -221,7 +221,7 @@ fn emitRecord(
                 };
                 const wire_id = try scopedId(arena, options.call_id_prefix, call.id);
                 sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
-                    .id = wire_id,
+                    .call_id = wire_id,
                     .name = shown.name orelse call.name,
                     .icon = shown.icon,
                     .summary = shown.summary,
@@ -275,7 +275,7 @@ fn emitRecord(
                 else
                     null;
                 sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
-                    .id = wire_id,
+                    .call_id = wire_id,
                     .parent = wire_parent,
                     .name = view.name orelse call.name,
                     .icon = view.icon,
@@ -689,7 +689,7 @@ test "fromText follows active branch with reordered keys and hides omitted calls
     try testing.expectEqualStrings("root", out.items.items[0].user_message.text);
     try testing.expectEqualStrings("branch", out.items.items[1].user_message.text);
     try testing.expectEqualStrings("right", out.items.items[2].reply.text);
-    try testing.expectEqualStrings("v1", out.items.items[3].tool_call.id);
+    try testing.expectEqualStrings("v1", out.items.items[3].tool_call.call_id);
     try testing.expectEqualStrings("v1", out.items.items[4].tool_result.call_id);
 }
 
@@ -733,7 +733,7 @@ test "fromText pages skip posts that the UI does not show" {
     var paired: Collector = .{ .gpa = testing.allocator };
     defer paired.deinit();
     try testing.expectEqual(@as(?u64, 1), try fromText(testing.allocator, between, null, 1, .{}, &paired));
-    try testing.expectEqualStrings("c1", paired.items.items[1].tool_call.id);
+    try testing.expectEqualStrings("c1", paired.items.items[1].tool_call.call_id);
 }
 
 test "fromFile paginates a large journal file without reading the whole file into memory" {

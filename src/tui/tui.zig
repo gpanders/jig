@@ -1841,8 +1841,8 @@ pub const Tui = struct {
                     .tool_call => |call| {
                         self.screen.dropFrame();
                         self.dropFrames(feed);
-                        const id = call.id.ptr;
-                        const was_present = feed.transcript.hasCall(call.id);
+                        const id = call.call_id.ptr;
+                        const was_present = feed.transcript.hasCall(call.call_id);
                         feed.transcript.apply(update);
                         if (!was_present and !feed.transcript.prepending) {
                             const items = feed.transcript.items.items;
@@ -9040,7 +9040,7 @@ fn startAgentCall(harness: *Harness, activity: []const u8, calls: u32) !void {
     const gpa = testing.allocator;
     try harness.setSession("s", "/tmp");
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("c1"),
+        .call_id = try dupe("c1"),
         .name = try dupe("agent"),
         .summary = try .init(gpa, &.{.{ .text = "look" }}),
     } });
@@ -10929,7 +10929,7 @@ test "action hints show inline on running tools, queued prompts, and background 
     harness.tui.pane.feed.hints_timing = .{ .delay_ms = 20 };
 
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("c1"),
+        .call_id = try dupe("c1"),
         .name = try dupe("bash"),
         .summary = try .init(testing.allocator, &.{.{ .text = "sleep 10" }}),
     } });
@@ -10952,7 +10952,7 @@ test "action hints show inline on running tools, queued prompts, and background 
     try testing.expectEqualStrings("alt+b", both_hints[1].key);
 
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("c2"),
+        .call_id = try dupe("c2"),
         .name = try dupe("read"),
         .summary = try .init(testing.allocator, &.{.{ .text = "slow.txt" }}),
     } });
@@ -11069,7 +11069,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try harness.apply(
         .{
             .tool_call = .{
-                .id = try dupe("call"),
+                .call_id = try dupe("call"),
                 .name = try dupe("bash"),
                 .summary = try .init(gpa, &.{.{ .text = "ls" }}),
             },
@@ -11131,7 +11131,7 @@ test "a running call shows after the show delay and keeps its running look for t
 
     const start = std.Io.Clock.awake.now(io);
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("call"),
+        .call_id = try dupe("call"),
         .name = try dupe("bash"),
         .summary = try .init(gpa, &.{.{ .text = "ls" }}),
     } });
@@ -11170,7 +11170,7 @@ test "nothing redraws while the only running call is hidden behind the show dela
 
     try harness.startRun();
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("call"),
+        .call_id = try dupe("call"),
         .name = try dupe("bash"),
         .summary = try .init(gpa, &.{.{ .text = "ls" }}),
     } });
@@ -11196,7 +11196,7 @@ test "a running call from replay stays visible immediately after replay_ended" {
 
     try harness.apply(.{ .replay_started = .{} });
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("replayed"),
+        .call_id = try dupe("replayed"),
         .name = try dupe("bash"),
         .summary = try .init(gpa, &.{.{ .text = "sleep 5" }}),
     } });
@@ -11231,7 +11231,7 @@ test "color reports enable smooth RGB pulsing" {
     try harness.runAgent(harness.tui.rootId(), now, "");
     try harness.apply(.{
         .tool_call = .{
-            .id = try dupe("c1"),
+            .call_id = try dupe("c1"),
             .name = try dupe("bash"),
             .summary = try .init(gpa, &.{.{ .text = "sleep 1" }}),
         },
@@ -11268,7 +11268,7 @@ test "native kitty animations suppress fast redraw ticks for border spinners, to
     try testing.expectEqual(null, try harness.redrawDelay());
 
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("c1"),
+        .call_id = try dupe("c1"),
         .name = try dupe("bash"),
         .summary = try .init(gpa, &.{.{ .text = "sleep 5" }}),
     } });
@@ -11749,7 +11749,7 @@ test "a call that runs in a pane without the focus turns the spinner" {
 
     try harness.runAgent("s/1", test_started_ms, "");
     try harness.applyFor("s/1", .{ .tool_call = .{
-        .id = try dupe("c1"),
+        .call_id = try dupe("c1"),
         .name = try dupe("bash"),
         .summary = try .init(gpa, &.{.{ .text = "sleep 1" }}),
     } });
@@ -12750,7 +12750,7 @@ test "a replay updates running tools' action hints only on replay_ended" {
 
     try harness.apply(.{ .replay_started = .{} });
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("c1"),
+        .call_id = try dupe("c1"),
         .name = try dupe("bash"),
         .summary = try .init(testing.allocator, &.{.{ .text = "sleep 10" }}),
     } });
@@ -12789,12 +12789,12 @@ test "two running calls that offer the same action show it without a key" {
     try harness.allow(&.{ "tool_stop", "interrupt" });
 
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("c1"),
+        .call_id = try dupe("c1"),
         .name = try dupe("bash"),
         .summary = try .init(testing.allocator, &.{.{ .text = "first" }}),
     } });
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("c2"),
+        .call_id = try dupe("c2"),
         .name = try dupe("bash"),
         .summary = try .init(testing.allocator, &.{.{ .text = "second" }}),
     } });
@@ -12959,7 +12959,7 @@ test "core ending during a prepend replay frees staged items cleanly" {
 
     try harness.apply(.{ .user_message = .{ .text = try dupe("existing"), .time = 20 } });
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("c1"),
+        .call_id = try dupe("c1"),
         .name = try dupe("bash"),
         .summary = try .init(testing.allocator, &.{.{ .text = "sleep 10" }}),
     } });
@@ -13802,7 +13802,7 @@ test "the selection stays on its items when a nested call comes in before them" 
     try harness.apply(
         .{
             .tool_call = .{
-                .id = try dupe("child"),
+                .call_id = try dupe("child"),
                 .parent = try dupe("call"),
                 .name = try dupe("read"),
                 .summary = .{},
@@ -14473,7 +14473,7 @@ test "the new output pill shows only after text, visible thinking, or a tool res
 
     try harness.apply(.{ .thinking_delta = try gpa.dupe(u8, "hidden") });
     try harness.apply(.{ .tool_call = .{
-        .id = try gpa.dupe(u8, "c1"),
+        .call_id = try gpa.dupe(u8, "c1"),
         .name = try gpa.dupe(u8, "bash"),
         .summary = try .init(gpa, &.{.{ .text = "make" }}),
     } });
@@ -14766,7 +14766,7 @@ fn hoverShape(tui: *Tui, row: i16, col: i16) !vaxis.Mouse.Shape {
 /// Shows the call `id` of `name` with the text `text` as running with `offered` actions.
 fn startCall(harness: *Harness, id: []const u8, name: []const u8, text: []const u8, offered: []const []const u8) !void {
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe(id),
+        .call_id = try dupe(id),
         .name = try dupe(name),
         .summary = try .init(testing.allocator, &.{.{ .text = text }}),
     } });
@@ -15664,7 +15664,7 @@ test "a job marks its call row in the transcript of its agent, whichever pane ha
     try harness.setSession("s", "/tmp");
     const root = tui.pane;
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("c1"),
+        .call_id = try dupe("c1"),
         .name = try dupe("bash"),
         .summary = try content.Block.init(testing.allocator, &.{.{ .text = "run server" }}),
     } });
@@ -15827,7 +15827,7 @@ test "tool_progress updates foreground tool row and background job strip and cle
 
     // Foreground call: tool_progress updates transcript row, tool_result clears it.
     try harness.apply(.{ .tool_call = .{
-        .id = try testing.allocator.dupe(u8, "c-fg"),
+        .call_id = try testing.allocator.dupe(u8, "c-fg"),
         .name = try testing.allocator.dupe(u8, "lua"),
         .summary = .{ .text = try testing.allocator.dupe(u8, "poll") },
     } });
@@ -15982,7 +15982,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
 
     // Start a tool call that returns a background handle, then receives live tool_output.
     try harness.apply(.{ .tool_call = .{
-        .id = try testing.allocator.dupe(u8, "c1"),
+        .call_id = try testing.allocator.dupe(u8, "c1"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .summary = try content.Block.init(testing.allocator, &.{.{ .text = "run server" }}),
     } });
@@ -16075,7 +16075,7 @@ test "job row stop and open buttons work via mouse outside jobs mode" {
 
     const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("c1"),
+        .call_id = try dupe("c1"),
         .name = try dupe("bash"),
         .summary = try content.Block.init(testing.allocator, &.{.{ .text = "sleep 10" }}),
     } });
@@ -16138,7 +16138,7 @@ test "tool action icon hover clears when the pointer moves away" {
 
     const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("c1"),
+        .call_id = try dupe("c1"),
         .name = try dupe("bash"),
         .summary = try content.Block.init(testing.allocator, &.{.{ .text = "sleep 10" }}),
     } });
@@ -16842,7 +16842,7 @@ test "openJob loads earlier replay pages until the job's tool call is found and 
 
     try harness.apply(.{ .replay_started = .{ .prepend = true } });
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("old-call"),
+        .call_id = try dupe("old-call"),
         .name = try dupe("bash"),
         .summary = try .init(gpa, &.{.{ .text = "sleep 60" }}),
     } });
@@ -16890,7 +16890,7 @@ test "prepend replay during an active run preserves running state and active too
 
     for ([_][]const u8{ "c1", "c2" }) |id| {
         try harness.apply(.{ .tool_call = .{
-            .id = try dupe(id),
+            .call_id = try dupe(id),
             .name = try dupe("edit"),
             .summary = try .init(gpa, &.{.{ .text = id }}),
         } });
@@ -16902,7 +16902,7 @@ test "prepend replay during an active run preserves running state and active too
         } });
     }
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("c3"),
+        .call_id = try dupe("c3"),
         .name = try dupe("bash"),
         .summary = try .init(gpa, &.{.{ .text = "check" }}),
     } });
@@ -16951,7 +16951,7 @@ test "transcript mode o opens an agent pane and exits transcript mode across age
         },
     } });
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("spawn-1"),
+        .call_id = try dupe("spawn-1"),
         .name = try dupe("agent__spawn"),
         .summary = try .init(gpa, &.{.{ .text = "researcher: Direct spawn" }}),
     } });
@@ -16962,7 +16962,7 @@ test "transcript mode o opens an agent pane and exits transcript mode across age
         .time = 1,
     } });
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("lua-1"),
+        .call_id = try dupe("lua-1"),
         .name = try dupe("lua"),
         .summary = try .init(gpa, &.{.{ .text = "Spawn reviewer" }}),
     } });
@@ -16973,7 +16973,7 @@ test "transcript mode o opens an agent pane and exits transcript mode across age
         .time = 2,
     } });
     try harness.apply(.{ .tool_call = .{
-        .id = try dupe("msg-1"),
+        .call_id = try dupe("msg-1"),
         .name = try dupe("agent__message"),
         .summary = try .init(gpa, &.{.{ .text = "to 2" }}),
     } });
@@ -18042,7 +18042,7 @@ test "action-only rendercall and renderresult tool parts open, stay expandable, 
 
     const gpa = testing.allocator;
     try harness.apply(.{ .tool_call = .{
-        .id = try gpa.dupe(u8, "c1"),
+        .call_id = try gpa.dupe(u8, "c1"),
         .name = try gpa.dupe(u8, "custom"),
         .summary = try .init(gpa, &.{.{ .text = "run" }}),
         .body = try content.dupeBody(gpa, &.{.{

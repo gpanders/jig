@@ -1167,7 +1167,7 @@ pub const Message = union(enum) {
     /// Tool call initiated by the model, with rendered display arguments.
     tool_call: struct {
         /// Call id for subsequent updates and results.
-        id: []const u8,
+        call_id: []const u8,
         /// The call that this call runs inside, such as a call that a Lua
         /// script makes. Null for a call that the agent's model makes.
         parent: ?[]const u8 = null,
@@ -1180,7 +1180,7 @@ pub const Message = union(enum) {
         /// Expanded call view as MIME-bundled parts. If empty, the open call displays `summary`.
         body: Body = &.{},
         /// True while the model is still streaming the call's arguments. Later
-        /// `tool_call` messages with the same `id` and `streaming = true` update
+        /// `tool_call` messages with the same `call_id` and `streaming = true` update
         /// the partial summary in place, and a final `tool_call` with
         /// `streaming = false` replaces it once the arguments are complete.
         streaming: bool = false,

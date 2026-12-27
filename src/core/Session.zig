@@ -3176,7 +3176,7 @@ pub const Stream = struct {
         const call_summary = try summary.dupe(gpa);
         errdefer call_summary.deinit(gpa);
         self.session.send(.{ .tool_call = .{
-            .id = wire_id,
+            .call_id = wire_id,
             .name = call_name,
             .icon = call_icon,
             .summary = call_summary,
@@ -3265,7 +3265,7 @@ pub const Stream = struct {
         errdefer summary.deinit(gpa);
         const body = try tools.content.dupeBody(gpa, shown.body);
         self.session.send(.{ .tool_call = .{
-            .id = id,
+            .call_id = id,
             .name = name,
             .icon = icon,
             .summary = summary,

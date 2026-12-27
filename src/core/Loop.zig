@@ -1192,7 +1192,7 @@ const Calls = struct {
         call: @FieldType(protocol.Message, "tool_call"),
         agent: *const Node,
     ) void {
-        const copy = gpa.dupe(u8, call.id) catch return;
+        const copy = gpa.dupe(u8, call.call_id) catch return;
         const name = gpa.dupe(u8, call.name) catch {
             gpa.free(copy);
             return;
@@ -2999,7 +2999,7 @@ fn recordToolCall(self: *Loop, call: Core.ToolCallEvent) void {
                 break :blk custom;
             } else call.name;
             self.received(target, .{ .tool_call = .{
-                .id = call.call_id,
+                .call_id = call.call_id,
                 .parent = call.parent_call_id,
                 .name = display_name,
                 .icon = view.icon,
@@ -3136,7 +3136,7 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
             for (discard.calls) |id| {
                 var i: usize = 0;
                 while (i < streaming.calls.items.len) {
-                    if (std.mem.eql(u8, streaming.calls.items[i].message.tool_call.id, id)) {
+                    if (std.mem.eql(u8, streaming.calls.items[i].message.tool_call.call_id, id)) {
                         var removed = streaming.calls.orderedRemove(i);
                         removed.deinit(gpa);
                     } else {
@@ -3154,7 +3154,7 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
                 },
             };
             for (streaming.calls.items) |*entry| {
-                if (std.mem.eql(u8, entry.message.tool_call.id, call.id)) {
+                if (std.mem.eql(u8, entry.message.tool_call.call_id, call.call_id)) {
                     entry.deinit(gpa);
                     entry.* = .{ .message = copy };
                     return;
@@ -3168,7 +3168,7 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
         .tool_progress => |prog| {
             for (streaming.calls.items) |*entry| {
                 if (!entry.message.tool_call.streaming) continue;
-                if (!std.mem.eql(u8, entry.message.tool_call.id, prog.call_id)) continue;
+                if (!std.mem.eql(u8, entry.message.tool_call.call_id, prog.call_id)) continue;
                 const copy = gpa.dupe(u8, prog.text) catch return;
                 if (entry.progress) |old| gpa.free(old);
                 entry.progress = copy;
@@ -5164,7 +5164,7 @@ fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
             self.sendCopy(self.rootAgent(), .tool_call, shown);
             if (entry.progress) |text| {
                 const prog: @FieldType(protocol.Message, "tool_progress") = .{
-                    .call_id = shown.id,
+                    .call_id = shown.call_id,
                     .text = text,
                 };
                 self.sendCopy(self.rootAgent(), .tool_progress, prog);

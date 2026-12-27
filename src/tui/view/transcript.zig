@@ -3384,7 +3384,7 @@ test "a call highlights its body the first time it shows open" {
     const source = "local x = 1";
     const body = [_]ui_content.Part{try ui_content.textPart(arena, "text/x-lua", source)};
     owned.apply(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), testing.allocator, .{
-        .id = "call",
+        .call_id = "call",
         .name = "lua",
         .summary = .{ .text = "lua" },
         .body = &body,
@@ -3433,7 +3433,7 @@ test "drawing an open call twice while a grammar loads keeps first surface cells
     const call_body = [_]ui_content.Part{try ui_content.textPart(arena, "text/x-lua", call_src)};
     const result_body = [_]ui_content.Part{try ui_content.textPart(arena, "text/x-lua", result_src)};
     owned.apply(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), testing.allocator, .{
-        .id = "call",
+        .call_id = "call",
         .name = "lua",
         .summary = .{ .text = "lua" },
         .body = &call_body,
@@ -3496,7 +3496,7 @@ test "tool_result arriving after call highlight still renders result body" {
     owned.languages = &languages;
     const call_body = [_]ui_content.Part{try ui_content.textPart(arena, "text/plain", "call body")};
     owned.apply(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), testing.allocator, .{
-        .id = "call",
+        .call_id = "call",
         .name = "bash",
         .summary = .{ .text = "echo hi" },
         .body = &call_body,
@@ -3535,7 +3535,7 @@ test "a group renders only the chevron icon" {
         .{ .id = "c3", .name = "edit", .icon = "pencil" },
     }) |entry| {
         owned.apply(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), testing.allocator, .{
-            .id = entry.id,
+            .call_id = entry.id,
             .name = entry.name,
             .icon = entry.icon,
             .summary = .{ .text = "a.zig" },

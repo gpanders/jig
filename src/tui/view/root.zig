@@ -4601,7 +4601,7 @@ test "focus stops at each foldable part of an open call's result" {
     const transcript = &draw_state.transcript;
     const view = &draw_state.view;
     transcript.apply(.{ .tool_call = .{
-        .id = try gpa.dupe(u8, "c"),
+        .call_id = try gpa.dupe(u8, "c"),
         .name = try gpa.dupe(u8, "test"),
         .summary = try .init(gpa, &.{.{ .text = "run" }}),
     } });

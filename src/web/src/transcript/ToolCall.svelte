@@ -23,7 +23,7 @@
   const mode = $derived(app.options.tool_presentation);
   const icon = $derived((mode === "icon" || mode === "both") && !!resolveIcon(tool.call.icon, app.options.icons));
   const name = $derived(toolLabel(mode, tool.call.name, icon));
-  const job = $derived(jobOf(pane.connection.jobs, tool.call.id));
+  const job = $derived(jobOf(pane.connection.jobs, tool.call.call_id));
   const status = $derived(shownState(pane.connection.jobs, tool));
   const markState = $derived<MarkState>(
     status === "running" && job != null && !job.status ? "background" : status,
@@ -54,7 +54,7 @@
   const calls = $derived(visibleChildren.length);
   const spawned = $derived.by(() => {
     for (const agent of pane.connection.agents.values()) {
-      if (agent.call_id === tool.call.id) return agent;
+      if (agent.call_id === tool.call.call_id) return agent;
     }
     return null;
   });
@@ -96,7 +96,7 @@
 </script>
 
 {#if tool.held !== "hidden"}
-<div class="tool" data-call={tool.call.id}>
+<div class="tool" data-call={tool.call.call_id}>
   <div class="row">
     <button
       type="button"
@@ -152,7 +152,7 @@
           class:stop={icon === "stop"}
           title={action.description || action.label || action.name}
           aria-label={action.label || action.name}
-          onclick={() => pane.runOnCall(action.name, tool.call.id)}
+          onclick={() => pane.runOnCall(action.name, tool.call.call_id)}
         >
           {#if icon}
             <Icon name={icon} />

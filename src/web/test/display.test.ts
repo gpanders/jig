@@ -259,7 +259,7 @@ test("Transcript handles live and replayed display items and breaks coalesced to
   const transcript = new Transcript(host);
   transcript.handle({
     method: "tool_call",
-    params: { id: "c1", name: "read", summary: { text: "a.zig" }, body: [] },
+    params: { call_id: "c1", name: "read", summary: { text: "a.zig" }, body: [] },
   });
   transcript.handle({
     method: "display",
@@ -270,7 +270,7 @@ test("Transcript handles live and replayed display items and breaks coalesced to
   });
   transcript.handle({
     method: "tool_call",
-    params: { id: "c2", name: "read", summary: { text: "b.zig" }, body: [] },
+    params: { call_id: "c2", name: "read", summary: { text: "b.zig" }, body: [] },
   });
 
   assert.equal(transcript.items.length, 3);
@@ -308,7 +308,7 @@ test("Transcript updates a streaming tool_call in place and removes discarded ca
   const transcript = new Transcript({ running: () => true, fetch: () => {} });
   transcript.handle({
     method: "tool_call",
-    params: { id: "c1", parent: null, name: "display", summary: { text: "", runs: [] }, body: [], streaming: true },
+    params: { call_id: "c1", parent: null, name: "display", summary: { text: "", runs: [] }, body: [], streaming: true },
   });
   transcript.handle({
     method: "tool_progress",
@@ -325,7 +325,7 @@ test("Transcript updates a streaming tool_call in place and removes discarded ca
   transcript.handle({
     method: "tool_call",
     params: {
-      id: "c1",
+      call_id: "c1",
       parent: null,
       name: "display",
       summary: { text: "walkthrough: Demo", runs: [] },
@@ -342,7 +342,7 @@ test("Transcript updates a streaming tool_call in place and removes discarded ca
 
   transcript.handle({
     method: "tool_call",
-    params: { id: "c2", parent: null, name: "status", summary: { text: "", runs: [] }, body: [], streaming: true },
+    params: { call_id: "c2", parent: null, name: "status", summary: { text: "", runs: [] }, body: [], streaming: true },
   });
   assert.equal(transcript.items.length, 1);
   assert.equal(transcript.items[0].kind, "group");
@@ -350,7 +350,7 @@ test("Transcript updates a streaming tool_call in place and removes discarded ca
   transcript.handle({ method: "stream_discarded", params: { text: 0, thinking: 0, calls: ["c2"] } });
   assert.equal(transcript.items.length, 1);
   assert.equal(transcript.items[0].kind, "tool");
-  if (transcript.items[0].kind === "tool") assert.equal(transcript.items[0].call.id, "c1");
+  if (transcript.items[0].kind === "tool") assert.equal(transcript.items[0].call.call_id, "c1");
   transcript.dispose();
 });
 
@@ -391,7 +391,7 @@ test("Transcript refresh replay keeps items visible, preserves unchanged objects
 
   const base: Parameters<Transcript["handle"]>[0][] = [
     { method: "user_message", params: { text: "hello", time: 1000, images: [] } },
-    { method: "tool_call", params: { id: "c1", parent: null, name: "read", summary: empty, body: [] } },
+    { method: "tool_call", params: { call_id: "c1", parent: null, name: "read", summary: empty, body: [] } },
     { method: "tool_result", params: { call_id: "c1", is_error: false, summary: empty, body: [], time: 1001, elapsed_ms: 5 } },
     { method: "reply", params: { text: "world", thinking: "", time: 1002 } },
   ];
@@ -457,7 +457,7 @@ test("Transcript refresh replay carries open state on updated tool calls and swa
 
   transcript.handle({ method: "replay_started", params: { prepend: false } });
   transcript.handle({ method: "user_message", params: { text: "run", time: 1000, images: [] } });
-  transcript.handle({ method: "tool_call", params: { id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_call", params: { call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_started", params: { call_id: "c1", started_ms: 1001, actions: [] } });
   transcript.handle({ method: "replay_ended", params: { cursor: null } });
 
@@ -467,7 +467,7 @@ test("Transcript refresh replay carries open state on updated tool calls and swa
 
   transcript.handle({ method: "replay_started", params: { prepend: false } });
   transcript.handle({ method: "user_message", params: { text: "run", time: 1000, images: [] } });
-  transcript.handle({ method: "tool_call", params: { id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_call", params: { call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_started", params: { call_id: "c1", started_ms: 1001, actions: [] } });
   transcript.handle({ method: "tool_result", params: { call_id: "c1", is_error: false, summary: empty, body: [], time: 1005, elapsed_ms: 4 } });
   transcript.handle({ method: "reply", params: { text: "done", thinking: "", time: 1006 } });
@@ -560,7 +560,7 @@ test("Transcript refresh replay matches live-streamed items against replayed jou
   const body = [{ bundle: { "text/plain": "line 1\nline 2\n" } }];
 
   transcript.prompt("run", 1000);
-  transcript.handle({ method: "tool_call", params: { id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_call", params: { call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_started", params: { call_id: "c1", started_ms: 1001, actions: [] } });
   transcript.handle({ method: "tool_output", params: { call_id: "c1", text: "line 1\nline 2\n" } });
   transcript.handle({ method: "tool_result", params: { call_id: "c1", is_error: false, summary: empty, body, time: 1050, elapsed_ms: 49 } });
@@ -574,7 +574,7 @@ test("Transcript refresh replay matches live-streamed items against replayed jou
 
   transcript.handle({ method: "replay_started", params: { prepend: false } });
   transcript.handle({ method: "user_message", params: { text: "run", time: 1003, images: [] } });
-  transcript.handle({ method: "tool_call", params: { id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_call", params: { call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_result", params: { call_id: "c1", is_error: false, summary: empty, body, time: 1050, elapsed_ms: 49 } });
   transcript.handle({ method: "reply", params: { text: "done", thinking: "", time: 1090 } });
   transcript.handle({ method: "replay_ended", params: { cursor: null } });

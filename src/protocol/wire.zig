@@ -427,13 +427,13 @@ test "every message is one line and reads back as the same message" {
         .{ .text_delta = "" },
         .{ .thinking_delta = "hm" },
         .{ .tool_call = .{
-            .id = "call-1",
+            .call_id = "call-1",
             .name = "bash",
             .icon = "terminal",
             .summary = block,
             .body = &.{.{ .bundle = block_bundle }},
         } },
-        .{ .tool_call = .{ .id = "", .name = "", .summary = .{} } },
+        .{ .tool_call = .{ .call_id = "", .name = "", .summary = .{} } },
         .{ .tool_started = .{
             .call_id = "call-1",
             .started_ms = 1_794_000_000_123,

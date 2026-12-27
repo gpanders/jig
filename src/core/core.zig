@@ -8700,7 +8700,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
         var saw_nested_start = false;
         var saw_nested_result = false;
         for (harness.log.events.items) |event| switch (event) {
-            .tool_call => |call| if (std.mem.eql(u8, call.id, "call-cm/1")) {
+            .tool_call => |call| if (std.mem.eql(u8, call.call_id, "call-cm/1")) {
                 saw_nested_call = true;
                 try testing.expectEqualStrings("call-cm", call.parent.?);
                 try testing.expectEqualStrings("read", call.name);
@@ -8736,7 +8736,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
         var replayed_call = false;
         var replayed_result = false;
         for (second.events.items) |event| switch (event) {
-            .tool_call => |call| if (std.mem.eql(u8, call.id, "call-cm/1")) {
+            .tool_call => |call| if (std.mem.eql(u8, call.call_id, "call-cm/1")) {
                 replayed_call = true;
                 try testing.expectEqualStrings("call-cm", call.parent.?);
                 try testing.expectEqualStrings("read", call.name);
@@ -9396,7 +9396,7 @@ test "a subscriber without stream gets each reply whole after its calls are reco
         try testing.expectEqualStrings("calling", first.text);
         try testing.expect(indexOf(&sub, .reply, 0).? < indexOf(&sub, .tool_call, 0).?);
         try testing.expect(indexOf(&sub, .tool_call, 0).? < indexOf(&sub, .tool_result, 0).?);
-        try testing.expectEqualStrings("n", sub.events.items[indexOf(&sub, .tool_call, 0).?].tool_call.id);
+        try testing.expectEqualStrings("n", sub.events.items[indexOf(&sub, .tool_call, 0).?].tool_call.call_id);
         try testing.expectEqualStrings("ok", sub.events.items[indexOf(&sub, .reply, 1).?].reply.text);
     }
 }
@@ -10208,7 +10208,7 @@ const Shown = struct {
                 if (reply.thinking.len > 0) try shown.add(.thinking, reply.thinking, false);
                 if (reply.text.len > 0) try shown.add(.text, reply.text, false);
             },
-            .tool_call => |call| try shown.add(.call, call.id, false),
+            .tool_call => |call| try shown.add(.call, call.call_id, false),
             .tool_result => |result| try shown.add(.result, result.call_id, false),
             .stream_discarded => return error.TestUnexpectedResult,
             else => {},
@@ -10432,7 +10432,7 @@ test "an attach during a streaming reply replays the reply so far" {
         const events = second.events.items;
         try testing.expectEqualStrings("hm", events[6].thinking_delta);
         try testing.expectEqualStrings("partial", events[7].text_delta);
-        try testing.expectEqualStrings("call-1", events[8].tool_call.id);
+        try testing.expectEqualStrings("call-1", events[8].tool_call.call_id);
         try testing.expectEqualStrings("done", events[12].text_delta);
     }
 }
@@ -19667,14 +19667,14 @@ test "background lua nests its tool calls under the lua call and not its child a
         for (harness.log.events.items) |ev| {
             switch (ev) {
                 .tool_call => |call| {
-                    if (std.mem.eql(u8, call.id, "l1")) {
+                    if (std.mem.eql(u8, call.call_id, "l1")) {
                         try testing.expectEqual(@as(?[]const u8, null), call.parent);
                         saw_lua = true;
-                    } else if (std.mem.eql(u8, call.id, "l1/1")) {
+                    } else if (std.mem.eql(u8, call.call_id, "l1/1")) {
                         try testing.expectEqualStrings("l1", call.parent.?);
                         try testing.expectEqualStrings("agent.spawn", call.name);
                         saw_nested_agent = true;
-                    } else if (std.mem.endsWith(u8, call.id, "/r1")) return error.TestUnexpectedResult;
+                    } else if (std.mem.endsWith(u8, call.call_id, "/r1")) return error.TestUnexpectedResult;
                 },
                 .tool_started => |start| {
                     if (std.mem.eql(u8, start.call_id, "l1/1")) saw_nested_agent_start = true;
@@ -19777,13 +19777,13 @@ test "a root replay during background lua shows the nested agent call and not th
         for (late.events.items) |ev| {
             switch (ev) {
                 .tool_call => |call| {
-                    if (std.mem.eql(u8, call.id, "l1")) {
+                    if (std.mem.eql(u8, call.call_id, "l1")) {
                         saw_lua = true;
-                    } else if (std.mem.eql(u8, call.id, "l1/1")) {
+                    } else if (std.mem.eql(u8, call.call_id, "l1/1")) {
                         try testing.expectEqualStrings("l1", call.parent.?);
                         try testing.expectEqualStrings("agent.spawn", call.name);
                         saw_nested_agent = true;
-                    } else if (std.mem.endsWith(u8, call.id, "/r1")) {
+                    } else if (std.mem.endsWith(u8, call.call_id, "/r1")) {
                         return error.TestUnexpectedResult;
                     }
                 },
@@ -19882,7 +19882,7 @@ test "a child replay during background lua matches live nested call parent ids" 
         for (late.events.items) |ev| {
             switch (ev) {
                 .tool_call => |call| {
-                    if (std.mem.eql(u8, call.id, expected_lua_id)) {
+                    if (std.mem.eql(u8, call.call_id, expected_lua_id)) {
                         saw_replayed_lua = true;
                     } else if (call.parent) |parent| {
                         if (std.mem.eql(u8, call.name, "read")) {
@@ -19995,10 +19995,10 @@ test "a root replay while a detached agent from lua runs shows its nested call a
         for (late.events.items) |ev| {
             switch (ev) {
                 .tool_call => |call| {
-                    if (std.mem.eql(u8, call.id, "l1/1")) {
+                    if (std.mem.eql(u8, call.call_id, "l1/1")) {
                         try testing.expectEqualStrings("l1", call.parent.?);
                         saw_nested_agent = true;
-                    } else if (std.mem.endsWith(u8, call.id, "/r1")) {
+                    } else if (std.mem.endsWith(u8, call.call_id, "/r1")) {
                         return error.TestUnexpectedResult;
                     }
                 },
@@ -31167,7 +31167,7 @@ test "streaming tool calls emit placeholder, progress, completed replacement, an
         var saw_progress = false;
         var saw_final = false;
         for (harness.log.events.items) |ev| switch (ev) {
-            .tool_call => |call| if (std.mem.eql(u8, call.id, "call-1")) {
+            .tool_call => |call| if (std.mem.eql(u8, call.call_id, "call-1")) {
                 if (call.streaming) {
                     saw_streaming = true;
                     try testing.expectEqualStrings("rendered arg", call.summary.text);
@@ -31225,7 +31225,7 @@ test "fast streaming tool calls are debounced without emitting streaming placeho
 
         var saw_final = false;
         for (harness.log.events.items) |ev| switch (ev) {
-            .tool_call => |call| if (std.mem.eql(u8, call.id, "call-fast")) {
+            .tool_call => |call| if (std.mem.eql(u8, call.call_id, "call-fast")) {
                 try testing.expect(!call.streaming);
                 saw_final = true;
             },
@@ -31295,10 +31295,10 @@ test "slow streaming built-in tool call renders partial arguments live" {
         var saw_write_final = false;
         var saw_edit_final = false;
         for (harness.log.events.items) |ev| switch (ev) {
-            .tool_call => |call| if (std.mem.eql(u8, call.id, "call-w")) {
+            .tool_call => |call| if (std.mem.eql(u8, call.call_id, "call-w")) {
                 try testing.expectEqualStrings("src/demo.zig", call.summary.text);
                 if (call.streaming) saw_write_partial = true else saw_write_final = true;
-            } else if (std.mem.eql(u8, call.id, "call-e")) {
+            } else if (std.mem.eql(u8, call.call_id, "call-e")) {
                 try testing.expectEqualStrings("src/app.zig", call.summary.text);
                 if (call.streaming) saw_edit_partial = true else saw_edit_final = true;
             },
@@ -31366,7 +31366,7 @@ test "streaming hidden tool call never emits a placeholder when render_call retu
         try harness.log.waitForRunEnds(1);
 
         for (harness.log.events.items) |ev| switch (ev) {
-            .tool_call => |call| if (std.mem.eql(u8, call.id, "call-h")) return error.TestUnexpectedResult,
+            .tool_call => |call| if (std.mem.eql(u8, call.call_id, "call-h")) return error.TestUnexpectedResult,
             .tool_progress => |prog| if (std.mem.eql(u8, prog.call_id, "call-h")) return error.TestUnexpectedResult,
             .stream_discarded => |d| for (d.calls) |id| if (std.mem.eql(u8, id, "call-h")) {
                 return error.TestUnexpectedResult;
@@ -31453,7 +31453,7 @@ test "mid-stream attach replays an in-progress streaming tool call and its progr
         var saw_streaming = false;
         var saw_progress = false;
         for (late.events.items) |ev| switch (ev) {
-            .tool_call => |call| if (std.mem.eql(u8, call.id, "call-live") and call.streaming) {
+            .tool_call => |call| if (std.mem.eql(u8, call.call_id, "call-live") and call.streaming) {
                 saw_streaming = true;
             },
             .tool_progress => |prog| if (std.mem.eql(u8, prog.call_id, "call-live")) {

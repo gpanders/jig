@@ -7,7 +7,7 @@ import type { Tool } from "../src/transcript/model.svelte.ts";
 function fakeTool(id: string, name: string, state: Tool["state"] = "done", held: Tool["held"] = "none"): Tool {
   return {
     kind: "tool",
-    call: { id, parent: null, name, summary: { text: "", runs: [] }, body: [] },
+    call: { call_id: id, parent: null, name, summary: { text: "", runs: [] }, body: [] },
     state,
     held,
   } as unknown as Tool;
@@ -25,7 +25,7 @@ test("partitionToolGroup leaves 1 to 3 calls standalone by default and groups 4 
   assert.equal(settled.length, 1);
   assert.equal(settled[0].kind, "group");
   if (settled[0].kind === "group") {
-    assert.deepEqual(settled[0].calls.map((c) => c.call.id), ["1", "2", "3", "4"]);
+    assert.deepEqual(settled[0].calls.map((c) => c.call.call_id), ["1", "2", "3", "4"]);
   }
 });
 
@@ -43,7 +43,7 @@ test("partitionToolGroup separates running calls and the active tail while group
   ];
   const segments = partitionToolGroup(calls, true, 2);
   assert.deepEqual(
-    segments.map((s) => (s.kind === "single" ? ["single", s.tool.call.id] : ["group", s.calls.map((c) => c.call.id)])),
+    segments.map((s) => (s.kind === "single" ? ["single", s.tool.call.call_id] : ["group", s.calls.map((c) => c.call.call_id)])),
     [
       ["group", ["1", "2", "3"]],
       ["single", "4"],
@@ -72,7 +72,7 @@ test("active groups roll after tail + min results and coalesce failures past the
   const calls = Array.from({ length: 8 }, (_, i) => fakeTool(String(i), "read", i === 3 ? "failed" : "done"));
   const rows = (n: number, active = true, min = defaultToolGroupMin) =>
     partitionToolGroup(calls.slice(0, n), active, min)
-      .map((s) => (s.kind === "group" ? s.calls.length : s.tool.call.id));
+      .map((s) => (s.kind === "group" ? s.calls.length : s.tool.call.call_id));
   assert.deepEqual(rows(6), ["0", "1", "2", "3", "4", "5"]);
   assert.deepEqual(rows(7), [4, "4", "5", "6"]);
   assert.deepEqual(rows(7, false), [7]);
@@ -85,7 +85,7 @@ test("active groups roll after tail + min results and coalesce failures past the
 
 test("active groups coalesce the earliest tail item when a new visible call starts", () => {
   const rows = (calls: Tool[], min = 2) => partitionToolGroup(calls, true, min)
-    .map((s) => (s.kind === "group" ? s.calls.length : s.tool.call.id));
+    .map((s) => (s.kind === "group" ? s.calls.length : s.tool.call.call_id));
 
   const fourDone = [
     fakeTool("0", "read"),
@@ -106,7 +106,7 @@ test("an active group coalesces failed calls past the tail while keeping the tai
   const calls = Array.from({ length: 7 }, (_, i) => fakeTool(String(i), "db.search", "failed"));
   const active = partitionToolGroup(calls, true);
   assert.deepEqual(
-    active.map((s) => (s.kind === "group" ? s.calls.length : s.tool.call.id)),
+    active.map((s) => (s.kind === "group" ? s.calls.length : s.tool.call.call_id)),
     [4, "4", "5", "6"],
   );
   const settled = partitionToolGroup(calls, false);

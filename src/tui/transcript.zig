@@ -963,7 +963,7 @@ pub const Transcript = struct {
                 self.discardStream(discard.text, discard.thinking, discard.calls);
             },
             .tool_call => |call| {
-                if (self.findToolResult(call.id)) |existing| {
+                if (self.findToolResult(call.call_id)) |existing| {
                     if (existing.state == .running) {
                         self.updateToolCall(existing, call);
                         return;
@@ -977,7 +977,7 @@ pub const Transcript = struct {
                 }
                 const pos = if (nested) placed else self.items.items.len;
                 self.insertTool(pos, .{
-                    .id = call.id,
+                    .id = call.call_id,
                     .parent = call.parent,
                     .name = call.name,
                     .icon = call.icon,
@@ -1377,7 +1377,7 @@ pub const Transcript = struct {
         tool: *ToolResult,
         call: @FieldType(protocol.Message, "tool_call"),
     ) void {
-        self.gpa.free(call.id);
+        self.gpa.free(call.call_id);
         if (call.parent) |parent| self.gpa.free(parent);
         self.gpa.free(tool.name);
         tool.name = call.name;
@@ -2541,7 +2541,7 @@ const testing = std.testing;
 fn makeCall(gpa: std.mem.Allocator, id: []const u8) !protocol.Message {
     return .{
         .tool_call = .{
-            .id = try gpa.dupe(u8, id),
+            .call_id = try gpa.dupe(u8, id),
             .name = try gpa.dupe(u8, "bash"),
             .summary = try .init(gpa, &.{.{ .text = id }}),
         },
@@ -3355,7 +3355,7 @@ test "tool_call OOM at every insertTool tripwire point frees call.body without d
         const body = try gpa.alloc(ui_content.Part, 1);
         body[0] = .{ .bundle = .{ .entries = entries } };
         transcript.apply(.{ .tool_call = .{
-            .id = try gpa.dupe(u8, "call-oom"),
+            .call_id = try gpa.dupe(u8, "call-oom"),
             .name = try gpa.dupe(u8, "edit"),
             .summary = try .init(gpa, &.{.{ .text = "edit" }}),
             .body = body,
@@ -3601,7 +3601,7 @@ test "hidden child calls are not counted on their parent until shown" {
     _ = try transcript.present(1000);
     _ = try transcript.present(1200);
     transcript.apply(.{ .tool_call = .{
-        .id = try gpa.dupe(u8, "child"),
+        .call_id = try gpa.dupe(u8, "child"),
         .parent = try gpa.dupe(u8, "parent"),
         .name = try gpa.dupe(u8, "read"),
         .summary = try .init(gpa, &.{.{ .text = "a.zig" }}),
@@ -3623,7 +3623,7 @@ test "streaming tool_call updates in place when completed call arrives" {
     defer transcript.deinit();
 
     transcript.apply(.{ .tool_call = .{
-        .id = try gpa.dupe(u8, "c1"),
+        .call_id = try gpa.dupe(u8, "c1"),
         .name = try gpa.dupe(u8, "display"),
         .summary = .{},
         .streaming = true,
@@ -3638,7 +3638,7 @@ test "streaming tool_call updates in place when completed call arrives" {
     try testing.expectEqualStrings("generating\u{2026} 4 KB", transcript.items.items[0].tool.progress);
 
     transcript.apply(.{ .tool_call = .{
-        .id = try gpa.dupe(u8, "c1"),
+        .call_id = try gpa.dupe(u8, "c1"),
         .name = try gpa.dupe(u8, "display"),
         .summary = try .init(gpa, &.{.{ .text = "walkthrough: Demo" }}),
         .streaming = false,
@@ -3656,7 +3656,7 @@ test "stream_discarded removes discarded streaming tool calls without leaking" {
     defer transcript.deinit();
 
     transcript.apply(.{ .tool_call = .{
-        .id = try gpa.dupe(u8, "c1"),
+        .call_id = try gpa.dupe(u8, "c1"),
         .name = try gpa.dupe(u8, "display"),
         .summary = .{},
         .streaming = true,
@@ -3766,7 +3766,7 @@ test "tool visualState transitions through pending, running, background, and set
     defer transcript.deinit();
 
     transcript.apply(.{ .tool_call = .{
-        .id = try gpa.dupe(u8, "c1"),
+        .call_id = try gpa.dupe(u8, "c1"),
         .name = try gpa.dupe(u8, "bash"),
         .summary = .{},
         .streaming = true,

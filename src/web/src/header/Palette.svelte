@@ -189,7 +189,7 @@
         if (tool.state !== "running") continue;
         for (const action of tool.actions) {
           const label = `${action.label} · ${tool.call.name} ${tool.call.summary.text}`;
-          add(label, () => pane.runOnCall(action.name, tool.call.id));
+          add(label, () => pane.runOnCall(action.name, tool.call.call_id));
         }
       }
     }

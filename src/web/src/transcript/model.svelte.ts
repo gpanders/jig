@@ -492,7 +492,7 @@ class Builder {
   }
 
   call(call: Call) {
-    const existing = this.tools.get(call.id);
+    const existing = this.tools.get(call.call_id);
     if (existing && (existing.state === "pending" || existing.state === "running")) {
       existing.call = call;
       existing.inputFolds.retain(call.body);
@@ -505,7 +505,7 @@ class Builder {
     }
     existing?.dispose();
     const tool = new Tool(call, this.streaming);
-    this.tools.set(call.id, tool);
+    this.tools.set(call.call_id, tool);
     const parent = call.parent ? this.tools.get(call.parent) : undefined;
     if (parent) {
       parent.children.push(tool);
@@ -586,7 +586,7 @@ export function jobOf(jobs: Map<string, Job>, id: string): Job | undefined {
 
 /** A call's state, counting the job that it moved to the background. */
 export function stateOf(jobs: Map<string, Job>, tool: Tool): Tool["state"] {
-  const job = jobOf(jobs, tool.call.id);
+  const job = jobOf(jobs, tool.call.call_id);
   if (!job) return tool.state;
   if (!job.status) return "running";
   return jobFailed(job) ? "failed" : "done";
@@ -870,10 +870,10 @@ export class Transcript {
       restoreAgentMessageExpansion(removed, added);
       collectTools(removed, (tool) => {
         tool.dispose();
-        this.tools.delete(tool.call.id);
+        this.tools.delete(tool.call.call_id);
       });
       collectTools(skipped, (tool) => tool.dispose());
-      collectTools(added, (tool) => this.tools.set(tool.call.id, tool));
+      collectTools(added, (tool) => this.tools.set(tool.call.call_id, tool));
 
       this.items.splice(base + matched, removed.length, ...added);
       this.refreshes += 1;
@@ -977,7 +977,7 @@ function sameJson(a: unknown, b: unknown): boolean {
 
 function sameTool(a: Tool, b: Tool): boolean {
   if (
-    a.call.id !== b.call.id ||
+    a.call.call_id !== b.call.call_id ||
     a.state !== b.state ||
     a.streaming !== b.streaming ||
     a.elapsedMs !== b.elapsedMs ||

@@ -1685,7 +1685,7 @@ test "a running call renders stop and background icons and records action clicks
     var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
     transcript.apply(.{ .tool_call = .{
-        .id = try testing.allocator.dupe(u8, "c1"),
+        .call_id = try testing.allocator.dupe(u8, "c1"),
         .name = try testing.allocator.dupe(u8, "lua"),
         .summary = try .init(testing.allocator, &.{.{ .text = "run task" }}),
     } });
@@ -1774,7 +1774,7 @@ test "each part of an open call has a copy button inside the box that text wraps
     const note = (try content.segmentsPart(arena, try content.role(arena, "in /tmp", .muted))) orelse
         return error.TestUnexpectedResult;
     transcript.apply(.{ .tool_call = .{
-        .id = "c1",
+        .call_id = "c1",
         .name = "bash",
         .summary = try .init(arena, &.{.{ .text = "seq 5" }}),
         .body = try content.dupeBody(arena, &.{
@@ -1831,7 +1831,7 @@ test "copy buttons for call and output stay pinned in their sections while outpu
 
     var transcript: transcripts.Transcript = .init(arena);
     transcript.apply(.{ .tool_call = .{
-        .id = "c1",
+        .call_id = "c1",
         .name = "bash",
         .summary = try .init(arena, &.{.{ .text = "a\nb\nc" }}),
     } });
@@ -1864,7 +1864,7 @@ test "the footer of a cut off body shows its line count and toggles its full hei
 
     var transcript: transcripts.Transcript = .init(arena);
     transcript.apply(.{ .tool_call = .{
-        .id = "c1",
+        .call_id = "c1",
         .name = "bash",
         .summary = try .init(arena, &.{.{ .text = "seq 5" }}),
     } });
@@ -1921,7 +1921,7 @@ test "an open call's copy button renders at 2-column icon width and animates whe
     var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
     transcript.apply(.{ .tool_call = .{
-        .id = try testing.allocator.dupe(u8, "c1"),
+        .call_id = try testing.allocator.dupe(u8, "c1"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .summary = try .init(testing.allocator, &.{.{ .text = "echo hi" }}),
     } });

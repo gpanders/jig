@@ -546,7 +546,7 @@ pub const ReplayCollector = struct {
             .tool_call => |call| {
                 if (self.in_reply and self.include_tools) {
                     try self.cur_tools.append(self.arena, .{
-                        .id = try self.arena.dupe(u8, call.id),
+                        .id = try self.arena.dupe(u8, call.call_id),
                         .name = try self.arena.dupe(u8, call.name),
                         .summary = try blockText(self.arena, call.summary),
                     });
@@ -1206,7 +1206,7 @@ test "ReplayCollector reconstructs turns from replies and optionally collects to
     try col.apply(.{ .user_message = .{ .text = "hi", .time = 10 } });
     try col.apply(.{ .reply = .{ .time = 20, .thinking = "hm", .text = "hello world" } });
     try col.apply(.{ .tool_call = .{
-        .id = "c1",
+        .call_id = "c1",
         .name = "bash",
         .summary = .{ .text = "echo ok" },
     } });
@@ -1240,7 +1240,7 @@ test "ReplayCollector reconstructs turns from replies and optionally collects to
     try no_tools.apply(.{ .user_message = .{ .text = "run it", .time = 1 } });
     try no_tools.apply(.{ .reply = .{ .time = 2, .thinking = "", .text = "" } });
     try no_tools.apply(.{ .tool_call = .{
-        .id = "c2",
+        .call_id = "c2",
         .name = "bash",
         .summary = .{ .text = "ls" },
     } });

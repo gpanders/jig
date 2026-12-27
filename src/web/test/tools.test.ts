@@ -11,7 +11,7 @@ app.set("tools", "collapsed");
 const empty = { text: "", runs: [] };
 
 function call(transcript: Transcript, id: string) {
-  transcript.handle({ method: "tool_call", params: { id, parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_call", params: { call_id: id, parent: null, name: "bash", summary: empty, body: [] } });
   return transcript.tools.get(id) as Tool;
 }
 
@@ -114,7 +114,7 @@ test("replayed and older paginated calls show immediately without scheduling tim
     transcript.handle({ method: "replay_started", params: { prepend: false } });
     transcript.handle({
       method: "tool_call",
-      params: { id: "done-replayed", parent: null, name: "read", summary: empty, body: [] },
+      params: { call_id: "done-replayed", parent: null, name: "read", summary: empty, body: [] },
     });
     transcript.handle({
       method: "tool_result",
@@ -122,7 +122,7 @@ test("replayed and older paginated calls show immediately without scheduling tim
     });
     transcript.handle({
       method: "tool_call",
-      params: { id: "running-replayed", parent: null, name: "bash", summary: empty, body: [] },
+      params: { call_id: "running-replayed", parent: null, name: "bash", summary: empty, body: [] },
     });
     transcript.handle({ method: "replay_ended", params: { cursor: null } });
 
@@ -144,7 +144,7 @@ test("replayed and older paginated calls show immediately without scheduling tim
     transcript.handle({ method: "replay_started", params: { prepend: true } });
     transcript.handle({
       method: "tool_call",
-      params: { id: "older-call", parent: null, name: "read", summary: empty, body: [] },
+      params: { call_id: "older-call", parent: null, name: "read", summary: empty, body: [] },
     });
     transcript.handle({ method: "replay_ended", params: { cursor: null } });
     assert.equal(transcript.buildOlder(), true);
@@ -244,7 +244,7 @@ test("paged replay groups calls as a single replay does", () => {
       messages.push({ method: "thinking_delta", params: "hmm" });
     }
     if (index % 3 !== 1) starts.push(messages.length);
-    messages.push({ method: "tool_call", params: { id, parent: null, name: "bash", summary: empty, body: [] } });
+    messages.push({ method: "tool_call", params: { call_id: id, parent: null, name: "bash", summary: empty, body: [] } });
     messages.push({
       method: "tool_result",
       params: { call_id: id, is_error: index === 7, summary: empty, body: [], time: 0, elapsed_ms: null },
@@ -253,8 +253,8 @@ test("paged replay groups calls as a single replay does", () => {
   messages.push({ method: "reply", params: { text: "done", thinking: "", time: 2 } });
 
   const shape = (transcript: Transcript) => transcript.items.map((item) =>
-    item.kind === "group" ? `group:${item.calls.map((tool) => tool.call.id).join(",")}:${item.current}`
-    : item.kind === "tool" ? `tool:${item.call.id}`
+    item.kind === "group" ? `group:${item.calls.map((tool) => tool.call.call_id).join(",")}:${item.current}`
+    : item.kind === "tool" ? `tool:${item.call.call_id}`
     : item.kind
   );
   const replay = (transcript: Transcript, page: TranscriptMessage[], prepend: boolean, cursor: number | null) => {
@@ -310,11 +310,11 @@ test("formatToolElapsed hides durations that would render as zero", () => {
 test("whitespace-only replies and deltas do not insert empty items or split tool groups", () => {
   const transcript = new Transcript({ running: () => true, fetch: () => {} });
   transcript.handle({ method: "replay_started", params: { prepend: false } });
-  transcript.handle({ method: "tool_call", params: { id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_call", params: { call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_result", params: { call_id: "c1", is_error: false, summary: empty, body: [], time: 1, elapsed_ms: null } });
   transcript.handle({ method: "reply", params: { text: "\n", thinking: "  \n", time: 2 } });
   transcript.handle({ method: "reply", params: { text: "   \n\n", thinking: "", time: 3 } });
-  transcript.handle({ method: "tool_call", params: { id: "c2", parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_call", params: { call_id: "c2", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_result", params: { call_id: "c2", is_error: false, summary: empty, body: [], time: 4, elapsed_ms: null } });
   transcript.handle({ method: "replay_ended", params: { cursor: null } });
 
