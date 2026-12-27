@@ -67,7 +67,9 @@ For messages with `agent` equal to the root ID, start a new reply at `reply_star
 {"method":"text_delta","agent":"SESSION","params":"pong"}
 ```
 
-On `stream_discarded`, remove the last `params.text` bytes from the UTF-8 reply buffer and the last `params.thinking` bytes from the reasoning buffer. Discard the calls whose IDs are in `params.calls`. A tool call can follow the text. Match tool updates and results by call ID. A single run can include several replies. Each new `reply_started` begins a separate reply. With `stream:false`, use the complete `reply` messages instead.
+On `stream_discarded`, remove the last `params.text` bytes from the UTF-8 reply buffer and the last `params.thinking` bytes from the reasoning buffer. Discard the calls whose IDs are in `params.calls`. A tool call can follow the text. Match tool updates and results by call ID. A single run can include several replies. Each new `reply_started` begins a separate reply. One `reply_finished` ends it. With `stream:false`, use the complete `reply` messages instead.
+
+Transcript entries carry an `id`. IDs increase through an agent's transcript. The ID of a streamed reply arrives in `reply_finished`. The reply's tool calls share it. A null ID means that the core cannot send the entry again, so keep the entry in memory.
 
 Show `user_message` as a prompt from the user. Show `post` as text from another sender: an agent, an extension, a client, or jig, as `origin` specifies. A post from an agent has the agent's ID in `from_agent`. Jig's own posts have names without a dot, such as `job_end`. The model receives a post in `<message>` tags, not as a prompt from the user.
 

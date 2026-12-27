@@ -989,7 +989,14 @@ const Clients = struct {
     fn receives(self: *const Clients, serial: u32, agent: []const u8, message: protocol.Message) bool {
         if (self.streams(serial, agent)) return true;
         return switch (message) {
-            .reply_started, .text_delta, .thinking_delta, .stream_discarded, .tool_output, .tool_progress => false,
+            .reply_started,
+            .text_delta,
+            .thinking_delta,
+            .stream_discarded,
+            .reply_finished,
+            .tool_output,
+            .tool_progress,
+            => false,
             .tool_call => |call| call.parent != null,
             .tool_result => !self.dropping,
             else => true,
@@ -1007,6 +1014,7 @@ const Clients = struct {
             .text_delta,
             .thinking_delta,
             .stream_discarded,
+            .reply_finished,
             .reply,
             .tool_call,
             .tool_started,
@@ -1433,7 +1441,6 @@ pub const Node = struct {
         const gpa = self.loop.core.gpa;
         for (self.pending_records.items) |disp| {
             switch (disp.kind) {
-                .display => |parts| session.recordDisplay(parts, disp.time),
                 .surface => |surf| session.recordSurface(
                     surf.id,
                     surf.agent,
@@ -1546,6 +1553,8 @@ pub const Node = struct {
 const Streaming = struct {
     /// The time of the reply's `reply_started`.
     time: ?i64 = null,
+    /// Whether `reply_finished` is still to be sent.
+    open: bool = false,
     thinking: std.ArrayList(u8) = .empty,
     text: std.ArrayList(u8) = .empty,
     /// `tool_call` messages with optional live progress for streaming calls.
@@ -1567,6 +1576,7 @@ const Streaming = struct {
     };
 
     fn clear(self: *Streaming, gpa: Allocator) void {
+        assert(!self.open);
         self.time = null;
         self.thinking.clearRetainingCapacity();
         self.text.clearRetainingCapacity();
@@ -1576,6 +1586,7 @@ const Streaming = struct {
     }
 
     fn deinit(self: *Streaming, gpa: Allocator) void {
+        self.open = false;
         self.clear(gpa);
         self.thinking.deinit(gpa);
         self.text.deinit(gpa);
@@ -1589,7 +1600,6 @@ const PendingRecord = struct {
     kind: Kind,
 
     const Kind = union(enum) {
-        display: []const Journal.Display.Part,
         surface: SurfaceMeta,
         surface_remove: []const u8,
         usage: Core.AuxiliaryUsage,
@@ -1607,7 +1617,6 @@ const PendingRecord = struct {
 
     fn deinit(self: PendingRecord, gpa: Allocator) void {
         switch (self.kind) {
-            .display => |parts| Journal.freeDisplayParts(gpa, parts),
             .surface => |surf| {
                 gpa.free(surf.id);
                 if (surf.agent.len > 0) gpa.free(surf.agent);
@@ -1812,28 +1821,7 @@ pub fn main(core: *Core, root: *Session) void {
             .tool_call => |call| self.recordToolCall(call),
             .tool_result => |result| self.recordToolResult(result),
             .call_finished => |finished| self.callFinished(finished),
-            .display => |disp| {
-                defer core.gpa.free(disp.agent);
-                const target = self.agentWith(disp.agent) orelse {
-                    Journal.freeDisplayParts(core.gpa, disp.parts);
-                    disp.message.deinit(core.gpa);
-                    continue;
-                };
-                switch (target.session.state) {
-                    .owned => |session| {
-                        session.recordDisplay(disp.parts, disp.message.display.time);
-                        Journal.freeDisplayParts(core.gpa, disp.parts);
-                        self.syncIdleCompress(target);
-                    },
-                    .borrowed => {
-                        target.pending_records.append(core.gpa, .{
-                            .time = disp.message.display.time,
-                            .kind = .{ .display = disp.parts },
-                        }) catch Journal.freeDisplayParts(core.gpa, disp.parts);
-                    },
-                }
-                self.received(target, disp.message);
-            },
+            .display => |disp| self.recordDisplay(disp),
             .render_progress => |task| self.dispatchRenderProgress(task),
             .jobs_resumed => {
                 self.workers.ended();
@@ -2956,9 +2944,32 @@ fn callFinished(self: *Loop, finished: Session.Batch.Finished) void {
         }
     }
     outcome.settled = .{ .id = id };
-    const message = session.resultMessage(batch.stream, call_id, result, outcome.elapsed_ms, time) catch
+    const message = session.resultMessage(batch.stream, call_id, result, outcome.elapsed_ms, time, id) catch
         return self.lose(target, .tool_result);
     if (message) |made| self.received(target, made);
+}
+
+/// Records a display and sends it.
+fn recordDisplay(self: *Loop, shown: Core.DisplayEvent) void {
+    const gpa = self.core.gpa;
+    defer gpa.free(shown.agent);
+    defer Journal.freeDisplayParts(gpa, shown.parts);
+    const target = self.agentWith(shown.agent) orelse return shown.message.deinit(gpa);
+    var message = shown.message;
+    if (target.journalRecorder()) |journal| {
+        if (journal.display(shown.parts, message.display.time)) |id| {
+            message.display.id = id;
+        } else |_| {
+            target.unrecorded.store(true, .release);
+            self.sendNoticeTo(
+                target,
+                .err,
+                "cannot write the session file; the session is not recorded from here on",
+            );
+        }
+        self.syncIdleCompress(target);
+    }
+    self.received(target, message);
 }
 
 fn recordToolCall(self: *Loop, call: Core.ToolCallEvent) void {
@@ -2967,27 +2978,30 @@ fn recordToolCall(self: *Loop, call: Core.ToolCallEvent) void {
         call.deinit(gpa);
         return;
     };
+    var id: ?u32 = null;
     if (target.journalRecorder()) |journal| {
         const unscoped_id = self.core.unscopeCallId(target.id, call.call_id);
         const unscoped_parent = if (call.parent_call_id) |p|
             self.core.unscopeCallId(target.id, p)
         else
             null;
-        _ = journal.toolCallRecord(&.{
+        if (journal.toolCallRecord(&.{
             .call_id = unscoped_id,
             .parent_call_id = unscoped_parent,
             .name = call.name,
             .args = call.args,
             .shown = call.shown,
             .time = call.time,
-        }) catch {
+        })) |written| {
+            id = written;
+        } else |_| {
             target.unrecorded.store(true, .release);
             self.sendNoticeTo(
                 target,
                 .err,
                 "cannot write the session file; the session is not recorded from here on",
             );
-        };
+        }
     }
     switch (call.shown) {
         .nothing => call.deinit(gpa),
@@ -2999,6 +3013,7 @@ fn recordToolCall(self: *Loop, call: Core.ToolCallEvent) void {
                 break :blk custom;
             } else call.name;
             self.received(target, .{ .tool_call = .{
+                .id = id,
                 .call_id = call.call_id,
                 .parent = call.parent_call_id,
                 .name = display_name,
@@ -3016,13 +3031,14 @@ fn recordToolResult(self: *Loop, result: Core.ToolResultEvent) void {
         result.deinit(gpa);
         return;
     };
+    var id: ?u32 = null;
     if (target.journalRecorder()) |journal| {
         const unscoped_id = self.core.unscopeCallId(target.id, result.call_id);
         const unscoped_parent = if (result.parent_call_id) |p|
             self.core.unscopeCallId(target.id, p)
         else
             null;
-        _ = journal.toolResultRecord(&.{
+        if (journal.toolResultRecord(&.{
             .call_id = unscoped_id,
             .parent_call_id = unscoped_parent,
             .is_error = result.is_error,
@@ -3031,14 +3047,16 @@ fn recordToolResult(self: *Loop, result: Core.ToolResultEvent) void {
             .time = result.time,
             .elapsed_ms = result.elapsed_ms,
             .details = result.details,
-        }) catch {
+        })) |written| {
+            id = written;
+        } else |_| {
             target.unrecorded.store(true, .release);
             self.sendNoticeTo(
                 target,
                 .err,
                 "cannot write the session file; the session is not recorded from here on",
             );
-        };
+        }
     }
     gpa.free(result.agent);
     if (result.parent_call_id) |p| gpa.free(p);
@@ -3050,6 +3068,7 @@ fn recordToolResult(self: *Loop, result: Core.ToolResultEvent) void {
         return;
     }
     self.received(target, .{ .tool_result = .{
+        .id = id,
         .call_id = result.call_id,
         .is_error = result.is_error,
         .summary = result.summary,
@@ -3113,6 +3132,7 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
     const streaming = &agent.streaming;
     if (message == .reply_started) {
         streaming.time = message.reply_started.time;
+        streaming.open = true;
         streaming.lost = false;
         return;
     }
@@ -6139,14 +6159,37 @@ fn takeInput(self: *Loop, agent: *Node, hook_prompts: Core.Prompts, queued: Core
         for (queued.items()) |prompt| prompt.deinit(gpa);
         return err;
     };
-    if (hook_prompts.len > 0) {
-        agent.session.require().addPrompts(hook_prompts.items(), hook_prompts.time) catch |err| {
-            for (queued.items()) |prompt| prompt.deinit(gpa);
-            return err;
-        };
-    }
+    self.addHookPrompts(agent, hook_prompts) catch |err| {
+        for (queued.items()) |prompt| prompt.deinit(gpa);
+        return err;
+    };
     if (queued.len > 0) {
         try agent.session.require().addPrompts(queued.items(), queued.time);
+    }
+}
+
+/// Records the prompts of `before_run_end` hooks and sends each one. Takes
+/// ownership of them.
+fn addHookPrompts(self: *Loop, agent: *Node, prompts: Core.Prompts) !void {
+    const gpa = self.core.gpa;
+    const time = self.clock();
+    for (prompts.items(), 0..) |prompt, index| {
+        const shown: ?provider.Prompt = prompt.dupe(gpa) catch null;
+        const id = agent.session.require().addPrompt(prompt, time) catch |err| {
+            if (shown) |copy| copy.deinit(gpa);
+            for (prompts.items()[index + 1 ..]) |rest| rest.deinit(gpa);
+            return err;
+        };
+        const copy = shown orelse {
+            self.lose(agent, .user_message);
+            continue;
+        };
+        self.received(agent, .{ .user_message = .{
+            .id = id,
+            .text = copy.text,
+            .images = copy.images,
+            .time = time,
+        } });
     }
 }
 
@@ -6904,16 +6947,6 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
     const core = self.core;
     for (commands, 0..) |command, index| switch (command) {
         .run_hooks => |hooks| return self.runHooks(agent, hooks),
-        .show_prompts => {
-            agent.hook_prompts.time = self.clock();
-            for (agent.hook_prompts.items()) |prompt| {
-                const shown = core.gpa.dupe(u8, prompt.text) catch {
-                    self.lose(agent, .user_message);
-                    continue;
-                };
-                self.received(agent, .{ .user_message = .{ .text = shown, .time = agent.hook_prompts.time } });
-            }
-        },
         .take_input => {
             const hook_prompts = agent.hook_prompts;
             agent.hook_prompts.len = 0;
@@ -7090,6 +7123,7 @@ fn executeRun(
             self.clients.dropping = true;
             defer self.clients.dropping = false;
             _ = agent.session.require().execute(command) catch return self.runOutOfMemory(agent, remaining);
+            if (!keepsText(remaining)) self.finishReply(agent, null);
         },
         .keep_reply, .keep_text => {
             _ = agent.session.require().execute(command) catch return self.runOutOfMemory(agent, remaining);
@@ -7117,7 +7151,7 @@ fn executeRun(
                 agent.stop_reason = null;
             }
             agent.session.require().release();
-            agent.streaming.clear(self.core.gpa);
+            self.clearReply(agent);
         },
         else => {
             const event = agent.session.require().execute(command) catch return self.runOutOfMemory(agent, remaining);
@@ -7131,6 +7165,8 @@ fn executeRun(
 /// without `stream`. Without `whole`, the session kept only its text, and
 /// only when the text is not blank.
 fn sendReply(self: *Loop, agent: *Node, whole: bool) void {
+    const id = agent.session.require().keptReply();
+    self.finishReply(agent, id);
     if (!self.clients.hasFinished(agent.id)) return;
     const gpa = self.core.gpa;
     const streaming = &agent.streaming;
@@ -7139,6 +7175,7 @@ fn sendReply(self: *Loop, agent: *Node, whole: bool) void {
     const text = streaming.text.items;
     if (!whole and std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) return;
     const reply = wire.own(@FieldType(protocol.Message, "reply"), gpa, .{
+        .id = id,
         .time = time,
         .thinking = if (whole) streaming.thinking.items else "",
         .text = text,
@@ -7149,12 +7186,31 @@ fn sendReply(self: *Loop, agent: *Node, whole: bool) void {
     defer streaming.calls.unlockPointers();
     for (streaming.calls.items) |entry| {
         if (entry.message.tool_call.streaming) continue;
-        const copy = wire.own(@FieldType(protocol.Message, "tool_call"), gpa, entry.message.tool_call) catch {
+        var call = entry.message.tool_call;
+        call.id = id;
+        const copy = wire.own(@FieldType(protocol.Message, "tool_call"), gpa, call) catch {
             self.clients.loseFinished(agent.id, .tool_call);
             continue;
         };
         self.clients.sendFinished(gpa, agent.id, .{ .tool_call = copy });
     }
+}
+
+fn keepsText(remaining: []const Agent.Command) bool {
+    for (remaining) |later| if (later == .run and later.run == .keep_text) return true;
+    return false;
+}
+
+/// Ends the reply that streams, if any. `id` is null when it was not recorded.
+fn finishReply(self: *Loop, agent: *Node, id: ?u32) void {
+    if (!agent.streaming.open) return;
+    agent.streaming.open = false;
+    self.sendTo(agent, .{ .reply_finished = .{ .id = id } });
+}
+
+fn clearReply(self: *Loop, agent: *Node) void {
+    self.finishReply(agent, null);
+    agent.streaming.clear(self.core.gpa);
 }
 
 /// Handles `OutOfMemory` from a `Run.Command`. When the current run already
@@ -7349,7 +7405,7 @@ fn stepEnded(agent: *Node) Run.Event {
 }
 
 fn workerAnswered(self: *Loop, agent: *Node, event: Run.Event) void {
-    defer if (event == .streamed) agent.streaming.clear(self.core.gpa);
+    defer if (event == .streamed) self.clearReply(agent);
     if (agent.machine().compacting) return self.compacted(agent, event);
     if (self.tree.stopping and !agent.machine().stopping) {
         if (event == .out_of_memory) {
@@ -7400,7 +7456,7 @@ fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
         self.sendNoticeTo(agent, .warning, reason orelse "Interrupted");
     }
     agent.session.require().release();
-    agent.streaming.clear(self.core.gpa);
+    self.clearReply(agent);
     if (steered) agent.abort.reset();
     const end: Agent.CompactionEnd = if (oom) .out_of_memory else if (aborted and !steered) .interrupted else .done;
     self.advanceAgent(agent, .{ .compaction_ended = end });

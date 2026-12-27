@@ -78,7 +78,6 @@ export const commands: Record<string, string> = {
   take_input: "Move the waiting events and prompts into the conversation.",
   run_hooks: "Run the named hooks: extension code at fixed points of a run.",
   return_prompts: "Send the queued prompts back to the user after an interrupt, so that they are not lost.",
-  show_prompts: "Show the user the prompts that the before_run_end hooks returned.",
   notice: "Show the user a notice about the agent.",
   stop_jobs: "Stop the background jobs that the agent started. A stopping agent becomes quiescent when they end.",
   quiesced: "The agent has no run and no background jobs. Work that waits for the agent can continue.",

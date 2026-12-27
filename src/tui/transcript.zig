@@ -956,6 +956,7 @@ pub const Transcript = struct {
                 if (reply.text.len > 0) self.appendText(reply.text);
                 self.open_kind = null;
             },
+            .reply_finished => {},
             .text_delta => |text| self.appendText(text),
             .thinking_delta => |text| self.appendThinking(text),
             .stream_discarded => |discard| {

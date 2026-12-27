@@ -18298,18 +18298,20 @@ test "Lua tool and hook participate in an agent run" {
                 .prompt_started,
                 .reply_started,
                 .tool_call,
+                .reply_finished,
                 .tool_started,
                 .notice,
                 .tool_result,
                 .reply_started,
                 .text_delta,
+                .reply_finished,
                 .agent_updated,
             },
             try log.tags(arena),
         );
-        try testing.expectEqualStrings("adding", log.events.items[8].notice.text());
-        try testing.expectEqual(protocol.Notice.Kind.info, log.events.items[8].notice.kind);
-        try testing.expect(!log.events.items[9].tool_result.is_error);
+        try testing.expectEqualStrings("adding", log.events.items[9].notice.text());
+        try testing.expectEqual(protocol.Notice.Kind.info, log.events.items[9].notice.kind);
+        try testing.expect(!log.events.items[10].tool_result.is_error);
     }
 }
 

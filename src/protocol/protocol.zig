@@ -90,6 +90,9 @@ pub const Notice = struct {
 
 /// User-facing visual or rich content displayed inline in the transcript.
 pub const Display = struct {
+    /// Identifies the entry in the agent's transcript. Null when the core
+    /// cannot send the entry again.
+    id: ?u32 = null,
     /// Parts in display order.
     parts: Body = &.{},
     /// Unix milliseconds.
@@ -167,6 +170,9 @@ pub const Surface = struct {
 
 /// Conversation history was compacted.
 pub const Compaction = struct {
+    /// Identifies the entry in the agent's transcript. Null when the core
+    /// cannot send the entry again.
+    id: ?u32 = null,
     /// Token count before compaction.
     tokens_before: u64,
     /// Token count after compaction.
@@ -818,6 +824,7 @@ pub const Event = enum {
     text_delta,
     thinking_delta,
     stream_discarded,
+    reply_finished,
     reply,
     tool_call,
     tool_started,
@@ -1066,6 +1073,9 @@ pub const AgentDetails = struct {
 
 /// A user's prompt and the time it was recorded.
 pub const Prompt = struct {
+    /// Identifies the entry in the agent's transcript. Null when the core
+    /// cannot send the entry again.
+    id: ?u32 = null,
     /// Prompt text.
     text: []const u8,
     /// Attached images.
@@ -1157,6 +1167,9 @@ pub const Message = union(enum) {
     /// and its deltas. `time` is when the session recorded it. The reply's
     /// calls follow as `tool_call` messages.
     reply: struct {
+        /// Identifies the entry in the agent's transcript. Null when the core
+        /// cannot send the entry again.
+        id: ?u32 = null,
         /// Reply timestamp in Unix milliseconds.
         time: i64,
         /// Complete reasoning text.
@@ -1164,8 +1177,19 @@ pub const Message = union(enum) {
         /// Complete reply text.
         text: []const u8,
     },
+    /// The reply that `reply_started` began has ended. Sent once for each
+    /// `reply_started`.
+    reply_finished: struct {
+        /// Identifies the reply in the agent's transcript. Null for a reply
+        /// that failed, and when the core cannot send the reply again.
+        id: ?u32 = null,
+    },
     /// Tool call initiated by the model, with rendered display arguments.
     tool_call: struct {
+        /// Identifies the entry in the agent's transcript. A reply's calls
+        /// have the reply's id. Null while the reply streams, and when the
+        /// core cannot send the entry again.
+        id: ?u32 = null,
         /// Call id for subsequent updates and results.
         call_id: []const u8,
         /// The call that this call runs inside, such as a call that a Lua
@@ -1222,6 +1246,9 @@ pub const Message = union(enum) {
     /// session recorded the result, in Unix milliseconds. `elapsed_ms` is the
     /// call duration in milliseconds when recorded.
     tool_result: struct {
+        /// Identifies the entry in the agent's transcript. Null when the core
+        /// cannot send the entry again.
+        id: ?u32 = null,
         /// Tool call id.
         call_id: []const u8,
         /// True for a failed call.
@@ -1246,6 +1273,9 @@ pub const Message = union(enum) {
     /// A post that UIs display reached the subscribed agent, live or in a
     /// replay.
     post: struct {
+        /// Identifies the entry in the agent's transcript. Null when the core
+        /// cannot send the entry again.
+        id: ?u32 = null,
         /// `namespace.name` from an extension or client, a name without a
         /// namespace from jig, or empty.
         name: []const u8 = "",

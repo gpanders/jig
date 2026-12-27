@@ -202,10 +202,11 @@ fn emitRecord(
             const text = try gpa.dupe(u8, user.text);
             errdefer gpa.free(text);
             const images = try Journal.hydrateUserImages(gpa, io, options.dir, options.session_id, user);
-            sink.send(.{ .user_message = .{ .text = text, .images = images, .time = user.time } });
+            sink.send(.{ .user_message = .{ .id = user.id, .text = text, .images = images, .time = user.time } });
         },
         .assistant => |*assistant| {
             sink.send(.{ .reply = try wire.own(@FieldType(protocol.Message, "reply"), gpa, .{
+                .id = assistant.id,
                 .time = assistant.time,
                 .thinking = assistant.thinking,
                 .text = assistant.text,
@@ -221,6 +222,7 @@ fn emitRecord(
                 };
                 const wire_id = try scopedId(arena, options.call_id_prefix, call.id);
                 sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
+                    .id = assistant.id,
                     .call_id = wire_id,
                     .name = shown.name orelse call.name,
                     .icon = shown.icon,
@@ -247,6 +249,7 @@ fn emitRecord(
                 errdefer gpa.free(call_id);
                 const summary = try wire.own(content.Block, gpa, result.summary);
                 sink.send(.{ .tool_result = .{
+                    .id = result.id,
                     .call_id = call_id,
                     .is_error = result.is_error,
                     .summary = summary,
@@ -258,6 +261,7 @@ fn emitRecord(
             }
             const ui_body = try content.uiBody(arena, result.parts);
             sink.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
+                .id = result.id,
                 .call_id = wire_id,
                 .is_error = result.is_error,
                 .summary = result.summary,
@@ -275,6 +279,7 @@ fn emitRecord(
                 else
                     null;
                 sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
+                    .id = call.id,
                     .call_id = wire_id,
                     .parent = wire_parent,
                     .name = view.name orelse call.name,
@@ -294,9 +299,10 @@ fn emitRecord(
             var parts_arena: std.heap.ArenaAllocator = .init(gpa);
             defer parts_arena.deinit();
             const parts = try DeferredContent.partsOf(parts_arena.allocator(), options.session_id, disp.parts);
-            sink.send(.{ .display = .{ .parts = try content.dupeBody(gpa, parts), .time = disp.time } });
+            sink.send(.{ .display = .{ .id = disp.id, .parts = try content.dupeBody(gpa, parts), .time = disp.time } });
         },
         .compaction => |*done| sink.send(.{ .compaction = .{
+            .id = done.id,
             .tokens_before = done.tokens_before,
             .tokens_after = done.tokens_after,
             .elapsed_ms = done.elapsed_ms,
@@ -318,6 +324,7 @@ fn emitRecord(
 fn sendPost(gpa: Allocator, sink: anytype, post: Journal.Post) !void {
     if (!post.isShown()) return;
     sink.send(.{ .post = try wire.own(@FieldType(protocol.Message, "post"), gpa, .{
+        .id = post.id,
         .name = post.name,
         .text = post.text,
         .origin = post.origin,
@@ -689,6 +696,7 @@ test "fromText follows active branch with reordered keys and hides omitted calls
     try testing.expectEqualStrings("root", out.items.items[0].user_message.text);
     try testing.expectEqualStrings("branch", out.items.items[1].user_message.text);
     try testing.expectEqualStrings("right", out.items.items[2].reply.text);
+    try testing.expectEqual(3, out.items.items[2].reply.id);
     try testing.expectEqualStrings("v1", out.items.items[3].tool_call.call_id);
     try testing.expectEqualStrings("v1", out.items.items[4].tool_result.call_id);
 }

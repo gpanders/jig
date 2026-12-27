@@ -787,6 +787,12 @@ fn recordEntry(self: *Session, written: ?Journal.Error!u32) u32 {
     return id;
 }
 
+/// The id that clients get for the entry `id`, which was just recorded. Null
+/// when the journal does not hold the entry.
+fn sharedId(self: *const Session, id: u32) ?u32 {
+    return if (self.recorder() == null) null else id;
+}
+
 /// Adds a posted entry to the conversation. The entry is kept in `posts` and,
 /// when visible to the model, projected into the model history.
 pub fn addPost(self: *Session, post: Core.Post, time: i64) !void {
@@ -823,11 +829,6 @@ pub fn addPost(self: *Session, post: Core.Post, time: i64) !void {
     defer history_guard.unlock(self.core.io);
     self.posts.appendAssumeCapacity(stored);
     if (message) |made| self.history.appendAssumeCapacity(.{ .id = id, .message = made });
-}
-
-/// Records a display entry on the single-writer session owner.
-pub fn recordDisplay(self: *Session, parts: []const Journal.Display.Part, time: i64) void {
-    _ = self.recordEntry(if (self.recorder()) |journal| journal.display(parts, time) else null);
 }
 
 /// Records a persistent surface update on the single-writer session owner.
@@ -1140,8 +1141,8 @@ fn snapshotJournalEntries(
 }
 
 /// Adds a prompt of the user and takes ownership of it. `time` is in Unix
-/// milliseconds.
-pub fn addPrompt(self: *Session, prompt: provider.Prompt, time: i64) !void {
+/// milliseconds. Returns the prompt's id for clients.
+pub fn addPrompt(self: *Session, prompt: provider.Prompt, time: i64) !?u32 {
     {
         const history_guard = self.history_lock.lock(self.core.io);
         defer history_guard.unlock(self.core.io);
@@ -1160,12 +1161,13 @@ pub fn addPrompt(self: *Session, prompt: provider.Prompt, time: i64) !void {
     const history_guard = self.history_lock.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .user = prompt } });
+    return self.sharedId(id);
 }
 
 /// Adds prompts of the user in order and takes ownership of them.
 pub fn addPrompts(self: *Session, prompts: []const provider.Prompt, time: i64) !void {
     for (prompts, 0..) |prompt, index| {
-        self.addPrompt(prompt, time) catch |err| {
+        _ = self.addPrompt(prompt, time) catch |err| {
             for (prompts[index + 1 ..]) |rest| rest.deinit(self.core.gpa);
             return err;
         };
@@ -1631,8 +1633,16 @@ fn keepReply(self: *Session, ctx: *RunContext) !void {
         defer history_guard.unlock(self.core.io);
         self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
     }
+    stream.id = self.sharedId(id);
     stream.kept_calls = calls;
     stream.hidden = hidden;
+}
+
+/// The kept reply's id for clients. Null when the reply was not kept or
+/// recorded.
+pub fn keptReply(self: *const Session) ?u32 {
+    const ctx = if (self.run_context) |*context| context else return null;
+    return if (ctx.stream) |*stream| stream.id else null;
 }
 
 /// The thinking of an interrupted reply has no signature, and its calls did
@@ -1652,6 +1662,7 @@ fn keepText(self: *Session, ctx: *RunContext) !void {
         journal.assistant(ctx.now.name, answer, &.{}, stream.time orelse self.clock())
     else
         null);
+    stream.id = self.sharedId(id);
     const history_guard = self.history_lock.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
@@ -2758,6 +2769,7 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
     self.clearLastPrompt();
     self.context_tokens = after;
     self.send(.{ .compaction = .{
+        .id = self.sharedId(id),
         .tokens_before = before,
         .tokens_after = after,
         .elapsed_ms = summarized.elapsed_ms,
@@ -2805,7 +2817,8 @@ fn recordResult(
             self.writeResult(journal, call_id, result, elapsed_ms, time)
         else
             null);
-        const message = self.resultMessage(stream, call_id, result, elapsed_ms, time) catch null;
+        const shared = self.sharedId(recorded);
+        const message = self.resultMessage(stream, call_id, result, elapsed_ms, time, shared) catch null;
         if (message) |made| self.send(made);
         break :blk recorded;
     };
@@ -2878,6 +2891,7 @@ pub fn resultMessage(
     result: tools.Result,
     elapsed_ms: ?u64,
     time: i64,
+    entry_id: ?u32,
 ) !?protocol.Message {
     if (self.hides(stream, call_id)) return null;
     const gpa = self.core.gpa;
@@ -2886,6 +2900,7 @@ pub fn resultMessage(
     const summary: Block = try .init(gpa, result.summary);
     errdefer summary.deinit(gpa);
     return .{ .tool_result = .{
+        .id = entry_id,
         .call_id = id,
         .is_error = result.is_error,
         .summary = summary,
@@ -2983,6 +2998,8 @@ pub const Stream = struct {
     /// Clears transient retry state when the first reply event arrives.
     clear_retry: bool = false,
     diagnostics: provider.Diagnostics = .{},
+    /// The kept reply's id for clients.
+    id: ?u32 = null,
     /// The kept reply's calls. The history owns them.
     kept_calls: []const ToolCall = &.{},
     /// The ids of the kept calls hidden from clients. In `arena`.

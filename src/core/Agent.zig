@@ -79,8 +79,8 @@ pub const Event = union(enum) {
     event_added,
     hooks_ran: union(Hooks) {
         start,
-        /// The hooks gave this many prompts. The loop holds them until
-        /// `show_prompts`, and frees them when the answer has none.
+        /// The number of prompts that the hooks returned. The loop holds
+        /// them until `take_input`.
         before_end: u32,
         end,
     },
@@ -129,9 +129,6 @@ pub const Command = union(enum) {
     /// For the run.
     run: Run.Command,
     return_prompts,
-    /// Shows the prompts of `before_run_end` hooks to the user and keeps
-    /// them for `take_input`.
-    show_prompts,
     notice: Problem,
     /// The agent is stopping and idle. Stops its jobs and drops its input.
     stop_jobs,
@@ -378,7 +375,6 @@ fn continueWith(self: *Agent, count: u32, out: *Commands) void {
     assert(self.state == .before_end);
     if (count > 0 and self.mayRunAgain()) {
         self.continues += 1;
-        out.appendAssumeCapacity(.show_prompts);
         return self.begin(true, out);
     }
     if (self.hasInput()) return self.begin(true, out);
@@ -509,7 +505,7 @@ test "before_run_end prompts continue a run at most max_continues times in a row
     });
     for (0..max_continues) |_| try expectSteps(&agent, &.{
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
-        .{ .{ .hooks_ran = .{ .before_end = 1 } }, &([_]Command{.show_prompts} ++ begun) },
+        .{ .{ .hooks_ran = .{ .before_end = 1 } }, &begun },
     });
     try expectSteps(&agent, &.{
         .{ unavailable, &(run_unavailable ++ [_]Command{ .{ .notice = .continue_limit }, .{ .run_hooks = .end } }) },
