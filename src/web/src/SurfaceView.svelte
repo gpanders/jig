@@ -1,11 +1,12 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import Block from "./Block.svelte";
   import { usePane } from "./context.ts";
+  import { Renders } from "./conversions.svelte.ts";
   import type { Part, PartAction, SurfaceView as SurfaceViewport } from "$protocol";
   import PartInputBar from "./PartInputBar.svelte";
   import Parts from "./Parts.svelte";
-  import { partTree } from "./parts.svelte.ts";
+  import { type PartNode, partTree } from "./parts.svelte.ts";
   import { type PartInput, bundleView, isFrameFillSurface } from "./render.ts";
   import ArtifactFrame from "./transcript/ArtifactFrame.svelte";
   import Markdown from "./transcript/Markdown.svelte";
@@ -15,11 +16,25 @@
   const surface = $derived(pane.surface != null ? pane.connection.surfaces.get(pane.surface) ?? null : null);
   const nodes = $derived(surface ? partTree(surface.parts) : []);
   const tabs = $derived(surface ? pane.connection.tabsOf(surface.id) : undefined);
+  const surfaceId = $derived(surface?.id);
+  const renders = $derived.by(() => {
+    void surfaceId;
+    return new Renders();
+  });
+  $effect(() => {
+    const [current, parts] = [renders, surface?.parts ?? []];
+    untrack(() => current.retain(parts));
+  });
   const hasData = $derived(surface != null && surface.data !== undefined && surface.data !== null);
   const frameFill = $derived.by(() => {
     if (!surface || nodes.length === 0) return false;
+    const shown = (node: PartNode): PartNode => ({
+      ...node,
+      part: renders.shown(node.key, node.part),
+      children: node.children.map(shown),
+    });
     return isFrameFillSurface(
-      nodes,
+      nodes.map(shown),
       tabs ? (node) => tabs.active(node.key, node.children as typeof nodes) : undefined,
     );
   });
@@ -199,7 +214,7 @@
           <pre class="surface-code">{view.text}</pre>
         {/if}
       {/snippet}
-      <Parts {nodes} folds={pane.connection.foldsOf(surface.id)} {tabs} {content} hideTitle={surface.title} onAction={runPartAction} onTabSelect={handleTabSelect} />
+      <Parts {nodes} folds={pane.connection.foldsOf(surface.id)} {tabs} {renders} {content} hideTitle={surface.title} onAction={runPartAction} onTabSelect={handleTabSelect} />
     {/key}
   {/if}
 </div>
@@ -227,6 +242,12 @@
   }
   .frame-fill > :global(.part:has(> .part-input-bar)) {
     flex: 0 0 auto;
+  }
+  .frame-fill :global(.deferred) {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
   }
   .surface-md {
     max-width: 78ch;

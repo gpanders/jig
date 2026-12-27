@@ -3015,6 +3015,42 @@ test("a code block shows the form that its converter returns", { skip }, async (
   assert.ok(await evaluate(`[...document.querySelectorAll(".reply jig-diagram pre")].at(-1).checkVisibility()`));
 });
 
+test("visible parts request their deferred content and show it", { skip }, async () => {
+  await load();
+  await evaluate(`tapSend("ping")`);
+  await until(`paneText(0).includes("pong")`);
+  await evaluate(`(() => {
+    const [stream] = window.streams;
+    const agent = decodeURIComponent(location.hash.slice(1));
+    window.reads = [];
+    window.answer = (index, result) => stream.onmessage({ data: JSON.stringify({ id: reads[index].id, result }) });
+    const send = window.fetch;
+    window.fetch = (url, init) => {
+      const message = init?.body && JSON.parse(init.body);
+      if (message?.method !== "content_read") return send(url, init);
+      reads.push(message);
+      return Promise.resolve(new Response(null, { status: 204 }));
+    };
+    const part = (id, rest) => ({ id, bundle: { "text/plain": "[text/csv]" }, deferred: { id, mime: "text/csv", bytes: 3 }, ...rest });
+    window.display = (...parts) => stream.onmessage({ data: JSON.stringify({ method: "display", agent, params: { parts, time: Date.now() } }) });
+    display(part("open"), part("closed", { title: { text: "Table", runs: [{ start: 0, len: 5 }] }, fold: "collapsed" }));
+  })()`);
+  await until(`reads.length === 1 && paneText(0).includes("[text/csv]")`);
+  const [{ params }] = await evaluate(`reads`);
+  assert.equal(params.id, "open");
+  assert.match(params.options.roles.normal, /^#[0-9a-f]{6}$/);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><script>parent.hacked = true</script></svg>`;
+  await evaluate(`answer(0, ${JSON.stringify({ mime: "image/svg+xml", value: svg, bytes: svg.length })})`);
+  await until(`document.querySelector(".pane iframe[srcdoc*='width=\\"80\\"']")?.getAttribute("sandbox") === "allow-scripts"`);
+  assert.equal(await evaluate(`paneText(0).includes("[text/csv]")`), false);
+  assert.equal(await evaluate(`window.hacked`), undefined);
+
+  await evaluate(`[...document.querySelectorAll(".part summary")].at(-1).click()`);
+  await until(`reads.length === 2 && reads[1].params.id === "closed"`);
+  await evaluate(`answer(1, { mime: "text/csv", value: "name,count", bytes: 10 })`);
+  await until(`paneText(0).includes("name,count")`);
+});
+
 test("a selection in a streamed reply outlasts the fade", { skip }, async () => {
   await load();
   await evaluate(`tapSend("ping")`);

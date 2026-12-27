@@ -34,13 +34,14 @@ test("partTree walks recursive parts and computes nested keys", () => {
 });
 
 test("a part folds only with a fold, a title and something to hide", () => {
-  const [empty, bare, full, group] = partTree([
+  const [empty, bare, full, group, deferred] = partTree([
     { title: title("empty"), fold: "collapsed", bundle: {} },
     { title: title("bare"), bundle: plain("x") },
     { title: title("full"), fold: "collapsed", bundle: plain("x") },
     { title: title("group"), fold: "expanded", bundle: {}, parts: [{ bundle: plain("x") }] },
+    { title: title("deferred"), fold: "collapsed", bundle: {}, deferred: { id: "c1", mime: "text/csv", bytes: 3 } },
   ]);
-  assert.deepEqual([empty, bare, full, group].map((node) => node.foldable), [false, false, true, true]);
+  assert.deepEqual([empty, bare, full, group, deferred].map((node) => node.foldable), [false, false, true, true, true]);
 });
 
 test("the user's choice wins over the fold of later updates while the part stays", () => {

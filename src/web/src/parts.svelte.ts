@@ -20,7 +20,8 @@ function buildNodes(parts: Part[], parentKey: string, depth: number, inTabs: boo
     const key = JSON.stringify([parentKey, name]);
     const isTabs = part.layout === "tabs";
     const children = part.parts?.length ? buildNodes(part.parts, key, depth + 1, isTabs) : [];
-    const foldable = !inTabs && canFold(part) && (Object.keys(part.bundle ?? {}).length > 0 || children.length > 0);
+    const hides = Object.keys(part.bundle ?? {}).length > 0 || children.length > 0 || part.deferred != null;
+    const foldable = !inTabs && canFold(part) && hides;
     return { key, part, foldable, children };
   });
 }
@@ -28,6 +29,17 @@ function buildNodes(parts: Part[], parentKey: string, depth: number, inTabs: boo
 /** Builds a keyed node tree from recursive parts. */
 export function partTree(parts: Part[]): PartNode[] {
   return buildNodes(parts, "", 0, false);
+}
+
+/** The keys of all parts in a body, with nested parts. */
+export function partKeys(parts: Part[]): Set<string> {
+  const keys = new Set<string>();
+  const pending = partTree(parts);
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    keys.add(node.key);
+    pending.push(...node.children);
+  }
+  return keys;
 }
 
 function canFold(part: Part): boolean {
@@ -49,12 +61,7 @@ export class Folds {
   /** Drops the choices for parts that `parts` does not have. */
   retain(parts: Part[]) {
     if (this.#chosen.size === 0) return;
-    const keys = new Set<string>();
-    const pending = partTree(parts);
-    for (let node = pending.pop(); node; node = pending.pop()) {
-      keys.add(node.key);
-      pending.push(...node.children);
-    }
+    const keys = partKeys(parts);
     for (const key of [...this.#chosen.keys()]) if (!keys.has(key)) this.#chosen.delete(key);
   }
 }

@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const { Connection } = await import("../src/connection.svelte.ts");
-const { Conversions } = await import("../src/conversions.svelte.ts");
+const { Conversions, Renders } = await import("../src/conversions.svelte.ts");
+const { partTree } = await import("../src/parts.svelte.ts");
 const { createBlockRenderer, useMarkdown } = await import("../src/render.ts");
 import type { Colors } from "../src/conversions.svelte.ts";
 import type { Available } from "$protocol";
@@ -25,6 +26,10 @@ function setup() {
 }
 
 const svg = { mime: "image/svg+xml", data: "<svg/>" };
+const table = { id: "c1", mime: "text/csv" };
+const rows = { mime: "text/csv", value: "a,b", bytes: 3 };
+const drawing = { mime: "image/svg+xml", value: "<svg/>", bytes: 6 };
+const light: Colors = { theme_mode: "light", roles: {} };
 
 test("equal code blocks share one convert request and its cached result", () => {
   const { sent, conversions, block } = setup();
@@ -110,4 +115,79 @@ test("a code block without its closing fence is marked as partial", () => {
   const render = createBlockRenderer();
   assert.match(render("```dot\na\n", false, languages)[0], /^<jig-diagram lang="dot" partial>/);
   assert.match(render("```dot\na\n```", false, languages)[0], /^<jig-diagram lang="dot">/);
+});
+
+test("parts with the same deferred content share one request and its cached result", () => {
+  const { sent, conversions } = setup();
+  const got: unknown[] = [];
+  conversions.read(table, dark, (result) => got.push(result));
+  conversions.read(table, dark, (result) => got.push(result));
+  assert.deepEqual(sent.map(({ params }) => params), [{ id: "c1", options: dark }]);
+  sent[0].done(drawing);
+  conversions.read(table, dark, (result) => got.push(result));
+  assert.deepEqual(got, [drawing, drawing, drawing]);
+  assert.equal(sent.length, 1);
+});
+
+test("new colors or converters request converted content again but not a source", () => {
+  const { sent, conversions } = setup();
+  const got: unknown[] = [];
+  conversions.read(table, dark, () => {});
+  sent[0].done(rows);
+  const graph = { id: "c2", mime: "text/vnd.graphviz" };
+  conversions.read(graph, dark, () => {});
+  sent[1].done(drawing);
+  conversions.read(table, light, (result) => got.push(result));
+  conversions.read(graph, light, () => {});
+  assert.deepEqual(got, [rows]);
+  assert.equal(sent.length, 3);
+  conversions.renew();
+  conversions.read(table, light, (result) => got.push(result));
+  conversions.read(graph, dark, () => {});
+  assert.deepEqual(got, [rows, rows]);
+  assert.equal(sent.length, 4);
+});
+
+test("a part keeps its old content until the new content arrives", () => {
+  const renders = new Renders();
+  const part = (id: string) => ({ bundle: { "text/plain": "[text/csv]" }, deferred: { id, mime: "text/csv", bytes: 3 } });
+  const shown = (id: string) => renders.shown("k", part(id)).bundle;
+  assert.deepEqual(shown("c1"), { "text/plain": "[text/csv]" });
+  renders.settle("k", "c1", rows);
+  assert.deepEqual(shown("c1"), { "text/csv": "a,b" });
+  assert.deepEqual(shown("c2"), { "text/csv": "a,b" });
+  renders.settle("k", "c2", null);
+  assert.deepEqual(shown("c2"), { "text/plain": "[text/csv]" });
+  assert.deepEqual(renders.shown("k", { bundle: { "text/plain": "now" } }).bundle, { "text/plain": "now" });
+});
+
+test("a failed request keeps the content of the same part version and drops older content", () => {
+  const renders = new Renders();
+  const part = (id: string) => ({ bundle: {}, deferred: { id, mime: "text/csv", bytes: 3 } });
+  renders.settle("k", "c1", rows);
+  renders.settle("k", "c1", undefined);
+  assert.deepEqual(renders.shown("k", part("c1")).bundle, { "text/csv": "a,b" });
+  renders.settle("k", "c2", undefined);
+  assert.deepEqual(renders.shown("k", part("c2")).bundle, {});
+});
+
+test("a part that leaves the body does not show its old content when its key returns", () => {
+  const renders = new Renders();
+  const part = (id: string) => ({ id, bundle: {}, deferred: { id: `content-${id}`, mime: "text/csv", bytes: 3 } });
+  const [a, b] = partTree([part("a"), { parts: [part("b")] }]);
+  const nested = b.children[0];
+  renders.settle(a.key, "content-a", rows);
+  renders.settle(nested.key, "content-b", rows);
+  renders.retain([{ ...part("c") }, { parts: [part("b")] }]);
+  assert.deepEqual(renders.shown(a.key, a.part).bundle, {});
+  assert.deepEqual(renders.shown(nested.key, nested.part).bundle, { "text/csv": "a,b" });
+});
+
+test("deferred images and pages keep a caption but not a placeholder", () => {
+  const renders = new Renders();
+  renders.settle("k", "c1", drawing);
+  const shown = (text: string) =>
+    renders.shown("k", { bundle: { "text/plain": text, "text/csv": "a,b" }, deferred: { id: "c1", mime: "text/csv", bytes: 3 } }).bundle;
+  assert.deepEqual(shown("Sales"), { "text/plain": "Sales", "image/svg+xml": "<svg/>" });
+  assert.deepEqual(shown("[text/csv]"), { "image/svg+xml": "<svg/>" });
 });
