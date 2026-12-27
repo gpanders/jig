@@ -131,6 +131,14 @@ pub const Images = struct {
         return entry.*;
     }
 
+    /// Frees the data of image `id`. The caller releases `id`. Returns whether
+    /// the store had the image.
+    pub fn remove(self: *Images, gpa: Allocator, id: u32) bool {
+        const removed = self.entries.fetchRemove(id) orelse return false;
+        gpa.free(removed.value.data);
+        return true;
+    }
+
     pub fn clear(self: *Images, gpa: Allocator) void {
         var it = self.entries.iterator();
         while (it.next()) |item| {

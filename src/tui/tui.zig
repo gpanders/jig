@@ -20,6 +20,7 @@ const session_list = @import("../session/list.zig");
 const helpers = @import("../testing.zig");
 const chrome = @import("chrome.zig");
 const clipboard = @import("clipboard.zig");
+const Conversions = @import("Conversions.zig");
 const Feed = @import("Feed.zig");
 const folding = @import("folds.zig");
 const ui_icons = @import("icons.zig");
@@ -306,6 +307,8 @@ pub const Tui = struct {
     toast_due: std.Io.Timestamp = .{ .nanoseconds = 0 },
     icons: ui_icons.Icons,
     diagrams: mermaid_canvas.Cache,
+    /// The converted forms of code blocks.
+    conversions: Conversions,
     retired_images: std.ArrayList(u32) = .empty,
     /// Where the TUI sends its requests. `attach` sets it.
     core: protocol.Sink(protocol.Request, .blocking) = undefined,
@@ -365,6 +368,8 @@ pub const Tui = struct {
     window_title: ?[]u8 = null,
     /// Terminal RGB palette discovered via OSC 4/10/11 color reports.
     palette: vaxis.Palette = .{},
+    /// Whether the terminal had enough time to report its colors.
+    colors_late: bool = false,
 
     const max_editor_bytes: usize = 16 * 1024 * 1024;
     const palette_kinds: [18]vaxis.Color.Kind = blk: {
@@ -411,6 +416,7 @@ pub const Tui = struct {
                 .info = .init(gpa),
                 .icons = .init(gpa),
                 .diagrams = .init(gpa),
+                .conversions = .init(gpa),
                 .timers = .init(gpa, io),
                 .ctx = .{
                     .io = io,
@@ -601,6 +607,7 @@ pub const Tui = struct {
         self.info.deinit();
         self.icons.deinit();
         self.diagrams.deinit();
+        self.conversions.deinit();
         self.retired_images.deinit(self.gpa);
         self.clearPaletteEntries();
         self.palette_entries.deinit(self.gpa);
@@ -630,10 +637,12 @@ pub const Tui = struct {
         errdefer self.vx.deinit(self.gpa, self.tty.writer());
         self.icons.ids.vx = &self.vx;
         self.diagrams.ids.vx = &self.vx;
+        self.conversions.store.ids.vx = &self.vx;
         self.workspace.setVaxis(&self.vx);
         errdefer {
             self.icons.detach();
             self.diagrams.detach();
+            self.conversions.detach();
             self.workspace.setVaxis(null);
         }
         self.vx.setPasteAllocator(self.gpa);
@@ -668,6 +677,7 @@ pub const Tui = struct {
         };
 
         try self.timers.start(&self.loop.queue);
+        try self.armTimer(color_wait_ms, onColorsLate);
         self.languages.enableAsync(.{ .ctx = self, .call = postSyntaxReady });
     }
 
@@ -963,6 +973,7 @@ pub const Tui = struct {
         }
         self.icons.detach();
         self.diagrams.detach();
+        self.conversions.detach();
         self.workspace.setVaxis(null);
         self.languages.stopAsync();
         self.timers.stop();
@@ -1108,7 +1119,10 @@ pub const Tui = struct {
             try self.freeRetiredImages(writer, .next_render);
             const missing = self.vx.missingImages();
             const defer_ms = self.imageSettleDelayMs(now_ns);
-            const deferred = try self.syncFeedUploads(writer, missing, defer_ms != null);
+            var deferred = try self.syncFeedUploads(writer, missing, defer_ms != null);
+            if (try self.conversions.send(&self.vx, writer, missing, .{
+                .defer_above_bytes = if (defer_ms != null) images.default_defer_bytes else null,
+            })) deferred = true;
             if (deferred) if (defer_ms) |delay_ms| {
                 try self.timers.arm(vxfw.Tick.in(self.io, delay_ms, self.imageSettleWidget()).tick);
             };
@@ -1794,6 +1808,7 @@ pub const Tui = struct {
                     .actions => {
                         if (feed.available) |old| old.deinit(self.gpa);
                         feed.available = update;
+                        if (try self.conversions.useActions(update.actions)) self.relayout();
                         _ = try self.showHints(feed, .fresh);
                     },
                     .session_updated => |info| {
@@ -1949,6 +1964,16 @@ pub const Tui = struct {
         const sent = self.pending.orderedRemove(index);
         if (self.restart_id == sent.id) self.restart_id = null;
         self.sendBacklog();
+        const converted: ?[]const u8 = switch (response.outcome) {
+            .err => null,
+            .result => |result| if (result == .action_run) result.action_run.text else null,
+        };
+        if (try self.conversions.settle(sent.id, converted)) |changed| {
+            response.deinit(self.gpa);
+            if (changed) self.relayout();
+            try self.requestConversions();
+            return false;
+        }
         for (self.workspace.feeds.items) |feed| {
             if (feed.loading_replay_id == sent.id) {
                 feed.loading_replay_id = null;
@@ -2423,6 +2448,7 @@ pub const Tui = struct {
             if (sent.prompt) |prompt| prompt.deinit(self.gpa);
         }
         self.pending.clearRetainingCapacity();
+        self.conversions.disconnected();
         for (self.backlog.items) |method| (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
         self.backlog.clearRetainingCapacity();
     }
@@ -2742,6 +2768,9 @@ pub const Tui = struct {
             if (failed == null) failed = err;
         };
         self.diagrams.deleteAll(&self.vx, writer) catch |err| {
+            if (failed == null) failed = err;
+        };
+        self.conversions.deleteAll(&self.vx, writer) catch |err| {
             if (failed == null) failed = err;
         };
         if (failed) |err| return err;
@@ -3398,6 +3427,7 @@ pub const Tui = struct {
             !self.vx.caps.kitty_graphics_features_guessed;
         self.screen.icons = if (self.opened and self.vx.caps.kitty_graphics) &self.icons else null;
         self.screen.diagrams = if (self.opened and self.vx.caps.kitty_graphics) &self.diagrams else null;
+        self.screen.conversions = &self.conversions;
         if (self.opened) {
             self.screen.scaled_text = self.vx.caps.scaled_text;
         }
@@ -3406,6 +3436,61 @@ pub const Tui = struct {
 
     fn clearMemos(self: *Tui) void {
         self.workspace.clearMemos();
+    }
+
+    /// Lays out every item again, since blocks can have a new form.
+    fn relayout(self: *Tui) void {
+        for (self.workspace.feeds.items) |feed| self.workspace.holdPlaces(feed);
+        self.clearMemos();
+        self.dirty = true;
+    }
+
+    /// Whether the terminal has dark colors, or null while its colors are
+    /// unknown and it can still report them.
+    fn darkColors(self: *const Tui) ?bool {
+        const normal = self.screen.look.theme.role(.normal);
+        const background = if (normal.reverse)
+            self.palette.resolve(normal.fg, .fg)
+        else
+            self.palette.resolve(normal.bg, .bg);
+        if (background) |rgb| {
+            const luma = 299 * @as(u32, rgb[0]) + 587 * @as(u32, rgb[1]) + 114 * @as(u32, rgb[2]);
+            return luma < 128 * 1000;
+        }
+        const waits = self.opened and self.vx.caps.rgb and !self.colors_late;
+        return if (waits) null else true;
+    }
+
+    /// How long to wait for the terminal to report its colors, in milliseconds.
+    const color_wait_ms = 500;
+
+    fn onColorsLate(self: *Tui, _: *vxfw.EventContext) anyerror!void {
+        self.colors_late = true;
+        self.dirty = true;
+    }
+
+    /// Requests the forms of the code blocks that were drawn.
+    fn requestConversions(self: *Tui) !void {
+        while (self.canRequest()) {
+            const entry = self.conversions.next() orelse return;
+            const args = try std.json.Stringify.valueAlloc(self.gpa, .{
+                .lang = entry.language,
+                .data = entry.text,
+                .options = .{ .theme_mode = if (self.conversions.dark orelse true) "dark" else "light" },
+            }, .{});
+            defer self.gpa.free(args);
+            const method = try owned.dupe(self.gpa, protocol.Request.Method{ .action_run = .{
+                .agent = self.rootId(),
+                .name = actions.convert.name,
+                .args = .{ .text = args },
+            } });
+            const id = self.next_id;
+            if (!self.request(method, null)) {
+                (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
+                return;
+            }
+            entry.state = .{ .open = .{ .id = id } };
+        }
     }
 
     fn onSyntaxReady(self: *Tui) void {
@@ -3596,6 +3681,8 @@ pub const Tui = struct {
         }
         try self.reloadLanguages(options.syntax.grammars);
         self.reconcileModes(options.modes);
+        self.conversions.renew();
+        if (self.conversions.entries.items.len > 0) self.relayout();
         self.options = options;
         self.options_arena.deinit();
         self.options_arena = next_arena;
@@ -7760,8 +7847,10 @@ pub const Tui = struct {
     }
 
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
+        if (self.darkColors()) |dark| if (self.conversions.setDark(dark)) self.relayout();
         self.dirty = false;
         try self.render(win);
+        try self.requestConversions();
         if (self.screen.nextRedraw()) |delay_ms| {
             try self.timers.arm(vxfw.Tick.in(self.io, delay_ms, self.screen.redrawTimer()).tick);
         }
@@ -18649,4 +18738,142 @@ test {
     _ = Screen;
     _ = Keymap;
     _ = Workspace;
+}
+
+/// Lists a converter for each of `languages`.
+fn listConverters(harness: *Harness, languages: []const []const u8) !void {
+    const gpa = testing.allocator;
+    const options = try gpa.alloc(actions.ParamOption, languages.len);
+    for (languages, options) |language, *option| option.* = .{ .label = try dupe(language) };
+    const params = try gpa.alloc(actions.Param, 1);
+    params[0] = .{ .name = try dupe("lang"), .options = options };
+    const list = try gpa.alloc(protocol.Available, 1);
+    list[0] = .{ .name = try dupe("convert"), .label = try dupe("Convert"), .params = params };
+    try harness.apply(.{ .actions = list });
+}
+
+/// Answers the latest `convert` request with `result`, or with an error.
+fn answerConvert(harness: *Harness, result: ?[]const u8) !void {
+    const sent = harness.sent.requests.items[harness.sent.requests.items.len - 1];
+    try testing.expectEqualStrings("convert", sent.method.action_run.name);
+    try harness.apply(.{ .response = .{ .id = sent.id, .outcome = if (result) |json|
+        .{ .result = .{ .action_run = .{ .text = try dupe(json) } } }
+    else
+        .{ .err = .{ .code = .busy } } } });
+}
+
+fn expectShown(harness: *Harness, text: []const u8, shown: bool) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var found = false;
+    for (try drawnRows(harness, arena_state.allocator())) |row| {
+        if (std.mem.find(u8, row, text) != null) found = true;
+    }
+    try testing.expectEqual(shown, found);
+}
+
+fn drawnRows(harness: *Harness, arena: std.mem.Allocator) ![]const []const u8 {
+    var fixture: Fixture = undefined;
+    try fixture.init(24, 80);
+    defer fixture.deinit();
+    try harness.tui.draw(fixture.win);
+    defer harness.tui.screen.dropFrame();
+    const rows = try arena.alloc([]const u8, 24);
+    for (rows, 0..) |*row, index| row.* = try fixture.row(@intCast(index), arena);
+    return rows;
+}
+
+test "a closed code block shows the form that its converter returns" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    harness.tui.palette.bg = .{ 0, 0, 0 };
+    try listConverters(&harness, &.{"dot"});
+    harness.tui.pane.feed.transcript.setRunning(true);
+    try harness.apply(.{ .text_delta = try dupe("```dot\na -> b\n") });
+    try expectShown(&harness, "a -> b", true);
+    try testing.expectEqual(0, harness.sent.count(.action_run));
+
+    try harness.apply(.{ .text_delta = try dupe("```\n") });
+    try expectShown(&harness, "a -> b", true);
+    try testing.expectEqual(1, harness.sent.count(.action_run));
+    const request = lastMethod(&harness).action_run;
+    try testing.expectEqualStrings(
+        "{\"lang\":\"dot\",\"data\":\"a -> b\",\"options\":{\"theme_mode\":\"dark\"}}",
+        request.args.text,
+    );
+    try answerConvert(&harness, "{\"mime\":\"text/plain\",\"data\":\"[a]-[b]\"}");
+    try expectShown(&harness, "[a]-[b]", true);
+    try expectShown(&harness, "a -> b", false);
+    try testing.expectEqual(1, harness.sent.count(.action_run));
+}
+
+test "a code block keeps its converted form while the form for new colors is requested" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    harness.tui.palette.bg = .{ 0, 0, 0 };
+    try listConverters(&harness, &.{"dot"});
+    try harness.apply(.{ .text_delta = try dupe("```dot\na -> b\n```\n") });
+    try expectShown(&harness, "a -> b", true);
+    try answerConvert(&harness, "{\"mime\":\"text/plain\",\"data\":\"dark form\"}");
+
+    try testing.expect(try harness.tui.handle(.{ .color_report = .{ .kind = .bg, .value = .{ 255, 255, 255 } } }));
+    try expectShown(&harness, "dark form", true);
+    try testing.expect(std.mem.find(u8, lastMethod(&harness).action_run.args.text, "\"light\"") != null);
+    try answerConvert(&harness, "{\"mime\":\"text/plain\",\"data\":\"light form\"}");
+    try expectShown(&harness, "light form", true);
+    try testing.expectEqual(2, harness.sent.count(.action_run));
+}
+
+test "an outdated conversion that fails reports no problem" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    harness.tui.palette.bg = .{ 0, 0, 0 };
+    try listConverters(&harness, &.{"dot"});
+    try harness.apply(.{ .text_delta = try dupe("```dot\na -> b\n```\n") });
+    try expectShown(&harness, "a -> b", true);
+    harness.tui.palette.bg = .{ 255, 255, 255 };
+    try expectShown(&harness, "a -> b", true);
+    try testing.expectEqual(1, harness.sent.count(.action_run));
+    try answerConvert(&harness, null);
+    try testing.expectEqual(null, harness.tui.toast);
+    try testing.expectEqual(2, harness.sent.count(.action_run));
+    try testing.expect(std.mem.find(u8, lastMethod(&harness).action_run.args.text, "\"light\"") != null);
+}
+
+test "a code block whose conversion fails stays as code and reports no problem" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    try listConverters(&harness, &.{ "dot", "mermaid" });
+    try harness.apply(.{ .text_delta = try dupe("```dot\na -> b\n```\n") });
+    try expectShown(&harness, "a -> b", true);
+    try answerConvert(&harness, null);
+    try expectShown(&harness, "a -> b", true);
+    try testing.expectEqual(null, harness.tui.toast);
+    try testing.expectEqual(1, harness.sent.count(.action_run));
+
+    try harness.apply(.{ .text_delta = try dupe("\n```mermaid\nflowchart LR\n  A[Start] --> B\n```\n") });
+    try expectShown(&harness, "flowchart", false);
+    try answerConvert(&harness, "null");
+    try expectShown(&harness, "flowchart", false);
+    try expectShown(&harness, "Start", true);
+}
+
+test "no conversion is requested until the terminal's colors are known" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    try listConverters(&harness, &.{"dot"});
+    try harness.apply(.{ .text_delta = try dupe("```dot\na -> b\n```\n") });
+    harness.tui.opened = true;
+    defer harness.tui.opened = false;
+    harness.tui.vx.caps = .{ .rgb = true };
+    try expectShown(&harness, "a -> b", true);
+    try testing.expectEqual(0, harness.sent.count(.action_run));
+    harness.tui.colors_late = true;
+    try expectShown(&harness, "a -> b", true);
+    try testing.expectEqual(1, harness.sent.count(.action_run));
 }

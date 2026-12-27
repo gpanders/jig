@@ -85,6 +85,7 @@ Press `alt+enter` with a prompt in the editor to interrupt the current turn and 
 - When you scroll up, a "Jump to bottom" pill appears at the bottom of the transcript. It changes to "New output" when output arrives. Click the arrows at its ends to jump to your previous or next prompt. A narrow pane leaves out the arrows.
 - Double-click to copy a word. Triple-click to copy a paragraph, code block, table cell, or diagram node.
 - Fenced `mermaid` blocks in Markdown and `text/vnd.mermaid` bundles render as diagrams. Jig supports `flowchart` (or `graph`), `stateDiagram-v2` (or `stateDiagram`), and `sequenceDiagram`. Other Mermaid diagram types show as a code block. Each text of a diagram is a separate selection region. Terminals with Kitty graphics support draw anti-aliased shapes beneath the terminal text. Other terminals and placeholder modes draw Unicode box characters.
+- A fenced code block shows as a picture, a diagram, or text when an extension registers a [converter](tools-and-hooks.md#converters-jigconverter) for its language. The TUI requests the conversion when the block is complete and visible, and shows the code until the result arrives. Pictures need a terminal with Kitty graphics. A converted block copies as its source. The converter's `input.options.theme_mode` is `"dark"` or `"light"`, from the background color that the theme sets or that the terminal reports. It is `"dark"` when the background color is unknown.
 
 ## Terminal status
 

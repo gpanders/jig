@@ -13,6 +13,7 @@ const ui_content = @import("../../protocol/content.zig");
 const protocol = @import("../../protocol/protocol.zig");
 const wire = @import("../../protocol/wire.zig");
 const helpers = @import("../../testing.zig");
+const Conversions = @import("../Conversions.zig");
 const folding = @import("../folds.zig");
 const tui_icons = @import("../icons.zig");
 const tui_images = @import("../images.zig");
@@ -61,6 +62,7 @@ pub const Builder = struct {
     palette: *const vaxis.Palette = &.{},
     icons: ?*tui_icons.Icons = null,
     diagrams: ?*mermaid_canvas.Cache = null,
+    conversions: ?*Conversions = null,
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
     /// Where each item shows. An item past the end shows at no depth.
@@ -102,6 +104,7 @@ pub const Builder = struct {
             .palette = self.palette,
             .icons = self.icons,
             .diagrams = self.diagrams,
+            .conversions = self.conversions,
             .look = self.look,
             .theme = self.theme,
             .whole = self.whole,
@@ -419,6 +422,7 @@ const Item = struct {
     palette: *const vaxis.Palette = &.{},
     icons: ?*tui_icons.Icons = null,
     diagrams: ?*mermaid_canvas.Cache = null,
+    conversions: ?*Conversions = null,
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
     /// Whether an open call shows all of its body.
@@ -766,6 +770,7 @@ const Item = struct {
             try self.drawGroup(ctx, text_width, group)
         else if (self.memo) |memo| surface: {
             var key = keyOf(self.item(), text_width, memo.width_method, self.now_ms);
+            key.growing = self.transcript.grows(self.index);
             key.separator = self.separator;
             key.depth = self.place.depth;
             key.children = self.place.children;
@@ -1072,8 +1077,10 @@ const Item = struct {
         base: vaxis.Style,
     ) std.mem.Allocator.Error!vxfw.Widget {
         const visuals: view_markdown.Visuals = .{
+            .complete = !self.transcript.grows(self.index),
             .icons = self.icons,
             .diagrams = self.diagrams,
+            .conversions = self.conversions,
             .palette = self.palette,
         };
         return markdownWidget(arena, text, scope, self.theme, self.languages(), base, .join, self.sources, visuals);
@@ -1139,7 +1146,12 @@ const Item = struct {
                             style,
                             .keep,
                             self.sources,
-                            .{ .icons = self.icons, .diagrams = self.diagrams, .palette = self.palette },
+                            .{
+                                .icons = self.icons,
+                                .diagrams = self.diagrams,
+                                .conversions = self.conversions,
+                                .palette = self.palette,
+                            },
                         ),
                     );
                 }
@@ -1180,6 +1192,7 @@ const Item = struct {
                                 .sources = self.sources,
                                 .icons = self.icons,
                                 .diagrams = self.diagrams,
+                                .conversions = self.conversions,
                                 .palette = self.palette,
                             },
                         ),
@@ -1257,6 +1270,7 @@ const Item = struct {
                             .visuals = .{
                                 .icons = self.icons,
                                 .diagrams = self.diagrams,
+                                .conversions = self.conversions,
                                 .palette = self.palette,
                             },
                         },
@@ -1280,7 +1294,12 @@ const Item = struct {
                             .{},
                             .join,
                             self.sources,
-                            .{ .icons = self.icons, .diagrams = self.diagrams, .palette = self.palette },
+                            .{
+                                .icons = self.icons,
+                                .diagrams = self.diagrams,
+                                .conversions = self.conversions,
+                                .palette = self.palette,
+                            },
                         )
                     else
                         try view_text.layoutStyled(arena, disp.expanded, disp.tokens, self.theme);
@@ -1314,6 +1333,7 @@ const Item = struct {
             .sources = self.sources,
             .icons = self.icons,
             .diagrams = self.diagrams,
+            .conversions = self.conversions,
             .palette = self.palette,
         });
     }
@@ -1329,6 +1349,7 @@ pub const PromptContent = struct {
     sources: bool = false,
     icons: ?*tui_icons.Icons = null,
     diagrams: ?*mermaid_canvas.Cache = null,
+    conversions: ?*Conversions = null,
     palette: *const vaxis.Palette = &.{},
 };
 
@@ -1360,7 +1381,12 @@ pub fn promptContentWidget(
             style,
             .keep,
             opts.sources,
-            .{ .icons = opts.icons, .diagrams = opts.diagrams, .palette = opts.palette },
+            .{
+                .icons = opts.icons,
+                .diagrams = opts.diagrams,
+                .conversions = opts.conversions,
+                .palette = opts.palette,
+            },
         );
     }
 
@@ -1390,7 +1416,12 @@ pub fn promptContentWidget(
                     opts.base,
                     .keep,
                     opts.sources,
-                    .{ .icons = opts.icons, .diagrams = opts.diagrams, .palette = opts.palette },
+                    .{
+                        .icons = opts.icons,
+                        .diagrams = opts.diagrams,
+                        .conversions = opts.conversions,
+                        .palette = opts.palette,
+                    },
                 ));
                 if (hasTrailingBlankLine(raw_before)) {
                     try children.append(arena, try textWidget(arena, " ", opts.base, false));
@@ -1417,7 +1448,12 @@ pub fn promptContentWidget(
             opts.base,
             .keep,
             opts.sources,
-            .{ .icons = opts.icons, .diagrams = opts.diagrams, .palette = opts.palette },
+            .{
+                .icons = opts.icons,
+                .diagrams = opts.diagrams,
+                .conversions = opts.conversions,
+                .palette = opts.palette,
+            },
         ));
     }
     for (opts.pictures[img_index..]) |maybe_pic| {

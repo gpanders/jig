@@ -22,6 +22,8 @@ pub const Region = struct {
     source: []const u8,
     child: vxfw.Widget,
     rendered: ?Rendered = null,
+    /// Whether a selection that touches the child takes all of its source.
+    whole: bool = false,
 
     pub fn widget(self: *const Region) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn, .measureFn = typeErasedMeasureFn };
@@ -64,6 +66,18 @@ pub fn region(
 ) Allocator.Error!vxfw.Widget {
     const out = try arena.create(Region);
     out.* = .{ .source = source, .child = child, .rendered = rendered };
+    return out.widget();
+}
+
+/// `child` as a region of `source` that a selection takes as a whole.
+pub fn wholeRegion(
+    arena: Allocator,
+    source: []const u8,
+    child: vxfw.Widget,
+    rendered: ?Rendered,
+) Allocator.Error!vxfw.Widget {
+    const out = try arena.create(Region);
+    out.* = .{ .source = source, .child = child, .rendered = rendered, .whole = true };
     return out.widget();
 }
 
@@ -438,6 +452,15 @@ fn map(arena: Allocator, placed: Placed, through: i32) Allocator.Error!Mapped {
     const size = placed.surface.size;
     const count: usize = @intCast(std.math.clamp(through - placed.row + 1, 0, @as(i32, size.height)));
     const rows = try arena.alloc([]const Cell, count);
+    if (placed.owner().whole) {
+        const cells = try arena.alloc(Cell, size.width);
+        for (cells, 0..) |*cell, x| {
+            const col: i32 = @intCast(x);
+            cell.* = .{ .col = @intCast(placed.col + col), .width = 1, .start = 0, .end = source.len };
+        }
+        @memset(rows, cells);
+        return .{ .source = source, .top = placed.row, .rows = rows };
+    }
     var graphemes: std.ArrayList([]const u8) = .empty;
     var at: usize = 0;
     for (rows, 0..) |*cells, row| {

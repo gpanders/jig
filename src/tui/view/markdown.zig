@@ -13,8 +13,11 @@ const markdown = @import("../../markdown/markdown.zig");
 const Block = markdown.Block;
 const Inline = markdown.Inline;
 const source = @import("../../markdown/source.zig");
+const protocol_content = @import("../../protocol/content.zig");
 const helpers = @import("../../testing.zig");
+const Conversions = @import("../Conversions.zig");
 const tui_icons = @import("../icons.zig");
+const test_png = @import("../images.zig").test_png;
 const mermaid_canvas = @import("../mermaid/canvas.zig");
 const syntax = @import("../text/syntax.zig");
 const view_diagram = @import("diagram.zig");
@@ -30,8 +33,11 @@ const Theme = @import("theme.zig").Theme;
 /// Optional vector rendering context for high-res Markdown rules, quote bars,
 /// and Mermaid Glass Layer diagrams.
 pub const Visuals = struct {
+    /// Whether no more text follows.
+    complete: bool = true,
     icons: ?*tui_icons.Icons = null,
     diagrams: ?*mermaid_canvas.Cache = null,
+    conversions: ?*Conversions = null,
     palette: *const vaxis.Palette = &.{},
 };
 
@@ -67,7 +73,9 @@ pub fn widgetWithVisuals(
         .base = base,
         .breaks = breaks,
         .icons = visuals.icons,
+        .complete = visuals.complete,
         .diagrams = visuals.diagrams,
+        .conversions = visuals.conversions,
         .palette = visuals.palette,
     };
     if (sources) {
@@ -110,7 +118,9 @@ pub fn memoizedWithVisuals(
         .base = base,
         .breaks = breaks,
         .icons = visuals.icons,
+        .complete = visuals.complete,
         .diagrams = visuals.diagrams,
+        .conversions = visuals.conversions,
         .palette = visuals.palette,
     };
     var children: std.ArrayList(vxfw.Widget) = .empty;
@@ -134,6 +144,69 @@ pub fn memoizedWithVisuals(
     out.* = .{ .children = children.items };
     return out.widget();
 }
+
+/// A code block in the form that a converter returned, or as code until then.
+const Converted = struct {
+    conversions: *Conversions,
+    language: []const u8,
+    text: source.Text,
+    /// Whether the block's text is final.
+    ready: bool,
+    code: Block.Code,
+    ctx: Context,
+
+    fn widget(self: *const Converted) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn, .measureFn = typeErasedMeasureFn };
+    }
+
+    fn typeErasedMeasureFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Size {
+        const self: *const Converted = @ptrCast(@alignCast(ptr));
+        const form = if (self.ready) self.conversions.find(self.language, self.text.text) else null;
+        return (try self.shownForm(ctx.arena, form)).measure(ctx);
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+        const self: *const Converted = @ptrCast(@alignCast(ptr));
+        const form = if (self.ready) try self.conversions.draw(self.language, self.text.text) else null;
+        return (try self.shownForm(ctx.arena, form)).draw(ctx);
+    }
+
+    fn shownForm(self: *const Converted, arena: Allocator, form: ?Conversions.Form) Allocator.Error!vxfw.Widget {
+        const converted = switch (form orelse return blockWidget(arena, .{ .code = self.code }, self.ctx)) {
+            .picture => |picture| try picture.widget(arena),
+            .text => |text| try self.textWidgetOf(arena, text.mime, try arena.dupe(u8, text.data)),
+        } orelse return blockWidget(arena, .{ .code = self.code }, self.ctx);
+        const rendered: ?selections.Rendered = if (self.ctx.origin) |origin|
+            .{ .origin = origin, .pieces = self.text.pieces }
+        else
+            null;
+        return selections.wholeRegion(arena, self.text.text, converted, rendered);
+    }
+
+    fn textWidgetOf(
+        self: *const Converted,
+        arena: Allocator,
+        mime: []const u8,
+        text: []const u8,
+    ) Allocator.Error!?vxfw.Widget {
+        var ctx = self.ctx;
+        ctx.origin = null;
+        if (std.mem.eql(u8, mime, protocol_content.mime_mermaid)) {
+            return view_diagram.parseWidget(arena, text, ctx.theme, .{
+                .cache = ctx.diagrams,
+                .palette = ctx.palette,
+            });
+        }
+        if (std.mem.eql(u8, mime, protocol_content.mime_markdown)) {
+            return try column(arena, (try markdown.parse(arena, text, .{ .sources = false })).blocks, ctx, true);
+        }
+        const trimmed = std.mem.trimEnd(u8, text, "\n");
+        if (trimmed.len == 0) return null;
+        const info = if (std.mem.eql(u8, mime, protocol_content.mime_diff)) "diff" else "";
+        const style = merge(ctx.base, ctx.theme.code_block);
+        return try shownCode(arena, .{ .text = trimmed, .pieces = &.{} }, info, style, ctx);
+    }
+};
 
 /// A block whose surface is memoized.
 const MemoBlock = struct {
@@ -185,6 +258,7 @@ pub const Breaks = enum {
 
 const Context = struct {
     theme: *const Theme,
+    complete: bool = true,
     languages: ?*syntax.Languages = null,
     base: vaxis.Style,
     breaks: Breaks = .join,
@@ -194,6 +268,7 @@ const Context = struct {
     origin: ?*const source.Origin = null,
     icons: ?*tui_icons.Icons = null,
     diagrams: ?*mermaid_canvas.Cache = null,
+    conversions: ?*Conversions = null,
     palette: *const vaxis.Palette = &.{},
 };
 
@@ -339,6 +414,19 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
                 .pieces = &.{},
             } else try code.text.slice(arena, 0, end);
             const info_trimmed = std.mem.trim(u8, code.info.text, " \t");
+            if (ctx.conversions) |conversions| if (end > 0 and conversions.lists(info_trimmed)) {
+                const converted = try arena.create(Converted);
+                converted.* = .{
+                    .conversions = conversions,
+                    .language = info_trimmed,
+                    .text = text,
+                    .ready = code.closed or ctx.complete,
+                    .code = code,
+                    .ctx = ctx,
+                };
+                converted.ctx.conversions = null;
+                return converted.widget();
+            };
             if (std.ascii.eqlIgnoreCase(info_trimmed, "mermaid") and end > 0) {
                 if (try view_diagram.parseWidget(arena, text.text, theme, .{
                     .cache = ctx.diagrams,
@@ -1882,4 +1970,47 @@ test "fenced mermaid diagram renders as Glass Layer diagram and unsupported type
     try testing.expectEqual(@as(?vaxis.ImageList.Entry, null), imageAt(fallback, 0, 0));
     const label_cell = cellAt(fallback, 0, 0).?;
     try testing.expectEqualStrings("m", label_cell.char.grapheme);
+}
+
+test "a converted code block shows as a picture that copies as its source" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.unicode);
+
+    var conversions: Conversions = .init(testing.allocator);
+    defer conversions.deinit();
+    _ = try conversions.useActions(&.{.{
+        .name = "convert",
+        .label = "",
+        .params = &.{.{ .name = "lang", .options = &.{.{ .label = "dot" }} }},
+    }});
+    _ = conversions.setDark(true);
+
+    const md = "one\n\n```dot\na -> b\n```\n\ntwo";
+    var ctx = testContext(arena, 60);
+    ctx.cell_size = .{ .width = 1, .height = 1 };
+    const visuals: Visuals = .{ .conversions = &conversions };
+    const built = try widgetWithVisuals(arena, md, default_theme, null, .{}, .join, true, visuals);
+    const before = try built.draw(ctx);
+    try testing.expectEqual(null, imageAt(before, 0, 2));
+    conversions.next().?.state = .{ .open = .{ .id = 1 } };
+    const png = "{\"mime\":\"image/png\",\"data\":\"" ++ test_png ++ "\"}";
+    try testing.expectEqual(true, try conversions.settle(1, png));
+
+    const surface = try built.draw(ctx);
+    try testing.expectEqual((try built.measure(ctx)).height, surface.size.height);
+    try testing.expect(imageAt(surface, 0, 2) != null);
+    const frame: selections.Frame = try .init(arena, &.{.{ .surface = surface }});
+    try testing.expectEqual(3, frame.regions.len);
+    const picture: selections.Selection = .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 2, .col = 1 } };
+    const code_frame: selections.Frame = try .init(arena, &.{.{ .surface = before }});
+    const code: selections.Selection = .{ .anchor = .{ .row = 3, .col = 0 }, .head = .{ .row = 3, .col = 59 } };
+    for ([_]selections.Copy{ .rendered, .source }) |how| {
+        const copied = try frame.text(arena, picture, how);
+        try testing.expectEqualStrings("a -> b", copied);
+        try testing.expectEqualStrings(try code_frame.text(arena, code, how), copied);
+    }
+    const all: selections.Selection = .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 6, .col = 2 } };
+    try testing.expectEqualStrings(md, try frame.text(arena, all, .source));
 }

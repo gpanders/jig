@@ -811,13 +811,19 @@ pub const Transcript = struct {
         self.markChangedFrom(from);
     }
 
-    /// Adds an event or a notice, after the text at the end when it grows.
-    fn addAside(self: *Transcript, item: Item) void {
+    /// Whether the item at `index` is a text that a running reply extends.
+    pub fn grows(self: *const Transcript, index: usize) bool {
         const items = self.items.items;
-        const growing = self.running and self.open_kind != null and items.len > 0 and switch (items[items.len - 1]) {
+        return self.running and self.open_kind != null and index + 1 == items.len and switch (items[index]) {
             .assistant, .thinking => true,
             else => false,
         };
+    }
+
+    /// Adds an event or a notice, after the text at the end when it grows.
+    fn addAside(self: *Transcript, item: Item) void {
+        const items = self.items.items;
+        const growing = items.len > 0 and self.grows(items.len - 1);
         (if (growing) &self.held else &self.items).append(self.gpa, item) catch {
             item.deinit(self.gpa);
             return;

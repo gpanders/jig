@@ -6,6 +6,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
+const Conversions = @import("../Conversions.zig");
 const editors = @import("../editor.zig");
 const ui_icons = @import("../icons.zig");
 const layout = @import("../layout.zig");
@@ -42,6 +43,7 @@ info: ?*Info = null,
 toast: ?View.Toast = null,
 icons: ?*ui_icons.Icons = null,
 diagrams: ?*mermaid_canvas.Cache = null,
+conversions: ?*Conversions = null,
 /// True when the terminal supports OSC 66 scaled text.
 scaled_text: bool = false,
 /// Pending key prefix title and entries for the non-modal next-key popup.
@@ -241,6 +243,7 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
         pane.view.builder.palette = self.palette;
         pane.view.builder.icons = self.icons;
         pane.view.builder.diagrams = self.diagrams;
+        pane.view.builder.conversions = self.conversions;
         try pane.view.prepare(pane.transcript, pane.editor, rect.width, screen.width_method);
         pane.view.overlaid = covered;
         pane.view.toast = if (pane.focused) self.toast else null;

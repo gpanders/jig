@@ -36,6 +36,8 @@ pub const Key = struct {
     max_height: ?u16 = null,
     texts: [3][]const u8 = @splat(""),
     open: bool = false,
+    /// The text can still grow.
+    growing: bool = false,
     /// Scroll offset for a boxed body and whether all rows are shown.
     scroll: u32 = 0,
     full: bool = false,

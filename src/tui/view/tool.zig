@@ -12,6 +12,7 @@ const content = @import("../../protocol/content.zig");
 const Block = content.Block;
 const ui_status = @import("../../protocol/status.zig");
 const clipboard = @import("../clipboard.zig");
+const Conversions = @import("../Conversions.zig");
 const folding = @import("../folds.zig");
 const tui_icons = @import("../icons.zig");
 const mermaid_canvas = @import("../mermaid/canvas.zig");
@@ -90,6 +91,7 @@ pub fn widget(
                 .sources = options.sources,
                 .icons = options.icons,
                 .diagrams = options.diagrams,
+                .conversions = options.conversions,
                 .palette = options.palette,
                 .place = options.place,
             },
@@ -132,6 +134,7 @@ pub const Options = struct {
     icons: ?*tui_icons.Icons = null,
     /// Optional Mermaid Glass Layer diagram cache.
     diagrams: ?*mermaid_canvas.Cache = null,
+    conversions: ?*Conversions = null,
     /// Terminal color palette used to tint vector icons.
     palette: *const vaxis.Palette = &.{},
 };
@@ -257,6 +260,7 @@ const Body = struct {
     sources: bool = false,
     icons: ?*tui_icons.Icons = null,
     diagrams: ?*mermaid_canvas.Cache = null,
+    conversions: ?*Conversions = null,
     palette: *const vaxis.Palette = &.{},
     place: ?Place = null,
 
@@ -272,6 +276,7 @@ const Body = struct {
             .visuals = .{
                 .icons = self.icons,
                 .diagrams = self.diagrams,
+                .conversions = self.conversions,
                 .palette = self.palette,
             },
         };
@@ -302,7 +307,12 @@ const Body = struct {
                     .{},
                     .join,
                     self.sources,
-                    .{ .icons = self.icons, .diagrams = self.diagrams, .palette = self.palette },
+                    .{
+                        .icons = self.icons,
+                        .diagrams = self.diagrams,
+                        .conversions = self.conversions,
+                        .palette = self.palette,
+                    },
                 ));
             } else if (tool.call_expanded.runs.len > 0) {
                 if (try view_text.layoutStyledWithDiffBg(
@@ -346,7 +356,12 @@ const Body = struct {
                             .{},
                             .join,
                             self.sources,
-                            .{ .icons = self.icons, .diagrams = self.diagrams, .palette = self.palette },
+                            .{
+                                .icons = self.icons,
+                                .diagrams = self.diagrams,
+                                .conversions = self.conversions,
+                                .palette = self.palette,
+                            },
                         ));
                     } else if (try view_text.layoutStyledWithDiffBg(
                         arena,

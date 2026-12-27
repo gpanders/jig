@@ -280,6 +280,8 @@ pub const View = struct {
     pane_focused: bool = true,
     /// The `Icons.generation` that the memoized surfaces match, or null without icons.
     icons_generation: ?u32 = null,
+    /// The cell size of the last frame, which sets the height of pictures.
+    cell_size: @FieldType(vxfw.DrawContext, "cell_size") = .{},
     look: Look = .default,
     row_cache: vxfw.ScrollView.RowCache,
     /// Each item's layout as of the last frame, to find items whose rows may differ.
@@ -426,6 +428,7 @@ pub const View = struct {
         open_call_rows: u16 = 0,
         divider_ms: i64 = 0,
         icons_generation: ?u32 = null,
+        conversions_generation: ?u32 = null,
     };
 
     /// A scroll large enough to run past the last item, so that a last item
@@ -677,6 +680,11 @@ pub const View = struct {
         builder.places = try self.builder.transcript.places(arena);
         builder.sources = how == .source;
         builder.decorations = false;
+        const paused = if (builder.conversions) |conversions| conversions.paused else false;
+        if (builder.conversions) |conversions| conversions.paused = true;
+        defer if (builder.conversions) |conversions| {
+            conversions.paused = paused;
+        };
         const source = builder.source().builder;
         const placed = try arena.alloc(selections.Placed, high - low + 1);
         var row: i32 = 0;
@@ -687,7 +695,7 @@ pub const View = struct {
                 .min = .{ .width = width },
                 .max = .{ .width = width, .height = null },
                 .now = .zero,
-                .cell_size = .{},
+                .cell_size = self.cell_size,
             });
             out.* = .{ .surface = surface, .row = row, .col = col };
             row += surface.size.height;
@@ -763,6 +771,7 @@ pub const View = struct {
         const retry_top = above_queued - retry_rows;
         const list_rows = if (retry_rows > 0 and retry_top > 0) retry_top - 1 else retry_top;
         self.viewport = list_rows;
+        self.cell_size = ctx.cell_size;
 
         if (self.held) |held| {
             self.held = null;
@@ -1641,6 +1650,7 @@ pub const View = struct {
             .open_call_rows = self.look.open_call_rows,
             .divider_ms = self.look.divider_ms,
             .icons_generation = self.iconsGeneration(),
+            .conversions_generation = if (self.builder.conversions) |conversions| conversions.generation else null,
         };
     }
 
