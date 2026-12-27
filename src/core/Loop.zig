@@ -50,7 +50,7 @@ const Loop = @This();
 core: *Core,
 clients: Clients = .{},
 /// The id of the next prompt that joins a queue.
-next_prompt_id: u32 = 0,
+next_queue_ref: u32 = 0,
 /// Connections that must finish delivering `restart` / `restarting` before exec.
 restarting_marks: std.ArrayList(u32) = .empty,
 /// The UI that requested an immediate restart; if it closes before receiving its
@@ -610,24 +610,25 @@ const Clients = struct {
     }
 
     /// Sends returned prompt text to `to_serial` (if connected) and clears
-    /// queued prompt counts on every other subscriber of `agent`.
+    /// the queued prompts `refs` on every other subscriber of `agent`. Takes
+    /// ownership of `refs`, `text`, and `images`.
     fn sendReturned(
         self: *Clients,
         gpa: Allocator,
         agent: []const u8,
-        count: u32,
+        refs: []const u32,
         text: []const u8,
         images: []const tools.content.Image,
         to_serial: ?u32,
     ) void {
         const serial = to_serial orelse {
             return self.sendToAgent(gpa, agent, .{
-                .prompts_returned = .{ .count = count, .text = text, .images = images },
+                .prompts_returned = .{ .queue_refs = refs, .text = text, .images = images },
             });
         };
         if (self.only != null or !self.selects(serial, agent, .prompts_returned) or !self.isUi(serial)) {
             return self.sendToAgent(gpa, agent, .{
-                .prompts_returned = .{ .count = count, .text = text, .images = images },
+                .prompts_returned = .{ .queue_refs = refs, .text = text, .images = images },
             });
         }
         {
@@ -639,15 +640,20 @@ const Clients = struct {
                 if (sub.peer.serial == serial) {
                     delivered_to_sender = true;
                     sub.peer.sendFor(agent, .{
-                        .prompts_returned = .{ .count = count, .text = text, .images = images },
+                        .prompts_returned = .{ .queue_refs = refs, .text = text, .images = images },
                     }, self.budget);
                 } else {
+                    const copy = gpa.dupe(u32, refs) catch {
+                        sub.peer.lose(.prompts_returned);
+                        continue;
+                    };
                     sub.peer.sendFor(agent, .{
-                        .prompts_returned = .{ .count = count, .text = "" },
+                        .prompts_returned = .{ .queue_refs = copy, .text = "" },
                     }, self.budget);
                 }
             }
             if (!delivered_to_sender) {
+                gpa.free(refs);
                 gpa.free(text);
                 deep.deinit(gpa, images);
             }
@@ -687,7 +693,10 @@ const Clients = struct {
         }
         switch (message) {
             .notice => |notice| self.keepUnseen(gpa, notice),
-            .prompts_returned => |ret| self.keepReturned(gpa, .{ .text = ret.text, .images = ret.images }),
+            .prompts_returned => |ret| {
+                gpa.free(ret.queue_refs);
+                self.keepReturned(gpa, .{ .text = ret.text, .images = ret.images });
+            },
             else => unreachable,
         }
     }
@@ -1024,8 +1033,6 @@ const Clients = struct {
             .post,
             .display,
             .compaction,
-            .queued_prompt,
-            .prompt_started,
             .prompts_returned,
             .actions,
             .usage,
@@ -1316,6 +1323,12 @@ const PendingEvent = struct {
     run_if_idle: bool = true,
     /// When the post arrived, in Unix milliseconds.
     time: i64 = 0,
+    /// Identifies the post for clients while it waits.
+    ref: u32,
+    /// Whether clients have its content, as a queued message.
+    announced: bool = false,
+    /// Its entry when it was recorded before the agent took it.
+    recorded: ?u32 = null,
 
     fn deinit(self: PendingEvent, gpa: Allocator) void {
         self.post.deinit(gpa);
@@ -1323,10 +1336,29 @@ const PendingEvent = struct {
 };
 
 /// One agent of the tree: its session, lifecycle state machine, and display state.
-/// A prompt in an agent's queue and the id that UIs use for it.
+/// A prompt in an agent's queue.
 const Queued = struct {
-    id: u32,
+    /// Identifies the prompt for clients while it waits.
+    ref: u32,
     prompt: provider.Prompt,
+    /// Whether clients have its content, as a queued message.
+    announced: bool = false,
+};
+
+/// Prompts that left an agent's queue.
+const Taken = struct {
+    buffer: [Core.max_queued]Queued = undefined,
+    len: usize = 0,
+    /// When they were taken, in Unix milliseconds.
+    time: i64 = 0,
+
+    fn items(self: *const Taken) []const Queued {
+        return self.buffer[0..self.len];
+    }
+
+    fn free(self: *const Taken, gpa: Allocator) void {
+        for (self.items()) |queued| queued.prompt.deinit(gpa);
+    }
 };
 
 pub const Node = struct {
@@ -4776,7 +4808,7 @@ fn flushPendingForRestart(self: *Loop) !void {
         try self.addEvents(agent);
         while (agent.queued.items.len > 0) {
             const queued = self.takeQueued(agent);
-            try session.addPrompts(queued.items(), queued.time);
+            try self.addQueued(agent, &queued);
         }
         if (should_resume) {
             agent.resume_on_restart = true;
@@ -5156,18 +5188,6 @@ fn replay(self: *Loop, agent: *Node, before: ?u64, limit: ?u32, stream: bool) vo
 }
 
 fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
-    const gpa = self.core.gpa;
-    defer {
-        agent.queued.lockPointers();
-        defer agent.queued.unlockPointers();
-        for (agent.queued.items) |queued| {
-            const message = queuedPrompt(gpa, queued) catch {
-                self.lose(self.rootAgent(), .queued_prompt);
-                continue;
-            };
-            self.send(message);
-        }
-    }
     const streaming = &agent.streaming;
     if (stream) {
         if (streaming.time) |time| self.send(.{ .reply_started = .{ .time = time } });
@@ -5190,11 +5210,6 @@ fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
                 self.sendCopy(self.rootAgent(), .tool_progress, prog);
             }
         }
-    }
-    {
-        agent.events.lockPointers();
-        defer agent.events.unlockPointers();
-        for (agent.events.items) |pending| self.sendPendingPost(pending.post, pending.time);
     }
     {
         self.calls.running.lockPointers();
@@ -5423,7 +5438,6 @@ fn catchUpAll(self: *Loop, peer: Peer) void {
 fn sendEvents(self: *Loop, peer: Peer) void {
     if (self.clients.returned) |ret| {
         const returned: @FieldType(protocol.Message, "prompts_returned") = .{
-            .count = 0,
             .text = ret.text,
             .images = ret.images,
         };
@@ -5667,7 +5681,12 @@ fn deliverWake(self: *Loop, given: Core.Wake) void {
             } else |_| self.lose(self.rootAgent(), .job_removed);
         }
     }
-    const pending: PendingEvent = .{ .post = given.post, .job = given.job_id != 0, .time = self.clock() };
+    const pending: PendingEvent = .{
+        .post = given.post,
+        .job = given.job_id != 0,
+        .time = self.clock(),
+        .ref = self.nextQueueRef(),
+    };
     const target = if (given.agent) |id| target: {
         defer gpa.free(id);
         break :target self.agentWith(id) orelse return pending.deinit(gpa);
@@ -5747,9 +5766,12 @@ fn deliverEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
         pending.deinit(gpa);
         return self.sendNoticeTo(agent, .err, "Out of memory; an event was lost");
     };
-    self.showPost(agent, pending.post, pending.time);
-    if (pending.run_if_idle) return self.advanceAgent(agent, .event_added);
+    if (pending.run_if_idle) {
+        self.advanceAgent(agent, .event_added);
+        return self.announceQueue(agent);
+    }
     self.flushQuietEvents(agent);
+    self.announceQueue(agent);
     self.showState(agent);
 }
 
@@ -5954,39 +5976,122 @@ fn deliverPost(self: *Loop, target: *Node, post: Core.Post, wake: bool, interrup
         .post = post,
         .run_if_idle = wake,
         .time = time,
+        .ref = self.nextQueueRef(),
     });
-    self.showPost(target, post, time);
     if (wake) {
         self.advanceAgent(target, .event_added);
+        self.announceQueue(target);
     } else {
         self.flushQuietEvents(target);
+        self.announceQueue(target);
         self.showState(target);
     }
     if (interrupt_now) _ = self.steer(target);
 }
 
-fn postShown(gpa: Allocator, post: Core.Post, time: i64) ?protocol.Message {
-    if (!post.isShown()) return null;
-    const shown = wire.own(@FieldType(protocol.Message, "post"), gpa, .{
+fn nextQueueRef(self: *Loop) u32 {
+    defer self.next_queue_ref +%= 1;
+    return self.next_queue_ref;
+}
+
+/// Sends each message in the queue of `agent` that clients do not have yet.
+/// Records a post that only the user receives at once, since it does not wait
+/// for the model.
+fn announceQueue(self: *Loop, agent: *Node) void {
+    if (self.tree.stopping) return;
+    for (agent.events.items) |*pending| {
+        if (pending.announced or !pending.post.isShown()) continue;
+        if (pending.post.visibility == .user) if (self.recordUserPost(agent, pending)) continue;
+        pending.announced = true;
+        self.sendQueuedPost(agent, pending);
+    }
+    for (agent.queued.items) |*queued| {
+        if (queued.announced) continue;
+        queued.announced = true;
+        self.sendQueuedPrompt(agent, queued);
+    }
+}
+
+/// Sends every message that waits in the queue of `agent`.
+fn sendQueue(self: *Loop, agent: *Node) void {
+    for (agent.events.items) |*pending| {
+        if (pending.recorded == null and pending.post.isShown()) self.sendQueuedPost(agent, pending);
+    }
+    for (agent.queued.items) |*queued| self.sendQueuedPrompt(agent, queued);
+}
+
+/// Records and sends a post while its agent works. Returns false when the
+/// agent has no journal to record it in.
+fn recordUserPost(self: *Loop, agent: *Node, pending: *PendingEvent) bool {
+    if (pending.recorded != null) return true;
+    const journal = agent.journalRecorder() orelse return false;
+    pending.recorded = journal.appendPost(postEntry(pending.post, pending.time), pending.time) catch {
+        agent.unrecorded.store(true, .release);
+        self.sendNoticeTo(
+            agent,
+            .err,
+            "cannot write the session file; the session is not recorded from here on",
+        );
+        return false;
+    };
+    self.sendRecordedPost(agent, pending, pending.recorded);
+    return true;
+}
+
+fn postEntry(post: Core.Post, time: i64) Journal.Post {
+    return .{
+        .id = 0,
+        .parent = null,
+        .time = time,
+        .name = post.name,
+        .text = post.text,
+        .data = post.data,
+        .visibility = post.visibility,
+        .origin = post.origin,
+        .from = post.from,
+    };
+}
+
+fn sendQueuedPost(self: *Loop, agent: *Node, pending: *const PendingEvent) void {
+    const post = pending.post;
+    self.sendTo(agent, .{ .post = wire.own(@FieldType(protocol.Message, "post"), self.core.gpa, .{
+        .queue_ref = pending.ref,
+        .queued = true,
         .name = post.name,
         .text = post.text,
         .origin = post.origin,
         .from_agent = post.from,
-        .time = time,
-    }) catch return null;
-    return .{ .post = shown };
+    }) catch return self.lose(agent, .post) });
 }
 
-fn showPost(self: *Loop, agent: *Node, post: Core.Post, time: i64) void {
+/// Sends a post that entered the transcript as the entry `id`. Leaves out the
+/// content that clients have from the queued message.
+fn sendRecordedPost(self: *Loop, agent: *Node, pending: *const PendingEvent, id: ?u32) void {
+    const post = pending.post;
     if (!post.isShown()) return;
-    const message = postShown(self.core.gpa, post, time) orelse return self.lose(agent, .post);
-    self.sendTo(agent, message);
+    if (pending.announced) return self.sendTo(agent, .{ .post = .{
+        .id = id,
+        .queue_ref = pending.ref,
+        .time = pending.time,
+    } });
+    self.sendTo(agent, .{ .post = wire.own(@FieldType(protocol.Message, "post"), self.core.gpa, .{
+        .id = id,
+        .name = post.name,
+        .text = post.text,
+        .origin = post.origin,
+        .from_agent = post.from,
+        .time = pending.time,
+    }) catch return self.lose(agent, .post) });
 }
 
-fn sendPendingPost(self: *Loop, post: Core.Post, time: i64) void {
-    if (!post.isShown()) return;
-    const message = postShown(self.core.gpa, post, time) orelse return self.lose(self.rootAgent(), .post);
-    self.send(message);
+fn sendQueuedPrompt(self: *Loop, agent: *Node, queued: *const Queued) void {
+    const copy = queued.prompt.dupe(self.core.gpa) catch return self.lose(agent, .user_message);
+    self.sendTo(agent, .{ .user_message = .{
+        .queue_ref = queued.ref,
+        .queued = true,
+        .text = copy.text,
+        .images = copy.images,
+    } });
 }
 
 /// Why `caller` may not run `kind` on `target`, or null when it may. A null
@@ -6085,7 +6190,9 @@ fn takePrompts(self: *Loop, arena: Allocator, agent: *Node, done: []const u8, nu
     const taken = agent.queued.items;
     const text = try promptsText(arena, taken, done, number);
     if (taken.len == 0) return text;
-    self.sendTo(agent, .{ .prompts_returned = .{ .count = @intCast(taken.len), .text = "" } });
+    if (queueRefs(gpa, taken)) |refs| {
+        self.sendTo(agent, .{ .prompts_returned = .{ .queue_refs = refs, .text = "" } });
+    } else |_| self.lose(agent, .prompts_returned);
     const count: u32 = @intCast(taken.len);
     for (taken) |queued| queued.prompt.deinit(gpa);
     agent.queued.clearRetainingCapacity();
@@ -6152,45 +6259,66 @@ fn wakeHeldAgent(self: *Loop, agent: *Node) void {
 
 /// Adds the events that wait for `agent`, then `hook_prompts` and `queued`, to its history.
 /// Takes ownership of both prompt lists.
-fn takeInput(self: *Loop, agent: *Node, hook_prompts: Core.Prompts, queued: Core.Prompts) !void {
+fn takeInput(self: *Loop, agent: *Node, hook_prompts: Core.Prompts, queued: *const Taken) !void {
     const gpa = self.core.gpa;
     self.addEvents(agent) catch |err| {
         for (hook_prompts.items()) |prompt| prompt.deinit(gpa);
-        for (queued.items()) |prompt| prompt.deinit(gpa);
+        queued.free(gpa);
         return err;
     };
     self.addHookPrompts(agent, hook_prompts) catch |err| {
-        for (queued.items()) |prompt| prompt.deinit(gpa);
+        queued.free(gpa);
         return err;
     };
-    if (queued.len > 0) {
-        try agent.session.require().addPrompts(queued.items(), queued.time);
-    }
+    try self.addQueued(agent, queued);
 }
 
 /// Records the prompts of `before_run_end` hooks and sends each one. Takes
 /// ownership of them.
 fn addHookPrompts(self: *Loop, agent: *Node, prompts: Core.Prompts) !void {
-    const gpa = self.core.gpa;
     const time = self.clock();
     for (prompts.items(), 0..) |prompt, index| {
-        const shown: ?provider.Prompt = prompt.dupe(gpa) catch null;
-        const id = agent.session.require().addPrompt(prompt, time) catch |err| {
-            if (shown) |copy| copy.deinit(gpa);
-            for (prompts.items()[index + 1 ..]) |rest| rest.deinit(gpa);
+        self.addPrompt(agent, prompt, null, time) catch |err| {
+            for (prompts.items()[index + 1 ..]) |rest| rest.deinit(self.core.gpa);
             return err;
         };
-        const copy = shown orelse {
-            self.lose(agent, .user_message);
-            continue;
-        };
-        self.received(agent, .{ .user_message = .{
-            .id = id,
-            .text = copy.text,
-            .images = copy.images,
-            .time = time,
-        } });
     }
+}
+
+/// Records the prompts that left the queue of `agent` and sends each one. Takes
+/// ownership of them.
+fn addQueued(self: *Loop, agent: *Node, taken: *const Taken) !void {
+    for (taken.items(), 0..) |queued, index| {
+        const ref = if (queued.announced) queued.ref else null;
+        self.addPrompt(agent, queued.prompt, ref, taken.time) catch |err| {
+            for (taken.items()[index + 1 ..]) |rest| rest.prompt.deinit(self.core.gpa);
+            return err;
+        };
+    }
+}
+
+/// Records `prompt`, which it takes ownership of, and sends it. With
+/// `announced_ref`, clients have the content from the queued message with that
+/// `queue_ref`.
+fn addPrompt(self: *Loop, agent: *Node, prompt: provider.Prompt, announced_ref: ?u32, time: i64) !void {
+    const gpa = self.core.gpa;
+    const session = agent.session.require();
+    if (announced_ref) |ref| {
+        const id = try session.addPrompt(prompt, time);
+        return self.received(agent, .{ .user_message = .{ .id = id, .queue_ref = ref, .time = time } });
+    }
+    const copy = prompt.dupe(gpa) catch null;
+    const id = session.addPrompt(prompt, time) catch |err| {
+        if (copy) |unsent| unsent.deinit(gpa);
+        return err;
+    };
+    const shown = copy orelse return self.lose(agent, .user_message);
+    self.received(agent, .{ .user_message = .{
+        .id = id,
+        .text = shown.text,
+        .images = shown.images,
+        .time = time,
+    } });
 }
 
 /// Adds the events that wait for `agent` to its session's history.
@@ -6206,7 +6334,8 @@ fn addEvents(self: *Loop, agent: *Node) !void {
     waiting.lockPointers();
     defer waiting.unlockPointers();
     for (waiting.items) |pending| {
-        try agent.session.require().addPost(pending.post, pending.time);
+        const id = try agent.session.require().addPost(pending.post, pending.time, pending.recorded);
+        if (pending.recorded == null) self.sendRecordedPost(agent, &pending, id);
         pending.deinit(gpa);
         consumed += 1;
     }
@@ -6960,7 +7089,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                 return .out_of_memory;
             }
             const queued = self.takeQueued(agent);
-            self.takeInput(agent, hook_prompts, queued) catch return .out_of_memory;
+            self.takeInput(agent, hook_prompts, &queued) catch return .out_of_memory;
         },
         .return_prompts => {
             self.returnQueued(agent);
@@ -7102,7 +7231,7 @@ fn executeRun(
             // After an interrupt, queued prompts return to the user instead of steering.
             if (!agent.abort.isSet()) {
                 const taken = self.takeQueued(agent);
-                agent.session.require().addPrompts(taken.items(), taken.time) catch
+                self.addQueued(agent, &taken) catch
                     return self.runOutOfMemory(agent, remaining);
             }
         },
@@ -7539,6 +7668,7 @@ fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: provider.Prompt, inte
     }
     self.answer(reply, .prompt_send);
     self.prompted(agent);
+    self.announceQueue(agent);
     if (interrupt_now and agent.queued.items.len > 0) _ = self.steer(agent);
 }
 
@@ -7551,30 +7681,23 @@ fn prompted(self: *Loop, agent: *Node) void {
 fn enqueue(self: *Loop, agent: *Node, prompt: provider.Prompt) bool {
     const gpa = self.core.gpa;
     if (agent.queued.items.len >= Core.max_queued) return false;
-    const queued: Queued = .{ .id = self.next_prompt_id, .prompt = prompt };
+    const queued: Queued = .{ .ref = self.nextQueueRef(), .prompt = prompt };
     const appended = if (agent.parent() == null)
         agent.queued.appendBounded(queued)
     else
         agent.queued.append(gpa, queued);
     appended catch return false;
-    self.next_prompt_id +%= 1;
-    if (queuedPrompt(gpa, queued)) |message| {
-        self.sendTo(agent, message);
-    } else |_| self.lose(agent, .queued_prompt);
     if (agent.isActive() or agent.machine().pausing) self.publish();
     return true;
 }
 
-/// Drains queued prompts (up to `Core.max_queued`) and sends `prompt_started`.
-fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
+/// Takes up to `Core.max_queued` prompts off the queue of `agent`.
+fn takeQueued(self: *Loop, agent: *Node) Taken {
     if (agent.queued.items.len == 0) return .{};
-    var taken: Core.Prompts = .{ .len = 0, .time = self.clock() };
+    var taken: Taken = .{ .time = self.clock() };
     const count = @min(agent.queued.items.len, taken.buffer.len);
     taken.len = count;
-    for (taken.buffer[0..count], agent.queued.items[0..count]) |*prompt, queued| {
-        prompt.* = queued.prompt;
-        self.sendTo(agent, .{ .prompt_started = .{ .id = queued.id, .time = taken.time } });
-    }
+    @memcpy(taken.buffer[0..count], agent.queued.items[0..count]);
     if (count == agent.queued.items.len) {
         agent.queued.clearRetainingCapacity();
     } else {
@@ -7687,15 +7810,22 @@ fn returnQueued(self: *Loop, agent: *Node) void {
             returned_images.deinit(gpa);
             break :blk &.{};
         };
-        self.clients.sendReturned(gpa, agent.id, @intCast(taken.len), text, images_slice, to_serial);
+        if (queueRefs(gpa, taken)) |refs| {
+            self.clients.sendReturned(gpa, agent.id, refs, text, images_slice, to_serial);
+        } else |_| {
+            gpa.free(text);
+            deep.deinit(gpa, images_slice);
+            self.lose(agent, .prompts_returned);
+        }
         for (taken) |queued| queued.prompt.deinit(gpa);
     }
     agent.queued.clearRetainingCapacity();
 }
 
-fn queuedPrompt(gpa: Allocator, queued: Queued) Allocator.Error!protocol.Message {
-    const copy = try queued.prompt.dupe(gpa);
-    return .{ .queued_prompt = .{ .id = queued.id, .text = copy.text, .images = copy.images } };
+fn queueRefs(gpa: Allocator, queued: []const Queued) Allocator.Error![]const u32 {
+    const refs = try gpa.alloc(u32, queued.len);
+    for (refs, queued) |*ref, one| ref.* = one.ref;
+    return refs;
 }
 
 /// Sends the method result for `reply`.
@@ -8034,13 +8164,14 @@ fn catchUp(self: *Loop, peer: Peer, agent: ?*Node) void {
     }
 }
 
-/// Sends the usage, the actions, and the variables of `agent`.
+/// Sends the usage, the actions, the variables, and the queue of `agent`.
 fn sendState(self: *Loop, agent: *Node) void {
     if (self.core.usageReport(agent.id)) |report| self.sendTo(agent, .{ .usage = report });
     self.sendActions(agent);
     if (self.core.agentVars(self.core.gpa, agent.id)) |all| {
         if (all.len > 0) self.sendTo(agent, .{ .agent_vars = .{ .text = all } }) else self.core.gpa.free(all);
     } else |_| self.lose(agent, .agent_vars);
+    self.sendQueue(agent);
 }
 
 /// Replays a live or ended agent's transcript.

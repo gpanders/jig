@@ -77,11 +77,11 @@ test("two panes on two agents get their own transcripts", () => {
   attach();
   connection.handle({ method: "user_message", params: { text: "to main", time: 1 }, agent: "s" });
   connection.handle({ method: "user_message", params: { text: "to child", time: 2 }, agent: "s/1" });
-  connection.handle({ method: "queued_prompt", params: { id: 1, text: "queued" }, agent: "s/1" });
+  connection.handle({ method: "user_message", params: { queue_ref: 1, queued: true, text: "queued" }, agent: "s/1" });
   assert.deepEqual(texts(main), ["to main"]);
   assert.deepEqual(texts(child), ["to child"]);
   assert.deepEqual(main.feed.queued, []);
-  assert.deepEqual(child.feed.queued, [{ id: 1, text: "queued" }]);
+  assert.deepEqual(child.feed.queued.map((entry) => [entry.ref, entry.params.text]), [[1, "queued"]]);
 });
 
 test("a post from another agent shows as a prompt from that agent, and a named post as an aside", () => {
@@ -277,11 +277,25 @@ test("a prompt sends its images and shows them in the transcript", async () => {
   assert.deepEqual(sent.at(-1), { method: "prompt_send", params: { agent: "s", text: "see", images: [image] } });
   assert.deepEqual(pane.attachments, []);
 
-  connection.handle({ method: "queued_prompt", params: { id: 4, text: "see", images: [image] }, agent: "s" });
-  connection.handle({ method: "prompt_started", params: { id: 4, time: 1 }, agent: "s" });
+  connection.handle({ method: "user_message", params: { queue_ref: 4, queued: true, text: "see", images: [image] }, agent: "s" });
+  connection.handle({ method: "user_message", params: { queue_ref: 4, id: 9, time: 1 }, agent: "s" });
   const shown = pane.feed.transcript.items.at(-1);
   assert.equal(shown?.kind, "user");
   assert.deepEqual(shown?.kind === "user" && shown.images, [image]);
+});
+
+test("a queued post moves into the transcript, and a message without content leaves a placeholder", () => {
+  const { connection, open, attach } = setup();
+  const pane = open("s");
+  attach();
+  const post = { queue_ref: 1, queued: true, name: "bg.ended", text: "job 1 ended", origin: "extension" };
+  connection.handle({ method: "post", params: post, agent: "s" });
+  assert.deepEqual(pane.feed.transcript.items, []);
+  connection.handle({ method: "post", params: { queue_ref: 1, id: 5, time: 9 }, agent: "s" });
+  connection.handle({ method: "user_message", params: { queue_ref: 2, id: 6, time: 10 }, agent: "s" });
+  assert.deepEqual(pane.feed.queued, []);
+  const shown = pane.feed.transcript.items.map((item) => item.kind === "post" && [item.label, item.text]);
+  assert.deepEqual(shown, [["bg.ended", "job 1 ended"], ["jig", "A message is missing here"]]);
 });
 
 test("panes on one agent share one subscription", () => {
@@ -332,7 +346,7 @@ test("agentless prompts_returned restores text to the focused pane and disconnec
   const { connection, sent, open, attach } = setup();
   const main = open("s");
   attach();
-  connection.handle({ method: "prompts_returned", params: { count: 1, text: "returned text" } });
+  connection.handle({ method: "prompts_returned", params: { queue_refs: [1], text: "returned text" } });
   assert.equal(main.prompt, "returned text");
 
   connection.handle({ method: "dialog_opened", params: { id: 1, agent: "s", activity: "Waiting for review", questions: [] } });
@@ -367,7 +381,7 @@ test("prompts_returned restores returned images and failed submits keep attachme
   const pane = open("s");
   attach();
   const img = { media_type: "image/png", data: "iVBO" };
-  connection.handle({ method: "prompts_returned", params: { count: 1, text: "", images: [img] } });
+  connection.handle({ method: "prompts_returned", params: { queue_refs: [1], text: "", images: [img] } });
   assert.equal(pane.attachments.length, 1);
   assert.deepEqual(pane.attachments[0].image, img);
 

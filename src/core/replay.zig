@@ -574,9 +574,9 @@ test "messages paginates on turn boundaries without orphaning tool results" {
     const cursor2 = try messages(testing.allocator, arena, &file, cursor1, 3, &page2);
     try testing.expectEqual(@as(?u64, null), cursor2);
     try testing.expectEqual(@as(usize, 3), page2.items.items.len);
-    try testing.expectEqualStrings("u1", page2.items.items[0].user_message.text);
+    try testing.expectEqualStrings("u1", page2.items.items[0].user_message.text.?);
     try testing.expectEqualStrings("a1", page2.items.items[1].reply.text);
-    try testing.expectEqualStrings("u2", page2.items.items[2].user_message.text);
+    try testing.expectEqualStrings("u2", page2.items.items[2].user_message.text.?);
 }
 
 test "fromText paginates large sessions without parsing records outside the page" {
@@ -693,8 +693,8 @@ test "fromText follows active branch with reordered keys and hides omitted calls
     const cursor = try fromText(testing.allocator, text, null, 10, .{}, &out);
     try testing.expectEqual(@as(?u64, null), cursor);
     try testing.expectEqual(@as(usize, 5), out.items.items.len);
-    try testing.expectEqualStrings("root", out.items.items[0].user_message.text);
-    try testing.expectEqualStrings("branch", out.items.items[1].user_message.text);
+    try testing.expectEqualStrings("root", out.items.items[0].user_message.text.?);
+    try testing.expectEqualStrings("branch", out.items.items[1].user_message.text.?);
     try testing.expectEqualStrings("right", out.items.items[2].reply.text);
     try testing.expectEqual(3, out.items.items[2].reply.id);
     try testing.expectEqualStrings("v1", out.items.items[3].tool_call.call_id);
@@ -729,7 +729,7 @@ test "fromText pages skip posts that the UI does not show" {
     var page: Collector = .{ .gpa = testing.allocator };
     defer page.deinit();
     try testing.expectEqual(@as(?u64, 2), try fromText(testing.allocator, trailing, null, 2, .{}, &page));
-    try testing.expectEqualStrings("second", page.items.items[0].user_message.text);
+    try testing.expectEqualStrings("second", page.items.items[0].user_message.text.?);
 
     const between = head ++
         "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":1,\"text\":\"go\"}\n" ++

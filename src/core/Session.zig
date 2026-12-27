@@ -794,8 +794,9 @@ fn sharedId(self: *const Session, id: u32) ?u32 {
 }
 
 /// Adds a posted entry to the conversation. The entry is kept in `posts` and,
-/// when visible to the model, projected into the model history.
-pub fn addPost(self: *Session, post: Core.Post, time: i64) !void {
+/// when visible to the model, projected into the model history. `recorded` is
+/// the entry that already holds it. Returns the post's id for clients.
+pub fn addPost(self: *Session, post: Core.Post, time: i64, recorded: ?u32) !?u32 {
     const gpa = self.core.gpa;
     const model_visible = post.visibility != .user and post.text.len > 0;
     var message: ?Message = null;
@@ -823,12 +824,16 @@ pub fn addPost(self: *Session, post: Core.Post, time: i64) !void {
         if (message != null) try self.history.ensureUnusedCapacity(gpa, 1);
         try self.posts.ensureUnusedCapacity(gpa, 1);
     }
-    const id = self.recordEntry(if (self.recorder()) |journal| journal.appendPost(entry, time) else null);
+    const id = recorded orelse
+        self.recordEntry(if (self.recorder()) |journal| journal.appendPost(entry, time) else null);
     stored.id = id;
     const history_guard = self.history_lock.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
-    self.posts.appendAssumeCapacity(stored);
+    var at = self.posts.items.len;
+    while (at > 0 and self.posts.items[at - 1].id > id) at -= 1;
+    self.posts.insertAssumeCapacity(at, stored);
     if (message) |made| self.history.appendAssumeCapacity(.{ .id = id, .message = made });
+    return self.sharedId(id);
 }
 
 /// Records a persistent surface update on the single-writer session owner.
@@ -1162,16 +1167,6 @@ pub fn addPrompt(self: *Session, prompt: provider.Prompt, time: i64) !?u32 {
     defer history_guard.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .user = prompt } });
     return self.sharedId(id);
-}
-
-/// Adds prompts of the user in order and takes ownership of them.
-pub fn addPrompts(self: *Session, prompts: []const provider.Prompt, time: i64) !void {
-    for (prompts, 0..) |prompt, index| {
-        _ = self.addPrompt(prompt, time) catch |err| {
-            for (prompts[index + 1 ..]) |rest| rest.deinit(self.core.gpa);
-            return err;
-        };
-    }
 }
 
 pub fn agentDefinition(self: *const Session) *const agents.Definition {
@@ -1670,7 +1665,8 @@ fn keepText(self: *Session, ctx: *RunContext) !void {
 
 pub fn recordInterrupted(self: *Session, reason: ?[]const u8) !void {
     const label = if (reason) |given| if (given.len > 0) given else "interrupted" else "interrupted";
-    try self.addPost(.{ .name = "interrupt", .text = label, .origin = .jig, .visibility = .agent }, self.clock());
+    const post: Core.Post = .{ .name = "interrupt", .text = label, .origin = .jig, .visibility = .agent };
+    _ = try self.addPost(post, self.clock(), null);
 }
 
 fn clearRetry(self: *Session, ctx: *RunContext) void {

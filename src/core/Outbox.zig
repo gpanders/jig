@@ -560,7 +560,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     defer outbox.destroy();
     outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .prompt_send } } }, .limited);
     outbox.put(null, .{ .notice = try protocol.Notice.initPlain(testing.allocator, .info, "dropped") }, .limited);
-    outbox.put(null, .{ .prompts_returned = .{ .count = 1, .text = dupe("hi") } }, .limited);
+    outbox.put(null, .{ .prompts_returned = .{ .text = dupe("hi") } }, .limited);
     outbox.put(null, .{ .text_delta = dupe("a") }, .limited);
     outbox.put(null, .{ .text_delta = dupe(&@as([64]u8, @splat('b'))) }, .limited);
     outbox.put(null, .{ .dialog_closed = 3 }, .limited);
@@ -615,7 +615,7 @@ test "an outbox over its limit keeps the client's state and reports stale only w
     const events = log.events.items;
     try testing.expectEqual(3, events.len);
     try testing.expect(events[0] == .messages_dropped);
-    try testing.expectEqualStrings("state", events[1].user_message.text);
+    try testing.expectEqualStrings("state", events[1].user_message.text.?);
     try testing.expect(events[2] == .response);
     try testing.expectEqual(0, reports.items().len);
 }

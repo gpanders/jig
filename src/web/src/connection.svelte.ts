@@ -1,6 +1,6 @@
 import { SvelteMap } from "svelte/reactivity";
 import { Conversions } from "./conversions.svelte.ts";
-import { Feed } from "./feed.svelte.ts";
+import { Feed, type Queued } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
 import { type AgentRun, idleRun } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
@@ -144,6 +144,7 @@ export class Connection {
   }
 
   #subscribe(feed: Feed) {
+    feed.queued = [];
     if (this.agents.has(feed.agent)) {
       this.#subscribed.add(feed.agent);
       this.request("subscribe", { agent: feed.agent });
@@ -357,7 +358,10 @@ export class Connection {
         this.jobs.clear();
         this.runs.clear();
         if (this.session) this.session = { ...this.session, vars: null };
-        for (const feed of this.feeds.values()) feed.vars = null;
+        for (const feed of this.feeds.values()) {
+          feed.vars = null;
+          feed.queued = [];
+        }
         this.#reportedViews.clear();
         for (const surfaceId of this.#surfaceViews.keys()) this.#syncSurfaceViews(surfaceId);
         for (const feed of this.feeds.values()) this.#replay(feed);
@@ -468,22 +472,17 @@ export class Connection {
 
   /** Handles a message of the agent that `feed` shows. Returns false for a message of the session. */
   #handleFeed(feed: Feed, message: Notification): boolean {
+    if (message.method === "user_message" || message.method === "post") {
+      this.#takeMessage(feed, message);
+      return true;
+    }
     if (accepts(message)) {
-      if (message.method === "replay_started" && !message.params.prepend) feed.queued = [];
       feed.transcript.handle(message);
       return true;
     }
     switch (message.method) {
-      case "queued_prompt": feed.queued.push(message.params); break;
-      case "prompt_started": {
-        const index = feed.queued.findIndex((prompt) => prompt.id === message.params.id);
-        if (index < 0) break;
-        const [prompt] = feed.queued.splice(index, 1);
-        feed.transcript.prompt(prompt.text, message.params.time, prompt.images);
-        break;
-      }
       case "prompts_returned":
-        feed.queued.splice(0, message.params.count);
+        feed.queued = feed.queued.filter((entry) => !message.params.queue_refs.includes(entry.ref));
         if (message.params.text || (message.params.images && message.params.images.length > 0)) {
           this.#returnPrompts(feed.agent, message.params.text, message.params.images ?? []);
         }
@@ -494,6 +493,30 @@ export class Connection {
       default: return false;
     }
     return true;
+  }
+
+  /**
+   * Shows a prompt or a post in the queue or in the transcript. One without
+   * text keeps the content of the queued message with its `queue_ref`.
+   */
+  #takeMessage(feed: Feed, message: Extract<Notification, { method: "user_message" | "post" }>) {
+    const { queue_ref: ref, queued, id, time } = message.params;
+    const known = ref == null ? undefined : feed.queued.find((entry) => entry.ref === ref);
+    if (message.params.text == null && !known) {
+      console.warn("a message without content arrived", message);
+      if (!queued) feed.transcript.missing();
+      return;
+    }
+    if (queued && ref != null) {
+      if (message.params.text == null) return;
+      const entry = { method: message.method, ref, params: message.params } as Queued;
+      feed.queued = known ? feed.queued.map((old) => old === known ? entry : old) : [...feed.queued, entry];
+      return;
+    }
+    if (known) feed.queued = feed.queued.filter((entry) => entry !== known);
+    if (message.params.text != null || !known) return feed.transcript.handle(message);
+    const params = { ...known.params, id, time, queued: false };
+    feed.transcript.handle({ method: known.method, params, agent: feed.agent } as typeof message);
   }
 
   /** Effective published variables for `agent`, with agent variables taking precedence over session variables. */

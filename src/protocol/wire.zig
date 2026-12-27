@@ -609,16 +609,23 @@ test "every message is one line and reads back as the same message" {
         .{ .reply_finished = .{ .id = 4 } },
         .{ .reply_finished = .{} },
         .{ .reply = .{ .id = 4, .time = 1767225600000, .thinking = "hm", .text = "done" } },
-        .{ .prompt_started = .{ .id = 0, .time = -1 } },
-        .{ .prompt_started = .{ .id = 4_294_967_295, .time = 0 } },
-        .{ .queued_prompt = .{ .id = 1, .text = "queued follow-up" } },
-        .{ .queued_prompt = .{ .id = 2, .text = "x", .images = &.{.{ .media_type = "image/png", .data = "aGk=" }} } },
+        .{ .user_message = .{ .id = 7, .queue_ref = 0, .time = -1 } },
+        .{ .user_message = .{ .queue_ref = 4_294_967_295, .time = 0 } },
+        .{ .user_message = .{ .queue_ref = 1, .queued = true, .text = "queued follow-up" } },
+        .{ .user_message = .{
+            .queue_ref = 2,
+            .queued = true,
+            .text = "x",
+            .images = &.{.{ .media_type = "image/png", .data = "aGk=" }},
+        } },
+        .{ .post = .{ .queue_ref = 3, .queued = true, .name = "bg.ended", .text = "done", .origin = .extension } },
+        .{ .post = .{ .id = 9, .queue_ref = 3, .time = 5 } },
         .{ .post = .{ .name = "job_end", .text = "job 1 ended", .origin = .jig, .time = 5 } },
         .{ .post = .{ .text = "check this", .origin = .agent, .from_agent = "s", .time = 6 } },
         .{ .models = &.{.{ .name = "fake/kimi", .levels = &.{ .low, .high } }} },
         .{ .vars = .{ .text = "{\"branch\":\"main\"}" } },
         .{ .agent_vars = .{ .text = "{\"elapsed\":\"5s\"}" } },
-        .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
+        .{ .prompts_returned = .{ .queue_refs = &.{ 1, 2 }, .text = "one\n\ntwo" } },
         .{ .ui_options = .{ .text = "{\"theme\":\"day\"}" } },
         .{ .restart_pending = .{ .waiting = "end of turn" } },
         .{ .restart_pending = .none },
@@ -877,12 +884,12 @@ test "a message reads back with the agent it is for" {
 
     const reordered = try readDelivery(
         testing.allocator,
-        "{\"params\":{\"id\":3,\"text\":\"x\"},\"agent\":\"s/3\",\"method\":\"queued_prompt\"}",
+        "{\"params\":{\"queue_ref\":3,\"text\":\"x\"},\"agent\":\"s/3\",\"method\":\"user_message\"}",
         test_methods,
     );
     defer reordered.deinit(testing.allocator);
     try testing.expectEqualStrings("s/3", reordered.agent.?);
-    try testing.expectEqualStrings("x", reordered.message.queued_prompt.text);
+    try testing.expectEqualStrings("x", reordered.message.user_message.text.?);
 
     const plain = try readDelivery(testing.allocator, "{\"method\":\"messages_dropped\"}", test_methods);
     defer plain.deinit(testing.allocator);

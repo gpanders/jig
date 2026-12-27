@@ -1244,7 +1244,10 @@ pub const View = struct {
         arena: std.mem.Allocator,
         entry: transcripts.Queued,
     ) std.mem.Allocator.Error!vxfw.Widget {
-        const prompt = entry.prompt;
+        const prompt = switch (entry.message) {
+            .prompt => |prompt| prompt,
+            .post => |post| return self.queuedPostWidget(arena, post),
+        };
         const base = themes.merge(self.theme.user, .{ .dim = true, .italic = true });
         const md = try transcript_view.promptContentWidget(arena, .{
             .text = prompt.text,
@@ -1262,6 +1265,24 @@ pub const View = struct {
             try gutters.gutterBar(arena, mark, md)
         else
             try gutters.gutterStyled(arena, mark, md, self.builder.icons, self.builder.palette);
+    }
+
+    /// The sender and the first line of a post that waits for the agent.
+    fn queuedPostWidget(
+        self: *const View,
+        arena: std.mem.Allocator,
+        post: transcripts.Post,
+    ) std.mem.Allocator.Error!vxfw.Widget {
+        const dim: vaxis.Style = .{ .dim = true, .italic = true };
+        const end = std.mem.findScalar(u8, post.text, '\n') orelse post.text.len;
+        const segments = try arena.dupe(vaxis.Segment, &.{
+            .{ .text = post.label(), .style = themes.merge(self.theme.aside, dim) },
+            .{ .text = "  " },
+            .{ .text = post.text[0..end], .style = themes.merge(self.theme.role(.muted), dim) },
+        });
+        var mark = self.builder.look.aside;
+        mark.style = self.theme.queued;
+        return gutters.gutter(arena, mark, try view_text.text(arena, segments, .{}, true));
     }
 
     const PillArrow = struct {
@@ -2184,7 +2205,7 @@ const Draw = struct {
 
     fn user(self: *Draw, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        const prompt: transcripts.User = .{ .prompt = .{ .text = copy, .time = 0 } };
+        const prompt: transcripts.User = .{ .text = copy, .time = 0 };
         self.transcript.appendItem(.{ .user = prompt }) catch unreachable;
     }
 
@@ -2618,9 +2639,10 @@ test "queued prompts render in full with queued gutter bars, dim italic text, an
     try draw_state.init(testing.io, 16, 40);
     defer draw_state.deinit();
     draw_state.view.queued = &.{
-        .{ .prompt = .{ .id = 1, .text = "first\nmore" } },
+        .{ .ref = 1, .message = .{ .prompt = .{ .text = "first\nmore" } } },
         .{
-            .prompt = .{ .id = 2, .text = "[image #1 png 1 KB]\nsecond" },
+            .ref = 2,
+            .message = .{ .prompt = .{ .text = "[image #1 png 1 KB]\nsecond" } },
             .pictures = &.{.{ .id = 7, .width = 10, .height = 20 }},
         },
     };
@@ -2974,7 +2996,8 @@ test "the scrollbar marks the user prompts outside the thumb" {
         draw_state.user(msg);
         for (0..10) |_| draw_state.assistant("reply");
         try draw_state.transcript.appendItem(.{ .user = .{
-            .prompt = .{ .text = try testing.allocator.dupe(u8, "note"), .time = 0 },
+            .text = try testing.allocator.dupe(u8, "note"),
+            .time = 0,
             .from = try testing.allocator.dupe(u8, "agent-2"),
         } });
     }
@@ -3515,7 +3538,8 @@ test "prompt jumps move between user prompts and return to following output" {
         draw_state.user(msg);
         for (0..6) |_| draw_state.assistant("reply");
         if (std.mem.eql(u8, msg, "two")) try draw_state.transcript.appendItem(.{ .user = .{
-            .prompt = .{ .text = try testing.allocator.dupe(u8, "note"), .time = 0 },
+            .text = try testing.allocator.dupe(u8, "note"),
+            .time = 0,
             .from = try testing.allocator.dupe(u8, "agent-2"),
         } });
     }
@@ -4317,7 +4341,7 @@ test "job rows sit above the editor with one empty row of padding and queued pro
     draw_state.assistant("hello");
     const raw_rows = try footerRows(arena, &.{&.{ "#1  bash  build", "5s" }});
     draw_state.view.job_rows = try arena.dupe(View.JobRow, &.{.{ .segments = raw_rows[0] }});
-    draw_state.view.queued = &.{.{ .prompt = .{ .id = 1, .text = "queued follow up" } }};
+    draw_state.view.queued = &.{.{ .ref = 1, .message = .{ .prompt = .{ .text = "queued follow up" } } }};
 
     try draw_state.redraw();
 
@@ -4654,7 +4678,7 @@ test "queued prompt hints highlight on hover and report their clicked action" {
     var draw_state: Draw = undefined;
     try draw_state.init(testing.io, 16, 60);
     defer draw_state.deinit();
-    draw_state.view.queued = &.{.{ .prompt = .{ .id = 1, .text = "queued task" } }};
+    draw_state.view.queued = &.{.{ .ref = 1, .message = .{ .prompt = .{ .text = "queued task" } } }};
     draw_state.view.queued_hints = &.{
         .{ .name = "recall", .label = "Recall queued", .key = "alt+up" },
         .{ .name = "send_now", .label = "Send now", .key = "alt+enter" },

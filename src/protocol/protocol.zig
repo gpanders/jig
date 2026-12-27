@@ -819,7 +819,6 @@ pub const SearchResult = struct {
 /// the message.
 pub const Event = enum {
     user_message,
-    queued_prompt,
     reply_started,
     text_delta,
     thinking_delta,
@@ -852,7 +851,6 @@ pub const Event = enum {
     job_removed,
     vars,
     agent_vars,
-    prompt_started,
     prompts_returned,
 
     /// The event of a message of kind `tag`. Null for a message that answers a
@@ -1071,17 +1069,26 @@ pub const AgentDetails = struct {
     }
 };
 
-/// A user's prompt and the time it was recorded.
+/// A user's prompt. A prompt that waits for the agent comes twice: first with
+/// `queued` and its content, then without them when the agent takes it.
 pub const Prompt = struct {
     /// Identifies the entry in the agent's transcript. Null when the core
-    /// cannot send the entry again.
+    /// cannot send the entry again, and while the prompt waits.
     id: ?u32 = null,
-    /// Prompt text.
-    text: []const u8,
+    /// Identifies a message that waited in the agent's queue. Unique within a
+    /// core. Null for a message that did not wait.
+    queue_ref: ?u32 = null,
+    /// Whether the prompt waits in the agent's queue. It is not part of the
+    /// transcript yet.
+    queued: bool = false,
+    /// Prompt text. Null leaves the text and the images of the message with the
+    /// same `queue_ref` unchanged.
+    text: ?[]const u8 = null,
     /// Attached images.
     images: []const ui_content.Image = &.{},
-    /// Unix milliseconds.
-    time: i64,
+    /// When the session recorded the prompt, in Unix milliseconds. Null while
+    /// the prompt waits.
+    time: ?i64 = null,
 };
 
 /// The number of the agent `id` in its session's tree, in decimal. The
@@ -1091,16 +1098,6 @@ pub fn agentNumber(id: []const u8) []const u8 {
     const slash = std.mem.findScalarLast(u8, id, '/') orelse return "0";
     return id[slash + 1 ..];
 }
-
-/// A prompt in an agent's queue.
-pub const QueuedPrompt = struct {
-    /// Identifies the prompt while it is queued. Unique within a core.
-    id: u32,
-    /// Prompt text.
-    text: []const u8,
-    /// Attached images.
-    images: []const ui_content.Image = &.{},
-};
 
 /// A message and the agent whose subscription it belongs to. The sink that
 /// takes it owns `message` and copies `agent` to keep it.
@@ -1133,13 +1130,11 @@ pub const Message = union(enum) {
     /// surfaces, models, and variables, and must clear its published variables
     /// first. Transcripts are not sent: request a `replay` of each one shown.
     messages_dropped,
-    /// User prompt replayed from the session, or a prompt that a hook
-    /// added. `time` is when the session recorded it, in Unix
-    /// milliseconds.
+    /// A user's prompt, or a prompt that a hook added, entered the subscribed
+    /// agent's transcript, live or in a replay. With `queued`, it waits in the
+    /// agent's queue instead. The messages that wait are sent on `subscribe`
+    /// and after `messages_dropped`, in queue order.
     user_message: Prompt,
-    /// A prompt joined the end of the subscribed agent's queue. Sent when
-    /// it does and at the end of a replay, in queue order.
-    queued_prompt: QueuedPrompt,
     /// A reply starts. Comes before its first text, thinking or call.
     /// `time` is when the session recorded the reply, in Unix
     /// milliseconds.
@@ -1270,24 +1265,33 @@ pub const Message = union(enum) {
     notice: Notice,
     /// Conversation history was compacted.
     compaction: Compaction,
-    /// A post that UIs display reached the subscribed agent, live or in a
-    /// replay.
+    /// A post that UIs display entered the subscribed agent's transcript, live
+    /// or in a replay. With `queued`, it waits in the agent's queue instead, as
+    /// for `user_message`.
     post: struct {
         /// Identifies the entry in the agent's transcript. Null when the core
-        /// cannot send the entry again.
+        /// cannot send the entry again, and while the post waits.
         id: ?u32 = null,
+        /// Identifies a message that waited in the agent's queue. Unique within
+        /// a core. Null for a message that did not wait.
+        queue_ref: ?u32 = null,
+        /// Whether the post waits in the agent's queue. It is not part of the
+        /// transcript yet.
+        queued: bool = false,
         /// `namespace.name` from an extension or client, a name without a
         /// namespace from jig, or empty.
         name: []const u8 = "",
-        /// Post text.
-        text: []const u8,
+        /// Post text. Null leaves the name, the text, and the sender of the
+        /// message with the same `queue_ref` unchanged.
+        text: ?[]const u8 = null,
         /// The kind of sender.
-        origin: PostOrigin,
+        origin: PostOrigin = .jig,
         /// The id of the agent that posted it when `origin` is `agent`, or
         /// empty.
         from_agent: []const u8 = "",
-        /// When the session recorded the post, in Unix milliseconds.
-        time: i64,
+        /// When the session recorded the post, in Unix milliseconds. Null while
+        /// the post waits.
+        time: ?i64 = null,
     },
     /// User-facing visual or rich content displayed inline in the transcript.
     /// Never enters model history.
@@ -1331,7 +1335,7 @@ pub const Message = union(enum) {
     /// the core. Sent to each subscriber.
     agent_started: AgentSnapshot,
     /// An agent's metadata or run state changed. Sent to each subscriber.
-    /// The update that starts a run comes before the run's `prompt_started`.
+    /// The update that starts a run comes before the run's `user_message`.
     agent_updated: AgentSnapshot,
     /// The agent with this id left the session, and its jobs with it. Sent to
     /// each subscriber. Its id is never used again. Kept across
@@ -1362,24 +1366,14 @@ pub const Message = union(enum) {
     /// `subscribe` and after `messages_dropped` when the agent has any, and each change
     /// after that.
     agent_vars: Json,
-    /// The queued prompt `id` left the subscribed agent's queue and entered
-    /// the conversation. `time` is when the session recorded it, in Unix
-    /// milliseconds.
-    prompt_started: struct {
-        /// Queued prompt id.
-        id: u32,
-        /// Recording time in Unix milliseconds.
-        time: i64,
-    },
-    /// An interrupt took the first `count` prompts off the subscribed
-    /// agent's queue. `text` joins the user's prompts among them in queue
-    /// order with blank lines, and `images` holds their attached images.
-    /// A `count` of 0 returns prompts from interrupts that no attached UI
-    /// received. Each client that subscribes receives them, until an attached
-    /// UI does.
+    /// An interrupt took prompts off the subscribed agent's queue. `text`
+    /// joins the user's prompts among them in queue order with blank lines, and
+    /// `images` holds their attached images. An empty `queue_refs` returns
+    /// prompts from interrupts that no attached UI received. Each client that
+    /// subscribes receives them, until an attached UI does.
     prompts_returned: struct {
-        /// Number of prompts removed from the queue.
-        count: u32,
+        /// The `queue_ref` of each prompt that left the queue.
+        queue_refs: []const u32 = &.{},
         /// Returned user prompts separated by blank lines.
         text: []const u8,
         /// Images from the returned prompts.

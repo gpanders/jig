@@ -522,19 +522,19 @@ pub const ReplayCollector = struct {
                 try self.flushReply();
                 try self.turns.append(self.arena, .{
                     .role = .user,
-                    .text = try self.arena.dupe(u8, prompt.text),
-                    .time = prompt.time,
+                    .text = try self.arena.dupe(u8, prompt.text orelse ""),
+                    .time = prompt.time orelse 0,
                 });
             },
             .post => |post| {
                 try self.flushReply();
                 try self.turns.append(self.arena, .{
                     .role = .post,
-                    .text = try self.arena.dupe(u8, post.text),
+                    .text = try self.arena.dupe(u8, post.text orelse ""),
                     .name = try self.arena.dupe(u8, post.name),
                     .origin = post.origin,
                     .from = try self.arena.dupe(u8, post.from_agent),
-                    .time = post.time,
+                    .time = post.time orelse 0,
                 });
             },
             .reply => |reply| {
@@ -824,8 +824,9 @@ pub const Tracker = struct {
                     try self.reply_buf.appendSlice(self.arena, reply.text);
                 }
             },
-            .prompt_started, .user_message, .tool_result => {
-                if (self.isTarget(delivery_agent)) {
+            .user_message, .tool_result => {
+                const queued = delivery.message == .user_message and delivery.message.user_message.queued;
+                if (!queued and self.isTarget(delivery_agent)) {
                     self.reply_buf.clearRetainingCapacity();
                 }
             },

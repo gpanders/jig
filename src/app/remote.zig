@@ -1177,7 +1177,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     stopped = true;
     try pumping.await(io);
 
-    try testing.expectEqual(1, watcher.count(.prompt_started));
+    try testing.expectEqual(1, watcher.count(.user_message));
     try testing.expectEqualStrings("pong", try watcher.text(arena));
 }
 
@@ -1474,7 +1474,7 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
 
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(2, items.len);
-    try testing.expectEqualStrings("ping", items[0].user.prompt.text);
+    try testing.expectEqualStrings("ping", items[0].user.text);
     try testing.expectEqualStrings("pong", items[1].assistant.text.items);
     try testing.expectEqualStrings("fake/model", tui.session.?.model);
 }

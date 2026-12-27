@@ -18295,7 +18295,7 @@ test "Lua tool and hook participate in an agent run" {
                 .response,
                 .response,
                 .agent_updated,
-                .prompt_started,
+                .user_message,
                 .reply_started,
                 .tool_call,
                 .reply_finished,
@@ -19053,7 +19053,7 @@ test "turn_start event.messages appends messages to one request without entering
     try testing.expectEqualStrings("pong", second[2].tool_result.text);
 
     for (log.events.items) |msg| try testing.expect(msg != .post and msg != .user_message or
-        std.mem.eql(u8, msg.user_message.text, "go"));
+        std.mem.eql(u8, msg.user_message.text orelse "", "go"));
     const snap = try journal.snapshot(t.dir.arena());
     try testing.expect(std.mem.find(u8, snap, "note") == null);
     try t.host.vm.run(

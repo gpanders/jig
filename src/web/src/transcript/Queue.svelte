@@ -11,8 +11,13 @@
 </script>
 
 {#if feed.queued.length > 0}
-  {#each feed.queued as prompt (prompt.id)}
-    <UserPrompt text={prompt.text} images={prompt.images ?? []} queued />
+  {#each feed.queued as entry (entry.ref)}
+    {#if entry.method === "post"}
+      {@const { name, from_agent: from, origin, text } = entry.params}
+      <div class="post">{name || from || origin}: {text}</div>
+    {:else}
+      <UserPrompt text={entry.params.text ?? ""} images={entry.params.images ?? []} queued />
+    {/if}
   {/each}
   {#if recall || sendNow}
     <div class="actions">
@@ -53,6 +58,7 @@
 {/each}
 
 <style>
+  .post { opacity: .55; color: var(--muted); font-size: var(--small); overflow-wrap: anywhere; }
   .transcribing { display: contents; }
   .voice { display: flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
   .voice svg { width: 16px; height: 16px; flex-shrink: 0; }

@@ -167,7 +167,7 @@ pub fn dividers(
 /// The latest time of `item`, in Unix milliseconds. Null when it has none.
 fn timeOf(item: *const transcripts.Transcript.Item) ?i64 {
     const time = switch (item.*) {
-        .user => |user| user.prompt.time,
+        .user => |user| user.time,
         .assistant => |reply| reply.time,
         .thinking => |thinking| thinking.time,
         .tool => |tool| tool.ended_ms orelse tool.started_ms orelse 0,
@@ -188,7 +188,7 @@ fn keyOf(
     var key: Memo.Key = .{ .width = width, .width_method = width_method };
     switch (item.*) {
         .user => |user| {
-            key.texts[0] = user.prompt.text;
+            key.texts[0] = user.text;
             key.texts[1] = user.from;
             key.open = user.open;
         },
@@ -858,7 +858,7 @@ const Item = struct {
     fn stampTime(self: *const Item, width: u16) ?i64 {
         if (!self.timestamps or width < 2 * stamp_width + gutters.width) return null;
         const time = switch (self.item().*) {
-            .user => |user| user.prompt.time,
+            .user => |user| user.time,
             .assistant => |reply| reply.time,
             .tool => |tool| tool.started_ms orelse tool.ended_ms orelse 0,
             .display => |disp| disp.time,
@@ -1329,7 +1329,7 @@ const Item = struct {
         user: *const transcripts.User,
     ) std.mem.Allocator.Error!vxfw.Widget {
         return promptContentWidget(arena, .{
-            .text = user.prompt.text,
+            .text = user.text,
             .image_count = user.image_count,
             .pictures = user.pictures,
             .theme = self.theme,
@@ -1820,7 +1820,7 @@ test "prompts draw a vertical bar on every line while replies have no visible gu
     defer owned.deinit();
     try owned.items.append(
         testing.allocator,
-        .{ .user = .{ .prompt = .{ .text = try testing.allocator.dupe(u8, "hi\nthere"), .time = 0 } } },
+        .{ .user = .{ .text = try testing.allocator.dupe(u8, "hi\nthere"), .time = 0 } },
     );
     try owned.items.append(
         testing.allocator,
@@ -1851,7 +1851,7 @@ test "prompts draw a vertical bar on every line while replies have no visible gu
 
     try owned.items.append(
         testing.allocator,
-        .{ .user = .{ .prompt = .{ .text = try testing.allocator.dupe(u8, "**a** `b`"), .time = 0 } } },
+        .{ .user = .{ .text = try testing.allocator.dupe(u8, "**a** `b`"), .time = 0 } },
     );
     const styled: Item = .{ .transcript = &owned, .index = 2, .separator = false };
     const styled_surface = try styled.widget().draw(context(arena, 10));
@@ -1881,7 +1881,8 @@ test "agent_marks styles agent-sent gutter and sender header by sender number" {
     for (senders) |from| {
         try owned.items.append(testing.allocator, .{
             .user = .{
-                .prompt = .{ .text = try testing.allocator.dupe(u8, "hello"), .time = 0 },
+                .text = try testing.allocator.dupe(u8, "hello"),
+                .time = 0,
                 .from = try testing.allocator.dupe(u8, from),
             },
         });
@@ -2276,7 +2277,7 @@ fn pause(gpa: std.mem.Allocator, transcript: *transcripts.Transcript, after: i64
     try transcript.appendItem(.{
         .assistant = .{ .text = .fromOwnedSlice(try gpa.dupe(u8, "one")), .time = two_pm },
     });
-    const two: transcripts.User = .{ .prompt = .{ .text = try gpa.dupe(u8, "two"), .time = two_pm + after } };
+    const two: transcripts.User = .{ .text = try gpa.dupe(u8, "two"), .time = two_pm + after };
     try transcript.appendItem(.{ .user = two });
 }
 
@@ -2348,7 +2349,7 @@ test "a prompt soon after the latest time above it has no rule" {
     try testing.expectEqualStrings("", try ruleOf(arena, &transcript, 1, 15 * std.time.ms_per_min));
 
     // A call that ended 5 minutes before the prompt is the latest time.
-    transcript.items.items[1].user.prompt.time = two_pm + 20 * std.time.ms_per_min;
+    transcript.items.items[1].user.time = two_pm + 20 * std.time.ms_per_min;
     const prompt = transcript.items.pop().?;
     try namedCall(testing.allocator, &transcript, "a", "read", .ok);
     transcript.items.items[1].tool.ended_ms = two_pm + 15 * std.time.ms_per_min;
@@ -2393,7 +2394,7 @@ test "with timestamps, the first row of a prompt, a reply, a call and a group sh
     defer transcript.deinit();
     transcript.setToolGroupMin(2);
     const gpa = testing.allocator;
-    try transcript.appendItem(.{ .user = .{ .prompt = .{ .text = try gpa.dupe(u8, "go"), .time = two_pm } } });
+    try transcript.appendItem(.{ .user = .{ .text = try gpa.dupe(u8, "go"), .time = two_pm } });
     try transcript.appendItem(.{
         .assistant = .{ .text = .fromOwnedSlice(try gpa.dupe(u8, "ok")), .time = two_pm + std.time.ms_per_min },
     });
@@ -2429,7 +2430,7 @@ test "the text of an item with a timestamp wraps short of the time" {
     // 26 cells fill a row of 30 after the gutter, and not a row of 24.
     const text = "aaaaaaaaaaaaa bbbbbbbbbbbb";
     try transcript.appendItem(.{
-        .user = .{ .prompt = .{ .text = try testing.allocator.dupe(u8, text), .time = two_pm } },
+        .user = .{ .text = try testing.allocator.dupe(u8, text), .time = two_pm },
     });
 
     const builder: Builder = .{ .transcript = &transcript, .arena = arena, .zone = local_time.utc };
@@ -3361,7 +3362,7 @@ test "an item taller than the row limit is cut at the limit" {
     );
     try owned.items.append(
         testing.allocator,
-        .{ .user = .{ .prompt = .{ .text = try testing.allocator.dupe(u8, text.items), .time = 0 } } },
+        .{ .user = .{ .text = try testing.allocator.dupe(u8, text.items), .time = 0 } },
     );
 
     const prompt = try arena.create(Item);

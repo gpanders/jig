@@ -46,8 +46,17 @@
       "models": [
        {
         "name": "fake/fake",
+        "kind": "chat",
         "levels": [],
-        "cost": null
+        "cost": null,
+        "default": false
+       },
+       {
+        "name": "fake/fake-transcribe",
+        "kind": "transcription",
+        "levels": [],
+        "cost": null,
+        "default": true
        }
       ],
       "vars": null
@@ -63,7 +72,8 @@
         "title": "",
         "cwd": "/home/ada/project",
         "model": "fake/fake",
-        "level": null
+        "level": null,
+        "hidden": false
        },
        "state": {
         "started_ms": null,

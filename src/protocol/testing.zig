@@ -16,7 +16,17 @@ pub fn isActionState(message: protocol.Message) bool {
 /// the queue and active actions.
 pub fn isState(message: protocol.Message) bool {
     return switch (message) {
-        .actions, .agent_updated, .queued_prompt => true,
+        .actions, .agent_updated => true,
+        .user_message, .post => isQueued(message),
+        else => false,
+    };
+}
+
+/// Whether `message` shows a prompt or a post that waits for its agent.
+pub fn isQueued(message: protocol.Message) bool {
+    return switch (message) {
+        .user_message => |prompt| prompt.queued,
+        .post => |post| post.queued,
         else => false,
     };
 }
@@ -162,6 +172,32 @@ pub fn EventLog(comptime T: type) type {
             return self.waitUntil(RunEndsQuery{ .id = id }, wanted);
         }
 
+        /// Waits until `wanted` queued messages have arrived in total.
+        pub fn waitForQueued(self: *Self, wanted: usize) WaitError!void {
+            return self.waitUntil(QueuedQuery{}, wanted);
+        }
+
+        /// How many queued messages have arrived so far.
+        pub fn countQueued(self: *const Self) usize {
+            var total: usize = 0;
+            for (self.events.items) |event| total += @intFromBool(isQueued(event));
+            return total;
+        }
+
+        /// Waits until `wanted` events with `tag` that are not queued messages have arrived in total.
+        pub fn waitForDelivered(self: *Self, tag: Tag, wanted: usize) WaitError!void {
+            return self.waitUntil(DeliveredQuery{ .tag = tag }, wanted);
+        }
+
+        /// How many events with `tag` are not queued messages.
+        pub fn countDelivered(self: *const Self, tag: Tag) usize {
+            var total: usize = 0;
+            for (self.events.items) |event| total += @intFromBool(event == tag and !isQueued(event));
+            return total;
+        }
+
+        const QueuedQuery = struct {};
+        const DeliveredQuery = struct { tag: Tag };
         const RunEndsQuery = struct { id: ?[]const u8 };
         const StateQuery = struct { id: []const u8, state: State };
 
@@ -210,6 +246,10 @@ pub fn EventLog(comptime T: type) type {
                     @intFromBool(self.lastState(query.id) == query.state)
                 else if (Query == RunEndsQuery)
                     self.runEndsOf(query.id)
+                else if (Query == QueuedQuery)
+                    self.countQueued()
+                else if (Query == DeliveredQuery)
+                    self.countDelivered(query.tag)
                 else
                     self.count(query);
                 if (have >= wanted) {

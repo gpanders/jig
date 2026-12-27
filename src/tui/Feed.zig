@@ -93,7 +93,15 @@ pub fn clearVars(gpa: std.mem.Allocator, vars: *Vars) void {
     vars.clearRetainingCapacity();
 }
 
+/// Removes the message `ref` from the queue and returns it.
+pub fn takeQueued(self: *Feed, ref: u32) ?transcripts.Queued {
+    for (self.queued.items, 0..) |entry, index| {
+        if (entry.ref == ref) return self.queued.orderedRemove(index);
+    }
+    return null;
+}
+
 pub fn freeQueued(gpa: std.mem.Allocator, item: transcripts.Queued) void {
     if (item.pictures.len > 0) gpa.free(item.pictures);
-    owned.deinit(gpa, item.prompt);
+    owned.deinit(gpa, item.message);
 }

@@ -336,7 +336,7 @@ class Builder {
         break;
       case "user_message": {
         const { text, time, images } = message.params;
-        this.user(text, time, "", images);
+        this.user(text ?? "", time ?? 0, "", images);
         break;
       }
       case "text_delta": this.delta("assistant", message.params); break;
@@ -396,7 +396,9 @@ class Builder {
   }
 
   post(post: Notifications["post"]) {
-    const { name, text, origin, from_agent: from, time } = post;
+    const { name, origin, from_agent: from } = post;
+    const text = post.text ?? "";
+    const time = post.time ?? 0;
     if (origin === "agent" && !name && from) {
       if (this.streaming && this.owner.host.running() && this.open) {
         this.seen(time);
@@ -729,6 +731,11 @@ export class Transcript {
 
   prompt(text: string, time: number, images: Image[] = []) {
     this.#main.user(text, time, "", images);
+  }
+
+  /** Shows that a message is missing. */
+  missing() {
+    this.#main.aside(new Post("jig", "A message is missing here"));
   }
 
   /** Opens the call `id` and scrolls it into view within `root`. */
@@ -1122,7 +1129,7 @@ function hasReplyText(message: Built) {
 function messageTime(message: Built) {
   switch (message.method) {
     case "tool_started": return message.params.started_ms;
-    case "user_message": case "reply_started": case "reply": case "tool_result": case "display": return message.params.time;
+    case "user_message": case "reply_started": case "reply": case "tool_result": case "display": return message.params.time ?? 0;
     default: return 0;
   }
 }

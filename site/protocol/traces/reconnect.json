@@ -58,13 +58,13 @@
         "started_ms": null,
         "ended": {
          "reason": "completed",
-         "time": 1767268800009,
+         "time": 1767268800017,
          "error": null
         },
         "activity": null,
         "retry": null,
         "calls": 1,
-        "active_ms": 1767268800009
+        "active_ms": 1767268800017
        }
       }
      ],
@@ -159,6 +159,9 @@
    "method": "user_message",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
+    "id": 0,
+    "queue_ref": null,
+    "queued": false,
     "text": "$ echo hello",
     "images": [],
     "time": 1767268800000
@@ -171,7 +174,8 @@
    "method": "reply",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800003,
+    "id": 2,
+    "time": 1767268800005,
     "thinking": "",
     "text": ""
    }
@@ -183,7 +187,8 @@
    "method": "tool_call",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "id": "call-command",
+    "id": 2,
+    "call_id": "call-command",
     "parent": null,
     "name": "bash",
     "icon": "terminal",
@@ -213,6 +218,7 @@
    "method": "tool_result",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
+    "id": 3,
     "call_id": "call-command",
     "is_error": false,
     "summary": {
@@ -226,8 +232,8 @@
       }
      }
     ],
-    "time": 1767268800006,
-    "elapsed_ms": 1
+    "time": 1767268800012,
+    "elapsed_ms": 3
    }
   }
  },
@@ -237,7 +243,8 @@
    "method": "reply",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800009,
+    "id": 4,
+    "time": 1767268800016,
     "thinking": "",
     "text": "done"
    }

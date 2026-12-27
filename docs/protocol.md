@@ -59,7 +59,14 @@ For a first test, use an idle root agent with no queued prompts. Send this line 
 {"id":4,"method":"prompt_send","params":{"agent":"SESSION","text":"ping"}}
 ```
 
-The response `{"id":4,"result":null}` confirms acceptance. Keep reading. A prompt can wait in the queue. Match `queued_prompt` to `prompt_started` by `params.id`. This ID is separate from the request ID.
+The response `{"id":4,"result":null}` confirms acceptance. Keep reading. If the agent can take the prompt, `user_message` adds it to the transcript. Otherwise the prompt waits in the agent's queue, and `user_message` arrives twice:
+
+1. With `queued: true`, a `queue_ref`, and the content. Show the prompt in the queue.
+2. With the same `queue_ref`, an `id`, and a `time`, but no `queued` and no `text`. Move the prompt from the queue to the end of the transcript.
+
+A `post` waits in the same way. `prompts_returned.params.queue_refs` lists the prompts that left the queue without entering the transcript. The core sends the messages that wait after `subscribe` and after `messages_dropped`.
+
+If a message without `text` has an unknown `queue_ref`, show a placeholder. Do not fail.
 
 For messages with `agent` equal to the root ID, start a new reply at `reply_started`. Append each `text_delta.params` string without adding spaces or newlines. Keep `thinking_delta` separate. For example, a fake model sends this line.
 

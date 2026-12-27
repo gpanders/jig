@@ -3,5 +3,5 @@
 {"method":"prompt_send","params":{"agent":"SESSION","text":"$ sleep 1"}}
 {"until":"tool_started"}
 {"method":"prompt_send","params":{"agent":"SESSION","text":"ping"}}
-{"until":"prompt_started"}
+{"until":"user_message"}
 {"idle":"SESSION"}

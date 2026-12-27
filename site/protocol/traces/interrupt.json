@@ -25,8 +25,17 @@
       "models": [
        {
         "name": "fake/fake",
+        "kind": "chat",
         "levels": [],
-        "cost": null
+        "cost": null,
+        "default": false
+       },
+       {
+        "name": "fake/fake-transcribe",
+        "kind": "transcription",
+        "levels": [],
+        "cost": null,
+        "default": true
        }
       ],
       "vars": null
@@ -42,7 +51,8 @@
         "title": "",
         "cwd": "/home/ada/project",
         "model": "fake/fake",
-        "level": null
+        "level": null,
+        "hidden": false
        },
        "state": {
         "started_ms": null,
@@ -117,21 +127,10 @@
        "skip_single": false,
        "dynamic": false
       }
-     ]
+     ],
+     "hidden": false
     }
    ]
-  }
- },
- {
-  "from": "core",
-  "line": {
-   "method": "queued_prompt",
-   "agent": "20260101T120000-5e55a1d0",
-   "params": {
-    "id": 0,
-    "text": "sleep",
-    "images": []
-   }
   }
  },
  {
@@ -152,28 +151,32 @@
      "label": "Recall queued",
      "description": "Return queued prompts to the editor",
      "source": "core",
-     "params": []
+     "params": [],
+     "hidden": false
     },
     {
      "name": "send_now",
      "label": "Send now",
      "description": "Interrupt and send queued prompts",
      "source": "core",
-     "params": []
+     "params": [],
+     "hidden": false
     },
     {
      "name": "interrupt",
      "label": "Interrupt",
      "description": "Stop the active run",
      "source": "core",
-     "params": []
+     "params": [],
+     "hidden": false
     },
     {
      "name": "stop",
      "label": "Stop",
      "description": "Stop the agent and its jobs",
      "source": "core",
-     "params": []
+     "params": [],
+     "hidden": false
     }
    ]
   }
@@ -191,7 +194,8 @@
      "title": "",
      "cwd": "/home/ada/project",
      "model": "fake/fake",
-     "level": null
+     "level": null,
+     "hidden": false
     },
     "state": {
      "started_ms": 1767268800000,
@@ -210,17 +214,6 @@
  {
   "from": "core",
   "line": {
-   "method": "prompt_started",
-   "agent": "20260101T120000-5e55a1d0",
-   "params": {
-    "id": 0,
-    "time": 1767268800003
-   }
-  }
- },
- {
-  "from": "core",
-  "line": {
    "method": "actions",
    "agent": "20260101T120000-5e55a1d0",
    "params": [
@@ -229,16 +222,33 @@
      "label": "Interrupt",
      "description": "Stop the active run",
      "source": "core",
-     "params": []
+     "params": [],
+     "hidden": false
     },
     {
      "name": "stop",
      "label": "Stop",
      "description": "Stop the agent and its jobs",
      "source": "core",
-     "params": []
+     "params": [],
+     "hidden": false
     }
    ]
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "user_message",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "id": 0,
+    "queue_ref": null,
+    "queued": false,
+    "text": "sleep",
+    "images": [],
+    "time": 1767268800002
+   }
   }
  },
  {
@@ -247,7 +257,7 @@
    "method": "reply_started",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800011
+    "time": 1767268800008
    }
   }
  },
@@ -264,7 +274,8 @@
      "title": "",
      "cwd": "/home/ada/project",
      "model": "fake/fake",
-     "level": null
+     "level": null,
+     "hidden": false
     },
     "state": {
      "started_ms": 1767268800000,
@@ -286,7 +297,8 @@
    "method": "tool_call",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "id": "call-sleep",
+    "id": null,
+    "call_id": "call-sleep",
     "parent": null,
     "name": "bash",
     "icon": "terminal",
@@ -313,25 +325,37 @@
  {
   "from": "core",
   "line": {
+   "method": "reply_finished",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "id": 2
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
    "method": "tool_started",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "call_id": "call-sleep",
-    "started_ms": 1767268800014,
+    "started_ms": 1767268800010,
     "actions": [
      {
-      "name": "tool.stop",
+      "name": "tool_stop",
       "label": "Stop",
       "description": "",
       "source": "core",
-      "params": []
+      "params": [],
+      "hidden": false
      },
      {
-      "name": "tool.background",
+      "name": "tool_background",
       "label": "Run in background",
       "description": "",
       "source": "core",
-      "params": []
+      "params": [],
+      "hidden": false
      }
     ]
    }
@@ -351,18 +375,6 @@
  {
   "from": "core",
   "line": {
-   "method": "queued_prompt",
-   "agent": "20260101T120000-5e55a1d0",
-   "params": {
-    "id": 1,
-    "text": "ping",
-    "images": []
-   }
-  }
- },
- {
-  "from": "core",
-  "line": {
    "method": "actions",
    "agent": "20260101T120000-5e55a1d0",
    "params": [
@@ -371,28 +383,32 @@
      "label": "Recall queued",
      "description": "Return queued prompts to the editor",
      "source": "core",
-     "params": []
+     "params": [],
+     "hidden": false
     },
     {
      "name": "send_now",
      "label": "Send now",
      "description": "Interrupt and send queued prompts",
      "source": "core",
-     "params": []
+     "params": [],
+     "hidden": false
     },
     {
      "name": "interrupt",
      "label": "Interrupt",
      "description": "Stop the active run",
      "source": "core",
-     "params": []
+     "params": [],
+     "hidden": false
     },
     {
      "name": "stop",
      "label": "Stop",
      "description": "Stop the agent and its jobs",
      "source": "core",
-     "params": []
+     "params": [],
+     "hidden": false
     }
    ]
   }
@@ -415,6 +431,21 @@
  {
   "from": "core",
   "line": {
+   "method": "user_message",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "id": null,
+    "queue_ref": 1,
+    "queued": true,
+    "text": "ping",
+    "images": [],
+    "time": null
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
    "id": 5,
    "result": null
   }
@@ -430,21 +461,24 @@
      "label": "Recall queued",
      "description": "Return queued prompts to the editor",
      "source": "core",
-     "params": []
+     "params": [],
+     "hidden": false
     },
     {
      "name": "interrupt",
      "label": "Interrupt",
      "description": "Stop the active run",
      "source": "core",
-     "params": []
+     "params": [],
+     "hidden": false
     },
     {
      "name": "stop",
      "label": "Stop",
      "description": "Stop the agent and its jobs",
      "source": "core",
-     "params": []
+     "params": [],
+     "hidden": false
     }
    ]
   }
@@ -455,6 +489,7 @@
    "method": "tool_result",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
+    "id": 3,
     "call_id": "call-sleep",
     "is_error": true,
     "summary": {
@@ -470,8 +505,8 @@
      ]
     },
     "body": [],
-    "time": 1767268800021,
-    "elapsed_ms": 5
+    "time": 1767268800015,
+    "elapsed_ms": 4
    }
   }
  },
@@ -487,7 +522,8 @@
     "agents": [
      "20260101T120000-5e55a1d0"
     ],
-    "alert": null
+    "alert": null,
+    "time": 1767268800018
    }
   }
  },
@@ -497,7 +533,9 @@
    "method": "prompts_returned",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "count": 1,
+    "queue_refs": [
+     1
+    ],
     "text": "ping",
     "images": []
    }
@@ -531,7 +569,8 @@
        "skip_single": false,
        "dynamic": false
       }
-     ]
+     ],
+     "hidden": false
     }
    ]
   }
@@ -549,19 +588,20 @@
      "title": "",
      "cwd": "/home/ada/project",
      "model": "fake/fake",
-     "level": null
+     "level": null,
+     "hidden": false
     },
     "state": {
      "started_ms": null,
      "ended": {
       "reason": "interrupted",
-      "time": 1767268800027,
+      "time": 1767268800020,
       "error": null
      },
      "activity": null,
      "retry": null,
      "calls": 1,
-     "active_ms": 1767268800027
+     "active_ms": 1767268800020
     }
    }
   }

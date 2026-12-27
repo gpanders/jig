@@ -17,8 +17,35 @@ const CopyButton = @import("view/copy_button.zig");
 pub const State = enum { running, ok, failed };
 
 /// A prompt in the transcript.
+/// A prompt with its content.
+pub const Prompt = struct {
+    text: []const u8,
+    images: []const ui_content.Image = &.{},
+    /// When it was recorded, in Unix milliseconds, or 0.
+    time: i64 = 0,
+};
+
+/// A post with its content.
+pub const Post = struct {
+    name: []const u8 = "",
+    text: []const u8,
+    origin: protocol.PostOrigin = .jig,
+    from_agent: []const u8 = "",
+    /// When it was recorded, in Unix milliseconds, or 0.
+    time: i64 = 0,
+
+    /// The name or the sender.
+    pub fn label(self: Post) []const u8 {
+        if (self.name.len > 0) return self.name;
+        if (self.from_agent.len > 0) return self.from_agent;
+        return @tagName(self.origin);
+    }
+};
+
 pub const User = struct {
-    prompt: protocol.Prompt,
+    text: []const u8,
+    /// When it was recorded, in Unix milliseconds, or 0.
+    time: i64 = 0,
     /// The id of the agent that sent the text, or empty for the user.
     from: []const u8 = "",
     open: bool = false,
@@ -216,9 +243,16 @@ pub const ToolPresentation = enum {
     }
 };
 
+/// A message that waits for the agent.
 pub const Queued = struct {
-    prompt: protocol.QueuedPrompt,
+    ref: u32,
+    message: Message,
     pictures: []const ?images.Picture = &.{},
+
+    pub const Message = union(enum) {
+        prompt: Prompt,
+        post: Post,
+    };
 };
 
 pub const ToolsDisplay = enum { coalesced, collapsed, expanded };
@@ -1055,7 +1089,13 @@ pub const Transcript = struct {
                 tool.markdown = false;
                 self.prunePartInput();
             },
-            .post => |post| self.addPost(post),
+            .post => |post| self.addPost(.{
+                .name = post.name,
+                .text = post.text orelse return owned.deinit(self.gpa, post),
+                .origin = post.origin,
+                .from_agent = post.from_agent,
+                .time = post.time orelse 0,
+            }),
             .notice => |notice| self.addAside(.{ .notice = notice }),
             .display => |disp| {
                 defer ui_content.deinitBody(self.gpa, disp.parts);
@@ -1096,8 +1136,6 @@ pub const Transcript = struct {
             .replay_ended,
             .messages_dropped,
             .user_message,
-            .queued_prompt,
-            .prompt_started,
             .prompts_returned,
             .ui_options,
             .restart_pending,
@@ -1137,7 +1175,7 @@ pub const Transcript = struct {
         return found.toOwnedSlice(self.gpa);
     }
 
-    pub fn addUser(self: *Transcript, prompt: protocol.Prompt, show_images: bool) std.mem.Allocator.Error!void {
+    pub fn addUser(self: *Transcript, prompt: Prompt, show_images: bool) std.mem.Allocator.Error!void {
         const decoded = if (show_images)
             self.decodePictures(prompt.images) catch |err| {
                 owned.deinit(self.gpa, prompt);
@@ -1151,34 +1189,33 @@ pub const Transcript = struct {
     /// Appends a user prompt taking ownership of both `prompt` and predecoded `pictures`.
     pub fn addUserPictures(
         self: *Transcript,
-        prompt: protocol.Prompt,
+        prompt: Prompt,
         decoded_pictures: []const ?images.Picture,
     ) std.mem.Allocator.Error!void {
-        var stored = prompt;
         errdefer {
             if (decoded_pictures.len > 0) self.gpa.free(decoded_pictures);
-            owned.deinit(self.gpa, stored);
+            owned.deinit(self.gpa, prompt);
         }
         try self.items.ensureUnusedCapacity(self.gpa, 1);
-        const image_count = stored.images.len;
-        owned.deinit(self.gpa, stored.images);
-        stored.images = &.{};
         self.items.appendAssumeCapacity(.{ .user = .{
-            .prompt = stored,
+            .text = prompt.text,
+            .time = prompt.time,
             .pictures = decoded_pictures,
-            .image_count = image_count,
+            .image_count = prompt.images.len,
         } });
+        owned.deinit(self.gpa, prompt.images);
         self.markChangedFrom(self.items.items.len - 1);
     }
 
     /// Shows `post`, taking ownership of it. A post from an agent without a
     /// name shows as a prompt from that agent. Any other post shows as an
     /// aside labelled with its name or its origin.
-    fn addPost(self: *Transcript, post: @FieldType(protocol.Message, "post")) void {
+    pub fn addPost(self: *Transcript, post: Post) void {
         if (post.origin == .agent and post.name.len == 0 and post.from_agent.len > 0) {
             self.gpa.free(post.name);
             self.addAside(.{ .user = .{
-                .prompt = .{ .text = post.text, .time = post.time },
+                .text = post.text,
+                .time = post.time,
                 .from = post.from_agent,
             } });
             return;
@@ -1190,6 +1227,13 @@ pub const Transcript = struct {
         if (post.name.len == 0) self.gpa.free(post.name);
         self.gpa.free(post.from_agent);
         self.addAside(.{ .aside = .{ .label = label, .text = post.text, .time = post.time } });
+    }
+
+    /// Shows that a message is missing, recorded at `time`.
+    pub fn addMissing(self: *Transcript, time: i64) void {
+        const label = self.gpa.dupe(u8, @tagName(protocol.PostOrigin.jig)) catch return;
+        const text = self.gpa.dupe(u8, "A message is missing here") catch return self.gpa.free(label);
+        self.addAside(.{ .aside = .{ .label = label, .text = text, .time = time } });
     }
 
     /// Stores the PNG images in `body`.
@@ -2430,7 +2474,7 @@ pub const Transcript = struct {
         fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
                 .user => |user| {
-                    owned.deinit(gpa, user.prompt);
+                    gpa.free(user.text);
                     gpa.free(user.from);
                     gpa.free(user.pictures);
                 },
@@ -3099,7 +3143,7 @@ test "an aside, agent post, or notice during a reply shows after it, so the repl
     try testing.expectEqual(6, transcript.items.items.len);
     try testing.expectEqualStrings("job 1 ended", transcript.items.items[1].aside.text);
     try testing.expectEqual(@as(i64, 100), transcript.items.items[1].aside.time);
-    try testing.expectEqualStrings("from root", transcript.items.items[2].user.prompt.text);
+    try testing.expectEqualStrings("from root", transcript.items.items[2].user.text);
     try testing.expectEqualStrings("s", transcript.items.items[2].user.from);
     try testing.expectEqualStrings("ci.done", transcript.items.items[3].aside.label);
     try testing.expectEqualStrings("client", transcript.items.items[4].aside.label);
@@ -3142,7 +3186,7 @@ test "a prompt keeps its PNG images as pictures" {
     try transcript.addUser(.{ .text = try gpa.dupe(u8, "see"), .images = shown, .time = 0 }, true);
 
     const user = transcript.items.items[0].user;
-    try testing.expectEqualStrings("see", user.prompt.text);
+    try testing.expectEqualStrings("see", user.text);
     try testing.expectEqual(2, user.pictures.len);
     try testing.expectEqual(@as(?images.Picture, null), user.pictures[0]);
     try testing.expectEqual(2, user.pictures[1].?.width);
@@ -3155,14 +3199,14 @@ test "stream_discarded removes failed partial thinking and text without touching
     defer transcript.deinit();
 
     transcript.setRunning(true);
-    try transcript.appendItem(.{ .user = .{ .prompt = .{ .text = try gpa.dupe(u8, "hello"), .time = 0 } } });
+    try transcript.appendItem(.{ .user = .{ .text = try gpa.dupe(u8, "hello"), .time = 0 } });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "partial thought") });
     transcript.apply(.{ .notice = try protocol.Notice.initPlain(gpa, .info, "mid-thought") });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "half reply") });
     transcript.apply(.{ .notice = try protocol.Notice.initPlain(gpa, .info, "held") });
     transcript.apply(.{ .stream_discarded = .{ .text = "half reply".len, .thinking = "partial thought".len } });
     try testing.expectEqual(@as(usize, 3), transcript.items.items.len);
-    try testing.expectEqualStrings("hello", transcript.items.items[0].user.prompt.text);
+    try testing.expectEqualStrings("hello", transcript.items.items[0].user.text);
     try testing.expectEqualStrings("mid-thought", transcript.items.items[1].notice.text());
     try testing.expectEqualStrings("held", transcript.items.items[2].notice.text());
 
