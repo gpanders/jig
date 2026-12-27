@@ -40,6 +40,23 @@ Tags:
 - `shrink:` same behavior in fewer lines with clearer control flow.
 - `special-case:` ad hoc branch or bridge shim checking a concrete variant (such as tool kind, built-in vs extension, root vs child, or `details_json.len`) to work around a missing shared primitive or interface. Unify behind one general interface or composable primitive instead.
 
+### Hand-rolled UI
+
+Do this check for every change that touches `src/tui/` or `src/web/`. For each new or changed UI element, name the toolkit widget, native element, or existing component that provides it. Report the element with the `native:` tag when one exists and the change does not use it. Include this list in the review even when it has no findings.
+
+- **TUI**: build elements from `vxfw` widgets (`SplitView`, `ScrollView`, `ScrollBars`, `Button`, `RichText`) and the shared helpers in `src/tui/view/` (`mouse.clickable`, `row.row`). Search the `vxfw` source before you accept a custom widget. Flag:
+  - Cells written directly to a `vaxis.Window` (`writeCell`, `print`, `fill`) to draw an element.
+  - Hit tests that compare mouse coordinates with stored rectangles or rows.
+  - Custom scrolling, scrollbars, separators, resizing, or drag handling.
+  - Clickable elements whose widget does not set `mouse_shape` to `.pointer`.
+- **Web UI**: use native HTML elements (`button`, `dialog`, `details`, `input`, `select`), CSS, browser APIs, and the existing Svelte components. Flag:
+  - A `div` or `span` with a click handler in place of a `button` or a link.
+  - Custom focus traps, overlays, disclosure state, scrollbars, or scroll and layout math that an element, CSS, or a browser API provides.
+  - A component that duplicates one in `src/web/src/`.
+- **Both**: flag colors that do not come from the theme.
+
+Accept a custom element only when the change states which toolkit feature is missing. If the gap is in `vxfw`, propose the addition to `vxfw`.
+
 Reject ad hoc special cases and bridge shims outright. Whenever two code paths handle the same concept (for example native tools vs Lua tools, root vs child agents, or direct calls vs nested calls), identify the shared interface or composable primitive that unifies them. End this section with an estimate of lines removable if findings are applied, or state that there is nothing to cut.
 
 ## Lens 3: Design review
