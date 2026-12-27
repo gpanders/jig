@@ -267,11 +267,12 @@ pub fn EventLog(comptime T: type) type {
             return out;
         }
 
-        /// Every text delta so far, joined.
+        /// The text of every reply so far, joined.
         pub fn text(self: *const Self, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
             var out: std.ArrayList(u8) = .empty;
             for (self.events.items) |event| switch (event) {
                 .text_delta => |delta| try out.appendSlice(arena, delta),
+                .reply => |reply| try out.appendSlice(arena, reply.text),
                 else => {},
             };
             return out.items;

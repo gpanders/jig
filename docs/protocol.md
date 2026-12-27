@@ -49,7 +49,7 @@ Send these requests in order. Wait for each response before sending the next req
    {"id":3,"method":"replay","params":{"agent":"SESSION","stream":true}}
    ```
 
-   With `stream:true`, replay uses the same `reply_started`, `text_delta` and `thinking_delta` messages as live streaming. At `replay_started`, replace the transcript unless `params.prepend` is true. In that case, collect the page and insert it before the existing transcript in arrival order. To load a page at a time, set `limit` on the first request. Pass a non-null `replay_ended.params.cursor` as `before` on the next request. A null cursor means you have reached the beginning.
+   Each finished reply comes as one `reply` message with its complete `text` and `thinking`. With `stream:true`, a reply in progress comes as `reply_started`, `text_delta` and `thinking_delta`, as in live streaming. At `replay_started`, replace the transcript unless `params.prepend` is true. In that case, collect the page and insert it before the existing transcript in arrival order. To load a page at a time, set `limit` on the first request. Pass a non-null `replay_ended.params.cursor` as `before` on the next request. A null cursor means you have reached the beginning.
 
 ## Send a prompt and stream the reply
 

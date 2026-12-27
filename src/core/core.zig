@@ -8176,8 +8176,8 @@ test "a UI whose outbox overflows gets messages_dropped, the current state, and 
         } else return error.TestUnexpectedResult;
         try testing.expectEqualStrings("go", events[start + 1].user_message.text);
         const expected: [many_deltas.len]u8 = @splat('a');
-        try testing.expectEqualStrings(&expected, events[start + 3].text_delta);
-        try testing.expect(events[start + 4] == .replay_ended);
+        try testing.expectEqualStrings(&expected, events[start + 2].reply.text);
+        try testing.expect(events[start + 3] == .replay_ended);
     }
 }
 
@@ -8216,7 +8216,7 @@ test "a live UI receives messages_dropped when a single oversized message overfl
         } else return error.TestUnexpectedResult;
         var found = false;
         for (events[at + 1 ..]) |event| {
-            if (event == .text_delta and std.mem.eql(u8, event.text_delta, &huge)) found = true;
+            if (event == .reply and std.mem.eql(u8, event.reply.text, &huge)) found = true;
         }
         try testing.expect(found);
     }
@@ -8711,17 +8711,17 @@ test "an attach that asks for a replay gets the conversation of the session agai
         try second.waitFor(.replay_ended, 1);
 
         try testing.expectEqualSlices(Tag, &.{
-            .response,      .response,      .usage,          .response,  .replay_started,
-            .user_message,  .reply_started, .thinking_delta, .tool_call, .tool_result,
-            .reply_started, .text_delta,    .replay_ended,
+            .response,     .response, .usage,     .response,    .replay_started,
+            .user_message, .reply,    .tool_call, .tool_result, .reply,
+            .replay_ended,
         }, try second.tags(arena));
         const again = second.events.items;
         try testing.expectEqualStrings("go", again[5].user_message.text);
-        try testing.expectEqualStrings("hm", again[7].thinking_delta);
+        try testing.expectEqualStrings("hm", again[6].reply.thinking);
         try testing.expectEqualStrings("render 1", live[called.?].tool_call.summary.text);
-        try testing.expectEqualDeep(live[called.?].tool_call, again[8].tool_call);
-        try testing.expectEqualDeep(live[shown.?].tool_result, again[9].tool_result);
-        try testing.expectEqualStrings("done", again[11].text_delta);
+        try testing.expectEqualDeep(live[called.?].tool_call, again[7].tool_call);
+        try testing.expectEqualDeep(live[shown.?].tool_result, again[8].tool_result);
+        try testing.expectEqualStrings("done", again[9].reply.text);
         try testing.expectEqual(30, again[2].usage.context_tokens);
         const usage = again[0].response.outcome.result.attach.snapshot.usage.?;
         const session_usage = usage.session.map.get("fake/model").?;
@@ -9307,11 +9307,11 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
         try testing.expectEqual(1, second.count(.user_message));
-        try testing.expectEqual(1, second.count(.text_delta));
+        try testing.expectEqual(1, second.count(.reply));
 
         try harness.sendFrom(second.deliveries(), try harness.rootPrompt("second"));
         try second.waitForRunEnds(1);
-        try testing.expectEqual(2, second.count(.text_delta));
+        try testing.expectEqual(1, second.count(.text_delta));
         try harness.sendFrom(second.deliveries(), .{ .unsubscribe = try testing.allocator.dupe(u8, harness.core.id) });
         try second.waitFor(.response, 6);
     }
@@ -9815,7 +9815,7 @@ test "clients that subscribe to different agents each get their own transcript" 
         });
         try late.waitFor(.replay_ended, 1);
         try testing.expectEqual(1, late.count(.post));
-        try testing.expectEqual(1, late.count(.text_delta));
+        try testing.expectEqual(1, late.count(.reply));
 
         try harness.sendFrom(late.deliveries(), .{
             .replay = .{ .agent = try testing.allocator.dupe(u8, session_id ++ "/7") },
@@ -10282,6 +10282,10 @@ const Shown = struct {
             },
             .thinking_delta => |text| try shown.add(.thinking, text, true),
             .text_delta => |text| try shown.add(.text, text, true),
+            .reply => |reply| {
+                if (reply.thinking.len > 0) try shown.add(.thinking, reply.thinking, false);
+                if (reply.text.len > 0) try shown.add(.text, reply.text, false);
+            },
             .tool_call => |call| try shown.add(.call, call.id, false),
             .tool_result => |result| try shown.add(.result, result.call_id, false),
             .stream_discarded => return error.TestUnexpectedResult,
@@ -10401,7 +10405,7 @@ test "a session without a file replays its conversation" {
         try testing.expectEqual(1, second.count(.user_message));
         for (second.events.items) |event| switch (event) {
             .user_message => |prompt| try testing.expectEqualStrings("go", prompt.text),
-            .text_delta => |text| try testing.expectEqualStrings("done", text),
+            .reply => |reply| try testing.expectEqualStrings("done", reply.text),
             else => {},
         };
     }
@@ -10520,9 +10524,9 @@ test "an attach during a call gets the call, its start and its output so far, th
         try second.waitForRunEnds(1);
 
         try testing.expectEqualSlices(Tag, &.{
-            .response,     .response,      .response,    .replay_started,
-            .user_message, .reply_started, .tool_call,   .tool_started,
-            .tool_output,  .replay_ended,  .tool_result, .reply_started,
+            .response,     .response,     .response,    .replay_started,
+            .user_message, .reply,        .tool_call,   .tool_started,
+            .tool_output,  .replay_ended, .tool_result, .reply_started,
             .text_delta,
         }, try withoutRunState(arena, try joinedTags(arena, &second)));
         const events = second.events.items;
@@ -11016,7 +11020,7 @@ test "a replay gives each prompt, reply and result the time in its record" {
         defer times.deinit(testing.allocator);
         for (second.events.items) |event| switch (event) {
             .user_message => |prompt| try times.append(testing.allocator, prompt.time),
-            .reply_started => |reply| try times.append(testing.allocator, reply.time),
+            .reply => |reply| try times.append(testing.allocator, reply.time),
             .tool_result => |result| try times.append(testing.allocator, result.time),
             else => {},
         };
@@ -11141,8 +11145,8 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
         try testing.expectEqualSlices(
             Tag,
             &.{
-                .response,      .response,      .response,   .replay_started, .user_message,
-                .reply_started, .reply_started, .text_delta, .replay_ended,
+                .response, .response, .response,     .replay_started, .user_message,
+                .reply,    .reply,    .replay_ended,
             },
             try second.tags(arena),
         );
@@ -12072,7 +12076,7 @@ test "a restart resumes a job with its id and original arguments once its tool i
 
         try testing.expect(!opened.resume_run);
         try resumed.log.waitFor(.job_ended, 1);
-        try resumed.log.waitFor(.text_delta, 2);
+        try resumed.log.waitFor(.text_delta, 1);
         try resumed.waitIdle("");
         const answered = resumed.script.answered(0) orelse return error.TestUnexpectedResult;
         const delivered = for (answered.messages) |message| switch (message) {
@@ -18602,7 +18606,7 @@ test "a subscription with events gets only those messages, live and in the curre
         } });
         try narrow.waitFor(.replay_ended, 1);
         try testing.expectEqual(1, narrow.count(.user_message));
-        try testing.expectEqual(1, narrow.count(.text_delta));
+        try testing.expectEqual(1, narrow.count(.reply));
     }
 }
 

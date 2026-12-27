@@ -1634,8 +1634,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     try testing.expectEqual(.response, std.meta.activeTag(after[2]));
     try testing.expectEqual(.replay_started, std.meta.activeTag(after[3]));
     try testing.expectEqualStrings("ping", after[4].user_message.text);
-    try testing.expectEqual(.reply_started, std.meta.activeTag(after[5]));
-    try testing.expectEqualStrings("pong", after[6].text_delta);
+    try testing.expectEqualStrings("pong", after[5].reply.text);
 
     try testing.expect(core.send(.{ .id = 4, .method = .{ .prompt_send = try promptFor(&tc.messages, "ping") } }));
     try tc.messages.waitForRunEnds(2);

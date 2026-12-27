@@ -23,8 +23,6 @@ pub const Options = struct {
     /// Agent wire-id prefix for child agent call ids (`"{prefix}/{id}"`), or empty for root.
     call_id_prefix: []const u8 = "",
     page_bytes: usize = default_page_bytes,
-    /// Whether a reply comes as `reply_started` and deltas or as one `reply`.
-    stream: bool = true,
 };
 
 /// Replays a page of records directly from an open journal file without reading
@@ -202,17 +200,11 @@ fn emitRecord(
             sink.send(.{ .user_message = .{ .text = text, .images = images, .time = user.time } });
         },
         .assistant => |*assistant| {
-            if (options.stream) {
-                sink.send(.{ .reply_started = .{ .time = assistant.time } });
-                if (assistant.thinking.len > 0) sink.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
-                if (assistant.text.len > 0) sink.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
-            } else {
-                sink.send(.{ .reply = try wire.own(@FieldType(protocol.Message, "reply"), gpa, .{
-                    .time = assistant.time,
-                    .thinking = assistant.thinking,
-                    .text = assistant.text,
-                }) });
-            }
+            sink.send(.{ .reply = try wire.own(@FieldType(protocol.Message, "reply"), gpa, .{
+                .time = assistant.time,
+                .thinking = assistant.thinking,
+                .text = assistant.text,
+            }) });
             for (assistant.calls) |*call| {
                 const raw: Journal.Assistant.Shown = .{ .view = .{ .summary = .{ .text = call.args } } };
                 const shown = switch (call.shown orelse raw) {
@@ -588,21 +580,20 @@ test "messages paginates on turn boundaries without orphaning tool results" {
     defer page1.deinit();
     const cursor1 = try messages(testing.allocator, arena, &file, null, 2, &page1);
     try testing.expectEqual(@as(?u64, 4), cursor1);
-    try testing.expectEqual(@as(usize, 5), page1.items.items.len);
-    try testing.expectEqual(.reply_started, std.meta.activeTag(page1.items.items[0]));
+    try testing.expectEqual(@as(usize, 4), page1.items.items.len);
+    try testing.expectEqualStrings("", page1.items.items[0].reply.text);
     try testing.expectEqual(.tool_call, std.meta.activeTag(page1.items.items[1]));
     try testing.expectEqual(.tool_result, std.meta.activeTag(page1.items.items[2]));
-    try testing.expectEqual(.reply_started, std.meta.activeTag(page1.items.items[3]));
-    try testing.expectEqual(.text_delta, std.meta.activeTag(page1.items.items[4]));
+    try testing.expectEqualStrings("a2", page1.items.items[3].reply.text);
 
     var page2: Collector = .{ .gpa = testing.allocator };
     defer page2.deinit();
     const cursor2 = try messages(testing.allocator, arena, &file, cursor1, 3, &page2);
     try testing.expectEqual(@as(?u64, null), cursor2);
-    try testing.expectEqual(@as(usize, 4), page2.items.items.len);
+    try testing.expectEqual(@as(usize, 3), page2.items.items.len);
     try testing.expectEqualStrings("u1", page2.items.items[0].user_message.text);
-    try testing.expectEqualStrings("a1", page2.items.items[2].text_delta);
-    try testing.expectEqualStrings("u2", page2.items.items[3].user_message.text);
+    try testing.expectEqualStrings("a1", page2.items.items[1].reply.text);
+    try testing.expectEqualStrings("u2", page2.items.items[2].user_message.text);
 }
 
 test "fromText paginates large sessions without parsing records outside the page" {
@@ -678,11 +669,10 @@ test "fromText paginates large sessions without parsing records outside the page
     defer page1.deinit();
     const cursor1 = try fromText(counting.allocator(), text.items, null, 2, .{}, &page1);
     try testing.expectEqual(@as(?u64, 317), cursor1);
-    try testing.expectEqual(@as(usize, 4), page1.items.items.len);
-    try testing.expectEqual(.reply_started, std.meta.activeTag(page1.items.items[0]));
-    try testing.expectEqual(.text_delta, std.meta.activeTag(page1.items.items[1]));
-    try testing.expectEqual(.tool_call, std.meta.activeTag(page1.items.items[2]));
-    try testing.expectEqual(.tool_result, std.meta.activeTag(page1.items.items[3]));
+    try testing.expectEqual(@as(usize, 3), page1.items.items.len);
+    try testing.expectEqualStrings("a79", page1.items.items[0].reply.text);
+    try testing.expectEqual(.tool_call, std.meta.activeTag(page1.items.items[1]));
+    try testing.expectEqual(.tool_result, std.meta.activeTag(page1.items.items[2]));
     try testing.expect(counting.counts().bytes < text.items.len / 4);
 }
 
@@ -719,13 +709,12 @@ test "fromText follows active branch with reordered keys and hides omitted calls
     defer out.deinit();
     const cursor = try fromText(testing.allocator, text, null, 10, .{}, &out);
     try testing.expectEqual(@as(?u64, null), cursor);
-    try testing.expectEqual(@as(usize, 6), out.items.items.len);
+    try testing.expectEqual(@as(usize, 5), out.items.items.len);
     try testing.expectEqualStrings("root", out.items.items[0].user_message.text);
     try testing.expectEqualStrings("branch", out.items.items[1].user_message.text);
-    try testing.expectEqual(.reply_started, std.meta.activeTag(out.items.items[2]));
-    try testing.expectEqualStrings("right", out.items.items[3].text_delta);
-    try testing.expectEqualStrings("v1", out.items.items[4].tool_call.id);
-    try testing.expectEqualStrings("v1", out.items.items[5].tool_result.call_id);
+    try testing.expectEqualStrings("right", out.items.items[2].reply.text);
+    try testing.expectEqualStrings("v1", out.items.items[3].tool_call.id);
+    try testing.expectEqualStrings("v1", out.items.items[4].tool_result.call_id);
 }
 
 test "fromText pages skip posts that the UI does not show" {
@@ -843,8 +832,8 @@ test "fromFile paginates a large journal file without reading the whole file int
     defer page1.deinit();
     const cursor1 = try fromFile(counting.allocator(), testing.io, file, null, 2, .{}, &page1);
     try testing.expectEqual(@as(?u64, 238), cursor1);
-    try testing.expectEqual(@as(usize, 4), page1.items.items.len);
-    try testing.expectEqualStrings("a79", page1.items.items[1].text_delta);
+    try testing.expectEqual(@as(usize, 3), page1.items.items.len);
+    try testing.expectEqualStrings("a79", page1.items.items[0].reply.text);
     try testing.expect(counting.counts().peak < text.items.len / 4);
     try testing.expect(counting.counts().bytes < text.items.len / 4);
 
@@ -852,7 +841,7 @@ test "fromFile paginates a large journal file without reading the whole file int
     defer page2.deinit();
     const cursor2 = try fromFile(testing.allocator, testing.io, file, cursor1, 3, .{}, &page2);
     try testing.expectEqual(@as(?u64, 235), cursor2);
-    try testing.expectEqualStrings("a78", page2.items.items[1].text_delta);
+    try testing.expectEqualStrings("a78", page2.items.items[0].reply.text);
 }
 
 test "fromText page budget counts externalized user and tool_result image artifact bytes" {
@@ -887,8 +876,7 @@ test "fromText page budget counts externalized user and tool_result image artifa
     defer out.deinit();
     const cursor = try fromText(testing.allocator, text, null, 10, .{}, &out);
     try testing.expectEqual(@as(?u64, 1), cursor);
-    try testing.expectEqual(.reply_started, std.meta.activeTag(out.items.items[0]));
-    try testing.expectEqualStrings("a0", out.items.items[1].text_delta);
+    try testing.expectEqualStrings("a0", out.items.items[0].reply.text);
 }
 
 test "fromFile hydrates display artifacts and splits pages by byte budget" {

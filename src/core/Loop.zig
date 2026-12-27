@@ -4900,7 +4900,7 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
 fn replay(self: *Loop, agent: *Node, before: ?u64, limit: ?u32, stream: bool) void {
     const prepend = before != null;
     self.send(.{ .replay_started = .{ .prepend = prepend } });
-    const cursor: ?u64 = self.replayFile(agent, before, limit, stream) catch |err| blk: {
+    const cursor: ?u64 = self.replayFile(agent, before, limit) catch |err| blk: {
         self.cannotReplay(err);
         break :blk null;
     };
@@ -5001,7 +5001,7 @@ fn cannotReplay(self: *Loop, err: anyerror) void {
     self.sendNotice(.err, std.mem.print(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
 }
 
-fn replayFile(self: *Loop, agent: *const Node, before: ?u64, limit: ?u32, stream: bool) !?u64 {
+fn replayFile(self: *Loop, agent: *const Node, before: ?u64, limit: ?u32) !?u64 {
     const span = trace.begin("session.replay");
     defer span.end();
     const call_id_prefix: []const u8 = if (agent.parent() != null) agent.id else "";
@@ -5009,23 +5009,23 @@ fn replayFile(self: *Loop, agent: *const Node, before: ?u64, limit: ?u32, stream
         .owned => |session| if (!session.loaded) {
             if (self.agentFile(agent.id)) |file| {
                 defer file.close(self.core.io);
-                return try self.replayFromFile(file, before, limit, stream, call_id_prefix);
+                return try self.replayFromFile(file, before, limit, call_id_prefix);
             }
             const gz_file = self.agentGzipFile(agent.id) orelse return null;
             defer gz_file.close(self.core.io);
             const text = try Journal.readGzipFile(self.core.gpa, self.core.io, gz_file);
             defer self.core.gpa.free(text);
-            return try self.replayText(text, before, limit, stream, call_id_prefix);
+            return try self.replayText(text, before, limit, call_id_prefix);
         },
         .borrowed => {},
     }
     const journal = (if (agent.parent() == null) self.core.root.journal else agent.journal) orelse return null;
     if (journal.openFile()) |file| {
-        return self.replayFromFile(file, before, limit, stream, call_id_prefix);
+        return self.replayFromFile(file, before, limit, call_id_prefix);
     }
     const text = try journal.snapshot(self.core.gpa);
     defer self.core.gpa.free(text);
-    return self.replayText(text, before, limit, stream, call_id_prefix);
+    return self.replayText(text, before, limit, call_id_prefix);
 }
 
 fn replayFromFile(
@@ -5033,7 +5033,6 @@ fn replayFromFile(
     file: std.Io.File,
     before: ?u64,
     limit: ?u32,
-    stream: bool,
     call_id_prefix: []const u8,
 ) !?u64 {
     const Sink = struct {
@@ -5055,7 +5054,6 @@ fn replayFromFile(
             .dir = self.core.session_dir,
             .session_id = self.core.id,
             .call_id_prefix = call_id_prefix,
-            .stream = stream,
         },
         Sink{ .loop = self },
     );
@@ -5066,7 +5064,6 @@ fn replayText(
     text: []const u8,
     before: ?u64,
     limit: ?u32,
-    stream: bool,
     call_id_prefix: []const u8,
 ) !?u64 {
     const Sink = struct {
@@ -5088,7 +5085,6 @@ fn replayText(
             .dir = self.core.session_dir,
             .session_id = self.core.id,
             .call_id_prefix = call_id_prefix,
-            .stream = stream,
         },
         Sink{ .loop = self },
     );
@@ -7780,7 +7776,7 @@ fn handleReplay(self: *Loop, reply: Reply, req: *const protocol.ReplayRequest) v
     const before = self.clients.focus(reply.to, req.agent, .full);
     defer self.clients.unfocus(before);
     self.send(.{ .replay_started = .{ .prepend = req.before != null } });
-    const cursor: ?u64 = self.replayFromFile(file, req.before, req.limit, req.stream, req.agent) catch |err| blk: {
+    const cursor: ?u64 = self.replayFromFile(file, req.before, req.limit, req.agent) catch |err| blk: {
         self.cannotReplay(err);
         break :blk null;
     };

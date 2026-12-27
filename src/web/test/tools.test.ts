@@ -284,6 +284,19 @@ test("paged replay groups calls as a single replay does", () => {
   }
 });
 
+test("a long replay builds only its last replies until older ones are requested", () => {
+  const transcript = new Transcript({ running: () => false, fetch: () => {} });
+  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  for (let index = 0; index < 500; index += 1) {
+    transcript.handle({ method: "reply", params: { text: `reply ${index}`, thinking: "", time: index + 1 } });
+  }
+  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  assert.equal(transcript.items.length, 200);
+  while (transcript.buildOlder());
+  assert.equal(transcript.items.length, 500);
+  transcript.dispose();
+});
+
 test("formatToolElapsed hides durations that would render as zero", () => {
   assert.equal(formatToolElapsed(0, false), "");
   assert.equal(formatToolElapsed(49, false), "");

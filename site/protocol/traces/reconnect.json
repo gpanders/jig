@@ -25,8 +25,17 @@
       "models": [
        {
         "name": "fake/fake",
+        "kind": "chat",
         "levels": [],
-        "cost": null
+        "cost": null,
+        "default": false
+       },
+       {
+        "name": "fake/fake-transcribe",
+        "kind": "transcription",
+        "levels": [],
+        "cost": null,
+        "default": true
        }
       ],
       "vars": null
@@ -42,19 +51,20 @@
         "title": "",
         "cwd": "/home/ada/project",
         "model": "fake/fake",
-        "level": null
+        "level": null,
+        "hidden": false
        },
        "state": {
         "started_ms": null,
         "ended": {
          "reason": "completed",
-         "time": 1767268800023,
+         "time": 1767268800009,
          "error": null
         },
         "activity": null,
         "retry": null,
         "calls": 1,
-        "active_ms": 1767268800023
+        "active_ms": 1767268800009
        }
       }
      ],
@@ -120,7 +130,8 @@
        "skip_single": false,
        "dynamic": false
       }
-     ]
+     ],
+     "hidden": false
     }
    ]
   }
@@ -157,10 +168,12 @@
  {
   "from": "core",
   "line": {
-   "method": "reply_started",
+   "method": "reply",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800007
+    "time": 1767268800003,
+    "thinking": "",
+    "text": ""
    }
   }
  },
@@ -213,27 +226,21 @@
       }
      }
     ],
-    "time": 1767268800018,
-    "elapsed_ms": 7
+    "time": 1767268800006,
+    "elapsed_ms": 1
    }
   }
  },
  {
   "from": "core",
   "line": {
-   "method": "reply_started",
+   "method": "reply",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800022
+    "time": 1767268800009,
+    "thinking": "",
+    "text": "done"
    }
-  }
- },
- {
-  "from": "core",
-  "line": {
-   "method": "text_delta",
-   "agent": "20260101T120000-5e55a1d0",
-   "params": "done"
   }
  },
  {

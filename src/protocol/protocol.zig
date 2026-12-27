@@ -710,9 +710,10 @@ pub const ReplayRequest = struct {
     /// enclosing turn boundary so tool results stay paired with their calls.
     /// Null replays from the agent's first record.
     limit: ?u32 = null,
-    /// Whether replies come as `reply_started` and deltas. When false, each
-    /// completed reply comes as one `reply`, while in-progress streamed
-    /// replies and `tool_output` are omitted.
+    /// Whether the replay includes the reply in progress and `tool_output`.
+    /// The reply in progress comes as `reply_started`, its deltas, and its
+    /// `tool_call` and `tool_progress` messages. Each finished reply comes as
+    /// one `reply` in either case.
     stream: bool = true,
 };
 
@@ -1059,9 +1060,10 @@ pub const Message = union(enum) {
         /// Tool call ids to discard.
         calls: []const []const u8 = &.{},
     },
-    /// A finished reply, sent in place of `reply_started` and its deltas to a
-    /// subscription or replay without `stream`. `time` is when the session
-    /// recorded it. The reply's calls follow as `tool_call` messages.
+    /// A finished reply. A replay sends each finished reply this way. A
+    /// subscription without `stream` receives it in place of `reply_started`
+    /// and its deltas. `time` is when the session recorded it. The reply's
+    /// calls follow as `tool_call` messages.
     reply: struct {
         /// Reply timestamp in Unix milliseconds.
         time: i64,

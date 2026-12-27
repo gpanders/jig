@@ -1076,12 +1076,12 @@ function chunkReplay(messages: Built[]): Chunk[] {
   let afterText = false;
   messages.forEach((message, index) => {
     const prompt = message.method === "user_message";
-    if (index > start && (prompt || (message.method === "reply_started" && afterText))) {
+    if (index > start && (prompt || (startsReply(message) && afterText))) {
       chunks.push({ messages: messages.slice(start, index), latest: latestBefore });
       start = index;
       latestBefore = latestSeen;
     }
-    if ((message.method === "text_delta" && message.params.trim().length > 0) || message.method === "compaction" || message.method === "display") afterText = true;
+    if (hasReplyText(message) || message.method === "compaction" || message.method === "display") afterText = true;
     else if (message.method === "tool_call" || prompt) afterText = false;
     const time = messageTime(message);
     if (time > 0) latestSeen = Math.max(latestSeen, time);
@@ -1090,10 +1090,22 @@ function chunkReplay(messages: Built[]): Chunk[] {
   return chunks;
 }
 
+function startsReply(message: Built) {
+  return message.method === "reply_started" || message.method === "reply";
+}
+
+function hasReplyText(message: Built) {
+  switch (message.method) {
+    case "text_delta": return message.params.trim().length > 0;
+    case "reply": return message.params.text.trim().length > 0;
+    default: return false;
+  }
+}
+
 function messageTime(message: Built) {
   switch (message.method) {
     case "tool_started": return message.params.started_ms;
-    case "user_message": case "reply_started": case "tool_result": case "display": return message.params.time;
+    case "user_message": case "reply_started": case "reply": case "tool_result": case "display": return message.params.time;
     default: return 0;
   }
 }
