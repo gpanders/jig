@@ -203,57 +203,124 @@ const Scene = struct {
         return .{ .x = rect.x + (rect.w - size) / 2, .y = rect.y + (rect.h - size) / 2, .w = size, .h = size };
     }
 
+    const head_length: f32 = 8.0;
+    const head_half: f32 = 3.4;
+    const head_notch: f32 = 0.2;
+
     fn addLine(self: *Scene, line: drawing.Line) Allocator.Error!void {
         const arena = self.arena;
-        const paint: Paint = .{ .ink = .edge, .alpha = if (line.faint) 0.5 else 0.86 };
+        const paint: Paint = .{ .ink = .edge, .alpha = if (line.faint) 0.72 else 0.86 };
         const first = self.pixels(line.points[0]);
         const last = self.pixels(line.points[line.points.len - 1]);
+        const stroke: Stroke = .{
+            .paint = paint,
+            .width = self.scale * @as(f32, if (line.stroke == .thick) 2.2 else if (line.faint) 1.2 else 1.45),
+            .dashed = line.stroke == .dashed,
+        };
         var steps: std.ArrayList(Step) = .empty;
-        try steps.append(arena, .{ .move = first });
         if (line.reach > 0) {
+            const inward: Point = if (line.axis == .horizontal) .{ .x = -1, .y = 0 } else .{ .x = 0, .y = -1 };
+            const start_trim = self.headTrim(line.start);
+            const end_trim = self.headTrim(line.end);
+            const start_pt = shift(first, inward, -start_trim);
+            const end_pt = shift(last, inward, -end_trim);
             const reach = self.pixels(.{ .x = line.reach, .y = line.reach });
             const bulge: Point = if (line.axis == .horizontal)
                 .{ .x = reach.x / 0.75, .y = 0 }
             else
                 .{ .x = 0, .y = reach.y * 0.8 / 0.75 };
+            try steps.append(arena, .{ .move = start_pt });
             try steps.append(arena, .{ .curve = .{
-                .{ .x = first.x + bulge.x, .y = first.y + bulge.y },
-                .{ .x = last.x + bulge.x, .y = last.y + bulge.y },
-                last,
+                .{ .x = start_pt.x + bulge.x, .y = start_pt.y + bulge.y },
+                .{ .x = end_pt.x + bulge.x, .y = end_pt.y + bulge.y },
+                end_pt,
             } });
-        } else {
-            const points = if (line.curve.len > 0) line.curve else line.points;
-            for (1..points.len) |i| try steps.append(arena, self.bend(points, i, line.axis));
-        }
-        try self.add(.{ .steps = steps.items, .stroke = .{
-            .paint = paint,
-            .width = self.scale * @as(f32, if (line.stroke == .thick) 2.2 else if (line.faint) 1 else 1.45),
-            .dashed = line.stroke == .dashed,
-        } });
-        if (line.reach > 0) {
-            const inward: Point = if (line.axis == .horizontal) .{ .x = -1, .y = 0 } else .{ .x = 0, .y = -1 };
+            try self.add(.{ .steps = steps.items, .stroke = stroke });
             try self.addHead(line.end, last, inward, paint);
             return self.addHead(line.start, first, inward, paint);
         }
+
+        const points = if (line.curve.len > 0) line.curve else line.points;
         const count = line.points.len;
-        try self.addHead(line.end, last, along(line.points[count - 2], line.points[count - 1], line.axis), paint);
-        try self.addHead(line.start, first, along(line.points[1], line.points[0], line.axis), paint);
+        const start_dir = along(line.points[1], line.points[0], line.axis);
+        const end_dir = along(line.points[count - 2], line.points[count - 1], line.axis);
+        const start_trim = self.clampedTrim(line.start, points[0], points[1], line.axis);
+        const end_trim = self.clampedTrim(line.end, points[points.len - 2], points[points.len - 1], line.axis);
+        const start_neck = self.clampedNeck(line.start, points[0], points[1], line.axis);
+        const end_neck = self.clampedNeck(line.end, points[points.len - 2], points[points.len - 1], line.axis);
+
+        const start_pt = shift(first, start_dir, -start_trim);
+        const end_pt = shift(last, end_dir, -end_trim);
+        try steps.append(arena, .{ .move = start_pt });
+        if (start_neck > start_trim) {
+            try steps.append(arena, .{ .line = shift(first, start_dir, -start_neck) });
+        }
+        for (1..points.len) |i| {
+            const from_px = if (i == 1)
+                shift(first, start_dir, -@max(start_trim, start_neck))
+            else
+                self.pixels(points[i - 1]);
+            const to_px = if (i + 1 == points.len)
+                shift(last, end_dir, -@max(end_trim, end_neck))
+            else
+                self.pixels(points[i]);
+            try steps.append(arena, self.bendSegment(points, i, from_px, to_px, line.axis));
+        }
+        if (end_neck > end_trim) {
+            try steps.append(arena, .{ .line = end_pt });
+        }
+        try self.add(.{ .steps = steps.items, .stroke = stroke });
+        try self.addHead(line.end, last, end_dir, paint);
+        try self.addHead(line.start, first, start_dir, paint);
     }
 
-    /// Returns the curve from the point before `i` to the point at `i`. The
-    /// line follows `axis` at its ends and does not swing past its points.
-    fn bend(self: *const Scene, points: []const Point, i: usize, axis: Axis) Step {
-        const from = self.pixels(points[i - 1]);
-        const to = self.pixels(points[i]);
+    fn headTrim(self: *const Scene, head: drawing.Head) f32 {
+        return switch (head) {
+            .arrow => head_length * (1 - head_notch) * self.scale,
+            .open => 1.2 * self.scale,
+            .none, .cross => 0,
+        };
+    }
+
+    fn clampedTrim(self: *const Scene, head: drawing.Head, a: Point, b: Point, axis: Axis) f32 {
+        const span = @abs(mainOf(self.pixels(b), axis) - mainOf(self.pixels(a), axis));
+        return @min(self.headTrim(head), span * 0.4);
+    }
+
+    fn clampedNeck(self: *const Scene, head: drawing.Head, a: Point, b: Point, axis: Axis) f32 {
+        if (head != .arrow) return 0;
+        const from = self.pixels(a);
+        const to = self.pixels(b);
+        if (from.x == to.x or from.y == to.y) return 0;
+        const span = @abs(mainOf(to, axis) - mainOf(from, axis));
+        return @min(head_length * self.scale, span * 0.45);
+    }
+
+    fn shift(point: Point, direction: Point, amount: f32) Point {
+        return .{ .x = point.x + direction.x * amount, .y = point.y + direction.y * amount };
+    }
+
+    /// Returns the curve from `from` to `to` for segment `i`. The curve follows
+    /// `axis` at its ends and does not swing past its points.
+    fn bendSegment(self: *const Scene, points: []const Point, i: usize, from: Point, to: Point, axis: Axis) Step {
         if (from.x == to.x or from.y == to.y) return .{ .line = to };
-        const leave = slopeAt(points, i - 1, axis);
-        const enter = slopeAt(points, i, axis);
-        const reach = (mainOf(points[i], axis) - mainOf(points[i - 1], axis)) / 2;
+        const leave = slopeAt(points, i - 1, axis) * self.slopeRatio(axis);
+        const enter = slopeAt(points, i, axis) * self.slopeRatio(axis);
+        const main_span = mainOf(to, axis) - mainOf(from, axis);
+        const leave_reach = main_span * (if (i == 1) @as(f32, 0.58) else 0.5);
+        const enter_reach = main_span * (if (i + 1 == points.len) @as(f32, 0.58) else 0.5);
         return .{ .curve = .{
-            self.pixels(advance(points[i - 1], reach, leave, axis)),
-            self.pixels(advance(points[i], -reach, enter, axis)),
+            advance(from, leave_reach, leave, axis),
+            advance(to, -enter_reach, enter, axis),
             to,
         } };
+    }
+
+    fn slopeRatio(self: *const Scene, axis: Axis) f32 {
+        return switch (axis) {
+            .vertical => self.cell.width / self.cell.height,
+            .horizontal => self.cell.height / self.cell.width,
+        };
     }
 
     fn mainOf(point: Point, axis: Axis) f32 {
@@ -295,9 +362,10 @@ const Scene = struct {
     }
 
     fn addHead(self: *Scene, head: drawing.Head, tip: Point, direction: Point, paint: Paint) Allocator.Error!void {
-        const size = 6.5 * self.scale;
-        const half = size * 0.45;
-        const back: Point = .{ .x = tip.x - direction.x * size, .y = tip.y - direction.y * size };
+        const size = head_length * self.scale;
+        const half = head_half * self.scale;
+        const back = shift(tip, direction, -size);
+        const notch = shift(tip, direction, -size * (1 - head_notch));
         const left: Point = .{ .x = back.x - direction.y * half, .y = back.y + direction.x * half };
         const right: Point = .{ .x = back.x + direction.y * half, .y = back.y - direction.x * half };
         const stroke: Stroke = .{ .paint = paint, .width = 1.45 * self.scale };
@@ -307,6 +375,7 @@ const Scene = struct {
                 .steps = try self.arena.dupe(Step, &.{
                     .{ .move = tip },
                     .{ .line = left },
+                    .{ .line = notch },
                     .{ .line = right },
                     .close,
                 }),
@@ -402,3 +471,46 @@ const Scene = struct {
         });
     }
 };
+
+const testing = std.testing;
+
+test "faint lifelines keep readable opacity and arrow strokes stop inside the arrowhead" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    const lifeline: drawing.Line = .{
+        .points = &.{ .{ .x = 5, .y = 3 }, .{ .x = 5, .y = 10 } },
+        .axis = .vertical,
+        .stroke = .dashed,
+        .faint = true,
+    };
+    const curved: drawing.Line = .{
+        .points = &.{ .{ .x = 2, .y = 2 }, .{ .x = 12, .y = 5 } },
+        .axis = .vertical,
+        .end = .arrow,
+    };
+    const drawn: drawing.Drawing = .{
+        .cols = 20,
+        .rows = 12,
+        .lines = &.{ lifeline, curved },
+    };
+
+    const paths = try build(arena.allocator(), &drawn, .{ .width = 10, .height = 20 });
+    try testing.expectEqual(@as(usize, 3), paths.len);
+
+    const life_stroke = paths[0].stroke.?;
+    try testing.expect(life_stroke.paint.alpha >= 0.7);
+    try testing.expect(life_stroke.width >= 1.1);
+
+    const curve_steps = paths[1].steps;
+    const end_point = switch (curve_steps[curve_steps.len - 1]) {
+        .line => |pt| pt,
+        .curve => |pts| pts[2],
+        else => unreachable,
+    };
+    const tip_y: f32 = 5 * 20;
+    try testing.expect(end_point.y < tip_y - 3);
+
+    const head_steps = paths[2].steps;
+    try testing.expect(head_steps.len >= 5);
+}

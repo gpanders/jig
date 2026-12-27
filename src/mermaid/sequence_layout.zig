@@ -43,6 +43,11 @@ const Column = struct {
     center: i32 = 0,
     /// The rows where the current activations start.
     active: std.ArrayList(i32) = .empty,
+
+    /// Returns the horizontal coordinate of the participant's center line.
+    fn axis(self: Column) f32 {
+        return @as(f32, @floatFromInt(self.center)) + if (@mod(self.width, 2) == 0) @as(f32, 0.0) else 0.5;
+    }
 };
 
 /// The columns that some content covers, from `left` up to `right`.
@@ -159,7 +164,8 @@ const Layout = struct {
         self.columns = try arena.alloc(Column, participants.len);
         for (participants, self.columns) |participant, *column| {
             const lines = try drawing.wrap(arena, participant.lines, @min(self.text_cols, 24), 8, self.measure);
-            column.* = .{ .lines = lines, .width = (@max(3, drawing.widest(lines, self.measure)) + 4) | 1 };
+            const widest = drawing.widest(lines, self.measure);
+            column.* = .{ .lines = lines, .width = widest + 4 + std.mem.alignForward(u16, 3 -| widest, 2) };
         }
         const count = participants.len;
         const needed = try arena.alloc(i32, count * count);
@@ -168,7 +174,7 @@ const Layout = struct {
             const boxed = for (self.sequence.boxes) |box| {
                 if (box.first == i or box.last == i - 1) break true;
             } else false;
-            needed[(i - 1) * count + i] = @divFloor(self.columns[i - 1].width, 2) + 1 +
+            needed[(i - 1) * count + i] = @divFloor(self.columns[i - 1].width + 1, 2) +
                 @divFloor(self.columns[i].width, 2) + participant_gap + if (boxed) 2 * box_pad else 0;
         }
         for (self.sequence.events) |event| try self.reserve(event, needed);
@@ -280,7 +286,7 @@ const Layout = struct {
 
     /// Returns where a message meets the lifeline or the activation of `column`.
     fn edgeOf(column: *const Column, side: enum { left, right }) f32 {
-        const center = @as(f32, @floatFromInt(column.center)) + 0.5;
+        const center = column.axis();
         const half: f32 = if (column.active.items.len > 0) 0.45 else 0.1;
         return if (side == .right) center + half else center - half;
     }
@@ -316,14 +322,15 @@ const Layout = struct {
     fn deactivate(self: *Layout, column: *Column) Allocator.Error!void {
         const start = column.active.pop() orelse return;
         const nested: i32 = @intCast(@min(column.active.items.len, 1));
+        const even = @mod(column.width, 2) == 0;
         const area: Area = .{
-            .col = column.center + nested,
+            .col = column.center - @as(i32, if (even) 1 else 0) + nested,
             .row = start,
-            .width = 1,
+            .width = if (even) 2 else 1,
             .height = @max(1, self.row - start),
         };
         try self.addBox(area, .activation);
-        self.cover(area.col, area.col + 1);
+        self.cover(area.col, area.col + area.width);
     }
 
     fn addSection(self: *Layout, section: sequence.Section) Allocator.Error!void {
@@ -391,7 +398,7 @@ const Layout = struct {
     fn addLifelines(self: *Layout, start: i32) Allocator.Error!void {
         const lifelines = try self.lines.addManyAt(self.arena, 0, self.columns.len);
         for (lifelines, self.columns) |*line, column| {
-            const x = @as(f32, @floatFromInt(column.center)) + 0.5;
+            const x = column.axis();
             line.* = .{
                 .points = try self.arena.dupe(Point, &.{
                     .{ .x = x, .y = @as(f32, @floatFromInt(start)) - 0.42 },
@@ -410,7 +417,7 @@ const Layout = struct {
             const first = self.columns[box.first];
             const last = self.columns[box.last];
             const left = first.center - @divFloor(first.width, 2) - box_pad;
-            const right = last.center + @divFloor(last.width, 2) + 1 + box_pad;
+            const right = last.center + @divFloor(last.width + 1, 2) + box_pad;
             const area: Area = .{ .col = left, .row = top, .width = right - left, .height = self.row - top };
             const kind: Box.Kind = if (box.title.len > 0) .cluster else .region;
             try self.containers.insert(self.arena, i, .{ .area = area, .kind = kind });
@@ -610,4 +617,31 @@ test "a participant box surrounds its participants" {
     try testing.expect(!box.overlaps(drawn.boxes[0].rect));
     try testing.expect(box.overlaps(drawn.boxes[1].rect) and box.overlaps(drawn.boxes[2].rect));
     try testing.expectEqual(0, (try findText(&drawn, "Everything")).row);
+}
+
+test "sequence participants pad even and odd names symmetrically around centered lifelines" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const drawn = try layoutTest(arena.allocator(),
+        \\participant Agent
+        \\participant Core
+        \\participant Terminal
+        \\Agent->>+Core: req
+        \\Core-->>-Terminal: res
+    , 80);
+    try drawn.check();
+    var checked: usize = 0;
+    for (drawn.boxes, 0..) |box, i| {
+        if (box.kind != .node) continue;
+        const text = for (drawn.texts) |t| {
+            if (box.rect.overlaps(t.rect)) break t;
+        } else continue;
+        const left_pad = text.rect.col - box.rect.col;
+        const right_pad = box.rect.right() - text.rect.right();
+        try testing.expectEqual(left_pad, right_pad);
+        const box_mid = @as(f32, @floatFromInt(box.rect.col)) + @as(f32, @floatFromInt(box.rect.width)) / 2;
+        try testing.expectEqual(box_mid, drawn.lines[i].points[0].x);
+        checked += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), checked);
 }

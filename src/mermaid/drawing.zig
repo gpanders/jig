@@ -78,7 +78,7 @@ pub const Box = struct {
         const bottom: f32 = @floatFromInt(self.rect.bottom());
         const inset: Point, const tail: f32 = switch (self.kind) {
             .cluster, .region => .{ .{ .x = 0.2, .y = 0.48 }, 0.42 },
-            .activation => .{ .{ .x = 0.1, .y = 0.4 }, 0.4 },
+            .activation => .{ .{ .x = (@as(f32, @floatFromInt(self.rect.width)) - 0.8) / 2, .y = 0.4 }, 0.4 },
             .node => |shape| switch (shape) {
                 .start, .stop, .choice => .{ .{ .x = 0.7, .y = 0.1 }, 0.1 },
                 .bar => if (self.rect.width >= self.rect.height)

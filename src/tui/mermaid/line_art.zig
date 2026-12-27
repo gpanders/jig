@@ -327,35 +327,35 @@ test "a flowchart draws boxes, bends, and arrowheads" {
     const source = "flowchart TB\n  A[One] --> B[Two]\n  A -.-> C[Three]\n  C --> B\n" ++
         "  B --> D[Four] & E[Five] & F[Six]";
     try expectDrawing(source,
-        \\           ╭───────╮
-        \\           │  One  │
-        \\           ╰───────╯
-        \\              │   ┆
-        \\              │   ▼
-        \\              │ ╭───────╮
-        \\              │ │ Three │
-        \\              │ ╰───────╯
-        \\              │     │
-        \\              ▼     ▼
-        \\             ╭───────╮
-        \\             │  Two  │
-        \\             ╰───────╯
-        \\     ╭─────────╯ │ ╰─────────╮
-        \\     ▼           ▼           ▼
-        \\ ╭───────╮   ╭───────╮   ╭───────╮
-        \\ │ Four  │   │ Five  │   │  Six  │
-        \\ ╰───────╯   ╰───────╯   ╰───────╯
+        \\          ╭───────╮
+        \\          │  One  │
+        \\          ╰───────╯
+        \\             │   ┆
+        \\             │   ▼
+        \\             │ ╭───────╮
+        \\             │ │ Three │
+        \\             │ ╰───────╯
+        \\             │    │
+        \\             ▼    ▼
+        \\            ╭───────╮
+        \\            │  Two  │
+        \\            ╰───────╯
+        \\     ╭────────╯ │ ╰────────╮
+        \\     ▼          ▼          ▼
+        \\ ╭──────╮   ╭──────╮   ╭───────╮
+        \\ │ Four │   │ Five │   │  Six  │
+        \\ ╰──────╯   ╰──────╯   ╰───────╯
     );
 }
 
 test "a state diagram draws markers and loops" {
     try expectDrawing("stateDiagram-v2\n  [*] --> Idle\n  Idle --> Idle: tick\n  Idle --> [*]",
-        \\     ●
-        \\     │
-        \\     ▼
-        \\ ╭───────╮
-        \\ │ Idle  │──╮ tick
-        \\ ╰───────╯◀─╯
+        \\    ●
+        \\    │
+        \\    ▼
+        \\ ╭──────╮
+        \\ │ Idle │──╮ tick
+        \\ ╰──────╯◀─╯
         \\     │
         \\     ▼
         \\     ◉

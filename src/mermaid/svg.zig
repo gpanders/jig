@@ -62,9 +62,11 @@ fn writePath(out: *Writer, path: scene.Path) Writer.Error!void {
         try out.writeAll(" fill=\"none\"");
     }
     if (path.stroke) |stroke| {
-        try out.print(" stroke=\"{s}\" stroke-opacity=\"{f}\" stroke-width=\"{f}\"", .{
-            inkColor(stroke.paint.ink), number(stroke.paint.alpha), number(stroke.width),
-        });
+        try out.print(
+            " stroke=\"{s}\" stroke-opacity=\"{f}\" stroke-width=\"{f}\"" ++
+                " stroke-linecap=\"round\" stroke-linejoin=\"round\"",
+            .{ inkColor(stroke.paint.ink), number(stroke.paint.alpha), number(stroke.width) },
+        );
         if (stroke.dashed) try out.writeAll(" stroke-dasharray=\"5 3.5\"");
     }
     try out.writeAll("/>");

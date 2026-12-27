@@ -138,7 +138,7 @@ const Range = struct {
     }
 
     fn nearest(self: Range, value: f32) f32 {
-        return std.math.clamp(@floor(value) + 0.5, self.low, self.high);
+        return std.math.clamp(value, self.low, self.high);
     }
 };
 
@@ -253,9 +253,12 @@ const Layout = struct {
         return switch (self.graph.nodes[index].shape) {
             .start, .stop, .choice => .{ .width = 3, .height = 1 },
             .bar => if (direction == .top_down) .{ .width = 11, .height = 1 } else .{ .width = 1, .height = 5 },
-            else => .{
-                .width = @max(4, drawing.widest(lines, self.measure)) + 4,
-                .height = @intCast(lines.len + 2),
+            else => blk: {
+                const widest = drawing.widest(lines, self.measure);
+                break :blk .{
+                    .width = widest + 4 + std.mem.alignForward(u16, 4 -| widest, 2),
+                    .height = @intCast(lines.len + 2),
+                };
             },
         };
     }
@@ -476,7 +479,7 @@ const Layout = struct {
         if (isCentered(box)) return fixed;
         const start: f32 = @floatFromInt(if (port.axis == .vertical) box.rect.col else box.rect.row);
         const size: f32 = @floatFromInt(crossSize(box.rect, port.axis));
-        const apart: f32 = if (port.axis == .vertical) 2 else 1;
+        const apart: f32 = if (port.axis == .vertical) 1.5 else 1;
         var space: Range = .{ .low = start + 1.5, .high = start + size - 1.5 };
         for (ports, 0..) |other, i| {
             if (i == index or !port.sameSide(other)) continue;
@@ -601,7 +604,7 @@ fn portCross(box: Box, axis: Axis, index: f32, count: f32) f32 {
     const start: f32 = @floatFromInt(if (axis == .vertical) box.rect.col else box.rect.row);
     const size: f32 = @floatFromInt(crossSize(box.rect, axis));
     if (isCentered(box)) return start + size / 2;
-    return @floor(start + 1 + (size - 2) * (2 * index + 1) / (2 * count)) + 0.5;
+    return start + 1 + (size - 2) * (2 * index + 1) / (2 * count);
 }
 
 fn crossSize(rect: Rect, axis: Axis) u16 {
@@ -732,7 +735,7 @@ const Layers = struct {
                 .top_down => rect.width |= 1,
                 .left_right => rect.height |= 1,
             } else switch (self.direction) {
-                .top_down => rect.width = @max(rect.width, 2 * ports + 1) | 1,
+                .top_down => rect.width += std.mem.alignForward(u16, (2 * ports + 1) -| rect.width, 2),
                 .left_right => rect.height += std.mem.alignForward(u16, (ports + 2) -| rect.height, 2),
             }
             const loop = self.loopSize(end);
@@ -1397,5 +1400,27 @@ test "edges bend only where a box or a label is in the way" {
             errdefer std.debug.print("edge {d} has {d} bends\n", .{ i, bendCount(line) });
             if (line.reach == 0) try testing.expect(bendCount(line) <= most);
         }
+    }
+}
+
+test "top-down nodes pad even and odd labels symmetrically" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const drawn = try layoutTest(arena.allocator(),
+        \\stateDiagram-v2
+        \\  [*] --> Idle
+        \\  Idle --> Parsing
+        \\  Parsing --> Cached
+        \\  Cached --> Rendered
+    , 80);
+    try drawn.check();
+    for (drawn.texts) |text| {
+        const box = for (drawn.boxes) |b| {
+            if (b.rect.overlaps(text.rect)) break b;
+        } else continue;
+        const left_pad = text.rect.col - box.rect.col;
+        const right_pad = box.rect.right() - text.rect.right();
+        try testing.expectEqual(left_pad, right_pad);
+        try testing.expectEqual(@as(f32, 0), text.offset);
     }
 }
