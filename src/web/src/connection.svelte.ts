@@ -1,4 +1,5 @@
 import { SvelteMap } from "svelte/reactivity";
+import { Conversions } from "./conversions.svelte.ts";
 import { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
 import { type AgentRun, idleRun } from "./live.ts";
@@ -50,13 +51,17 @@ export class Connection {
   restartPending = $state<RestartPending>({ none: {} });
   /** The feeds by agent ID, one for each agent that a pane shows. */
   readonly feeds = new SvelteMap<string, Feed>();
+  /** The converted forms of code blocks. */
+  readonly conversions: Conversions;
   /** Whether the core attached, so that subscriptions go to it. */
   #live = false;
   #counts = new Map<string, number>();
   #subscribed = new Set<string>();
   #selection = { model: "", level: null as Level | null };
 
-  constructor(readonly request: Request, readonly host: PaneHost) {}
+  constructor(readonly request: Request, readonly host: PaneHost) {
+    this.conversions = new Conversions(request, () => this.#live);
+  }
 
   /** Chat models selectable for an agent. */
   get chatModels(): SessionChoice[] {
@@ -282,6 +287,7 @@ export class Connection {
       if (current) expandProject(sessionProject(current, app.options.group_by));
     });
     this.#live = true;
+    this.conversions.renew();
     this.#subscribed.clear();
     const root = snapshot.session.id;
     if (this.feeds.has(root)) this.#subscribed.add(root);
@@ -313,6 +319,7 @@ export class Connection {
   }
 
   handle(message: Notification) {
+    if (message.method === "actions") this.conversions.listed(message.params);
     if (message.method === "tool_progress") {
       for (const job of this.jobs.values()) {
         if (!job.status && job.call_id === message.params.call_id) {
@@ -390,6 +397,7 @@ export class Connection {
       case "ui_options": {
         const { given, invalid } = readOptions(message.params);
         app.given = given;
+        this.conversions.renew();
         for (const text of invalid) this.note("err", text);
         break;
       }

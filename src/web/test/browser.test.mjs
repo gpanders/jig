@@ -290,6 +290,20 @@ before(async () => {
       '    jig.notify("Hello " .. args.who .. (args.mark or ""))',
       "  end,",
       "}",
+      "jig.converter {",
+      '  from = { lang = "boxes" },',
+      '  to = "image/svg+xml",',
+      "  execute = function(_, input)",
+      '    if input.data:find("none") then return nil end',
+      '    local fill = input.options.theme_mode == "dark" and "white" or "black"',
+      `    return '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><title>' .. fill .. '</title><script>parent.hacked = true</script><rect width="120" height="40" fill="' .. fill .. '"/></svg>'`,
+      "  end,",
+      "}",
+      "jig.converter {",
+      '  from = { lang = "page" },',
+      '  to = "text/html",',
+      `  execute = function() return '<div style="height:234px">page</div><script>try { parent.hacked = true } catch {}</script>' end,`,
+      "}",
       'jig.on("ui_attach", function(_, event)',
       '  if event.name ~= "web" then return end',
       "  local keys = event.options.keys",
@@ -2847,6 +2861,60 @@ test("a mermaid block in a streamed reply draws as a diagram that fits its pane"
   assert.ok(scrollWidth <= clientWidth);
   await evaluate(`say("text_delta", "\\n\\n\`\`\`mermaid\\npie\\n  \\"Dogs\\" : 10\\n\`\`\`\\n")`);
   await until(`paneText(0).includes('"Dogs" : 10')`);
+});
+
+test("a code block shows the form that its converter returns", { skip }, async () => {
+  await load();
+  await evaluate(`tapSend("ping")`);
+  await until(`paneText(0).includes("pong")`);
+  await evaluate(`(() => {
+    const [stream] = window.streams;
+    const agent = decodeURIComponent(location.hash.slice(1));
+    window.say = (method, params) => stream.onmessage({ data: JSON.stringify({ method, agent, params }) });
+    window.block = (lang) => document.querySelector('.reply jig-diagram[lang="' + lang + '"]');
+    window.shown = (lang) => block(lang)?.shadowRoot.querySelector(".converted").firstChild;
+    window.converts = [];
+    const send = window.fetch;
+    window.fetch = (url, init) => {
+      const message = init?.body && JSON.parse(init.body);
+      if (message?.params?.name === "convert") converts.push(message.params.args);
+      return send(url, init);
+    };
+    say("reply_started", { time: Date.now() });
+    say("text_delta", "\`\`\`boxes\\na\\n");
+  })()`);
+  await until(`block("boxes")?.textContent.includes("a")`);
+  assert.equal(await evaluate(`converts.length`), 0);
+  await evaluate(`say("text_delta", "\\n\`\`\`\\n\\n- item\\n\\n  \`\`\`page\\n  b\\n  \`\`\`\\n")`);
+  await until(`shown("boxes")?.naturalWidth === 120`);
+  assert.equal(await evaluate(`converts[0].data`), "a");
+  assert.equal(await evaluate(`(() => {
+    const range = document.createRange();
+    range.selectNode(block("boxes"));
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    const text = getSelection().toString().trim();
+    getSelection().removeAllRanges();
+    return text;
+  })()`), "a");
+  assert.ok(await evaluate(`block("boxes").querySelector("pre").getBoundingClientRect().height > 0 && block("boxes").shadowRoot.querySelector("slot").clientHeight <= 1`));
+  await until(`shown("page")?.style.height === "234px"`);
+  assert.equal(await evaluate(`shown("page").getAttribute("sandbox")`), "allow-scripts");
+  assert.equal(await evaluate(`window.hacked`), undefined);
+
+  const mode = await evaluate(`converts[0].options.theme_mode`);
+  await devtools.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: mode === "dark" ? "light" : "dark" }] }, session);
+  try {
+    await until(`decodeURIComponent(shown("boxes").src).includes("${mode === "dark" ? "black" : "white"}")`);
+  } finally {
+    await devtools.send("Emulation.setEmulatedMedia", { features: [] }, session);
+  }
+  await until(`decodeURIComponent(shown("boxes").src).includes("${mode === "dark" ? "white" : "black"}")`);
+  assert.equal(await evaluate(`converts.filter(({ lang }) => lang === "boxes").length`), 2);
+
+  await evaluate(`say("text_delta", "\\n\\n\`\`\`boxes\\nnone\\n\`\`\`\\n\\nend")`);
+  await until(`converts.some(({ data }) => data.includes("none")) && paneText(0).includes("end")`);
+  assert.ok(await evaluate(`[...document.querySelectorAll(".reply jig-diagram pre")].at(-1).checkVisibility()`));
 });
 
 test("a selection in a streamed reply outlasts the fade", { skip }, async () => {

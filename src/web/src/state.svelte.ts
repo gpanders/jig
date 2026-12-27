@@ -40,6 +40,8 @@ function loadLook(): Look {
 /** Whether the screen is too small for splits. It shows only the focused pane of a tab. */
 export const small = new MediaQuery("(max-width: 760px)");
 
+const systemDark = new MediaQuery("(prefers-color-scheme: dark)");
+
 const deviceKey = "jig.web.options";
 
 function savedDevice(): string | null {
@@ -81,6 +83,8 @@ class App {
   /** The options changed on this device. */
   device = $state.raw<Values>(parseDevice(savedDevice()));
   readonly options: Options = new OptionsView(() => resolve(this.given, this.device, small.current));
+  /** Whether the page has dark colors. */
+  readonly dark = $derived(this.options.scheme === "dark" || (this.options.scheme === "system" && systemDark.current));
   look = $state(loadLook());
   settingsOpen = $state(false);
   paletteOpen = $state(false);

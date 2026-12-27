@@ -32,7 +32,7 @@
         <span>Thinking...</span>
         <Icon name={item.open ? "chevron-down" : "chevron-right"} class="chevron" />
       </summary>
-      <div class="thinking-body"><Markdown text={item.text} /></div>
+      <div class="thinking-body"><Markdown text={item.text} complete={item.complete} /></div>
     </details>
   {/if}
 {:else if item.kind === "tool"}

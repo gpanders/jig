@@ -42,7 +42,8 @@ pub const Block = union(enum) {
 
     pub const Heading = struct { level: u8, content: []const Inline };
     /// `info` is the first word after the opening fence: the language.
-    pub const Code = struct { info: Text = .empty, text: Text };
+    /// `closed` is false for a fenced block whose closing fence is missing.
+    pub const Code = struct { info: Text = .empty, text: Text, closed: bool = true };
     pub const List = struct {
         ordered: bool,
         start: u32 = 1,
@@ -527,7 +528,7 @@ fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(us
                 .start = if (info.len > 0) p.startOf(info.ptr) else shown.?.start,
                 .end = if (shown) |found| found.end else p.lineEnd(info),
             });
-            try blocks.append(arena, .{ .code = .{ .info = info_text, .text = code } });
+            try blocks.append(arena, .{ .code = .{ .info = info_text, .text = code, .closed = end < lines.len } });
             extent = join(extent, outer);
             index = @min(end + 1, lines.len);
             continue;

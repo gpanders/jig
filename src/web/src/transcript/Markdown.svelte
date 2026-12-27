@@ -1,9 +1,15 @@
 <script lang="ts">
+  import { usePane } from "../context.ts";
+  import type { Diagram } from "../diagram.ts";
   import { createBlockRenderer } from "../render.ts";
+  import { app } from "../state.svelte.ts";
 
-  let { text = "", breaks = false, html, rendered }: {
+  let { text = "", breaks = false, complete = true, html, rendered }: {
     text?: string;
     breaks?: boolean;
+    /** Whether no more text follows. */
+    complete?: boolean;
+    /** Shows this HTML in place of `text`. It can be used outside a pane. */
     html?: string;
     /** Called after each change to the content. */
     rendered?: (root: HTMLElement) => void;
@@ -12,7 +18,17 @@
   let root: HTMLElement;
 
   const render = createBlockRenderer();
-  const blocks = $derived(html === undefined ? render(text, breaks) : [html]);
+  // svelte-ignore state_referenced_locally
+  const pane = html === undefined ? usePane() : null;
+  const conversions = $derived(pane?.connection.conversions);
+  const blocks = $derived(html === undefined ? render(text, breaks, conversions?.languages) : [html]);
+
+  $effect(() => {
+    void blocks;
+    if (!pane || !conversions || conversions.languages.size === 0) return;
+    const source = { conversions, generation: conversions.generation, agent: pane.agent || pane.connection.root, dark: app.dark, complete };
+    for (const diagram of root.querySelectorAll<Diagram>("jig-diagram[lang]")) diagram.convert(source);
+  });
 
   $effect(() => {
     void blocks;

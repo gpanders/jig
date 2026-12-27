@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+const { Connection } = await import("../src/connection.svelte.ts");
+const { Conversions } = await import("../src/conversions.svelte.ts");
+const { createBlockRenderer, useMarkdown } = await import("../src/render.ts");
+import type { Available } from "$protocol";
+useMarkdown(new WebAssembly.Module(readFileSync(new URL("../generated/markdown.wasm", import.meta.url))));
+
+const listing = (...languages: string[]) =>
+  [{ name: "convert", params: [{ name: "lang", options: languages.map((label) => ({ label, detail: "", value: null })) }] }] as unknown as Available[];
+
+function setup() {
+  const sent: { params: any; done: (result: unknown, error?: unknown) => unknown }[] = [];
+  const request = ((_method: string, params: any, done: any) => sent.push({ params, done })) as any;
+  const state = { live: true };
+  const conversions = new Conversions(request, () => state.live);
+  conversions.listed(listing("dot"));
+  const block = (text: string, dark = true) => ({ agent: "s1", language: "dot", text, dark });
+  return { sent, state, conversions, block };
+}
+
+const svg = { mime: "image/svg+xml", data: "<svg/>" };
+
+test("equal code blocks share one convert request and its cached result", () => {
+  const { sent, conversions, block } = setup();
+  const got: unknown[] = [];
+  conversions.convert(block("a"), (render) => got.push(render));
+  conversions.convert(block("a"), (render) => got.push(render));
+  assert.deepEqual(sent.map(({ params }) => params), [
+    { agent: "s1", name: "convert", args: { lang: "dot", data: "a", options: { theme_mode: "dark" } } },
+  ]);
+  assert.equal(sent[0].done(svg), true);
+  conversions.convert(block("a"), (render) => got.push(render));
+  assert.deepEqual(got, [svg, svg, svg]);
+  conversions.convert(block("a", false), () => {});
+  assert.deepEqual(sent[1].params.args.options, { theme_mode: "light" });
+});
+
+test("at most four convert requests are open, and a canceled one is not sent", () => {
+  const { sent, conversions, block } = setup();
+  const cancels = [..."abcdef"].map((text) => conversions.convert(block(text), () => {}));
+  assert.equal(sent.length, 4);
+  cancels[4]();
+  sent[0].done(null);
+  assert.deepEqual(sent.map(({ params }) => params.args.data), ["a", "b", "c", "d", "f"]);
+});
+
+test("a failed convert request is not cached, and a null result is", () => {
+  const { sent, conversions, block } = setup();
+  const got: unknown[] = [];
+  const convert = () => conversions.convert(block("a"), (render) => got.push(render));
+  convert();
+  sent[0].done(undefined, { code: "busy" });
+  convert();
+  sent[1].done(null);
+  convert();
+  assert.deepEqual(got, [undefined, null, null]);
+  assert.equal(sent.length, 2);
+});
+
+test("new converters discard cached and pending renders", () => {
+  const { sent, conversions, block } = setup();
+  const got: unknown[] = [];
+  conversions.convert(block("a"), () => {});
+  sent[0].done(svg);
+  conversions.convert(block("b"), (render) => got.push(render));
+  const { generation, languages } = conversions;
+  conversions.listed(listing("DOT"));
+  assert.equal(conversions.languages, languages);
+  assert.equal(conversions.generation, generation);
+  conversions.listed(listing("dot", "d2"));
+  assert.notEqual(conversions.generation, generation);
+  sent[1].done(svg);
+  assert.deepEqual(got, []);
+  conversions.convert(block("a"), () => {});
+  assert.equal(sent.length, 3);
+});
+
+test("no convert request is sent while the core is not attached", () => {
+  const { sent, state, conversions, block } = setup();
+  state.live = false;
+  conversions.convert(block("a"), () => {});
+  assert.equal(sent.length, 0);
+});
+
+test("a connection reads the convertible languages from an action list of any agent", () => {
+  const connection = new Connection((() => 0) as any, { panes: () => [], focused: () => undefined });
+  connection.handle({ method: "actions", agent: "s1", params: listing("dot", "Graphviz") } as any);
+  assert.deepEqual([...connection.conversions.languages], ["dot", "graphviz"]);
+});
+
+test("only code blocks in a convertible language are marked for conversion", () => {
+  const languages = new Set(["dot"]);
+  const render = createBlockRenderer();
+  const block = (text: string, listed?: Set<string>) => render(text, false, listed).join("");
+  assert.doesNotMatch(block("```dot\na\n```"), /jig-diagram/);
+  assert.match(block("```DOT\na\n```", languages), /^<jig-diagram lang="dot"><pre>.*a\n<\/code><\/pre><\/jig-diagram>$/s);
+  assert.match(block("- item\n\n  ```dot\n  a\n  ```", languages), /<jig-diagram lang="dot"><pre>/);
+  assert.doesNotMatch(block("```js\na\n```", languages), /jig-diagram/);
+});
+
+test("a code block without its closing fence is marked as partial", () => {
+  const languages = new Set(["dot"]);
+  const render = createBlockRenderer();
+  assert.match(render("```dot\na\n", false, languages)[0], /^<jig-diagram lang="dot" partial>/);
+  assert.match(render("```dot\na\n```", false, languages)[0], /^<jig-diagram lang="dot">/);
+});

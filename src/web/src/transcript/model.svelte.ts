@@ -89,7 +89,14 @@ export class Text {
   readonly #flow = new Flow();
   readonly #fade = new Fade();
   #flowing = false;
+  /** Whether no more text arrives. */
+  ended = $state(false);
   constructor(readonly kind: "assistant" | "thinking", readonly time: number) {}
+
+  /** Whether `text` shows the whole text and no more arrives. */
+  get complete(): boolean {
+    return this.ended && this.text.length === this.raw.length;
+  }
 
   sync() {
     this.#flowing = false;
@@ -288,7 +295,7 @@ function flush() {
 }
 
 class Builder {
-  open: Text | null = null;
+  #open: Text | null = null;
   held: Item[] = [];
   run: { calls: Tool[]; group: Group | null } | null = null;
   replyTime = 0;
@@ -300,6 +307,16 @@ class Builder {
     public streaming: boolean,
     public tools = owner.tools,
   ) {}
+
+  /** The text that the next delta extends. */
+  get open(): Text | null {
+    return this.#open;
+  }
+
+  set open(text: Text | null) {
+    if (this.#open && this.#open !== text) this.#open.ended = true;
+    this.#open = text;
+  }
 
   settle() {
     if (this.run?.group) this.run.group.current = false;

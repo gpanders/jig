@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { wrapArtifactDocument, wrapStandaloneTabDocument } from "../render.ts";
+  import { readThemeVars, wrapArtifactDocument, wrapStandaloneTabDocument } from "../render.ts";
 
   let {
     html,
@@ -26,9 +26,6 @@
     onAction?: (name: string, args: unknown) => Promise<unknown>;
   } = $props();
 
-  const THEME_KEYS = [
-    "--bg", "--soft", "--fg", "--muted", "--accent", "--line", "--hover", "--error", "--warning", "--hint", "--sans", "--mono",
-  ];
   const nonce = typeof crypto !== "undefined" && "randomUUID" in crypto
     ? crypto.randomUUID()
     : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -38,19 +35,6 @@
   let expanded = $state(false);
   let frameLoaded = false;
   let loadGen = 0;
-
-  function readThemeVars(): Record<string, string> {
-    if (typeof document === "undefined" || !document.body) return {};
-    const style = getComputedStyle(document.body);
-    const vars: Record<string, string> = {};
-    for (const key of THEME_KEYS) {
-      const value = style.getPropertyValue(key).trim();
-      if (value) vars[key] = value;
-    }
-    const scheme = style.colorScheme?.trim();
-    if (scheme) vars["color-scheme"] = scheme;
-    return vars;
-  }
 
   const srcdoc = $derived(wrapArtifactDocument(html, kind, nonce, readThemeVars()));
   const frameHeight = $derived(Math.max(80, Math.min(measured, expanded ? 4000 : 600)));

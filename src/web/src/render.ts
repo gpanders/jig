@@ -461,6 +461,24 @@ export function wrapArtifactDocument(
   return `<!doctype html><html><head><meta charset="utf-8">${headInject}</head><body>${content}${heightBridge}</body></html>`;
 }
 
+const THEME_KEYS = [
+  "--bg", "--soft", "--fg", "--muted", "--accent", "--line", "--hover", "--error", "--warning", "--hint", "--sans", "--mono",
+];
+
+/** The page's theme variables that an artifact can use. */
+export function readThemeVars(): Record<string, string> {
+  if (typeof document === "undefined" || !document.body) return {};
+  const style = getComputedStyle(document.body);
+  const vars: Record<string, string> = {};
+  for (const key of THEME_KEYS) {
+    const value = style.getPropertyValue(key).trim();
+    if (value) vars[key] = value;
+  }
+  const scheme = style.colorScheme?.trim();
+  if (scheme) vars["color-scheme"] = scheme;
+  return vars;
+}
+
 /** Wraps an artifact in a static host page with a full-viewport sandboxed iframe for opening in a tab. */
 export function wrapStandaloneTabDocument(
   content: string,
@@ -477,13 +495,21 @@ export function wrapStandaloneTabDocument(
 }
 
 /** Returns the HTML of a fenced or indented code block. */
-function codeBlockHtml(language: string, text: string): string {
+function codeBlockHtml(language: string, text: string, closed: boolean): string {
   const lines = highlightLines(text.replace(/\n$/, ""), language);
   const html = lines
     ? `<pre class="block code">${lines.join("\n")}</pre>`
     : `<pre><code>${escapeHtml(text)}</code></pre>`;
-  return language.toLowerCase() === "mermaid" ? `<jig-diagram>${html}</jig-diagram>` : html;
+  const lang = language.toLowerCase();
+  if (convertible.has(lang)) {
+    return `<jig-diagram lang="${escapeAttr(lang)}"${closed ? "" : " partial"}>${html}</jig-diagram>`;
+  }
+  return lang === "mermaid" ? `<jig-diagram>${html}</jig-diagram>` : html;
 }
+
+const NO_LANGUAGES: ReadonlySet<string> = new Set();
+/** The languages with converters, for the text that is being rendered. */
+let convertible = NO_LANGUAGES;
 
 let markdown: Markdown | null = null;
 
@@ -501,14 +527,18 @@ export function useMarkdown(module: WebAssembly.Module) {
   markdown = new Markdown(module, codeBlockHtml);
 }
 
-function renderBlocks(text: string, breaks: boolean): Rendered {
+function renderBlocks(text: string, breaks: boolean, languages: ReadonlySet<string>): Rendered {
+  convertible = languages;
   const rendered = markdown?.render(text, breaks);
   return rendered ?? { blocks: [`<pre>${escapeHtml(text)}</pre>`], finishedBlocks: 0, finishedLength: 0, hasDefinitions: false };
 }
 
-/** The HTML of each top-level block of a Markdown text. */
-export function renderMarkdownBlocks(text: string, breaks = false): string[] {
-  return renderBlocks(text, breaks).blocks;
+/**
+ * The HTML of each top-level block of a Markdown text. A code block in one of
+ * the lowercase `languages` can show a converted form.
+ */
+export function renderMarkdownBlocks(text: string, breaks = false, languages = NO_LANGUAGES): string[] {
+  return renderBlocks(text, breaks, languages).blocks;
 }
 
 /**
@@ -516,6 +546,7 @@ export function renderMarkdownBlocks(text: string, breaks = false): string[] {
  * text of the previous call renders only the end of the text.
  */
 export function createBlockRenderer(): typeof renderMarkdownBlocks {
+  let finishedLanguages = NO_LANGUAGES;
   let prefix = "";
   let finished: string[] = [];
   let finishedBreaks = false;
@@ -523,13 +554,14 @@ export function createBlockRenderer(): typeof renderMarkdownBlocks {
     prefix = "";
     finished = [];
   };
-  return (text, breaks = false) => {
-    if (breaks !== finishedBreaks || !text.startsWith(prefix)) restart();
+  return (text, breaks = false, languages = NO_LANGUAGES) => {
+    if (breaks !== finishedBreaks || languages !== finishedLanguages || !text.startsWith(prefix)) restart();
     finishedBreaks = breaks;
-    let rendered = renderBlocks(text.slice(prefix.length), breaks);
+    finishedLanguages = languages;
+    let rendered = renderBlocks(text.slice(prefix.length), breaks, languages);
     if (rendered.hasDefinitions && prefix) {
       restart();
-      rendered = renderBlocks(text, breaks);
+      rendered = renderBlocks(text, breaks, languages);
     }
     const blocks = finished.concat(rendered.blocks);
     finished = blocks.slice(0, finished.length + rendered.finishedBlocks);

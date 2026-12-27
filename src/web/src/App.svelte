@@ -19,8 +19,6 @@
   import { focusedConnection, newTab, openSession, report, showInHash, showSidebar, split, start, unloadSession, view, workspace } from "./stream.ts";
   import TabBar from "./TabBar.svelte";
 
-  const dark = matchMedia("(prefers-color-scheme: dark)");
-  let systemDark = $state(dark.matches);
   let pageVisible = $state(!document.hidden);
 
   sidebar.open = startsOpen();
@@ -43,10 +41,10 @@
 
   $effect(() => {
     const body = document.body;
-    const { theme, scheme, font, width } = app.options;
+    const { theme, font, width } = app.options;
     body.dataset.theme = theme;
     body.dataset.width = width;
-    body.classList.toggle("dark", scheme === "dark" || (scheme === "system" && systemDark));
+    body.classList.toggle("dark", app.dark);
     const family = (name: string, rest: string) => (name === "system" ? null : `"${name}", ${rest}`);
     body.style.setProperty("--sans", family(font.interface, "system-ui, sans-serif"));
     body.style.setProperty("--reply-font", family(font.reply, "var(--sans)"));
@@ -106,7 +104,6 @@
   });
 
   onMount(() => {
-    const scheme = () => (systemDark = dark.matches);
     const resize = () => (narrow.matches ? startScreens(true) : showSidebar(startsOpen()));
     const visibility = () => {
       pageVisible = !document.hidden;
@@ -118,13 +115,11 @@
         for (const agent of workspace.visibleAgents()) markRead(agent);
       }
     };
-    dark.addEventListener("change", scheme);
     narrow.addEventListener("change", resize);
     document.addEventListener("visibilitychange", visibility);
     window.addEventListener("focus", focus);
     start();
     return () => {
-      dark.removeEventListener("change", scheme);
       narrow.removeEventListener("change", resize);
       document.removeEventListener("visibilitychange", visibility);
       window.removeEventListener("focus", focus);

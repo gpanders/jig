@@ -12,7 +12,7 @@ const Block = markdown.Block;
 
 const host = struct {
     /// Creates the HTML of a code block and returns its length in bytes.
-    extern "host" fn code(info: [*]const u8, info_len: usize, text: [*]const u8, text_len: usize) usize;
+    extern "host" fn code(info: [*]const u8, info_len: usize, text: [*]const u8, text_len: usize, closed: bool) usize;
     /// Writes the HTML of the last code block to `out`.
     extern "host" fn take(out: [*]u8) void;
 };
@@ -86,7 +86,7 @@ fn write(arena: Allocator, text: []const u8, breaks: bool) !void {
 fn writeCode(arena: Allocator, out: *std.ArrayList(u8), code: Block.Code) Allocator.Error!void {
     const info = code.info.text;
     const text = code.text.text;
-    const len = host.code(info.ptr, info.len, text.ptr, text.len);
+    const len = host.code(info.ptr, info.len, text.ptr, text.len, code.closed);
     try out.ensureUnusedCapacity(arena, len);
     host.take(out.unusedCapacitySlice().ptr);
     out.items.len += len;

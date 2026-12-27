@@ -9,7 +9,7 @@
 {#if item.text.trim().length > 0}
   <div class="reply">
     <Stamp time={item.time} />
-    <Markdown text={item.text} rendered={item.fadeIn} />
+    <Markdown text={item.text} complete={item.complete} rendered={item.fadeIn} />
   </div>
 {/if}
 

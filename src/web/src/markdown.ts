@@ -15,8 +15,8 @@ export interface Rendered {
   hasDefinitions: boolean;
 }
 
-/** Returns the HTML of a code block. */
-export type CodeBlock = (language: string, text: string) => string;
+/** Returns the HTML of a code block. `closed` is false while the closing fence is missing. */
+export type CodeBlock = (language: string, text: string, closed: boolean) => string;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -60,8 +60,8 @@ export class Markdown {
   #start(): Exports {
     let block = new Uint8Array();
     const host = {
-      code: (info: number, infoLength: number, text: number, textLength: number) => {
-        block = encoder.encode(this.#code(read(wasm, info, infoLength), read(wasm, text, textLength)));
+      code: (info: number, infoLength: number, text: number, textLength: number, closed: number) => {
+        block = encoder.encode(this.#code(read(wasm, info, infoLength), read(wasm, text, textLength), closed !== 0));
         return block.length;
       },
       take: (out: number) => new Uint8Array(wasm.memory.buffer, out, block.length).set(block),
