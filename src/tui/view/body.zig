@@ -50,6 +50,20 @@ pub const Section = struct {
     input: ?content.PartInput = null,
     /// Tab entries shown in a horizontal tab bar when `kind == .tabs`.
     tabs: []const TabItem = &.{},
+    /// Content that replaces this section once the core returns it.
+    deferred: ?Deferred = null,
+
+    /// Deferred content of a part.
+    pub const Deferred = struct {
+        id: []const u8,
+        /// The type of the source.
+        mime: []const u8,
+        file: ?content.File = null,
+        /// The text that shows below a picture.
+        caption: []const u8 = "",
+        /// The ID of the content to show until this content arrives.
+        previous: []const u8 = "",
+    };
 
     pub const Kind = enum { title, content, markdown, mermaid, actions, image, input, tabs };
     /// Whether the part folds, and its state.
@@ -76,15 +90,18 @@ pub const Section = struct {
 
     /// Frees a slice of sections and any owned payloads inside it.
     pub fn deinitSections(gpa: Allocator, sections: []const Section) void {
-        for (sections) |section| {
-            if (section.actions.len > 0) owned.deinit(gpa, section.actions);
-            if (section.input) |input| input.deinit(gpa);
-            if (section.tabs.len > 0) {
-                for (section.tabs) |tab| tab.deinit(gpa);
-                gpa.free(section.tabs);
-            }
-        }
+        for (sections) |section| section.deinit(gpa);
         if (sections.len > 0) gpa.free(sections);
+    }
+
+    fn deinit(self: Section, gpa: Allocator) void {
+        if (self.actions.len > 0) owned.deinit(gpa, self.actions);
+        if (self.input) |input| input.deinit(gpa);
+        if (self.tabs.len > 0) {
+            for (self.tabs) |tab| tab.deinit(gpa);
+            gpa.free(self.tabs);
+        }
+        owned.deinit(gpa, self.deferred);
     }
 
     /// The section's text and styles. Borrows from `block`.
@@ -133,7 +150,7 @@ pub fn hasContent(body: content.Body) bool {
     var walk: folding.Walk = .{ .body = body, .folds = null };
     while (walk.next()) |node| {
         const part = node.part;
-        if (part.heading() != null or part.actions.len > 0) return true;
+        if (part.heading() != null or part.actions.len > 0 or part.deferred != null) return true;
         const bundle = part.bundle;
         if (bundle.diff()) |diff_text| {
             if (diff_text.len > 0) return true;
@@ -177,6 +194,7 @@ pub fn renderFolded(
         body[0].file == null and
         body[0].heading() == null and
         body[0].actions.len == 0 and
+        body[0].deferred == null and
         body[0].bundle.entries.len == 1)
     {
         if (body[0].bundle.markdown()) |md| {
@@ -285,19 +303,13 @@ pub fn renderFolded(
     if (typed_len == 0) typed_len = block.text.len;
     std.debug.assert(block.runs.len == out.tokens.items.len);
     const single = sections.items.len == 1 and
-        (sections.items[0].kind == .content or sections.items[0].kind == .image);
+        (sections.items[0].kind == .content or sections.items[0].kind == .image) and
+        sections.items[0].deferred == null;
     const owned_sections: []const Section = if (single) &.{} else blk: {
         const copy = try gpa.alloc(Section, sections.items.len);
         var built: usize = 0;
         errdefer {
-            for (copy[0..built]) |section| {
-                if (section.actions.len > 0) owned.deinit(gpa, section.actions);
-                if (section.input) |input| input.deinit(gpa);
-                if (section.tabs.len > 0) {
-                    for (section.tabs) |tab| tab.deinit(gpa);
-                    gpa.free(section.tabs);
-                }
-            }
+            for (copy[0..built]) |section| section.deinit(gpa);
             gpa.free(copy);
         }
         for (sections.items, 0..) |section, i| {
@@ -305,6 +317,8 @@ pub fn renderFolded(
             copy[i].actions = &.{};
             copy[i].input = null;
             copy[i].tabs = &.{};
+            copy[i].deferred = try owned.dupe(gpa, section.deferred);
+            errdefer owned.deinit(gpa, copy[i].deferred);
             if (section.actions.len > 0) {
                 copy[i].actions = try owned.dupe(gpa, section.actions);
             }
@@ -364,6 +378,12 @@ fn renderOpenPart(
         });
         return;
     }
+    const deferred: ?Section.Deferred = if (part.deferred) |source| .{
+        .id = source.id,
+        .mime = source.mime,
+        .file = part.file,
+        .caption = if (part.bundle.plain()) |text| if (source.isPlaceholder(text)) "" else text else "",
+    } else null;
     const before = out.spans.items.len;
     if (before > after_sep) try out.append(arena, .{ .text = "\n" }, null);
     const content_start = out.spans.items.len;
@@ -378,7 +398,7 @@ fn renderOpenPart(
     }
     if (out.spans.items.len == content_start) {
         out.shrink(before);
-        if (part.bundle.get("image/png") != null) {
+        if (part.bundle.get("image/png") != null or deferred != null) {
             try sections.append(arena, .{
                 .kind = .image,
                 .key = node.key,
@@ -387,6 +407,7 @@ fn renderOpenPart(
                 .fold = .none,
                 .first_run = 0,
                 .end_run = 0,
+                .deferred = deferred,
             });
         }
     } else {
@@ -404,6 +425,7 @@ fn renderOpenPart(
             .fold = .none,
             .first_run = @intCast(content_start),
             .end_run = @intCast(out.spans.items.len),
+            .deferred = deferred,
         });
     }
 }

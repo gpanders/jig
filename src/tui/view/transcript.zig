@@ -787,6 +787,11 @@ const Item = struct {
     pub fn measure(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Size {
         const width = ctx.max.width orelse ctx.min.width;
         if (width == 0 or self.hidden()) return .{};
+        const paused = if (self.conversions) |conversions| conversions.paused else false;
+        if (self.conversions) |conversions| conversions.paused = true;
+        defer if (self.conversions) |conversions| {
+            conversions.paused = paused;
+        };
         const stamp = self.stampTime(width);
         const text_width = if (stamp != null) width - stamp_width else width;
         if (self.place.group) |group| {
@@ -3584,7 +3589,7 @@ test "surface with nested foldable image/png part renders Picture inline under i
             .parts = &.{nested_img},
         },
     };
-    owned.setSurface("Design", &parts);
+    owned.setSurface("Design", &parts, null);
     try testing.expectEqual(@as(usize, 1), owned.items.items.len);
     const disp = &owned.items.items[0].display;
     try testing.expectEqual(@as(usize, 1), disp.pictures.len);
@@ -3673,7 +3678,7 @@ test "surface with nested foldable image/png part renders Picture inline under i
         .title = .{ .text = "Top" },
         .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = "Hi" } }} },
     };
-    owned.setSurface("Design", &.{ top_part, captionless });
+    owned.setSurface("Design", &.{ top_part, captionless }, null);
     const captionless_surf = try item.widget().draw(context(arena, 50));
     var png_pics: usize = 0;
     stack.clearRetainingCapacity();

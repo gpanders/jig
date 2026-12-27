@@ -175,6 +175,7 @@ const Converted = struct {
         const converted = switch (form orelse return blockWidget(arena, .{ .code = self.code }, self.ctx)) {
             .picture => |picture| try picture.widget(arena),
             .text => |text| try self.textWidgetOf(arena, text.mime, try arena.dupe(u8, text.data)),
+            .content => null,
         } orelse return blockWidget(arena, .{ .code = self.code }, self.ctx);
         const rendered: ?selections.Rendered = if (self.ctx.origin) |origin|
             .{ .origin = origin, .pieces = self.text.pieces }
@@ -1996,7 +1997,7 @@ test "a converted code block shows as a picture that copies as its source" {
     try testing.expectEqual(null, imageAt(before, 0, 2));
     conversions.next().?.state = .{ .open = .{ .id = 1 } };
     const png = "{\"mime\":\"image/png\",\"data\":\"" ++ test_png ++ "\"}";
-    try testing.expectEqual(true, try conversions.settle(1, png));
+    try testing.expectEqual(true, try conversions.settle(1, .{ .block = png }));
 
     const surface = try built.draw(ctx);
     try testing.expectEqual((try built.measure(ctx)).height, surface.size.height);

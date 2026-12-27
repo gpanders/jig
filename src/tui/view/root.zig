@@ -4490,7 +4490,7 @@ test "focus stops at each foldable part of a surface and toggles it" {
     defer content.deinitBody(testing.allocator, body);
     const transcript = &draw_state.transcript;
     const view = &draw_state.view;
-    transcript.setSurface("Diff", body);
+    transcript.setSurface("Diff", body, null);
 
     try expectShown(
         &draw_state,
@@ -4534,7 +4534,7 @@ test "a surface update keeps open parts open and the first visible part in place
         .id = try arena.print("{d}", .{index}),
         .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "body" } }} },
     });
-    transcript.setSurface("Diff", parts.items[2..]);
+    transcript.setSurface("Diff", parts.items[2..], null);
     view.follow = false;
     try draw_state.redraw();
     view.scrollDown(6);
@@ -4543,7 +4543,7 @@ test "a surface update keeps open parts open and the first visible part in place
     try testing.expect(std.mem.find(u8, before, "file 7.") != null);
 
     view.holdPlace();
-    transcript.setSurface("Diff", parts.items);
+    transcript.setSurface("Diff", parts.items, null);
     try draw_state.redraw();
     try testing.expectEqualStrings(before, try draw_state.fixture.row(0, arena));
 }
@@ -4556,14 +4556,14 @@ test "a surface shows the title of its only part unless it repeats the heading" 
     try draw_state.init(testing.io, 12, 40);
     defer draw_state.deinit();
 
-    draw_state.transcript.setSurface("Diff", &.{.{ .title = .{ .text = "No changes" } }});
+    draw_state.transcript.setSurface("Diff", &.{.{ .title = .{ .text = "No changes" } }}, null);
     try draw_state.redraw();
     try expectShown(&draw_state, arena, 12, &.{ "Diff", "No changes" }, &.{});
 
     draw_state.transcript.setSurface("Diff", &.{.{
         .title = .{ .text = "Diff" },
         .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "body" } }} },
-    }});
+    }}, null);
     try draw_state.redraw();
     try testing.expect(std.mem.find(u8, try draw_state.fixture.row(0, arena), "Diff") != null);
     try testing.expectEqualStrings("body", std.mem.trim(u8, try draw_state.fixture.row(1, arena), " "));
@@ -4582,7 +4582,7 @@ test "a surface that grows stays at its top" {
         .fold = .collapsed,
         .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = std.mem.asBytes(&lines) } }} },
     }};
-    draw_state.transcript.setSurface("Log surface", body);
+    draw_state.transcript.setSurface("Log surface", body, null);
     try draw_state.redraw();
     _ = try draw_state.view.focusMove(&draw_state.transcript, .last);
     try testing.expect(draw_state.view.toggleFocused(&draw_state.transcript));

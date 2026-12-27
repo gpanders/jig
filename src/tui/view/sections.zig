@@ -7,7 +7,9 @@ const Allocator = std.mem.Allocator;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
+const owned = @import("../../base/owned.zig");
 const content = @import("../../protocol/content.zig");
+const Conversions = @import("../Conversions.zig");
 const editors = @import("../editor.zig");
 const folding = @import("../folds.zig");
 const tui_icons = @import("../icons.zig");
@@ -130,7 +132,11 @@ fn sectionWidget(
             options.diff_bg,
         );
 
-    var child = try attachSectionPictures(arena, section, text_widget, options.pictures) orelse return null;
+    const inline_child = try attachSectionPictures(arena, section, text_widget, options.pictures);
+    var child = if (section.deferred) |deferred|
+        try deferredWidget(arena, deferred, inline_child, options)
+    else
+        inline_child orelse return null;
 
     if (section.fold != .none) {
         const arrow = if (section.fold == .expanded) "\u{25be} " else "\u{25b8} ";
@@ -147,6 +153,109 @@ fn sectionWidget(
     const prefixed = try arena.create(view_text.Prefixed);
     prefixed.* = .{ .prefix = spaces, .child = child };
     return prefixed.widget();
+}
+
+fn deferredWidget(
+    arena: Allocator,
+    deferred: Section.Deferred,
+    fallback: ?vxfw.Widget,
+    options: Options,
+) Allocator.Error!vxfw.Widget {
+    const shown = fallback orelse try columnOf(arena, &.{});
+    const conversions = options.visuals.conversions orelse return shown;
+    const out = try arena.create(Deferred);
+    out.* = .{ .conversions = conversions, .source = deferred, .fallback = shown, .options = options };
+    return out.widget();
+}
+
+fn columnOf(arena: Allocator, children: []const vxfw.Widget) Allocator.Error!vxfw.Widget {
+    const column = try arena.create(view_text.Column);
+    column.* = .{ .children = children };
+    return column.widget();
+}
+
+/// Content that the core returns on request, or a fallback until then.
+const Deferred = struct {
+    conversions: *Conversions,
+    source: Section.Deferred,
+    fallback: vxfw.Widget,
+    options: Options,
+
+    fn widget(self: *const Deferred) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn, .measureFn = typeErasedMeasureFn };
+    }
+
+    fn typeErasedMeasureFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Size {
+        const self: *const Deferred = @ptrCast(@alignCast(ptr));
+        const drawn = self.conversions.shownContent(self.source.id, self.source.previous);
+        return (try self.shown(ctx.arena, drawn.form)).measure(ctx);
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+        const self: *const Deferred = @ptrCast(@alignCast(ptr));
+        const drawn = try self.conversions.drawContent(self.source.id, self.source.mime, self.source.previous);
+        return (try self.shown(ctx.arena, drawn.form)).draw(ctx);
+    }
+
+    fn shown(self: *const Deferred, arena: Allocator, form: ?Conversions.Form) Allocator.Error!vxfw.Widget {
+        return switch (form orelse return self.fallback) {
+            .picture => |picture| {
+                const picture_widget = try picture.widget(arena);
+                if (self.source.caption.len == 0) return picture_widget;
+                const caption = try view_text.text(
+                    arena,
+                    try arena.dupe(vaxis.Segment, &.{.{ .text = self.source.caption }}),
+                    self.options.theme.caption,
+                    true,
+                );
+                return columnOf(arena, try arena.dupe(vxfw.Widget, &.{ picture_widget, caption }));
+            },
+            .content => |found| contentWidget(
+                arena,
+                try owned.dupe(arena, found),
+                self.source.file,
+                self.fallback,
+                self.options,
+            ),
+            .text => self.fallback,
+        };
+    }
+};
+
+fn contentWidget(
+    arena: Allocator,
+    found: content.ContentResult,
+    file: ?content.File,
+    fallback: vxfw.Widget,
+    outer: Options,
+) Allocator.Error!vxfw.Widget {
+    const rendered = try body_view.render(arena, outer.languages, &.{.{
+        .file = file,
+        .bundle = .{ .entries = &.{.{ .mime = found.mime, .value = found.value }} },
+    }});
+    if (rendered.sections.len > 0) {
+        var options = outer;
+        options.place = null;
+        options.pictures = &.{};
+        return widget(arena, rendered.block, rendered.tokens, rendered.sections, options);
+    }
+    if (rendered.markdown) return view_markdown.widgetWithVisuals(
+        arena,
+        rendered.block.text,
+        outer.theme,
+        outer.languages,
+        .{},
+        .join,
+        outer.sources,
+        outer.visuals,
+    );
+    return try view_text.layoutStyledWithDiffBg(
+        arena,
+        rendered.block,
+        rendered.tokens,
+        outer.theme,
+        outer.diff_bg,
+    ) orelse fallback;
 }
 
 fn attachSectionPictures(

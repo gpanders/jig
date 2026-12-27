@@ -137,7 +137,7 @@ pub fn keyOf(parent: Key, id: ?[]const u8, position: u32) Key {
 /// Reports whether `part` can be folded by the user.
 pub fn canFoldPart(part: *const content.Part) bool {
     if (part.fold == null or part.heading() == null) return false;
-    return part.bundle.entries.len > 0 or part.parts.len > 0;
+    return part.bundle.entries.len > 0 or part.parts.len > 0 or part.deferred != null;
 }
 
 /// Whether the user can open and close a part of `body`.

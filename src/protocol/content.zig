@@ -295,6 +295,12 @@ pub const Deferred = struct {
     mime: []const u8,
     /// Size of the source in bytes.
     bytes: u64,
+
+    /// Whether `caption` is only the type of the source, as in `[text/csv]`.
+    pub fn isPlaceholder(self: Deferred, caption: []const u8) bool {
+        const inner = std.mem.cutPrefix(u8, caption, "[") orelse return false;
+        return std.mem.eql(u8, std.mem.cutSuffix(u8, inner, "]") orelse return false, self.mime);
+    }
 };
 
 /// Content in one MIME type.

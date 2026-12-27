@@ -6,6 +6,7 @@ const owned = @import("../base/owned.zig");
 const tripwire = @import("../base/tripwire.zig");
 const ui_content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
+const Conversions = @import("Conversions.zig");
 const editors = @import("editor.zig");
 const folding = @import("folds.zig");
 const images = @import("images.zig");
@@ -503,7 +504,13 @@ pub const Transcript = struct {
     }
 
     /// Replaces the transcript contents with the rendered body of a persistent surface.
-    pub fn setSurface(self: *Transcript, title: []const u8, parts: ui_content.Body) void {
+    pub fn setSurface(
+        self: *Transcript,
+        title: []const u8,
+        parts: ui_content.Body,
+        conversions: ?*const Conversions,
+    ) void {
+        const renders = self.surfaceRenders(conversions) catch &.{};
         var folds: folding.Folds = .empty;
         var tabs: folding.Tabs = .empty;
         if (self.document) for (self.items.items) |*item| if (item.* == .display) {
@@ -544,7 +551,7 @@ pub const Transcript = struct {
             }
             break :blk &single_part;
         } else parts;
-        self.addDisplay(shown_parts, .{ .title = heading, .folds = folds, .tabs = tabs });
+        self.addDisplay(shown_parts, .{ .title = heading, .folds = folds, .tabs = tabs, .renders = renders });
         if (saved_input) |*pi| {
             if (self.findPartInputSpec(0, pi.key)) |spec| {
                 pi.index = 0;
@@ -559,6 +566,29 @@ pub const Transcript = struct {
                 self.part_input_feedback = .{ .index = 0, .key = fb.key, .feedback = fb.feedback };
             }
         }
+    }
+
+    /// The deferred content that each part of the surface shows.
+    fn surfaceRenders(
+        self: *const Transcript,
+        conversions: ?*const Conversions,
+    ) std.mem.Allocator.Error![]const Render {
+        const store = conversions orelse return &.{};
+        if (!self.document) return &.{};
+        var renders: std.ArrayList(Render) = .empty;
+        errdefer {
+            for (renders.items) |render| self.gpa.free(render.id);
+            renders.deinit(self.gpa);
+        }
+        for (self.items.items) |item| if (item == .display) for (item.display.sections) |section| {
+            const deferred = section.deferred orelse continue;
+            const drawn = store.findContent(deferred.id);
+            const id = if (drawn.form != null or drawn.answered) deferred.id else deferred.previous;
+            if (id.len == 0) continue;
+            try renders.ensureUnusedCapacity(self.gpa, 1);
+            renders.appendAssumeCapacity(.{ .key = section.key, .id = try self.gpa.dupe(u8, id) });
+        };
+        return renders.toOwnedSlice(self.gpa);
     }
 
     fn retainTabScroll(
@@ -710,6 +740,11 @@ pub const Transcript = struct {
     fn renderDisplay(self: *Transcript, disp: *Display, parts: ui_content.Body) void {
         const folded: body_view.Folded = .{ .folds = &disp.folds, .tabs = &disp.tabs, .root = 0 };
         const rendered = body_view.renderFolded(self.gpa, self.languages, parts, folded) catch return;
+        for (@constCast(rendered.sections)) |*section| if (section.deferred) |*deferred| {
+            for (disp.renders) |render| if (render.key == section.key) {
+                deferred.previous = self.gpa.dupe(u8, render.id) catch "";
+            };
+        };
         disp.expanded.deinit(self.gpa);
         if (disp.tokens.len > 0) self.gpa.free(disp.tokens);
         body_view.Section.deinitSections(self.gpa, disp.sections);
@@ -2354,8 +2389,12 @@ pub const Transcript = struct {
         }
     };
 
+    /// Deferred content that a part of a surface showed before an update.
+    const Render = struct { key: folding.Key, id: []const u8 };
+
     pub const Display = struct {
         title: ui_content.Block = .{},
+        renders: []const Render = &.{},
         expanded: ui_content.Block = .{},
         tokens: []const ?syntax.Kind = &.{},
         markdown: bool = false,
@@ -2431,6 +2470,7 @@ pub const Transcript = struct {
                 },
                 .display => |disp| {
                     disp.title.deinit(gpa);
+                    owned.deinit(gpa, disp.renders);
                     disp.expanded.deinit(gpa);
                     body_view.Section.deinitSections(gpa, disp.sections);
                     var folds = disp.folds;
@@ -3847,7 +3887,7 @@ test "tabbed surface preserves active tab, hides inactive images, and blurs outg
         .parts = &tab_children,
     }};
 
-    transcript.setSurface("Board", &body);
+    transcript.setSurface("Board", &body, null);
     try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
     const disp = &transcript.items.items[0].display;
     try testing.expectEqual(@as(usize, 1), disp.pictures.len);
@@ -3879,7 +3919,7 @@ test "tabbed surface preserves active tab, hides inactive images, and blurs outg
     try testing.expect(!transcript.hasFocusedPartInput());
     try testing.expect(!transcript.items.items[0].display.pictures[0].hidden);
 
-    transcript.setSurface("Board", &body);
+    transcript.setSurface("Board", &body, null);
     const after_update = transcript.primaryTabsSection().?;
     try testing.expect(!after_update.section.tabs[0].active);
     try testing.expect(after_update.section.tabs[1].active);
@@ -3890,7 +3930,7 @@ test "tabbed surface preserves active tab, hides inactive images, and blurs outg
         .layout = .tabs,
         .parts = tab_children[0..1],
     }};
-    transcript.setSurface("Board", &trimmed);
+    transcript.setSurface("Board", &trimmed, null);
     const after_remove = transcript.primaryTabsSection().?;
     try testing.expectEqual(@as(usize, 1), after_remove.section.tabs.len);
     try testing.expect(after_remove.section.tabs[0].active);

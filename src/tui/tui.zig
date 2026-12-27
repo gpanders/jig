@@ -1969,9 +1969,13 @@ pub const Tui = struct {
         const sent = self.pending.orderedRemove(index);
         if (self.restart_id == sent.id) self.restart_id = null;
         self.sendBacklog();
-        const converted: ?[]const u8 = switch (response.outcome) {
-            .err => null,
-            .result => |result| if (result == .action_run) result.action_run.text else null,
+        const converted: Conversions.Result = switch (response.outcome) {
+            .err => .failed,
+            .result => |result| switch (result) {
+                .action_run => |json| .{ .block = json.text },
+                .content_read => |found| .{ .content = found },
+                else => .failed,
+            },
         };
         if (try self.conversions.settle(sent.id, converted)) |changed| {
             response.deinit(self.gpa);
@@ -2226,7 +2230,7 @@ pub const Tui = struct {
             if (self.workspace.surfaceFeed(surf.id)) |feed| {
                 const heading = if (surf.title.len > 0) surf.title else surf.id;
                 self.workspace.holdPlaces(feed);
-                feed.transcript.setSurface(heading, surf.parts);
+                feed.transcript.setSurface(heading, surf.parts, &self.conversions);
                 self.workspace.dropFrames(feed);
             }
         }
@@ -3484,22 +3488,28 @@ pub const Tui = struct {
         self.dirty = true;
     }
 
-    /// Requests the forms of the code blocks that were drawn.
+    /// Requests the converted code blocks and deferred content that were drawn.
     fn requestConversions(self: *Tui) !void {
         while (self.canRequest()) {
             const colors = self.conversions.colors orelse return;
             const entry = self.conversions.next() orelse return;
-            const args = try std.json.Stringify.valueAlloc(self.gpa, .{
-                .lang = entry.language,
-                .data = entry.text,
-                .options = colors,
-            }, .{});
+            const args = switch (entry.source) {
+                .block => |block| try std.json.Stringify.valueAlloc(self.gpa, .{
+                    .lang = block.language,
+                    .data = block.text,
+                    .options = colors,
+                }, .{}),
+                .content => try std.json.Stringify.valueAlloc(self.gpa, colors, .{}),
+            };
             defer self.gpa.free(args);
-            const method = try owned.dupe(self.gpa, protocol.Request.Method{ .action_run = .{
-                .agent = self.rootId(),
-                .name = actions.convert.name,
-                .args = .{ .text = args },
-            } });
+            const method = try owned.dupe(self.gpa, @as(protocol.Request.Method, switch (entry.source) {
+                .block => .{ .action_run = .{
+                    .agent = self.rootId(),
+                    .name = actions.convert.name,
+                    .args = .{ .text = args },
+                } },
+                .content => |wanted| .{ .content_read = .{ .id = wanted.id, .options = .{ .text = args } } },
+            }));
             const id = self.next_id;
             if (!self.request(method, null)) {
                 (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
@@ -3514,7 +3524,7 @@ pub const Tui = struct {
             if (self.workspace.surfaceFeed(surf.id)) |feed| {
                 const heading = if (surf.title.len > 0) surf.title else surf.id;
                 self.workspace.holdPlaces(feed);
-                feed.transcript.setSurface(heading, surf.parts);
+                feed.transcript.setSurface(heading, surf.parts, &self.conversions);
                 self.workspace.dropFrames(feed);
             }
         }
@@ -5265,7 +5275,7 @@ pub const Tui = struct {
         const heading = if (stored_ptr.title.len > 0) stored_ptr.title else stored_ptr.id;
         if (self.workspace.surfaceFeed(stored_ptr.id)) |feed| {
             self.workspace.holdPlaces(feed);
-            feed.transcript.setSurface(heading, stored_ptr.parts);
+            feed.transcript.setSurface(heading, stored_ptr.parts, &self.conversions);
             self.workspace.dropFrames(feed);
             try self.showChrome();
             self.dirty = true;
@@ -5295,7 +5305,7 @@ pub const Tui = struct {
         );
         if (opened) |pane| {
             self.clearSplitState();
-            pane.feed.transcript.setSurface(heading, stored_ptr.parts);
+            pane.feed.transcript.setSurface(heading, stored_ptr.parts, &self.conversions);
             self.workspace.dropFrames(pane.feed);
             try self.showChrome();
             self.dirty = true;
@@ -5341,7 +5351,7 @@ pub const Tui = struct {
         );
         if (orphan) |old_feed| self.dropFeed(old_feed);
         const heading = if (surf.title.len > 0) surf.title else surf.id;
-        pane.feed.transcript.setSurface(heading, surf.parts);
+        pane.feed.transcript.setSurface(heading, surf.parts, &self.conversions);
         self.workspace.dropFrames(pane.feed);
         try self.showChrome();
         self.dirty = true;
@@ -5406,7 +5416,7 @@ pub const Tui = struct {
         };
         if (self.findSurface(surface_id)) |surf| {
             const heading = if (surf.title.len > 0) surf.title else surf.id;
-            opened.feed.transcript.setSurface(heading, surf.parts);
+            opened.feed.transcript.setSurface(heading, surf.parts, &self.conversions);
             self.workspace.dropFrames(opened.feed);
         }
         try self.focusPane(opened);
@@ -19015,4 +19025,215 @@ test "conversions are requested without the colors that the terminal does not re
     try harness.tui.onColorsLate(&ctx);
     try expectShown(&harness, "a -> b", true);
     try testing.expectEqual(1, harness.sent.count(.action_run));
+}
+
+/// A part that shows `fallback` until the content with `id` arrives.
+fn deferredPart(
+    comptime id: []const u8,
+    comptime mime: []const u8,
+    comptime fallback: []const u8,
+) content.Part {
+    return .{
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = fallback } }} },
+        .deferred = .{ .id = id, .mime = mime, .bytes = 12 },
+    };
+}
+
+fn applyDisplay(harness: *Harness, parts: content.Body) !void {
+    try harness.apply(.{ .display = .{ .parts = try content.dupeBody(testing.allocator, parts), .time = 1 } });
+}
+
+fn applyBoard(harness: *Harness, parts: content.Body) !void {
+    const gpa = testing.allocator;
+    harness.tui.width = 80;
+    harness.tui.height = 24;
+    try harness.apply(.{ .surface_updated = .{
+        .id = try dupe("board"),
+        .agent = try dupe("s1"),
+        .title = try dupe("Board"),
+        .parts = try content.dupeBody(gpa, parts),
+        .version = 1,
+        .updated_ms = 1000,
+        .open = true,
+    } });
+}
+
+/// Answers the latest `content_read` request.
+fn answerContent(harness: *Harness, mime: []const u8, text: []const u8) !void {
+    const sent = harness.sent.requests.items[harness.sent.requests.items.len - 1];
+    try testing.expect(sent.method == .content_read);
+    try harness.apply(.{ .response = .{ .id = sent.id, .outcome = .{ .result = .{ .content_read = .{
+        .mime = try dupe(mime),
+        .value = .{ .text = try dupe(text) },
+        .bytes = text.len,
+    } } } } });
+}
+
+/// Answers the latest `content_read` request with null, or with an error.
+fn refuseContent(harness: *Harness, code: ?protocol.Response.Error.Code) !void {
+    const sent = harness.sent.requests.items[harness.sent.requests.items.len - 1];
+    try testing.expect(sent.method == .content_read);
+    try harness.apply(.{ .response = .{
+        .id = sent.id,
+        .outcome = if (code) |failure| .{ .err = .{ .code = failure } } else .{ .result = .{ .content_read = null } },
+    } });
+}
+
+test "a part shows its fallback until its deferred content arrives" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    harness.tui.palette.bg = .{ 0, 0, 0 };
+    try applyDisplay(&harness, &.{deferredPart("c1", "text/csv", "[text/csv]")});
+    try expectShown(&harness, "[text/csv]", true);
+    try testing.expectEqual(1, harness.sent.count(.content_read));
+    const request = lastMethod(&harness).content_read;
+    try testing.expectEqualStrings("c1", request.id);
+    try testing.expectEqualStrings("{\"theme_mode\":\"dark\",\"roles\":{}}", request.options.text);
+
+    try answerContent(&harness, "text/csv", "name,count");
+    try expectShown(&harness, "name,count", true);
+    try expectShown(&harness, "[text/csv]", false);
+    try testing.expectEqual(1, harness.sent.count(.content_read));
+}
+
+test "deferred content above the screen is not requested" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    try applyDisplay(&harness, &.{deferredPart("c1", "text/csv", "above the screen")});
+    for (0..40) |_| try harness.apply(.{ .text_delta = try dupe("line\n\n") });
+    try expectShown(&harness, "above the screen", false);
+    try testing.expectEqual(0, harness.sent.count(.content_read));
+}
+
+test "parts with the same deferred content share one request" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const part = deferredPart("c1", "text/csv", "waiting");
+    try applyDisplay(&harness, &.{ part, part });
+    try expectShown(&harness, "waiting", true);
+    try testing.expectEqual(1, harness.sent.count(.content_read));
+    try answerContent(&harness, "text/csv", "name,count");
+    try expectShown(&harness, "waiting", false);
+}
+
+test "deferred content that the core does not return leaves the fallback and reports no problem" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    try applyDisplay(&harness, &.{deferredPart("c1", "text/csv", "first caption")});
+    try expectShown(&harness, "first caption", true);
+    try refuseContent(&harness, null);
+    try applyDisplay(&harness, &.{deferredPart("c2", "text/csv", "second caption")});
+    try expectShown(&harness, "second caption", true);
+    try refuseContent(&harness, .invalid);
+    try expectShown(&harness, "first caption", true);
+    try expectShown(&harness, "second caption", true);
+    try testing.expectEqual(null, harness.tui.toast);
+    try testing.expectEqual(2, harness.sent.count(.content_read));
+}
+
+test "a closed part requests its deferred content once it opens" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    var part = deferredPart("c1", "text/csv", "waiting");
+    part.title = .{ .text = "Table" };
+    part.fold = .collapsed;
+    const note: content.Part = .{
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "a note" } }} },
+    };
+    try applyDisplay(&harness, &.{ part, note });
+    try expectShown(&harness, "Table", true);
+    try testing.expectEqual(0, harness.sent.count(.content_read));
+
+    const transcript = &harness.tui.pane.feed.transcript;
+    const index = transcript.items.items.len - 1;
+    transcript.toggleFold(index, transcript.items.items[index].display.sections[0].key);
+    try expectShown(&harness, "waiting", true);
+    try testing.expectEqual(1, harness.sent.count(.content_read));
+}
+
+test "new colors request converted content again but not a source" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    harness.tui.palette.bg = .{ 0, 0, 0 };
+    try applyDisplay(&harness, &.{deferredPart("c1", "text/csv", "first")});
+    try expectShown(&harness, "first", true);
+    try answerContent(&harness, "text/csv", "name,count");
+    try applyDisplay(&harness, &.{deferredPart("c2", "text/vnd.graphviz", "second")});
+    try expectShown(&harness, "second", true);
+    try answerContent(&harness, "text/x-shellscript", "dark form");
+
+    try testing.expect(try harness.tui.handle(.{ .color_report = .{ .kind = .bg, .value = .{ 255, 255, 255 } } }));
+    try expectShown(&harness, "dark form", true);
+    try testing.expectEqual(3, harness.sent.count(.content_read));
+    try testing.expectEqualStrings("c2", lastMethod(&harness).content_read.id);
+    try testing.expect(std.mem.find(u8, lastMethod(&harness).content_read.options.text, "\"light\"") != null);
+    try answerContent(&harness, "text/x-shellscript", "light form");
+    try expectShown(&harness, "light form", true);
+    try expectShown(&harness, "name,count", true);
+}
+
+test "an updated surface keeps its old content until the new content arrives" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    try harness.setSession("s1", "/tmp");
+    try applyBoard(&harness, &.{deferredPart("c1", "text/csv", "waiting")});
+    try expectShown(&harness, "waiting", true);
+    try answerContent(&harness, "text/csv", "old rows");
+    try expectShown(&harness, "old rows", true);
+
+    try applyBoard(&harness, &.{deferredPart("c1", "text/csv", "waiting")});
+    try expectShown(&harness, "old rows", true);
+    try testing.expectEqual(1, harness.sent.count(.content_read));
+
+    try applyBoard(&harness, &.{deferredPart("c2", "text/csv", "waiting")});
+    try applyBoard(&harness, &.{deferredPart("c3", "text/csv", "waiting")});
+    try expectShown(&harness, "old rows", true);
+    try expectShown(&harness, "waiting", false);
+    try testing.expectEqualStrings("c3", lastMethod(&harness).content_read.id);
+    try answerContent(&harness, "text/csv", "new rows");
+    try expectShown(&harness, "new rows", true);
+    try expectShown(&harness, "old rows", false);
+
+    try applyBoard(&harness, &.{deferredPart("c4", "text/csv", "waiting")});
+    try expectShown(&harness, "new rows", true);
+    try refuseContent(&harness, null);
+    try expectShown(&harness, "waiting", true);
+    try expectShown(&harness, "new rows", false);
+}
+
+test "content that a surface no longer has is not shown when it arrives late" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    try harness.setSession("s1", "/tmp");
+    try applyBoard(&harness, &.{deferredPart("c1", "text/csv", "waiting")});
+    try expectShown(&harness, "waiting", true);
+    var part = deferredPart("c1", "text/csv", "plain now");
+    part.deferred = null;
+    try applyBoard(&harness, &.{part});
+    try answerContent(&harness, "text/csv", "late rows");
+    try expectShown(&harness, "plain now", true);
+    try expectShown(&harness, "late rows", false);
+}
+
+test "a deferred picture shows with its caption but without a placeholder" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    try applyDisplay(&harness, &.{deferredPart("c1", "text/csv", "[text/csv]")});
+    try expectShown(&harness, "[text/csv]", true);
+    try answerContent(&harness, images.mime_png, images.test_png);
+    try expectShown(&harness, "[text/csv]", false);
+
+    try applyDisplay(&harness, &.{deferredPart("c2", "text/csv", "Sales by year")});
+    try expectShown(&harness, "Sales by year", true);
+    try answerContent(&harness, images.mime_png, images.test_png);
+    try expectShown(&harness, "Sales by year", true);
 }
