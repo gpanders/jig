@@ -1345,7 +1345,7 @@ pub const Request = struct {
         /// Registers a UI with the core. An attached UI can answer dialogs
         /// and receive UI options, restart notices, and UI actions. Like any
         /// client, it receives live agent messages only while subscribed.
-        /// The core selects the first matching MIME type in `accept` for each part.
+        /// The core selects the MIME type for each part from `accept`.
         /// If none match, the core supplies `text/plain`. Images keep their captions.
         attach: struct {
             /// Required on the wire. Must match the core's protocol version.
@@ -1356,7 +1356,8 @@ pub const Request = struct {
             options: Json = .{},
             /// Actions this UI can execute.
             actions: []const []const u8 = &.{},
-            /// Supported MIME types in order of preference.
+            /// Supported MIME types and patterns in order of preference. A type
+            /// that is listed exactly precedes one that a pattern matches.
             accept: []const []const u8 = &.{},
             /// Dotted option paths where arbitrary keys are valid. The first default entry defines the value shape.
             option_maps: []const []const u8 = &.{},

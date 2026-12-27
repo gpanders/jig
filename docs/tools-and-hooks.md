@@ -540,7 +540,7 @@ end)
 
 ### `ui_attach`
 
-Runs when a UI attaches with options. `event.name` holds the UI's name. `event.accept` lists its accepted MIME types in order of preference. An entry can be a pattern such as `"image/*"`. Each entry of `jig.ui.list()` has the same `accept` field. Change `event.options` in place. See [UI options](ui.md#options).
+Runs when a UI attaches with options. `event.name` holds the UI's name. `event.accept` lists its accepted MIME types in order of preference. An entry can be a pattern such as `"image/*"`. Types that are listed exactly precede those that a pattern matches. Each entry of `jig.ui.list()` has the same `accept` field. Change `event.options` in place. See [UI options](ui.md#options).
 
 ### `change_directory`
 
@@ -581,7 +581,7 @@ jig.converter {
 }
 ```
 
-Attached UIs request conversions of fenced code blocks when they show a block whose language has a converter. The TUI accepts `image/png` in terminals with Kitty graphics. The web UI accepts SVG, HTML, and images. When no converter for the language returns a type that the UI accepts, Jig runs a second converter on the output of the first. With this converter and the one above, `dot` blocks show as diagrams in both UIs:
+Attached UIs request conversions of fenced code blocks when they show a block whose language has a converter. The TUI accepts `image/png` in terminals with Kitty graphics. The web UI accepts SVG, HTML, and images. Jig prefers a type that the UI lists exactly in `attach.accept` to one that only a wildcard such as `image/*` matches. A wildcard never matches `text/html`. For each preference, Jig runs a second converter on the output of the first when no single converter returns such a type. With this converter and the one above, `dot` blocks show as diagrams in both UIs:
 
 ```lua
 jig.converter {

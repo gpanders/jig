@@ -129,7 +129,7 @@ An extension can register [converters](tools-and-hooks.md#converters-jigconverte
 
 - `lang` and `data` are the block's language and text. `data` can have up to 256 KiB.
 - `options` is any JSON value up to 16 KiB. The core passes it to the converter without reading it. The bundled UIs send `theme_mode`, which is `"dark"` or `"light"`, and `roles`, which maps [role](ui.md#styled-text) names to `#rrggbb` colors. Send the same fields so that converters work with your UI. Leave out a role whose color is unknown.
-- The result has a type that the UI listed in `attach.accept`. Binary data is base64. When no converter returns one directly, the core runs a second converter on the output of the first.
+- The result has a type that `attach.accept` matches. The core prefers a type that the list names exactly to one that only a wildcard matches. A wildcard never matches `text/html`. For each preference, the core runs a second converter on the output of the first when no single converter returns such a type. Binary data is base64.
 - The result is `null` when no converter returns an accepted type. Show the code block in that case, and while the request is pending.
 
 `convert` is available whether or not the agent runs, and `interrupt` does not stop it. For Markdown that belongs to no agent, use the session ID as `agent`. Equal requests share one conversion, and the core caches recent results until the configuration is reloaded. Requests wait while other conversions run. The error code is `busy` when too many wait.

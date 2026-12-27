@@ -287,6 +287,24 @@ pub fn mimeMatches(pattern: []const u8, mime: []const u8) bool {
     return std.mem.eql(u8, pattern, mime);
 }
 
+/// How an `accept` list matches a MIME type.
+pub const Acceptance = enum { none, wildcard, exact };
+
+/// Returns the best match of `mime` in `accept`. A wildcard never matches HTML.
+pub fn acceptance(accept: []const []const u8, mime: []const u8) Acceptance {
+    var best: Acceptance = .none;
+    for (accept) |pattern| {
+        if (std.mem.eql(u8, pattern, mime)) return .exact;
+        if (patternAccepts(pattern, mime)) best = .wildcard;
+    }
+    return best;
+}
+
+fn patternAccepts(pattern: []const u8, mime: []const u8) bool {
+    if (std.mem.endsWith(u8, pattern, "/*") and std.mem.eql(u8, mime, mime_html)) return false;
+    return mimeMatches(pattern, mime);
+}
+
 /// The file on disk that a part shows. Each entry of the part's bundle
 /// shows the same lines of it.
 pub const File = struct {
@@ -864,19 +882,12 @@ pub fn eqlBody(a: Body, b: Body) bool {
 }
 
 fn bestEntry(entries: []const Bundle.Entry, accept: []const []const u8) ?*const Bundle.Entry {
-    for (accept) |pattern| {
-        const wildcard = std.mem.endsWith(u8, pattern, "/*");
-        const prefix = if (wildcard) pattern[0 .. pattern.len - 1] else "";
+    for ([_]Acceptance{ .exact, .wildcard }) |level| for (accept) |pattern| {
         for (entries) |*entry| {
             if (std.mem.eql(u8, entry.mime, mime_plain)) continue;
-            if (wildcard and std.mem.eql(u8, entry.mime, mime_html)) continue;
-            const matched = if (wildcard)
-                std.mem.startsWith(u8, entry.mime, prefix)
-            else
-                std.mem.eql(u8, pattern, entry.mime);
-            if (matched) return entry;
+            if (acceptance(&.{pattern}, entry.mime) == level) return entry;
         }
-    }
+    };
     return null;
 }
 
@@ -1872,6 +1883,19 @@ test "splitForModel stores a body part once when the model text holds it" {
     try testing.expectEqualStrings(nested_text, nested_proj.text);
 }
 
+test "acceptance prefers an exact type over a wildcard and never matches HTML with a wildcard" {
+    const accept: []const []const u8 = &.{ "image/*", "image/png", "text/*" };
+    try testing.expectEqual(.exact, acceptance(accept, "image/png"));
+    try testing.expectEqual(.wildcard, acceptance(accept, "image/jpeg"));
+    try testing.expectEqual(.wildcard, acceptance(accept, "text/vnd.graphviz"));
+    try testing.expectEqual(.none, acceptance(accept, "application/json"));
+    try testing.expectEqual(.none, acceptance(accept, mime_html));
+    try testing.expectEqual(.none, acceptance(&.{"*/*"}, mime_html));
+    try testing.expectEqual(.wildcard, acceptance(&.{"*/*"}, "application/json"));
+    try testing.expectEqual(.exact, acceptance(&.{ "*/*", mime_html }, mime_html));
+    try testing.expectEqual(.none, acceptance(&.{}, "image/png"));
+}
+
 test "negotiateBody skips text/html for wildcard text/* so TUI prefers image/png or caption" {
     const gpa = testing.allocator;
     const html_and_png: Body = &.{.{
@@ -2123,4 +2147,23 @@ test "decodeAudio allowlists MIME types and decodes base64" {
         .media_type = "audio/wav",
         .data = "!!!",
     }));
+}
+
+test "a bundle entry that is listed exactly precedes one that a wildcard matches" {
+    const Case = struct { accept: []const []const u8, wanted: []const u8 };
+    const bundle: Bundle = .{ .entries = &.{
+        .{ .mime = "text/csv", .value = .{ .text = "a,b" } },
+        .{ .mime = mime_html, .value = .{ .text = "<table>" } },
+        .{ .mime = "image/png", .value = .{ .text = "YQ==" } },
+    } };
+    for ([_]Case{
+        .{ .accept = &.{ "text/*", "image/png" }, .wanted = "image/png" },
+        .{ .accept = &.{ "image/*", "text/*" }, .wanted = "image/png" },
+        .{ .accept = &.{"*/*"}, .wanted = "text/csv" },
+        .{ .accept = &.{ "text/*", mime_html }, .wanted = mime_html },
+    }) |case| {
+        const chosen = try negotiateBundle(testing.allocator, bundle, case.accept);
+        defer chosen.deinit(testing.allocator);
+        try testing.expectEqualStrings(case.wanted, chosen.entries[0].mime);
+    }
 }

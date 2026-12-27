@@ -194,7 +194,8 @@ pub const Core = struct {
         serial: u32,
         name: []const u8,
         actions: []const []const u8 = &.{},
-        /// Accepted MIME types, in order of preference.
+        /// Accepted MIME types and patterns, in order of preference. A type that
+        /// is listed exactly precedes one that a pattern matches.
         accept: []const []const u8 = &.{},
 
         pub fn hasAction(self: AttachedUi, name: []const u8) bool {

@@ -545,9 +545,20 @@ fn runBlock(self: *SurfaceConverter, core: *Core, job: *BlockConverter.Job) void
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        if (!core.stopping.isSet()) if (self.convertBlock(arena, core, job)) |converted| {
-            const result: actions.ConvertResult = .{ .mime = converted.mime, .data = converted.value };
-            job.result = std.json.Stringify.valueAlloc(job.arena.allocator(), result, .{}) catch null;
+        if (!core.stopping.isSet()) switch (self.choose(
+            arena,
+            core.currentRegistry(),
+            snapshotMetadata(arena, core, job.agent_id),
+            job.request,
+            job.accept,
+            &core.stopping,
+            core.notifier(),
+        )) {
+            .converted => |converted| {
+                const result: actions.ConvertResult = .{ .mime = converted.mime, .data = converted.value };
+                job.result = std.json.Stringify.valueAlloc(job.arena.allocator(), result, .{}) catch null;
+            },
+            .source, .none => {},
         };
     }
     {
@@ -559,45 +570,162 @@ fn runBlock(self: *SurfaceConverter, core: *Core, job: *BlockConverter.Job) void
     core.blockConverted(job);
 }
 
-/// Runs the converters whose output the UI accepts, then those whose output
-/// another converter can turn into an accepted type.
-fn convertBlock(self: *SurfaceConverter, arena: Allocator, core: *Core, job: *const BlockConverter.Job) ?Cached {
-    const about = snapshotMetadata(arena, core, job.agent_id);
-    const reg = core.currentRegistry();
-    if (self.convertOnce(arena, core, about, job.request, job.accept)) |direct| return direct;
-    for (reg.converters) |*entry| {
-        if (entry.match(job.request.source, job.accept) != null) continue;
-        if (!reg.hasConverter(.{ .mime = entry.to }, job.accept)) continue;
-        const ran = Registry.runConverter(entry, arena, about, job.request, &.{}, &core.stopping, core.notifier());
-        const first = ran catch return null;
-        const between = first orelse continue;
-        if (self.encode(arena, about, between, job.accept)) |direct| return direct;
-        const bytes = self.outputBytes(arena, about, between) orelse continue;
-        var next = job.request;
-        next.source = .{ .mime = between.mime };
-        next.data = bytes;
-        next.path = between.path;
-        if (self.convertOnce(arena, core, about, next, job.accept)) |second| return second;
-    }
-    return null;
-}
+/// The content that a UI receives for a source.
+pub const Choice = union(enum) {
+    /// The source itself.
+    source,
+    converted: Cached,
+    none,
+};
 
-/// The first valid output of an accepted type, in registration order.
-fn convertOnce(
+/// Chooses the content for a UI that accepts `accept`: the source when its type
+/// is listed exactly, a conversion to such a type, the source when a wildcard
+/// matches it, or a conversion to a type that a wildcard matches. Every UI
+/// accepts `text/plain`. A conversion takes at most two converters. Without
+/// accepted types, runs no converter and chooses only text sources.
+pub fn choose(
     self: *SurfaceConverter,
     arena: Allocator,
-    core: *Core,
+    reg: *const Registry,
     about: tools.Context.Metadata,
     request: registry.Converter.Request,
     accept: []const []const u8,
-) ?Cached {
-    for (core.currentRegistry().converters) |*entry| {
-        const ran = Registry.runConverter(entry, arena, about, request, accept, &core.stopping, core.notifier());
-        const output = (ran catch return null) orelse continue;
-        if (self.encode(arena, about, output, accept)) |encoded| return encoded;
-    }
-    return null;
+    abort: ?*const Latch,
+    notify: ?tools.Notify,
+) Choice {
+    const accepted: content.Acceptance = switch (request.source) {
+        .mime => |mime| if (std.mem.eql(u8, mime, content.mime_plain))
+            .exact
+        else if (accept.len == 0)
+            return if (isText(mime)) .source else .none
+        else
+            content.acceptance(accept, mime),
+        .lang => .none,
+    };
+    if (accepted == .exact) return .source;
+    const first = arena.alloc(Search.First, reg.converters.len) catch return .none;
+    @memset(first, .pending);
+    var search: Search = .{
+        .pool = self,
+        .arena = arena,
+        .converters = reg.converters,
+        .about = about,
+        .request = request,
+        .accept = accept,
+        .abort = abort,
+        .notify = notify,
+        .first = first,
+    };
+    if (search.reach(.exact) catch return .none) |converted| return .{ .converted = converted };
+    if (accepted == .wildcard) return .source;
+    if (search.reach(.wildcard) catch return .none) |converted| return .{ .converted = converted };
+    return .none;
 }
+
+fn isText(mime: []const u8) bool {
+    return !Journal.isBinaryArtifactMime(mime) and
+        !std.mem.startsWith(u8, mime, "image/") and
+        !std.mem.eql(u8, mime, content.mime_html);
+}
+
+/// Runs each converter on the source at most once.
+const Search = struct {
+    pool: *SurfaceConverter,
+    arena: Allocator,
+    converters: []const registry.Converter,
+    about: tools.Context.Metadata,
+    request: registry.Converter.Request,
+    accept: []const []const u8,
+    abort: ?*const Latch,
+    notify: ?tools.Notify,
+    /// The run of each converter on the source.
+    first: []First,
+
+    const First = union(enum) { pending, failed, output: registry.Converter.Output };
+
+    /// Converts the source to a type that `accept` lists at `level` or better,
+    /// with one converter if possible.
+    fn reach(self: *Search, level: content.Acceptance) error{Interrupted}!?Cached {
+        for (self.converters, 0..) |entry, index| {
+            const made = self.first[index] == .output;
+            if (!made and content.acceptance(self.accept, entry.to) != level) continue;
+            const output = try self.runFirst(index) orelse continue;
+            if (self.encode(output, level)) |encoded| return encoded;
+        }
+        for (self.converters, 0..) |*entry, index| {
+            if (content.acceptance(self.accept, entry.to) == level or !self.leads(entry, level)) continue;
+            const between = try self.runFirst(index) orelse continue;
+            if (self.encode(between, level)) |encoded| return encoded;
+            if (try self.convertAgain(between, level)) |encoded| return encoded;
+        }
+        return null;
+    }
+
+    fn leads(self: *const Search, entry: *const registry.Converter, level: content.Acceptance) bool {
+        if (entry.match(self.request.source, &.{}) == null) return false;
+        for (self.converters) |*next| {
+            if (content.acceptance(self.accept, next.to) != level) continue;
+            if (next.match(.{ .mime = entry.to }, &.{}) != null) return true;
+        }
+        return false;
+    }
+
+    fn runFirst(self: *Search, index: usize) error{Interrupted}!?registry.Converter.Output {
+        const first = &self.first[index];
+        if (first.* == .pending) {
+            const output = try self.run(&self.converters[index], self.request);
+            first.* = if (output) |made| .{ .output = made } else .failed;
+        }
+        return switch (first.*) {
+            .output => |output| output,
+            .pending, .failed => null,
+        };
+    }
+
+    fn convertAgain(
+        self: *Search,
+        between: registry.Converter.Output,
+        level: content.Acceptance,
+    ) error{Interrupted}!?Cached {
+        var next = self.request;
+        next.source = .{ .mime = between.mime };
+        next.data = self.pool.outputBytes(self.arena, self.about, between) orelse return null;
+        next.path = between.path;
+        for (self.converters) |*entry| {
+            if (content.acceptance(self.accept, entry.to) != level) continue;
+            const output = try self.run(entry, next) orelse continue;
+            if (self.encode(output, level)) |encoded| return encoded;
+        }
+        return null;
+    }
+
+    fn run(
+        self: *const Search,
+        entry: *const registry.Converter,
+        request: registry.Converter.Request,
+    ) error{Interrupted}!?registry.Converter.Output {
+        const output = try Registry.runConverter(
+            entry,
+            self.arena,
+            self.about,
+            request,
+            &.{},
+            self.abort,
+            self.notify,
+        ) orelse return null;
+        const unchanged = switch (request.source) {
+            .mime => |mime| std.mem.eql(u8, mime, output.mime),
+            .lang => false,
+        };
+        return if (unchanged) null else output;
+    }
+
+    /// Encodes `output` if `accept` lists its type at `level` or better.
+    fn encode(self: *const Search, output: registry.Converter.Output, level: content.Acceptance) ?Cached {
+        if (@backingInt(content.acceptance(self.accept, output.mime)) < @backingInt(level)) return null;
+        return self.pool.encode(self.arena, self.about, output, self.accept);
+    }
+};
 
 fn runJob(self: *SurfaceConverter, core: *Core, job: *Job) void {
     defer job.deinit(self.gpa);
@@ -699,9 +827,7 @@ fn encode(
     output: registry.Converter.Output,
     accept: []const []const u8,
 ) ?Cached {
-    for (accept) |pattern| {
-        if (content.mimeMatches(pattern, output.mime)) break;
-    } else return null;
+    if (content.acceptance(accept, output.mime) == .none) return null;
     const bytes = self.outputBytes(arena, about, output) orelse return null;
     if (!Journal.isBinaryArtifactMime(output.mime)) return .{ .mime = output.mime, .value = bytes };
     const encoded = arena.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len)) catch return null;
@@ -1026,4 +1152,172 @@ test "SurfaceConverter prepare and patchBody traverse nested Part.parts" {
     )).?;
     try testing.expectEqualSlices(bool, &.{ false, false, true }, patched.patched);
     try testing.expectEqualStrings("PATCHEDPNG", patched.parts[0].parts[1].bundle.get("image/png").?.text);
+}
+
+const TestConverters = struct {
+    arena_state: std.heap.ArenaAllocator,
+    pool: SurfaceConverter,
+    reg: Registry,
+    entries: []Entry,
+
+    const Entry = struct {
+        from: registry.Converter.From,
+        to: []const u8,
+        /// The type of the output when it is not `to`.
+        returns: ?[]const u8 = null,
+        fails: bool = false,
+        runs: u32 = 0,
+
+        fn run(
+            ctx: ?*anyopaque,
+            arena: Allocator,
+            _: tools.Context.Metadata,
+            input: registry.Converter.Input,
+            _: ?*const Latch,
+            _: *registry.Diagnostics,
+        ) anyerror!?registry.Converter.Output {
+            const self: *Entry = @ptrCast(@alignCast(ctx orelse return null));
+            self.runs += 1;
+            if (self.fails) return null;
+            return .{ .mime = self.returns orelse input.to, .data = try arena.print("<{s}>", .{input.request.data}) };
+        }
+    };
+
+    fn init(self: *TestConverters, io: Io, entries: []Entry) !void {
+        self.* = .{
+            .arena_state = .init(testing.allocator),
+            .pool = .init(testing.allocator, io),
+            .reg = undefined,
+            .entries = entries,
+        };
+        errdefer self.deinit();
+        var builder: Registry.Builder = try .init(self.arena_state.allocator());
+        for (entries) |*entry| try builder.converter(.{
+            .name = entry.to,
+            .ctx = entry,
+            .from = entry.from,
+            .to = entry.to,
+            .convert = Entry.run,
+        });
+        self.reg = builder.registry();
+    }
+
+    fn deinit(self: *TestConverters) void {
+        self.pool.deinit();
+        self.arena_state.deinit();
+        self.* = undefined;
+    }
+
+    fn choose(self: *TestConverters, source: registry.Converter.Source, accept: []const []const u8) Choice {
+        const arena = self.arena_state.allocator();
+        return self.pool.choose(arena, &self.reg, .{}, .{ .source = source, .data = "a" }, accept, null, null);
+    }
+
+    fn expect(self: *TestConverters, mime: []const u8, accept: []const []const u8, wanted: []const u8) !void {
+        const got = switch (self.choose(.{ .mime = mime }, accept)) {
+            .source => "source",
+            .converted => |converted| converted.mime,
+            .none => "none",
+        };
+        try testing.expectEqualStrings(wanted, got);
+    }
+};
+
+test "each UI receives content in the best type that it accepts" {
+    var entries = [_]TestConverters.Entry{
+        .{ .from = .{ .mime = &.{"text/vnd.graphviz"} }, .to = content.mime_svg },
+        .{ .from = .{ .mime = &.{ content.mime_svg, "image/jpeg" } }, .to = "image/png" },
+        .{ .from = .{ .mime = &.{content.mime_html} }, .to = content.mime_markdown },
+        .{ .from = .{ .mime = &.{"application/x-plot"} }, .to = "image/webp" },
+    };
+    var converters: TestConverters = undefined;
+    try converters.init(testing.io, &entries);
+    defer converters.deinit();
+    const web: []const []const u8 = &.{ content.mime_html, content.mime_svg, "text/*", "image/*" };
+    const kitty: []const []const u8 = &.{ content.mime_markdown, "image/png", "text/*" };
+    const plain_tui: []const []const u8 = &.{ content.mime_markdown, "text/*" };
+    const Case = struct { mime: []const u8, web: []const u8, kitty: []const u8, plain: []const u8 };
+    for ([_]Case{
+        .{ .mime = "text/vnd.graphviz", .web = content.mime_svg, .kitty = "image/png", .plain = "source" },
+        .{ .mime = content.mime_markdown, .web = "source", .kitty = "source", .plain = "source" },
+        .{ .mime = content.mime_plain, .web = "source", .kitty = "source", .plain = "source" },
+        .{ .mime = "image/jpeg", .web = "source", .kitty = "image/png", .plain = "none" },
+        .{
+            .mime = content.mime_html,
+            .web = "source",
+            .kitty = content.mime_markdown,
+            .plain = content.mime_markdown,
+        },
+        .{ .mime = "application/x-plot", .web = "image/webp", .kitty = "none", .plain = "none" },
+        .{ .mime = "application/zip", .web = "none", .kitty = "none", .plain = "none" },
+    }) |case| {
+        try converters.expect(case.mime, web, case.web);
+        try converters.expect(case.mime, kitty, case.kitty);
+        try converters.expect(case.mime, plain_tui, case.plain);
+    }
+}
+
+test "an output in another type than its converter declares is chosen by its own type" {
+    var entries = [_]TestConverters.Entry{
+        .{ .from = .{ .lang = &.{"dot"} }, .to = content.mime_markdown, .returns = "text/csv" },
+        .{ .from = .{ .lang = &.{"dot"} }, .to = "image/png" },
+    };
+    var converters: TestConverters = undefined;
+    try converters.init(testing.io, &entries);
+    defer converters.deinit();
+    const accept: []const []const u8 = &.{ content.mime_markdown, "image/png", "text/*" };
+    try testing.expectEqualStrings("image/png", converters.choose(.{ .lang = "dot" }, accept).converted.mime);
+    entries[1].fails = true;
+    entries[0].runs = 0;
+    try testing.expectEqualStrings("text/csv", converters.choose(.{ .lang = "dot" }, accept).converted.mime);
+    try testing.expectEqual(1, entries[0].runs);
+}
+
+test "an output that the client prefers to the declared type is used" {
+    var entries = [_]TestConverters.Entry{
+        .{ .from = .{ .mime = &.{"application/x-plot"} }, .to = "text/csv", .returns = "image/png" },
+    };
+    var converters: TestConverters = undefined;
+    try converters.init(testing.io, &entries);
+    defer converters.deinit();
+    try converters.expect("application/x-plot", &.{ "image/png", "text/*" }, "image/png");
+    try testing.expectEqual(1, entries[0].runs);
+}
+
+test "a client without accepted types receives text sources and no conversions" {
+    var entries = [_]TestConverters.Entry{
+        .{ .from = .{ .mime = &.{"*/*"} }, .to = content.mime_plain },
+    };
+    var converters: TestConverters = undefined;
+    try converters.init(testing.io, &entries);
+    defer converters.deinit();
+    for ([_][]const u8{ "text/vnd.graphviz", content.mime_markdown, "application/json" }) |mime| {
+        try converters.expect(mime, &.{}, "source");
+    }
+    for ([_][]const u8{ "image/png", content.mime_svg, content.mime_html }) |mime| {
+        try converters.expect(mime, &.{}, "none");
+    }
+    try testing.expectEqual(0, entries[0].runs);
+}
+
+test "a failed conversion falls back to the next choice and does not run again" {
+    var entries = [_]TestConverters.Entry{
+        .{ .from = .{ .lang = &.{"dot"}, .mime = &.{"text/vnd.graphviz"} }, .to = "application/x-graph" },
+        .{ .from = .{ .mime = &.{"application/x-graph"} }, .to = "image/png", .fails = true },
+        .{ .from = .{ .mime = &.{"application/x-graph"} }, .to = "image/webp" },
+    };
+    var converters: TestConverters = undefined;
+    try converters.init(testing.io, &entries);
+    defer converters.deinit();
+
+    try converters.expect("text/vnd.graphviz", &.{ "image/png", "text/*", "image/*" }, "source");
+    try testing.expectEqual(1, entries[1].runs);
+    try testing.expectEqual(0, entries[2].runs);
+
+    entries[0].runs = 0;
+    const choice = converters.choose(.{ .lang = "dot" }, &.{ "image/png", "text/*", "image/*" });
+    try testing.expectEqualStrings("image/webp", choice.converted.mime);
+    try testing.expectEqualStrings("PDxhPj4=", choice.converted.value);
+    try testing.expectEqual(1, entries[0].runs);
+    try testing.expectEqual(2, entries[1].runs);
 }

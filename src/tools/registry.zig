@@ -101,7 +101,8 @@ pub const SurfaceViewChange = struct {
 pub const Ui = struct {
     name: []const u8,
     options_json: []const u8,
-    /// Accepted MIME types, in order of preference.
+    /// Accepted MIME types and patterns, in order of preference. A type that
+    /// is listed exactly precedes one that a pattern matches.
     accept: []const []const u8 = &.{},
 };
 
@@ -161,11 +162,7 @@ pub const Converter = struct {
     /// it and produces a MIME type accepted by `accept` (or any MIME type when
     /// `accept` is empty).
     pub fn match(self: *const Converter, source: Source, accept: []const []const u8) ?Source {
-        if (accept.len > 0) {
-            for (accept) |pattern| {
-                if (tools.content.mimeMatches(pattern, self.to)) break;
-            } else return null;
-        }
+        if (accept.len > 0 and tools.content.acceptance(accept, self.to) == .none) return null;
         switch (source) {
             .mime => |mime| {
                 if (std.mem.eql(u8, self.to, mime)) return null;

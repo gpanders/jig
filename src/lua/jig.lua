@@ -290,7 +290,7 @@ jig.tool.namespaces = {}
 
 ---@class jig.event.UiAttach Attaching UI metadata and options.
 ---@field name string UI name.
----@field accept string[] Accepted MIME types, in order of preference. An entry can be a pattern such as `"image/*"`.
+---@field accept string[] Accepted MIME types, in order of preference. An entry can be a pattern such as `"image/*"`. Types that are listed exactly precede those that a pattern matches.
 ---@field options table UI-specific options table. The values are data: a function fails the hook.
 
 ---@class jig.event.ChangeDirectory An agent's move to another working directory.
@@ -311,7 +311,7 @@ jig.tool.namespaces = {}
 ---@field ui? string Name of the UI that requested the conversion (for example `"tui"`). `nil` for `display` items and surfaces.
 
 ---@class jig.ConverterResult Converted representation returned by a converter.
----@field mime? string Output MIME type (defaults to the converter's `to`).
+---@field mime? string Output MIME type (defaults to the converter's `to`). Jig chooses converters by their declared `to`, so declare the type that the converter usually returns.
 ---@field data? string Raw bytes of the converted output (up to 5 MiB). Provide `data` or `path`.
 ---@field path? string Path to a file holding the converted output (up to 5 MiB), resolved relative to the calling agent's working directory. Provide `data` or `path`.
 
@@ -325,7 +325,7 @@ jig.tool.namespaces = {}
 ---@field convert fun(ctx: jig.Context, input: jig.ConverterInput): (string|jig.ConverterResult)? Converts `input` to the `to` type. Return raw bytes, `{ data = ... }`, `{ path = ... }`, or `nil` to pass to the next matching converter.
 
 ---Registers a converter for MIME types or fenced code blocks. Only available during init.
----Matching converters run in registration order until one returns a result.
+---Among converters whose `to` type suits the UI equally well, the first registered runs first.
 ---@param converter jig.Converter
 function jig.converter(converter) end
 
@@ -866,7 +866,7 @@ function jig.ui.action(name, args, opts) end
 ---@field id integer
 ---@field name string Such as `"tui"` or `"web"`.
 ---@field actions string[] The names of the UI actions that it declares.
----@field accept string[] Accepted MIME types, in order of preference. An entry can be a pattern such as `"image/*"`.
+---@field accept string[] Accepted MIME types, in order of preference. An entry can be a pattern such as `"image/*"`. Types that are listed exactly precede those that a pattern matches.
 
 ---Returns the attached UIs in the order they attached.
 ---@return jig.Ui[]
