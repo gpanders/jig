@@ -118,6 +118,24 @@ Jig defines two vendor MIME types:
 
 See [Custom MIME types](ui.md#custom-mime-types) for full field schemas, limits, and UI behavior.
 
+## Convert code blocks
+
+An extension can register [converters](tools-and-hooks.md#converters-jigconverter) for the languages of fenced code blocks, such as `dot`. While one is registered, `actions` lists the hidden core action `convert`. The options of its `lang` parameter are the languages. An attached UI that shows a block in one of them can request a converted form:
+
+```json
+{"id":9,"method":"action_run","params":{"agent":"<agent id>","name":"convert","args":{"lang":"dot","data":"digraph { a -> b }","options":{"theme_mode":"dark"}}}}
+{"id":9,"result":{"mime":"image/svg+xml","data":"<svg>...</svg>"}}
+```
+
+- `lang` and `data` are the block's language and text. `data` can have up to 256 KiB.
+- `options` is any JSON value up to 16 KiB. The core passes it to the converter without reading it. The bundled UIs send `theme_mode`, which is `"dark"` or `"light"`.
+- The result has a type that the UI listed in `attach.accept`. Binary data is base64. When no converter returns one directly, the core runs a second converter on the output of the first.
+- The result is `null` when no converter returns an accepted type. Show the code block in that case, and while the request is pending.
+
+`convert` is available whether or not the agent runs, and `interrupt` does not stop it. For Markdown that belongs to no agent, use the session ID as `agent`. Equal requests share one conversion, and the core caches recent results until the configuration is reloaded. Requests wait while other conversions run. The error code is `busy` when too many wait.
+
+Request only complete blocks that are visible, and keep few requests open at once, since a client can have at most 15 requests without a response.
+
 ## Watch or disconnect
 
 A watch-only client can skip `attach`. Use the session ID from the socket directory or `status` result at `result.session.id`. Subscribe and replay as above. Leave dialogs and UI actions to attached UIs.

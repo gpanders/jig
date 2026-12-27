@@ -740,6 +740,7 @@ test {
     _ = @import("sandbox/denials.zig");
     _ = @import("core/compaction.zig");
     _ = @import("core/cache.zig");
+    _ = @import("core/BlockConverter.zig");
     _ = @import("core/SurfaceConverter.zig");
     _ = @import("providers/config.zig");
     _ = @import("providers/auth.zig");

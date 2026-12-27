@@ -939,19 +939,32 @@ pub const Registry = struct {
         notify: ?tools.Notify,
     ) ?Converter.Output {
         for (self.converters) |*entry| {
-            const source = entry.match(request.source, accept) orelse continue;
-            var diagnostics: Diagnostics = .{};
-            var input: Converter.Input = .{ .request = request, .to = entry.to };
-            input.request.source = source;
-            const output = entry.execute(entry.ctx, arena, about, input, abort, &diagnostics) catch |err| {
-                const aborted = if (abort) |latch| latch.isSet() else false;
-                if (err == error.Interrupted and aborted) break;
-                converterFailed(notify, entry.*, err, &diagnostics);
-                continue;
-            };
+            const output = runConverter(entry, arena, about, request, accept, abort, notify) catch break;
             if (output) |res| return res;
         }
         return null;
+    }
+
+    /// Runs `entry` when it matches. A failure emits a notice and returns null.
+    pub fn runConverter(
+        entry: *const Converter,
+        arena: Allocator,
+        about: tools.Context.Metadata,
+        request: Converter.Request,
+        accept: []const []const u8,
+        abort: ?*const Latch,
+        notify: ?tools.Notify,
+    ) error{Interrupted}!?Converter.Output {
+        const source = entry.match(request.source, accept) orelse return null;
+        var diagnostics: Diagnostics = .{};
+        var input: Converter.Input = .{ .request = request, .to = entry.to };
+        input.request.source = source;
+        return entry.execute(entry.ctx, arena, about, input, abort, &diagnostics) catch |err| {
+            const aborted = if (abort) |latch| latch.isSet() else false;
+            if (err == error.Interrupted and aborted) return error.Interrupted;
+            converterFailed(notify, entry.*, err, &diagnostics);
+            return null;
+        };
     }
 
     pub fn runEnd(

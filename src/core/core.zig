@@ -46,6 +46,7 @@ const SurfaceViewChange = @import("../tools/registry.zig").SurfaceViewChange;
 const Ui = @import("../tools/registry.zig").Ui;
 const tools = @import("../tools/tools.zig");
 const Jobs = tools.Jobs;
+const BlockConverter = @import("BlockConverter.zig");
 const compaction = @import("compaction.zig");
 const connection = @import("connection.zig");
 const Loop = @import("Loop.zig");
@@ -374,6 +375,8 @@ pub const Core = struct {
         agent_published: []const u8,
         /// Session surfaces changed and should be journaled and broadcast.
         surfaces_changed,
+        /// The conversion of a code block ended.
+        block_converted: *BlockConverter.Job,
         /// The last history query of a session whose unload waited for it
         /// ended.
         history_released,
@@ -2935,6 +2938,7 @@ pub const Core = struct {
             },
             .dialog_closed, .catalog, .models => {},
             .action_ended => |ended| ended.outcome.deinit(self.gpa),
+            .block_converted => |job| job.destroy(self.gpa),
             .transcribe_prompt_done => |done| done.deinit(self.gpa),
             .delivered,
             .stale,
@@ -3331,6 +3335,11 @@ pub const Core = struct {
             }
         }
         return out;
+    }
+
+    /// Returns `job` to the loop, or destroys it after the loop ended.
+    pub fn blockConverted(self: *Core, job: *BlockConverter.Job) void {
+        _ = self.postEvent(.{ .block_converted = job });
     }
 
     /// Wakes the loop to process pending surface changes or reload reclamation.
@@ -34524,4 +34533,499 @@ pub fn checkWrappedRestart(
         try testing.expect(result.report.status == .completed);
         try testing.expect(std.mem.find(u8, result.report.text, expected) != null);
     }
+}
+
+const BlockConversions = struct {
+    const Seen = struct { source: []const u8, data: []const u8, options: []const u8, ui: []const u8 };
+
+    io: std.Io,
+    arena: std.heap.ArenaAllocator,
+    lock: Locked(void) = .init({}),
+    seen: std.ArrayList(Seen) = .empty,
+    /// Added to the text of each output.
+    mark: []const u8 = "",
+    active: u32 = 0,
+    most_active: u32 = 0,
+    entered: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+
+    fn init(io: std.Io) BlockConversions {
+        var self: BlockConversions = .{ .io = io, .arena = .init(testing.allocator) };
+        self.release.set(io);
+        return self;
+    }
+
+    fn deinit(self: *BlockConversions) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    fn register(self: *BlockConversions, builder: *Registry.Builder) !void {
+        try builder.converter(.{
+            .name = "dot-to-svg",
+            .ctx = self,
+            .from = .{ .lang = &.{ "dot", "graphviz" } },
+            .to = tools.content.mime_svg,
+            .execute = convert,
+        });
+        try builder.converter(.{
+            .name = "svg-to-png",
+            .ctx = self,
+            .from = .{ .mime = &.{tools.content.mime_svg} },
+            .to = "image/png",
+            .execute = convert,
+        });
+        try builder.converter(.{
+            .name = "dead-end",
+            .ctx = self,
+            .from = .{ .lang = &.{"stuck"} },
+            .to = "application/pdf",
+            .execute = convert,
+        });
+    }
+
+    fn convert(
+        ctx: ?*anyopaque,
+        arena: std.mem.Allocator,
+        _: tools.Context.Metadata,
+        input: Converter.Input,
+        _: ?*const Latch,
+        _: *Diagnostics,
+    ) anyerror!?Converter.Output {
+        const self: *BlockConversions = @ptrCast(@alignCast(ctx orelse return null));
+        {
+            const guard = self.lock.lock(self.io);
+            defer guard.unlock(self.io);
+            const copy = self.arena.allocator();
+            try self.seen.append(copy, .{
+                .source = try copy.dupe(u8, switch (input.request.source) {
+                    inline else => |name| name,
+                }),
+                .data = try copy.dupe(u8, input.request.data),
+                .options = try copy.dupe(u8, input.request.options orelse ""),
+                .ui = try copy.dupe(u8, input.request.ui orelse ""),
+            });
+            self.active += 1;
+            self.most_active = @max(self.most_active, self.active);
+        }
+        self.entered.set(self.io);
+        self.release.waitUncancelable(self.io);
+        {
+            const guard = self.lock.lock(self.io);
+            defer guard.unlock(self.io);
+            self.active -= 1;
+        }
+        if (std.mem.eql(u8, input.request.data, "none")) return null;
+        return .{ .mime = input.to, .data = try arena.print("<{s}{s}>", .{ input.request.data, self.mark }) };
+    }
+
+    /// Replaces the registry with `next` on each reload.
+    const Swap = struct {
+        next: *const Registry,
+        token: u8 = 0,
+
+        fn reload(self: *Swap) Core.Reload {
+            return .{ .ctx = self, .prepare = prepare, .activate = activate, .discard = discard };
+        }
+
+        fn prepare(ctx: *anyopaque) anyerror!Core.Reload.Prepared {
+            const self: *Swap = @ptrCast(@alignCast(ctx));
+            return .{ .ready = .{ .token = &self.token, .registry = self.next, .first_place = &place } };
+        }
+        fn activate(_: *anyopaque, _: *anyopaque) void {}
+        fn discard(_: *anyopaque, _: *anyopaque) void {}
+
+        var place: Place = .{ .cwd = "/work" };
+    };
+
+    fn count(self: *BlockConversions) usize {
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
+        return self.seen.items.len;
+    }
+
+    fn waitForCount(self: *BlockConversions, wanted: usize) !void {
+        const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromSeconds(5));
+        while (std.Io.Clock.awake.now(self.io).compare(.lt, deadline)) {
+            if (self.count() >= wanted) return;
+            try std.Io.sleep(self.io, .fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
+    }
+
+    fn attach(harness: *Harness, log: *EventLog, name: []const u8, accept: []const []const u8) !void {
+        const list = try testing.allocator.alloc([]const u8, accept.len);
+        for (accept, list) |mime, *copy| copy.* = try testing.allocator.dupe(u8, mime);
+        try testing.expectEqual(.ok, try harness.roundTripOn(log, .{ .attach = .{
+            .version = protocol.version,
+            .name = try testing.allocator.dupe(u8, name),
+            .accept = list,
+        } }));
+    }
+
+    fn expectResult(harness: *Harness, log: *EventLog, args: []const u8, wanted: []const u8) !void {
+        try testing.expectEqual(.ok, try harness.roundTripOn(log, try runAction("convert", args)));
+        try testing.expectEqualStrings(wanted, lastResult(log));
+    }
+
+    fn lastResult(log: *EventLog) []const u8 {
+        var index = log.events.items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (log.events.items[index]) {
+                .response => |response| return response.outcome.result.action_run.text,
+                else => {},
+            }
+        }
+        unreachable;
+    }
+};
+
+test "convert is listed with the languages of the registered converters" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var blocks: BlockConversions = .init(io);
+        defer blocks.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var builder: Registry.Builder = try .init(arena);
+        try blocks.register(&builder);
+        const with_blocks = builder.registry();
+
+        var swap: BlockConversions.Swap = .{ .next = &with_blocks };
+        var options = testOptions(&.{});
+        options.reload = swap.reload();
+        var log: EventLog = .{ .io = io };
+        defer log.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{.{ .text = &.{"busy"}, .hold = true }}, options);
+        defer harness.deinit();
+        try expectActions(&harness, &.{"compact"});
+        try testing.expectEqual(
+            .unknown_action,
+            try harness.roundTrip(try runAction("convert", "{\"lang\":\"dot\",\"data\":\"a\"}")),
+        );
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try expectActions(&harness, &.{ "compact", "convert" });
+        try BlockConversions.attach(&harness, &log, "web", &.{"image/svg+xml"});
+        try harness.subscribeFrom(log.deliveries());
+        try log.waitFor(.actions, 1);
+        const convert = for (log.events.items) |event| switch (event) {
+            .actions => |listed| break listed[listed.len - 1],
+            else => {},
+        } else return error.TestExpectedEqual;
+        try testing.expectEqualStrings("convert", convert.name);
+        try testing.expect(convert.hidden);
+        const langs = convert.params[0];
+        try testing.expectEqualStrings("lang", langs.name);
+        try testing.expectEqual(3, langs.options.len);
+        for (langs.options, [_][]const u8{ "dot", "graphviz", "stuck" }) |option, name| {
+            try testing.expectEqualStrings(name, option.label);
+        }
+
+        try harness.submit("go");
+        try harness.log.waitFor(.text_delta, 1);
+        try expectActions(&harness, &.{ "interrupt", "convert", "stop" });
+        try testing.expectEqual(
+            .ok,
+            try harness.roundTrip(try runAction("convert", "{\"lang\":\"dot\",\"data\":\"a\"}")),
+        );
+        harness.script.release();
+        try harness.waitIdle("");
+
+        swap.next = &.empty;
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try expectActions(&harness, &.{"compact"});
+    }
+}
+
+test "convert returns a type that the UI accepts after at most two conversions" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var blocks: BlockConversions = .init(io);
+        defer blocks.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try blocks.register(&builder);
+        const reg = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &reg;
+        var web: EventLog = .{ .io = io };
+        defer web.deinit();
+        var tui: EventLog = .{ .io = io };
+        defer tui.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        try BlockConversions.attach(&harness, &web, "web", &.{ "image/svg+xml", "text/plain" });
+        try BlockConversions.expectResult(
+            &harness,
+            &web,
+            "{\"lang\":\"DOT\",\"data\":\"a\",\"options\":{\"theme_mode\":\"dark\"}}",
+            "{\"mime\":\"image/svg+xml\",\"data\":\"<a>\"}",
+        );
+        try testing.expectEqual(1, blocks.count());
+        try testing.expectEqualStrings("dot", blocks.seen.items[0].source);
+
+        try BlockConversions.attach(&harness, &tui, "tui", &.{ "image/png", "text/*" });
+        try BlockConversions.expectResult(
+            &harness,
+            &tui,
+            "{\"lang\":\"dot\",\"data\":\"a\",\"options\":{\"theme_mode\":\"dark\"}}",
+            "{\"mime\":\"image/png\",\"data\":\"PDxhPj4=\"}",
+        );
+        try testing.expectEqual(3, blocks.count());
+        const second = blocks.seen.items[2];
+        try testing.expectEqualStrings(tools.content.mime_svg, second.source);
+        try testing.expectEqualStrings("<a>", second.data);
+        try testing.expectEqualStrings("{\"theme_mode\":\"dark\"}", second.options);
+        try testing.expectEqualStrings("tui", second.ui);
+
+        try BlockConversions.expectResult(&harness, &tui, "{\"lang\":\"stuck\",\"data\":\"a\"}", "");
+        try BlockConversions.expectResult(&harness, &tui, "{\"lang\":\"dot\",\"data\":\"none\"}", "");
+        const wrong_type = "{\"lang\":\"dot\",\"data\":7}";
+        for ([_][]const u8{ "", "[]", "{\"data\":\"a\"}", "{\"lang\":\"dot\"}", wrong_type }) |args| {
+            try testing.expectEqual(.invalid, try harness.roundTripOn(&tui, try runAction("convert", args)));
+        }
+    }
+}
+
+test "convert skips an output that the UI cannot use" {
+    const Outputs = struct {
+        fn convert(
+            _: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: tools.Context.Metadata,
+            input: Converter.Input,
+            _: ?*const Latch,
+            _: *Diagnostics,
+        ) anyerror!?Converter.Output {
+            if (std.mem.eql(u8, input.request.data, "direct")) return .{ .mime = "image/png", .data = "png" };
+            return .{ .mime = input.to, .data = "\x00" };
+        }
+    };
+    const io = testing.io;
+    var blocks: BlockConversions = .init(io);
+    defer blocks.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.converter(.{
+        .name = "unusable",
+        .from = .{ .lang = &.{"dot"} },
+        .to = tools.content.mime_svg,
+        .execute = Outputs.convert,
+    });
+    try blocks.register(&builder);
+    const reg = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &reg;
+    var web: EventLog = .{ .io = io };
+    defer web.deinit();
+    var tui: EventLog = .{ .io = io };
+    defer tui.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, options);
+    defer harness.deinit();
+
+    try BlockConversions.attach(&harness, &web, "web", &.{"image/svg+xml"});
+    const svg = "{\"mime\":\"image/svg+xml\",\"data\":\"<a>\"}";
+    try BlockConversions.expectResult(&harness, &web, "{\"lang\":\"dot\",\"data\":\"a\"}", svg);
+    try BlockConversions.attach(&harness, &tui, "tui", &.{"image/png"});
+    const png = "{\"mime\":\"image/png\",\"data\":\"cG5n\"}";
+    try BlockConversions.expectResult(&harness, &tui, "{\"lang\":\"dot\",\"data\":\"direct\"}", png);
+}
+
+test "a conversion that runs during a reload does not answer later requests" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var blocks: BlockConversions = .init(io);
+        defer blocks.deinit();
+        var replaced: BlockConversions = .init(io);
+        defer replaced.deinit();
+        replaced.mark = "2";
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var builder: Registry.Builder = try .init(arena);
+        try blocks.register(&builder);
+        const reg = builder.registry();
+        var next_builder: Registry.Builder = try .init(arena);
+        try replaced.register(&next_builder);
+        const next = next_builder.registry();
+        var swap: BlockConversions.Swap = .{ .next = &next };
+        var options = testOptions(&.{});
+        options.registry = &reg;
+        options.reload = swap.reload();
+        var web: EventLog = .{ .io = io };
+        defer web.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+        defer blocks.release.set(io);
+        try BlockConversions.attach(&harness, &web, "web", &.{"image/svg+xml"});
+
+        blocks.release.reset();
+        const args = "{\"lang\":\"dot\",\"data\":\"a\"}";
+        const new = "{\"mime\":\"image/svg+xml\",\"data\":\"<a2>\"}";
+        try harness.sendFrom(web.deliveries(), try runAction("convert", args));
+        try blocks.waitForCount(1);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try BlockConversions.expectResult(&harness, &web, args, new);
+
+        const responses = web.count(.response);
+        blocks.release.set(io);
+        try web.waitFor(.response, responses + 1);
+        try testing.expectEqualStrings(
+            "{\"mime\":\"image/svg+xml\",\"data\":\"<a>\"}",
+            BlockConversions.lastResult(&web),
+        );
+        try BlockConversions.expectResult(&harness, &web, args, new);
+        try testing.expectEqual(1, blocks.count());
+        try testing.expectEqual(1, replaced.count());
+    }
+}
+
+test "equal convert requests share one conversion" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var blocks: BlockConversions = .init(io);
+        defer blocks.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try blocks.register(&builder);
+        const reg = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &reg;
+        var web: EventLog = .{ .io = io };
+        defer web.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+        try BlockConversions.attach(&harness, &web, "web", &.{"image/svg+xml"});
+
+        blocks.release.reset();
+        const plain = "{\"lang\":\"dot\",\"data\":\"a\"}";
+        const spaced = "{ \"data\": \"a\", \"options\": null, \"lang\": \"dot\" }";
+        try harness.sendFrom(web.deliveries(), try runAction("convert", plain));
+        try harness.sendFrom(web.deliveries(), try runAction("convert", spaced));
+        try blocks.waitForCount(1);
+        blocks.release.set(io);
+        try web.waitFor(.response, 3);
+        const svg = "{\"mime\":\"image/svg+xml\",\"data\":\"<a>\"}";
+        try testing.expectEqualStrings(svg, BlockConversions.lastResult(&web));
+        try testing.expectEqual(1, blocks.count());
+
+        try BlockConversions.expectResult(&harness, &web, plain, svg);
+        try testing.expectEqual(1, blocks.count());
+
+        try testing.expectEqual(.ok, try harness.roundTripOn(&web, try runAction(
+            "convert",
+            "{\"lang\":\"dot\",\"data\":\"a\",\"options\":{\"theme_mode\":\"light\"}}",
+        )));
+        try testing.expectEqual(2, blocks.count());
+    }
+}
+
+test "convert requests above the limit wait, and a disconnect removes those that wait" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var blocks: BlockConversions = .init(io);
+        defer blocks.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try blocks.register(&builder);
+        const reg = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &reg;
+        var first: EventLog = .{ .io = io };
+        defer first.deinit();
+        var second: EventLog = .{ .io = io };
+        defer second.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+        try BlockConversions.attach(&harness, &first, "web", &.{"image/svg+xml"});
+        try BlockConversions.attach(&harness, &second, "web", &.{"image/svg+xml"});
+
+        blocks.release.reset();
+        const limit = BlockConverter.max_running;
+        var buffer: [64]u8 = undefined;
+        for (0..limit + 2) |index| {
+            const args = try std.mem.print(&buffer, "{{\"lang\":\"dot\",\"data\":\"{d}\"}}", .{index});
+            try harness.sendFrom(first.deliveries(), try runAction("convert", args));
+        }
+        for (0..2) |index| {
+            const args = try std.mem.print(&buffer, "{{\"lang\":\"dot\",\"data\":\"gone-{d}\"}}", .{index});
+            try harness.sendFrom(second.deliveries(), try runAction("convert", args));
+        }
+        try blocks.waitForCount(limit);
+        try testing.expectEqual(.ok, try harness.roundTripOn(&second, .detach));
+        try testing.expectEqual(4, second.count(.response));
+
+        blocks.release.set(io);
+        try first.waitFor(.response, 1 + limit + 2);
+        try testing.expectEqual(limit + 2, blocks.count());
+        try testing.expectEqual(limit, blocks.most_active);
+        for (first.events.items) |event| switch (event) {
+            .response => |response| try testing.expect(response.outcome == .result),
+            else => {},
+        };
+    }
+}
+
+test "a running conversion continues after an interrupt and does not block a change of directory" {
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+    var blocks: BlockConversions = .init(io);
+    defer blocks.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try blocks.register(&builder);
+    const reg = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &reg;
+    var web: EventLog = .{ .io = io };
+    defer web.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{.{ .text = &.{"busy"}, .hold = true }}, options);
+    defer harness.deinit();
+    defer blocks.release.set(io);
+    try BlockConversions.attach(&harness, &web, "web", &.{"image/svg+xml"});
+
+    try harness.submit("go");
+    try harness.log.waitFor(.text_delta, 1);
+    blocks.release.reset();
+    try harness.sendFrom(web.deliveries(), try runAction("convert", "{\"lang\":\"dot\",\"data\":\"a\"}"));
+    try blocks.waitForCount(1);
+    try testing.expectEqual(.ok, try harness.roundTrip(try runAction("interrupt", "")));
+    harness.script.release();
+    try harness.waitIdle("");
+    try testing.expectEqual(.ok, try harness.roundTrip(try changeDir("s", path)));
+    try testing.expectEqual(1, web.count(.response));
+
+    blocks.release.set(io);
+    try web.waitFor(.response, 2);
+    const svg = "{\"mime\":\"image/svg+xml\",\"data\":\"<a>\"}";
+    try testing.expectEqualStrings(svg, BlockConversions.lastResult(&web));
 }

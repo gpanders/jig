@@ -25,6 +25,7 @@ const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
 const SurfaceViewChange = @import("../tools/registry.zig").SurfaceViewChange;
 const tools = @import("../tools/tools.zig");
 const Agent = @import("Agent.zig");
+const BlockConverter = @import("BlockConverter.zig");
 const cache = @import("cache.zig");
 const connection = @import("connection.zig");
 const Core = @import("core.zig").Core;
@@ -107,6 +108,8 @@ deliveries: u32 = 0,
 calls: Calls = .{},
 /// Cached extension actions, refreshed at startup and on `.actions_changed`.
 custom_actions: []const actions.Scoped = &.{},
+/// The code blocks that UIs asked to convert.
+blocks: BlockConverter = .{},
 open_dialogs: Dialogs = .{},
 /// The UI actions that wait for a reply, in the order they were sent.
 open_actions: std.ArrayList(OpenAction) = .empty,
@@ -1770,6 +1773,8 @@ pub fn main(core: *Core, root: *Session) void {
         actions.freeScopedList(core.gpa, self.custom_actions);
     }
     defer actions.freeList(core.gpa, root_agent.published);
+    defer self.blocks.deinit(core.gpa);
+    self.reloadBlocks();
     _ = self.refreshCustomActions();
     self.publish();
     self.syncAllIdleCompress();
@@ -2047,6 +2052,11 @@ pub fn main(core: *Core, root: *Session) void {
                 self.flushSurfaces();
                 self.syncIdleCompress(self.rootAgent());
             },
+            .block_converted => |job| {
+                self.blocks.finish(core, job);
+                self.answerBlock(job);
+                self.startBlocks();
+            },
             .resume_run => |resume_root| {
                 if (!self.tree.stopping) {
                     const head = self.rootAgent();
@@ -2147,6 +2157,9 @@ pub fn main(core: *Core, root: *Session) void {
         }
         if (self.restart_pending) self.tryPendingRestart();
     }
+    while (self.blocks.takeWaiter(core.gpa, null)) |reply| {
+        self.failMessage(reply, .action_failed, "jig is stopping");
+    }
     self.disarmCacheWarm();
     self.disarmIdleCompress();
     self.disarmWorkTimer();
@@ -2203,6 +2216,7 @@ fn drop(self: *Loop, serial: u32) void {
     const had_owner_or_ui = self.hasOwnerOrUi();
     if (self.core.owner.load(.acquire) == serial) self.core.owner.store(Core.no_owner, .release);
     self.clients.drop(self.core.gpa, serial);
+    while (self.blocks.takeWaiter(self.core.gpa, serial)) |_| {}
     self.clearClientSurfaceViews(serial);
     if (self.clients.uis.items.len == 0) self.disarmCacheWarm();
     var all = self.tree.iterate();
@@ -3110,9 +3124,10 @@ fn refreshCustomActions(self: *Loop) bool {
 }
 
 /// Contextual core actions that `agent` can run now: `recall`, `send_now`,
-/// `interrupt`, `compact`, `mcp_refresh`, `set_transcription_model`, and `stop`.
+/// `interrupt`, `compact`, `mcp_refresh`, `set_transcription_model`, `convert`,
+/// and `stop`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
-    assert(buffer.len >= 7);
+    assert(buffer.len >= 8);
     var count: usize = 0;
     const has_mcp_refresh = if (self.core.currentRegistry().dynamic) |dyn| dyn.refresh != null else false;
     const has_transcription_models = self.canSwitchTranscriptionModel();
@@ -3127,6 +3142,10 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         }
         if (has_transcription_models) {
             buffer[count] = actions.set_transcription_model;
+            count += 1;
+        }
+        if (self.blocks.available()) |convert| {
+            buffer[count] = convert;
             count += 1;
         }
         if (!self.tree.subtreeQuiescent(agent.number)) {
@@ -3158,6 +3177,10 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
     }
     if (has_transcription_models) {
         buffer[count] = actions.set_transcription_model;
+        count += 1;
+    }
+    if (self.blocks.available()) |convert| {
+        buffer[count] = convert;
         count += 1;
     }
     if (!self.tree.subtreeQuiescent(agent.number)) {
@@ -3449,6 +3472,9 @@ fn runNamedAction(
     if (std.mem.eql(u8, name, actions.mcp_refresh.name)) {
         return self.startMcpRefresh(args_json, reply);
     }
+    if (std.mem.eql(u8, name, actions.convert.name)) {
+        return self.convertBlock(agent, args_json, reply orelse return .unknown);
+    }
     if (std.mem.eql(u8, name, actions.set_transcription_model.name)) {
         return self.setTranscriptionModel(args_json);
     }
@@ -3532,6 +3558,57 @@ fn parseOptionalServerArg(gpa: Allocator, args_json: []const u8) error{ Invalid,
         .string => |s| if (s.len == 0) null else try gpa.dupe(u8, s),
         else => error.Invalid,
     };
+}
+
+fn convertBlock(self: *Loop, agent: *const Node, args_json: []const u8, reply: Reply) ActionRun {
+    const core = self.core;
+    if (self.blocks.available() == null) return .unknown;
+    if (self.tree.stopping) return .busy;
+    const parsed = std.json.parseFromSlice(actions.ConvertArgs, core.gpa, args_json, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => .busy,
+        else => .invalid,
+    };
+    defer parsed.deinit();
+    const outcome = self.blocks.request(core, reply, .{
+        .agent_id = agent.id,
+        .ui = self.clients.uiName(reply.to.serial) orelse "",
+        .accept = self.clients.acceptOf(reply.to.serial),
+        .args = parsed.value,
+    }) catch return .busy;
+    switch (outcome) {
+        .pending => self.startBlocks(),
+        .ready => |json| self.answer(reply, .{ .action_run = .{ .text = json } }),
+        .busy => return .busy,
+        .invalid => return .invalid,
+    }
+    return .pending;
+}
+
+/// Starts the conversions that wait, or refuses them when none can start.
+fn startBlocks(self: *Loop) void {
+    if (self.blocks.start(self.core)) return;
+    while (self.blocks.takeQueued()) |job| {
+        for (job.waiters.items) |reply| self.fail(reply, .busy);
+        job.destroy(self.core.gpa);
+    }
+}
+
+fn answerBlock(self: *Loop, job: *BlockConverter.Job) void {
+    const gpa = self.core.gpa;
+    defer job.destroy(gpa);
+    for (job.waiters.items) |reply| {
+        const json = gpa.dupe(u8, job.result orelse "") catch {
+            self.fail(reply, .busy);
+            continue;
+        };
+        self.answer(reply, .{ .action_run = .{ .text = json } });
+    }
+}
+
+fn reloadBlocks(self: *Loop) void {
+    self.blocks.reload(self.core.gpa, self.core.currentRegistry()) catch self.lose(self.rootAgent(), .actions);
 }
 
 fn startMcpRefresh(self: *Loop, args_json: []const u8, reply: ?Reply) ActionRun {
@@ -4305,6 +4382,8 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
         if (changed.len > 0) self.send(.{ .vars = .{ .text = changed } }) else core.gpa.free(changed);
     } else |_| {}
 
+    self.reloadBlocks();
+    self.publish();
     self.refreshAttachedUis();
     self.answer(event.reply, .{ .restart = .reloaded });
 }
@@ -5392,6 +5471,7 @@ fn detach(self: *Loop, reply: Reply) void {
     const gpa = self.core.gpa;
     if (self.clients.pendingIndex(reply.to.serial)) |index| self.clients.dropAttach(gpa, index);
     self.clients.removeUi(gpa, reply.to.serial);
+    while (self.blocks.takeWaiter(gpa, reply.to.serial)) |waiter| self.fail(waiter, .detached);
     self.clearClientSurfaceViews(reply.to.serial);
     if (self.clients.uis.items.len == 0) self.disarmCacheWarm();
     self.syncAttachedUis();

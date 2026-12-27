@@ -323,6 +323,22 @@ pub const set_transcription_model: Available = .{
     .params = &set_transcription_model_params,
 };
 
+/// Parameters for the built-in `convert` action. The core lists the languages
+/// of the registered converters as the options of `lang`.
+pub const convert_params = [_]Param{
+    .{ .name = "lang", .label = "Language", .kind = .choice },
+    .{ .name = "data", .label = "Text" },
+    .{ .name = "options", .label = "Options", .required = false, .prompt = false },
+};
+/// Converts a fenced code block to a MIME type that the calling UI accepts.
+pub const convert: Available = .{
+    .name = "convert",
+    .label = "Convert code block",
+    .description = "Convert a code block with an extension's converter",
+    .params = &convert_params,
+    .hidden = true,
+};
+
 /// Arguments for the built-in `compact` action.
 pub const CompactArgs = struct {
     /// Optional custom instructions for the compaction summary.
@@ -343,6 +359,24 @@ pub const SetTranscriptionModelArgs = struct {
     pub const automatic = "auto";
 };
 
+/// Arguments for the built-in `convert` action.
+pub const ConvertArgs = struct {
+    /// Language of the code block.
+    lang: []const u8,
+    /// Text of the code block.
+    data: []const u8,
+    /// Any JSON value. The core passes it to the converter without reading it.
+    options: Json = .{},
+};
+
+/// The converted form of a code block.
+pub const ConvertResult = struct {
+    /// MIME type of `data`, one that the UI accepts.
+    mime: []const u8,
+    /// Text, or base64 when the type is binary.
+    data: []const u8,
+};
+
 /// Typed arguments for built-in core actions that accept structured payloads.
 pub const CoreArgs = union(enum) {
     /// Arguments for `compact`.
@@ -351,6 +385,8 @@ pub const CoreArgs = union(enum) {
     mcp_refresh: McpRefreshArgs,
     /// Arguments for `set_transcription_model`.
     set_transcription_model: SetTranscriptionModelArgs,
+    /// Arguments for `convert`.
+    convert: ConvertArgs,
 };
 
 /// Typed return values for built-in core actions that return structured payloads.
@@ -361,6 +397,8 @@ pub const CoreResult = union(enum) {
     mcp_refresh,
     /// `set_transcription_model` returns null.
     set_transcription_model,
+    /// `convert` returns null when no converter returned a type that the UI accepts.
+    convert: ?ConvertResult,
 };
 
 /// Dispatches the functions of extension actions asynchronously.

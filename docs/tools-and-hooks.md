@@ -575,24 +575,38 @@ jig.converter {
   from = "image/svg+xml",
   to = "image/png",
   execute = function(_, input)
-    if not input.path then return nil end
-    local dir = jig.fs.tempdir("jig-svg-")
-    if not dir then return nil end
-    local out = jig.fs.path.join(dir, "out.png")
-    local res = jig.exec({ "resvg", "--width", "1200", input.path, out }, { timeout = 8 })
-    local bytes = res and res.ok and jig.fs.read(out) or nil
-    jig.fs.remove(dir, { recursive = true })
-    return bytes
+    local res = jig.exec({ "resvg", "--width", "1200", "-", "-c" }, { stdin = input.data, timeout = 8 })
+    return res and res.ok and res.stdout or nil
   end,
 }
 ```
+
+Attached UIs request conversions of fenced code blocks when they show a block whose language has a converter. The TUI accepts `image/png` in terminals with Kitty graphics. The web UI accepts SVG, HTML, and images. When no converter for the language returns a type that the UI accepts, Jig runs a second converter on the output of the first. With this converter and the one above, `dot` blocks show as diagrams in both UIs:
+
+```lua
+jig.converter {
+  from = { lang = { "dot", "graphviz" } },
+  to = "image/svg+xml",
+  execute = function(_, input)
+    local dark = input.options and input.options.theme_mode == "dark"
+    local color = dark and "#dddddd" or "#333333"
+    local res = jig.exec({
+      "dot", "-Tsvg", "-Gbgcolor=transparent",
+      "-Ncolor=" .. color, "-Nfontcolor=" .. color, "-Ecolor=" .. color, "-Efontcolor=" .. color,
+    }, { stdin = input.data, timeout = 8 })
+    return res and res.ok and res.stdout or nil
+  end,
+}
+```
+
+Converters run outside the sandbox on text that a model wrote. Some diagram tools read files or fetch URLs that the text names. Disable that in the command that the converter runs.
 
 - `from`: one of these forms:
   - A source MIME type or pattern, such as `"text/html"` or `"image/*"`.
   - A list of MIME types or patterns.
   - A table with `mime`, `lang`, or both, such as `{ lang = { "dot", "graphviz" }, mime = "text/vnd.graphviz" }`. Each field is a string or a list. With both, either one can match. `lang` matches the language of a fenced code block without regard to case. It cannot contain `/` or whitespace.
 - `to`: concrete output MIME type (such as `"image/png"` or `"text/markdown"`).
-- `execute(ctx, input)`: receives `{ mime?, lang?, data, path?, to, options?, ui? }`. `mime` is set for a MIME source and `lang` for a fenced code block. When a UI requests the conversion, `ui` is its name and `options` holds its options, decoded from JSON. Return raw bytes, `{ data = bytes }`, `{ path = out_path }` (up to 5 MiB; relative paths resolve against the calling agent's working directory), or `nil` to pass to the next matching converter.
+- `execute(ctx, input)`: receives `{ mime?, lang?, data, path?, to, options?, ui? }`. `mime` is set for a MIME source and `lang` for a fenced code block. When a UI requests the conversion, `ui` is its name and `options` holds its options, decoded from JSON. The bundled UIs send `{ theme_mode = "dark" }` or `{ theme_mode = "light" }` for a fenced code block. Return raw bytes, `{ data = bytes }`, `{ path = out_path }` (up to 5 MiB; relative paths resolve against the calling agent's working directory), or `nil` to pass to the next matching converter.
 
 Jig caches converted artifacts beside the source artifact under `<session id>/artifacts/` and records them in the journal so replaying the session does not re-run the converter.
 
