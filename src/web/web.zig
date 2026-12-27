@@ -1158,7 +1158,7 @@ pub const App = struct {
     fn searchSessionsJson(self: *App, arena: Allocator, query: []const u8) ![]const u8 {
         const max_search_results = 50;
         const matches: []const session_dirs.SearchMatch = if (self.cores.sessions_root) |root|
-            try session_dirs.search(arena, self.io, root, query, max_search_results)
+            try session_dirs.search(self.gpa, arena, self.io, root, query, max_search_results)
         else
             &.{};
         var out: Io.Writer.Allocating = .init(arena);

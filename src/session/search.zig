@@ -279,15 +279,27 @@ fn scan(gpa: Allocator, arena: Allocator, source: anytype, query: *const Query, 
 }
 
 /// `text` as the inside of a JSON string.
-fn escapedText(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+pub fn escapedText(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var out: Io.Writer.Allocating = .init(arena);
     std.json.Stringify.encodeJsonStringChars(text, .{}, &out.writer) catch return error.OutOfMemory;
     return out.written();
 }
 
+/// Whether a record with `tag` can hold an entry with text.
+pub fn hasText(tag: std.meta.Tag(Journal.Record)) bool {
+    return kindsOf(tag).count() > 0 and tag != .compaction;
+}
+
 /// Whether a record with `tag` can hold an entry of a kind that `query` finds.
 fn canMatch(query: *const Query, tag: std.meta.Tag(Journal.Record)) bool {
-    var held: Kinds = switch (tag) {
+    var held = kindsOf(tag);
+    held.setIntersection(query.kinds);
+    if (query.tool != null) held.setIntersection(.initMany(&.{ .tool_call, .tool_result }));
+    return held.count() > 0;
+}
+
+fn kindsOf(tag: std.meta.Tag(Journal.Record)) Kinds {
+    return switch (tag) {
         .user => .initMany(&.{ .user_message, .post }),
         .assistant => .initMany(&.{ .reply, .thinking, .tool_call }),
         .tool_call => .initOne(.tool_call),
@@ -307,9 +319,6 @@ fn canMatch(query: *const Query, tag: std.meta.Tag(Journal.Record)) bool {
         .unknown,
         => .empty,
     };
-    held.setIntersection(query.kinds);
-    if (query.tool != null) held.setIntersection(.initMany(&.{ .tool_call, .tool_result }));
-    return held.count() > 0;
 }
 
 fn timeOf(record: *const Journal.Record) ?i64 {

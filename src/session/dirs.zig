@@ -5,8 +5,8 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const content = @import("../protocol/content.zig");
 const Journal = @import("Journal.zig");
+const journal_search = @import("search.zig");
 
 /// The directory that holds the session directories of all projects.
 pub fn root(arena: Allocator, env: *const std.process.Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
@@ -612,13 +612,14 @@ pub const SearchMatch = struct {
 };
 
 const max_search_terms = 16;
-const max_search_line = 256 * 1024;
+const max_search_line = 64 * 1024 * 1024;
 const max_snippet_bytes = 120;
 
 /// Searches saved session journals under `root_path` for whitespace-separated
 /// case-insensitive terms in `query`, returning up to `max_results` matches
-/// sorted newest first by session ID.
+/// sorted newest first by session ID. The matches are in `arena`.
 pub fn search(
+    gpa: Allocator,
     arena: Allocator,
     io: Io,
     root_path: []const u8,
@@ -654,7 +655,7 @@ pub fn search(
         while (try entries.next(io)) |entry| {
             const session = sessionId(entry.name) orelse continue;
             if (replaced(io, sub, entry.name)) continue;
-            if (try searchFile(arena, io, sub, entry.name, terms)) |snippet| {
+            if (try searchFile(gpa, arena, io, sub, entry.name, terms)) |snippet| {
                 const id = try arena.dupe(u8, session);
                 try results.append(arena, .{ .id = id, .snippet = snippet });
             }
@@ -670,6 +671,7 @@ fn searchMatchNewer(_: void, a: SearchMatch, b: SearchMatch) bool {
 }
 
 fn searchFile(
+    gpa: Allocator,
     arena: Allocator,
     io: Io,
     dir: Io.Dir,
@@ -681,106 +683,105 @@ fn searchFile(
 
     var read_buf: [8192]u8 = undefined;
     var session_reader: SessionReader = undefined;
-    try session_reader.init(arena, io, file, name, &read_buf);
-    defer session_reader.deinit(arena);
+    try session_reader.init(gpa, io, file, name, &read_buf);
+    defer session_reader.deinit(gpa);
     const reader = session_reader.interface();
-    var scratch_state: std.heap.ArenaAllocator = .init(arena);
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
     defer scratch_state.deinit();
-    var line: Io.Writer.Allocating = .init(arena);
+    var line: Io.Writer.Allocating = .init(gpa);
     defer line.deinit();
+    var hidden: HiddenCalls = .{ .arena = .init(gpa) };
+    defer hidden.arena.deinit();
 
     const all_mask: u16 = @intCast((@as(u32, 1) << @intCast(terms.len)) - 1);
     var matched_mask: u16 = 0;
     var best_snippet: ?[]const u8 = null;
     var best_priority: u8 = 0;
+    const escaped = try arena.alloc([]const u8, terms.len);
+    for (escaped, terms) |*slot, term| slot.* = try journal_search.escapedText(arena, term);
 
-    const max_scan_lines = 100_000;
-    for (0..max_scan_lines) |_| {
+    var eof = false;
+    while (!eof) {
         line.clearRetainingCapacity();
-        var complete = true;
-        const limit: Io.Limit = .limited(max_search_line);
-        _ = reader.streamDelimiterLimit(&line.writer, '\n', limit) catch |err| switch (err) {
+        _ = reader.streamDelimiterLimit(&line.writer, '\n', .limited(max_search_line)) catch |err| switch (err) {
             error.StreamTooLong => {
-                complete = false;
                 _ = reader.discardDelimiterInclusive('\n') catch break;
+                continue;
             },
             error.WriteFailed => return error.OutOfMemory,
             else => break,
         };
-        var eof = false;
-        if (complete) _ = reader.takeByte() catch {
+        _ = reader.takeByte() catch {
             eof = true;
         };
         const raw = line.written();
-        if (raw.len == 0) {
-            if (eof) break;
-            continue;
-        }
-
+        try hidden.note(raw);
+        if (!hasAnyTerm(raw, terms) and !hasAnyTerm(raw, escaped)) continue;
         const kind = Journal.recordType(raw) orelse continue;
-        const is_title = std.mem.eql(u8, kind, "title");
-        const is_post = std.mem.eql(u8, kind, "post");
-        const is_event = std.mem.eql(u8, kind, "event");
-        const is_primary = is_title or
-            std.mem.eql(u8, kind, "user") or
-            std.mem.eql(u8, kind, "assistant") or
-            is_post or
-            is_event;
-        const is_tool = !is_primary and std.mem.eql(u8, kind, "tool_result");
-        if (!is_primary and !is_tool) continue;
-
-        if (!hasAnyTerm(raw, terms)) continue;
+        const tag = std.meta.stringToEnum(std.meta.Tag(Journal.Record), kind) orelse continue;
+        if (!journal_search.hasText(tag) and tag != .title) continue;
 
         _ = scratch_state.reset(.retain_capacity);
         const scratch = scratch_state.allocator();
-        const text: []const u8 = if (complete) blk: {
-            if (is_title) {
-                const parsed = Journal.parseLine(struct { title: []const u8 }, scratch, raw) catch break :blk "";
-                break :blk parsed.title;
-            } else if (is_post) {
-                const PostText = struct { text: []const u8 = "", visibility: Journal.Post.Visibility = .both };
-                const parsed = Journal.parseLine(PostText, scratch, raw) catch break :blk "";
-                break :blk if (parsed.visibility == .agent) "" else parsed.text;
-            } else if (is_event) {
-                const EventText = struct { text: []const u8 = "", visible: bool = false };
-                const parsed = Journal.parseLine(EventText, scratch, raw) catch break :blk "";
-                break :blk if (parsed.visible) parsed.text else "";
-            } else if (is_tool) {
-                const parsed = Journal.parseLine(struct { parts: content.Body }, scratch, raw) catch break :blk "";
-                break :blk content.bodyText(scratch, parsed.parts) catch break :blk "";
-            } else {
-                const parsed = Journal.parseLine(struct { text: []const u8 }, scratch, raw) catch break :blk "";
-                break :blk parsed.text;
+        const record = Journal.parseRecord(scratch, tag, raw) catch continue;
+        const entries: []const journal_search.Entry = switch (record) {
+            .title => |title| &.{.{ .kind = .user_message, .texts = .{ title.title, "" } }},
+            else => try journal_search.transcriptEntries(scratch, &record),
+        };
+        for (entries) |entry| for (entry.texts) |text| {
+            if (entry.kind == .tool_result and hidden.ids.contains(entry.call_id)) continue;
+            var first_hit: ?usize = null;
+            var text_mask: u16 = 0;
+            for (terms, 0..) |term, i| {
+                const position = findIgnoreCase(text, term) orelse continue;
+                text_mask |= @as(u16, 1) << @intCast(i);
+                if (first_hit == null) first_hit = position;
             }
-        } else if (std.mem.eql(u8, kind, "user"))
-            extractJsonStringField(scratch, raw, "\"text\":") catch ""
-        else
-            "";
-        if (text.len == 0) continue;
+            const position = first_hit orelse continue;
+            matched_mask |= text_mask;
 
-        var first_hit: ?usize = null;
-        var line_mask: u16 = 0;
-        for (terms, 0..) |term, i| {
-            if (findIgnoreCase(text, term)) |pos| {
-                line_mask |= @as(u16, 1) << @intCast(i);
-                if (first_hit == null) first_hit = pos;
+            const spoken: u8 = switch (entry.kind) {
+                .user_message, .reply, .post => 2,
+                .thinking, .tool_call, .tool_result, .compaction => 1,
+            };
+            const priority = spoken + (if (text_mask == all_mask) @as(u8, 2) else 0);
+            if (priority > best_priority) {
+                best_priority = priority;
+                best_snippet = try formatSnippet(arena, text, position);
             }
-        }
-        if (line_mask == 0) continue;
-        matched_mask |= line_mask;
-
-        const priority: u8 = (if (is_primary) @as(u8, 2) else 1) + (if (line_mask == all_mask) @as(u8, 2) else 0);
-        if (priority > best_priority) {
-            best_priority = priority;
-            best_snippet = try formatSnippet(arena, text, first_hit.?);
-        }
+        };
         if (matched_mask == all_mask and best_priority >= 4) break;
-        if (eof) break;
     }
 
     if (matched_mask != all_mask) return null;
     return best_snippet orelse "";
 }
+
+/// The ids of the calls that the transcript does not show.
+const HiddenCalls = struct {
+    arena: std.heap.ArenaAllocator,
+    ids: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// Adds the hidden calls of the record in `line`.
+    fn note(self: *HiddenCalls, line: []const u8) Allocator.Error!void {
+        if (std.mem.find(u8, line, "\"shown\":false") == null) return;
+        const kind = Journal.recordType(line) orelse return;
+        const tag = std.meta.stringToEnum(std.meta.Tag(Journal.Record), kind) orelse return;
+        if (tag != .assistant and tag != .tool_call) return;
+        const arena = self.arena.allocator();
+        const record = Journal.parseRecord(arena, tag, line) catch return;
+        switch (record) {
+            .tool_call => |*call| if (call.shown == .nothing) {
+                try self.ids.put(arena, try arena.dupe(u8, call.call_id), {});
+            },
+            .assistant => |*assistant| for (assistant.calls) |*call| {
+                const shown = call.shown orelse continue;
+                if (shown == .nothing) try self.ids.put(arena, try arena.dupe(u8, call.id), {});
+            },
+            else => {},
+        }
+    }
+};
 
 fn hasAnyTerm(haystack: []const u8, terms: []const []const u8) bool {
     for (terms) |term| {
@@ -1767,28 +1768,86 @@ test "search matches multi-word queries across user, assistant, title, and tool_
     try j.setTitle("Quarterly Quartz Audit");
     j.close();
 
-    const both = try search(arena, io, state, "quartz", 10);
+    const both = try search(testing.allocator, arena, io, state, "quartz", 10);
     try testing.expectEqual(@as(usize, 2), both.len);
     try testing.expectEqualStrings(s2, both[0].id);
     try testing.expectEqualStrings(s1, both[1].id);
     try testing.expect(findIgnoreCase(both[0].snippet, "quartz") != null);
 
-    const post_hit = try search(arena, io, state, "sapphire", 10);
+    const post_hit = try search(testing.allocator, arena, io, state, "sapphire", 10);
     try testing.expectEqual(@as(usize, 1), post_hit.len);
     try testing.expectEqualStrings(s2, post_hit[0].id);
 
-    const hidden_hit = try search(arena, io, state, "obsidian", 10);
+    const hidden_hit = try search(testing.allocator, arena, io, state, "obsidian", 10);
     try testing.expectEqual(@as(usize, 0), hidden_hit.len);
 
-    const data_hit = try search(arena, io, state, "topaz", 10);
+    const data_hit = try search(testing.allocator, arena, io, state, "topaz", 10);
     try testing.expectEqual(@as(usize, 0), data_hit.len);
 
-    const narrow = try search(arena, io, state, "QUARTZ backoff", 10);
+    const narrow = try search(testing.allocator, arena, io, state, "QUARTZ backoff", 10);
     try testing.expectEqual(@as(usize, 1), narrow.len);
     try testing.expectEqualStrings(s1, narrow[0].id);
 
-    const none = try search(arena, io, state, "nonexistent-needle", 10);
+    const none = try search(testing.allocator, arena, io, state, "nonexistent-needle", 10);
     try testing.expectEqual(@as(usize, 0), none.len);
+}
+
+test "search leaves out the results of hidden calls" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const dir = try openDir(io, state, base);
+    defer dir.close(io);
+    var journal: Journal = undefined;
+    try journal.create(io, dir, "20260102T070000-abcdef11", base);
+    _ = try journal.assistant("fake", .{ .text = "", .tool_calls = &.{
+        .{ .id = "c1", .name = "quiet", .args_json = "{}" },
+        .{ .id = "c2", .name = "bash", .args_json = "{}" },
+    } }, &.{ .nothing, .{ .view = .{ .summary = .{ .text = "ls" } } } }, 1);
+    _ = try journal.toolResult("c1", false, .{ .text = "sapphire" }, &.{}, 2);
+    _ = try journal.toolResult("c2", false, .{ .text = "quartz" }, &.{}, 3);
+    journal.close();
+
+    try testing.expectEqual(0, (try search(testing.allocator, arena, io, state, "sapphire", 10)).len);
+    try testing.expectEqual(1, (try search(testing.allocator, arena, io, state, "quartz", 10)).len);
+}
+
+test "search finds quoted text and text in long records" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const dir = try openDir(io, state, base);
+    defer dir.close(io);
+
+    const id = "20260102T070000-abcdef11";
+    var journal: Journal = undefined;
+    try journal.create(io, dir, id, base);
+    _ = try journal.user(.{ .text = "why does C:\\temp\\log say \"no entry\"" }, 0);
+    const long = try arena.alloc(u8, 300 * 1024);
+    @memset(long, 'x');
+    _ = try journal.assistant("fake", .{
+        .text = try std.mem.concat(arena, u8, &.{ long, " sapphire" }),
+        .tool_calls = &.{},
+    }, &.{}, 0);
+    journal.close();
+
+    for ([_][]const u8{ "\"no", "c:\\temp\\log", "sapphire" }) |query| {
+        const found = try search(testing.allocator, arena, io, state, query, 10);
+        try testing.expectEqual(1, found.len);
+        try testing.expect(findIgnoreCase(found[0].snippet, query) != null);
+    }
 }
 
 test "a compressed session is listed, searched, found, continued and deleted" {
@@ -1828,7 +1887,7 @@ test "a compressed session is listed, searched, found, continued and deleted" {
     try testing.expectEqualStrings("Investigate the quartz timer", items[0].preview);
     try testing.expect(!items[0].locked);
 
-    const found = try search(arena, io, state, "quartz timer", 10);
+    const found = try search(testing.allocator, arena, io, state, "quartz timer", 10);
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings(cold, found[0].id);
     try testing.expectEqualStrings(proj, (try findSessionCwd(arena, io, state, cold)).?);
@@ -1910,7 +1969,7 @@ test "user prompts with large inline images remain previewable and searchable" {
     const dir = try openDir(io, state, proj);
     defer dir.close(io);
 
-    const big_img = try arena.alloc(u8, max_search_line + 1024);
+    const big_img = try arena.alloc(u8, 512 * 1024);
     @memset(big_img, 'A');
     const sid = "20260102T110000-abcdef55";
     var j: Journal = undefined;
@@ -1926,7 +1985,7 @@ test "user prompts with large inline images remain previewable and searchable" {
     try testing.expectEqual(1, items.len);
     try testing.expectEqualStrings("Check this sapphire diagram", items[0].preview);
 
-    const found = try search(arena, io, state, "sapphire diagram", 10);
+    const found = try search(testing.allocator, arena, io, state, "sapphire diagram", 10);
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings(sid, found[0].id);
 }
