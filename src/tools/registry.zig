@@ -111,7 +111,7 @@ pub const Converter = struct {
     ctx: ?*anyopaque = null,
     from: From,
     to: []const u8,
-    execute: *const fn (
+    convert: *const fn (
         ctx: ?*anyopaque,
         arena: Allocator,
         run: tools.Context.Metadata,
@@ -959,7 +959,7 @@ pub const Registry = struct {
         var diagnostics: Diagnostics = .{};
         var input: Converter.Input = .{ .request = request, .to = entry.to };
         input.request.source = source;
-        return entry.execute(entry.ctx, arena, about, input, abort, &diagnostics) catch |err| {
+        return entry.convert(entry.ctx, arena, about, input, abort, &diagnostics) catch |err| {
             const aborted = if (abort) |latch| latch.isSet() else false;
             if (err == error.Interrupted and aborted) return error.Interrupted;
             converterFailed(notify, entry.*, err, &diagnostics);

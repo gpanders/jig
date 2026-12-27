@@ -7316,8 +7316,8 @@ fn registerConverter(state_or_null: ?State) callconv(.c) c_int {
     const to_mime = arena.dupe(u8, raw_to) catch outOfMemory(state);
     c.lua_settop(state, 1);
 
-    if (c.lua_getfield(state, 1, "execute") != c.LUA_TFUNCTION) {
-        lua.raise(state, "jig.converter: execute must be a function", .{});
+    if (c.lua_getfield(state, 1, "convert") != c.LUA_TFUNCTION) {
+        lua.raise(state, "jig.converter: convert must be a function", .{});
     }
     const name = hookLocation(state, arena);
     const kept = arena.create(LuaHook) catch outOfMemory(state);
@@ -7327,7 +7327,7 @@ fn registerConverter(state_or_null: ?State) callconv(.c) c_int {
         .ctx = kept,
         .from = from,
         .to = to_mime,
-        .execute = convertWithLua,
+        .convert = convertWithLua,
     }) catch outOfMemory(state);
     return 0;
 }
@@ -15027,7 +15027,7 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
             \\jig.converter {{
             \\  from = "text/html",
             \\  to = "image/png",
-            \\  execute = function(_, input)
+            \\  convert = function(_, input)
             \\    called = called + 1
             \\    if input.data == "skip" then return nil end
             \\    return "\137PNG\r\n\26\nfrom-string"
@@ -15036,7 +15036,7 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
             \\jig.converter {{
             \\  from = {{ "text/html", "image/svg+xml" }},
             \\  to = "image/png",
-            \\  execute = function(_, input)
+            \\  convert = function(_, input)
             \\    called = called + 1
             \\    if input.mime == "text/html" then
             \\      return {{ data = "\137PNG\r\n\26\nfallback-data" }}
@@ -15047,7 +15047,7 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
             \\jig.converter {{
             \\  from = "image/*",
             \\  to = "text/markdown",
-            \\  execute = function()
+            \\  convert = function()
             \\    called = called + 100
             \\    return "should-not-run"
             \\  end,
@@ -15110,10 +15110,10 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
         try t.loadClean("assert(called == 4)");
 
         try t.loadClean(
-            \\local ok1, e1 = pcall(jig.converter, { from = "text/html", to = "image/*", execute = function() end })
+            \\local ok1, e1 = pcall(jig.converter, { from = "text/html", to = "image/*", convert = function() end })
             \\assert(not ok1 and e1:find("valid concrete MIME type", 1, true))
-            \\local ok3, e3 = pcall(jig.converter, { from = "text/html", to = "image/png", execute = 1 })
-            \\assert(not ok3 and e3:find("execute must be a function", 1, true))
+            \\local ok3, e3 = pcall(jig.converter, { from = "text/html", to = "image/png", convert = 1 })
+            \\assert(not ok3 and e3:find("convert must be a function", 1, true))
         );
     }
 }
@@ -15133,7 +15133,7 @@ test "jig.converter matches the language of a fenced code block without regard t
             \\jig.converter {
             \\  from = { lang = "Dot" },
             \\  to = "image/svg+xml",
-            \\  execute = function(_, input)
+            \\  convert = function(_, input)
             \\    inputs[#inputs + 1] = input
             \\    return nil
             \\  end,
@@ -15141,7 +15141,7 @@ test "jig.converter matches the language of a fenced code block without regard t
             \\jig.converter {
             \\  from = { lang = { "dot", "graphviz" }, mime = "text/vnd.graphviz" },
             \\  to = "image/svg+xml",
-            \\  execute = function(_, input)
+            \\  convert = function(_, input)
             \\    inputs[#inputs + 1] = input
             \\    return "<svg/>"
             \\  end,
@@ -15198,7 +15198,7 @@ test "a converter fails with a notice when the options are invalid JSON" {
             \\jig.converter {
             \\  from = { lang = "dot" },
             \\  to = "image/svg+xml",
-            \\  execute = function() return "<svg/>" end,
+            \\  convert = function() return "<svg/>" end,
             \\}
         );
         const made = t.builder.registry();
@@ -15228,7 +15228,7 @@ test "jig.converter validates from" {
         defer t.deinit();
         try t.loadClean(
             \\local function register(from)
-            \\  return pcall(jig.converter, { from = from, to = "image/png", execute = function() end })
+            \\  return pcall(jig.converter, { from = from, to = "image/png", convert = function() end })
             \\end
             \\for _, from in ipairs {
             \\  "image/svg+xml", "image/*", "*/*", { "text/html", "image/*" },
@@ -23242,7 +23242,7 @@ test "surface converter runs Lua jig.converter from Lua jig.action without deadl
         \\jig.converter({
         \\  from = "image/svg+xml",
         \\  to = "image/png",
-        \\  execute = function(_, input)
+        \\  convert = function(_, input)
         \\    assert(input.mime == "image/svg+xml")
         \\    assert(input.data:find("<svg>", 1, true) ~= nil)
         \\    convert_calls = convert_calls + 1
@@ -23374,7 +23374,7 @@ test "surface converter interrupts blocking Lua jig.converter on core stop witho
         \\jig.converter({
         \\  from = "image/svg+xml",
         \\  to = "image/png",
-        \\  execute = function()
+        \\  convert = function()
         \\    jig.notify("converter-entered")
         \\    jig.time.sleep(60)
         \\    return { mime = "image/png", data = "\137PNG\r\n\26\nlate" }

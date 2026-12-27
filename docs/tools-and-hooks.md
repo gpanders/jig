@@ -574,7 +574,7 @@ Register converters during `init.lua` with `jig.converter`. A converter accepts 
 jig.converter {
   from = "image/svg+xml",
   to = "image/png",
-  execute = function(_, input)
+  convert = function(_, input)
     local res = jig.exec({ "resvg", "--width", "1200", "-", "-c" }, { stdin = input.data, timeout = 8 })
     return res and res.ok and res.stdout or nil
   end,
@@ -587,7 +587,7 @@ Attached UIs request conversions of fenced code blocks when they show a block wh
 jig.converter {
   from = { lang = { "dot", "graphviz" } },
   to = "image/svg+xml",
-  execute = function(_, input)
+  convert = function(_, input)
     local options = input.options or {}
     local roles = options.roles or {}
     local text = roles.normal or (options.theme_mode == "dark" and "#dddddd" or "#333333")
@@ -608,7 +608,7 @@ Converters run outside the sandbox on text that a model wrote. Some diagram tool
   - A list of MIME types or patterns.
   - A table with `mime`, `lang`, or both, such as `{ lang = { "dot", "graphviz" }, mime = "text/vnd.graphviz" }`. Each field is a string or a list. With both, either one can match. `lang` matches the language of a fenced code block without regard to case. It cannot contain `/` or whitespace.
 - `to`: concrete output MIME type (such as `"image/png"` or `"text/markdown"`).
-- `execute(ctx, input)`: receives `{ mime?, lang?, data, path?, to, options?, ui? }`. `mime` is set for a MIME source and `lang` for a fenced code block. When a UI requests the conversion, `ui` is its name and `options` holds its options, decoded from JSON. For a fenced code block, the bundled UIs send the [colors of their theme](#converter-colors). Return raw bytes, `{ data = bytes }`, `{ path = out_path }` (up to 5 MiB; relative paths resolve against the calling agent's working directory), or `nil` to pass to the next matching converter.
+- `convert(ctx, input)`: receives `{ mime?, lang?, data, path?, to, options?, ui? }`. `mime` is set for a MIME source and `lang` for a fenced code block. When a UI requests the conversion, `ui` is its name and `options` holds its options, decoded from JSON. For a fenced code block, the bundled UIs send the [colors of their theme](#converter-colors). Return raw bytes, `{ data = bytes }`, `{ path = out_path }` (up to 5 MiB; relative paths resolve against the calling agent's working directory), or `nil` to pass to the next matching converter.
 
 Jig caches converted artifacts beside the source artifact under `<session id>/artifacts/` and records them in the journal so replaying the session does not re-run the converter.
 

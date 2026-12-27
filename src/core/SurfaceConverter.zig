@@ -988,7 +988,7 @@ test "SurfaceConverter prepare and patchBody traverse nested Part.parts" {
         .name = "svg-to-png",
         .from = .{ .mime = &.{content.mime_svg} },
         .to = "image/png",
-        .execute = DummyConverter.run,
+        .convert = DummyConverter.run,
     });
     const reg = builder.registry();
 

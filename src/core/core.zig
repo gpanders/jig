@@ -29079,7 +29079,7 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
             .name = "html-to-png",
             .from = .{ .mime = &.{tools.content.mime_html} },
             .to = "image/png",
-            .execute = Renderer.convert,
+            .convert = Renderer.convert,
         });
         const reg = builder.registry();
 
@@ -32878,7 +32878,7 @@ test "surface converter converts image/svg+xml asynchronously, updates journal, 
             .ctx = &state,
             .from = .{ .mime = &.{ tools.content.mime_svg, "image/webp" } },
             .to = "image/png",
-            .execute = ConvertState.convert,
+            .convert = ConvertState.convert,
         });
         const reg = builder.registry();
 
@@ -33095,7 +33095,7 @@ test "surface converter cancels and drains cleanly on surface removal and core s
             .ctx = &blocker,
             .from = .{ .mime = &.{tools.content.mime_svg} },
             .to = "image/png",
-            .execute = ConvertBlocker.convert,
+            .convert = ConvertBlocker.convert,
         });
         const reg = builder.registry();
         var options = testOptions(&.{});
@@ -33127,7 +33127,7 @@ test "surface converter cancels and drains cleanly on surface removal and core s
             .ctx = &blocker,
             .from = .{ .mime = &.{tools.content.mime_svg} },
             .to = "image/png",
-            .execute = ConvertBlocker.convert,
+            .convert = ConvertBlocker.convert,
         });
         const reg = builder.registry();
         var options = testOptions(&.{});
@@ -33184,7 +33184,7 @@ test "surface converter converts nested image/svg+xml child part asynchronously 
             .name = "nested-svg-to-png",
             .from = .{ .mime = &.{tools.content.mime_svg} },
             .to = "image/png",
-            .execute = NestedConverter.convert,
+            .convert = NestedConverter.convert,
         });
         const reg = builder.registry();
 
@@ -34566,21 +34566,21 @@ const BlockConversions = struct {
             .ctx = self,
             .from = .{ .lang = &.{ "dot", "graphviz" } },
             .to = tools.content.mime_svg,
-            .execute = convert,
+            .convert = convert,
         });
         try builder.converter(.{
             .name = "svg-to-png",
             .ctx = self,
             .from = .{ .mime = &.{tools.content.mime_svg} },
             .to = "image/png",
-            .execute = convert,
+            .convert = convert,
         });
         try builder.converter(.{
             .name = "dead-end",
             .ctx = self,
             .from = .{ .lang = &.{"stuck"} },
             .to = "application/pdf",
-            .execute = convert,
+            .convert = convert,
         });
     }
 
@@ -34822,7 +34822,7 @@ test "convert skips an output that the UI cannot use" {
         .name = "unusable",
         .from = .{ .lang = &.{"dot"} },
         .to = tools.content.mime_svg,
-        .execute = Outputs.convert,
+        .convert = Outputs.convert,
     });
     try blocks.register(&builder);
     const reg = builder.registry();
