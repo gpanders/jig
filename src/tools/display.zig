@@ -2,7 +2,6 @@
 
 const std = @import("std");
 
-const Latch = @import("../base/Latch.zig");
 const schema = @import("schema.zig");
 const tools = @import("tools.zig");
 const max_bytes = tools.content.max_image_bytes;
@@ -104,7 +103,6 @@ const ResolvedPayload = struct {
 
 pub fn execute(
     env: tools.Env,
-    call: tools.Call,
     rt: tools.Runtime,
     detail: tools.Detail,
     arena: std.mem.Allocator,
@@ -134,7 +132,7 @@ pub fn execute(
     else
         default_caption;
 
-    rt.display(env.metadata, call.abort, .{
+    rt.display(.{
         .surface = surface,
         .title = title,
         .mime = payload.mime,
@@ -558,8 +556,6 @@ const Recorder = struct {
     fn emit(
         raw: *anyopaque,
         _: []const u8,
-        _: tools.Context.Metadata,
-        _: *const Latch,
         item: tools.Display.Item,
     ) anyerror!void {
         const self: *Recorder = @ptrCast(@alignCast(raw));
@@ -583,7 +579,6 @@ test "display emits inline HTML and detects PNG from disk" {
     const png_bytes = "\x89PNG\r\n\x1a\nfake-png";
     try tmp.dir.writeFile(io, .{ .sub_path = "shot.bin", .data = png_bytes });
 
-    var latch: Latch = .{};
     var rec: Recorder = .{ .gpa = testing.allocator };
     defer rec.deinit();
 
@@ -596,10 +591,9 @@ test "display emits inline HTML and detects PNG from disk" {
         .environ = .empty,
         .metadata = .{ .cwd = root },
     };
-    const call: tools.Call = .{ .abort = &latch };
     const rt = rec.runtime();
 
-    const html_out = try execute(env, call, rt, .{}, arena, .{
+    const html_out = try execute(env, rt, .{}, arena, .{
         .title = .{ .value = "Call Graph" },
         .content = .{ .value = "<h1>Graph</h1>" },
         .mime = .{ .value = "text/html" },
@@ -611,7 +605,7 @@ test "display emits inline HTML and detects PNG from disk" {
     try testing.expectEqualStrings("Call Graph", rec.caption.?);
     try testing.expect(std.mem.find(u8, html_out.text, "Call Graph") != null);
 
-    const png_out = try execute(env, call, rt, .{}, arena, .{
+    const png_out = try execute(env, rt, .{}, arena, .{
         .path = .{ .value = "shot.bin" },
     });
     try testing.expectEqual(@as(usize, 2), rec.calls);
@@ -622,7 +616,6 @@ test "display emits inline HTML and detects PNG from disk" {
 }
 
 test "display rejects missing or conflicting inputs" {
-    var latch: Latch = .{};
     var rec: Recorder = .{ .gpa = testing.allocator };
     defer rec.deinit();
     var detail: ?[]const u8 = null;
@@ -632,40 +625,39 @@ test "display rejects missing or conflicting inputs" {
     const arena = arena_state.allocator();
 
     const env: tools.Env = .{ .io = testing.io, .environ = .empty };
-    const call: tools.Call = .{ .abort = &latch };
     const rt = rec.runtime();
     const det: tools.Detail = .{ .slot = &detail };
 
-    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{}));
-    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, rt, det, arena, .{}));
+    try testing.expectError(error.InvalidDisplay, execute(env, rt, det, arena, .{
         .path = .{ .value = "a.png" },
         .content = .{ .value = "<svg/>" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, rt, det, arena, .{
         .content = .{ .value = "<h1>Hi</h1>" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, rt, det, arena, .{
         .content = .{ .value = "<h1>Hi</h1>" },
         .mime = .{ .value = "not a mime" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, rt, det, arena, .{
         .content = .{ .value = "fake-png" },
         .mime = .{ .value = "image/png" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, rt, det, arena, .{
         .content = .{ .value = "bad\x00nul" },
         .mime = .{ .value = "text/plain" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, rt, det, arena, .{
         .content = .{ .value = "\xff\xfe" },
         .mime = .{ .value = "text/plain" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, rt, det, arena, .{
         .surface = .{ .value = "   " },
         .content = .{ .value = "hi" },
         .mime = .{ .value = "text/plain" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, rt, det, arena, .{
         .content = .{ .value = "hi" },
         .mime = .{ .value = "text/plain" },
         .start_line = .{ .value = 1 },
@@ -684,7 +676,6 @@ test "display emits code slices with annotations on a named surface" {
         .data = "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n",
     });
 
-    var latch: Latch = .{};
     var rec: Recorder = .{ .gpa = testing.allocator };
     defer rec.deinit();
 
@@ -697,7 +688,6 @@ test "display emits code slices with annotations on a named surface" {
         .environ = .empty,
         .metadata = .{ .cwd = root },
     };
-    const call: tools.Call = .{ .abort = &latch };
 
     const anns = [_]Annotation{
         .{
@@ -706,7 +696,7 @@ test "display emits code slices with annotations on a named surface" {
             .note = .{ .value = "Core values" },
         },
     };
-    const out = try execute(env, call, rec.runtime(), .{}, arena, .{
+    const out = try execute(env, rec.runtime(), .{}, arena, .{
         .surface = .{ .value = "walkthrough" },
         .path = .{ .value = "demo.zig" },
         .start_line = .{ .value = 2 },

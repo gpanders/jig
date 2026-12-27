@@ -8,6 +8,7 @@ const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
 const wire = @import("../protocol/wire.zig");
 const Journal = @import("../session/Journal.zig");
+const DeferredContent = @import("DeferredContent.zig");
 
 const RecordTag = std.meta.Tag(Journal.Record);
 
@@ -20,6 +21,10 @@ pub const Options = struct {
     io: ?std.Io = null,
     dir: ?std.Io.Dir = null,
     session_id: []const u8 = "",
+    /// Receives the artifacts of the replayed displays when set.
+    deferred: ?*DeferredContent = null,
+    /// The agent that the records belong to.
+    agent: []const u8 = "",
     /// Agent wire-id prefix for child agent call ids (`"{prefix}/{id}"`), or empty for root.
     call_id_prefix: []const u8 = "",
     page_bytes: usize = default_page_bytes,
@@ -282,12 +287,14 @@ fn emitRecord(
         .event => |*event| try sendPost(gpa, sink, Journal.eventPost(event.*)),
         .post => |*post| try sendPost(gpa, sink, post.*),
         .display => |*disp| {
-            const hydrated = try Journal.hydrateDisplayParts(gpa, io, options.dir, options.session_id, disp.parts);
-            if (hydrated.len == 0) {
-                content.deinitBody(gpa, hydrated);
-                return;
+            if (disp.parts.len == 0) return;
+            if (options.deferred) |deferred| {
+                try deferred.putArtifacts(options.session_id, options.agent, disp.parts);
             }
-            sink.send(.{ .display = .{ .parts = hydrated, .time = disp.time } });
+            var parts_arena: std.heap.ArenaAllocator = .init(gpa);
+            defer parts_arena.deinit();
+            const parts = try DeferredContent.partsOf(parts_arena.allocator(), options.session_id, disp.parts);
+            sink.send(.{ .display = .{ .parts = try content.dupeBody(gpa, parts), .time = disp.time } });
         },
         .compaction => |*done| sink.send(.{ .compaction = .{
             .tokens_before = done.tokens_before,
@@ -384,23 +391,8 @@ fn artifactWireBytes(mime: []const u8, bytes: u64) usize {
     return if (Journal.isBinaryArtifactMime(mime)) (raw * 4) / 3 + 4 else raw;
 }
 
-fn displayArtifactWireBytes(disp: Journal.Display) usize {
-    return displayPartSliceArtifactWireBytes(disp.parts, 0);
-}
-
-fn displayPartSliceArtifactWireBytes(parts: []const Journal.Display.Part, depth: usize) usize {
-    if (depth >= content.max_depth) return 0;
-    var total: usize = 0;
-    for (parts) |part| {
-        for (part.artifacts) |art| total +|= artifactWireBytes(art.mime, art.bytes);
-        if (part.parts.len > 0) total +|= displayPartSliceArtifactWireBytes(part.parts, depth + 1);
-    }
-    return total;
-}
-
 fn recordArtifactWireBytes(arena: Allocator, tag: std.meta.Tag(Journal.Record), line: []const u8) !usize {
     return switch (tag) {
-        .display => displayArtifactWireBytes((try Journal.parseRecord(arena, .display, line)).display),
         .user => if (std.mem.find(u8, line, "\"artifacts\":[") != null) blk: {
             const rec = try Journal.parseRecord(arena, .user, line);
             var total: usize = 0;
@@ -425,7 +417,7 @@ const FileTurnReader = struct {
 
     fn entryBytes(self: FileTurnReader, line_buf: *std.ArrayList(u8), entry: Journal.FileLineRef) !usize {
         var bytes: usize = entry.len;
-        if (entry.tag == .display or entry.tag == .user or entry.tag == .tool_result) {
+        if (entry.tag == .user or entry.tag == .tool_result) {
             defer _ = self.arena.reset(.retain_capacity);
             try line_buf.resize(self.gpa, entry.len);
             const got = try self.file.readPositionalAll(self.io, line_buf.items, entry.offset);
@@ -441,7 +433,7 @@ const TextTurnReader = struct {
 
     fn entryBytes(self: TextTurnReader, _: *std.ArrayList(u8), entry: Journal.LineRef) !usize {
         var bytes: usize = entry.line.len;
-        if (entry.tag == .display or entry.tag == .user or entry.tag == .tool_result) {
+        if (entry.tag == .user or entry.tag == .tool_result) {
             defer _ = self.arena.reset(.retain_capacity);
             bytes +|= try recordArtifactWireBytes(self.arena.allocator(), entry.tag, entry.line);
         }
@@ -879,42 +871,23 @@ test "fromText page budget counts externalized user and tool_result image artifa
     try testing.expectEqualStrings("a0", out.items.items[0].reply.text);
 }
 
-test "fromFile hydrates display artifacts and splits pages by byte budget" {
+test "a replayed display defers its artifact without opening the file" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
     const sid = "20260102T030405-0123abcd";
-
-    const html1 = try testing.allocator.alloc(u8, 600);
-    defer testing.allocator.free(html1);
-    @memset(html1, 'x');
-    const html2 = try testing.allocator.alloc(u8, 600);
-    defer testing.allocator.free(html2);
-    @memset(html2, 'y');
-
-    try Journal.writeArtifact(io, tmp.dir, sid, "a1.html", html1);
-    try Journal.writeArtifact(io, tmp.dir, sid, "a2.html", html2);
-
     var journal: Journal = undefined;
     try journal.create(io, tmp.dir, sid, "/work");
     try journal.selection("fake/m", .off);
-    _ = try journal.user(.{ .text = "first" }, 1);
-    _ = try journal.display(&.{.{
-        .title = .{ .text = "One" },
-        .caption = "First chart",
-        .artifacts = &.{.{ .mime = content.mime_html, .file = "a1.html", .bytes = html1.len }},
-    }}, 2);
-    _ = try journal.user(.{ .text = "second" }, 3);
-    _ = try journal.display(&.{.{
-        .title = .{ .text = "Two" },
-        .caption = "Second chart",
-        .artifacts = &.{
-            .{ .mime = content.mime_html, .file = "a2.html", .bytes = html2.len },
-            .{ .mime = "image/png", .file = "a2.png", .bytes = 600 },
-        },
-    }}, 4);
+    for ([_]?[]const u8{ "First chart", null }, [_][]const u8{ "a1.html", "a2.html" }, 1..) |caption, name, time| {
+        _ = try journal.user(.{ .text = "draw" }, @intCast(time));
+        _ = try journal.display(&.{.{
+            .title = .{ .text = "Chart" },
+            .caption = caption,
+            .artifacts = &.{.{ .mime = content.mime_html, .file = name, .bytes = content.max_image_bytes }},
+        }}, @intCast(time));
+    }
     journal.close();
-
     const file = try tmp.dir.openFile(io, sid ++ Journal.extension, .{ .mode = .read_only });
     defer file.close(io);
 
@@ -933,42 +906,35 @@ test "fromFile hydrates display artifacts and splits pages by byte budget" {
             self.* = undefined;
         }
     };
+    var index: DeferredContent = .init(testing.allocator, io);
+    defer index.deinit();
+    var page: Collector = .{ .gpa = testing.allocator };
+    defer page.deinit();
+    const opts: Options = .{ .dir = tmp.dir, .session_id = sid, .agent = sid, .deferred = &index };
+    try testing.expectEqual(null, try fromFile(testing.allocator, io, file, null, 20, opts, &page));
+    try testing.expectEqual(4, page.items.items.len);
 
-    const opts: Options = .{ .dir = tmp.dir, .session_id = sid, .page_bytes = 900 };
-    var page1: Collector = .{ .gpa = testing.allocator };
-    defer page1.deinit();
-    const cursor1 = try fromFile(testing.allocator, io, file, null, 20, opts, &page1);
-    try testing.expect(cursor1 != null);
-    try testing.expectEqual(@as(usize, 2), page1.items.items.len);
-    try testing.expectEqualStrings("second", page1.items.items[0].user_message.text);
-    try testing.expectEqualStrings("Two", page1.items.items[1].display.parts[0].title.?.text);
-    try testing.expectEqualStrings(html2, page1.items.items[1].display.parts[0].bundle.get(content.mime_html).?.text);
-
-    var page2: Collector = .{ .gpa = testing.allocator };
-    defer page2.deinit();
-    const cursor2 = try fromFile(testing.allocator, io, file, cursor1, 20, opts, &page2);
-    try testing.expectEqual(@as(?u64, null), cursor2);
-    try testing.expectEqual(@as(usize, 2), page2.items.items.len);
-    try testing.expectEqualStrings("first", page2.items.items[0].user_message.text);
-    try testing.expectEqualStrings("One", page2.items.items[1].display.parts[0].title.?.text);
-    try testing.expectEqualStrings(html1, page2.items.items[1].display.parts[0].bundle.get(content.mime_html).?.text);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const fallbacks = [_][]const u8{ "First chart", "[text/html]" };
+    for ([_]usize{ 1, 3 }, fallbacks, [_][]const u8{ "a1.html", "a2.html" }) |at, fallback, name| {
+        const part = page.items.items[at].display.parts[0];
+        try testing.expectEqual(1, part.bundle.entries.len);
+        try testing.expectEqualStrings(fallback, part.bundle.plain().?);
+        const deferred = part.deferred.?;
+        try testing.expectEqualStrings(&DeferredContent.artifactId(sid, name), deferred.id);
+        try testing.expectEqual(content.max_image_bytes, deferred.bytes);
+        const source = (try index.find(arena_state.allocator(), deferred.id)).?;
+        try testing.expectEqualStrings(name, source.body.artifact);
+        try testing.expectEqualStrings(sid, source.agent);
+    }
 }
 
-test "replay strips nested model_only parts on artifact-less tool_result and counts nested display artifact bytes" {
+test "replay strips nested model_only parts of a tool_result and defers nested display artifacts" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
     const sid = "20260102T030405-0123abce";
-
-    const html1 = try testing.allocator.alloc(u8, 600);
-    defer testing.allocator.free(html1);
-    @memset(html1, 'a');
-    const html2 = try testing.allocator.alloc(u8, 600);
-    defer testing.allocator.free(html2);
-    @memset(html2, 'b');
-
-    try Journal.writeArtifact(io, tmp.dir, sid, "n1.html", html1);
-    try Journal.writeArtifact(io, tmp.dir, sid, "n2.html", html2);
 
     const nested_tool_children = [_]content.Part{
         .{
@@ -988,11 +954,11 @@ test "replay strips nested model_only parts on artifact-less tool_result and cou
 
     const nested_disp1 = [_]Journal.Display.Part{.{
         .caption = "Nested one",
-        .artifacts = &.{.{ .mime = content.mime_html, .file = "n1.html", .bytes = html1.len }},
+        .artifacts = &.{.{ .mime = content.mime_html, .file = "n1.html", .bytes = 600 }},
     }};
     const nested_disp2 = [_]Journal.Display.Part{.{
         .caption = "Nested two",
-        .artifacts = &.{.{ .mime = content.mime_html, .file = "n2.html", .bytes = html2.len }},
+        .artifacts = &.{.{ .mime = content.mime_html, .file = "n2.html", .bytes = 600 }},
     }};
 
     var journal: Journal = undefined;
@@ -1037,11 +1003,10 @@ test "replay strips nested model_only parts on artifact-less tool_result and cou
         }
     };
 
-    const opts: Options = .{ .dir = tmp.dir, .session_id = sid, .page_bytes = 700 };
+    const opts: Options = .{ .dir = tmp.dir, .session_id = sid };
     var page1: Collector = .{ .gpa = testing.allocator };
     defer page1.deinit();
-    const cursor1 = try fromFile(testing.allocator, io, file, null, 20, opts, &page1);
-    try testing.expect(cursor1 != null);
+    try testing.expectEqual(null, try fromFile(testing.allocator, io, file, null, 20, opts, &page1));
 
     var found_tool = false;
     for (page1.items.items) |msg| {
@@ -1055,4 +1020,7 @@ test "replay strips nested model_only parts on artifact-less tool_result and cou
         }
     }
     try testing.expect(found_tool);
+    const drawn = page1.items.items[page1.items.items.len - 1].display.parts[0];
+    try testing.expectEqualStrings("Nested two", drawn.parts[0].bundle.plain().?);
+    try testing.expectEqualStrings(&DeferredContent.artifactId(sid, "n2.html"), drawn.parts[0].deferred.?.id);
 }

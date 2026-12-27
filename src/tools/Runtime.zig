@@ -76,8 +76,6 @@ pub const VTable = struct {
     display: ?*const fn (
         ptr: *anyopaque,
         agent_id: []const u8,
-        metadata: tool_mod.Context.Metadata,
-        abort: *const Latch,
         item: tool_mod.Display.Item,
     ) anyerror!void = null,
     notify: ?*const fn (
@@ -316,12 +314,10 @@ pub fn hasJobs(self: Runtime) bool {
 /// Emits a user-facing display or surface update on the calling agent.
 pub fn display(
     self: Runtime,
-    metadata: tool_mod.Context.Metadata,
-    abort: *const Latch,
     item: tool_mod.Display.Item,
 ) anyerror!void {
     const func = self.vtable.display orelse return error.Unavailable;
-    return func(self.ptr, self.agent_id, metadata, abort, item);
+    return func(self.ptr, self.agent_id, item);
 }
 
 /// Sends a plain notification to the calling agent.

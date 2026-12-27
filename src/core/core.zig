@@ -29060,150 +29060,172 @@ test "replay paginates with before and limit and sets prepend and cursor" {
     }
 }
 
-test "display tool saves artifacts, runs converters, negotiates per UI, and replays" {
-    var seeds = helpers.Sim.seeds();
-    defer seeds.deinit();
-    while (try seeds.next()) |sim| {
-        const io = try sim.io(0);
-        const Renderer = struct {
-            fn convert(
-                _: ?*anyopaque,
-                arena: std.mem.Allocator,
-                _: tools.Context.Metadata,
-                input: Converter.Input,
-                _: ?*const Latch,
-                _: *Diagnostics,
-            ) anyerror!?Converter.Output {
-                if (std.mem.eql(u8, input.request.source.mime, tools.content.mime_html)) {
-                    return .{
-                        .mime = input.to,
-                        .data = try arena.dupe(u8, "\x89PNG\r\n\x1a\nfake"),
-                    };
-                }
-                return null;
-            }
-        };
+const DeferredDisplays = struct {
+    const html = "<h1>Chart</h1>";
+    const web: []const []const u8 = &.{ tools.content.mime_html, "text/*" };
+    const kitty: []const []const u8 = &.{ "image/png", "text/*" };
 
-        var tmp: helpers.TempDir = try .init(io);
-        defer tmp.cleanup();
-        const journal = try testing.allocator.create(Journal);
-        try journal.create(io, tmp.dir, session_id, "/work");
-
-        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena_state.deinit();
-        var builder: Registry.Builder = try .init(arena_state.allocator());
+    fn register(blocks: *BlockConversions, builder: *Registry.Builder) !void {
         try builder.converter(.{
             .name = "html-to-png",
+            .ctx = blocks,
             .from = .{ .mime = &.{tools.content.mime_html} },
             .to = "image/png",
-            .convert = Renderer.convert,
+            .convert = BlockConversions.convert,
         });
-        const reg = builder.registry();
+    }
 
+    fn subscribe(harness: *Harness, log: *EventLog) !void {
+        const agent = try testing.allocator.dupe(u8, harness.core.id);
+        try testing.expectEqual(.ok, try harness.roundTripOn(log, .{ .subscribe = .{ .agent = agent } }));
+    }
+
+    fn replay(harness: *Harness, log: *EventLog) !void {
+        const ended = log.count(.replay_ended);
+        const agent = try testing.allocator.dupe(u8, harness.core.id);
+        try testing.expectEqual(.ok, try harness.roundTripOn(log, .{ .replay = .{ .agent = agent } }));
+        try log.waitFor(.replay_ended, ended + 1);
+        log.collect();
+    }
+
+    /// The part of the last display message.
+    fn last(log: *EventLog) !ui_content.Part {
+        log.collect();
+        var index = log.events.items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (log.events.items[index]) {
+                .display => |shown| return shown.parts[0],
+                else => {},
+            }
+        }
+        return error.TestExpectedEqual;
+    }
+
+    fn expect(part: ui_content.Part, mime: []const u8, bytes: u64, fallback: []const u8) ![]const u8 {
+        const deferred = part.deferred orelse return error.TestExpectedEqual;
+        try testing.expectEqualStrings(mime, deferred.mime);
+        try testing.expectEqual(bytes, deferred.bytes);
+        try testing.expectEqual(1, part.bundle.entries.len);
+        try testing.expectEqualStrings(fallback, part.bundle.plain() orelse "");
+        return deferred.id;
+    }
+};
+
+test "display content is converted when a UI requests it, also after a replay and a restart" {
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var blocks: BlockConversions = .init(io);
+    defer blocks.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Registry.Builder = try .init(arena);
+    try DeferredDisplays.register(&blocks, &builder);
+    const reg = builder.registry();
+    var options = testOptions(&.{});
+    options.session_id = session_id;
+    options.session_dir = tmp.dir;
+    options.registry = &reg;
+
+    const id = live: {
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, "/work");
+        options.journal = journal;
         const call: ToolCall = .{
             .id = "c-disp",
             .name = "display",
             .args_json = "{\"title\":\"Chart\",\"mime\":\"text/html\"," ++
-                "\"content\":\"<h1>Chart</h1>\",\"caption\":\"Summary\"}",
+                "\"content\":\"" ++ DeferredDisplays.html ++ "\",\"caption\":\"Summary\"}",
         };
-
-        var options = testOptions(&.{});
-        options.journal = journal;
-        options.session_dir = tmp.dir;
-        options.registry = &reg;
-
+        var web: EventLog = .{ .io = io };
+        defer web.deinit();
+        var kitty: EventLog = .{ .io = io };
+        defer kitty.deinit();
         var harness: Harness = undefined;
-        try harness.initOptions(io, &.{
-            .{ .calls = &.{call} },
-            .{ .text = &.{"shown"} },
-        }, options);
+        try harness.initOptions(io, &.{ .{ .calls = &.{call} }, .{ .text = &.{"shown"} } }, options);
         defer harness.deinit();
-        const core = harness.core;
-
-        var web_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
-        defer web_log.deinit();
-        const web_link = try core.connect(web_log.deliveries(), null);
-        defer web_link.close();
-        const web_accept = try testing.allocator.alloc([]const u8, 1);
-        web_accept[0] = try testing.allocator.dupe(u8, tools.content.mime_html);
-        try testing.expect(web_link.requests().send(.{ .id = 0, .method = .{ .attach = .{
-            .version = protocol.version,
-            .accept = web_accept,
-        } } }));
-        try testing.expect(web_link.requests().send(.{
-            .id = 1,
-            .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
-        }));
-
-        var tui_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
-        defer tui_log.deinit();
-        const tui_link = try core.connect(tui_log.deliveries(), null);
-        defer tui_link.close();
-        const tui_accept = try testing.allocator.alloc([]const u8, 2);
-        tui_accept[0] = try testing.allocator.dupe(u8, "text/*");
-        tui_accept[1] = try testing.allocator.dupe(u8, "image/png");
-        try testing.expect(tui_link.requests().send(.{ .id = 0, .method = .{ .attach = .{
-            .version = protocol.version,
-            .accept = tui_accept,
-        } } }));
-        try testing.expect(tui_link.requests().send(.{
-            .id = 1,
-            .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
-        }));
-        try web_log.waitFor(.response, 2);
-        try tui_log.waitFor(.response, 2);
+        try BlockConversions.attach(&harness, &web, "web", DeferredDisplays.web);
+        try BlockConversions.attach(&harness, &kitty, "tui", DeferredDisplays.kitty);
+        try DeferredDisplays.subscribe(&harness, &web);
+        try DeferredDisplays.subscribe(&harness, &kitty);
 
         try harness.run("plot");
-        try web_log.waitFor(.display, 1);
-        try tui_log.waitFor(.display, 1);
-        web_log.collect();
-        tui_log.collect();
+        try web.waitFor(.display, 1);
+        try kitty.waitFor(.display, 1);
+        const size = DeferredDisplays.html.len;
+        const shown = try DeferredDisplays.last(&web);
+        try testing.expectEqualStrings("Chart", (shown.title orelse return error.TestExpectedEqual).text);
+        const id = try arena.dupe(u8, try DeferredDisplays.expect(shown, tools.content.mime_html, size, "Summary"));
+        const other = try DeferredDisplays.expect(
+            try DeferredDisplays.last(&kitty),
+            tools.content.mime_html,
+            size,
+            "Summary",
+        );
+        try testing.expectEqualStrings(id, other);
+        try testing.expectEqual(0, blocks.count());
 
-        const web_disp = for (web_log.events.items) |ev| {
-            if (ev == .display) break ev.display;
-        } else return error.TestExpectedEqual;
-        try testing.expectEqualStrings("Chart", web_disp.parts[0].title.?.text);
-        try testing.expectEqualStrings("<h1>Chart</h1>", web_disp.parts[0].bundle.get(tools.content.mime_html).?.text);
-        try testing.expectEqualStrings("Summary", web_disp.parts[0].bundle.plain().?);
-        try testing.expectEqual(null, web_disp.parts[0].bundle.get("image/png"));
+        const page = try ContentReads.read(&harness, &web, id, "");
+        try ContentReads.expect(page, tools.content.mime_html, DeferredDisplays.html, size);
+        try testing.expectEqual(0, blocks.count());
+        const png = try ContentReads.read(&harness, &kitty, id, "");
+        try ContentReads.expect(png, "image/png", "PDxoMT5DaGFydDwvaDE+Pg==", size + 2);
+        try testing.expectEqual(1, blocks.count());
 
-        const tui_disp = for (tui_log.events.items) |ev| {
-            if (ev == .display) break ev.display;
-        } else return error.TestExpectedEqual;
-        try testing.expect(tui_disp.parts[0].bundle.get("image/png") != null);
-        try testing.expectEqualStrings("Summary", tui_disp.parts[0].bundle.plain().?);
-        try testing.expectEqual(null, tui_disp.parts[0].bundle.get(tools.content.mime_html));
+        const artifacts = session_id ++ "/artifacts/";
+        _ = try tmp.dir.statFile(io, artifacts ++ "a1.html", .{});
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, artifacts ++ "a1.png", .{}));
 
-        var art_buf: [128]u8 = undefined;
-        _ = try tmp.dir.statFile(io, try std.mem.print(&art_buf, "{s}/artifacts/a1.html", .{core.id}), .{});
-        _ = try tmp.dir.statFile(io, try std.mem.print(&art_buf, "{s}/artifacts/a1.png", .{core.id}), .{});
+        try DeferredDisplays.replay(&harness, &web);
+        const replayed = try DeferredDisplays.last(&web);
+        try testing.expectEqualStrings(
+            id,
+            try DeferredDisplays.expect(replayed, tools.content.mime_html, size, "Summary"),
+        );
+        break :live id;
+    };
 
-        var replay_tui: EventLog = .{ .io = io, .skip = protocol_testing.isState };
-        defer replay_tui.deinit();
-        const rlink = try core.connect(replay_tui.deliveries(), null);
-        defer rlink.close();
-        const raccept = try testing.allocator.alloc([]const u8, 2);
-        raccept[0] = try testing.allocator.dupe(u8, "text/*");
-        raccept[1] = try testing.allocator.dupe(u8, "image/png");
-        try testing.expect(rlink.requests().send(.{ .id = 0, .method = .{ .attach = .{
-            .version = protocol.version,
-            .accept = raccept,
-        } } }));
-        try testing.expect(rlink.requests().send(.{
-            .id = 1,
-            .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
-        }));
-        try testing.expect(rlink.requests().send(.{
-            .id = 2,
-            .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
-        }));
-        try replay_tui.waitFor(.replay_ended, 1);
-        replay_tui.collect();
-        const replayed = for (replay_tui.events.items) |ev| {
-            if (ev == .display) break ev.display;
-        } else return error.TestExpectedEqual;
-        try testing.expect(replayed.parts[0].bundle.get("image/png") != null);
-        try testing.expectEqualStrings("Summary", replayed.parts[0].bundle.plain().?);
+    const journal = try testing.allocator.create(Journal);
+    const loaded = try journal.open(testing.allocator, io, tmp.dir, session_id, null);
+    defer loaded.deinit(testing.allocator);
+    options.journal = journal;
+    var web: EventLog = .{ .io = io };
+    defer web.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, options);
+    defer harness.deinit();
+    try BlockConversions.attach(&harness, &web, "web", DeferredDisplays.web);
+    try DeferredDisplays.replay(&harness, &web);
+    const page = try ContentReads.read(&harness, &web, id, "");
+    try ContentReads.expect(page, tools.content.mime_html, DeferredDisplays.html, DeferredDisplays.html.len);
+}
+
+test "a session without a directory keeps display content in memory" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var web: EventLog = .{ .io = io };
+        defer web.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, testOptions(&.{}));
+        defer harness.deinit();
+        try BlockConversions.attach(&harness, &web, "web", DeferredDisplays.web);
+        try DeferredDisplays.subscribe(&harness, &web);
+        const rt = harness.core.runtime(harness.core.id) orelse return error.TestExpectedEqual;
+
+        try rt.display(.{ .mime = "text/csv", .data = "a,b" });
+        try web.waitFor(.display, 1);
+        const first = try DeferredDisplays.expect(try DeferredDisplays.last(&web), "text/csv", 3, "[text/csv]");
+        try ContentReads.expect(try ContentReads.read(&harness, &web, first, ""), "text/csv", "a,b", 3);
+
+        try rt.display(.{ .mime = "text/csv", .data = "c,d", .caption = "Sales" });
+        try web.waitFor(.display, 2);
+        const second = try DeferredDisplays.expect(try DeferredDisplays.last(&web), "text/csv", 3, "Sales");
+        try testing.expect(!std.mem.eql(u8, first, second));
+        try ContentReads.expect(try ContentReads.read(&harness, &web, second, ""), "text/csv", "c,d", 3);
     }
 }
 
@@ -30026,7 +30048,8 @@ test "background lua script can call jig.tools.display for inline and surface up
                     },
                     .display => |disp| {
                         try testing.expectEqualStrings("Note", disp.parts[0].title.?.text);
-                        try testing.expectEqualStrings("from background", disp.parts[0].bundle.plain().?);
+                        const deferred = disp.parts[0].deferred orelse return error.TestExpectedEqual;
+                        try testing.expectEqual("from background".len, deferred.bytes);
                         saw_display = true;
                     },
                     .job_ended => |ended| {
@@ -30050,7 +30073,6 @@ test "retained tools.Runtime safely rejects display and ignores notify after cor
     const arena = arena_state.allocator();
 
     var retained: tools.Runtime = undefined;
-    var abort: Latch = .{};
     {
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{}, testOptions(&.{}));
@@ -30058,7 +30080,7 @@ test "retained tools.Runtime safely rejects display and ignores notify after cor
         const core = harness.core;
         retained = try core.runtime(core.id).?.retain(arena);
 
-        try retained.display(.{ .agent_id = core.id }, &abort, .{
+        try retained.display(.{
             .title = "Before",
             .mime = tools.content.mime_plain,
             .data = "live",
@@ -30069,7 +30091,7 @@ test "retained tools.Runtime safely rejects display and ignores notify after cor
     }
     defer retained.release();
 
-    try testing.expectError(error.Unavailable, retained.display(.{}, &abort, .{
+    try testing.expectError(error.Unavailable, retained.display(.{
         .title = "After",
         .mime = tools.content.mime_plain,
         .data = "closed",
@@ -30093,11 +30115,10 @@ test "concurrent tools.Runtime display and notify drain safely across core.stop"
     defer retained.release();
 
     const Worker = struct {
-        fn run(rt: tools.Runtime, id: []const u8, started: *std.Io.Event, run_io: std.Io) void {
-            var local_abort: Latch = .{};
+        fn run(rt: tools.Runtime, started: *std.Io.Event, run_io: std.Io) void {
             started.set(run_io);
             for (0..32) |_| {
-                rt.display(.{ .agent_id = id }, &local_abort, .{
+                rt.display(.{
                     .title = "Race",
                     .mime = tools.content.mime_plain,
                     .data = "payload",
@@ -30113,7 +30134,7 @@ test "concurrent tools.Runtime display and notify drain safely across core.stop"
     var started: [2]std.Io.Event = .{ .unset, .unset };
     var workers: [2]std.Io.Future(void) = undefined;
     for (&workers, &started) |*worker, *flag| {
-        worker.* = try io.concurrent(Worker.run, .{ retained, retained.agent_id, flag, io });
+        worker.* = try io.concurrent(Worker.run, .{ retained, flag, io });
     }
     for (&started) |*flag| flag.waitUncancelable(io);
     harness.deinit();

@@ -25,6 +25,7 @@ const Registry = @import("../tools/registry.zig").Registry;
 const tools = @import("../tools/tools.zig");
 const compaction = @import("compaction.zig");
 const Core = @import("core.zig").Core;
+const DeferredContent = @import("DeferredContent.zig");
 const PartialObject = @import("partial_json.zig").PartialObject;
 const Place = @import("Place.zig");
 const Run = @import("Run.zig");
@@ -1906,208 +1907,70 @@ fn toolEnv(self: *Session, run: tools.Context.Metadata) tools.Env {
 }
 
 /// Emits a display or surface update on behalf of `agent_id`.
-pub fn emitDisplayFor(
-    core: *Core,
-    agent_id: []const u8,
-    about: tools.Context.Metadata,
-    abort: *const Latch,
-    notifier_cb: ?tools.Notify,
-    item: tools.Display.Item,
-) anyerror!void {
+pub fn emitDisplayFor(core: *Core, agent_id: []const u8, item: tools.Display.Item) anyerror!void {
     if (!core.loop_running.load(.acquire)) return error.Unavailable;
-    return emitDisplayImpl(core, agent_id, about, abort, notifier_cb, item);
-}
-
-fn emitDisplayImpl(
-    core: *Core,
-    agent_id: []const u8,
-    about: tools.Context.Metadata,
-    abort: *const Latch,
-    notifier_cb: ?tools.Notify,
-    item: tools.Display.Item,
-) anyerror!void {
     const gpa = core.gpa;
-
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    if (item.surface) |surface| return emitSurface(core, arena, surface, agent_id, item);
 
     const num = core.next_artifact.fetchAdd(1, .monotonic);
-    const ext = Journal.artifactExt(item.mime);
-    const file_name = try arena.print("a{d}{s}", .{ num, ext });
-
-    var disk_path: ?[]const u8 = null;
-    if (core.session_dir) |dir| {
-        try Journal.writeArtifact(core.io, dir, core.id, file_name, item.data);
-        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
-        if (dir.realPath(core.io, &real_buf)) |real_len| {
-            disk_path = try arena.print("{s}/{s}/artifacts/{s}", .{ real_buf[0..real_len], core.id, file_name });
-        } else |_| {}
-    }
-
-    const RenderedArtifact = struct {
-        mime: []const u8,
-        data: []const u8,
-        file: ?[]const u8 = null,
+    const file_name = try arena.print("a{d}{s}", .{ num, Journal.artifactExt(item.mime) });
+    if (core.session_dir) |dir| try Journal.writeArtifact(core.io, dir, core.id, file_name, item.data);
+    const recorded: Journal.Display.Part = .{
+        .title = if (item.title) |text| try tools.content.titleOf(arena, text) else null,
+        .caption = item.caption,
+        .file = item.file,
+        .artifacts = &.{.{ .mime = item.mime, .file = file_name, .bytes = item.data.len }},
     };
-    var rendered: ?RenderedArtifact = null;
-    const display_targets = [_][]const u8{ "image/png", tools.content.mime_markdown };
-    const native_display = std.mem.eql(u8, item.mime, "image/png") or
-        std.mem.eql(u8, item.mime, tools.content.mime_markdown) or
-        std.mem.eql(u8, item.mime, tools.content.mime_mermaid) or
-        std.mem.eql(u8, item.mime, tools.content.mime_plain) or
-        std.mem.eql(u8, item.mime, tools.content.mime_diff);
-    const reg = core.currentRegistry();
-    if (!native_display and reg.hasConverter(.{ .mime = item.mime }, &display_targets)) {
-        if (reg.convert(
-            arena,
-            about,
-            .{ .source = .{ .mime = item.mime }, .data = item.data, .path = disk_path },
-            &display_targets,
-            abort,
-            notifier_cb,
-        )) |res| {
-            if (tools.display.isValidMime(res.mime)) {
-                const cwd = about.cwd orelse ".";
-                const deriv_data: ?[]const u8 = if (res.path) |raw_path|
-                    readRenderOutput(arena, core.io, cwd, raw_path)
-                else
-                    res.data;
-                if (deriv_data) |bytes| {
-                    const valid_payload = Journal.isBinaryArtifactMime(res.mime) or
-                        (std.unicode.utf8ValidateSlice(bytes) and std.mem.findScalar(u8, bytes, 0) == null);
-                    if (valid_payload and bytes.len > 0 and bytes.len <= tools.content.max_image_bytes) {
-                        var deriv_file: ?[]const u8 = null;
-                        if (core.session_dir) |dir| {
-                            const deriv_ext = Journal.artifactExt(res.mime);
-                            const deriv_name = try arena.print("a{d}{s}", .{ num, deriv_ext });
-                            if (!std.mem.eql(u8, deriv_name, file_name)) {
-                                if (Journal.writeArtifact(core.io, dir, core.id, deriv_name, bytes)) {
-                                    deriv_file = deriv_name;
-                                } else |err| {
-                                    log.warn("cannot cache converted display artifact {s}: {t}", .{ deriv_name, err });
-                                }
-                            }
-                        }
-                        rendered = .{ .mime = res.mime, .data = bytes, .file = deriv_file };
-                    }
-                }
-            }
-        }
-    }
-
-    var entries: std.ArrayList(tools.content.Bundle.Entry) = .empty;
-    const primary_val: tools.content.Bundle.Value = if (Journal.isBinaryArtifactMime(item.mime)) blk: {
-        const enc = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(item.data.len));
-        _ = std.base64.standard.Encoder.encode(enc, item.data);
-        break :blk .{ .text = enc };
-    } else .{ .text = item.data };
-    try entries.append(arena, .{ .mime = item.mime, .value = primary_val });
-
-    if (rendered) |res| {
-        if (!std.mem.eql(u8, res.mime, item.mime)) {
-            const deriv_val = if (Journal.isBinaryArtifactMime(res.mime)) blk: {
-                const enc = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(res.data.len));
-                _ = std.base64.standard.Encoder.encode(enc, res.data);
-                break :blk enc;
-            } else res.data;
-            try entries.append(arena, .{ .mime = res.mime, .value = .{ .text = deriv_val } });
-        }
-    }
-
-    if (item.caption) |caption| {
-        const has_plain = for (entries.items) |entry| {
-            if (std.mem.eql(u8, entry.mime, tools.content.mime_plain)) break true;
-        } else false;
-        if (caption.len > 0 and !has_plain) {
-            try entries.append(arena, .{ .mime = tools.content.mime_plain, .value = .{ .text = caption } });
-        }
-    }
+    const body = try DeferredContent.partsOf(arena, core.id, &.{recorded});
+    try core.deferred.put(&DeferredContent.artifactId(core.id, file_name), .{
+        .agent = agent_id,
+        .mime = item.mime,
+        .body = if (core.session_dir != null) .{ .artifact = file_name } else .{ .bytes = item.data },
+    });
 
     const time = std.Io.Timestamp.now(core.io, .real).toMilliseconds();
-    var artifact_list: std.ArrayList(Journal.Display.Artifact) = .empty;
-    if (core.session_dir != null) {
-        try artifact_list.append(arena, .{
-            .mime = item.mime,
-            .file = file_name,
-            .bytes = item.data.len,
-        });
-        if (rendered) |res| {
-            if (res.file) |deriv_file| {
-                try artifact_list.append(arena, .{
-                    .mime = res.mime,
-                    .file = deriv_file,
-                    .bytes = res.data.len,
-                });
-            }
-        }
-    }
-    const title = if (item.title) |text| try tools.content.titleOf(arena, text) else null;
-    const jparts = [_]Journal.Display.Part{if (core.session_dir != null) .{
-        .title = title,
-        .caption = item.caption,
-        .file = item.file,
-        .artifacts = artifact_list.items,
-    } else .{
-        .title = title,
-        .caption = item.caption,
-        .file = item.file,
-        .bundle = .{ .entries = entries.items },
-    }};
-
-    const wire_parts = [_]tools.content.Part{.{
-        .title = title,
-        .file = item.file,
-        .bundle = .{ .entries = entries.items },
-    }};
-
-    if (!core.loop_running.load(.acquire)) return error.Unavailable;
-
-    if (item.surface) |surface_id| {
-        return core.setSurfacePrebuilt(.{
-            .id = surface_id,
-            .agent = agent_id,
-            .title = item.title orelse "",
-            .parts = &wire_parts,
-            .time = time,
-            .persist = true,
-            .open = true,
-            .journal_parts = &jparts,
-        });
-    }
-
-    const owned_parts = try tools.content.dupeBody(gpa, &wire_parts);
-    const msg: protocol.Message = .{ .display = .{ .parts = owned_parts, .time = time } };
-    var msg_owned = true;
-    errdefer if (msg_owned) msg.deinit(gpa);
-
-    const owned_agent = try gpa.dupe(u8, agent_id);
-    var agent_owned = true;
-    errdefer if (agent_owned) gpa.free(owned_agent);
-    const owned_jparts = try Journal.dupeDisplayParts(gpa, &jparts);
-    var jparts_owned = true;
-    errdefer if (jparts_owned) Journal.freeDisplayParts(gpa, owned_jparts);
-    msg_owned = false;
-    agent_owned = false;
-    jparts_owned = false;
-    if (!core.postDisplay(.{
-        .agent = owned_agent,
-        .parts = owned_jparts,
-        .message = msg,
-    })) {
-        return error.Unavailable;
-    }
+    const message: protocol.Message = .{ .display = .{ .parts = try tools.content.dupeBody(gpa, body), .time = time } };
+    const event: Core.DisplayEvent = event: {
+        errdefer message.deinit(gpa);
+        const agent = try gpa.dupe(u8, agent_id);
+        errdefer gpa.free(agent);
+        break :event .{ .agent = agent, .parts = try Journal.dupeDisplayParts(gpa, &.{recorded}), .message = message };
+    };
+    if (!core.postDisplay(event)) return error.Unavailable;
 }
 
-pub fn readRenderOutput(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, raw_path: []const u8) ?[]const u8 {
-    const resolved = if (std.Io.Dir.path.isAbsolute(raw_path))
-        raw_path
-    else
-        std.Io.Dir.path.join(arena, &.{ cwd, raw_path }) catch return null;
-    const dir: std.Io.Dir = .cwd();
-    const stat = dir.statFile(io, resolved, .{}) catch return null;
-    if (stat.kind != .file or stat.size == 0 or stat.size > tools.content.max_image_bytes) return null;
-    return dir.readFileAlloc(io, resolved, arena, .limited(tools.content.max_image_bytes)) catch null;
+fn emitSurface(
+    core: *Core,
+    arena: std.mem.Allocator,
+    surface: []const u8,
+    agent_id: []const u8,
+    item: tools.Display.Item,
+) anyerror!void {
+    var entries: std.ArrayList(tools.content.Bundle.Entry) = .empty;
+    const text = if (Journal.isBinaryArtifactMime(item.mime)) binary: {
+        const encoded = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(item.data.len));
+        break :binary std.base64.standard.Encoder.encode(encoded, item.data);
+    } else item.data;
+    try entries.append(arena, .{ .mime = item.mime, .value = .{ .text = text } });
+    const caption = item.caption orelse "";
+    if (caption.len > 0 and !std.mem.eql(u8, item.mime, tools.content.mime_plain)) {
+        try entries.append(arena, .{ .mime = tools.content.mime_plain, .value = .{ .text = caption } });
+    }
+    return core.setSurface(.{
+        .id = surface,
+        .agent = agent_id,
+        .title = item.title orelse "",
+        .parts = &.{.{
+            .title = if (item.title) |title| try tools.content.titleOf(arena, title) else null,
+            .file = item.file,
+            .bundle = .{ .entries = entries.items },
+        }},
+        .persist = true,
+        .open = true,
+    });
 }
 
 fn changeDir(ctx: *anyopaque, cwd: []const u8) anyerror!void {

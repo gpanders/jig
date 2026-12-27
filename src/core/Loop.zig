@@ -5156,6 +5156,8 @@ fn replayFromFile(
         .{
             .dir = self.core.session_dir,
             .session_id = self.core.id,
+            .deferred = if (self.core.session_dir != null) &self.core.deferred else null,
+            .agent = if (call_id_prefix.len > 0) call_id_prefix else self.core.id,
             .call_id_prefix = call_id_prefix,
         },
         Sink{ .loop = self },
@@ -5187,6 +5189,8 @@ fn replayText(
             .io = self.core.io,
             .dir = self.core.session_dir,
             .session_id = self.core.id,
+            .deferred = if (self.core.session_dir != null) &self.core.deferred else null,
+            .agent = if (call_id_prefix.len > 0) call_id_prefix else self.core.id,
             .call_id_prefix = call_id_prefix,
         },
         Sink{ .loop = self },

@@ -568,7 +568,9 @@ end)
 
 ### Converters (`jig.converter`)
 
-Register converters during `init.lua` with `jig.converter`. A converter accepts MIME types, languages of fenced code blocks, or both. Jig runs matching converters in registration order for `display` tool artifacts and `jig.ui.surfaces.set` parts whose MIME type is not already `image/png`, `text/markdown`, `text/plain`, `text/x-diff`, or `application/vnd.jig.*` when no `image/png` or `text/markdown` sibling is present and a converter targets `image/png` or `text/markdown`. Surface conversions run asynchronously with a content-hash cache and patch the stored surface with a quiet `surface_updated` once ready.
+Register converters during `init.lua` with `jig.converter`. A converter accepts MIME types, languages of fenced code blocks, or both. Jig runs them when a UI requests [content that it cannot show](protocol.md#deferred-content), such as an item of the `display` tool, with the options of that UI.
+
+For the parts of a surface, Jig runs matching converters in registration order when `jig.ui.surfaces.set` stores a part whose MIME type is not already `image/png`, `text/markdown`, `text/plain`, `text/x-diff`, or `application/vnd.jig.*`, no `image/png` or `text/markdown` sibling is present, and a converter targets one of these two types. These conversions run asynchronously with a content-hash cache and patch the stored surface with a quiet `surface_updated` once ready.
 
 ```lua
 jig.converter {
@@ -608,13 +610,13 @@ Converters run outside the sandbox on text that a model wrote. Some diagram tool
   - A list of MIME types or patterns.
   - A table with `mime`, `lang`, or both, such as `{ lang = { "dot", "graphviz" }, mime = "text/vnd.graphviz" }`. Each field is a string or a list. With both, either one can match. `lang` matches the language of a fenced code block without regard to case. It cannot contain `/` or whitespace.
 - `to`: concrete output MIME type (such as `"image/png"` or `"text/markdown"`).
-- `convert(ctx, input)`: receives `{ mime?, lang?, data, path?, to, options?, ui? }`. `mime` is set for a MIME source and `lang` for a fenced code block. When a UI requests the conversion, `ui` is its name and `options` holds its options, decoded from JSON. For a fenced code block, the bundled UIs send the [colors of their theme](#converter-colors). Return raw bytes, `{ data = bytes }`, `{ path = out_path }` (up to 5 MiB; relative paths resolve against the calling agent's working directory), or `nil` to pass to the next matching converter.
+- `convert(ctx, input)`: receives `{ mime?, lang?, data, path?, to, options?, ui? }`. `mime` is set for a MIME source and `lang` for a fenced code block. When a UI requests the conversion, `ui` is its name and `options` holds its options, decoded from JSON. The bundled UIs send the [colors of their theme](#converter-colors). Return raw bytes, `{ data = bytes }`, `{ path = out_path }` (up to 5 MiB; relative paths resolve against the calling agent's working directory), or `nil` to pass to the next matching converter.
 
-Jig caches converted artifacts beside the source artifact under `<session id>/artifacts/` and records them in the journal so replaying the session does not re-run the converter.
+Jig keeps recent conversions in memory until the configuration is reloaded. The journal records each `display` item and persisted surface. `<session id>/artifacts/` holds their sources.
 
 #### Converter colors
 
-For a fenced code block, `input.options` has the colors of the UI's theme:
+`input.options` has the colors of the theme of the bundled UI that requested the conversion:
 
 ```lua
 {

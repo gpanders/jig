@@ -161,15 +161,12 @@ fn releaseFn(ptr: *anyopaque) void {
 fn displayFn(
     ptr: *anyopaque,
     agent_id: []const u8,
-    metadata: tools.Context.Metadata,
-    abort: *const Latch,
     item: tools.Display.Item,
 ) anyerror!void {
     const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
     const core = self.enter() orelse return error.Unavailable;
     defer self.leave();
-    const rt = self.runtime(agent_id);
-    return Session.emitDisplayFor(core, agent_id, metadata, abort, rt.asNotify(), item);
+    return Session.emitDisplayFor(core, agent_id, item);
 }
 
 fn notifyFn(ptr: *anyopaque, agent_id: []const u8, level: tools.Notify.Level, text: []const u8) void {

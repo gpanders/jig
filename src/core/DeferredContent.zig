@@ -6,6 +6,8 @@ const Allocator = std.mem.Allocator;
 
 const Locked = @import("../base/locked.zig").Locked;
 const deep = @import("../base/owned.zig");
+const content = @import("../protocol/content.zig");
+const Journal = @import("../session/Journal.zig");
 
 const DeferredContent = @This();
 
@@ -123,6 +125,103 @@ pub fn find(self: *DeferredContent, arena: Allocator, id: []const u8) Allocator.
     const entry = guard.value.entries.getPtr(id) orelse return null;
     entry.used = guard.value.touch();
     return try deep.dupe(arena, entry.source);
+}
+
+/// Opaque ID for `content_read`.
+pub const Id = [32]u8;
+
+/// The ID of the artifact `name` in a session.
+pub fn artifactId(session_id: []const u8, name: []const u8) Id {
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    hash.update(session_id);
+    hash.update("/");
+    hash.update(name);
+    const digest = hash.finalResult();
+    return std.fmt.bytesToHex(digest[0..16], .lower);
+}
+
+/// The parts that a UI receives for a display record. Each artifact is deferred,
+/// and the caption or a placeholder stands in for it.
+pub fn partsOf(
+    arena: Allocator,
+    session_id: []const u8,
+    parts: []const Journal.Display.Part,
+) Allocator.Error!content.Body {
+    return partsOfDepth(arena, session_id, parts, 0);
+}
+
+fn partsOfDepth(
+    arena: Allocator,
+    session_id: []const u8,
+    parts: []const Journal.Display.Part,
+    depth: usize,
+) Allocator.Error!content.Body {
+    if (parts.len == 0 or depth >= content.max_depth) return &.{};
+    const out = try arena.alloc(content.Part, parts.len);
+    for (parts, out) |part, *made| {
+        const source: ?Journal.Display.Artifact = if (part.artifacts.len > 0) part.artifacts[0] else null;
+        const caption = part.caption orelse "";
+        const text = if (caption.len > 0)
+            caption
+        else if (source) |artifact|
+            try content.Deferred.placeholder(arena, artifact.mime)
+        else
+            "";
+        var bundle = part.bundle;
+        if (text.len > 0 and bundle.plain() == null) {
+            const entries = try arena.alloc(content.Bundle.Entry, bundle.entries.len + 1);
+            @memcpy(entries[0..bundle.entries.len], bundle.entries);
+            entries[bundle.entries.len] = .{ .mime = content.mime_plain, .value = .{ .text = text } };
+            bundle = .{ .entries = entries };
+        }
+        made.* = .{
+            .title = part.title,
+            .fold = part.fold,
+            .id = part.id,
+            .layout = part.layout,
+            .file = part.file,
+            .actions = part.actions,
+            .bundle = bundle,
+            .deferred = if (source) |artifact| .{
+                .id = try arena.dupe(u8, &artifactId(session_id, artifact.file)),
+                .mime = artifact.mime,
+                .bytes = artifact.bytes,
+            } else null,
+            .parts = try partsOfDepth(arena, session_id, part.parts, depth + 1),
+        };
+    }
+    return out;
+}
+
+/// Makes the artifacts of a display record readable.
+pub fn putArtifacts(
+    self: *DeferredContent,
+    session_id: []const u8,
+    agent: []const u8,
+    parts: []const Journal.Display.Part,
+) Allocator.Error!void {
+    return self.putArtifactsDepth(session_id, agent, parts, 0);
+}
+
+fn putArtifactsDepth(
+    self: *DeferredContent,
+    session_id: []const u8,
+    agent: []const u8,
+    parts: []const Journal.Display.Part,
+    depth: usize,
+) Allocator.Error!void {
+    if (depth >= content.max_depth) return;
+    for (parts) |part| {
+        if (part.artifacts.len > 0) {
+            const artifact = part.artifacts[0];
+            try self.put(&artifactId(session_id, artifact.file), .{
+                .agent = agent,
+                .mime = artifact.mime,
+                .body = .{ .artifact = artifact.file },
+            });
+        }
+        try self.putArtifactsDepth(session_id, agent, part.parts, depth + 1);
+    }
 }
 
 const testing = std.testing;

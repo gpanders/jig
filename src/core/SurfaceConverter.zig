@@ -16,7 +16,6 @@ const Registry = registry.Registry;
 const tools = @import("../tools/tools.zig");
 const ContentQueue = @import("ContentQueue.zig");
 const Core = @import("core.zig").Core;
-const Session = @import("Session.zig");
 
 const SurfaceConverter = @This();
 
@@ -631,6 +630,19 @@ fn chooseFor(self: *SurfaceConverter, arena: Allocator, core: *Core, job: *const
     );
 }
 
+/// Contents of the file that a converter returned, or null when it is not a
+/// regular file within the size limit.
+fn readOutputFile(arena: Allocator, io: Io, cwd: []const u8, raw_path: []const u8) ?[]const u8 {
+    const resolved = if (Io.Dir.path.isAbsolute(raw_path))
+        raw_path
+    else
+        Io.Dir.path.join(arena, &.{ cwd, raw_path }) catch return null;
+    const dir: Io.Dir = .cwd();
+    const stat = dir.statFile(io, resolved, .{}) catch return null;
+    if (stat.kind != .file or stat.size == 0 or stat.size > content.max_image_bytes) return null;
+    return dir.readFileAlloc(io, resolved, arena, .limited(content.max_image_bytes)) catch null;
+}
+
 fn encodeBase64(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
     const encoded = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
     return std.base64.standard.Encoder.encode(encoded, bytes);
@@ -914,7 +926,7 @@ fn outputBytes(
 ) ?[]const u8 {
     if (!tools.display.isValidMime(output.mime)) return null;
     const bytes: []const u8 = if (output.path) |raw_path|
-        Session.readRenderOutput(arena, self.io, about.cwd orelse ".", raw_path) orelse return null
+        readOutputFile(arena, self.io, about.cwd orelse ".", raw_path) orelse return null
     else
         output.data;
     if (bytes.len == 0 or bytes.len > content.max_image_bytes) return null;

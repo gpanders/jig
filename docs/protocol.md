@@ -120,7 +120,7 @@ See [Custom MIME types](ui.md#custom-mime-types) for full field schemas, limits,
 
 ## Deferred content
 
-A part can have a `deferred` field with an `id`, and the `mime` type and size in `bytes` of its source. Its `bundle` holds content to show in the meantime. Request the rest with `content_read` when the part becomes visible:
+A part can have a `deferred` field with an `id`, and the `mime` type and size in `bytes` of its source. Its `bundle` holds content to show in the meantime. In a `display` message, `bundle` has only `text/plain`: the caption, or the type in brackets such as `[text/csv]`. Request the rest with `content_read` when the part becomes visible:
 
 ```json
 {"id":10,"method":"content_read","params":{"id":"<deferred id>","options":{"theme_mode":"dark"}}}
@@ -137,6 +137,7 @@ A part can have a `deferred` field with an `id`, and the `mime` type and size in
 - The result is `null` when none does, or when the source cannot be read. Keep the content of `bundle` in that case.
 - A client that is not attached, or that attached without `accept`, receives text sources as `text/plain` and `null` for images and HTML.
 - The error code is `invalid` when no content has the ID, `busy` when too many requests wait, and `detached` when the client detaches before the response.
+- The ID of `display` content stays the same after the core restarts. Replay the transcript before you use the ID on a restarted core. Without a session directory, the core keeps the most recent 64 MiB in memory.
 
 Equal requests share one conversion, and the core caches recent conversions until the configuration is reloaded. Request a conversion again after the theme or the configuration changes. For a client that sent `accept`, the result is a conversion when its `mime` differs from `deferred.mime`.
 

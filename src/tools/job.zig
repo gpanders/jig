@@ -3835,8 +3835,6 @@ test "background and detached jobs route display and notify through Runtime with
         fn onDisplay(
             raw: *anyopaque,
             agent_id: []const u8,
-            _: tools.Context.Metadata,
-            _: *const Latch,
             item: tools.Display.Item,
         ) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(raw));
@@ -3884,7 +3882,7 @@ test "background and detached jobs route display and notify through Runtime with
         const BgEmit = struct {
             fn exec(_: *const tools.Tool, ctx: tools.Context, _: Allocator, _: []const u8) tools.Result {
                 const rt = ctx.runtime orelse return .{ .text = "missing", .is_error = true };
-                rt.display(ctx.env.metadata, ctx.call.abort, .{
+                rt.display(.{
                     .surface = "bg",
                     .mime = tools.content.mime_plain,
                     .data = "hello",
@@ -3929,7 +3927,7 @@ test "background and detached jobs route display and notify through Runtime with
                 st.started.set(ctx.env.io);
                 st.proceed.waitUncancelable(ctx.env.io);
                 const rt = ctx.runtime orelse return .{ .text = "missing", .is_error = true };
-                rt.display(ctx.env.metadata, ctx.call.abort, .{
+                rt.display(.{
                     .surface = "det",
                     .mime = tools.content.mime_plain,
                     .data = "after detach",

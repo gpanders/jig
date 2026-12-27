@@ -24,6 +24,12 @@ Keeping these apart lets a client take only what it needs. A status bar can foll
 
 A UI subscribes before it replays. A message that arrives between the two is then in the subscription, and the UI misses nothing.
 
+## Large content on request
+
+A file or chart shown with the `display` tool can be several megabytes. The message about it has only its caption, its type, its size, and an ID. A UI requests the content with that ID when the user can see it. A long transcript therefore replays without reading these files.
+
+The request is also the point where the core converts content. Each UI lists the types that it can show. When an extension has a converter for the content, one UI can receive a diagram as SVG and another as PNG, each in its own colors. Nothing is converted for a UI that does not ask.
+
 ## State, not changes
 
 Messages about an agent's state carry the full state. When an agent's title, model, or run state changes, the core sends a complete `agent_updated`, not only the field that changed. A UI that attaches late, or that lost messages, does not need the history of changes to show the current state.

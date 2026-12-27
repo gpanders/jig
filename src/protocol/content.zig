@@ -296,7 +296,12 @@ pub const Deferred = struct {
     /// Size of the source in bytes.
     bytes: u64,
 
-    /// Whether `caption` is only the type of the source, as in `[text/csv]`.
+    /// Text that stands in for a source without a caption, such as `[text/csv]`.
+    pub fn placeholder(arena: std.mem.Allocator, mime: []const u8) std.mem.Allocator.Error![]const u8 {
+        return arena.print("[{s}]", .{mime});
+    }
+
+    /// Whether `caption` is the placeholder of this content.
     pub fn isPlaceholder(self: Deferred, caption: []const u8) bool {
         const inner = std.mem.cutPrefix(u8, caption, "[") orelse return false;
         return std.mem.eql(u8, std.mem.cutSuffix(u8, inner, "]") orelse return false, self.mime);
