@@ -777,11 +777,11 @@ fn recordEntry(self: *Session, written: ?Journal.Error!u32) u32 {
             self.next_id = @max(self.next_id, id + 1);
             return id;
         } else |_| {
-            if (self.journal) |journal| self.next_id = @max(self.next_id, journal.next_id);
             self.unrecorded.store(true, .release);
             self.sendNotice(.err, "cannot write the session file; the session is not recorded from here on");
         }
     }
+    if (self.journal) |journal| self.next_id = @max(self.next_id, journal.next_id);
     const id = self.next_id;
     self.next_id += 1;
     return id;
@@ -948,10 +948,23 @@ fn memoryBranch(self: *const Session, scratch: std.mem.Allocator, at: ?u32, cont
                 return a.id < b.id;
             }
         }.less);
+        var index: usize = 0;
+        for (entries.items) |*entry| if (entry.source == .message) {
+            while (post_indexes.contains(ids[index])) index += 1;
+            entry.* = .{ .id = ids[index], .source = .{ .message = index } };
+            index += 1;
+        };
     }
     const target = at orelse return entries.items;
-    for (entries.items, 1..) |entry, count| if (entry.id == target) return entries.items[0..count];
-    return &.{};
+    var kept: usize = 0;
+    var found = false;
+    for (entries.items) |entry| {
+        found = found or entry.id == target;
+        if (entry.id > target) continue;
+        entries.items[kept] = entry;
+        kept += 1;
+    }
+    return if (found) entries.items[0..kept] else &.{};
 }
 
 /// Answers `query` from the history in memory, copying only the entries that
@@ -1005,15 +1018,19 @@ fn readUnrecorded(
     const cutoff: i64 = if (file.leaf) |leaf| leaf else -1;
     var out: std.ArrayList(Journal.Snapshot) = .empty;
     try out.appendSlice(scratch, base);
-    const ids = self.history.items(.id);
-    const messages = self.history.items(.message);
     const posts = self.posts.items;
-    var hi: usize = 0;
-    while (hi < ids.len and @as(i64, ids[hi]) <= cutoff) hi += 1;
+    var ids: std.ArrayList(u32) = try .initCapacity(scratch, self.history.len);
+    var messages: std.ArrayList(Message) = try .initCapacity(scratch, self.history.len);
+    for (self.history.items(.id), self.history.items(.message)) |id, message| if (id > cutoff) {
+        ids.appendAssumeCapacity(id);
+        messages.appendAssumeCapacity(message);
+    };
     var pi: usize = 0;
     while (pi < posts.len and @as(i64, posts[pi].id) <= cutoff) pi += 1;
-    const found = try mergeHistoryAndPosts(scratch, &out, ids[hi..], messages[hi..], posts[pi..], at, context);
-    return if (found) out.items else &.{};
+    const found = try mergeHistoryAndPosts(scratch, &out, ids.items, messages.items, posts[pi..], at, context);
+    if (!found) return &.{};
+    try Journal.orderSnapshots(scratch, out.items);
+    return out.items;
 }
 
 /// Copies conversation entries on the branch ending at `at` (or the current
@@ -2145,7 +2162,7 @@ fn nestedOnResult(raw: *anyopaque, result: tools.ResultEvent) void {
 }
 
 /// Concurrent tool calls from one reply and their results. A worker runs
-/// each step for every call. The loop records the results in order.
+/// each step for every call. The loop records each result when its call finishes.
 pub const Batch = struct {
     session: *Session,
     tools: tools.Set,
@@ -2168,9 +2185,15 @@ pub const Batch = struct {
         arena: std.heap.ArenaAllocator,
         state: State = .unchecked,
         elapsed_ms: ?u64 = null,
-        time: ?i64 = null,
-        sent: bool = false,
+        settled: ?Settled = null,
     };
+
+    /// A result that the loop recorded and sent. `id` is null when the journal
+    /// does not hold it.
+    pub const Settled = struct { id: ?u32 };
+
+    /// The call at `index` in `batch` has its result.
+    pub const Finished = struct { batch: *Batch, index: u32 };
 
     pub const State = union(enum) {
         unchecked,
@@ -2241,12 +2264,12 @@ pub fn abortMessage(self: *const Session) []const u8 {
 pub fn runStep(self: *Session, batch: *Batch) void {
     const core = self.core;
     if (batch.calls.len == 1) {
-        self.stepCall(batch, &batch.results[0], batch.calls[0]);
+        self.stepCall(batch, 0);
     } else {
         var group: std.Io.Group = .init;
         defer group.cancel(core.io);
-        for (batch.results, batch.calls) |*outcome, call| {
-            const args = .{ self, batch, outcome, call };
+        for (0..batch.calls.len) |index| {
+            const args = .{ self, batch, @as(u32, @intCast(index)) };
             group.concurrent(core.io, stepCall, args) catch @call(.auto, stepCall, args);
         }
         group.await(core.io) catch |err| switch (err) {
@@ -2264,15 +2287,16 @@ pub fn recordBatch(self: *Session, batch: *const Batch) !void {
             call.id,
             result,
             outcome.elapsed_ms,
-            outcome.time,
-            outcome.sent,
+            outcome.settled,
         ),
         .out_of_memory => return error.OutOfMemory,
         .unchecked, .allowed, .ran => unreachable,
     };
 }
 
-fn stepCall(self: *Session, batch: *const Batch, outcome: *Batch.Outcome, call: ToolCall) void {
+fn stepCall(self: *Session, batch: *Batch, index: u32) void {
+    const outcome = &batch.results[index];
+    const call = batch.calls[index];
     const arena = outcome.arena.allocator();
     switch (batch.step) {
         .check => switch (outcome.state) {
@@ -2290,9 +2314,9 @@ fn stepCall(self: *Session, batch: *const Batch, outcome: *Batch.Outcome, call: 
                     else => ran,
                 };
                 outcome.state = next;
-                if (next == .done) self.sendEarlyResult(batch.stream, call.id, outcome);
+                if (next == .done) self.finishCall(batch, index);
             },
-            .done => if (!outcome.sent) self.sendEarlyResult(batch.stream, call.id, outcome),
+            .done => self.finishCall(batch, index),
             else => return,
         },
         .change => switch (outcome.state) {
@@ -2302,42 +2326,11 @@ fn stepCall(self: *Session, batch: *const Batch, outcome: *Batch.Outcome, call: 
     }
 }
 
-fn sendEarlyResult(
-    self: *const Session,
-    stream: *const Stream,
-    call_id: []const u8,
-    outcome: *Batch.Outcome,
-) void {
-    const result = switch (outcome.state) {
-        .done => |done| done,
-        else => return,
-    };
-    const time = outcome.time orelse self.clock();
-    outcome.time = time;
-    if (self.hides(stream, call_id)) {
-        outcome.sent = true;
-        return;
-    }
-    const gpa = self.core.gpa;
-    const id = self.wireId(call_id) catch return;
-    const summary: Block = Block.init(gpa, result.summary) catch {
-        gpa.free(id);
-        return;
-    };
-    const body = tools.content.dupeBody(gpa, result.body) catch {
-        summary.deinit(gpa);
-        gpa.free(id);
-        return;
-    };
-    self.send(.{ .tool_result = .{
-        .call_id = id,
-        .is_error = result.is_error,
-        .summary = summary,
-        .body = body,
-        .time = time,
-        .elapsed_ms = outcome.elapsed_ms,
-    } });
-    outcome.sent = true;
+/// Passes the result to the loop, which records and sends it.
+fn finishCall(self: *const Session, batch: *Batch, index: u32) void {
+    const core = self.core;
+    const finished: Batch.Finished = .{ .batch = batch, .index = index };
+    core.events.putUncancelable(core.io, .{ .call_finished = finished }) catch unreachable;
 }
 
 fn checkCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call: ToolCall) !Batch.State {
@@ -2780,17 +2773,18 @@ fn skipRemaining(self: *Session, stream: *const Stream, index: u32) !void {
 fn recordPlain(self: *Session, stream: *const Stream, call_id: []const u8, text: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer arena_state.deinit();
-    try self.recordResult(stream, call_id, tools.plainResult(arena_state.allocator(), text, true), null, null, false);
+    try self.recordResult(stream, call_id, tools.plainResult(arena_state.allocator(), text, true), null, null);
 }
 
+/// Adds a result to the model history. Records and sends it first unless the
+/// loop already settled it.
 fn recordResult(
     self: *Session,
     stream: *const Stream,
     call_id: []const u8,
     result: tools.Result,
     elapsed_ms: ?u64,
-    recorded_time: ?i64,
-    sent: bool,
+    settled: ?Batch.Settled,
 ) !void {
     const gpa = self.core.gpa;
     {
@@ -2800,55 +2794,21 @@ fn recordResult(
     }
     const id = try gpa.dupe(u8, call_id);
     errdefer gpa.free(id);
-    // Tool output can hold any bytes, and the request JSON needs UTF-8.
-    const text = if (std.unicode.utf8ValidateSlice(result.text))
-        try gpa.dupe(u8, result.text)
-    else
-        try gpa.print("{f}", .{std.unicode.fmtUtf8(result.text)});
+    const text = try validText(gpa, result.text);
     errdefer gpa.free(text);
     const images = try provider.dupeImages(gpa, result.images);
-    const time = recorded_time orelse self.clock();
-    // A call without a result breaks every later request, so a failure here
-    // only hides the result from clients.
-    const entry_id = self.showResult(stream, call_id, text, result, elapsed_ms, time, sent) catch self.recordEntry(
-        if (self.recorder()) |journal| blk: {
-            const fallback_parts = [_]tools.content.Part{.{
-                .bundle = .{ .entries = &.{
-                    .{ .mime = tools.content.mime_plain, .value = .{ .text = text } },
-                } },
-            }};
-            var arena_state: std.heap.ArenaAllocator = .init(gpa);
-            defer arena_state.deinit();
-            const shown: []const tools.content.Part = if (text.len > 0) &fallback_parts else &.{};
-            const parts = tools.content.splitForModel(arena_state.allocator(), text, images, shown) catch fallback: {
-                if (images.len == 0) break :fallback shown;
-                const fb_alloc = arena_state.allocator();
-                var list: std.ArrayList(tools.content.Part) = .empty;
-                if (text.len > 0) list.append(fb_alloc, fallback_parts[0]) catch break :fallback shown;
-                for (images) |img| {
-                    const entry = fb_alloc.create(tools.content.Bundle.Entry) catch break :fallback shown;
-                    entry.* = .{ .mime = img.media_type, .value = .{ .text = img.data } };
-                    list.append(fb_alloc, .{
-                        .audience = .model_only,
-                        .bundle = .{ .entries = entry[0..1] },
-                    }) catch break :fallback shown;
-                }
-                break :fallback list.items;
-            };
-            const ext = self.core.externalizeToolResultParts(arena_state.allocator(), parts) catch
-                Core.ExternalizedParts{ .parts = parts };
-            break :blk journal.toolResultWithArtifacts(
-                call_id,
-                result.is_error,
-                .{},
-                ext.parts,
-                ext.artifacts,
-                time,
-                elapsed_ms,
-                result.journalDetails(),
-            );
-        } else null,
-    );
+    const entry_id = if (settled) |known|
+        self.recordEntry(if (known.id) |recorded| recorded else null)
+    else blk: {
+        const time = self.clock();
+        const recorded = self.recordEntry(if (self.recorder()) |journal|
+            self.writeResult(journal, call_id, result, elapsed_ms, time)
+        else
+            null);
+        const message = self.resultMessage(stream, call_id, result, elapsed_ms, time) catch null;
+        if (message) |made| self.send(made);
+        break :blk recorded;
+    };
     const history_guard = self.history_lock.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{
@@ -2861,6 +2821,78 @@ fn recordResult(
             },
         },
     });
+}
+
+/// A copy of `text` in valid UTF-8, which the request JSON needs.
+fn validText(gpa: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (std.unicode.utf8ValidateSlice(text)) return gpa.dupe(u8, text);
+    return gpa.print("{f}", .{std.unicode.fmtUtf8(text)});
+}
+
+const ResultParts = struct { summary: Block = .{}, external: Core.ExternalizedParts };
+
+fn resultParts(self: *const Session, arena: std.mem.Allocator, result: tools.Result) !ResultParts {
+    const text = try validText(arena, result.text);
+    const parts = try tools.content.splitForModel(arena, text, result.images, result.body);
+    return .{
+        .summary = try .init(arena, result.summary),
+        .external = self.core.externalizeToolResultParts(arena, parts) catch .{ .parts = parts },
+    };
+}
+
+/// Writes a result to `journal` and returns its id. Writes only the text when
+/// memory runs out. Safe on the loop while a worker holds the session.
+pub fn writeResult(
+    self: *const Session,
+    journal: *Journal,
+    call_id: []const u8,
+    result: tools.Result,
+    elapsed_ms: ?u64,
+    time: i64,
+) Journal.Error!u32 {
+    var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
+    defer arena_state.deinit();
+    const text = if (std.unicode.utf8ValidateSlice(result.text)) result.text else "";
+    const plain = [_]tools.content.Part{.{
+        .bundle = .{ .entries = &.{.{ .mime = tools.content.mime_plain, .value = .{ .text = text } }} },
+    }};
+    const parts: ResultParts = self.resultParts(arena_state.allocator(), result) catch
+        .{ .external = .{ .parts = &plain } };
+    return journal.toolResultWithArtifacts(
+        call_id,
+        result.is_error,
+        parts.summary,
+        parts.external.parts,
+        parts.external.artifacts,
+        time,
+        elapsed_ms,
+        result.journalDetails(),
+    );
+}
+
+/// The message that shows a result to clients. Null when they do not see the call.
+pub fn resultMessage(
+    self: *const Session,
+    stream: *const Stream,
+    call_id: []const u8,
+    result: tools.Result,
+    elapsed_ms: ?u64,
+    time: i64,
+) !?protocol.Message {
+    if (self.hides(stream, call_id)) return null;
+    const gpa = self.core.gpa;
+    const id = try self.wireId(call_id);
+    errdefer gpa.free(id);
+    const summary: Block = try .init(gpa, result.summary);
+    errdefer summary.deinit(gpa);
+    return .{ .tool_result = .{
+        .call_id = id,
+        .is_error = result.is_error,
+        .summary = summary,
+        .body = try tools.content.dupeBody(gpa, result.body),
+        .time = time,
+        .elapsed_ms = elapsed_ms,
+    } };
 }
 
 fn dropShown(self: *Session, stream: *const Stream) void {
@@ -2924,59 +2956,6 @@ fn discardStream(self: *Session, stream: *const Stream) void {
         .thinking = stream.thinking.items.len,
         .calls = calls,
     } });
-}
-
-/// Removes this child agent's wire-id prefix so journal records match raw call ids.
-fn showResult(
-    self: *Session,
-    stream: *const Stream,
-    call_id: []const u8,
-    text: []const u8,
-    result: tools.Result,
-    elapsed_ms: ?u64,
-    time: i64,
-    sent: bool,
-) !u32 {
-    const gpa = self.core.gpa;
-    const skip_send = sent or self.hides(stream, call_id);
-    const id: ?[]u8 = if (skip_send) null else try self.wireId(call_id);
-    errdefer if (id) |owned| gpa.free(owned);
-    const summary: Block = try .init(gpa, result.summary);
-    errdefer summary.deinit(gpa);
-    const body = if (skip_send) result.body else try tools.content.dupeBody(gpa, result.body);
-    errdefer if (!skip_send) tools.content.deinitBody(gpa, body);
-    const entry_id = self.recordEntry(if (self.recorder()) |journal| blk: {
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        const parts = try tools.content.splitForModel(arena_state.allocator(), text, result.images, body);
-        const ext = self.core.externalizeToolResultParts(arena_state.allocator(), parts) catch
-            Core.ExternalizedParts{ .parts = parts };
-        break :blk journal.toolResultWithArtifacts(
-            call_id,
-            result.is_error,
-            summary,
-            ext.parts,
-            ext.artifacts,
-            time,
-            elapsed_ms,
-            result.journalDetails(),
-        );
-    } else null);
-    const wire_id = id orelse {
-        summary.deinit(gpa);
-        return entry_id;
-    };
-    self.send(.{
-        .tool_result = .{
-            .call_id = wire_id,
-            .is_error = result.is_error,
-            .summary = summary,
-            .body = body,
-            .time = time,
-            .elapsed_ms = elapsed_ms,
-        },
-    });
-    return entry_id;
 }
 
 /// One request's reply. Collects the streamed answer and forwards every

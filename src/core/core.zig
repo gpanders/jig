@@ -342,6 +342,8 @@ pub const Core = struct {
         tool_call: ToolCallEvent,
         /// A completed tool result (optionally with a parent call) emitted to the loop for journaling and UI broadcast.
         tool_result: ToolResultEvent,
+        /// A call of a running batch finished. Points into the batch.
+        call_finished: Session.Batch.Finished,
         /// Renders custom `render_progress` on a worker task without blocking the loop or LuaActor.
         render_progress: RenderProgress,
         /// Completion of a `renderProgressWorker` task (null on OOM; still decrements workers).
@@ -2911,7 +2913,7 @@ pub const Core = struct {
             .tool_result => |result| result.deinit(self.gpa),
             .render_progress => |work| work.deinit(self.gpa),
             .progress_rendered => |out| if (out) |value| value.deinit(self.gpa),
-            .jobs_resumed => {},
+            .jobs_resumed, .call_finished => {},
             .wake => |given| given.deinit(self.gpa),
             .trigger => |asked| {
                 self.gpa.free(asked.agent);
@@ -10586,6 +10588,10 @@ test "concurrent tool calls report each result before slower siblings finish" {
         };
         try testing.expectEqual(@as(usize, 1), early_count);
 
+        const early_file = try Journal.read(arena, try journal.snapshot(arena));
+        const early_record = early_file.path[early_file.path.len - 1];
+        try testing.expectEqualStrings("call-2", early_record.tool_result.call_id);
+
         held.open.set(io);
         try harness.log.waitForRunEnds(1);
 
@@ -10620,13 +10626,77 @@ test "concurrent tool calls report each result before slower siblings finish" {
             else => {},
         };
         try testing.expectEqual(@as(usize, 2), recorded_ids.items.len);
-        try testing.expectEqualStrings("call-1", recorded_ids.items[0]);
-        try testing.expectEqualStrings("call-2", recorded_ids.items[1]);
-        try testing.expectEqual(slow_time, recorded_times.items[0]);
-        try testing.expectEqual(fast_time, recorded_times.items[1]);
-        try testing.expectEqual(slow_elapsed, recorded_elapsed.items[0]);
-        try testing.expectEqual(fast_elapsed, recorded_elapsed.items[1]);
+        try testing.expectEqualStrings("call-2", recorded_ids.items[0]);
+        try testing.expectEqualStrings("call-1", recorded_ids.items[1]);
+        try testing.expectEqual(fast_time, recorded_times.items[0]);
+        try testing.expectEqual(slow_time, recorded_times.items[1]);
+        try testing.expectEqual(fast_elapsed, recorded_elapsed.items[0]);
+        try testing.expectEqual(slow_elapsed, recorded_elapsed.items[1]);
+
+        for ([_]bool{ false, true }) |context| {
+            const kept = try harness.core.root.snapshotHistory(arena, null, context);
+            for (kept) |end| {
+                const text = try journal.snapshot(arena);
+                const saved = try Journal.branchSnapshots(arena, text, end.id, context, null);
+                const page = try harness.core.root.snapshotHistory(arena, end.id, context);
+                try testing.expectEqual(saved.len, page.len);
+                for (saved, page) |file_entry, memory_entry| try testing.expectEqual(file_entry.id, memory_entry.id);
+            }
+            try testing.expectEqualStrings("call-1", kept[2].body.tool_result.call_id);
+            try testing.expectEqualStrings("call-2", kept[3].body.tool_result.call_id);
+        }
     }
+}
+
+test "history holds each result once, in call order, when recording stops during a batch" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const journal = try testing.allocator.create(Journal);
+    try journal.createMemory(testing.allocator, io, "/work");
+    var held: HeldTool = .{ .io = io };
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(
+        .{ .name = "held", .description = "", .parameters_json = "{}", .ctx = &held, .execute = HeldTool.execute },
+    );
+    try builder.register(
+        .{ .name = "echo", .description = "", .parameters_json = "{}", .execute = echoTool },
+    );
+    const registry = builder.registry();
+    var options = compactingOptions();
+    options.journal = journal;
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{
+        .{ .text = &.{"answer"} },
+        .{ .text = &.{"short"} },
+        .{
+            .calls = &.{ toolCall("call-1", "held", "{}"), toolCall("call-2", "echo", "{}") },
+            .finish = .tool_calls,
+        },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    defer held.open.set(io);
+    try harness.run("first");
+    const ends = harness.log.runEnds();
+    try testing.expectEqual(.ok, try harness.roundTrip(try runAction("compact", "{}")));
+    try harness.log.waitForRunEnds(ends + 1);
+
+    try harness.submit("go");
+    try harness.log.waitFor(.tool_result, 1);
+    const root = &harness.core.root;
+    root.unrecorded.store(true, .release);
+    held.open.set(io);
+    try harness.log.waitForRunEnds(ends + 2);
+
+    var results: std.ArrayList(u8) = .empty;
+    for (try root.snapshotHistory(arena, null, false)) |entry| switch (entry.body) {
+        .tool_result => |result| try results.append(arena, result.call_id[result.call_id.len - 1]),
+        else => {},
+    };
+    try testing.expectEqualStrings("12", results.items);
 }
 
 test "an attach during a parallel tool batch replays settled sibling results without duplicates" {

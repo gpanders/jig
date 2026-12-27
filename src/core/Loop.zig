@@ -1382,8 +1382,6 @@ pub const Node = struct {
     idle_compress_due_ns: i96 = 0,
     /// Display and usage records emitted while a worker holds `session`, flushed on `restore`.
     pending_records: std.ArrayList(PendingRecord) = .empty,
-    /// Top-level batch tool results sent to live clients before `recordBatch` persists them.
-    settled_results: std.ArrayList(@FieldType(protocol.Message, "tool_result")) = .empty,
     /// Pending interrupt kind set while a worker holds `session`, or null.
     pending_interrupt: ?Run.Interrupt = null,
     /// Optional custom reason for a stop interrupt, owned by `core.gpa`.
@@ -1454,27 +1452,9 @@ pub const Node = struct {
         self.pending_records.clearRetainingCapacity();
     }
 
-    fn keepSettledResult(self: *Node, gpa: Allocator, result: @FieldType(protocol.Message, "tool_result")) void {
-        const copy = wire.own(@TypeOf(result), gpa, result) catch return;
-        self.settled_results.append(gpa, copy) catch {
-            const message: protocol.Message = .{ .tool_result = copy };
-            message.deinit(gpa);
-        };
-    }
-
-    fn clearSettledResults(self: *Node, gpa: Allocator) void {
-        for (self.settled_results.items) |result| {
-            const message: protocol.Message = .{ .tool_result = result };
-            message.deinit(gpa);
-        }
-        self.settled_results.clearRetainingCapacity();
-    }
-
     fn clearRecords(self: *Node, gpa: Allocator) void {
         for (self.pending_records.items) |disp| disp.deinit(gpa);
         self.pending_records.deinit(gpa);
-        self.clearSettledResults(gpa);
-        self.settled_results.deinit(gpa);
     }
 
     fn currentRunConst(self: *const Node) ?*const Run {
@@ -1812,9 +1792,6 @@ pub fn main(core: *Core, root: *Session) void {
                 if (jobs_changed) self.showStates();
             },
             .agent_message => |tagged| {
-                if (tagged.message == .tool_result and tagged.agent.session.state == .borrowed) {
-                    tagged.agent.keepSettledResult(core.gpa, tagged.message.tool_result);
-                }
                 self.received(tagged.agent, tagged.message);
             },
             .posted => |posted| {
@@ -1834,6 +1811,7 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .tool_call => |call| self.recordToolCall(call),
             .tool_result => |result| self.recordToolResult(result),
+            .call_finished => |finished| self.callFinished(finished),
             .display => |disp| {
                 defer core.gpa.free(disp.agent);
                 const target = self.agentWith(disp.agent) orelse {
@@ -2953,6 +2931,34 @@ fn observe(self: *Loop, agent: *const Node, message: protocol.Message) void {
         .tool_result => |result| if (self.calls.end(self.core.gpa, result.call_id)) self.publish(),
         else => {},
     }
+}
+
+/// Records the result of a call in a running batch, then sends it.
+fn callFinished(self: *Loop, finished: Session.Batch.Finished) void {
+    const batch = finished.batch;
+    const session = batch.session;
+    const outcome = &batch.results[finished.index];
+    const call_id = batch.calls[finished.index].id;
+    const result = outcome.state.done;
+    const target = self.agentWith(session.id) orelse return;
+    const time = self.clock();
+    var id: ?u32 = null;
+    if (target.journalRecorder()) |journal| {
+        if (session.writeResult(journal, call_id, result, outcome.elapsed_ms, time)) |written| {
+            id = written;
+        } else |_| {
+            target.unrecorded.store(true, .release);
+            self.sendNoticeTo(
+                target,
+                .err,
+                "cannot write the session file; the session is not recorded from here on",
+            );
+        }
+    }
+    outcome.settled = .{ .id = id };
+    const message = session.resultMessage(batch.stream, call_id, result, outcome.elapsed_ms, time) catch
+        return self.lose(target, .tool_result);
+    if (message) |made| self.received(target, made);
 }
 
 fn recordToolCall(self: *Loop, call: Core.ToolCallEvent) void {
@@ -5171,13 +5177,6 @@ fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
         for (agent.events.items) |pending| self.sendPendingPost(pending.post, pending.time);
     }
     {
-        agent.settled_results.lockPointers();
-        defer agent.settled_results.unlockPointers();
-        for (agent.settled_results.items) |result| {
-            self.sendCopy(self.rootAgent(), .tool_result, result);
-        }
-    }
-    {
         self.calls.running.lockPointers();
         defer self.calls.running.unlockPointers();
         for (self.calls.running.items) |call| {
@@ -7345,7 +7344,6 @@ fn stepEnded(agent: *Node) Run.Event {
     }
     session.batch = null;
     defer batch.deinit();
-    defer agent.clearSettledResults(session.core.gpa);
     session.recordBatch(&batch) catch return .out_of_memory;
     return .{ .called = @intCast(batch.calls.len) };
 }
