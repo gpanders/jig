@@ -410,12 +410,37 @@ pub const ThemeUi = struct {
     match: ?Style = null,
 };
 
+/// Map of mode names to styles, serialized as a JSON object.
+pub const ThemeModes = struct {
+    items: []const Item = &.{},
+
+    pub const Item = struct { name: []const u8, style: Style };
+
+    pub fn get(self: ThemeModes, name_wanted: []const u8) ?Style {
+        for (self.items) |item| {
+            if (std.mem.eql(u8, item.name, name_wanted)) return item.style;
+        }
+        return null;
+    }
+
+    pub fn jsonStringify(self: ThemeModes, jws: anytype) !void {
+        try jws.beginObject();
+        for (self.items) |item| {
+            try jws.objectField(item.name);
+            try jws.write(item.style);
+        }
+        try jws.endObject();
+    }
+};
+
 /// Grouped theme configuration. Omitted `markdown` and `ui` slots derive from `roles`.
 pub const Theme = struct {
     roles: ThemeRoles = .{},
     syntax: ThemeSyntax = .{},
     markdown: ThemeMarkdown = .{},
     ui: ThemeUi = .{},
+    /// The prompt's border while a key mode is active, by mode name.
+    modes: ThemeModes = .{},
 
     pub fn resolve(self: Theme) themes.Theme {
         const base = themes.default;
@@ -790,6 +815,7 @@ fn readInto(
         },
         KeyBinding => out.* = try readKeyBinding(arena, value, problem, path),
         Modes => out.* = try readModes(arena, value, problem, path),
+        ThemeModes => out.* = try readThemeModes(arena, value, problem, path),
         Color => out.* = parseColor(value) orelse return bad.at(arena, problem, path, color_err),
         Style => out.* = try readStyle(arena, value, problem, path),
         []const u8 => {
@@ -974,6 +1000,29 @@ fn readKeyBinding(
         else => return badAt(arena, problem, try fieldPath(arena, path, "args"), "a table"),
     } else "";
     return .{ .key = key_text, .action = action, .args = args };
+}
+
+fn readThemeModes(
+    arena: std.mem.Allocator,
+    value: std.json.Value,
+    problem: *[]const u8,
+    path: []const u8,
+) error{ Invalid, OutOfMemory }!ThemeModes {
+    const obj = switch (value) {
+        .object => |obj| obj,
+        .array => |arr| if (arr.items.len == 0) return .{} else return badAt(arena, problem, path, "a table"),
+        else => return badAt(arena, problem, path, "a table"),
+    };
+    const items = try arena.alloc(ThemeModes.Item, obj.count());
+    var it = obj.iterator();
+    for (items) |*item| {
+        const kv = it.next() orelse unreachable;
+        item.* = .{
+            .name = try arena.dupe(u8, kv.key_ptr.*),
+            .style = try readStyle(arena, kv.value_ptr.*, problem, try fieldPath(arena, path, kv.key_ptr.*)),
+        };
+    }
+    return .{ .items = items };
 }
 
 fn readModes(
@@ -1665,6 +1714,25 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x43, 0x4c, 0x5e } }, full_look.theme.selected.bg);
     try testing.expectEqual(nord8, full_look.theme.match.fg);
     try testing.expect(full_look.theme.match.bold);
+}
+
+test "theme modes read as a style for each mode name" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var problem: []const u8 = "";
+    const options = try read(arena,
+        \\{"theme":{"modes":{"transcript":"#88c0d0","nav":{"fg":3,"bold":true}}}}
+    , &problem);
+    const modes = options.theme.modes;
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x88, 0xc0, 0xd0 } }, modes.get("transcript").?.toVaxis().fg);
+    try testing.expect(modes.get("nav").?.toVaxis().bold);
+    try testing.expectEqual(null, modes.get("jobs"));
+
+    const written = try std.json.Stringify.valueAlloc(arena, options, .{});
+    try testing.expectEqualDeep(options, try read(arena, written, &problem));
+    try testing.expectError(error.Invalid, read(arena, "{\"theme\":{\"modes\":{\"nav\":\"blue\"}}}", &problem));
+    try testing.expect(std.mem.find(u8, problem, "modes.nav") != null);
 }
 
 test "theme ui.agent_marks parses custom palettes, rotates, and enforces limit" {

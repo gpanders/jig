@@ -8056,6 +8056,8 @@ pub const Tui = struct {
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
         if (self.formColors()) |colors| if (self.conversions.setColors(colors)) self.relayout();
         self.dirty = false;
+        const border = self.modeBorder();
+        for (self.workspace.panes.items) |pane| pane.view.border_style = if (pane == self.pane) border else null;
         try self.render(win);
         try self.requestConversions();
         if (self.screen.nextRedraw()) |delay_ms| {
@@ -8069,6 +8071,12 @@ pub const Tui = struct {
             if (!feed.transcript.document) try feed.transcript.noteSeen(pane.view.nearItems());
             try self.loadShown(pane);
         }
+    }
+
+    /// The theme's border style for the active mode, or null when it sets none.
+    fn modeBorder(self: *const Tui) ?vaxis.Style {
+        const style = self.options.theme.modes.get(self.keymap.topModeName()) orelse return null;
+        return style.toVaxis();
     }
 
     fn render(self: *Tui, win: vaxis.Window) !void {
@@ -15737,6 +15745,37 @@ test "editor bottom border displays pending $keys and active $mode" {
     // Esc exits the mode and clears $mode.
     try harness.key(vaxis.Key.escape);
     try testing.expectEqualStrings("", try row_view.plain(arena, tui.pane.view.borders[1][0]));
+}
+
+test "the prompt's border has the theme's color for the active mode" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    var screen: Fixture = undefined;
+    try screen.init(40, 12);
+    defer screen.deinit();
+    try harness.setOptions(
+        \\{ "theme": { "modes": { "transcript": 4 } },
+        \\  "keys": [
+        \\    { "key": "f1", "action": "tui.enter_mode", "args": { "name": "transcript" } },
+        \\    { "key": "f2", "action": "tui.enter_mode", "args": { "name": "jobs" } }
+        \\  ] }
+    );
+    const plain = view_theme.default.editor_border.fg;
+    const cases = [_]struct { u21, vaxis.Color }{
+        .{ vaxis.Key.f1, .{ .index = 4 } },
+        .{ vaxis.Key.escape, plain },
+        .{ vaxis.Key.f2, plain },
+    };
+    for (cases) |case| {
+        try harness.key(case[0]);
+        try harness.tui.draw(screen.win);
+        const cell = for (0..screen.win.height) |row| {
+            const cell = screen.win.readCell(0, @intCast(row)) orelse continue;
+            if (std.mem.eql(u8, cell.char.grapheme, "─")) break cell;
+        } else return error.NoBorder;
+        try testing.expectEqual(case[1], cell.style.fg);
+    }
 }
 
 test "default transcript mode navigates, toggles, scrolls open calls, copies, and survives new items" {

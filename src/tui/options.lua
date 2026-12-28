@@ -52,6 +52,7 @@
 ---@field syntax jig.ui.TuiThemeSyntax? Syntax highlighting token styles.
 ---@field markdown jig.ui.TuiThemeMarkdown? Rendered Markdown styles.
 ---@field ui jig.ui.TuiThemeUi? Transcript and UI chrome styles.
+---@field modes table<string, jig.ui.TuiStyle>? The prompt's border while a key mode is active, by mode name.
 
 ---@class jig.ui.TuiThemeRoles Semantic role style overrides.
 ---@field normal jig.ui.TuiStyle?

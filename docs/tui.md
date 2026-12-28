@@ -136,7 +136,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `editor` | Activity on top | Editor borders. Defaults to activity and spinner on top, empty bottom. `nil` resets to the default. |
 | `window_title` | `"$title"` | Terminal window title template (OSC 2). Falls back to the working directory basename when a non-empty template expands to empty. `""` disables title updates. |
 | `syntax.grammars` | `{}` | List of grammar directories searched before installed defaults. An empty list searches `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`) first. |
-| `theme` | 16-color defaults | Grouped color and style overrides (`roles`, `syntax`, `markdown`, `ui`). See [Themes](#themes). |
+| `theme` | 16-color defaults | Grouped color and style overrides (`roles`, `syntax`, `markdown`, `ui`, `modes`). See [Themes](#themes). |
 | `icons` | Built-in icons | Map of icon names to `<svg>` markup, bare SVG path `d` strings, or `false` to disable one icon. Set `icons = false` to disable all vector icons. |
 | `keys` | Default TUI and core bindings | Ordered list (oldest first) of `{ key, action?, args? }` entries. Omit `action` or set it to `nil` to block a key. |
 | `modes` | `{ transcript = { exclusive = true }, jobs = { exclusive = true } }` | Map from mode name to `{ exclusive? }`. |
@@ -250,12 +250,13 @@ jig.on("ui_attach", function(_, event)
 end)
 ```
 
-A theme table has four optional groups:
+A theme table has five optional groups:
 
 - `roles`: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`, `hint`. Setting `fg` or `bg` on `normal` sets the TUI canvas foreground and background (RGB colors use OSC 10/11 and restore the terminal defaults on exit or suspend; palette indexes paint cells directly); leaving them unset uses the terminal default.
 - `syntax`: `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, `punctuation`.
 - `markdown`: `heading`, `code`, `code_block`, `link`, `emphasis`, `strong`, `strike`.
 - `ui`: `user`, `user_mark`, `agent_marks`, `assistant_mark`, `thinking`, `caption`, `queued`, `decoration`, `running`, `done`, `failed`, `tool_running`, `tool_running_name`, `tool_running_icon`, `tool_done`, `tool_done_name`, `tool_done_icon`, `tool_failed`, `tool_failed_name`, `tool_failed_icon`, `tool_group`, `tool_group_running`, `tool_group_failed`, `aside`, `notice_error`, `notice_warning`, `notice_info`, `border`, `editor_border`, `editor_border_unfocused`, `spinner`, `footer`, `tab_bar`, `tab_active`, `tab_inactive`, `tab_accent`, `scrollbar`, `scrollbar_drag`, `focus`, `selection`, `selected`, `match`.
+- `modes`: the style of the prompt's border while a [key mode](keys.md) is active, keyed by mode name, such as `transcript`. The border keeps its color in a mode without an entry.
 
 Each slot accepts either a color shorthand (setting `fg`) or a style table `{ fg?, bg?, bold?, italic?, dim?, underline?, strikethrough?, reverse? }`. Colors accept a `0` to `255` palette index, a `#rrggbb` hex string, or `"default"`. `ui.agent_marks` accepts a list of up to 16 styles rotated by sender agent number for agent-sent message gutters and sender headers, and defaults to 9 distinct colors (or distinct colors derived from custom `roles` and `syntax` slots). Set `ui.agent_marks = {}` to use `user_mark` for all senders.
 

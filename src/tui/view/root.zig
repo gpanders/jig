@@ -353,6 +353,8 @@ pub const View = struct {
     hints_bottom: u16 = 0,
     /// The segments of the top and the bottom border of the prompt.
     borders: [2][]const row_view.Segment = .{ &.{}, &.{} },
+    /// The style of the prompt's borders. Null for the theme's own.
+    border_style: ?vaxis.Style = null,
 
     pub const JobAction = enum { open, stop };
 
@@ -820,7 +822,10 @@ pub const View = struct {
             .now_ms = self.builder.now_ms,
             .palette = self.builder.palette,
             .icons = self.builder.icons,
-            .style = if (self.pane_focused) self.theme.editor_border else self.theme.editor_border_unfocused,
+            .style = self.border_style orelse if (self.pane_focused)
+                self.theme.editor_border
+            else
+                self.theme.editor_border_unfocused,
         };
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
