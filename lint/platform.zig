@@ -42,7 +42,7 @@ fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findi
     var uses: std.ArrayList(Ast.TokenIndex) = .empty;
     for (tags, 0..) |tag, index| {
         const token: Ast.TokenIndex = @intCast(index);
-        const used = pathEnd(config, ast, token) != null or
+        const used = pathEnd(config, ast, token) != null or declaresExtern(ast, token) or
             (tag == .identifier and index + 1 < tags.len and tags[index + 1] == .period and
                 (index == 0 or tags[index - 1] != .period) and isAlias(aliases.items, ast.tokenSlice(token)));
         if (used) try uses.append(arena, token);
@@ -71,6 +71,19 @@ fn pathEnd(config: Config, ast: Ast, token: Ast.TokenIndex) ?usize {
     }
 
     return null;
+}
+
+/// Whether `token` starts the declaration of a C function or variable.
+/// Imports of a WebAssembly module name their host, so they do not count.
+fn declaresExtern(ast: Ast, token: Ast.TokenIndex) bool {
+    const tags = ast.tokens.items(.tag);
+    if (tags[token] != .keyword_extern) return false;
+    var next = token + 1;
+    if (tags[next] == .string_literal) {
+        if (!std.mem.eql(u8, ast.tokenSlice(next), "\"c\"")) return false;
+        next += 1;
+    }
+    return tags[next] == .keyword_fn or tags[next] == .keyword_var or tags[next] == .keyword_const;
 }
 
 fn isAlias(aliases: []const []const u8, identifier: []const u8) bool {
@@ -117,6 +130,23 @@ const sample =
     \\}
     \\
 ;
+
+const c_sample =
+    \\extern "c" fn getsid(pid: i32) i32;
+    \\extern fn measure(at: u32) u32;
+    \\const T = extern struct { a: u32 };
+    \\pub extern "c" var environ: [*]u8;
+    \\extern "host" fn take(out: [*]u8) void;
+    \\
+;
+
+test "extern declarations count as uses of platform APIs, and extern types and host imports do not" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const lines = try found(arena_state.allocator(), "tui/tui.zig", c_sample);
+    try testing.expectEqual(1, lines.len);
+    try testing.expectStringStartsWith(lines[0], "J008: src/tui/tui.zig:1: 3 uses of platform APIs");
+}
 
 test "uses of platform APIs and their aliases count against the baseline" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
