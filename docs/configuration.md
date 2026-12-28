@@ -555,7 +555,7 @@ When session saving is active, Jig writes each child agent's conversation to `<s
 
 ## Paths and editor support
 
-`jig.paths` provides six read-only directory and file paths: `config`, `sessions`, `program`, `docs`, `data`, and `socket`. `data` is `$XDG_DATA_HOME/jig` (default: `~/.local/share/jig`), where extensions can keep their own data. `socket` is the core's listening Unix socket path, populated once the core is listening (`nil` during `init.lua`). Any path Jig cannot determine is `nil`.
+`jig.paths` provides seven read-only directory and file paths: `config`, `sessions`, `program`, `docs`, `data`, `state`, and `socket`. `data` is `$XDG_DATA_HOME/jig` (default: `~/.local/share/jig`), where extensions can keep their own data. `state` is `$XDG_STATE_HOME/jig` (default: `~/.local/state/jig`), where extensions can keep runtime state and logs. `socket` is the core's listening Unix socket path, populated once the core is listening (`nil` during `init.lua`). Any path Jig cannot determine is `nil`.
 
 For Lua language server completion and type checking, add the installed `types` directory and extensions directory to `~/.config/jig/.luarc.json` using absolute paths:
 

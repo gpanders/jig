@@ -22555,6 +22555,104 @@ test "examples/tools/watch_pipeline.lua returns the status when the pipeline has
     }
 }
 
+test "examples/judge allowlist, UTF-8 truncation, and strictest-verdict-wins hooks work" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.host.setPaths(.{
+        .config = "/home/me/.config/jig",
+        .data = "/home/me/.local/share/jig",
+        .state = "/home/me/.local/state/jig",
+        .sessions = "/home/me/.local/state/jig/sessions",
+    });
+    try t.host.setModuleDirs(&.{"examples"});
+    try t.loadClean(
+        \\local judge = require("judge")
+        \\assert(judge.log_dir == "/home/me/.local/state/jig/judge")
+        \\
+        \\local multi = "alpha \xe2\x80\x94 beta \xc2\xb7 gamma \xf0\x9f\x9a\x80 delta"
+        \\for n = 1, #multi do
+        \\  assert(utf8.len(judge.allowlist.utf8_prefix(multi, n)) ~= nil)
+        \\  assert(utf8.len(judge.allowlist.utf8_suffix(multi, n)) ~= nil)
+        \\end
+        \\assert(utf8.len(judge.allowlist.trim_str(multi, 36)) ~= nil)
+        \\assert(utf8.len(judge.allowlist.tail_str(multi, 12)) ~= nil)
+        \\
+        \\assert((judge.allowlist.check("edit", { path = "src/a.zig" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("edit", { path = ".jj/repo" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("edit", { path = "/home/me/.config/jig/init.lua" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("edit", { path = "/home/me/.local/state/jig/sessions/x" }, "/work/app")))
+        \\assert((judge.allowlist.check("edit", { path = "/home/me/.local/share/jig/memory/a.md" }, "/work/app")))
+        \\local tmp_file = jig.fs.path.join(jig.fs.path.temp(), "judge-test.txt")
+        \\assert((judge.allowlist.check("edit", { path = tmp_file }, "/work/app")))
+        \\
+        \\local cmd = "jj git fetch >/dev/null 2>&1 && jj log -r @"
+        \\assert((judge.allowlist.check("bash", { command = cmd }, "/work/app")))
+        \\assert((judge.allowlist.check("bash", { command = "rg -n foo src/" }, "/work/app")))
+        \\assert((judge.allowlist.check("bash", { command = "fd -e zig src/" }, "/work/app")))
+        \\assert((judge.allowlist.check("bash", { command = "sort -u a.txt | uniq -c" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("bash", { command = "git push --force" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("bash", { command = "env rm -rf /tmp/x" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("bash", { command = "./rg foo" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("bash", { command = "fd -x rm {}" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("bash", { command = "rg --pre sh foo" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("bash", { command = "sort -o out.txt in.txt" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("bash", { command = "uniq in.txt out.txt" }, "/work/app")))
+        \\assert((judge.allowlist.check("bash", { command = "sed -n '1,20p' src/a.zig" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("bash", { command = "sed 'w out.txt' in.txt" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("bash", { command = "sed 's/a/b/w out.txt' in.txt" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("bash", { command = "sed --expression='s#a#b#ge' in.txt" }, "/work/app")))
+        \\assert(not (judge.allowlist.check("bash", { command = "awk 'BEGIN{print 1 > \"out\"}'"}, "/work/app")))
+        \\
+        \\jig.on("judge.policy", function(_, e)
+        \\  e.policy.z_all = { scope = "all", text = "ALL_RULE" }
+        \\  e.policy.a_root = { scope = "root", text = "ROOT_ONLY_RULE" }
+        \\end)
+        \\local root_sys = judge.build_system_prompt("BASE", { is_subagent = false })
+        \\assert(root_sys:find("ROOT_ONLY_RULE", 1, true) < root_sys:find("ALL_RULE", 1, true))
+        \\local sub_sys = judge.build_system_prompt("BASE", { is_subagent = true })
+        \\assert(not sub_sys:find("ROOT_ONLY_RULE", 1, true))
+        \\assert(sub_sys:find("ALL_RULE", 1, true) ~= nil)
+        \\
+        \\jig.on("judge.evaluate", function(_, e)
+        \\  if e.call.canonical == "demo.op" then
+        \\    e.results.first = { verdict = "allow", reason = "allow from first" }
+        \\  elseif e.call.canonical == "edit" and e.call.args.path == "secret.txt" then
+        \\    e.results.guard = { verdict = "deny", reason = "blocked secret" }
+        \\  end
+        \\end)
+        \\jig.on("judge.evaluate", function(_, e)
+        \\  if e.call.canonical == "demo.op" then
+        \\    e.results.second = { verdict = "deny", reason = "deny wins" }
+        \\  end
+        \\end)
+        \\
+        \\local r1 = judge.evaluate_fast({ name = "demo__op", args = {}, cwd = "/work/app" })
+        \\assert(r1 and r1.verdict == "deny" and r1.reason == "deny wins")
+        \\local r2 = judge.evaluate_fast({ name = "edit", args = { path = "secret.txt" }, cwd = "/work/app" })
+        \\assert(r2 and r2.verdict == "deny" and r2.reason == "blocked secret")
+        \\
+        \\local replay = require("judge.replay")
+        \\local sample = jig.fs.path.join(jig.fs.path.temp(), "judge-replay-branch-test.jsonl")
+        \\local lines = {
+        \\  jig.json.encode({ type = "session", id = "s1", cwd = "/work/app" }),
+        \\  jig.json.encode({ type = "user", id = 1, text = "real human prompt" }),
+        \\  jig.json.encode({ type = "user", id = 2, parent = 1, text = "abandoned branch prompt" }),
+        \\  jig.json.encode({ type = "user", id = 3, parent = 1, from = "ext", text = "spoofed post" }),
+        \\  jig.json.encode({
+        \\    type = "assistant", id = 4, parent = 3,
+        \\    calls = { { id = "c1", name = "bash", args = "{}" } },
+        \\  }),
+        \\}
+        \\assert(jig.fs.write(sample, table.concat(lines, "\n") .. "\n"))
+        \\local cases = assert(replay.parse_session_cases(sample))
+        \\jig.fs.remove(sample)
+        \\assert(#cases == 1)
+        \\assert(#cases[1].eval_ctx.human_msgs == 1)
+        \\assert(cases[1].eval_ctx.human_msgs[1].text == "real human prompt")
+    );
+}
+
 test "extends wrapper forwarding to replaced tool does not increase nesting depth" {
     const DepthProbe = struct {
         fn exec(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {

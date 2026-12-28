@@ -5,16 +5,13 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const paths = @import("../base/paths.zig");
 const Journal = @import("Journal.zig");
 const journal_search = @import("search.zig");
 
 /// The directory that holds the session directories of all projects.
 pub fn root(arena: Allocator, env: *const std.process.Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
-    if (env.get("XDG_STATE_HOME")) |state| if (state.len > 0) {
-        return Io.Dir.path.join(arena, &.{ state, "jig", "sessions" });
-    };
-    const home = env.get("HOME") orelse return error.NoHome;
-    return Io.Dir.path.join(arena, &.{ home, ".local", "state", "jig", "sessions" });
+    return Io.Dir.path.join(arena, &.{ try paths.stateDir(arena, env), "sessions" });
 }
 
 const max_name_bytes = 255;
