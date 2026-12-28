@@ -380,13 +380,11 @@ fn join(
 }
 
 fn joins(before: Message, after: Message) bool {
-    return switch (after) {
-        .text_delta => before == .text_delta,
-        .thinking_delta => before == .thinking_delta,
-        .tool_output => |output| before == .tool_output and
-            std.mem.eql(u8, before.tool_output.call_id, output.call_id),
-        else => false,
-    };
+    if (before == .tool_output and after == .tool_output) {
+        return std.mem.eql(u8, before.tool_output.call_id, after.tool_output.call_id);
+    }
+    return (before == .text_delta and after == .text_delta) or
+        (before == .thinking_delta and after == .thinking_delta);
 }
 
 fn textOf(message: *Message) ?*[]const u8 {
@@ -413,7 +411,39 @@ fn canDrop(tag: std.meta.Tag(Message)) bool {
         .restarting,
         .action_run,
         => false,
-        else => true,
+        .replay_started,
+        .replay_ended,
+        .messages_dropped,
+        .user_message,
+        .reply_started,
+        .text_delta,
+        .thinking_delta,
+        .stream_discarded,
+        .reply,
+        .reply_finished,
+        .tool_call,
+        .tool_started,
+        .tool_output,
+        .tool_progress,
+        .tool_result,
+        .notice,
+        .compaction,
+        .post,
+        .display,
+        .surface_updated,
+        .session_updated,
+        .selection,
+        .models,
+        .usage,
+        .actions,
+        .agent_updated,
+        .job_started,
+        .job_ended,
+        .job_removed,
+        .vars,
+        .agent_vars,
+        .action_cancel,
+        => true,
     };
 }
 
