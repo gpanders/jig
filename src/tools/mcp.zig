@@ -4650,14 +4650,31 @@ pub const TestEvents = struct {
 /// Local HTTP MCP server handling `initialize`, SSE `tools/list` and
 /// `tools/call` while recording received requests.
 const FakeServer = struct {
+    const State = struct {
+        /// One line for each request: its method, its session and its `x-team` header.
+        seen: std.ArrayList(u8) = .empty,
+        live_session: u32 = 1,
+        /// Answer 404 to a request with any other session.
+        check_session: bool = false,
+        /// Answer 404 to every `tools/call`.
+        lose_calls: bool = false,
+        required_token: ?[]const u8 = null,
+        reject_refresh: bool = false,
+        refresh_delay_ms: u32 = 0,
+        /// Custom JSON `tools` array for `tools/list` when set.
+        tools_json: ?[]const u8 = null,
+        /// Emit `notifications/tools/list_changed` on `tools/call` SSE response.
+        emit_list_changed: bool = false,
+        /// Return HTTP 503 to simulate a down server.
+        down: bool = false,
+    };
+
     io: Io,
     server: Io.net.Server,
     task: Io.Future(void),
     clients: Io.Group = .init,
     stopped: std.atomic.Value(bool) = .init(false),
-    lock: Locked(void) = .init({}),
-    /// One line for each request: its method, its session and its `x-team` header.
-    seen: std.ArrayList(u8) = .empty,
+    state: Locked(State) = .init(.{}),
     url_buffer: [64]u8 = undefined,
     url_len: usize = 0,
     repeat_cursor: bool = false,
@@ -4665,16 +4682,8 @@ const FakeServer = struct {
     resumed_streams: std.atomic.Value(u32) = .init(0),
     finish_on_resume: bool = false,
     rotate_session: bool = false,
-    live_session: u32 = 1,
-    /// Guarded by `lock`. Answer 404 to a request with any other session.
-    check_session: bool = false,
-    /// Guarded by `lock`. Answer 404 to every `tools/call`.
-    lose_calls: bool = false,
     session_seq: std.atomic.Value(u32) = .init(1),
-    required_token: ?[]const u8 = null,
-    reject_refresh: bool = false,
     refresh_count: std.atomic.Value(u32) = .init(0),
-    refresh_delay_ms: u32 = 0,
     instructions: ?[]const u8 = null,
     versions: Versions = .{ .session = .unknown_method },
     /// Whether the tools of a stateless server have `x-mcp-header` annotations.
@@ -4683,12 +4692,6 @@ const FakeServer = struct {
     events: ?[]const u8 = null,
     /// Answer 403 to `events/list` because a scope is missing.
     events_forbidden: bool = false,
-    /// Guarded by `lock`. Custom JSON `tools` array for `tools/list` when set.
-    tools_json: ?[]const u8 = null,
-    /// Guarded by `lock`. Emit `notifications/tools/list_changed` on `tools/call` SSE response.
-    emit_list_changed: bool = false,
-    /// Guarded by `lock`. Return HTTP 503 to simulate a down server.
-    down: bool = false,
     base_buf: [64]u8 = undefined,
     base_len: usize = 0,
 
@@ -4726,7 +4729,7 @@ const FakeServer = struct {
         self.task.cancel(self.io);
         self.clients.cancel(self.io);
         self.server.deinit(self.io);
-        self.seen.deinit(testing.allocator);
+        self.state.inner.seen.deinit(testing.allocator);
         self.* = undefined;
     }
 
@@ -4789,9 +4792,9 @@ const FakeServer = struct {
                 continue;
             }
             const wanted_tok = blk: {
-                const guard = self.lock.lock(self.io);
+                const guard = self.state.lock(self.io);
                 defer guard.unlock(self.io);
-                break :blk self.required_token;
+                break :blk guard.value.required_token;
             };
             if (wanted_tok) |tok| {
                 const expected = try arena.print("Bearer {s}", .{tok});
@@ -4819,9 +4822,9 @@ const FakeServer = struct {
             const given = try std.json.parseFromValueLeaky(Given, arena, message, .{ .ignore_unknown_fields = true });
             const method = message.object.get("method").?.string;
             {
-                const guard = self.lock.lock(self.io);
+                const guard = self.state.lock(self.io);
                 defer guard.unlock(self.io);
-                try self.seen.print(testing.allocator, "{s} {s} {s}\n", .{ method, session, team });
+                try guard.value.seen.print(testing.allocator, "{s} {s} {s}\n", .{ method, session, team });
             }
             if (self.versions == .stateless) {
                 try self.answerStateless(arena, &request, headers.items, given);
@@ -4831,12 +4834,12 @@ const FakeServer = struct {
                 if (try self.refuseDiscover(arena, &request, given)) continue;
             }
             const live = blk: {
-                const guard = self.lock.lock(self.io);
+                const guard = self.state.lock(self.io);
                 defer guard.unlock(self.io);
-                const live = try arena.print("s-{d}", .{self.live_session});
-                const stale = self.check_session and !std.mem.eql(u8, session, "-") and
+                const live = try arena.print("s-{d}", .{guard.value.live_session});
+                const stale = guard.value.check_session and !std.mem.eql(u8, session, "-") and
                     !std.mem.eql(u8, session, live);
-                const lost = self.lose_calls and std.mem.eql(u8, method, "tools/call");
+                const lost = guard.value.lose_calls and std.mem.eql(u8, method, "tools/call");
                 break :blk if (stale or lost) null else live;
             };
             if (live == null) {
@@ -4848,23 +4851,23 @@ const FakeServer = struct {
                 continue;
             };
             const is_down = blk: {
-                const guard = self.lock.lock(self.io);
+                const guard = self.state.lock(self.io);
                 defer guard.unlock(self.io);
-                break :blk self.down;
+                break :blk guard.value.down;
             };
             if (is_down) {
                 try request.respond("unavailable", .{ .status = .service_unavailable });
                 continue;
             }
             const custom_tools = blk: {
-                const guard = self.lock.lock(self.io);
+                const guard = self.state.lock(self.io);
                 defer guard.unlock(self.io);
-                break :blk self.tools_json;
+                break :blk guard.value.tools_json;
             };
             const notify_changed = blk: {
-                const guard = self.lock.lock(self.io);
+                const guard = self.state.lock(self.io);
                 defer guard.unlock(self.io);
-                break :blk self.emit_list_changed;
+                break :blk guard.value.emit_list_changed;
             };
             if (std.mem.eql(u8, method, "initialize")) {
                 const inst_field = if (self.instructions) |inst|
@@ -5221,9 +5224,9 @@ const FakeServer = struct {
             if (std.mem.find(u8, raw, "grant_type=refresh_token") != null) {
                 _ = self.refresh_count.fetchAdd(1, .monotonic);
                 const cfg = blk: {
-                    const guard = self.lock.lock(self.io);
+                    const guard = self.state.lock(self.io);
                     defer guard.unlock(self.io);
-                    break :blk .{ .reject = self.reject_refresh, .delay_ms = self.refresh_delay_ms };
+                    break :blk .{ .reject = guard.value.reject_refresh, .delay_ms = guard.value.refresh_delay_ms };
                 };
                 if (cfg.delay_ms > 0) self.io.sleep(
                     .fromMilliseconds(cfg.delay_ms),
@@ -5259,16 +5262,16 @@ const FakeServer = struct {
     }
 
     fn expireSession(self: *FakeServer) void {
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        self.live_session += 1;
-        self.check_session = true;
+        guard.value.live_session += 1;
+        guard.value.check_session = true;
     }
 
     fn requests(self: *FakeServer) []const u8 {
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        return self.seen.items;
+        return guard.value.seen.items;
     }
 };
 
@@ -5696,9 +5699,9 @@ test "MCP events arrive over a stream that resumes from its cursor, or through p
         \\events/poll - -
         \\
     ;
-    const guard = fake.lock.lock(testing.io);
+    const guard = fake.state.lock(testing.io);
     defer guard.unlock(testing.io);
-    try testing.expectStringStartsWith(fake.seen.items, expected);
+    try testing.expectStringStartsWith(guard.value.seen.items, expected);
 }
 
 const described_event =
@@ -6189,9 +6192,9 @@ test "an interrupted call to a 2026-07-28 MCP server closes its request without 
 fn interruptCall(io: Io, fake: *FakeServer, abort: *Latch) void {
     while (true) {
         const received = blk: {
-            const guard = fake.lock.lock(io);
+            const guard = fake.state.lock(io);
             defer guard.unlock(io);
-            break :blk std.mem.find(u8, fake.seen.items, "tools/call") != null;
+            break :blk std.mem.find(u8, guard.value.seen.items, "tools/call") != null;
         };
         if (received) return abort.set(io);
         Io.sleep(io, .fromMilliseconds(1), .awake) catch return;
@@ -6520,9 +6523,9 @@ test "MCP starts a new session and retries once when the server answers 404 for 
 
     const renewed_len = fake.requests().len;
     {
-        const guard = fake.lock.lock(testing.io);
+        const guard = fake.state.lock(testing.io);
         defer guard.unlock(testing.io);
-        fake.lose_calls = true;
+        guard.value.lose_calls = true;
     }
     const lost = tool.execute(tool, ctx, arena, "{\"q\":\"dogs\"}");
     try testing.expect(lost.is_error);
@@ -6600,7 +6603,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
         try fake.start(testing.io);
         defer fake.deinit();
         fake.versions = case.versions;
-        fake.required_token = "acc-1";
+        fake.state.inner.required_token = "acc-1";
 
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -6642,9 +6645,9 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
         try testing.expectEqualStrings("acc-1", saved.map.get(fake.url()).?.kind.oauth.access);
 
         {
-            const guard = fake.lock.lock(testing.io);
+            const guard = fake.state.lock(testing.io);
             defer guard.unlock(testing.io);
-            fake.required_token = "acc-2";
+            guard.value.required_token = "acc-2";
         }
         var abort: Latch = .{};
         const ctx: tools.Context = .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } };
@@ -6660,10 +6663,10 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
 
         const notice_count = notices.count();
         {
-            const guard = fake.lock.lock(testing.io);
+            const guard = fake.state.lock(testing.io);
             defer guard.unlock(testing.io);
-            fake.required_token = "acc-1";
-            fake.reject_refresh = true;
+            guard.value.required_token = "acc-1";
+            guard.value.reject_refresh = true;
         }
         const failed_call = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"dogs\"}");
         try testing.expect(failed_call.is_error);
@@ -6690,10 +6693,10 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
         );
 
         {
-            const guard = fake.lock.lock(testing.io);
+            const guard = fake.state.lock(testing.io);
             defer guard.unlock(testing.io);
-            fake.reject_refresh = false;
-            fake.required_token = "acc-2";
+            guard.value.reject_refresh = false;
+            guard.value.required_token = "acc-2";
         }
         const refreshed_again = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"fish\"}");
         try testing.expect(!refreshed_again.is_error);
@@ -6708,11 +6711,11 @@ test "MCP servers that need a login prompt at the same time and stop while a log
     var work: FakeServer = undefined;
     try work.start(testing.io);
     defer work.deinit();
-    work.required_token = "acc-1";
+    work.state.inner.required_token = "acc-1";
     var docs: FakeServer = undefined;
     try docs.start(testing.io);
     defer docs.deinit();
-    docs.required_token = "acc-1";
+    docs.state.inner.required_token = "acc-1";
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -6754,7 +6757,7 @@ test "a stop ends an MCP login that waits for the credentials file" {
     var fake: FakeServer = undefined;
     try fake.start(testing.io);
     defer fake.deinit();
-    fake.required_token = "acc-1";
+    fake.state.inner.required_token = "acc-1";
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6815,8 +6818,8 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
     var fake: FakeServer = undefined;
     try fake.start(testing.io);
     defer fake.deinit();
-    fake.required_token = "acc-1";
-    fake.refresh_delay_ms = 50;
+    fake.state.inner.required_token = "acc-1";
+    fake.state.inner.refresh_delay_ms = 50;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6861,9 +6864,9 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
 
     // Expire acc-1 simultaneously for both sessions: only one HTTP refresh should occur.
     {
-        const guard = fake.lock.lock(testing.io);
+        const guard = fake.state.lock(testing.io);
         defer guard.unlock(testing.io);
-        fake.required_token = "acc-2";
+        guard.value.required_token = "acc-2";
     }
     const CallRunner = struct {
         fn run(io: Io, tool: *const Tool) bool {
@@ -6890,10 +6893,10 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
         auth_guard.value.refresh_failed = true;
     }
     {
-        const guard = fake.lock.lock(testing.io);
+        const guard = fake.state.lock(testing.io);
         defer guard.unlock(testing.io);
-        fake.required_token = "acc-3";
-        fake.reject_refresh = true;
+        guard.value.required_token = "acc-3";
+        guard.value.reject_refresh = true;
     }
     var external = initial;
     external.access = "acc-3";
@@ -8318,9 +8321,9 @@ test "MCP refresh updates tools live, deduplicates unchanged catalogs, and recla
     try server.start(io);
     defer server.deinit();
     {
-        const guard = server.lock.lock(io);
+        const guard = server.state.lock(io);
         defer guard.unlock(io);
-        server.tools_json = "[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}}," ++
+        guard.value.tools_json = "[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}}," ++
             "{\"name\":\"beta\",\"inputSchema\":{\"type\":\"object\"}}]";
     }
 
@@ -8357,9 +8360,9 @@ test "MCP refresh updates tools live, deduplicates unchanged catalogs, and recla
     try testing.expect(!servers.has_retired.load(.acquire));
 
     {
-        const guard = server.lock.lock(io);
+        const guard = server.state.lock(io);
         defer guard.unlock(io);
-        server.tools_json = "[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}}," ++
+        guard.value.tools_json = "[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}}," ++
             "{\"name\":\"gamma\",\"inputSchema\":{\"type\":\"object\"}}," ++
             "{\"name\":\"delta\",\"inputSchema\":{\"type\":\"object\"}}]";
     }
@@ -8386,10 +8389,10 @@ test "MCP refresh reconnects a failed server and exposes its tools" {
     try server.start(io);
     defer server.deinit();
     {
-        const guard = server.lock.lock(io);
+        const guard = server.state.lock(io);
         defer guard.unlock(io);
-        server.down = true;
-        server.tools_json = "[{\"name\":\"recovered\",\"inputSchema\":{\"type\":\"object\"}}]";
+        guard.value.down = true;
+        guard.value.tools_json = "[{\"name\":\"recovered\",\"inputSchema\":{\"type\":\"object\"}}]";
     }
 
     var env: std.process.Environ.Map = .init(testing.allocator);
@@ -8412,9 +8415,9 @@ test "MCP refresh reconnects a failed server and exposes its tools" {
     try testing.expectEqual(@as(usize, 0), (try servers.dynamic().list(servers, arena)).len);
 
     {
-        const guard = server.lock.lock(io);
+        const guard = server.state.lock(io);
         defer guard.unlock(io);
-        server.down = false;
+        guard.value.down = false;
     }
 
     const res = try servers.dynamic().refresh.?(servers, arena, null, &abort);
@@ -8430,9 +8433,9 @@ test "MCP HTTP SSE notifications/tools/list_changed refreshes tools in backgroun
     try server.start(io);
     defer server.deinit();
     {
-        const guard = server.lock.lock(io);
+        const guard = server.state.lock(io);
         defer guard.unlock(io);
-        server.tools_json = "[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"," ++
+        guard.value.tools_json = "[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"," ++
             "\"properties\":{\"q\":{\"type\":\"string\"}}}}]";
     }
 
@@ -8451,10 +8454,10 @@ test "MCP HTTP SSE notifications/tools/list_changed refreshes tools in backgroun
     _ = servers.dynamic().settle(servers, &abort, .fromSeconds(10));
 
     {
-        const guard = server.lock.lock(io);
+        const guard = server.state.lock(io);
         defer guard.unlock(io);
-        server.emit_list_changed = true;
-        server.tools_json = "[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"," ++
+        guard.value.emit_list_changed = true;
+        guard.value.tools_json = "[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"," ++
             "\"properties\":{\"q\":{\"type\":\"string\"}}}}," ++
             "{\"name\":\"added\",\"inputSchema\":{\"type\":\"object\"}}]";
     }

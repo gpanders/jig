@@ -15580,8 +15580,7 @@ test "interrupt and stop run only during a turn while compact runs only while id
 /// Collects copies of the results of UI actions.
 const UiResults = struct {
     io: std.Io,
-    mutex: Locked(void) = .init({}),
-    results: std.ArrayList(Core.UiResult) = .empty,
+    results: Locked(std.ArrayList(Core.UiResult)) = .init(.empty),
 
     fn handler(self: *UiResults) Core.UiResultHandler {
         return .{ .ctx = self, .deliver = deliver };
@@ -15591,24 +15590,24 @@ const UiResults = struct {
         const self: *UiResults = @ptrCast(@alignCast(ctx));
         defer ended.call();
         const copy = try result.dupe(testing.allocator);
-        const guard = self.mutex.lock(self.io);
+        const guard = self.results.lock(self.io);
         defer guard.unlock(self.io);
-        self.results.append(testing.allocator, copy) catch {
+        guard.value.append(testing.allocator, copy) catch {
             copy.deinit(testing.allocator);
             return error.OutOfMemory;
         };
     }
 
     fn deinit(self: *UiResults) void {
-        for (self.results.items) |result| result.deinit(testing.allocator);
-        self.results.deinit(testing.allocator);
+        for (self.results.inner.items) |result| result.deinit(testing.allocator);
+        self.results.inner.deinit(testing.allocator);
         self.* = undefined;
     }
 
     fn count(self: *UiResults) usize {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.results.lock(self.io);
         defer guard.unlock(self.io);
-        return self.results.items.len;
+        return guard.value.items.len;
     }
 
     /// Waits until `wanted` results arrive and returns the last of them.
@@ -15616,9 +15615,9 @@ const UiResults = struct {
         const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromSeconds(5));
         while (std.Io.Clock.awake.now(self.io).compare(.lt, deadline)) {
             {
-                const guard = self.mutex.lock(self.io);
+                const guard = self.results.lock(self.io);
                 defer guard.unlock(self.io);
-                if (self.results.items.len >= wanted) return self.results.items[wanted - 1];
+                if (guard.value.items.len >= wanted) return guard.value.items[wanted - 1];
             }
             try std.Io.sleep(self.io, .fromMilliseconds(1), .awake);
         }
@@ -15671,8 +15670,7 @@ fn lastOf(
 
 const DialogReplies = struct {
     io: std.Io,
-    mutex: Locked(void) = .init({}),
-    replies: std.ArrayList(dialogs.Reply) = .empty,
+    replies: Locked(std.ArrayList(dialogs.Reply)) = .init(.empty),
 
     fn handler(self: *DialogReplies) Core.DialogHandler {
         return .{ .ctx = self, .deliver = deliver };
@@ -15681,15 +15679,15 @@ const DialogReplies = struct {
     fn deliver(ctx: *anyopaque, reply: dialogs.Reply, ended: dialogs.Ended) error{OutOfMemory}!void {
         const self: *DialogReplies = @ptrCast(@alignCast(ctx));
         defer ended.call();
-        const guard = self.mutex.lock(self.io);
+        const guard = self.replies.lock(self.io);
         defer guard.unlock(self.io);
         // ziglint-ignore: Z026
-        self.replies.append(testing.allocator, reply.dupe(testing.allocator) catch return) catch {};
+        guard.value.append(testing.allocator, reply.dupe(testing.allocator) catch return) catch {};
     }
 
     fn deinit(self: *DialogReplies) void {
-        for (self.replies.items) |reply| reply.deinit(testing.allocator);
-        self.replies.deinit(testing.allocator);
+        for (self.replies.inner.items) |reply| reply.deinit(testing.allocator);
+        self.replies.inner.deinit(testing.allocator);
         self.* = undefined;
     }
 
@@ -15698,9 +15696,9 @@ const DialogReplies = struct {
         const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromSeconds(5));
         while (std.Io.Clock.awake.now(self.io).compare(.lt, deadline)) {
             {
-                const guard = self.mutex.lock(self.io);
+                const guard = self.replies.lock(self.io);
                 defer guard.unlock(self.io);
-                if (self.replies.items.len >= count) return self.replies.items[count - 1];
+                if (guard.value.items.len >= count) return guard.value.items[count - 1];
             }
             try std.Io.sleep(self.io, .fromMilliseconds(1), .awake);
         }
@@ -15762,7 +15760,7 @@ test "a dialog reply reaches its handler once and closes the dialog in every UI"
             .unknown_action,
             try harness.roundTrip(try replying(.{ .id = second, .answer = .cancel })),
         );
-        try testing.expectEqual(@as(usize, 1), received.replies.items.len);
+        try testing.expectEqual(@as(usize, 1), received.replies.inner.items.len);
     }
 }
 
@@ -17462,7 +17460,7 @@ test "a dialog stays open while no UI is attached and opens again in the next UI
         } else {
             try testing.expectEqual(alone, attached.snapshot.dialogs[1].id);
         }
-        try testing.expectEqual(0, received.replies.items.len);
+        try testing.expectEqual(0, received.replies.inner.items.len);
 
         const answer: dialogs.Reply = .{ .id = alone, .answer = pick(1) };
         try testing.expectEqual(.ok, try harness.roundTrip(try replying(answer)));
@@ -26412,8 +26410,7 @@ const Holding = struct {
     io: std.Io,
     entered: std.Io.Event = .unset,
     stopped: std.Io.Event = .unset,
-    mutex: Locked(void) = .init({}),
-    ended: ?actions.Caller.Done = null,
+    ended: Locked(?actions.Caller.Done) = .init(null),
 
     fn caller(self: *Holding) actions.Caller {
         return .{ .ctx = self, .call = call, .stop = stop, .lookup = lookup };
@@ -26433,9 +26430,9 @@ const Holding = struct {
     ) error{OutOfMemory}!void {
         const self: *Holding = @ptrCast(@alignCast(ctx));
         {
-            const guard = self.mutex.lock(self.io);
+            const guard = self.ended.lock(self.io);
             defer guard.unlock(self.io);
-            self.ended = done;
+            guard.value.* = done;
         }
         self.entered.set(self.io);
     }
@@ -26449,10 +26446,10 @@ const Holding = struct {
     /// Ends the function that runs, if one runs.
     fn finish(self: *Holding) void {
         const done = done: {
-            const guard = self.mutex.lock(self.io);
+            const guard = self.ended.lock(self.io);
             defer guard.unlock(self.io);
-            const done = self.ended orelse return;
-            self.ended = null;
+            const done = guard.value.* orelse return;
+            guard.value.* = null;
             break :done done;
         };
         done.call(.{ .ok = "" });
@@ -26530,9 +26527,9 @@ test "stop cancels open dialogs and waits for the functions of actions" {
         stopped = true;
 
         try testing.expectEqual(0, harness.log.count(.post));
-        try testing.expectEqual(1, received.replies.items.len);
-        try testing.expectEqual(open, received.replies.items[0].id);
-        try testing.expectEqual(dialogs.Answer.cancel, received.replies.items[0].answer);
+        try testing.expectEqual(1, received.replies.inner.items.len);
+        try testing.expectEqual(open, received.replies.inner.items[0].id);
+        try testing.expectEqual(dialogs.Answer.cancel, received.replies.inner.items[0].answer);
     }
 }
 
@@ -27072,15 +27069,18 @@ const RunCounts = struct {
 /// Hooks that log the agent of each `turn_start` and `turn_end`, and continue
 /// the turn of the agent `again` once.
 const AgentRuns = struct {
+    const State = struct {
+        again: ?[]const u8 = null,
+        log: std.ArrayList(u8) = .empty,
+        continued: bool = false,
+    };
+
     io: std.Io,
-    again: ?[]const u8 = null,
-    lock: Locked(void) = .init({}),
     buffer: [1024]u8 = undefined,
-    log: std.ArrayList(u8) = .empty,
-    continued: bool = false,
+    state: Locked(State) = .init(.{}),
 
     fn hook(self: *AgentRuns) Hook {
-        self.log = .initBuffer(&self.buffer);
+        self.state.inner.log = .initBuffer(&self.buffer);
         return .{ .name = "agents", .ctx = self, .turn_start = start, .before_turn_end = beforeEnd, .turn_end = end };
     }
 
@@ -27097,11 +27097,11 @@ const AgentRuns = struct {
         _: *Diagnostics,
     ) !?[]const u8 {
         const self: *AgentRuns = @ptrCast(@alignCast(ctx.?));
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        const again = self.again orelse return null;
-        if (self.continued or !std.mem.eql(u8, run.agent_id.?, again)) return null;
-        self.continued = true;
+        const again = guard.value.again orelse return null;
+        if (guard.value.continued or !std.mem.eql(u8, run.agent_id.?, again)) return null;
+        guard.value.continued = true;
         return "check again";
     }
 
@@ -27111,15 +27111,15 @@ const AgentRuns = struct {
     }
 
     fn note(self: *AgentRuns, what: []const u8, run: tools.Context.Metadata) void {
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        self.log.printAssumeCapacity("{s} {s};", .{ what, run.agent_id.? });
+        guard.value.log.printAssumeCapacity("{s} {s};", .{ what, run.agent_id.? });
     }
 
     fn count(self: *AgentRuns, entry: []const u8) usize {
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        return std.mem.count(u8, self.log.items, entry);
+        return std.mem.count(u8, guard.value.log.items, entry);
     }
 };
 
@@ -27173,7 +27173,7 @@ test "a before_turn_end hook continues a child agent's run" {
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var runs: AgentRuns = .{ .io = io, .again = "s/1" };
+        var runs: AgentRuns = .{ .io = io, .state = .init(.{ .again = "s/1" }) };
         const registry = try agentRunsRegistry(arena, &runs);
         var options = testOptions(&.{});
         options.registry = &registry;
@@ -34876,26 +34876,28 @@ pub fn checkWrappedRestart(
 
 const BlockConversions = struct {
     const Seen = struct { source: []const u8, data: []const u8, options: []const u8, ui: []const u8 };
+    const State = struct {
+        arena: std.heap.ArenaAllocator,
+        seen: std.ArrayList(Seen) = .empty,
+        active: u32 = 0,
+        most_active: u32 = 0,
+    };
 
     io: std.Io,
-    arena: std.heap.ArenaAllocator,
-    lock: Locked(void) = .init({}),
-    seen: std.ArrayList(Seen) = .empty,
+    state: Locked(State),
     /// Added to the text of each output.
     mark: []const u8 = "",
-    active: u32 = 0,
-    most_active: u32 = 0,
     entered: std.Io.Event = .unset,
     release: std.Io.Event = .unset,
 
     fn init(io: std.Io) BlockConversions {
-        var self: BlockConversions = .{ .io = io, .arena = .init(testing.allocator) };
+        var self: BlockConversions = .{ .io = io, .state = .init(.{ .arena = .init(testing.allocator) }) };
         self.release.set(io);
         return self;
     }
 
     fn deinit(self: *BlockConversions) void {
-        self.arena.deinit();
+        self.state.inner.arena.deinit();
         self.* = undefined;
     }
 
@@ -34933,10 +34935,10 @@ const BlockConversions = struct {
     ) anyerror!?Converter.Output {
         const self: *BlockConversions = @ptrCast(@alignCast(ctx orelse return null));
         {
-            const guard = self.lock.lock(self.io);
+            const guard = self.state.lock(self.io);
             defer guard.unlock(self.io);
-            const copy = self.arena.allocator();
-            try self.seen.append(copy, .{
+            const copy = guard.value.arena.allocator();
+            try guard.value.seen.append(copy, .{
                 .source = try copy.dupe(u8, switch (input.request.source) {
                     inline else => |name| name,
                 }),
@@ -34944,15 +34946,15 @@ const BlockConversions = struct {
                 .options = try copy.dupe(u8, input.request.options orelse ""),
                 .ui = try copy.dupe(u8, input.request.ui orelse ""),
             });
-            self.active += 1;
-            self.most_active = @max(self.most_active, self.active);
+            guard.value.active += 1;
+            guard.value.most_active = @max(guard.value.most_active, guard.value.active);
         }
         self.entered.set(self.io);
         self.release.waitUncancelable(self.io);
         {
-            const guard = self.lock.lock(self.io);
+            const guard = self.state.lock(self.io);
             defer guard.unlock(self.io);
-            self.active -= 1;
+            guard.value.active -= 1;
         }
         if (std.mem.eql(u8, input.request.data, "none")) return null;
         return .{ .mime = input.to, .data = try arena.print("<{s}{s}>", .{ input.request.data, self.mark }) };
@@ -34978,9 +34980,9 @@ const BlockConversions = struct {
     };
 
     fn count(self: *BlockConversions) usize {
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        return self.seen.items.len;
+        return guard.value.seen.items.len;
     }
 
     fn waitForCount(self: *BlockConversions, wanted: usize) !void {
@@ -35112,7 +35114,7 @@ test "convert returns a type that the UI accepts after at most two conversions" 
             "{\"mime\":\"image/svg+xml\",\"data\":\"<a>\"}",
         );
         try testing.expectEqual(1, blocks.count());
-        try testing.expectEqualStrings("dot", blocks.seen.items[0].source);
+        try testing.expectEqualStrings("dot", blocks.state.inner.seen.items[0].source);
 
         try BlockConversions.attach(&harness, &tui, "tui", &.{ "image/png", "text/*" });
         try BlockConversions.expectResult(
@@ -35122,7 +35124,7 @@ test "convert returns a type that the UI accepts after at most two conversions" 
             "{\"mime\":\"image/png\",\"data\":\"PDxhPj4=\"}",
         );
         try testing.expectEqual(3, blocks.count());
-        const second = blocks.seen.items[2];
+        const second = blocks.state.inner.seen.items[2];
         try testing.expectEqualStrings(tools.content.mime_svg, second.source);
         try testing.expectEqualStrings("<a>", second.data);
         try testing.expectEqualStrings("{\"theme_mode\":\"dark\"}", second.options);
@@ -35321,7 +35323,7 @@ test "convert requests above the limit wait, and a disconnect removes those that
         blocks.release.set(io);
         try first.waitFor(.response, 1 + limit + 2);
         try testing.expectEqual(limit + 2, blocks.count());
-        try testing.expectEqual(limit, blocks.most_active);
+        try testing.expectEqual(limit, blocks.state.inner.most_active);
         for (first.events.items) |event| switch (event) {
             .response => |response| try testing.expect(response.outcome == .result),
             else => {},
@@ -35458,15 +35460,15 @@ test "content_read returns the source or a conversion that the client accepts" {
         const light = "{\"theme_mode\":\"light\"}";
         const svg = try ContentReads.read(&harness, &web, "graph", light);
         try ContentReads.expect(svg, tools.content.mime_svg, "<a>", 3);
-        try testing.expectEqualStrings(light, blocks.seen.items[0].options);
-        try testing.expectEqualStrings("web", blocks.seen.items[0].ui);
-        try testing.expectEqualStrings("text/vnd.graphviz", blocks.seen.items[0].source);
+        try testing.expectEqualStrings(light, blocks.state.inner.seen.items[0].options);
+        try testing.expectEqualStrings("web", blocks.state.inner.seen.items[0].ui);
+        try testing.expectEqualStrings("text/vnd.graphviz", blocks.state.inner.seen.items[0].source);
 
         const png = try ContentReads.read(&harness, &kitty, "graph", light);
         try ContentReads.expect(png, "image/png", "PDxhPj4=", 5);
         try testing.expectEqual(3, blocks.count());
-        try testing.expectEqualStrings(light, blocks.seen.items[2].options);
-        try testing.expectEqualStrings("tui", blocks.seen.items[2].ui);
+        try testing.expectEqualStrings(light, blocks.state.inner.seen.items[2].options);
+        try testing.expectEqualStrings("tui", blocks.state.inner.seen.items[2].ui);
 
         const note = try ContentReads.read(&harness, &web, "note", "");
         try ContentReads.expect(note, tools.content.mime_markdown, "# b", 3);

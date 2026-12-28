@@ -16668,13 +16668,16 @@ test "jig.action supports hidden flag and declarative params with static and dyn
 
 /// Records the UI actions that a host runs and delivers their results.
 const FakeUiCore = struct {
+    const Data = struct {
+        targets: u32 = 1,
+        next: u32 = 1,
+        handler: ?Core.UiResultHandler = null,
+        calls: std.ArrayList(u8) = .empty,
+        cancelled: std.ArrayList(u32) = .empty,
+    };
+
     io: Io,
-    lock: Locked(void) = .init({}),
-    targets: u32 = 1,
-    next: u32 = 1,
-    handler: ?Core.UiResultHandler = null,
-    calls: std.ArrayList(u8) = .empty,
-    cancelled: std.ArrayList(u32) = .empty,
+    state: Locked(Data) = .init(.{}),
 
     fn coreHooks(self: *FakeUiCore) Host.CoreHooks {
         return .{ .ctx = self, .run_ui_action = run, .cancel_ui_action = cancel, .list_uis = list };
@@ -16689,21 +16692,21 @@ const FakeUiCore = struct {
         handler: ?Core.UiResultHandler,
     ) ?Core.UiCall {
         const self: *FakeUiCore = @ptrCast(@alignCast(ctx));
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        self.calls.print(testing.allocator, "{?d}|{s}|{s}|{s};", .{ peer, ui, name, args }) catch unreachable;
-        if (self.targets == 0) return null;
-        self.handler = handler;
-        const id = self.next;
-        self.next += 1;
-        return .{ .id = id, .targets = self.targets };
+        guard.value.calls.print(testing.allocator, "{?d}|{s}|{s}|{s};", .{ peer, ui, name, args }) catch unreachable;
+        if (guard.value.targets == 0) return null;
+        guard.value.handler = handler;
+        const id = guard.value.next;
+        guard.value.next += 1;
+        return .{ .id = id, .targets = guard.value.targets };
     }
 
     fn cancel(ctx: *anyopaque, id: u32) void {
         const self: *FakeUiCore = @ptrCast(@alignCast(ctx));
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        self.cancelled.append(testing.allocator, id) catch unreachable;
+        guard.value.cancelled.append(testing.allocator, id) catch unreachable;
     }
 
     fn list(_: *anyopaque, arena: Allocator) Allocator.Error![]const Core.AttachedUi {
@@ -16719,8 +16722,8 @@ const FakeUiCore = struct {
     }
 
     fn deinit(self: *FakeUiCore) void {
-        self.calls.deinit(testing.allocator);
-        self.cancelled.deinit(testing.allocator);
+        self.state.inner.calls.deinit(testing.allocator);
+        self.state.inner.cancelled.deinit(testing.allocator);
         self.* = undefined;
     }
 
@@ -16728,9 +16731,9 @@ const FakeUiCore = struct {
     fn deliver(self: *FakeUiCore, result: Core.UiResult) !void {
         const handler = for (0..2000) |_| {
             {
-                const guard = self.lock.lock(self.io);
+                const guard = self.state.lock(self.io);
                 defer guard.unlock(self.io);
-                if (self.handler) |found| break found;
+                if (guard.value.handler) |found| break found;
             }
             try Io.sleep(self.io, .fromMilliseconds(1), .awake);
         } else return error.Timeout;
@@ -16740,9 +16743,9 @@ const FakeUiCore = struct {
     }
 
     fn cancelledIds(self: *FakeUiCore) []const u32 {
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        return self.cancelled.items;
+        return guard.value.cancelled.items;
     }
 };
 
@@ -16778,10 +16781,10 @@ test "jig.ui.action validates name/args and forwards invoking peer" {
         try testing.expectEqualStrings(
             "null|tui|open_editor|{\"path\":\"init.lua\"};null|tui|suspend|;9|tui|open_editor|;" ++
                 "7|tui|open_editor|{\"path\":\"a.lua\"};",
-            fake.calls.items,
+            fake.state.inner.calls.items,
         );
 
-        fake.targets = 0;
+        fake.state.inner.targets = 0;
         try t.loadClean(
             \\local call, err = jig.ui.action("tui.nope")
             \\assert(call == nil and err:find("tui.nope", 1, true), err)
@@ -16812,7 +16815,7 @@ test "a tool iterates the results of a UI action in arrival order" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var fake: FakeUiCore = .{ .io = io, .targets = 2 };
+        var fake: FakeUiCore = .{ .io = io, .state = .init(.{ .targets = 2 }) };
         defer fake.deinit();
         var t: TestHost = undefined;
         try t.init(io, .{});
@@ -16850,7 +16853,7 @@ test "leaving the loop over the results of a UI action cancels the call" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var fake: FakeUiCore = .{ .io = io, .targets = 2 };
+        var fake: FakeUiCore = .{ .io = io, .state = .init(.{ .targets = 2 }) };
         defer fake.deinit();
         var t: TestHost = undefined;
         try t.init(io, .{});
@@ -16907,9 +16910,9 @@ test "a stopped wait for the results of a UI action cancels the call" {
         var waiting = try io.concurrent(Check.run, .{ &t, &answer });
         for (0..2000) |_| {
             const started = blk: {
-                const guard = fake.lock.lock(io);
+                const guard = fake.state.lock(io);
                 defer guard.unlock(io);
-                break :blk fake.handler != null;
+                break :blk guard.value.handler != null;
             };
             if (started) break;
             try Io.sleep(io, .fromMilliseconds(1), .awake);
@@ -16953,9 +16956,9 @@ test "cancelling a UI action wakes a waiting call:results() loop" {
         var waiting = try io.concurrent(Check.run, .{ &t, &answer });
         for (0..2000) |_| {
             const started = blk: {
-                const guard = fake.lock.lock(io);
+                const guard = fake.state.lock(io);
                 defer guard.unlock(io);
-                break :blk fake.handler != null;
+                break :blk guard.value.handler != null;
             };
             if (started) break;
             try Io.sleep(io, .fromMilliseconds(1), .awake);
@@ -17005,9 +17008,9 @@ test "concurrent call:results() waits on the same call handle fail" {
         var first = try io.concurrent(Check.run, .{ &t, "first_wait", &first_answer });
         for (0..2000) |_| {
             const started = blk: {
-                const guard = fake.lock.lock(io);
+                const guard = fake.state.lock(io);
                 defer guard.unlock(io);
-                break :blk fake.handler != null;
+                break :blk guard.value.handler != null;
             };
             if (started) break;
             try Io.sleep(io, .fromMilliseconds(1), .awake);
@@ -17026,7 +17029,7 @@ test "the execute function of a UI action runs for each result" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var fake: FakeUiCore = .{ .io = io, .targets = 2 };
+        var fake: FakeUiCore = .{ .io = io, .state = .init(.{ .targets = 2 }) };
         defer fake.deinit();
         var t: TestHost = undefined;
         try t.init(io, .{});
@@ -17063,12 +17066,15 @@ test "jig.ui.list returns the attached UIs with their actions and accepted MIME 
 
 /// Records the dialogs that a host opens and closes.
 const FakeDialoger = struct {
+    const Data = struct {
+        arena: std.heap.ArenaAllocator = .init(testing.allocator),
+        next: u32 = 1,
+        opened: std.ArrayList(dialogs.Dialog) = .empty,
+        closed: std.ArrayList(u32) = .empty,
+    };
+
     io: Io,
-    lock: Locked(void) = .init({}),
-    arena: std.heap.ArenaAllocator = .init(testing.allocator),
-    next: u32 = 1,
-    opened: std.ArrayList(dialogs.Dialog) = .empty,
-    closed: std.ArrayList(u32) = .empty,
+    state: Locked(Data) = .init(.{}),
 
     fn coreHooks(self: *FakeDialoger) Host.CoreHooks {
         return .{ .ctx = self, .open_dialog = open, .close_dialog = close };
@@ -17076,43 +17082,43 @@ const FakeDialoger = struct {
 
     fn open(ctx: *anyopaque, dialog: dialogs.Dialog, _: dialogs.Handler) Allocator.Error!u32 {
         const self: *FakeDialoger = @ptrCast(@alignCast(ctx));
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        var copy = try dialog.dupe(self.arena.allocator());
-        copy.id = self.next;
-        self.next += 1;
-        try self.opened.append(self.arena.allocator(), copy);
+        var copy = try dialog.dupe(guard.value.arena.allocator());
+        copy.id = guard.value.next;
+        guard.value.next += 1;
+        try guard.value.opened.append(guard.value.arena.allocator(), copy);
         return copy.id;
     }
 
     fn close(ctx: *anyopaque, id: u32) void {
         const self: *FakeDialoger = @ptrCast(@alignCast(ctx));
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        self.closed.append(self.arena.allocator(), id) catch {}; // ziglint-ignore: Z026
+        guard.value.closed.append(guard.value.arena.allocator(), id) catch {}; // ziglint-ignore: Z026
     }
 
     fn deinit(self: *FakeDialoger) void {
-        self.arena.deinit();
+        self.state.inner.arena.deinit();
         self.* = undefined;
     }
 
     fn last(self: *FakeDialoger) dialogs.Dialog {
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        return self.opened.items[self.opened.items.len - 1];
+        return guard.value.opened.items[guard.value.opened.items.len - 1];
     }
 
     fn openedCount(self: *FakeDialoger) usize {
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        return self.opened.items.len;
+        return guard.value.opened.items.len;
     }
 
     fn closedContains(self: *FakeDialoger, id: u32) bool {
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        return std.mem.findScalar(u32, self.closed.items, id) != null;
+        return std.mem.findScalar(u32, guard.value.closed.items, id) != null;
     }
 };
 
@@ -17148,7 +17154,7 @@ test "a dialog function waits for a command while other Lua code runs" {
     try gate.open(&t);
     answering.await(testing.io);
     try t.loadClean("assert(result == 0, result)");
-    try testing.expectEqual(@as(usize, 0), fake.closed.items.len);
+    try testing.expectEqual(@as(usize, 0), fake.state.inner.closed.items.len);
 }
 
 test "dialogs preserve non-UTF-8 text and item values" {
@@ -17177,7 +17183,7 @@ test "dialogs preserve non-UTF-8 text and item values" {
             \\  execute = function(_, answer) picked = answer[1] end,
             \\}
         );
-        const question = fake.opened.items[0].questions[0];
+        const question = fake.state.inner.opened.items[0].questions[0];
         try testing.expectEqualStrings("t\u{FFFD}", question.header);
         try testing.expectEqualStrings("q\u{FFFD}", question.text.text);
         try testing.expectEqualStrings("a\u{FFFD}", question.options[0].label);
@@ -17239,7 +17245,7 @@ test "a dialog that jig cannot read is an error that says why" {
                 return error.TestUnexpectedResult;
             }
         }
-        try testing.expectEqual(@as(usize, 2), fake.opened.items.len);
+        try testing.expectEqual(@as(usize, 2), fake.state.inner.opened.items.len);
     }
 }
 
@@ -17313,10 +17319,10 @@ test "the dialogs answer through their function once" {
         );
         deliver(&t, .{ .id = 1, .answer = pickOption(0) });
         try t.loadClean("assert(answers.count == 1 and answers.picked == 'bee')");
-        try testing.expectEqual(@as(usize, 0), fake.closed.items.len);
+        try testing.expectEqual(@as(usize, 0), fake.state.inner.closed.items.len);
 
         try t.loadClean("local d = jig.ui.dialog { items = { { options = { 'note' } } } }; d:close(); d:close()");
-        try testing.expectEqualDeep(@as([]const u32, &.{7}), fake.closed.items);
+        try testing.expectEqualDeep(@as([]const u32, &.{7}), fake.state.inner.closed.items);
     }
 }
 
@@ -17403,7 +17409,7 @@ test "a dialog opened by an action or a timer names no waiting agent and keeps t
         try t.host.vm.run("assert(seen == 's/2', tostring(seen))", "=test");
         try waiter.waitInfos(1);
         try testing.expectEqual(3, fake.openedCount());
-        for (fake.opened.items) |dialog| try testing.expectEqualStrings("", dialog.agent);
+        for (fake.state.inner.opened.items) |dialog| try testing.expectEqualStrings("", dialog.agent);
     }
 }
 
@@ -17468,7 +17474,7 @@ test "a tool waits for the answers of its dialogs" {
         waiting.await(io);
         t.dir.abort.reset();
         try testing.expect(answer.is_error);
-        try testing.expectEqualDeep(@as([]const u32, &.{3}), fake.closed.items);
+        try testing.expectEqualDeep(@as([]const u32, &.{3}), fake.state.inner.closed.items);
     }
 }
 
@@ -17516,7 +17522,7 @@ test "the dialogs of jig send their semantic shape and activity to the UI" {
             \\  execute = yes,
             \\}
         );
-        const opened = fake.opened.items;
+        const opened = fake.state.inner.opened.items;
         try testing.expectEqual(@as(usize, 3), opened.len);
         try testing.expectEqualStrings("Waiting for review", opened[0].activity);
         try testing.expectEqualStrings("", opened[1].activity);
@@ -17698,7 +17704,7 @@ test "only a stop of the calling agent ends the wait of a tool_call hook for its
             waiting.await(io);
             try testing.expectEqualStrings(if (stops) "interrupted by the user" else "acted", answer.text);
         }
-        try testing.expectEqualDeep(@as([]const u32, &.{2}), fake.closed.items);
+        try testing.expectEqualDeep(@as([]const u32, &.{2}), fake.state.inner.closed.items);
         t.dir.abort.reset();
     }
 }
@@ -17757,7 +17763,7 @@ test "a dialog opened from a tool_call hook carries the calling agent id" {
             try Io.sleep(io, .fromMilliseconds(1), .awake);
         }
         try testing.expectEqual(1, fake.openedCount());
-        try testing.expectEqualStrings("s/2", fake.opened.items[0].agent);
+        try testing.expectEqualStrings("s/2", fake.state.inner.opened.items[0].agent);
         deliver(&t, .{ .id = 1, .answer = pickOption(0) });
         waiting.await(io);
         try testing.expectEqualStrings("acted", answer.text);
@@ -17818,7 +17824,7 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
         t.host.gpa = gpa;
         try testing.expect(blocked.is_error);
         try testing.expectEqualStrings("out of memory", blocked.text);
-        try testing.expectEqualSlices(u32, &.{1}, fake.closed.items);
+        try testing.expectEqualSlices(u32, &.{1}, fake.state.inner.closed.items);
         deliver(&t, .{ .id = 1, .answer = pickOption(0) });
         try t.loadClean("assert(not ran)");
         try testing.expectEqual(null, t.host.awaitedBy(1));
@@ -17922,7 +17928,7 @@ test "a tool_call hook that catches the interrupt stops before its dialog" {
         try testing.expect(caller.result.is_error);
         try testing.expectEqualStrings("not run: aborted by user", caller.result.text);
         try testing.expectEqual(0, notices.lines.items.len);
-        try testing.expectEqual(0, fake.opened.items.len);
+        try testing.expectEqual(0, fake.state.inner.opened.items.len);
         try testing.expectEqual(0, t.host.waits.inner.count());
         t.dir.abort.reset();
         try t.loadClean("assert(not ran)");
@@ -19937,48 +19943,51 @@ test "step_end and turn_end hooks run Lua loops and jig.exec after an interrupt"
 }
 
 const TestNoticeWaiter = struct {
+    const Data = struct {
+        infos: usize = 0,
+        errors: usize = 0,
+        last_err: [128]u8 = undefined,
+        last_err_len: usize = 0,
+    };
+
     io: Io,
-    lock: Locked(void) = .init({}),
-    infos: usize = 0,
-    errors: usize = 0,
-    last_err: [128]u8 = undefined,
-    last_err_len: usize = 0,
+    state: Locked(Data) = .init(.{}),
 
     fn send(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
         const self: *TestNoticeWaiter = @ptrCast(@alignCast(ctx));
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
         if (level == .err) {
-            self.errors += 1;
-            const n = @min(text.len, self.last_err.len);
-            @memcpy(self.last_err[0..n], text[0..n]);
-            self.last_err_len = n;
+            guard.value.errors += 1;
+            const n = @min(text.len, guard.value.last_err.len);
+            @memcpy(guard.value.last_err[0..n], text[0..n]);
+            guard.value.last_err_len = n;
         } else {
-            self.infos += 1;
+            guard.value.infos += 1;
         }
         guard.broadcast(self.io);
     }
 
     fn waitInfos(self: *TestNoticeWaiter, target: usize) !void {
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
         const deadline: Io.Clock.Timestamp = .{
             .raw = Io.Timestamp.now(self.io, .awake).addDuration(.fromSeconds(5)),
             .clock = .awake,
         };
-        while (self.infos < target) {
+        while (guard.value.infos < target) {
             try guard.waitTimeout(self.io, .{ .deadline = deadline });
         }
     }
 
     fn waitErrors(self: *TestNoticeWaiter, target: usize) !void {
-        const guard = self.lock.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
         const deadline: Io.Clock.Timestamp = .{
             .raw = Io.Timestamp.now(self.io, .awake).addDuration(.fromSeconds(5)),
             .clock = .awake,
         };
-        while (self.errors < target) {
+        while (guard.value.errors < target) {
             try guard.waitTimeout(self.io, .{ .deadline = deadline });
         }
     }
@@ -20109,7 +20118,13 @@ test "a timer error reports a notice and jig.every keeps ticking" {
         timer_clock.store(1_000_000_000 + 2 * std.time.ns_per_s, .release);
         t.host.lua_actor.wake();
         try waiter.waitErrors(1);
-        try testing.expect(std.mem.find(u8, waiter.last_err[0..waiter.last_err_len], "boom") != null);
+        try testing.expect(
+            std.mem.find(
+                u8,
+                waiter.state.inner.last_err[0..waiter.state.inner.last_err_len],
+                "boom",
+            ) != null,
+        );
         try t.loadClean("assert(calls == 1)");
 
         timer_clock.store(1_000_000_000 + 4 * std.time.ns_per_s, .release);

@@ -1253,21 +1253,24 @@ test "canonicalResource normalizes URLs and isAllowedEndpoint enforces HTTPS out
 }
 
 const FakeOAuthServer = struct {
+    const State = struct {
+        registered_redirect: []u8 = &.{},
+        last_verifier: []u8 = &.{},
+        last_resource: []u8 = &.{},
+        refresh_count: u32 = 0,
+    };
+
     io: Io,
     server: Io.net.Server,
     task: Io.Future(void),
     clients: Io.Group = .init,
     stopped: std.atomic.Value(bool) = .init(false),
-    lock: Locked(void) = .init({}),
+    state: Locked(State) = .init(.{}),
     omit_s256: bool = false,
     advertise_iss: bool = true,
     rotate_refresh: bool = true,
     custom_prm_only: bool = false,
     override_resource: ?[]const u8 = null,
-    registered_redirect: []u8 = &.{},
-    last_verifier: []u8 = &.{},
-    last_resource: []u8 = &.{},
-    refresh_count: u32 = 0,
     base_buf: [64]u8 = undefined,
     base_len: usize = 0,
 
@@ -1295,9 +1298,10 @@ const FakeOAuthServer = struct {
         self.task.cancel(self.io);
         self.clients.cancel(self.io);
         self.server.deinit(self.io);
-        if (self.registered_redirect.len > 0) testing.allocator.free(self.registered_redirect);
-        if (self.last_verifier.len > 0) testing.allocator.free(self.last_verifier);
-        if (self.last_resource.len > 0) testing.allocator.free(self.last_resource);
+        const state = &self.state.inner;
+        if (state.registered_redirect.len > 0) testing.allocator.free(state.registered_redirect);
+        if (state.last_verifier.len > 0) testing.allocator.free(state.last_verifier);
+        if (state.last_resource.len > 0) testing.allocator.free(state.last_resource);
         self.* = undefined;
     }
 
@@ -1366,10 +1370,12 @@ const FakeOAuthServer = struct {
                 const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
                 const redir = doc.object.get("redirect_uris").?.array.items[0].string;
                 {
-                    const guard = self.lock.lock(self.io);
+                    const guard = self.state.lock(self.io);
                     defer guard.unlock(self.io);
-                    if (self.registered_redirect.len > 0) testing.allocator.free(self.registered_redirect);
-                    self.registered_redirect = try testing.allocator.dupe(u8, redir);
+                    if (guard.value.registered_redirect.len > 0) {
+                        testing.allocator.free(guard.value.registered_redirect);
+                    }
+                    guard.value.registered_redirect = try testing.allocator.dupe(u8, redir);
                 }
                 try req.respond("{\"client_id\":\"dcr-client-1\",\"token_endpoint_auth_method\":\"none\"}", .{
                     .status = .created,
@@ -1400,15 +1406,15 @@ const FakeOAuthServer = struct {
             if (std.mem.eql(u8, k, "resource")) resource = v;
         }
         {
-            const guard = self.lock.lock(self.io);
+            const guard = self.state.lock(self.io);
             defer guard.unlock(self.io);
             if (verifier.len > 0) {
-                if (self.last_verifier.len > 0) testing.allocator.free(self.last_verifier);
-                self.last_verifier = try testing.allocator.dupe(u8, verifier);
+                if (guard.value.last_verifier.len > 0) testing.allocator.free(guard.value.last_verifier);
+                guard.value.last_verifier = try testing.allocator.dupe(u8, verifier);
             }
             if (resource.len > 0) {
-                if (self.last_resource.len > 0) testing.allocator.free(self.last_resource);
-                self.last_resource = try testing.allocator.dupe(u8, resource);
+                if (guard.value.last_resource.len > 0) testing.allocator.free(guard.value.last_resource);
+                guard.value.last_resource = try testing.allocator.dupe(u8, resource);
             }
         }
         if (std.mem.eql(u8, grant, "authorization_code")) {
@@ -1421,10 +1427,10 @@ const FakeOAuthServer = struct {
             );
         } else if (std.mem.eql(u8, grant, "refresh_token")) {
             const count = blk: {
-                const guard = self.lock.lock(self.io);
+                const guard = self.state.lock(self.io);
                 defer guard.unlock(self.io);
-                self.refresh_count += 1;
-                break :blk self.refresh_count;
+                guard.value.refresh_count += 1;
+                break :blk guard.value.refresh_count;
             };
             const body = if (self.rotate_refresh)
                 try arena.print(
@@ -1512,8 +1518,8 @@ test "OAuth 2.1 DCR, PKCE S256, loopback callback, iss check, and refresh round-
     try testing.expectEqualStrings("ref-1", stored.refresh.?);
     try testing.expectEqual(@as(i64, 10_000 + 3600 * 1000), stored.expires.?);
     try testing.expectEqualStrings(mcp_url, stored.resource.?);
-    try testing.expectEqualStrings(&flow.code_verifier, fake.last_verifier);
-    try testing.expectEqualStrings(mcp_url, fake.last_resource);
+    try testing.expectEqualStrings(&flow.code_verifier, fake.state.inner.last_verifier);
+    try testing.expectEqualStrings(mcp_url, fake.state.inner.last_resource);
 
     const refreshed = try refresh(arena, &client, stored, 20_000, &diagnostics);
     try testing.expectEqualStrings("acc-2", refreshed.access);
