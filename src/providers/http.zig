@@ -1407,7 +1407,7 @@ fn contextOverflow(status: std.http.Status, body: []const u8) bool {
 }
 
 fn isRetryableStatus(status: std.http.Status) bool {
-    return isRetryableCode(@backingInt(status));
+    return @backingInt(status) == 499 or isRetryableCode(@backingInt(status));
 }
 
 fn isRetryableCode(code: i64) bool {
@@ -3839,6 +3839,17 @@ test "a refused connection is an HTTP error with a detail" {
     try testing.expect(diagnostics.retryable);
 }
 
+test "HTTP 499 retries a WebSocket handshake and leaves provider error codes alone" {
+    try testing.expect(!isRetryableErrorCode(.{ .integer = 499 }));
+    var client: Http = try .init(testing.allocator, testing.io, .{ .url = "http://127.0.0.1:1/unused", .token = null });
+    defer client.deinit();
+    var diagnostics: Diagnostics = .{};
+    const failure: ws.HandshakeFailure = .{ .status = @enumFromInt(499) };
+    const started = std.Io.Clock.awake.now(testing.io);
+    try testing.expectEqual(error.Provider, client.handleWsHandshakeFailure("test", &failure, started, &diagnostics));
+    try testing.expect(diagnostics.retryable);
+}
+
 test "retryable HTTP statuses, HTML error body cleanup, and transient SSE errors set diagnostics" {
     const html_524 = "<!DOCTYPE html><html><head><title>gateway.example | 524: A timeout " ++
         "occurred</title></head><body><h1>Timeout</h1></body>";
@@ -3877,6 +3888,19 @@ test "retryable HTTP statuses, HTML error body cleanup, and transient SSE errors
         contains: []const u8,
     };
     const cases = [_]Case{
+        .{
+            .response = "HTTP/1.1 499 Client Closed Request\r\nconnection: close\r\ncontent-length: 6\r\n\r\nclosed",
+            .err = error.Provider,
+            .retryable = true,
+            .contains = "HTTP 499: closed",
+        },
+        .{
+            .response = "HTTP/1.1 499 Client Closed Request\r\nconnection: close\r\n" ++
+                "content-length: 13\r\n\r\n<html></html>",
+            .err = error.Provider,
+            .retryable = true,
+            .contains = "HTTP 499: HTML error page",
+        },
         .{
             .response = timeout_524,
             .err = error.Provider,
