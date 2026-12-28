@@ -26,7 +26,7 @@ A UI subscribes before it replays. A message that arrives between the two is the
 
 ## Large content on request
 
-A file or chart shown with the `display` tool can be several megabytes. The message about it has only its caption, its type, its size, and an ID. A UI requests the content with that ID when the user can see it. A long transcript therefore replays without reading these files.
+A file or chart shown with the `display` tool can be several megabytes. The message about it has only its caption, its type, its size, and an ID. For an image, it also has the width and height, so that a UI can reserve the space. A UI requests the content with that ID when the user can see it. A long transcript therefore replays without reading these files.
 
 The request is also the point where the core converts content. Each UI lists the types that it can show. When an extension has a converter for the content, one UI can receive a diagram as SVG and another as PNG, each in its own colors. Nothing is converted for a UI that does not ask.
 

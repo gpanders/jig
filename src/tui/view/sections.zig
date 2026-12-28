@@ -188,28 +188,22 @@ const Deferred = struct {
     fn typeErasedMeasureFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Size {
         const self: *const Deferred = @ptrCast(@alignCast(ptr));
         const drawn = self.conversions.shownContent(self.source.id, self.source.previous);
-        return (try self.shown(ctx.arena, drawn.form)).measure(ctx);
+        return (try self.shown(ctx.arena, drawn)).measure(ctx);
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
         const self: *const Deferred = @ptrCast(@alignCast(ptr));
         const drawn = try self.conversions.drawContent(self.source.id, self.source.mime, self.source.previous);
-        return (try self.shown(ctx.arena, drawn.form)).draw(ctx);
+        return (try self.shown(ctx.arena, drawn)).draw(ctx);
     }
 
-    fn shown(self: *const Deferred, arena: Allocator, form: ?Conversions.Form) Allocator.Error!vxfw.Widget {
-        return switch (form orelse return self.fallback) {
-            .picture => |picture| {
-                const picture_widget = try picture.widget(arena);
-                if (self.source.caption.len == 0) return picture_widget;
-                const caption = try view_text.text(
-                    arena,
-                    try arena.dupe(vaxis.Segment, &.{.{ .text = self.source.caption }}),
-                    self.options.theme.caption,
-                    true,
-                );
-                return columnOf(arena, try arena.dupe(vxfw.Widget, &.{ picture_widget, caption }));
-            },
+    fn shown(self: *const Deferred, arena: Allocator, drawn: Conversions.Drawn) Allocator.Error!vxfw.Widget {
+        const form = drawn.form orelse {
+            const size = if (drawn.answered) null else self.reserved();
+            return self.pictureWidget(arena, size orelse return self.fallback);
+        };
+        return switch (form) {
+            .picture => |picture| self.pictureWidget(arena, picture),
             .content => |found| contentWidget(
                 arena,
                 try owned.dupe(arena, found),
@@ -219,6 +213,26 @@ const Deferred = struct {
             ),
             .text => self.fallback,
         };
+    }
+
+    /// The space of an image that has not arrived. Null when the terminal cannot
+    /// show it.
+    fn reserved(self: *const Deferred) ?images.Picture {
+        if (self.options.visuals.diagrams == null) return null;
+        if (self.conversions.refused(self.source.mime)) return null;
+        return .blank(self.source.image_size orelse return null, self.conversions.store.max_pixels);
+    }
+
+    fn pictureWidget(self: *const Deferred, arena: Allocator, picture: images.Picture) Allocator.Error!vxfw.Widget {
+        const picture_widget = try picture.widget(arena);
+        if (self.source.caption.len == 0) return picture_widget;
+        const caption = try view_text.text(
+            arena,
+            try arena.dupe(vaxis.Segment, &.{.{ .text = self.source.caption }}),
+            self.options.theme.caption,
+            true,
+        );
+        return columnOf(arena, try arena.dupe(vxfw.Widget, &.{ picture_widget, caption }));
     }
 };
 

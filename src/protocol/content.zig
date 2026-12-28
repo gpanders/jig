@@ -295,6 +295,9 @@ pub const Deferred = struct {
     mime: []const u8,
     /// Size of the source in bytes.
     bytes: u64,
+    /// Size at which the source shows when it is a PNG, JPEG, GIF, or WebP
+    /// image. For a JPEG, this is the size after the rotation in its Exif data.
+    image_size: ?ImageSize = null,
 
     /// Text that stands in for a source without a caption, such as `[text/csv]`.
     pub fn placeholder(arena: std.mem.Allocator, mime: []const u8) std.mem.Allocator.Error![]const u8 {
@@ -306,6 +309,14 @@ pub const Deferred = struct {
         const inner = std.mem.cutPrefix(u8, caption, "[") orelse return false;
         return std.mem.eql(u8, std.mem.cutSuffix(u8, inner, "]") orelse return false, self.mime);
     }
+};
+
+/// Size of an image in pixels.
+pub const ImageSize = struct {
+    /// Width in pixels.
+    width: u32,
+    /// Height in pixels.
+    height: u32,
 };
 
 /// Content in one MIME type.
@@ -1950,12 +1961,18 @@ test "a part with deferred content keeps it through negotiation and JSON" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const body: Body = &.{.{ .deferred = .{ .id = "c1", .mime = "text/csv", .bytes = 12 } }};
+    const body: Body = &.{.{ .deferred = .{
+        .id = "c1",
+        .mime = "image/png",
+        .bytes = 12,
+        .image_size = .{ .width = 200, .height = 100 },
+    } }};
     const kept = try negotiateBody(arena, body, &.{"text/*"});
     try testing.expectEqualDeep(body, kept);
     const json = try std.json.Stringify.valueAlloc(arena, kept[0], .{});
     try testing.expectEqualStrings(
-        "{\"bundle\":{},\"deferred\":{\"id\":\"c1\",\"mime\":\"text/csv\",\"bytes\":12}}",
+        "{\"bundle\":{},\"deferred\":{\"id\":\"c1\",\"mime\":\"image/png\",\"bytes\":12," ++
+            "\"image_size\":{\"width\":200,\"height\":100}}}",
         json,
     );
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});

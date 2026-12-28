@@ -18,6 +18,7 @@ const protocol = @import("../protocol/protocol.zig");
 const models = @import("../providers/models.zig");
 const provider = @import("../providers/provider.zig");
 const Journal = @import("../session/Journal.zig");
+const image_size = @import("../tools/image_size.zig");
 const HookCall = @import("../tools/registry.zig").Call;
 const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
 const HookPrompt = @import("../tools/registry.zig").Prompt;
@@ -1922,7 +1923,12 @@ pub fn emitDisplayFor(core: *Core, agent_id: []const u8, item: tools.Display.Ite
         .title = if (item.title) |text| try tools.content.titleOf(arena, text) else null,
         .caption = item.caption,
         .file = item.file,
-        .artifacts = &.{.{ .mime = item.mime, .file = file_name, .bytes = item.data.len }},
+        .artifacts = &.{.{
+            .mime = item.mime,
+            .file = file_name,
+            .bytes = item.data.len,
+            .image_size = if (std.mem.startsWith(u8, item.mime, "image/")) image_size.read(item.data) else null,
+        }},
     };
     const body = try DeferredContent.partsOf(arena, core.id, &.{recorded});
     try core.deferred.put(&DeferredContent.artifactId(core.id, file_name), .{

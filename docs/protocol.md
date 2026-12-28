@@ -135,6 +135,7 @@ A part can have a `deferred` field with an `id`, and the `mime` type and size in
   3. The source, when a wildcard in `accept` matches its type.
   4. A conversion to a type that a wildcard matches.
 - The result is `null` when none does, or when the source cannot be read. Keep the content of `bundle` in that case.
+- For a PNG, JPEG, GIF, or WebP image in a `display` message, `deferred.image_size` has the `width` and `height` in pixels when the image specifies them. Use it to reserve space before the image arrives. For a JPEG, it is the size after the rotation in its Exif data. A conversion can have another size.
 - A client that is not attached, or that attached without `accept`, receives text sources as `text/plain` and `null` for images and HTML.
 - The error code is `invalid` when no content has the ID, `busy` when too many requests wait, and `detached` when the client detaches before the response.
 - `surface_updated` and the snapshot of `attach` hold the content that the client accepts in `bundle`. A part has `deferred` when a converter returns a type that the client prefers to that content. A client that does not send `accept` receives no `deferred` in surfaces.

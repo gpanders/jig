@@ -3051,6 +3051,49 @@ test("visible parts request their deferred content and show it", { skip }, async
   await until(`paneText(0).includes("name,count")`);
 });
 
+test("an image has the same box before and after it loads", { skip }, async () => {
+  await load();
+  await evaluate(`tapSend("ping")`);
+  await until(`paneText(0).includes("pong")`);
+  await evaluate(`(() => {
+    const [stream] = window.streams;
+    const agent = decodeURIComponent(location.hash.slice(1));
+    window.reads = [];
+    const send = window.fetch;
+    window.fetch = (url, init) => {
+      const message = init?.body && JSON.parse(init.body);
+      if (message?.method !== "content_read") return send(url, init);
+      reads.push(message);
+      return Promise.resolve(new Response(null, { status: 204 }));
+    };
+    window.answer = (id, result) => stream.onmessage({ data: JSON.stringify({ id: reads.find(({ params }) => params.id === id).id, result }) });
+    window.partOf = (id) => document.querySelectorAll(".pane .deferred")[["small", "tall", "gone"].indexOf(id)];
+    window.box = (id) => {
+      const { width, height } = partOf(id).getBoundingClientRect();
+      return [Math.round(width), Math.round(height)];
+    };
+    const part = (id, width, height) => ({ id, bundle: { "text/plain": "[image/png]" }, deferred: { id, mime: "image/png", bytes: 3, image_size: { width, height } } });
+    const parts = [part("small", 60, 30), part("tall", 300, 6000), part("gone", 60, 30)];
+    stream.onmessage({ data: JSON.stringify({ method: "display", agent, params: { parts, time: Date.now() } }) });
+  })()`);
+  await until(`reads.length === 3`);
+  assert.deepEqual(await evaluate(`box("small")`), [60, 30]);
+  for (const [id, width, height] of [["small", 60, 30], ["tall", 300, 6000]]) {
+    const reserved = await evaluate(`box(${JSON.stringify(id)})`);
+    await evaluate(`(() => {
+      const canvas = Object.assign(document.createElement("canvas"), { width: ${width}, height: ${height} });
+      answer(${JSON.stringify(id)}, { mime: "image/png", value: canvas.toDataURL().split(",")[1], bytes: 3 });
+    })()`);
+    const image = `partOf(${JSON.stringify(id)}).querySelector("img")`;
+    await until(`${image}?.complete && ${image}.naturalHeight === ${height}`);
+    const [shownWidth, shownHeight] = await evaluate(`(({ width, height }) => [Math.round(width), Math.round(height)])(${image}.getBoundingClientRect())`);
+    assert.deepEqual([shownWidth, shownHeight], reserved);
+    assert.equal((await evaluate(`box(${JSON.stringify(id)})`))[1], reserved[1]);
+  }
+  await evaluate(`answer("gone", null)`);
+  await until(`box("gone")[1] < 30`);
+});
+
 test("a selection in a streamed reply outlasts the fade", { skip }, async () => {
   await load();
   await evaluate(`tapSend("ping")`);

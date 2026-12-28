@@ -59,6 +59,7 @@ pub const Section = struct {
         /// The type of the source.
         mime: []const u8,
         file: ?content.File = null,
+        image_size: ?content.ImageSize = null,
         /// The text that shows below a picture.
         caption: []const u8 = "",
         /// The ID of the content to show until this content arrives.
@@ -381,6 +382,7 @@ fn renderOpenPart(
     const deferred: ?Section.Deferred = if (part.deferred) |source| .{
         .id = source.id,
         .mime = source.mime,
+        .image_size = source.image_size,
         .file = part.file,
         .caption = if (part.bundle.plain()) |text| if (source.isPlaceholder(text)) "" else text else "",
     } else null;

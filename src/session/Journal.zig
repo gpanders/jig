@@ -1059,6 +1059,20 @@ pub const Display = struct {
         mime: []const u8,
         file: []const u8,
         bytes: u64 = 0,
+        image_size: ?content.ImageSize = null,
+
+        pub fn jsonStringify(self: Artifact, json: *std.json.Stringify) Io.Writer.Error!void {
+            try json.beginObject();
+            inline for (.{ "mime", "file", "bytes" }) |name| {
+                try json.objectField(name);
+                try json.write(@field(self, name));
+            }
+            if (self.image_size) |size| {
+                try json.objectField("image_size");
+                try json.write(size);
+            }
+            try json.endObject();
+        }
     };
 };
 

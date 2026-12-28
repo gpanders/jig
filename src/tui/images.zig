@@ -8,6 +8,7 @@ const vaxis = @import("vaxis");
 const kitty = vaxis.graphics.kitty;
 const vxfw = vaxis.vxfw;
 
+const content = @import("../protocol/content.zig");
 const png_codec = @import("png.zig");
 
 pub const mime_png = "image/png";
@@ -40,6 +41,15 @@ pub const Picture = struct {
     part: u32 = 0,
     /// Whether a closed part contains the picture.
     hidden: bool = false,
+
+    /// A picture that draws nothing and takes the space of a PNG with `size`.
+    /// Null when the PNG is too large to show.
+    pub fn blank(size: content.ImageSize, max_pixels: u64) ?Picture {
+        const width = std.math.cast(u16, size.width) orelse return null;
+        const height = std.math.cast(u16, size.height) orelse return null;
+        const display = png_codec.targetSize(width, height, max_pixels);
+        return .{ .id = 0, .width = display.width, .height = display.height };
+    }
 
     /// A widget that draws the picture in at most 100 columns and 36 rows.
     pub fn widget(self: Picture, arena: Allocator) Allocator.Error!vxfw.Widget {

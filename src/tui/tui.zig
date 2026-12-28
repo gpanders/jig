@@ -19223,6 +19223,72 @@ test "content that a surface no longer has is not shown when it arrives late" {
     try expectShown(&harness, "late rows", false);
 }
 
+fn deferredImage(comptime id: []const u8, comptime mime: []const u8) content.Part {
+    var part = deferredPart(id, mime, "Photo");
+    part.deferred = .{ .id = id, .mime = mime, .bytes = 24, .image_size = .{ .width = 200, .height = 100 } };
+    return part;
+}
+
+/// The row of `text` in a frame for a terminal that shows images.
+fn rowOf(harness: *Harness, text: []const u8) !usize {
+    harness.tui.opened = true;
+    defer harness.tui.opened = false;
+    harness.tui.vx.caps.kitty_graphics = true;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for (try drawnRows(harness, arena_state.allocator()), 0..) |row, index| {
+        if (std.mem.find(u8, row, text) != null) return index;
+    }
+    return error.TestExpectedEqual;
+}
+
+test "an image keeps the rows that its size reserved, also when it is converted" {
+    inline for (.{ images.mime_png, "image/jpeg" }) |mime| try expectReservedRows(mime, testing.io);
+}
+
+fn expectReservedRows(comptime mime: []const u8, io: std.Io) !void {
+    var harness: Harness = undefined;
+    try harness.init(io);
+    defer harness.deinit();
+    try applyDisplay(&harness, &.{deferredImage("c1", mime)});
+    try harness.apply(.{ .text_delta = try dupe("below\n") });
+    const reserved = [_]usize{ try rowOf(&harness, "Photo"), try rowOf(&harness, "below") };
+
+    const header = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\xc8\x00\x00\x00\x64";
+    var encoded: [32]u8 = undefined;
+    try answerContent(&harness, images.mime_png, std.base64.standard.Encoder.encode(&encoded, header));
+    try testing.expectEqual(reserved, [_]usize{ try rowOf(&harness, "Photo"), try rowOf(&harness, "below") });
+}
+
+test "an image that the core does not return leaves no empty rows" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    try applyDisplay(&harness, &.{deferredImage("c1", images.mime_png)});
+    try harness.apply(.{ .text_delta = try dupe("below\n") });
+    const reserved = try rowOf(&harness, "below");
+    try refuseContent(&harness, null);
+    try testing.expectEqual(reserved - 5, try rowOf(&harness, "below"));
+}
+
+test "images of a type that the core could not convert reserve no rows" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    try applyDisplay(&harness, &.{deferredImage("c1", "image/jpeg")});
+    try harness.apply(.{ .text_delta = try dupe("below\n") });
+    const reserved = try rowOf(&harness, "below");
+    try refuseContent(&harness, null);
+    const refused = try rowOf(&harness, "below");
+    try testing.expectEqual(reserved - 5, refused);
+
+    try applyDisplay(&harness, &.{deferredImage("c2", "image/jpeg")});
+    try harness.apply(.{ .text_delta = try dupe("last\n") });
+    const before = try rowOf(&harness, "last");
+    try refuseContent(&harness, null);
+    try testing.expectEqual(before, try rowOf(&harness, "last"));
+}
+
 test "a deferred picture shows with its caption but without a placeholder" {
     var harness: Harness = undefined;
     try harness.init(testing.io);

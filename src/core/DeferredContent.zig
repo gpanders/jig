@@ -189,6 +189,7 @@ fn partsOfDepth(
                 .id = try arena.dupe(u8, &artifactId(session_id, artifact.file)),
                 .mime = artifact.mime,
                 .bytes = artifact.bytes,
+                .image_size = artifact.image_size,
             } else null,
             .parts = try partsOfDepth(arena, session_id, part.parts, depth + 1),
         };

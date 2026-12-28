@@ -43,7 +43,7 @@
   }
   img {
     max-width: 100%;
-    max-height: 40vh;
+    max-height: var(--image-height);
     display: block;
     border-radius: 6px;
   }

@@ -244,6 +244,18 @@ pub fn findContent(self: *const Conversions, id: []const u8) Drawn {
     return .{ .form = entry.form, .answered = entry.answered };
 }
 
+/// Whether a request for deferred content with the type `mime` ended without a
+/// picture.
+pub fn refused(self: *const Conversions, mime: []const u8) bool {
+    for (self.entries.items) |entry| {
+        if (entry.source != .content or !entry.answered) continue;
+        if (!std.mem.eql(u8, entry.source.content.mime, mime)) continue;
+        const form = entry.form orelse return true;
+        if (form != .picture) return true;
+    }
+    return false;
+}
+
 /// The current form of a block that is being drawn. Requests a form if needed.
 pub fn draw(self: *Conversions, language: []const u8, text: []const u8) Allocator.Error!?Form {
     if (self.paused) return self.find(language, text);

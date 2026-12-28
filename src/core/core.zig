@@ -28992,6 +28992,37 @@ test "display content is converted when a UI requests it, also after a replay an
     try ContentReads.expect(page, tools.content.mime_html, DeferredDisplays.html, DeferredDisplays.html.len);
 }
 
+test "a displayed image has its size, also after a replay" {
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(io, tmp.dir, session_id, "/work");
+    var options = testOptions(&.{});
+    options.session_id = session_id;
+    options.session_dir = tmp.dir;
+    options.journal = journal;
+    var web: EventLog = .{ .io = io };
+    defer web.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, options);
+    defer harness.deinit();
+    try BlockConversions.attach(&harness, &web, "web", DeferredDisplays.web);
+    try DeferredDisplays.subscribe(&harness, &web);
+    const rt = harness.core.runtime(harness.core.id) orelse return error.TestExpectedEqual;
+
+    const size: ui_content.ImageSize = .{ .width = 200, .height = 100 };
+    try rt.display(.{ .mime = "image/gif", .data = "GIF89a\xc8\x00\x64\x00" });
+    try web.waitFor(.display, 1);
+    try testing.expectEqual(size, (try DeferredDisplays.last(&web)).deferred.?.image_size);
+    try DeferredDisplays.replay(&harness, &web);
+    try testing.expectEqual(size, (try DeferredDisplays.last(&web)).deferred.?.image_size);
+
+    try rt.display(.{ .mime = "text/plain", .data = "GIF89a\xc8\x01\x64\x01" });
+    try web.waitFor(.display, 3);
+    try testing.expectEqual(null, (try DeferredDisplays.last(&web)).deferred.?.image_size);
+}
+
 test "a session without a directory keeps display content in memory" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
