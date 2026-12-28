@@ -246,7 +246,6 @@
         .baseline = .{
             .{ .path = "core/Session.zig", .uses = 1 },
             .{ .path = "core/core.zig", .uses = 2 },
-            .{ .path = "tools/mcp.zig", .uses = 1 },
         },
     },
 }

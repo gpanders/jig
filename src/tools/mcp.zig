@@ -126,6 +126,12 @@ pub const Server = struct {
 
 /// The servers of a core and their tools. Must outlive every user of its tools.
 pub const Servers = struct {
+    const ConnectionSlot = struct {
+        state: Connection.State = .connecting,
+        catalog: ?*Catalog = null,
+        retired_catalogs: ?*Catalog = null,
+    };
+
     gpa: Allocator,
     io: Io,
     connections: []Connection,
@@ -136,8 +142,8 @@ pub const Servers = struct {
     cwd: []const u8 = "",
     sandbox: ?*const sandbox.Sandbox = null,
     signals: Signals = .os,
-    /// Guards the state of each connection.
-    lock: Locked(void) = .init({}),
+    /// Guards the state and catalogs of each connection.
+    slots: Locked([]ConnectionSlot),
     connecting: Io.Group = .init,
     /// Set once no server is connecting.
     settled: Latch = .{},
@@ -179,6 +185,9 @@ pub const Servers = struct {
             for (connections[0..made]) |*connection| connection.deinit();
             gpa.free(connections);
         }
+        const slots = try gpa.alloc(ConnectionSlot, servers.len);
+        @memset(slots, .{});
+        errdefer gpa.free(slots);
         try init_tw.check(.dupe_auth_path);
         const auth_path = if (options.auth_path) |p| try gpa.dupe(u8, p) else null;
         errdefer if (auth_path) |p| gpa.free(p);
@@ -189,6 +198,7 @@ pub const Servers = struct {
             .gpa = gpa,
             .io = io,
             .connections = connections,
+            .slots = .init(slots),
             .auth_path = auth_path,
             .login_timeout = options.login_timeout,
             .shutdown_wait = options.shutdown_wait,
@@ -197,9 +207,9 @@ pub const Servers = struct {
             .sandbox = options.sandbox,
             .signals = options.signals,
         };
-        for (servers, connections) |server, *connection| {
+        for (servers, connections, 0..) |server, *connection, index| {
             try init_tw.check(.init_connection);
-            try connection.init(self, server, env);
+            try connection.init(self, index, server, env);
             made += 1;
         }
         return self;
@@ -223,10 +233,10 @@ pub const Servers = struct {
         }
         self.connecting.cancel(self.io);
         {
-            const guard = self.lock.lock(self.io);
+            const guard = self.slots.lock(self.io);
             defer guard.unlock(self.io);
-            for (self.connections) |*connection| {
-                if (connection.state == .connecting) connection.state = .failed;
+            for (guard.value.*) |*slot| {
+                if (slot.state == .connecting) slot.state = .failed;
             }
         }
         self.settled.set(self.io);
@@ -236,6 +246,16 @@ pub const Servers = struct {
     pub fn deinit(self: *Servers) void {
         self.stop();
         for (self.connections) |*connection| connection.deinit();
+        for (self.slots.inner) |*slot| {
+            if (slot.catalog) |cat| cat.deinit(self.gpa);
+            var retired = slot.retired_catalogs;
+            while (retired) |cat| {
+                const next = cat.next;
+                cat.deinit(self.gpa);
+                retired = next;
+            }
+        }
+        self.gpa.free(self.slots.inner);
         self.gpa.free(self.connections);
         if (self.auth_path) |p| self.gpa.free(p);
         if (self.cwd.len > 0) self.gpa.free(self.cwd);
@@ -333,11 +353,11 @@ pub const Servers = struct {
         if (!self.has_retired.load(.acquire)) return;
         var to_free: ?*Catalog = null;
         {
-            const guard = self.lock.lock(self.io);
+            const guard = self.slots.lock(self.io);
             defer guard.unlock(self.io);
-            for (self.connections) |*connection| {
-                var head = connection.retired_catalogs;
-                connection.retired_catalogs = null;
+            for (guard.value.*) |*slot| {
+                var head = slot.retired_catalogs;
+                slot.retired_catalogs = null;
                 while (head) |node| {
                     const next = node.next;
                     node.next = to_free;
@@ -371,12 +391,12 @@ pub const Servers = struct {
 
     fn sourcesDynamic(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const registry.Dynamic.SourceInfo {
         const self: *Servers = @ptrCast(@alignCast(ctx));
-        const guard = self.lock.lock(self.io);
+        const guard = self.slots.lock(self.io);
         defer guard.unlock(self.io);
         const out = try arena.alloc(registry.Dynamic.SourceInfo, self.connections.len);
-        for (self.connections, out) |*connection, *dst| {
-            const count: usize = if (connection.catalog) |cat| cat.tools.len else 0;
-            const detail = switch (connection.state) {
+        for (self.connections, guard.value.*, out) |*connection, *slot, *dst| {
+            const count: usize = if (slot.catalog) |cat| cat.tools.len else 0;
+            const detail = switch (slot.state) {
                 .ready => if (count == 1)
                     try arena.dupe(u8, "1 tool")
                 else
@@ -400,11 +420,11 @@ pub const Servers = struct {
 
     fn lookup(ctx: *anyopaque, name: []const u8, match: registry.Dynamic.Match) ?*const Tool {
         const self: *Servers = @ptrCast(@alignCast(ctx));
-        const guard = self.lock.lock(self.io);
+        const guard = self.slots.lock(self.io);
         defer guard.unlock(self.io);
-        for (self.connections) |*connection| {
-            if (connection.state != .ready) continue;
-            const catalog = connection.catalog orelse continue;
+        for (self.connections, guard.value.*) |*connection, *slot| {
+            if (slot.state != .ready) continue;
+            const catalog = slot.catalog orelse continue;
             if (catalog.tools.len == 0) continue;
             switch (match) {
                 .exact => if (catalog.by_name.get(name)) |tool| return tool,
@@ -416,12 +436,12 @@ pub const Servers = struct {
 
     fn list(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const *const Tool {
         const self: *Servers = @ptrCast(@alignCast(ctx));
-        const guard = self.lock.lock(self.io);
+        const guard = self.slots.lock(self.io);
         defer guard.unlock(self.io);
         var found: std.ArrayList(*const Tool) = .empty;
-        for (self.connections) |*connection| {
-            if (connection.state != .ready) continue;
-            const catalog = connection.catalog orelse continue;
+        for (guard.value.*) |*slot| {
+            if (slot.state != .ready) continue;
+            const catalog = slot.catalog orelse continue;
             for (catalog.tools) |*tool| try found.append(arena, tool);
         }
         return found.items;
@@ -456,10 +476,10 @@ pub const Servers = struct {
     }
 
     fn anyConnecting(self: *Servers) bool {
-        const guard = self.lock.lock(self.io);
+        const guard = self.slots.lock(self.io);
         defer guard.unlock(self.io);
-        for (self.connections) |*connection| {
-            if (connection.state == .connecting) return true;
+        for (guard.value.*) |*slot| {
+            if (slot.state == .connecting) return true;
         }
         return false;
     }
@@ -1078,6 +1098,7 @@ const Catalog = struct {
 
 const Connection = struct {
     owner: *Servers,
+    index: usize,
     /// Owns the expanded config and negotiated metadata.
     arena_state: std.heap.ArenaAllocator,
     name: []const u8,
@@ -1097,8 +1118,6 @@ const Connection = struct {
     /// Why the config cannot be used, before it connects.
     problem: ?[]const u8 = null,
     client: http_client.Client,
-    /// Guarded by `Servers.lock`.
-    state: State = .connecting,
     /// Allocated on `owner.gpa`.
     session: Locked(?[]const u8) = .init(null),
     /// Held while a new session starts after the server lost the old one.
@@ -1113,10 +1132,6 @@ const Connection = struct {
     auth: Locked(TokenState) = .init(.{}),
     protocol: Protocol = .{ .session = session_version },
     events_supported: bool = false,
-    /// Active tool catalog snapshot, guarded by `Servers.lock`.
-    catalog: ?*Catalog = null,
-    /// Retired tool catalog snapshots awaiting safe-point reclamation, guarded by `Servers.lock`.
-    retired_catalogs: ?*Catalog = null,
     prefix: []const u8,
     events: Locked(EventTypes) = .init(.{}),
     next_id: std.atomic.Value(u64) = .init(1),
@@ -1165,9 +1180,16 @@ const Connection = struct {
         refresh_failed: bool = false,
     };
 
-    fn init(self: *Connection, owner: *Servers, server: Server, env: *const std.process.Environ.Map) !void {
+    fn init(
+        self: *Connection,
+        owner: *Servers,
+        index: usize,
+        server: Server,
+        env: *const std.process.Environ.Map,
+    ) !void {
         self.* = .{
             .owner = owner,
+            .index = index,
             .arena_state = .init(owner.gpa),
             .name = undefined,
             .prefix = undefined,
@@ -1309,13 +1331,6 @@ const Connection = struct {
 
     fn deinit(self: *Connection) void {
         if (self.stdio) |*st| st.deinit();
-        if (self.catalog) |cat| cat.deinit(self.owner.gpa);
-        var retired = self.retired_catalogs;
-        while (retired) |cat| {
-            const next = cat.next;
-            cat.deinit(self.owner.gpa);
-            retired = next;
-        }
         if (self.session.inner) |session| self.owner.gpa.free(session);
         if (self.auth.inner.token) |*tok| tok.deinit();
         self.events.inner.deinit();
@@ -1351,11 +1366,11 @@ const Connection = struct {
     /// Wakes `settle` when the last server stops connecting.
     fn enter(self: *Connection, state: State) void {
         const owner = self.owner;
-        const guard = owner.lock.lock(owner.io);
+        const guard = owner.slots.lock(owner.io);
         defer guard.unlock(owner.io);
-        self.state = state;
-        for (owner.connections) |*connection| {
-            if (connection.state == .connecting) return;
+        guard.value.*[self.index].state = state;
+        for (guard.value.*) |*slot| {
+            if (slot.state == .connecting) return;
         }
         owner.settled.set(owner.io);
     }
@@ -1986,9 +2001,10 @@ const Connection = struct {
         const owner = self.owner;
         var discard_next = false;
         const result: registry.Dynamic.RefreshResult = blk: {
-            const guard = owner.lock.lock(owner.io);
+            const guard = owner.slots.lock(owner.io);
             defer guard.unlock(owner.io);
-            const prev = self.catalog;
+            const slot = &guard.value.*[self.index];
+            const prev = slot.catalog;
             if (prev) |old| {
                 if (old.digest == next.digest and old.tools.len == next.tools.len) {
                     discard_next = true;
@@ -2002,10 +2018,10 @@ const Connection = struct {
                 for (old.tools) |tool| {
                     if (!next.by_name.contains(tool.name)) removed += 1;
                 }
-                old.next = self.retired_catalogs;
-                self.retired_catalogs = old;
+                old.next = slot.retired_catalogs;
+                slot.retired_catalogs = old;
                 owner.has_retired.store(true, .release);
-                self.catalog = next;
+                slot.catalog = next;
                 break :blk .{
                     .added = added,
                     .removed = removed,
@@ -2013,7 +2029,7 @@ const Connection = struct {
                     .changed = true,
                 };
             }
-            self.catalog = next;
+            slot.catalog = next;
             break :blk .{
                 .added = next.tools.len,
                 .removed = 0,
@@ -2065,18 +2081,18 @@ const Connection = struct {
         var combined: registry.Dynamic.RefreshResult = .{};
         while (true) {
             self.pending_refresh.store(false, .release);
-            const state_now = blk: {
-                const guard = self.owner.lock.lock(io);
+            const status: union(enum) { pending: usize, failed, ready } = blk: {
+                const guard = self.owner.slots.lock(io);
                 defer guard.unlock(io);
-                break :blk self.state;
+                const slot = &guard.value.*[self.index];
+                break :blk switch (slot.state) {
+                    .connecting, .authorizing => .{ .pending = if (slot.catalog) |cat| cat.tools.len else 0 },
+                    .failed => .failed,
+                    .ready => .ready,
+                };
             };
-            const step = switch (state_now) {
-                .connecting, .authorizing => blk: {
-                    const guard = self.owner.lock.lock(io);
-                    defer guard.unlock(io);
-                    const total = if (self.catalog) |cat| cat.tools.len else 0;
-                    break :blk registry.Dynamic.RefreshResult{ .total = total, .changed = false };
-                },
+            const step: registry.Dynamic.RefreshResult = switch (status) {
+                .pending => |total| .{ .total = total, .changed = false },
                 .failed => try self.reconnectFailed(abort),
                 .ready => try self.refreshReady(abort),
             };
@@ -2139,10 +2155,11 @@ const Connection = struct {
             error.Unauthorized => {
                 if (!self.has_static_auth) {
                     const should_start = blk: {
-                        const guard = self.owner.lock.lock(self.owner.io);
+                        const guard = self.owner.slots.lock(self.owner.io);
                         defer guard.unlock(self.owner.io);
-                        if (self.state == .authorizing) break :blk false;
-                        self.state = .authorizing;
+                        const slot = &guard.value.*[self.index];
+                        if (slot.state == .authorizing) break :blk false;
+                        slot.state = .authorizing;
                         break :blk true;
                     };
                     if (should_start) {
@@ -2831,10 +2848,11 @@ const Connection = struct {
 
     fn triggerReauthorize(self: *Connection) void {
         const should_start = blk: {
-            const guard = self.owner.lock.lock(self.owner.io);
+            const guard = self.owner.slots.lock(self.owner.io);
             defer guard.unlock(self.owner.io);
-            if (self.state == .authorizing) break :blk false;
-            self.state = .authorizing;
+            const slot = &guard.value.*[self.index];
+            if (slot.state == .authorizing) break :blk false;
+            slot.state = .authorizing;
             break :blk true;
         };
         if (!should_start) return;
