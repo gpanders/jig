@@ -40,6 +40,7 @@ pub const Client = struct {
     sock_path: []u8,
     session_id: []u8,
     was_spawned: bool,
+    // lint-ignore: J012 -- serializes line writes to the core socket
     write_lock: Locked(void) = .init({}),
     queue: Locked(QueueState) = .init(.{}),
     closed: std.atomic.Value(bool) = .init(false),

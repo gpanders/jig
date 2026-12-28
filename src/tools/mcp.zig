@@ -496,10 +496,11 @@ const StdioClient = struct {
     extra_env: []const config.Header,
     cwd: []const u8,
     sandbox_mode: SandboxMode,
+    // lint-ignore: J012 -- serializes stdin writes to the child process
     write_lock: Locked(void) = .init({}),
+    // lint-ignore: J012 -- serializes subprocess restarts
     restart_lock: Locked(void) = .init({}),
     state: Locked(State) = .init(.{}),
-    consecutive_failures: u32 = 0,
     pending: Pending(u64, ?[]u8) = .{},
     streams: Locked(std.AutoHashMapUnmanaged(u64, *Stream)) = .init(.empty),
     tasks: Io.Group = .init,
@@ -518,6 +519,7 @@ const StdioClient = struct {
         /// may exit when it receives `server/discover`.
         probing: bool = true,
         closed: bool = false,
+        consecutive_failures: u32 = 0,
         child: ?std.process.Child = null,
         stdin: ?Io.File = null,
         stderr_tail: [max_stderr_tail]u8 = undefined,
@@ -1100,8 +1102,10 @@ const Connection = struct {
     /// Allocated on `owner.gpa`.
     session: Locked(?[]const u8) = .init(null),
     /// Held while a new session starts after the server lost the old one.
+    // lint-ignore: J012 -- serializes HTTP session renewal
     renew_lock: Locked(void) = .init({}),
     /// Serializes catalog refreshes and reconnect attempts on this connection.
+    // lint-ignore: J012 -- serializes catalog refreshes and reconnects
     refresh_lock: Locked(void) = .init({}),
     pending_refresh: std.atomic.Value(bool) = .init(false),
     refresh_running: std.atomic.Value(bool) = .init(false),
@@ -2099,7 +2103,11 @@ const Connection = struct {
         }
         var diagnostics: Diagnostics = .{};
         if (self.stdio) |*st| {
-            st.consecutive_failures = 0;
+            {
+                const guard = st.state.lock(self.owner.io);
+                defer guard.unlock(self.owner.io);
+                guard.value.consecutive_failures = 0;
+            }
             st.terminateCurrent();
             st.spawn(&diagnostics) catch |err| {
                 if (err != error.Canceled) {
@@ -2165,7 +2173,11 @@ const Connection = struct {
     fn refreshReady(self: *Connection, abort: ?*Latch) !registry.Dynamic.RefreshResult {
         var diagnostics: Diagnostics = .{};
         if (self.stdio) |*st| {
-            st.consecutive_failures = 0;
+            {
+                const guard = st.state.lock(self.owner.io);
+                defer guard.unlock(self.owner.io);
+                guard.value.consecutive_failures = 0;
+            }
             try self.ensureRunning(abort, &diagnostics);
         }
         var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
@@ -2524,13 +2536,14 @@ const Connection = struct {
         }
         const restart_guard = try st.restart_lock.lockCancelable(io);
         defer restart_guard.unlock(io);
-        {
+        const too_many_failures = blk: {
             const guard = st.state.lock(io);
             defer guard.unlock(io);
             if (guard.value.running) return;
             if (guard.value.closed) return failHttp(diagnostics, "stdio server closed", .{});
-        }
-        if (st.consecutive_failures >= max_restart_failures) {
+            break :blk guard.value.consecutive_failures >= max_restart_failures;
+        };
+        if (too_many_failures) {
             return diagnostics.failWith(
                 error.Unavailable,
                 "stdio server repeatedly crashed; restart jig to retry",
@@ -2539,7 +2552,11 @@ const Connection = struct {
         }
         st.terminateCurrent();
         st.spawn(diagnostics) catch |err| {
-            if (err != error.Canceled) st.consecutive_failures += 1;
+            if (err != error.Canceled) {
+                const guard = st.state.lock(io);
+                defer guard.unlock(io);
+                guard.value.consecutive_failures += 1;
+            }
             return err;
         };
         var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
@@ -2561,12 +2578,18 @@ const Connection = struct {
         _ = started catch |err| {
             switch (err) {
                 error.Aborted, error.Canceled => {},
-                else => st.consecutive_failures += 1,
+                else => {
+                    const guard = st.state.lock(io);
+                    defer guard.unlock(io);
+                    guard.value.consecutive_failures += 1;
+                },
             }
             st.terminateCurrent();
             return err;
         };
-        st.consecutive_failures = 0;
+        const guard = st.state.lock(io);
+        defer guard.unlock(io);
+        guard.value.consecutive_failures = 0;
     }
 
     /// Sends a request and returns its result.

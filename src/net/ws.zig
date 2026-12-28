@@ -143,6 +143,7 @@ pub const Conn = struct {
     rx_tail: usize,
     extra_rx: []u8,
     extra_rx_head: usize,
+    // lint-ignore: J012 -- serializes WebSocket frame writes to the stream
     write_lock: Locked(void),
     peer_closed: bool,
     local_closed: std.atomic.Value(bool),

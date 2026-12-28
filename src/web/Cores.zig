@@ -398,6 +398,7 @@ runtime_parent: []const u8,
 sessions_root: ?[]const u8,
 first: ?First = null,
 started: Locked(std.ArrayList(*SpawnedCore)) = .init(.empty),
+// lint-ignore: J012 -- serializes core startup per session
 open_lock: Locked(void) = .init({}),
 summary_cache: Locked(session_dirs.SummaryCache) = .init(.{}),
 changed: Io.Event = .unset,

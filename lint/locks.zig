@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
+const Baseline = @import("Baseline.zig");
 const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
@@ -14,9 +15,17 @@ pub const name = "locks";
 pub const Config = struct {
     root: []const u8,
     skip: []const []const u8 = &.{},
+    baseline: []const Baseline.Count = &.{},
 };
 
 const code = "J012";
+
+const void_baseline: Baseline = .{
+    .code = code,
+    .subject = "Locked(void)",
+    .fix = "wrap protected state inside Locked(T), or justify external I/O serialization " ++
+        "with '// lint-ignore: J012 -- <reason>'",
+};
 
 const Span = struct {
     first: Ast.TokenIndex,
@@ -31,10 +40,14 @@ pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !v
     const arena = ctx.arena;
     const io = ctx.io;
     const sources = try Source.all(arena, io, config.root);
+    var table: Baseline.Table = .{ .ctx = ctx, .path = ctx.config_path, .section = name, .key = "uses" };
     for (sources) |source| {
         if (isSkipped(config, source.path)) continue;
-        try checkFile(arena, config, source.path, source.ast, findings);
+        if (try checkFile(arena, config, source.path, source.ast, findings)) |count| {
+            try table.lower(source.path, count, findings);
+        }
     }
+    try table.missing(code, config.root, config.baseline, sources, findings);
 }
 
 fn isSkipped(config: Config, path: []const u8) bool {
@@ -51,11 +64,15 @@ fn checkFile(
     path: []const u8,
     ast: Ast,
     findings: *std.ArrayList(Finding),
-) Allocator.Error!void {
+) !?usize {
     const full_path = try arena.print("{s}/{s}", .{ config.root, path });
     var tests: std.ArrayList(Span) = .empty;
     var defers: std.ArrayList(Span) = .empty;
+    var guard_calls: std.ArrayList(Ast.Node.Index) = .empty;
+    var locked_modules: std.ArrayList([]const u8) = .empty;
+    var locked_aliases: std.ArrayList([]const u8) = .empty;
     const node_tags = ast.nodes.items(.tag);
+    const token_tags = ast.tokens.items(.tag);
     for (node_tags, 0..) |tag, index| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
         switch (tag) {
@@ -67,13 +84,140 @@ fn checkFile(
                 .first = ast.firstToken(node),
                 .last = ast.lastToken(node),
             }),
+            .field_access => {
+                const lhs, const field_tok = ast.nodeData(node).node_and_token;
+                if (token_tags[field_tok] == .identifier and
+                    std.mem.eql(u8, ast.tokenSlice(field_tok), "Guard"))
+                {
+                    try guard_calls.append(arena, lhs);
+                }
+            },
             else => {},
+        }
+        if (ast.fullVarDecl(node)) |var_decl| {
+            try collectLockedAlias(arena, ast, token_tags, var_decl, &locked_modules, &locked_aliases);
         }
     }
 
     const justified = try justifiedLines(arena, ast);
     try checkBareTypes(arena, full_path, ast, tests.items, justified, findings);
     try checkLockDiscipline(arena, full_path, ast, tests.items, defers.items, justified, findings);
+    var void_uses: std.ArrayList(Ast.TokenIndex) = .empty;
+    try checkVoidLocks(
+        arena,
+        ast,
+        tests.items,
+        justified,
+        guard_calls.items,
+        locked_modules.items,
+        locked_aliases.items,
+        &void_uses,
+    );
+    return try void_baseline.check(arena, config.baseline, config.root, path, ast, void_uses.items, findings);
+}
+
+fn collectLockedAlias(
+    arena: Allocator,
+    ast: Ast,
+    token_tags: []const std.zig.Token.Tag,
+    var_decl: Ast.full.VarDecl,
+    modules: *std.ArrayList([]const u8),
+    aliases: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    if (token_tags[var_decl.ast.mut_token] != .keyword_const) return;
+    const init_node = var_decl.ast.init_node.unwrap() orelse return;
+    const name_tok = var_decl.ast.mut_token + 1;
+    if (name_tok >= token_tags.len or token_tags[name_tok] != .identifier) return;
+    const decl_name = ast.tokenSlice(name_tok);
+    if (isLockedImport(ast, init_node)) {
+        try modules.append(arena, decl_name);
+        return;
+    }
+    if (isLockedExpr(ast, token_tags, init_node, modules.items, aliases.items)) {
+        try aliases.append(arena, decl_name);
+    }
+}
+
+fn isLockedImport(ast: Ast, node: Ast.Node.Index) bool {
+    var call_buf: [2]Ast.Node.Index = undefined;
+    const params = ast.builtinCallParams(&call_buf, node) orelse return false;
+    if (!std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(node)), "@import")) return false;
+    if (params.len != 1) return false;
+    const arg = params[0];
+    if (ast.nodeTag(arg) != .string_literal) return false;
+    const raw = ast.tokenSlice(ast.nodeMainToken(arg));
+    return raw.len >= 2 and std.mem.endsWith(u8, raw[1 .. raw.len - 1], "locked.zig");
+}
+
+fn checkVoidLocks(
+    arena: Allocator,
+    ast: Ast,
+    tests: []const Span,
+    justified: []const usize,
+    guard_calls: []const Ast.Node.Index,
+    locked_modules: []const []const u8,
+    locked_aliases: []const []const u8,
+    uses: *std.ArrayList(Ast.TokenIndex),
+) Allocator.Error!void {
+    const token_tags = ast.tokens.items(.tag);
+    for (ast.nodes.items(.tag), 0..) |_, index| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+        var call_buf: [1]Ast.Node.Index = undefined;
+        const call = ast.fullCall(&call_buf, node) orelse continue;
+        if (call.ast.params.len != 1) continue;
+        if (!isLockedExpr(ast, token_tags, call.ast.fn_expr, locked_modules, locked_aliases)) continue;
+        const param = unwrapGrouped(ast, call.ast.params[0]);
+        if (ast.nodeTag(param) != .identifier) continue;
+        const param_tok = ast.nodeMainToken(param);
+        if (token_tags[param_tok] != .identifier or !std.mem.eql(u8, ast.tokenSlice(param_tok), "void")) continue;
+        if (std.mem.findScalar(Ast.Node.Index, guard_calls, node) != null) continue;
+        const first_tok = ast.firstToken(node);
+        if (within(tests, first_tok)) continue;
+        const line = ast.tokenLocation(0, first_tok).line + 1;
+        if (isJustified(justified, line)) continue;
+        try uses.append(arena, first_tok);
+    }
+}
+
+fn unwrapGrouped(ast: Ast, node: Ast.Node.Index) Ast.Node.Index {
+    var current = node;
+    while (ast.nodeTag(current) == .grouped_expression) {
+        current = ast.nodeData(current).node_and_token[0];
+    }
+    return current;
+}
+
+fn hasName(names: []const []const u8, target: []const u8) bool {
+    for (names) |entry| if (std.mem.eql(u8, entry, target)) return true;
+    return false;
+}
+
+fn isLockedExpr(
+    ast: Ast,
+    token_tags: []const std.zig.Token.Tag,
+    node: Ast.Node.Index,
+    locked_modules: []const []const u8,
+    locked_aliases: []const []const u8,
+) bool {
+    return switch (ast.nodeTag(node)) {
+        .identifier => blk: {
+            const tok = ast.nodeMainToken(node);
+            if (token_tags[tok] != .identifier) break :blk false;
+            const ident = ast.tokenSlice(tok);
+            break :blk std.mem.eql(u8, ident, "Locked") or hasName(locked_aliases, ident);
+        },
+        .field_access => blk: {
+            const lhs, const field_tok = ast.nodeData(node).node_and_token;
+            if (token_tags[field_tok] != .identifier or !std.mem.eql(u8, ast.tokenSlice(field_tok), "Locked")) {
+                break :blk false;
+            }
+            if (isLockedImport(ast, lhs)) break :blk true;
+            if (ast.nodeTag(lhs) != .identifier) break :blk false;
+            const mod_tok = ast.nodeMainToken(lhs);
+            break :blk token_tags[mod_tok] == .identifier and hasName(locked_modules, ast.tokenSlice(mod_tok));
+        },
+        else => false,
+    };
 }
 
 fn checkBareTypes(
@@ -338,12 +482,16 @@ const testing = std.testing;
 
 const test_config: Config = .{ .root = "src" };
 
-fn findingsOf(arena: Allocator, path: []const u8, source: [:0]const u8) ![]const Finding {
+fn findingsOfWith(arena: Allocator, config: Config, path: []const u8, source: [:0]const u8) ![]const Finding {
     const ast: Ast = try .parse(arena, source, .{});
     var findings: std.ArrayList(Finding) = .empty;
-    try checkFile(arena, test_config, path, ast, &findings);
+    _ = try checkFile(arena, config, path, ast, &findings);
     std.mem.sort(Finding, findings.items, {}, Finding.lessThan);
     return findings.items;
+}
+
+fn findingsOf(arena: Allocator, path: []const u8, source: [:0]const u8) ![]const Finding {
+    return findingsOfWith(arena, test_config, path, source);
 }
 
 test "bare Io.Mutex and Io.Condition outside tests fail, while tests and justified uses pass" {
@@ -433,4 +581,53 @@ test "lock acquisitions require immediate defer guard.unlock and reject manual u
     try testing.expectEqual(28, found[2].line);
     try testing.expectEqual(31, found[3].line);
     try testing.expectEqual(33, found[4].line);
+}
+
+test "unjustified Locked(void) outside tests fails unless justified or within baseline" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source: [:0]const u8 =
+        \\const locked = @import("../base/locked.zig");
+        \\const Locked = locked.Locked;
+        \\const L = Locked;
+        \\const Other = struct {
+        \\    fn Locked(comptime T: type) type { return T; }
+        \\};
+        \\const S = struct {
+        \\    a: Locked(void) = .init({}),
+        \\    b: Locked((void)) = .init({}),
+        \\    c: L(void) = .init({}),
+        \\    d: locked.Locked(void) = .init({}),
+        \\    e: Locked(void).Guard,
+        \\    f: Other.Locked(void),
+        \\    // lint-ignore: J012 -- serializes external writes
+        \\    g: Locked(void) = .init({}),
+        \\    h: Locked(u32) = .init(0),
+        \\};
+        \\
+        \\test "tests may use Locked(void)" {
+        \\    var m: Locked(void) = .init({});
+        \\    _ = &m;
+        \\}
+        \\
+    ;
+    const found = try findingsOf(arena, "core/x.zig", source);
+    try testing.expectEqual(1, found.len);
+    try testing.expectEqual(8, found[0].line);
+    try testing.expect(std.mem.find(u8, found[0].message, "4 uses of Locked(void)") != null);
+
+    const exact_cfg: Config = .{
+        .root = "src",
+        .baseline = &.{.{ .path = "core/x.zig", .uses = 4 }},
+    };
+    try testing.expectEqual(0, (try findingsOfWith(arena, exact_cfg, "core/x.zig", source)).len);
+
+    const lower_cfg: Config = .{
+        .root = "src",
+        .baseline = &.{.{ .path = "core/x.zig", .uses = 5 }},
+    };
+    const lowered = try findingsOfWith(arena, lower_cfg, "core/x.zig", source);
+    try testing.expectEqual(1, lowered.len);
+    try testing.expect(std.mem.find(u8, lowered[0].message, "lower it in lint/config.zon") != null);
 }

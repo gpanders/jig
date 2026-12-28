@@ -153,6 +153,7 @@ pub fn load(arena: Allocator, io: Io, path: []const u8) LoadError!Store {
     };
 }
 
+// lint-ignore: J012 -- serializes in-process file locks on auth.json
 var file_lock: Locked(void) = .init({});
 
 fn lockFile(arena: Allocator, io: Io, path: []const u8) !Io.File {
