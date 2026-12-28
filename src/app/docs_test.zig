@@ -1,4 +1,4 @@
-//! Checks that the commands in the documentation are commands that jig accepts.
+//! Checks that the documented commands and web endpoints exist.
 
 const std = @import("std");
 const Io = std.Io;
@@ -56,15 +56,22 @@ fn problem(arena: Allocator, command: []const u8) !?[]const u8 {
         .attach => checkFlags(all[@min(all.len, 2)..], .ui),
         .session => sessionProblem(arena, all[2..]),
         .web => webProblem(arena, all[2..]),
-        .auth, .docs => null,
+        .docs => docsProblem(arena, all[2..]),
+        .auth => authProblem(all[2..]),
     };
+}
+
+/// The name of `err`, or null when a placeholder in `args` can cause it.
+fn valueProblem(args: []const []const u8, err: anyerror) ?[]const u8 {
+    for (args) |arg| if (std.mem.findAny(u8, arg, "<$") != null) return null;
+    return @errorName(err);
 }
 
 fn checkFlags(args: []const []const u8, command: flags.Command) ?[]const u8 {
     var unknown: []const u8 = "";
     _ = flags.parseFlagsNaming(args, command, &unknown) catch |err| switch (err) {
         error.UnknownArgument => return unknown,
-        else => return null,
+        else => return valueProblem(args, err),
     };
     return null;
 }
@@ -73,9 +80,24 @@ fn webProblem(arena: Allocator, args: []const []const u8) ?[]const u8 {
     var unknown: []const u8 = "";
     _ = web.parseArgs(arena, args, &unknown) catch |err| switch (err) {
         error.UnknownFlag => return unknown,
-        else => return null,
+        else => return valueProblem(args, err),
     };
     return null;
+}
+
+fn docsProblem(arena: Allocator, args: []const []const u8) ?[]const u8 {
+    var unknown: []const u8 = "";
+    _ = web.parseDocsArgs(arena, args, &unknown) catch |err| switch (err) {
+        error.UnknownFlag => return unknown,
+        else => return valueProblem(args, err),
+    };
+    return null;
+}
+
+fn authProblem(args: []const []const u8) ?[]const u8 {
+    if (args.len == 0) return null;
+    if (!std.mem.startsWith(u8, args[0], "login") and !std.mem.startsWith(u8, args[0], "logout")) return args[0];
+    return if (args.len > 2) args[2] else null;
 }
 
 fn sessionProblem(arena: Allocator, args: []const []const u8) !?[]const u8 {
@@ -130,6 +152,12 @@ test "a documented command with an unknown option or subcommand is reported" {
         .{ "jig session send \"$id\" --interupt", "--interupt" },
         .{ "jig session send \"$id\" \"hi\" --wait --timeout 5", null },
         .{ "jig web -- --model fake", null },
+        .{ "jig --thinking nope", "UnknownLevel" },
+        .{ "jig --thinking <level>", null },
+        .{ "jig docs --nope", "--nope" },
+        .{ "jig auth dance openai", "dance" },
+        .{ "jig auth login openai extra", "extra" },
+        .{ "jig auth login", null },
     };
     for (cases) |case| {
         const command, const expected = case;
@@ -137,7 +165,7 @@ test "a documented command with an unknown option or subcommand is reported" {
     }
 }
 
-test "docs/web.md lists every endpoint of the web server" {
+test "docs/web.md lists the endpoints of the web server" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -146,6 +174,17 @@ test "docs/web.md lists every endpoint of the web server" {
         const row = try arena.print("| `{t} {s}` |", .{ route.method, route.path });
         errdefer std.debug.print("docs/web.md does not list {t} {s}\n", .{ route.method, route.path });
         try testing.expect(std.mem.find(u8, page, row) != null);
+    }
+    var lines = std.mem.splitScalar(u8, page, '\n');
+    while (lines.next()) |line| {
+        const row = std.mem.cutPrefix(u8, line, "| `") orelse continue;
+        const endpoint, _ = std.mem.cutScalar(u8, row, '`') orelse continue;
+        const method, const path = std.mem.cutScalar(u8, endpoint, ' ') orelse continue;
+        if (std.meta.stringToEnum(std.http.Method, method) == null or std.mem.eql(u8, path, "/doc/PATH")) continue;
+        errdefer std.debug.print("the web server has no endpoint {s}\n", .{endpoint});
+        for (web.routes) |route| {
+            if (std.mem.eql(u8, @tagName(route.method), method) and std.mem.eql(u8, route.path, path)) break;
+        } else return error.TestUnexpectedResult;
     }
 }
 
@@ -157,7 +196,7 @@ test "jig accepts the commands and options in the documentation" {
 
     var wrong: std.ArrayList(u8) = .empty;
     var count: usize = 0;
-    for ([_][]const u8{ "README.md", "examples/web/README.md" }) |path| {
+    for ([_][]const u8{ "README.md", "examples/README.md", "examples/web/README.md" }) |path| {
         try checkFile(arena, io, Io.Dir.cwd(), path, &count, &wrong);
     }
     for ([_][]const u8{ "docs", "site/content" }) |root| {

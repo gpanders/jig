@@ -12,13 +12,14 @@ const script_only = "jig.async";
 /// Fails and lists each difference between `declared` and the `jig` table.
 const compare =
     \\local wrong, seen = {}, {}
+    \\local containers = { ["function"] = "function", table = "table" }
     \\for name, kind in pairs(declared) do
     \\  local value = _G
     \\  for part in name:gmatch("[^.]+") do value = value ~= nil and value[part] or nil end
     \\  if value == nil and kind ~= "nil" then
     \\    wrong[#wrong + 1] = name .. " is declared but does not exist"
-    \\  elseif kind == "function" and type(value) ~= "function" then
-    \\    wrong[#wrong + 1] = name .. " is declared as a function but is a " .. type(value)
+    \\  elseif kind ~= "nil" and kind ~= (containers[type(value)] or "value") then
+    \\    wrong[#wrong + 1] = name .. " is declared as a " .. kind .. " but is a " .. type(value)
     \\  end
     \\end
     \\local function walk(table, prefix)
@@ -60,7 +61,7 @@ test "jig.lua declares every function and table of the runtime API" {
         } else if (std.mem.startsWith(u8, line, "jig.")) {
             const name, const value = std.mem.cut(u8, line, " = ") orelse return error.TestUnexpectedResult;
             if (std.mem.eql(u8, name, script_only)) continue;
-            const kind = if (std.mem.eql(u8, value, "nil")) "nil" else "value";
+            const kind = if (std.mem.eql(u8, value, "nil")) "nil" else if (value[0] == '{') "table" else "value";
             try out.print("[\"{s}\"] = \"{s}\",\n", .{ name, kind });
         }
     }
