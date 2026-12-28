@@ -11,7 +11,7 @@ jig.tool {
   prompt = bash.prompt,
   parameters = parameters,
 
-  step = function(ctx, args)
+  advance = function(ctx, args)
     args.description = nil
     return ctx.tools.bash.execute(args)
   end,

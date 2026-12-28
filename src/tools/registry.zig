@@ -529,7 +529,7 @@ pub const Registry = struct {
         if (mode == .step) return tool.evaluate(ctx, arena, run_args, mode.step);
         if (mode == .nested) return tool.run(ctx, arena, run_args);
         if (split.background) return launch(ctx, arena, tool, run_args, null);
-        const automatic = !split.chosen and tool.background and tool.hasSteps();
+        const automatic = !split.chosen and tool.background and tool.hasAdvance();
         const result = run: {
             const can_detach = ctx.turn != null and ctx.turn.?.detach != null;
             if (can_detach and tool.background) {
@@ -1769,7 +1769,7 @@ test "launch preserves each initial value after a state-only step" {
         .description = "Launch",
         .parameters_json = "{\"type\":\"object\"}",
         .background = true,
-        .step = Fixture.step,
+        .advance = Fixture.step,
     });
     const registry = builder.registry();
     var jobs: tools.Jobs = .init(testing.allocator, testing.io);

@@ -157,7 +157,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "local result, err = jig.tools.<name>(args, callback?). " ++
             "callback(value) receives text or events until it returns non-nil. " ++
             "background = true returns {{job=id}}. background = false waits. " ++
-            "Omit the flag for {{job=id,result=initial}} when a step returns a result and state. " ++
+            "Omit the flag for {{job=id,result=initial}} when a stage returns a result and state. " ++
             "Jobs outlive scripts. `jig.async` cancels tasks on exit (16 concurrent tools, sleeps or model calls). " ++
             "`jig.post` defaults to self without interrupting; `/N` is shorthand for " ++
             "`<session>/N` (`/0` for root).\n" ++

@@ -2,7 +2,7 @@ jig.tool {
   name = "question",
   description = "Ask the user for a color.",
   background = false,
-  step = function(ctx)
+  advance = function(ctx)
     local answers = jig.ui.dialog({
       items = {
         {

@@ -12250,7 +12250,7 @@ test "a restart resumes a job with its id and original arguments once its tool i
                 .name = "waiter",
                 .description = "Waits in a continue step",
                 .parameters_json = "{}",
-                .step = step,
+                .advance = step,
                 .ctx = self,
             };
         }
@@ -12498,7 +12498,7 @@ test "forced restart stops a continuing job and records no continuing jobs in th
                 .name = "waiter",
                 .description = "Waits in a continue step",
                 .parameters_json = "{}",
-                .step = step,
+                .advance = step,
                 .ctx = self,
             };
         }
@@ -12609,7 +12609,7 @@ test "restart preserves idle child's resuming continuing job before parent agent
                 .name = "waiter",
                 .description = "Waits in a continue step",
                 .parameters_json = "{}",
-                .step = step,
+                .advance = step,
                 .ctx = self,
             };
         }
@@ -13498,7 +13498,7 @@ test "in-place reload waits to reclaim retired generations while a continuing jo
                 .name = "waiter",
                 .description = "Waits in a continue step",
                 .parameters_json = "{}",
-                .step = step,
+                .advance = step,
                 .ctx = self,
             };
         }
@@ -22094,7 +22094,7 @@ test "a restart waits for an ephemeral agent's job to finish or fail instead of 
                 .description = "Waits for an event.",
                 .parameters_json = "{}",
                 .ctx = &waiter,
-                .step = Waiter.step,
+                .advance = Waiter.step,
             });
             const registry = builder.registry();
             var exec: std.Io.Event = .unset;
@@ -34522,7 +34522,7 @@ test "restart prepares a script job before replacement and keeps the loop respon
                 .description = "Waits for restart.",
                 .parameters_json = "{}",
                 .ctx = &probe,
-                .step = Probe.step,
+                .advance = Probe.step,
             });
             const registry = builder.registry();
             var release: std.Io.Event = .unset;

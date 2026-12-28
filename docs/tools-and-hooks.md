@@ -8,7 +8,7 @@ Register tools and hooks in `init.lua` or in modules it loads. `jig.tool` and `j
 jig.tool {
   name = "now",
   description = "Return the local date and time.",
-  step = function()
+  advance = function()
     return os.date("%Y-%m-%dT%H:%M:%S")
   end,
 }
@@ -24,10 +24,10 @@ jig.tool {
 | `icon` | No | Opaque UI icon name for calls of this tool (for example `"terminal"` or `"cloud"`). Pass `false` to clear an inherited icon. |
 | `prompt` | No | List of Markdown lines added as bullets to the system prompt whenever the request offers the tool, or `function(ctx)` returning that list (or `nil`). `ctx.tools` maps each offered tool name on that step to `{ description, visibility, background }`. |
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. A property can set `visibility`. See [Background calls](#background-calls). |
-| `result` | No | JSON Schema for `step`'s result, emitted in the tool's Lua stubs. |
+| `result` | No | JSON Schema for `advance`'s result, emitted in the tool's Lua stubs. |
 | `visibility` | No | Where the tool is offered: `"both"` (default), `"direct"` (model only, unavailable in `lua`), `"lua"` (`lua` only), or `"deferred"` (hidden until discovered). |
 | `background` | No | Whether calls can run as background jobs. `true` (default) adds a `background` boolean parameter. `false` runs every call in the foreground and adds no parameter. See [Background calls](#background-calls). |
-| `step` | Yes (unless `extends` is set) | Function `step(ctx, args, state)`. See [Continue a call in steps](#continue-a-call-in-steps). |
+| `advance` | Yes (unless `extends` is set) | Function `advance(ctx, args, state)`. See [Continue a call in stages](#continue-a-call-in-stages). |
 | `rendercall` | No | Function `rendercall(ctx, args)` that formats the call in the UI. |
 | `renderresult` | No | Function `renderresult(ctx, result)` that formats the result in the UI. |
 
@@ -38,7 +38,7 @@ Use `namespace.name` to register a tool in a namespace. Set shared defaults in `
 ```lua
 jig.tool {
   name = "documents.guide",
-  step = function(ctx)
+  advance = function(ctx)
     return ctx.tools.read.execute { path = "README.md" }
   end,
 }
@@ -51,7 +51,7 @@ jig.tool.namespaces.documents = {
 
 jig.tool {
   name = "documents.changes",
-  step = function(ctx)
+  advance = function(ctx)
     return ctx.tools.read.execute { path = "CHANGELOG.md" }
   end,
 }
@@ -69,7 +69,7 @@ By default, the `lua` tool lists signatures for all tools callable from scripts.
 
 ## Arguments, failures, and results
 
-`parameters` defines a JSON Schema object. Because Lua tables have no key order, jig serializes each object schema's `properties` keys in `required` order first, then remaining keys in alphabetical order. `step` receives `ctx` and the decoded `args` table:
+`parameters` defines a JSON Schema object. Because Lua tables have no key order, jig serializes each object schema's `properties` keys in `required` order first, then remaining keys in alphabetical order. `advance` receives `ctx` and the decoded `args` table:
 
 ```lua
 jig.tool {
@@ -81,7 +81,7 @@ jig.tool {
     required = { "name" },
   },
   prompt = { "Use `greet` only when the user asks for a greeting." },
-  step = function(_, args)
+  advance = function(_, args)
     return "hello, " .. args.name
   end,
 }
@@ -90,7 +90,7 @@ jig.tool {
 A tool call has one output, which the model reads, and a result, which Lua code reads.
 
 - `ctx.output(value)` adds `value` to the output while the call runs. UIs and the `job__*` tools show the output as it arrives. A string is added unchanged, without a newline. Any other value that `jig.json.encode` accepts is added as JSON. When a caller passes a callback to watch the call, `ctx.output` yields to invoke the callback and cannot be called inside a Lua coroutine.
-- The final `step` returns `result, err`. `result` is a string or any value that `jig.json.encode` accepts. Lua callers and `renderresult` receive it.
+- The final `advance` returns `result, err`. `result` is a string or any value that `jig.json.encode` accepts. Lua callers and `renderresult` receive it.
 - If the call writes no output, `result` becomes the output: a string unchanged, other values encoded as JSON.
 - Any non-nil `err` marks the call as failed. Its message is added after the output.
 - Uncaught Lua errors also produce a failed result with a traceback and skip `renderresult`.
@@ -98,7 +98,7 @@ A tool call has one output, which the model reads, and a result, which Lua code 
 Escape codes are removed from the output. When output exceeds inline limits, the model receives the tail and a note with the spill file's path.
 
 ```lua
-step = function(ctx, args)
+advance = function(ctx, args)
   local rows, err = query(args.sql)
   if not rows then return nil, err end
   ctx.output(format(rows))
@@ -110,12 +110,12 @@ renderresult = function(_, result)
 end,
 ```
 
-Because a Lua `renderresult` also runs when `step` returns `nil, err`, check the type of `result.result` before indexing it.
+Because a Lua `renderresult` also runs when `advance` returns `nil, err`, check the type of `result.result` before indexing it.
 
 Pass `ctx.output` to `ctx.exec` to add a command's output as it arrives:
 
 ```lua
-step = function(ctx, args)
+advance = function(ctx, args)
   local res, err = ctx.exec({ "make", args.target }, { stdout = ctx.output, stderr = ctx.output })
   if not res then return nil, err end
   return { code = res.code }
@@ -126,9 +126,9 @@ end,
 
 Eligible tools accept an optional boolean `background` argument. It controls calls from the model and from Lua scripts.
 
-- Pass `true` to start a job before the first step. The call returns `{ job = id }`. End the turn to wait for `job_end`, or call `jig.tools.job.wait` from Lua.
+- Pass `true` to start a job before the first stage. The call returns `{ job = id }`. End the turn to wait for `job_end`, or call `jig.tools.job.wait` from Lua.
 - Pass `false` to wait for the final result.
-- Omit the argument to run inline until a step returns both a result and the next state. The call then returns `{ job = id, result = initial }`. One job runs all remaining steps. A step with only state continues inline.
+- Omit the argument to run inline until a stage returns both a result and the next state. The call then returns `{ job = id, result = initial }`. One job runs all remaining stages. A stage with only state continues inline.
 
 Without a job, the call returns the final result directly. A launch failure ends the call without retrying the tool. A schema default does not schedule a job. Nested calls through `ctx.tools.<name>.execute` wait for completion. Calls with an output callback run in the foreground.
 
@@ -147,9 +147,9 @@ A parameter can set `visibility`:
 
 An MCP tool whose schema declares its own `background` parameter keeps it unchanged. Its calls run in the foreground.
 
-## Continue a call in steps
+## Continue a call in stages
 
-Jig calls `step(ctx, args, state)` with fresh copies of the original arguments. The first step receives `nil` for state. Check `state == nil` because `false` is a valid state.
+Jig calls `advance(ctx, args, state)` with fresh copies of the original arguments. The first stage receives `nil` for state. Check `state == nil` because `false` is a valid state.
 
 | Return values | Behavior |
 |---|---|
@@ -161,12 +161,12 @@ Jig calls `step(ctx, args, state)` with fresh copies of the original arguments. 
 
 A step can return at most three values. An error cannot accompany a result or state. Use JSON values for results and state. Use `jig.json.null` for explicit null. State can occupy up to 256 KiB, excluding output.
 
-Only the outer call saves state. A coordinated restart can repeat the saved step. Make each step after the first safe to repeat. The restart record holds the public tool name, original arguments (up to 1 MiB without Jig's scheduling flag) and next state. Jig preserves a tool's own `background` parameter when declared outside Jig's job flag. If a saved restart record has missing or invalid arguments, Jig skips that job and emits a notice.
+Only the outer call saves state. A coordinated restart can repeat the saved stage. Make each stage after the first safe to repeat. The restart record holds the public tool name, original arguments (up to 1 MiB without Jig's scheduling flag) and next state. Jig preserves a tool's own `background` parameter when declared outside Jig's job flag. If a saved restart record has missing or invalid arguments, Jig skips that job and emits a notice.
 
 ```lua
 jig.tool {
   name = "deploy",
-  step = function(ctx, args, state)
+  advance = function(ctx, args, state)
     if state == nil then
       local id = start_deploy(args)
       return { id = id }, nil, { deploy = id }
@@ -176,14 +176,14 @@ jig.tool {
 }
 ```
 
-To forward each step, return all three values from the original tool.
+To forward each stage, return all three values from the original tool.
 
 ```lua
 jig.tool {
   extends = "deploy",
-  step = function(ctx, args, state)
+  advance = function(ctx, args, state)
     args.region = "us-east-1"
-    return ctx.tools.deploy.step(args, state)
+    return ctx.tools.deploy.advance(args, state)
   end,
 }
 ```
@@ -221,10 +221,10 @@ Most callbacks belong to an agent: agent lifecycle and tool hooks, tool calls, a
 | `ctx.vars` | Callbacks with an agent | The agent's variables, with the same functions as `jig.vars`. `ctx.vars.set(name, value, options?)` sets a JSON-encodable value, or removes it when `value` is `nil`. Pass `{ persist = true }` to save the value in the agent's journal and restore it when the session is resumed. `ctx.vars.get(name)` returns the agent's value or `nil`, even if the session has a variable with that name. `ctx.vars.list()` returns all of the agent's variables by name. An agent keeps its variables between runs and when the configuration is reloaded. UIs show an agent's value in place of the session's value with the same name. `nil` in callbacks without an agent. |
 | `ctx.after(seconds, fn)` | Callbacks with `ctx.agent` | Schedules `fn(ctx)` once after `seconds` (a finite number >= 0) with a context for the same agent. Returns a `jig.Timer` handle with `cancel()`. Absent (`nil`) when `ctx.agent` is `nil`. |
 | `ctx.async` | All callbacks | Runs functions concurrently (`all`, `race`, `timeout`), starts tasks that continue after the callback returns (`start`), and waits for them (`waitany`). See [Structured concurrency](library.md#structured-concurrency). |
-| `ctx.tools` | Tool `step`, `rendercall`, `renderresult`, `renderprogress` | Table of tools callable in the current scope. |
-| `ctx.background` | Tool `step` | `true` when this tool call is running as a background job, `false` in the foreground. |
-| `ctx.progress(text?)` | Tool `step` | Reports live one-line progress for this running call (foreground or background). Passing `nil` or `""` clears it. Raises an error if called after the step returns. |
-| `ctx.output(value)` | Tool `step` | Adds `value` to the call's output. See [Arguments, failures, and results](#arguments-failures-and-results). Raises an error if called after the step returns. |
+| `ctx.tools` | Tool `advance`, `rendercall`, `renderresult`, `renderprogress` | Table of tools callable in the current scope. |
+| `ctx.background` | Tool `advance` | `true` when this tool call is running as a background job, `false` in the foreground. |
+| `ctx.progress(text?)` | Tool `advance` | Reports live one-line progress for this running call (foreground or background). Passing `nil` or `""` clears it. Raises an error if called after the stage returns. |
+| `ctx.output(value)` | Tool `advance` | Adds `value` to the call's output. See [Arguments, failures, and results](#arguments-failures-and-results). Raises an error if called after the stage returns. |
 
 ## Render calls, progress, and results
 
@@ -311,8 +311,8 @@ The [changed-files example](../examples/hooks/changed-files.lua) adds a note for
 
 `ctx.tools` maps tool names to `{ step, execute, rendercall, renderresult, renderprogress }`. Tools excluded from the current scope (for example, in a restricted child agent) are `nil`.
 
-- `ctx.tools[name].step(args?, state?)` evaluates one step and returns `result, err, next_state`. It never starts a job or saves a checkpoint, and does not accept a callback. Calling a replaced tool runs it directly without hooks. Calling another tool runs `tool_call` hooks (not `tool_result`). Calling `step` from a render function or after the tool call ends raises an error.
-- `ctx.tools[name].execute(args?)` consumes every step inline. If the enclosing step repeats after restart, the entire nested call can repeat. It returns `result, err` without raising. `result` holds the fields listed in the table above, or the tool's text when it has none. Only the outer tool can save job state. The call's output is dropped. Wrap it in `assert(...)` if you want failures to raise. `tool_call` hooks run for the call, but `tool_result` hooks do not. The call is hidden in the UI. Maximum nesting depth is 16. Calling `execute` from a render function or after the tool call ends raises an error.
+- `ctx.tools[name].advance(args?, state?)` evaluates one stage and returns `result, err, next_state`. It never starts a job or saves a checkpoint, and does not accept a callback. Calling a replaced tool runs it directly without hooks. Calling another tool runs `tool_call` hooks (not `tool_result`). Calling `advance` from a render function or after the tool call ends raises an error.
+- `ctx.tools[name].execute(args?)` consumes every stage inline. If the enclosing stage repeats after restart, the entire nested call can repeat. It returns `result, err` without raising. `result` holds the fields listed in the table above, or the tool's text when it has none. Only the outer tool can save job state. The call's output is dropped. Wrap it in `assert(...)` if you want failures to raise. `tool_call` hooks run for the call, but `tool_result` hooks do not. The call is hidden in the UI. Maximum nesting depth is 16. Calling `execute` from a render function or after the tool call ends raises an error.
 - `ctx.tools[name].execute(args, callback)` calls the function `callback` for each value that the tool outputs while it runs, until the function returns a value other than `nil`. That value ends the call and becomes its result. Pass `ctx.output` to forward the nested call's output to the calling tool's output. For a tool that writes no output, the function receives the text made from its result. It does not receive `err`. A tool for [MCP events](configuration.md#events) passes each event. The function can wait and call other tools. An error in it ends the call and is raised.
 - If a tool returns the unmodified result of its last `ctx.tools` call (such as `return ctx.tools.read.execute(args)`), any images from that result are forwarded.
 - `ctx.tools[name].rendercall(args?)` and `ctx.tools[name].renderresult({ result = result, output = output })` return the tool's formatted call or result (a span list for `summary` and a MIME-bundled part list for `body` on built-in tools, or the underlying function's return values for Lua tools).
@@ -335,7 +335,7 @@ jig.tool {
   extends = "bash",
   prompt = bash.prompt,
   parameters = parameters,
-  step = function(ctx, args)
+  advance = function(ctx, args)
     args.reason = nil
     return ctx.tools.bash.execute(args)
   end,

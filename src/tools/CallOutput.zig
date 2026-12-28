@@ -11,7 +11,7 @@ const tools = @import("tools.zig");
 const CallOutput = @This();
 
 const max_kept = 2 * tools.max_output_bytes;
-/// Maximum serialized byte length for saved step output.
+/// Maximum serialized byte length for saved stage output.
 pub const max_saved_bytes = 6 * tools.max_output_bytes + 1024;
 
 pub const Spilled = OutputFile.Spilled;
@@ -29,7 +29,7 @@ file: ?OutputFile = null,
 /// override message is supplied. Not written to the spill file.
 note: std.ArrayList(u8) = .empty,
 
-/// Serialized output state carried alongside a continue step's state JSON.
+/// Serialized output state carried alongside a continue stage's state JSON.
 const Saved = struct {
     text: []const u8,
     total: u64,
@@ -252,7 +252,7 @@ pub fn unshownWithNotes(self: *const CallOutput, arena: Allocator, notes: []cons
     return std.mem.concat(arena, u8, &.{ partial, gap, notes });
 }
 
-/// Serializes output accumulated so far for the next continue step, or returns
+/// Serializes output accumulated so far for the next continue stage, or returns
 /// null when no output has been written.
 pub fn save(self: *CallOutput, arena: Allocator) Allocator.Error!?[]const u8 {
     if (self.isEmpty()) return null;
@@ -486,7 +486,7 @@ pub fn writeOmitted(
 
 const testing = std.testing;
 
-test "output saved with a continue state is restored in the next step" {
+test "output saved with a continue state is restored in the next stage" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -527,7 +527,7 @@ test "output saved with a continue state is restored in the next step" {
     try testing.expectStringEndsWith(file, long ++ "last\n");
 }
 
-test "CallOutput save aligns multibyte UTF-8 and sanitizes invalid bytes across continue steps" {
+test "CallOutput save aligns multibyte UTF-8 and sanitizes invalid bytes across continue stages" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

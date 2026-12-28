@@ -3338,7 +3338,7 @@ test "loadSettings skips MCP namespaces that conflict with registered tools" {
         \\jig.mcp.good = server
         \\jig.mcp["bad__name"] = server
         \\jig.mcp["good_"] = server
-        \\jig.tool { name = "local_docs", step = function() end }
+        \\jig.tool { name = "local_docs", advance = function() end }
     );
     var env: std.process.Environ.Map = .init(arena);
     try env.put("XDG_CONFIG_HOME", try std.Io.Dir.path.join(arena, &.{ temp.root, "cfg" }));
@@ -3595,14 +3595,14 @@ test "a wrapped MCP event remains in the outer job across coordinated restart" {
         });
         try host.loadClean(
             \\local starts, finishes = 0, 0
-            \\jig.tool { name = "totals", step = function() return starts .. "/" .. finishes end }
-            \\jig.tool { name = "wrapped", step = function(ctx, args, state)
+            \\jig.tool { name = "totals", advance = function() return starts .. "/" .. finishes end }
+            \\jig.tool { name = "wrapped", advance = function(ctx, args, state)
             \\  assert(args.q == "cats")
             \\  if state == nil then
             \\    starts = starts + 1
             \\    return {id = 17}, nil, {phase = "waiting"}
             \\  end
-            \\  local r, e, next = ctx.tools.watch.step({q = args.q}, state.inner)
+            \\  local r, e, next = ctx.tools.watch.advance({q = args.q}, state.inner)
             \\  if e then return nil, e end
             \\  if next then
             \\    if next.result then ctx.tools.barrier.execute({}) end

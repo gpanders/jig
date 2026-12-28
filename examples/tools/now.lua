@@ -3,7 +3,7 @@
 jig.tool {
   name = "now",
   description = "The local date and time, in ISO 8601.",
-  step = function()
+  advance = function()
     return os.date("%Y-%m-%dT%H:%M:%S")
   end,
 }

@@ -2355,7 +2355,7 @@ const Connection = struct {
             .collapse = self.collapse,
             .icon = self.icon,
             .callback = true,
-            .step = EventWait.step,
+            .advance = EventWait.step,
         };
     }
 

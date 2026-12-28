@@ -259,7 +259,7 @@ before(async () => {
       '  name = "question",',
       '  description = "Ask a test question",',
       '  parameters = { type = "object", properties = {} },',
-      "  step = function()",
+      "  advance = function()",
       '    if jig.store.get("input_render_result") then return "ok" end',
       "    local answer = jig.ui.dialog({ items = { {",
       '      header = "Choice",',

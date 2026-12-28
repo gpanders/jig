@@ -50,7 +50,7 @@ jig.tool {
   },
 
   -- The model reads the output. Lua callers and renderresult get the result.
-  step = function(ctx, args)
+  advance = function(ctx, args)
     local text, err = run(args)
     if err then return nil, err end
     ctx.output(text)

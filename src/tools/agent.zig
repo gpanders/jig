@@ -65,7 +65,7 @@ pub const Agents = struct {
 
 const lua_background = "{\"type\":\"boolean\",\"visibility\":\"lua\",\"description\":" ++
     "\"Pass true to start a job before execution, false to wait for the final result, " ++
-    "or omit to run the first step inline and wait in a job when needed.\"}";
+    "or omit to run the first stage inline and wait in a job when needed.\"}";
 
 /// The `agent__spawn` tool, which starts child agents through `ctx.runtime`.
 pub const spawn_tool: tools.Tool = .{
@@ -78,7 +78,7 @@ pub const spawn_tool: tools.Tool = .{
     .prompt = guidelines,
     .prompt_for = promptFor,
     .background = true,
-    .step = spawnStep,
+    .advance = spawnAdvance,
     .render_call = render,
 };
 
@@ -91,7 +91,7 @@ pub const message_tool: tools.Tool = .{
     .parameters_json = schema.withPropertyJson(schema.schemaJson(MessageSchema), "background", lua_background),
     .result_json = schema.schemaJson(MessageResult),
     .background = true,
-    .step = messageStep,
+    .advance = messageAdvance,
     .render_call = renderMessage,
 };
 
@@ -124,14 +124,14 @@ pub const MessageResult = struct {
     recipients: []const RecipientResult,
 };
 
-/// The state of the continue step of `agent__spawn` and `agent__message`.
+/// The state of the continue stage of `agent__spawn` and `agent__message`.
 const WaitState = struct {
     agents: []const []const u8,
     spawn: ?SpawnResult = null,
     recipients: ?[]RecipientResult = null,
 };
 
-/// `result` with a continue step that waits for `agents`. Without agents,
+/// `result` with a continue stage that waits for `agents`. Without agents,
 /// the result is final.
 pub fn waitFor(arena: Allocator, result: tools.Result, agents_list: []const []const u8) tools.Result {
     if (result.is_error or agents_list.len == 0) return result;
@@ -153,7 +153,7 @@ pub fn waitFor(arena: Allocator, result: tools.Result, agents_list: []const []co
     return waiting;
 }
 
-/// The agents that a continue step of the tool `name` waits for, from its
+/// The agents that a continue stage of the tool `name` waits for, from its
 /// state. Empty for other tools.
 pub fn waitingFor(arena: Allocator, name: []const u8, state_json: []const u8) []const []const u8 {
     if (!std.mem.eql(u8, name, tool_name) and !std.mem.eql(u8, name, message_tool_name)) return &.{};
@@ -335,7 +335,7 @@ fn recipients(arena: Allocator, to: std.json.Value) Allocator.Error!?[]const []c
     }
 }
 
-fn messageStep(
+fn messageAdvance(
     tool: *const tools.Tool,
     ctx: tools.Context,
     arena: Allocator,
@@ -414,7 +414,7 @@ pub const Args = struct {
     }) = null,
 };
 
-fn spawnStep(
+fn spawnAdvance(
     tool: *const tools.Tool,
     ctx: tools.Context,
     arena: Allocator,
@@ -704,7 +704,7 @@ test "agent__spawn and agent__message declare structured result schemas" {
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"required\":[\"agent\",\"sent\"]") != null);
 }
 
-/// The agents that the last continue step waited for.
+/// The agents that the last continue stage waited for.
 const Waited = struct {
     ids: [4][]const u8 = undefined,
     count: usize = 0,
@@ -718,7 +718,7 @@ const Waited = struct {
     }
 };
 
-test "the continue step of the agent tools waits for each agent in its state" {
+test "the continue stage of the agent tools waits for each agent in its state" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

@@ -58,7 +58,7 @@ jig.tool {
     required = { "questions" },
   },
 
-  step = function(ctx, args)
+  advance = function(ctx, args)
     local answers = ask(args.questions)
     if not answers then return nil, "The user did not answer." end
 

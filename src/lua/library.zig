@@ -3254,7 +3254,7 @@ test "exec waits without holding up other Lua code" {
     try gate.init(&t);
     defer gate.deinit();
     try t.loadClean(
-        \\jig.tool { name = "wait", step = function()
+        \\jig.tool { name = "wait", advance = function()
         \\  return "code " .. jig.exec(gate).code
         \\end }
     );
@@ -3340,12 +3340,12 @@ test "time.sleep yields without blocking other Lua callbacks" {
         try t.loadClean(
             \\local started = false
             \\local flag = "waiting"
-            \\jig.tool { name = "nap", step = function()
+            \\jig.tool { name = "nap", advance = function()
             \\  started = true
             \\  assert(jig.time.sleep(0.06) == true)
             \\  return flag
             \\end }
-            \\jig.tool { name = "poke", step = function()
+            \\jig.tool { name = "poke", advance = function()
             \\  if not started then return "not_started" end
             \\  flag = "poked"
             \\  return "ok"

@@ -537,9 +537,9 @@ pub const Jobs = struct {
             return .{ .ctx = self.job, .register = Job.registerWait };
         }
 
-        /// Marks the call's continue steps as ended. Until the job ends, a
+        /// Marks the call's continue stages as ended. Until the job ends, a
         /// restart still resumes it from the state of its last step.
-        pub fn endSteps(self: Handle) void {
+        pub fn endStages(self: Handle) void {
             const jobs = self.job.jobs;
             const guard = jobs.mutex.lock(jobs.io);
             defer guard.unlock(jobs.io);
@@ -825,7 +825,7 @@ pub const Jobs = struct {
         });
     }
 
-    /// A running job in a continue step. A restart can resume it.
+    /// A running job in a continue stage. A restart can resume it.
     pub const Continuing = struct {
         id: u32,
         tool: []const u8,
@@ -834,12 +834,12 @@ pub const Jobs = struct {
         args_json: []const u8,
         state: []const u8,
         output: []const u8 = "",
-        /// Whether the last continue step has returned.
+        /// Whether the last continue stage has returned.
         steps_ended: bool = false,
     };
 
     /// Copies into `arena` the jobs of `agent_id` that are in a continue
-    /// step, or whose last continue step returned before their end reached
+    /// step, or whose last continue stage returned before their end reached
     /// the agent.
     pub fn continuing(self: *Jobs, arena: Allocator, agent_id: []const u8) Allocator.Error![]const Continuing {
         const guard = self.mutex.lock(self.io);
@@ -872,9 +872,9 @@ pub const Jobs = struct {
         self.next_id = @max(self.next_id, id +| 1);
     }
 
-    /// Starts a job with the id of `resumed` that runs the continue step of
+    /// Starts a job with the id of `resumed` that runs the continue stage of
     /// `tool` from its saved state. Without `tool`, or when the tool has no
-    /// continue step, the job fails.
+    /// continue stage, the job fails.
     pub fn resumeCall(self: *Jobs, ctx: tools.Context, tool: ?*const tools.Tool, resumed: Continuing) Error!u32 {
         if (resumed.id == 0 or resumed.id == std.math.maxInt(u32)) return error.InvalidId;
         try validateCheckpoint(self.gpa, resumed.args_json, resumed.state, resumed.output);
@@ -1714,7 +1714,7 @@ pub const Jobs = struct {
         if (listener.on_safe_wait) |cb| cb(listener.ctx);
     }
 
-    /// Running jobs that are neither in a continue step nor parked in a
+    /// Running jobs that are neither in a continue stage nor parked in a
     /// restart-safe wait primitive.
     pub fn runningNonYieldable(self: *Jobs) usize {
         const guard = self.mutex.lock(self.io);
@@ -2292,7 +2292,7 @@ const Job = struct {
     next_state: []const u8 = "",
     next_output: []const u8 = "",
     resumable: bool = false,
-    /// Set once the call's last continue step returns. `next_state` keeps the
+    /// Set once the call's last continue stage returns. `next_state` keeps the
     /// state of that step until the job ends.
     cooperating: bool = false,
     parked: bool = false,
@@ -2868,7 +2868,7 @@ test "job output compacts without losing readable bytes or changing the omitted 
     try testing.expectEqualStrings("\xe2", (try jobs.read(arena.allocator(), "", 1)).?.text);
 }
 
-test "only an explicit background flag launches a single-step call" {
+test "only an explicit background flag launches a single-stage call" {
     const testing = std.testing;
     const Registry = @import("registry.zig").Registry;
     const Stub = struct {
@@ -4284,9 +4284,9 @@ const Stepper = struct {
 
     const tool: tools.Tool = .{
         .name = "stepper",
-        .description = "Waits in a continue step.",
+        .description = "Waits in a continue stage.",
         .parameters_json = "{}",
-        .step = step,
+        .advance = step,
     };
 };
 
@@ -4341,7 +4341,7 @@ test "a tool receives its arguments at each accepted checkpoint and resumes with
         .name = "trace",
         .parameters_json = "{}",
         .description = "Waits at two checkpoints.",
-        .step = Trace.step,
+        .advance = Trace.step,
         .ctx = &trace,
     };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -4447,7 +4447,7 @@ test "preparation waits for the wrapper checkpoint before parking a cooperative 
             .name = "outer",
             .description = "Forwards a wait.",
             .parameters_json = "{}",
-            .step = Probe.step,
+            .advance = Probe.step,
             .ctx = &probe,
         };
         var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -4561,7 +4561,7 @@ test "a rejected checkpoint excludes the previous state while job delivery waits
             .name = "checkpoint",
             .parameters_json = "{}",
             .description = "Rejects the second checkpoint.",
-            .step = Probe.step,
+            .advance = Probe.step,
             .ctx = &probe,
         };
         defer jobs.prepare();
@@ -4580,7 +4580,7 @@ test "a rejected checkpoint excludes the previous state while job delivery waits
     }
 }
 
-test "a job in a continue step is listed for a restart and does not block it" {
+test "a job in a continue stage is listed for a restart and does not block it" {
     const testing = std.testing;
     const Registry = @import("registry.zig").Registry;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -4680,7 +4680,7 @@ test "a restored job owns the original arguments separately from the next state"
     try testing.expectEqualStrings("{\"phase\":\"wait\"}", records[0].state);
 }
 
-test "a resumed job keeps its id and runs its continue step from the saved state" {
+test "a resumed job keeps its id and runs its continue stage from the saved state" {
     const testing = std.testing;
     const Registry = @import("registry.zig").Registry;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -4788,7 +4788,7 @@ test "an automatic launch returns the initial result and continues in a job" {
         .description = "Continues later.",
         .parameters_json = "{\"type\":\"object\",\"properties\":" ++
             "{\"background\":{\"type\":\"boolean\"}}}",
-        .step = Later.step,
+        .advance = Later.step,
     });
     const reg = builder.registry();
 
@@ -4904,7 +4904,7 @@ test "a failed launch never retries an initial effect" {
         .parameters_json = "{\"type\":\"object\",\"properties\":" ++
             "{\"background\":{\"type\":\"boolean\"}}}",
         .ctx = &state,
-        .step = Flexible.step,
+        .advance = Flexible.step,
     });
     const reg = builder.registry();
 
@@ -4982,7 +4982,7 @@ test "an eager launch prepares its response before the first effect" {
         .description = "Gated step.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"fail\":{\"type\":\"boolean\"}}}",
         .ctx = &fixture,
-        .step = Fixture.step,
+        .advance = Fixture.step,
     });
     const registry = builder.registry();
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -5018,7 +5018,7 @@ test "an eager launch prepares its response before the first effect" {
     try testing.expectEqual(6, fixture.effects);
 }
 
-test "a detached multi-step call observes job stop during its continue step" {
+test "a detached multi-stage call observes job stop during its continue stage" {
     const testing = std.testing;
     const Registry = @import("registry.zig").Registry;
     const Fixture = struct {
@@ -5061,7 +5061,7 @@ test "a detached multi-step call observes job stop during its continue step" {
         .parameters_json = "{}",
         .background = true,
         .ctx = &fixture,
-        .step = Fixture.step,
+        .advance = Fixture.step,
     });
     const registry = builder.registry();
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -5096,7 +5096,7 @@ test "a detached multi-step call observes job stop during its continue step" {
     try testing.expect(fixture.saw_in_background);
 }
 
-test "a resumable multi-step job without registerCheckpointWait parks in setNext on prepare" {
+test "a resumable multi-stage job without registerCheckpointWait parks in setNext on prepare" {
     const testing = std.testing;
     const Registry = @import("registry.zig").Registry;
     const Fixture = struct {
@@ -5135,7 +5135,7 @@ test "a resumable multi-step job without registerCheckpointWait parks in setNext
         .parameters_json = "{}",
         .background = true,
         .ctx = &fixture,
-        .step = Fixture.step,
+        .advance = Fixture.step,
     });
     const registry = builder.registry();
     var jobs: Jobs = .init(testing.allocator, testing.io);

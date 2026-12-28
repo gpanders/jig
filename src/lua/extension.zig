@@ -3115,7 +3115,7 @@ fn encode(state: State, arena: Allocator, index: c_int, who: []const u8) []const
 const LuaTool = struct {
     host: *Host,
     base: ?*const tools.Tool,
-    step: ?c_int,
+    advance: ?c_int,
     prompt: ?c_int,
     render_call: ?c_int,
     render_result: ?c_int,
@@ -3340,7 +3340,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
     kept.* = .{
         .host = host,
         .base = base,
-        .step = functionField(state, 1, who, "step", base == null),
+        .advance = functionField(state, 1, who, "advance", base == null),
         .prompt = prompt_ref,
         .render_call = functionField(state, 1, who, "rendercall", false),
         .render_result = functionField(state, 1, who, "renderresult", false),
@@ -3365,7 +3365,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .collapse = if (inherited) |b| b.collapse else false,
         .icon = icon,
         .ctx = kept,
-        .step = runTool,
+        .advance = runTool,
         .render_call = showCall,
         .render_progress = if (render_progress != null or (base != null and base.?.render_progress != null))
             showProgress
@@ -3434,17 +3434,17 @@ const ToolRun = struct {
     fn finish(ctx: *anyopaque, state: State, results: c_int) void {
         const self: *ToolRun = @ptrCast(@alignCast(ctx));
         if (self.problem != null) return;
-        if (results > 3) lua.raise(state, "step: expected at most three return values", .{});
+        if (results > 3) lua.raise(state, "advance: expected at most three return values", .{});
         c.lua_settop(state, c.lua_gettop(state) - results + 3);
         const present = c.lua_type(state, -3) != c.LUA_TNIL;
         const advance = c.lua_type(state, -1) != c.LUA_TNIL;
         if (c.lua_type(state, -2) != c.LUA_TNIL and (present or advance)) {
-            lua.raise(state, "step: an error cannot accompany a result or state", .{});
+            lua.raise(state, "advance: an error cannot accompany a result or state", .{});
         }
         const next = if (advance) blk: {
-            const raw = encode(state, self.arena, -1, "step");
+            const raw = encode(state, self.arena, -1, "advance");
             if (raw.len > tools.max_continue_state_bytes) {
-                lua.raise(state, "step: state exceeds {d} bytes", .{tools.max_continue_state_bytes});
+                lua.raise(state, "advance: state exceeds {d} bytes", .{tools.max_continue_state_bytes});
             }
             break :blk raw;
         } else null;
@@ -3456,10 +3456,13 @@ const ToolRun = struct {
             self.result.saved_output = saved_output;
         }
         if (advance and (!present or !self.running.ctx.call.automatic)) {
-            self.result = .{ .text = "", .details_json = if (present) encode(state, self.arena, -2, "step") else "" };
+            self.result = .{
+                .text = "",
+                .details_json = if (present) encode(state, self.arena, -2, "advance") else "",
+            };
             return;
         }
-        const who = "step";
+        const who = "advance";
         const is_error = c.lua_type(state, -1) != c.LUA_TNIL;
         const kind = c.lua_type(state, -2);
         const wrote = !self.output().isEmpty();
@@ -3684,7 +3687,7 @@ const Renderer = union(enum) {
 };
 
 fn luaTool(of: *const tools.Tool) ?*const LuaTool {
-    return if (of.step == runTool) @ptrCast(@alignCast(of.ctx.?)) else null;
+    return if (of.advance == runTool) @ptrCast(@alignCast(of.ctx.?)) else null;
 }
 
 fn renderFailure(
@@ -3726,7 +3729,7 @@ fn dispatchStep(
 ) tools.Result {
     var target = self;
     while (luaTool(target)) |lt| {
-        if (lt.step) |function| return runStep(self, target, function, saved, ctx, arena, args, written);
+        if (lt.advance) |function| return runStep(self, target, function, saved, ctx, arena, args, written);
         target = lt.base orelse unreachable;
     }
     var result = target.evaluate(ctx, arena, args, saved);
@@ -4998,7 +5001,7 @@ fn findTool(state_or_null: ?State) callconv(.c) c_int {
     c.lua_createtable(state, 0, 5);
     inline for (.{
         .{ "execute", executeTool },
-        .{ "step", stepTool },
+        .{ "advance", advanceTool },
         .{ "rendercall", renderToolCall },
         .{ "renderresult", renderToolResult },
         .{ "renderprogress", renderToolProgress },
@@ -5020,7 +5023,7 @@ fn executeTool(state_or_null: ?State) callconv(.c) c_int {
     return invokeTool(state_or_null, false);
 }
 
-fn stepTool(state_or_null: ?State) callconv(.c) c_int {
+fn advanceTool(state_or_null: ?State) callconv(.c) c_int {
     return invokeTool(state_or_null, true);
 }
 
@@ -5031,8 +5034,8 @@ fn invokeTool(state_or_null: ?State, manual: bool) c_int {
     if (method != .execute) {
         lua.raise(
             state,
-            "ctx.tools.{s}.{s} works only in step, not in {s}",
-            .{ target.name, if (manual) "step" else "execute", method.name() },
+            "ctx.tools.{s}.{s} works only in advance, not in {s}",
+            .{ target.name, if (manual) "advance" else "execute", method.name() },
         );
     }
     const replaced = c.lua_toboolean(state, c.lua_upvalueindex(3)) != 0;
@@ -5067,7 +5070,7 @@ fn invokeTool(state_or_null: ?State, manual: bool) c_int {
     nested.* = .{
         .target = target,
         .manual = manual,
-        .saved = if (manual and c.lua_type(state, 2) > c.LUA_TNIL) encode(state, call_arena, 2, "step") else null,
+        .saved = if (manual and c.lua_type(state, 2) > c.LUA_TNIL) encode(state, call_arena, 2, "advance") else null,
         .replaced = route,
         .ctx = ctx,
         .running = running,
@@ -5304,7 +5307,7 @@ fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callco
     if (!nested.manual) return count;
     if (copy.next) |next| {
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, nested.arena, next, .{}) catch
-            lua.raise(state, "ctx.tools.{s}.step returned invalid state JSON", .{nested.target.name});
+            lua.raise(state, "ctx.tools.{s}.advance returned invalid state JSON", .{nested.target.name});
         lua.pushToolValue(state, parsed);
     } else c.lua_pushnil(state);
     return 3;
@@ -9690,12 +9693,12 @@ test "Lua tool exposes schema, receives table args and returns text" {
             \\  name = "greet",
             \\  description = "Greets.",
             \\  parameters = { type = "object", properties = { who = { type = "string" } }, required = { "who" } },
-            \\  step = function(ctx, args)
+            \\  advance = function(ctx, args)
             \\    assert(ctx.tools.greet == nil)
             \\    return "hello " .. args.who .. " " .. #args.list
             \\  end,
             \\}
-            \\jig.tool { name = "quiet", step = function() end }
+            \\jig.tool { name = "quiet", advance = function() end }
         );
         const made = t.builder.registry();
         const definitions = try made.definitions(t.dir.arena());
@@ -9738,8 +9741,8 @@ test "a step rejects a result with an error and forwards a nested failure" {
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.tool { name = "refuse", step = function() return { id = 9 }, "no todo 9" end }
-            \\jig.tool { name = "pass", step = function(ctx, args) return ctx.tools.read.execute({ path =
+            \\jig.tool { name = "refuse", advance = function() return { id = 9 }, "no todo 9" end }
+            \\jig.tool { name = "pass", advance = function(ctx, args) return ctx.tools.read.execute({ path =
             \\  "missing.txt"
             \\  }) end }
         );
@@ -9765,7 +9768,7 @@ test "execute error returns traceback and leaves VM usable" {
         defer t.deinit();
         try t.loadClean(
             \\local count = 0
-            \\jig.tool { name = "flaky", step = function(_, args)
+            \\jig.tool { name = "flaky", advance = function(_, args)
             \\  count = count + 1
             \\  if args.fail then error("it broke") end
             \\  return "call " .. count
@@ -9791,14 +9794,14 @@ test "init file error reports notice while keeping earlier registrations" {
         try t.init(io, .{});
         defer t.deinit();
         try t.load(
-            \\jig.tool { name = "first", step = function() return "one" end }
+            \\jig.tool { name = "first", advance = function() return "one" end }
             \\error("stop here")
-            \\jig.tool { name = "never", step = function() return "no" end }
+            \\jig.tool { name = "never", advance = function() return "no" end }
         );
         try testing.expectEqualStrings("init.lua:2: stop here", t.lastNotice());
-        try t.host.loadSource("jig.tool { name = 'second' step = }", "@other.lua");
+        try t.host.loadSource("jig.tool { name = 'second' advance = }", "@other.lua");
         try testing.expectStringStartsWith(t.lastNotice(), "other.lua:1:");
-        try t.host.loadSource("jig.tool { name = 'third', step = function() return 'three' end }", "@third.lua");
+        try t.host.loadSource("jig.tool { name = 'third', advance = function() return 'three' end }", "@third.lua");
 
         try testing.expectEqual(2, t.host.notices.items.len);
         try testing.expectEqualStrings("one", t.call("first", "{}").text);
@@ -9817,10 +9820,10 @@ test "a wrong argument to a jig function is an error that names the function and
         try t.init(io, .{});
         defer t.deinit();
         const cases = [_][2][]const u8{
-            .{ "jig.tool { step = function() end }", "init.lua:1: jig.tool: name must be a string" },
-            .{ "jig.tool { name = 'x' }", "init.lua:1: jig.tool: step must be a function" },
+            .{ "jig.tool { advance = function() end }", "init.lua:1: jig.tool: name must be a string" },
+            .{ "jig.tool { name = 'x' }", "init.lua:1: jig.tool: advance must be a function" },
             .{
-                "jig.tool { name = 'x', step = function() end, parameters = { f = print } }",
+                "jig.tool { name = 'x', advance = function() end, parameters = { f = print } }",
                 "init.lua:1: jig.tool: a function, a thread or a userdata has no JSON form",
             },
             .{ "jig.json.decode('{')", "init.lua:1: jig.json.decode: the text is not JSON" },
@@ -9844,7 +9847,7 @@ test "interrupted Lua tool stops promptly and leaves VM usable" {
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.tool { name = "spin", step = function(_, args)
+            \\jig.tool { name = "spin", advance = function(_, args)
             \\  while args.forever do end
             \\  return "done"
             \\end }
@@ -9878,7 +9881,7 @@ test "Lua tool exceeding memory limit fails cleanly and leaves VM usable" {
         try t.init(io, .{ .memory_limit = 512 * 1024 });
         defer t.deinit();
         try t.loadClean(
-            \\jig.tool { name = "hoard", step = function(_, args)
+            \\jig.tool { name = "hoard", advance = function(_, args)
             \\  local kept = {}
             \\  for i = 1, args.count do kept[i] = string.rep("x", 1000) .. i end
             \\  return "kept " .. #kept
@@ -9952,7 +9955,7 @@ test "the output of a tool that a Lua tool runs shows in the call of the Lua too
         defer t.deinit();
         try t.builder.register(.{ .name = "talk", .description = "", .parameters_json = "{}", .execute = talkTool });
         try t.loadClean(
-            \\jig.tool { name = "outer", step = function(ctx)
+            \\jig.tool { name = "outer", advance = function(ctx)
             \\  return ctx.tools.talk.execute({}, ctx.output)
             \\end }
         );
@@ -9979,11 +9982,11 @@ test "jig.tool extends inherits renderers and plain replacement does not" {
         defer t.deinit();
         const path = try t.dir.write("a.txt", "hello\n");
         try t.loadClean(
-            \\jig.tool { extends = "read", step = function(ctx, args)
+            \\jig.tool { extends = "read", advance = function(ctx, args)
             \\  return ctx.tools.read.execute(args, function(text) ctx.output(text:upper()) end)
             \\end }
-            \\jig.tool { name = "loud", step = function(ctx, args) return ctx.tools.read.execute(args) end }
-            \\jig.tool { name = "write", step = function(ctx, args) return ctx.tools.write.execute(args) end }
+            \\jig.tool { name = "loud", advance = function(ctx, args) return ctx.tools.read.execute(args) end }
+            \\jig.tool { name = "write", advance = function(ctx, args) return ctx.tools.write.execute(args) end }
             \\assert(jig.tools.read.renderresult == nil and jig.tools.read.rendercall == nil)
         );
         const arena = t.dir.arena();
@@ -10016,7 +10019,7 @@ test "a Lua tool that returns what ctx.tools gave passes on its images" {
         defer t.deinit();
         const image = try t.dir.write("a.png", "\x89PNG\r\n\x1a\n");
         try t.loadClean(
-            \\jig.tool { name = "look", step = function(ctx, args) return ctx.tools.read.execute(args) end }
+            \\jig.tool { name = "look", advance = function(ctx, args) return ctx.tools.read.execute(args) end }
         );
         const shot = t.call("look", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{image}));
         try testing.expectEqual(@as(usize, 1), shot.images.len);
@@ -10035,7 +10038,7 @@ test "ctx.tools exposes tool renderers as functions returning spans" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "look",
-            \\  step = function(ctx, args) return ctx.tools.read.execute(args) end,
+            \\  advance = function(ctx, args) return ctx.tools.read.execute(args) end,
             \\  rendercall = function(ctx, args)
             \\    local summary, expanded = ctx.tools.read.rendercall(args)
             \\    table.insert(summary, 1, "look ")
@@ -10080,7 +10083,7 @@ test "ctx.tools own name renders as replaced tool and defaults to raw without re
             \\  end
             \\  return spans
             \\end
-            \\jig.tool { name = "plain", step = function() return "text" end }
+            \\jig.tool { name = "plain", advance = function() return "text" end }
             \\jig.tool {
             \\  extends = "read",
             \\  rendercall = function(ctx, args)
@@ -10120,12 +10123,12 @@ test "ctx.tools in a render function blocks execute and filters to allowed tools
         try t.loadClean(
             \\jig.tool {
             \\  name = "masked",
-            \\  step = function() return "ok" end,
+            \\  advance = function() return "ok" end,
             \\  rendercall = function(ctx) return tostring(ctx.tools.read ~= nil and ctx.tools.edit == nil) end,
             \\}
-            \\jig.tool { name = "runs", step = function() return "ok" end, rendercall = function(ctx)
+            \\jig.tool { name = "runs", advance = function() return "ok" end, rendercall = function(ctx)
             \\  ctx.tools.read.execute({}) end }
-            \\jig.tool { name = "late", step = function() return "ok" end, renderresult = function(ctx)
+            \\jig.tool { name = "late", advance = function() return "ok" end, renderresult = function(ctx)
             \\  ctx.tools.read.execute({}) end }
         );
         const arena = t.dir.arena();
@@ -10141,12 +10144,12 @@ test "ctx.tools in a render function blocks execute and filters to allowed tools
         _ = try made.renderCall(arena, .{}, "runs", "{}");
         try testing.expectStringEndsWith(
             t.lastNotice(),
-            "ctx.tools.read.execute works only in step, not in rendercall",
+            "ctx.tools.read.execute works only in advance, not in rendercall",
         );
         _ = t.call("late", "{}");
         try testing.expectStringEndsWith(
             t.lastNotice(),
-            "ctx.tools.read.execute works only in step, not in renderresult",
+            "ctx.tools.read.execute works only in advance, not in renderresult",
         );
     }
 }
@@ -10163,12 +10166,12 @@ test "replacement Lua tool runs in place of read and calls original via ctx.tool
         try t.loadClean(
             \\reads = 0
             \\jig.on("tool_call", function(_, call) if call.name == "read" then reads = reads + 1 end end)
-            \\jig.tool { name = "read", description = "Reads, loudly.", step = function(ctx, args)
+            \\jig.tool { name = "read", description = "Reads, loudly.", advance = function(ctx, args)
             \\  local _, err = ctx.tools.read.execute(args, function(text) ctx.output(text:upper()) end)
             \\  if err then return "could not read: " .. err end
             \\end }
             \\-- A second replacement runs the first one.
-            \\jig.tool { name = "read", step = function(ctx, args)
+            \\jig.tool { name = "read", advance = function(ctx, args)
             \\  ctx.output("[")
             \\  ctx.tools.read.execute(args, ctx.output)
             \\  ctx.output("]")
@@ -10207,7 +10210,7 @@ test "replacement Lua tool for lua preserves nested call reporting and journal r
             \\  description = orig.description,
             \\  parameters = orig.parameters,
             \\  visibility = "direct",
-            \\  step = function(ctx, args)
+            \\  advance = function(ctx, args)
             \\    return ctx.tools.lua.execute(args)
             \\  end,
             \\}
@@ -10280,7 +10283,7 @@ test "repeated ctx.tools.lua calls emit distinct monotonic nested call ids" {
         const src = try arena.print(
             \\jig.tool {{
             \\  name = "looper",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local s = 'return jig.tools.read{{ path = "{s}" }}'
             \\    local a = ctx.tools.lua.execute({{ script = s }})
             \\    local b = ctx.tools.lua.execute({{ script = s }})
@@ -10347,7 +10350,7 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
         try t.builder.register(.{ .name = "seen", .description = "", .parameters_json = "{}", .execute = Native.seen });
         try t.loadClean(
             \\jig.on("tool_call", function(_, call) if call.name == "write" then return "no writing" end end)
-            \\jig.tool { name = "probe", step = function(ctx, args)
+            \\jig.tool { name = "probe", advance = function(ctx, args)
             \\  local text
             \\  local result, err = ctx.tools.read.execute({ path = args.path }, function(out) text = out end)
             \\  assert(text:find("hello") and err == nil and result.content:find("hello"), err)
@@ -10408,7 +10411,7 @@ test "ctx.set activity updates agent activity in tools and hooks and clears with
         try t.loadClean(
             \\jig.tool {
             \\  name = "busy",
-            \\  step = function(ctx, args)
+            \\  advance = function(ctx, args)
             \\    assert(ctx.activity == nil)
             \\    ctx.set("activity", args.text)
             \\    return "ok"
@@ -10461,12 +10464,12 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\assert(jig.tools.lua.visibility == "direct")
         \\assert(jig.tools.read.annotations ~= jig.tools.read.annotations)
         \\jig.tool { name = "lookup", visibility = "lua",
-        \\  step = function() return "ok" end }
+        \\  advance = function() return "ok" end }
         \\assert(jig.tools.lookup.read_only == nil and jig.tools.lookup.visibility == "lua")
-        \\jig.tool { name = "plain", step = function() return "ok" end }
+        \\jig.tool { name = "plain", advance = function() return "ok" end }
         \\assert(jig.tools.plain.read_only == nil and next(jig.tools.plain.annotations) == nil)
         \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters,
-        \\  step = function(ctx, args)
+        \\  advance = function(ctx, args)
         \\    args.reason = nil
         \\    return ctx.tools.bash.execute(args)
         \\  end }
@@ -10534,30 +10537,30 @@ test "nested Lua calls return two values and reject mixed errors" {
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.tool { name = "counted", step = function() return { count = 3 } end }
-            \\jig.tool { name = "said", step = function() return "done" end }
-            \\jig.tool { name = "both", step = function(ctx) ctx.output("one") return { n = 1 } end }
-            \\jig.tool { name = "broken", step = function() return nil, "failed" end }
-            \\jig.tool { name = "flag", step = function() return false end }
-            \\jig.tool { name = "num", step = function() return 42 end }
-            \\jig.tool { name = "str_both", step = function(ctx) ctx.output("model text") return "short" end }
-            \\jig.tool { name = "wrap_said", step = function(ctx) return ctx.tools.said.execute({}) end }
+            \\jig.tool { name = "counted", advance = function() return { count = 3 } end }
+            \\jig.tool { name = "said", advance = function() return "done" end }
+            \\jig.tool { name = "both", advance = function(ctx) ctx.output("one") return { n = 1 } end }
+            \\jig.tool { name = "broken", advance = function() return nil, "failed" end }
+            \\jig.tool { name = "flag", advance = function() return false end }
+            \\jig.tool { name = "num", advance = function() return 42 end }
+            \\jig.tool { name = "str_both", advance = function(ctx) ctx.output("model text") return "short" end }
+            \\jig.tool { name = "wrap_said", advance = function(ctx) return ctx.tools.said.execute({}) end }
             \\jig.tool {
             \\  name = "partial_err",
-            \\  step = function() return "partial", "failed" end,
+            \\  advance = function() return "partial", "failed" end,
             \\  renderresult = function(_, r) return r.result .. ":" .. r.output end,
             \\}
             \\jig.tool {
             \\  name = "obj_err",
-            \\  step = function() return { id = 9 }, "boom" end,
+            \\  advance = function() return { id = 9 }, "boom" end,
             \\  renderresult = function(_, r) return tostring(r.result.id) .. ":" .. r.output end,
             \\}
             \\jig.tool {
             \\  name = "nil_err",
-            \\  step = function() return nil, "oops" end,
+            \\  advance = function() return nil, "oops" end,
             \\  renderresult = function(_, r) return r.result .. ":" .. r.output end,
             \\}
-            \\jig.tool { name = "probe", step = function(ctx)
+            \\jig.tool { name = "probe", advance = function(ctx)
             \\  local function call(name) return table.pack(ctx.tools[name].execute({})) end
             \\  local got = call("counted")
             \\  assert(got.n == 2 and got[1].count == 3 and got[2] == nil)
@@ -10623,11 +10626,11 @@ test "a Lua tool declares a result schema that jig.tools and its definition repo
         try t.loadClean(
             \\jig.tool { name = "counted",
             \\  result = { type = "object", properties = { count = { type = "integer" } } },
-            \\  step = function() return { count = 3 } end }
+            \\  advance = function() return { count = 3 } end }
             \\jig.tool { name = "recounted", extends = "counted" }
             \\assert(jig.tools.counted.result.properties.count.type == "integer")
             \\assert(jig.tools.read.result.properties.content.type == "string")
-            \\local ok, err = pcall(jig.tool, { name = "bad", result = "x", step = function() end })
+            \\local ok, err = pcall(jig.tool, { name = "bad", result = "x", advance = function() end })
             \\assert(not ok and err:find("result must be a table"), err)
         );
         const made = t.builder.registry();
@@ -10646,37 +10649,37 @@ test "the model reads what a Lua tool writes with ctx.output, then its error" {
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.tool { name = "log", step = function(ctx)
+            \\jig.tool { name = "log", advance = function(ctx)
             \\  ctx.output("one ")
             \\  ctx.output("line\n")
             \\  ctx.output({ n = 2 })
             \\  return { code = 0 }
             \\end }
-            \\jig.tool { name = "fails", step = function(ctx)
+            \\jig.tool { name = "fails", advance = function(ctx)
             \\  ctx.output("building\n")
             \\  return nil, "exited with code 2"
             \\end }
-            \\jig.tool { name = "raises", step = function(ctx)
+            \\jig.tool { name = "raises", advance = function(ctx)
             \\  ctx.output("half a line")
             \\  error("boom")
             \\end }
-            \\jig.tool { name = "silent", step = function(ctx) ctx.output("said") end }
-            \\jig.tool { name = "colored", step = function(ctx) ctx.output("\27[31mred\27[0m") end }
+            \\jig.tool { name = "silent", advance = function(ctx) ctx.output("said") end }
+            \\jig.tool { name = "colored", advance = function(ctx) ctx.output("\27[31mred\27[0m") end }
             \\jig.tool { name = "steps",
-            \\  step = function(ctx, args, state)
+            \\  advance = function(ctx, args, state)
             \\    if state == nil then ctx.output("first\n") return nil, nil, { n = 1 } end
             \\    ctx.output("second\n") return { done = true }
             \\  end,
             \\}
             \\jig.tool { name = "control",
-            \\  step = function(ctx, args, state)
+            \\  advance = function(ctx, args, state)
             \\    if state == nil then ctx.output(("\1"):rep(50000)) return nil, nil, { n = 1 } end
             \\    ctx.output("end")
             \\  end,
             \\}
-            \\jig.tool { name = "keeps", step = function(ctx) saved = ctx.output end }
-            \\jig.tool { name = "late", step = function() saved("late") end }
-            \\jig.tool { name = "bad", step = function(ctx) ctx.output(print) end }
+            \\jig.tool { name = "keeps", advance = function(ctx) saved = ctx.output end }
+            \\jig.tool { name = "late", advance = function() saved("late") end }
+            \\jig.tool { name = "bad", advance = function(ctx) ctx.output(print) end }
         );
         const log = t.call("log", "{}");
         try testing.expect(!log.is_error);
@@ -10710,16 +10713,16 @@ test "a job of a Lua tool holds its output once, then its error" {
     try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool { name = "log", step = function(ctx) ctx.output("one\ntwo") return { code = 0 } end }
-        \\jig.tool { name = "fails", step = function(ctx) ctx.output("half") return nil, "failed" end }
-        \\jig.tool { name = "plain", step = function() return "text" end }
+        \\jig.tool { name = "log", advance = function(ctx) ctx.output("one\ntwo") return { code = 0 } end }
+        \\jig.tool { name = "fails", advance = function(ctx) ctx.output("half") return nil, "failed" end }
+        \\jig.tool { name = "plain", advance = function() return "text" end }
         \\jig.tool { name = "steps",
-        \\  step = function(ctx, args, state)
+        \\  advance = function(ctx, args, state)
         \\    if state == nil then ctx.output("first\n") return nil, nil, { n = 1 } end
         \\    ctx.output("second\n") return { done = true }
         \\  end,
         \\}
-        \\jig.tool { name = "long", step = function(ctx)
+        \\jig.tool { name = "long", advance = function(ctx)
         \\  ctx.output((("x"):rep(99) .. "\n"):rep(600))
         \\end }
     );
@@ -10766,23 +10769,23 @@ test "a call of ctx.tools passes the output of any tool to its function" {
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.tool { name = "log", step = function(ctx)
+            \\jig.tool { name = "log", advance = function(ctx)
             \\  ctx.output("a\n")
             \\  ctx.output({ n = 2 })
             \\  ctx.output("b\n")
             \\  return { code = 0 }
             \\end }
-            \\jig.tool { name = "data", step = function() return { count = 3 } end }
-            \\jig.tool { name = "fails", step = function(ctx) ctx.output("x\n") return nil, "failed" end }
-            \\jig.tool { name = "forwards", step = function(ctx) return ctx.tools.log.execute({}, ctx.output) end }
-            \\jig.tool { name = "forwards_data", step = function(ctx)
+            \\jig.tool { name = "data", advance = function() return { count = 3 } end }
+            \\jig.tool { name = "fails", advance = function(ctx) ctx.output("x\n") return nil, "failed" end }
+            \\jig.tool { name = "forwards", advance = function(ctx) return ctx.tools.log.execute({}, ctx.output) end }
+            \\jig.tool { name = "forwards_data", advance = function(ctx)
             \\  return ctx.tools.data.execute({}, ctx.output)
             \\end }
-            \\jig.tool { name = "forwards_error", step = function(ctx)
+            \\jig.tool { name = "forwards_error", advance = function(ctx)
             \\  return ctx.tools.fails.execute({}, ctx.output)
             \\end }
-            \\jig.tool { name = "halts", step = function(ctx) ctx.output("half") return nil, "failed" end }
-            \\jig.tool { name = "forwards_half", step = function(ctx)
+            \\jig.tool { name = "halts", advance = function(ctx) ctx.output("half") return nil, "failed" end }
+            \\jig.tool { name = "forwards_half", advance = function(ctx)
             \\  local chunks = {}
             \\  local r, err = ctx.tools.halts.execute({}, function(v)
             \\    chunks[#chunks + 1] = v
@@ -10791,27 +10794,27 @@ test "a call of ctx.tools passes the output of any tool to its function" {
             \\  assert(#chunks == 1 and chunks[1] == "half", #chunks)
             \\  return r, err
             \\end }
-            \\jig.tool { name = "co_out", step = function(ctx)
+            \\jig.tool { name = "co_out", advance = function(ctx)
             \\  local ok, err = pcall(coroutine.wrap(function() ctx.output("nope") end))
             \\  assert(not ok and err:find("coroutine", 1, true) ~= nil, err)
             \\  return "clean"
             \\end }
-            \\jig.tool { name = "watch_co_out", step = function(ctx)
+            \\jig.tool { name = "watch_co_out", advance = function(ctx)
             \\  local seen = {}
             \\  local r, err = ctx.tools.co_out.execute({}, function(v) seen[#seen + 1] = v end)
             \\  assert(err == nil and r == "clean" and #seen == 1 and seen[1] == "clean", r)
             \\  return r
             \\end }
-            \\jig.tool { name = "shout", extends = "log", step = function(ctx)
+            \\jig.tool { name = "shout", extends = "log", advance = function(ctx)
             \\  return ctx.tools.log.execute({}, function(value)
             \\    if type(value) == "string" then ctx.output(value:upper()) end
             \\  end)
             \\end }
-            \\jig.tool { name = "shout_again", extends = "shout", step = function(ctx)
+            \\jig.tool { name = "shout_again", extends = "shout", advance = function(ctx)
             \\  return ctx.tools.shout.execute({})
             \\end }
-            \\jig.tool { name = "drops", step = function(ctx) return ctx.tools.log.execute({}) end }
-            \\jig.tool { name = "stops", step = function(ctx)
+            \\jig.tool { name = "drops", advance = function(ctx) return ctx.tools.log.execute({}) end }
+            \\jig.tool { name = "stops", advance = function(ctx)
             \\  local seen = {}
             \\  local result, err = ctx.tools.log.execute({}, function(value)
             \\    seen[#seen + 1] = value
@@ -10850,21 +10853,21 @@ test "rendercall and renderresult customize collapsed, open, nil and default too
         try t.loadClean(
             \\jig.tool {
             \\  name = "fetch",
-            \\  step = function(ctx) ctx.output("line 1\nline 2") return { lines = 2 } end,
+            \\  advance = function(ctx) ctx.output("line 1\nline 2") return { lines = 2 } end,
             \\  rendercall = function(ctx, args) return args.url .. " from " .. ctx.cwd end,
             \\  renderresult = function(_, result) return result.result.lines .. " lines", "all: " .. result.output end,
             \\}
-            \\jig.tool { name = "plain", step = function() return "a\nb" end }
-            \\jig.tool { name = "both", step = function() return "" end, rendercall = function(_, args) return
+            \\jig.tool { name = "plain", advance = function() return "a\nb" end }
+            \\jig.tool { name = "both", advance = function() return "" end, rendercall = function(_, args) return
             \\  "a query", "SELECT " .. args.q end }
-            \\jig.tool { name = "short", step = function() return "x" end, renderresult = function(_, result) return
+            \\jig.tool { name = "short", advance = function() return "x" end, renderresult = function(_, result) return
             \\  result.result == result.output and "1 line" end }
-            \\jig.tool { name = "quiet", step = function() return "y" end, rendercall = function() end,
+            \\jig.tool { name = "quiet", advance = function() return "y" end, rendercall = function() end,
             \\  renderresult =
             \\  function() end }
             \\jig.tool {
             \\  name = "js_part",
-            \\  step = function() return "" end,
+            \\  advance = function() return "" end,
             \\  rendercall = function(_, args)
             \\    return "js", { { bundle = { ["text/javascript"] = args.code } } }
             \\  end,
@@ -10915,7 +10918,7 @@ test "renderresult preserves Part.actions and rejects invalid action specs" {
         \\jig.tool {
         \\  name = "action_tool",
         \\  description = "tool returning part actions",
-        \\  step = function(ctx) ctx.output("done") return { id = 7 } end,
+        \\  advance = function(ctx) ctx.output("done") return { id = 7 } end,
         \\  renderresult = function(_, result)
         \\    return "ok", {
         \\      {
@@ -10959,11 +10962,11 @@ test "a render function that fails shows as a tool without one, with a notice" {
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.tool { name = "broken", step = function() return "ok" end, rendercall = function() error("no call")
+            \\jig.tool { name = "broken", advance = function() return "ok" end, rendercall = function() error("no call")
             \\  end, renderresult = function() error("no result") end }
-            \\jig.tool { name = "odd", step = function() return "ok" end, rendercall = function() return true end,
+            \\jig.tool { name = "odd", advance = function() return "ok" end, rendercall = function() return true end,
             \\  renderresult = function() return "fine", true end }
-            \\jig.tool { name = "styled", step = function() return "ok" end, rendercall = function()
+            \\jig.tool { name = "styled", advance = function() return "ok" end, rendercall = function()
             \\  return { { "x", { blink = true } } } end }
         );
         const made = t.builder.registry();
@@ -10994,13 +10997,13 @@ test "a render function that fails shows as a tool without one, with a notice" {
         try testing.expectEqual(5, t.host.notices.items.len);
 
         try t.loadClean(
-            \\jig.tool { name = "hidden", step = function() return "ok" end, rendercall = function() return nil end }
-            \\jig.tool { name = "needs_url", step = function() return "ok" end,
+            \\jig.tool { name = "hidden", advance = function() return "ok" end, rendercall = function() return nil end }
+            \\jig.tool { name = "needs_url", advance = function() return "ok" end,
             \\  rendercall = function(ctx, args)
             \\    if ctx.partial and not args.url then return "waiting" end
             \\    return args.url .. (ctx.partial and "…" or "!")
             \\  end }
-            \\jig.tool { name = "strict_url", step = function() return "ok" end,
+            \\jig.tool { name = "strict_url", advance = function() return "ok" end,
             \\  rendercall = function(_, args) return args.url .. "!" end }
         );
         const made_streaming = t.builder.registry();
@@ -11031,7 +11034,7 @@ test "a render function that fails shows as a tool without one, with a notice" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "endless",
-            \\  step = function() return "ok" end,
+            \\  advance = function() return "ok" end,
             \\  renderresult = function() while true do end end,
             \\}
         );
@@ -11074,7 +11077,7 @@ test "rendercall runs while a Lua tool waits in a call of ctx.tools" {
             .{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute },
         );
         try t.loadClean(
-            \\jig.tool { name = "inner", step = function(ctx, args) return "[" .. ctx.tools.inner.execute(args) ..
+            \\jig.tool { name = "inner", advance = function(ctx, args) return "[" .. ctx.tools.inner.execute(args) ..
             \\  "]"
             \\  end, rendercall = function() return "inner call" end }
         );
@@ -11092,7 +11095,7 @@ test "a render task that is canceled stays canceled" {
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.tool { name = "shown", step = function() return "" end, rendercall = function() return "shown"
+            \\jig.tool { name = "shown", advance = function() return "" end, rendercall = function() return "shown"
             \\  end }
         );
         const made = t.builder.registry();
@@ -11142,8 +11145,8 @@ test "a Lua tool runs while another waits in a call of ctx.tools, from the task 
         );
         try t.builder.register(.{ .name = "leaf", .description = "", .parameters_json = "{}", .execute = Native.leaf });
         try t.loadClean(
-            \\jig.tool { name = "outer", step = function(ctx, args) return ctx.tools.outer.execute(args) end }
-            \\jig.tool { name = "leaf", step = function(ctx, args) return "leaf " .. ctx.tools.leaf.execute(args)
+            \\jig.tool { name = "outer", advance = function(ctx, args) return ctx.tools.outer.execute(args) end }
+            \\jig.tool { name = "leaf", advance = function(ctx, args) return "leaf " .. ctx.tools.leaf.execute(args)
             \\  end }
         );
         Native.made = t.builder.registry();
@@ -11175,7 +11178,7 @@ test "a Lua tool that waits in a call of ctx.tools and a Lua request that comes 
             .{ .name = "read", .description = "", .parameters_json = "{}", .execute = Gate.execute },
         );
         try t.loadClean(
-            \\jig.tool { name = "outer", step = function(ctx) return "[" .. ctx.tools.read.execute({}) .. "]" end }
+            \\jig.tool { name = "outer", advance = function(ctx) return "[" .. ctx.tools.read.execute({}) .. "]" end }
             \\jig.on("ui_attach", function(_, ui) ui.options.footer = { { "meanwhile" } } end)
         );
         var outer = try io.concurrent(TestHost.call, .{ &t, "outer", "{}" });
@@ -11226,8 +11229,8 @@ test "Lua tool hook runs while another Lua tool waits in ctx.tools" {
         );
         try t.loadClean(
             \\jig.on("tool_call", function(_, event) if event.name == "leaf" then return "LEAF" end end)
-            \\jig.tool { name = "outer", step = function(ctx, args) return ctx.tools.outer.execute(args) end }
-            \\jig.tool { name = "leaf", step = function() return "leaf" end }
+            \\jig.tool { name = "outer", advance = function(ctx, args) return ctx.tools.outer.execute(args) end }
+            \\jig.tool { name = "leaf", advance = function() return "leaf" end }
         );
         Native.made = t.builder.registry();
         const result = t.call("outer", "{}");
@@ -11273,7 +11276,7 @@ test "Lua agent_spawn and agent_quiescent hooks receive ctx.agent" {
             \\    seen[#seen + 1] = table.concat({ name, ctx.agent.id, event.reason, event.limit }, " ")
             \\  end)
             \\end
-            \\jig.tool { name = "seen", step = function() return table.concat(seen, ", ") end }
+            \\jig.tool { name = "seen", advance = function() return table.concat(seen, ", ") end }
         );
         const made = t.builder.registry();
         const def: agents.Definition = .{ .name = "default", .description = "" };
@@ -11316,8 +11319,8 @@ test "Lua hooks handle step_start, step_end, tool_call, tool_result, turn_start,
             \\  assert(next(event) == nil)
             \\  if ended == 0 then return "Check the tests." end
             \\end)
-            \\jig.tool { name = "shout", step = function(_, args) return args.text end }
-            \\jig.tool { name = "ended", step = function() return started .. " " .. steps_ended .. " " .. ended end }
+            \\jig.tool { name = "shout", advance = function(_, args) return args.text end }
+            \\jig.tool { name = "ended", advance = function() return started .. " " .. steps_ended .. " " .. ended end }
         );
         const made = t.builder.registry();
         const arena = t.dir.arena();
@@ -11431,7 +11434,7 @@ test "a hook waits for a command while other Lua code runs" {
     defer gate.deinit();
     try t.loadClean(
         \\jig.on("tool_call", function() code = jig.exec(gate).code end)
-        \\jig.tool { name = "say", step = function() return "code " .. code end }
+        \\jig.tool { name = "say", advance = function() return "code " .. code end }
     );
     var calling = try testing.io.concurrent(TestHost.call, .{ &t, "say", "{}" });
     try gate.open(&t);
@@ -11452,7 +11455,7 @@ test "failing Lua hook reports its location and failed tool_result withholds res
             \\jig.on("tool_result", function(_, event) error("cannot change " .. event.output, 0) end)
             \\jig.on("step_start", function(_, event) event.prompt = 1 end)
             \\jig.on("step_end", function() error("step failed", 0) end)
-            \\jig.tool { name = "say", step = function() return "said sk-1" end }
+            \\jig.tool { name = "say", advance = function() return "said sk-1" end }
         );
         const made = t.builder.registry();
         const notify_sink = notices.sink();
@@ -11662,7 +11665,7 @@ test "Lua tool schemas order properties by required first then alphabetically" {
             \\    },
             \\    required = { "description", "script" },
             \\  },
-            \\  step = function() return "ok" end,
+            \\  advance = function() return "ok" end,
             \\}
             \\jig.on("step_start", function(ctx, event)
             \\  event.tools.ordered.parameters.required = { "script", "description" }
@@ -11917,7 +11920,7 @@ test "a Lua tool_call hook that fails keeps the call from running" {
         try t.loadClean(
             \\ran = false
             \\jig.on("tool_call", function(_, call) error(call.args.key) end)
-            \\jig.tool { name = "act", step = function() ran = true return "acted" end }
+            \\jig.tool { name = "act", advance = function() ran = true return "acted" end }
         );
         const notify_sink = notices.sink();
         var ctx = t.dir.context();
@@ -12033,7 +12036,7 @@ test "jig.notify buffers notices during init and sends immediately once running"
             \\jig.notify("careful", "error")
             \\jig.tool {
             \\  name = "tell",
-            \\  step = function(_, args) jig.notify("running " .. args.what, "warning") return "told" end,
+            \\  advance = function(_, args) jig.notify("running " .. args.what, "warning") return "told" end,
             \\}
         );
         try testing.expectEqual(3, t.host.notices.items.len);
@@ -12673,13 +12676,13 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
             .set_title = Chooser.setTitle,
         };
         try t.loadClean(
-            \\jig.tool { name = "pick", step = function(ctx, args)
+            \\jig.tool { name = "pick", advance = function(ctx, args)
             \\  ctx.set("model", args.model)
             \\  ctx.set("thinking", "low")
             \\  if args.title ~= nil then ctx.set("title", args.title) end
             \\  return ctx.model .. "|" .. ctx.title
             \\end }
-            \\jig.tool { name = "clear_title", step = function(ctx)
+            \\jig.tool { name = "clear_title", advance = function(ctx)
             \\  ctx.set("title", nil)
             \\  return ctx.title
             \\end }
@@ -13281,7 +13284,7 @@ test "a function of the sandbox decides while a Lua tool runs the tool that it r
             \\jig.sandbox = { commands = { jj = function(_, run) return { "deny", { reason = "no " .. run.args[1] } }
             \\  end }
             \\  }
-            \\jig.tool { name = "inner", step = function(ctx, args) return "[" .. ctx.tools.inner.execute(args) ..
+            \\jig.tool { name = "inner", advance = function(ctx, args) return "[" .. ctx.tools.inner.execute(args) ..
             \\  "]"
             \\  end }
         );
@@ -13468,21 +13471,21 @@ test "a Lua tool can have guidelines for the system prompt" {
         defer t.deinit();
         try t.loadClean(
             \\jig.tool { name = "lookup", prompt = { "Look a word up before you use it.", "Say where it came from." },
-            \\  step = function() return "" end }
+            \\  advance = function() return "" end }
             \\local lookup = jig.tools.lookup
             \\table.insert(lookup.prompt, "Quote it.")
-            \\jig.tool { name = "lookup", prompt = lookup.prompt, step = function() return "" end }
+            \\jig.tool { name = "lookup", prompt = lookup.prompt, advance = function() return "" end }
         );
         try testing.expectEqualDeep(
             @as([]const []const u8, &.{ "Look a word up before you use it.", "Say where it came from.", "Quote it." }),
             t.builder.registry().find("lookup").?.prompt,
         );
-        try t.load("jig.tool { name = \"bad\", prompt = \"Look it up.\", step = function() return \"\" end }");
+        try t.load("jig.tool { name = \"bad\", prompt = \"Look it up.\", advance = function() return \"\" end }");
         try testing.expectEqualStrings(
             "init.lua:1: jig.tool: prompt must be a list of strings or a function",
             t.lastNotice(),
         );
-        try t.load("jig.tool { name = \"bad\", prompt = { \"fine\", 5 }, step = function() return \"\" end }");
+        try t.load("jig.tool { name = \"bad\", prompt = { \"fine\", 5 }, advance = function() return \"\" end }");
         try testing.expectEqualStrings(
             "init.lua:1: jig.tool: prompt must be a list of strings or a function",
             t.lastNotice(),
@@ -13500,7 +13503,7 @@ test "init.lua loads from a file and requires modules from the module directorie
     const init_path = try t.dir.write("init.lua",
         \\local words = require("words")
         \\local pack = require("pack")
-        \\jig.tool { name = "greet", step = function() return words.greeting .. " " .. pack.name end }
+        \\jig.tool { name = "greet", advance = function() return words.greeting .. " " .. pack.name end }
     );
     _ = try t.dir.write("data/words.lua", "return { greeting = 'hello' }");
     _ = try t.dir.write("data/local.lua", "return {}");
@@ -13646,8 +13649,8 @@ test "Lua tools declare a background flag, run in background as coroutines, and 
         defer t.deinit();
         _ = try t.dir.write("hello.txt", "world");
         try t.loadClean(
-            \\jig.tool { name = "default_bg", step = function() return "ok" end }
-            \\jig.tool { name = "never_bg", background = false, step = function() return "fg" end }
+            \\jig.tool { name = "default_bg", advance = function() return "ok" end }
+            \\jig.tool { name = "never_bg", background = false, advance = function() return "fg" end }
             \\jig.tool {
             \\  name = "always_bg",
             \\  parameters = {
@@ -13657,7 +13660,7 @@ test "Lua tools declare a background flag, run in background as coroutines, and 
             \\      background = { type = "boolean", default = true, visibility = "lua" },
             \\    },
             \\  },
-            \\  step = function(ctx, args)
+            \\  advance = function(ctx, args)
             \\    ctx.output("read:")
             \\    local _, err = ctx.tools.read.execute({ path = args.path }, ctx.output)
             \\    return nil, err
@@ -13666,7 +13669,7 @@ test "Lua tools declare a background flag, run in background as coroutines, and 
             \\jig.tool {
             \\  name = "inspect_jobs",
             \\  background = false,
-            \\  step = function(ctx, args)
+            \\  advance = function(ctx, args)
             \\    local listed = ctx.jobs.list()
             \\    local one = args.id and ctx.jobs.get(args.id) or nil
             \\    return jig.json.encode({ count = #listed, one = one })
@@ -13698,7 +13701,7 @@ test "Lua tools declare a background flag, run in background as coroutines, and 
         };
         for (rejected) |case| {
             try t.load(try t.dir.arena().print(
-                "jig.tool {{ name = 'bad_bg', {s}, step = function() return '' end }}",
+                "jig.tool {{ name = 'bad_bg', {s}, advance = function() return '' end }}",
                 .{case[0]},
             ));
             try testing.expectEqualStrings(
@@ -13801,13 +13804,13 @@ test "Lua tool sees ctx.background and does not leak background to sub-tool call
         try t.loadClean(
             \\jig.tool {
             \\  name = "probe_bg",
-            \\  step = function(ctx, _args)
+            \\  advance = function(ctx, _args)
             \\    return ctx.background and "bg" or "fg"
             \\  end,
             \\}
             \\jig.tool {
             \\  name = "outer_bg",
-            \\  step = function(ctx, _args)
+            \\  advance = function(ctx, _args)
             \\    local inner = ctx.tools.probe_bg.execute({})
             \\    return (ctx.background and "bg" or "fg") .. ":" .. inner
             \\  end,
@@ -13846,7 +13849,7 @@ test "Lua job retains structured results across waits" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "structured",
-            \\  step = function()
+            \\  advance = function()
             \\    return { job = "inner", items = { false, { ok = false } } }
             \\  end,
             \\}
@@ -13903,7 +13906,7 @@ test "Lua background wrapper finishes after bash exits" {
         \\  description = bash.description,
         \\  prompt = bash.prompt,
         \\  parameters = parameters,
-        \\  step = function(ctx, args)
+        \\  advance = function(ctx, args)
         \\    if args.check_read then
         \\      local file, err = ctx.tools.read.execute({ path = args.check_read })
         \\      assert(not err and file.content:find("ok"), "helper read must run in foreground")
@@ -13995,17 +13998,17 @@ test "Lua tool prompt function builds guidelines from ctx.tools and falls back o
             \\    end
             \\    return lines
             \\  end,
-            \\  step = function() return "ok" end,
+            \\  advance = function() return "ok" end,
             \\}
             \\jig.tool {
             \\  name = "nil_prompt",
             \\  prompt = function() return nil end,
-            \\  step = function() return "ok" end,
+            \\  advance = function() return "ok" end,
             \\}
             \\jig.tool {
             \\  name = "bad_prompt",
             \\  prompt = function() error("boom") end,
-            \\  step = function() return "ok" end,
+            \\  advance = function() return "ok" end,
             \\}
             \\assert(type(jig.tools.dyn_prompt.prompt) == "function")
         );
@@ -14059,7 +14062,7 @@ test "jig.tool sets, inherits, and clears opaque icon names" {
             \\jig.tool {
             \\  name = "base_icon",
             \\  icon = "rocket",
-            \\  step = function() return "ok" end,
+            \\  advance = function() return "ok" end,
             \\}
             \\jig.tool {
             \\  name = "inherited_icon",
@@ -14144,14 +14147,14 @@ test "a background wrapper retains its checkpoint while the original continues" 
                 .description = "Pauses during a continuation.",
                 .parameters_json = "{\"type\":\"object\"}",
                 .ctx = &gate,
-                .step = Gate.step,
+                .advance = Gate.step,
                 .callback = true,
             });
         }
         try t.loadClean(
             \\jig.tool {
             \\  extends = "original",
-            \\  step = function(ctx, args, state)
+            \\  advance = function(ctx, args, state)
             \\    if state == nil then return nil, nil, { outer = args.mode } end
             \\    assert(state.outer, "outer continue state missing")
             \\    local watch
@@ -14238,7 +14241,7 @@ test "a Lua tool resumes from its saved state" {
             \\jig.tool {
             \\  name = "count",
             \\  parameters = { type = "object" },
-            \\  step = function(ctx, args, state)
+            \\  advance = function(ctx, args, state)
             \\    if state == nil then return nil, nil, { n = args.from, seen = {} } end
             \\    table.insert(state.seen, state.n)
             \\    if state.n < 3 then return nil, nil, { n = state.n + 1, seen = state.seen } end
@@ -14247,22 +14250,22 @@ test "a Lua tool resumes from its saved state" {
             \\}
             \\jig.tool {
             \\  name = "unused",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local unused = { n = 1 }
             \\    return "done"
             \\  end,
             \\}
             \\jig.tool {
             \\  name = "no_steps",
-            \\  step = function(ctx) return 1, nil, nil, 4 end,
+            \\  advance = function(ctx) return 1, nil, nil, 4 end,
             \\}
             \\jig.tool {
             \\  name = "bad_state",
-            \\  step = function(ctx) return nil, nil, { f = print } end,
+            \\  advance = function(ctx) return nil, nil, { f = print } end,
             \\}
             \\jig.tool {
             \\  name = "failing",
-            \\  step = function(ctx, args, state)
+            \\  advance = function(ctx, args, state)
             \\    if state == nil then return nil, nil, { n = 1 } end
             \\    return nil, "lost"
             \\  end,
@@ -14274,12 +14277,12 @@ test "a Lua tool resumes from its saved state" {
 
         const no_steps = t.call("no_steps", "{}");
         try testing.expect(no_steps.is_error);
-        const missing = "step: expected at most three return values";
+        const missing = "advance: expected at most three return values";
         try testing.expect(std.mem.find(u8, no_steps.text, missing) != null);
 
         const bad_state = t.call("bad_state", "{}");
         try testing.expect(bad_state.is_error);
-        try testing.expect(std.mem.find(u8, bad_state.text, "step:") != null);
+        try testing.expect(std.mem.find(u8, bad_state.text, "advance:") != null);
 
         const failing = t.call("failing", "{}");
         try testing.expect(failing.is_error);
@@ -14305,13 +14308,13 @@ test "a step rejects oversized state and errors with state" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "too_big",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    return nil, nil, { blob = string.rep("x", 256 * 1024) }
             \\  end,
             \\}
             \\jig.tool {
             \\  name = "cont_err",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    return nil, "boom", { n = 1 }
             \\  end,
             \\}
@@ -14319,7 +14322,7 @@ test "a step rejects oversized state and errors with state" {
 
         const big = t.call("too_big", "{}");
         try testing.expect(big.is_error);
-        try testing.expect(std.mem.find(u8, big.text, "step: state exceeds") != null);
+        try testing.expect(std.mem.find(u8, big.text, "advance: state exceeds") != null);
 
         const cont_err = t.call("cont_err", "{}");
         try testing.expect(cont_err.is_error);
@@ -14365,17 +14368,17 @@ test "jig.tool two-level extends inherits step and runs derived renderresult onc
             .name = "native_step",
             .description = "Native stepper.",
             .parameters_json = "{}",
-            .step = NativeStepper.step,
+            .advance = NativeStepper.step,
         });
         try t.loadClean(
-            \\jig.tool { name = "via_native", step = function(ctx, args, state)
-            \\  return ctx.tools.native_step.step(args, state)
+            \\jig.tool { name = "via_native", advance = function(ctx, args, state)
+            \\  return ctx.tools.native_step.advance(args, state)
             \\end }
-            \\jig.tool { name = "compare_trace", step = function(ctx)
+            \\jig.tool { name = "compare_trace", advance = function(ctx)
             \\  for _, tool in ipairs({ctx.tools.native_step, ctx.tools.via_native}) do
-            \\    local r, e, s = tool.step({})
+            \\    local r, e, s = tool.advance({})
             \\    assert(not e and r.val == 10 and s.n == 41)
-            \\    local final, err, next = tool.step({}, s)
+            \\    local final, err, next = tool.advance({}, s)
             \\    assert(not err and final.val == 42 and next == nil)
             \\    assert(tool.execute({}).val == 42)
             \\  end
@@ -14386,7 +14389,7 @@ test "jig.tool two-level extends inherits step and runs derived renderresult onc
             \\nat_renders = 0
             \\jig.tool {
             \\  name = "step_a",
-            \\  step = function(ctx, args, state)
+            \\  advance = function(ctx, args, state)
             \\    if state == nil then return nil, nil, { n = 1 } end
             \\    return { val = state.n + 1 }
             \\  end,
@@ -14415,7 +14418,7 @@ test "jig.tool two-level extends inherits step and runs derived renderresult onc
             \\}
             \\jig.tool {
             \\  name = "counts",
-            \\  step = function()
+            \\  advance = function()
             \\    return string.format("%d,%d,%d", a_renders, c_renders, nat_renders)
             \\  end,
             \\}
@@ -14453,24 +14456,24 @@ test "tool namespace registers members and delegates through ctx.tools" {
     try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool { name = "documents.search", step = function() return "found" end }
-        \\jig.tool { name = "documents.list", visibility = "both", icon = "search", step = function(ctx)
+        \\jig.tool { name = "documents.search", advance = function() return "found" end }
+        \\jig.tool { name = "documents.list", visibility = "both", icon = "search", advance = function(ctx)
         \\  local text, err = ctx.tools.documents.search.execute({})
         \\  assert(not err, err)
         \\  return text
         \\end }
-        \\jig.tool { name = "documents.plain", icon = false, step = function() return "" end }
+        \\jig.tool { name = "documents.plain", icon = false, advance = function() return "" end }
         \\jig.tool.namespaces.work = { collapse = true, icon = "folder" }
         \\jig.tool { name = "work.find-all", extends = "documents.search" }
         \\jig.tool.namespaces.empty_icon = { icon = "" }
         \\jig.tool { name = "empty_icon.inherited", extends = "documents.search" }
-        \\jig.tool { name = "empty_icon.bare", step = function() return "" end }
+        \\jig.tool { name = "empty_icon.bare", advance = function() return "" end }
         \\jig.tool.namespaces.documents = { description = "Project files", visibility = "lua", icon = "book" }
         \\assert(jig.tools.work["find-all"].name == "work.find-all")
         \\assert(jig.tools.documents.search.name == "documents.search")
         \\assert(jig.tools.documents__search == nil)
         \\for _, name in ipairs { "a.b.c", "a__b", "a.", ".b", "a_.b", "read.member", "documents" } do
-        \\  assert(not pcall(jig.tool, { name = name, step = function() end }), name)
+        \\  assert(not pcall(jig.tool, { name = name, advance = function() end }), name)
         \\end
         \\jig.on("tool_call", function(_, call)
         \\  if call.name ~= "documents.search" and call.name ~= "documents.list" then return "wrong name" end
@@ -14517,11 +14520,11 @@ test "ctx.tools hides namespaces without usable tools while keeping extends and 
     try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool { name = "documents.search", step = function() return "base" end }
-        \\jig.tool { name = "documents.list", step = function() return "listed" end }
+        \\jig.tool { name = "documents.search", advance = function() return "base" end }
+        \\jig.tool { name = "documents.list", advance = function() return "listed" end }
         \\jig.tool {
         \\  name = "probe",
-        \\  step = function(ctx)
+        \\  advance = function(ctx)
         \\    local parts = {
         \\      "docs=" .. tostring(ctx.tools.documents ~= nil),
         \\      "remote=" .. tostring(ctx.tools.remote ~= nil),
@@ -14540,7 +14543,7 @@ test "ctx.tools hides namespaces without usable tools while keeping extends and 
         \\jig.tool {
         \\  name = "wrapper",
         \\  extends = "documents.search",
-        \\  step = function(ctx)
+        \\  advance = function(ctx)
         \\    assert(ctx.tools.documents ~= nil)
         \\    local text, err = ctx.tools.documents.search.execute({})
         \\    assert(not err, err)
@@ -14549,7 +14552,7 @@ test "ctx.tools hides namespaces without usable tools while keeping extends and 
         \\}
         \\jig.tool {
         \\  extends = "documents.search",
-        \\  step = function(ctx)
+        \\  advance = function(ctx)
         \\    assert(ctx.tools.documents ~= nil)
         \\    local text, err = ctx.tools.documents.search.execute({})
         \\    assert(not err, err)
@@ -14634,7 +14637,7 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
             .name = "steps",
             .description = "Two steps.",
             .parameters_json = "{}",
-            .step = struct {
+            .advance = struct {
                 fn run(
                     _: *const tools.Tool,
                     _: tools.Context,
@@ -14669,7 +14672,7 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
             \\jig.tool {
             \\  name = "dyn_base",
             \\  prompt = function(ctx) return { ctx.tools.lua and "has-lua" or "no-lua" } end,
-            \\  step = function(_, args) return "base:" .. (args.x or "") end,
+            \\  advance = function(_, args) return "base:" .. (args.x or "") end,
             \\}
             \\jig.tool {
             \\  name = "dyn_inherit",
@@ -14686,7 +14689,7 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
             \\jig.tool {
             \\  name = "derived_read",
             \\  extends = "read",
-            \\  step = function(ctx, args)
+            \\  advance = function(ctx, args)
             \\    ctx.output("DERIVED:")
             \\    return ctx.tools.read.execute(args)
             \\  end,
@@ -14828,7 +14831,7 @@ test "callbacks receive context with time, cwd, session and model" {
         \\jig.on("turn_end", function(ctx) see("turn_end", ctx) end)
         \\jig.tool {
         \\  name = "clock",
-        \\  step = function(ctx) see("execute", ctx) return "ok" end,
+        \\  advance = function(ctx) see("execute", ctx) return "ok" end,
         \\  renderresult = function(ctx, result) see("renderresult", ctx) return result.output end,
         \\}
     );
@@ -14863,7 +14866,7 @@ test "ctx.fs and ctx.exec start at ctx.cwd while jig.fs starts at the core's dir
         \\assert(jig.fs.mkdir("agent"))
         \\assert(jig.fs.write("agent/x", "agent"))
         \\assert(jig.fs.write("x", "core"))
-        \\jig.tool { name = "look", step = function(ctx)
+        \\jig.tool { name = "look", advance = function(ctx)
         \\  local dir = ctx.exec({ "pwd" }).stdout:match("([^/]*)\n$")
         \\  return table.concat({ ctx.fs.read("x"), jig.fs.read("x"), dir }, " ")
         \\end }
@@ -14889,21 +14892,21 @@ test "ctx.agent is a copy of the agent of the call" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "who",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local a = ctx.agent
             \\    local text = table.concat({ a.name, a.description, a.tools[1], a.model, a.thinking }, " ")
             \\    a.name = "changed"
             \\    return text .. " " .. tostring(a.tools[2])
             \\  end,
             \\}
-            \\jig.tool { name = "none", step = function(ctx) return tostring(ctx.agent) end }
+            \\jig.tool { name = "none", advance = function(ctx) return tostring(ctx.agent) end }
             \\jig.tool {
             \\  name = "ids",
-            \\  step = function(ctx) return ctx.agent.id .. " " .. tostring(ctx.agent.parent) end,
+            \\  advance = function(ctx) return ctx.agent.id .. " " .. tostring(ctx.agent.parent) end,
             \\}
             \\jig.tool {
             \\  name = "removed",
-            \\  step = function(ctx) return tostring(ctx.agent.tools) .. " " .. table.concat(ctx.agent.without,
+            \\  advance = function(ctx) return tostring(ctx.agent.tools) .. " " .. table.concat(ctx.agent.without,
             \\    ",") end,
             \\}
         );
@@ -15006,7 +15009,7 @@ test "custom events run namespaced handlers in order, isolate errors, yield, and
         \\end)
         \\jig.tool {
         \\  name = "fire",
-        \\  step = function(ctx)
+        \\  advance = function(ctx)
         \\    local ev = ctx.emit("demo", "agent", {})
         \\    return ev.tag
         \\  end,
@@ -16266,7 +16269,7 @@ test "ctx.actions lists the actions of the agent of ctx and runs them for it" {
         defer fake.listed.deinit(testing.allocator);
         t.host.core = fake.coreHooks();
         try t.loadClean(
-            \\jig.tool { name = "act", step = function(ctx)
+            \\jig.tool { name = "act", advance = function(ctx)
             \\  local a = ctx.actions
             \\  assert(a == ctx.actions)
             \\  assert(a.mine.go.label == "go" and a.mine.go.name == "mine.go")
@@ -16308,7 +16311,7 @@ test "ctx.calls lists the running calls of the agent of ctx and runs their actio
         defer fake.listed.deinit(testing.allocator);
         t.host.core = fake.coreHooks();
         try t.loadClean(
-            \\jig.tool { name = "act", step = function(ctx)
+            \\jig.tool { name = "act", advance = function(ctx)
             \\  local calls = ctx.calls
             \\  assert(calls == ctx.calls and #calls == 1)
             \\  local call = calls[1]
@@ -16753,7 +16756,7 @@ test "a tool iterates the results of a UI action in arrival order" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "where",
-            \\  step = function()
+            \\  advance = function()
             \\    local seen = {}
             \\    for r in assert(jig.ui.action("nvim.cursor")):results() do
             \\      seen[#seen + 1] = r.name .. r.ui .. ":" .. (r.error or tostring(r.result.line))
@@ -16791,7 +16794,7 @@ test "leaving the loop over the results of a UI action cancels the call" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "first",
-            \\  step = function()
+            \\  advance = function()
             \\    for r in assert(jig.ui.action("nvim.cursor")):results() do return tostring(r.ui) end
             \\  end,
             \\}
@@ -16825,7 +16828,7 @@ test "a stopped wait for the results of a UI action cancels the call" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "hold",
-            \\  step = function()
+            \\  advance = function()
             \\    for _ in assert(jig.ui.action("nvim.cursor")):results() do end
             \\  end,
             \\}
@@ -16868,7 +16871,7 @@ test "cancelling a UI action wakes a waiting call:results() loop" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "wait_cancel",
-            \\  step = function()
+            \\  advance = function()
             \\    pending_call = assert(jig.ui.action("nvim.cursor"))
             \\    local n = 0
             \\    for _ in pending_call:results() do n = n + 1 end
@@ -16914,7 +16917,7 @@ test "concurrent call:results() waits on the same call handle fail" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "first_wait",
-            \\  step = function()
+            \\  advance = function()
             \\    shared_call = assert(jig.ui.action("nvim.cursor"))
             \\    for r in shared_call:results() do return tostring(r.ui) end
             \\    return "empty"
@@ -16922,7 +16925,7 @@ test "concurrent call:results() waits on the same call handle fail" {
             \\}
             \\jig.tool {
             \\  name = "second_wait",
-            \\  step = function()
+            \\  advance = function()
             \\    for _ in shared_call:results() do end
             \\    return "ok"
             \\  end,
@@ -17273,7 +17276,7 @@ test "a dialog's function gets the context of the agent that opened the dialog" 
         t.host.core = fake.coreHooks();
         t.host.core.agent_metadata = Agents.metadata;
         try t.loadClean(
-            \\jig.tool { name = "ask", step = function()
+            \\jig.tool { name = "ask", advance = function()
             \\  jig.ui.dialog {
             \\    items = { { options = { "a" } } },
             \\    execute = function(ctx) seen = ctx.agent and ctx.agent.id end,
@@ -17354,7 +17357,7 @@ test "a tool waits for the answers of its dialogs" {
             \\heard = nil
             \\jig.tool {
             \\  name = "pick",
-            \\  step = function()
+            \\  advance = function()
             \\    local letter = jig.ui.dialog({
             \\      items = { { options = { "a", { label = "b", value = "bee" } } } },
             \\      execute = function(_, answer) heard = answer[1] end,
@@ -17365,7 +17368,7 @@ test "a tool waits for the answers of its dialogs" {
             \\}
             \\jig.tool {
             \\  name = "hold",
-            \\  step = function()
+            \\  advance = function()
             \\    return tostring(jig.ui.dialog({ items = { { text = "Go?", options = { "Yes" } } } }):wait())
             \\  end,
             \\}
@@ -17530,7 +17533,7 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
         try t.loadClean(
             \\ran, answered = 0, 0
             \\act = { { text = "Act?", options = { "Yes", "No" } } }
-            \\jig.tool { name = "act", step = function() ran = ran + 1 return "acted" end }
+            \\jig.tool { name = "act", advance = function() ran = ran + 1 return "acted" end }
             \\jig.on("tool_call", function(_, call)
             \\  if call.args.kind == "fails" then
             \\    return jig.ui.dialog {
@@ -17605,7 +17608,7 @@ test "only a stop of the calling agent ends the wait of a tool_call hook for its
         defer fake.deinit();
         t.host.core = fake.coreHooks();
         try t.loadClean(
-            \\jig.tool { name = "act", step = function() return "acted" end }
+            \\jig.tool { name = "act", advance = function() return "acted" end }
             \\jig.on("tool_call", function()
             \\  return jig.ui.dialog { items = { { text = "Act?", options = { "Yes" } } } }
             \\end)
@@ -17671,7 +17674,7 @@ test "a dialog opened from a tool_call hook carries the calling agent id" {
         defer fake.deinit();
         t.host.core = fake.coreHooks();
         try t.loadClean(
-            \\jig.tool { name = "act", step = function() return "acted" end }
+            \\jig.tool { name = "act", advance = function() return "acted" end }
             \\jig.on("tool_call", function()
             \\  return jig.ui.dialog { items = { { text = "Act?", options = { "Yes" } } } }
             \\end)
@@ -17706,7 +17709,7 @@ test "a tool_call hook that returns a dialog that already ended blocks the call"
         defer t.deinit();
         try t.loadClean(
             \\ran = false
-            \\jig.tool { name = "act", step = function() ran = true end }
+            \\jig.tool { name = "act", advance = function() ran = true end }
             \\jig.on("tool_call", function(_, call)
             \\  local dialog = jig.ui.dialog {
             \\    items = { { text = "Act?", options = { "Yes" } } },
@@ -17738,7 +17741,7 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
         t.host.core = fake.coreHooks();
         try t.loadClean(
             \\ran = false
-            \\jig.tool { name = "act", step = function() ran = true return "acted" end }
+            \\jig.tool { name = "act", advance = function() ran = true return "acted" end }
             \\jig.on("tool_call", function()
             \\  return jig.ui.dialog { items = { { text = "Act?", options = { "Yes" } } } }
             \\end)
@@ -17818,7 +17821,7 @@ test "a tool_call hook that catches the interrupt stops before its dialog" {
         t.host.core = fake.coreHooks();
         try t.loadClean(
             \\ran = false
-            \\jig.tool { name = "act", step = function() ran = true end }
+            \\jig.tool { name = "act", advance = function() ran = true end }
             \\jig.on("tool_call", function()
             \\  pcall(function()
             \\    assert(jig.fs.write('started', ''))
@@ -17874,7 +17877,7 @@ test "a tool_call hook that times out reports TimedOut even when caught" {
         defer notices.deinit();
         try t.loadClean(
             \\ran = false
-            \\jig.tool { name = "act", step = function() ran = true end }
+            \\jig.tool { name = "act", advance = function() ran = true end }
             \\jig.on("tool_call", function()
             \\  pcall(function() while true do end end)
             \\end)
@@ -17983,10 +17986,10 @@ test "wrapper failing after calling wrapped tool stops without re-running" {
         try t.loadClean(
             \\runs = {}
             \\local function mark(name) runs[#runs + 1] = name end
-            \\jig.tool { name = "act", step = function() mark("base") return "done" end }
-            \\jig.tool { name = "act", step = function(ctx, args) mark("middle") return "(" ..
+            \\jig.tool { name = "act", advance = function() mark("base") return "done" end }
+            \\jig.tool { name = "act", advance = function(ctx, args) mark("middle") return "(" ..
             \\  ctx.tools.act.execute(args) .. ")" end }
-            \\jig.tool { name = "act", step = function(ctx, args)
+            \\jig.tool { name = "act", advance = function(ctx, args)
             \\  mark("outer")
             \\  local text = ctx.tools.act.execute(args)
             \\  if args.fail then error("outer failed after " .. text, 0) end
@@ -18122,7 +18125,7 @@ test "jig.models.text asks for the agent of the callback that calls it" {
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.tool { name = "ask", step = function()
+            \\jig.tool { name = "ask", advance = function()
             \\  local reply, e = jig.models.text({ prompt = "hi" })
             \\  return reply and reply.text or e
             \\end }
@@ -18158,7 +18161,7 @@ test "jig.models.text sends its schema and returns the reply's data" {
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.tool { name = "route", step = function()
+            \\jig.tool { name = "route", advance = function()
             \\  local schema = { type = "object", properties = { ids = { type = "array" } } }
             \\  local reply = assert(jig.models.text({ prompt = "hi", schema = schema }))
             \\  return reply.data.route .. #reply.data.ids .. reply.text
@@ -18209,7 +18212,7 @@ test "jig.models.text validates args, returns reply or nil+err, and yields for o
             \\assert(not pcall(jig.models.text, { prompt = "a", timeout = -1 }))
             \\assert(not pcall(jig.models.text, { prompt = "a", schema = "object" }))
             \\assert(not pcall(jig.models.text, { prompt = "a", schema = { type = "array" } }))
-            \\jig.tool { name = "ask", step = function(_, args)
+            \\jig.tool { name = "ask", advance = function(_, args)
             \\  local reply, e = jig.models.text({
             \\    model = args.model,
             \\    system = "Be brief.",
@@ -18289,7 +18292,7 @@ test "Lua tool and hook participate in an agent run" {
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.tool { name = "add", description = "Adds.", step = function(_, args)
+            \\jig.tool { name = "add", description = "Adds.", advance = function(_, args)
             \\  jig.notify("adding")
             \\  return tostring(args.a + args.b)
             \\end }
@@ -18702,7 +18705,7 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
         try t.loadClean(
             \\outside = "unset"
             \\jig.on("ui_attach", function(ctx) outside = ctx.history() end)
-            \\jig.tool { name = "check", step = function(ctx)
+            \\jig.tool { name = "check", advance = function(ctx)
             \\  local all, n = ctx.history()
             \\  assert(n == 8 and #all == 8, "all: " .. tostring(n))
             \\  assert(all[1].id == "1" and all[1].kind == "user" and all[1].text == "first")
@@ -18806,7 +18809,7 @@ test "ctx.history exposes posted entries with name, text and decoded data" {
         t.host.core = .{ .ctx = &source, .read_history = Source.read };
 
         try t.loadClean(
-            \\jig.tool { name = "check", step = function(ctx)
+            \\jig.tool { name = "check", advance = function(ctx)
             \\  local all, n = ctx.history()
             \\  assert(n == 3 and #all == 3)
             \\  assert(all[1].kind == "post" and all[1].name == "test.sample")
@@ -18865,7 +18868,7 @@ test "ctx.history frees snapshot scratch before returning" {
     t.host.core = .{ .ctx = &source, .read_history = Source.read };
 
     try t.loadClean(
-        \\jig.tool { name = "repeat", step = function(ctx)
+        \\jig.tool { name = "repeat", advance = function(ctx)
         \\  for _ = 1, 8 do
         \\    local items, n = ctx.history()
         \\    assert(n == 1 and #items == 1 and #items[1].text == 65536)
@@ -19022,7 +19025,7 @@ test "step_start event.messages appends messages to one request without entering
         \\calls = 0
         \\saw_from_first = nil
         \\posts_in_history = nil
-        \\jig.tool { name = "ping", step = function() return "pong" end }
+        \\jig.tool { name = "ping", advance = function() return "pong" end }
         \\jig.on("step_start", function(_, event)
         \\  calls = calls + 1
         \\  if calls == 1 then
@@ -19208,7 +19211,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
                 \\local progress = require("hooks.progress")
                 \\progress.calls = 2
                 \\progress.minutes = false
-                \\jig.tool { name = "step", step = function() return "ok" end }
+                \\jig.tool { name = "step", advance = function() return "ok" end }
             );
             const made = t.builder.registry();
             var script: provider_testing.Scripted = .init(io, &.{
@@ -19384,7 +19387,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
                 \\progress = require("hooks.progress")
                 \\progress.calls = 1
                 \\progress.minutes = false
-                \\jig.tool { name = "step", step = function() return "ok" end }
+                \\jig.tool { name = "step", advance = function() return "ok" end }
             );
             if (allow_sub) try t.host.vm.run("progress.children = true", "=test");
             var kinds: tools.agent.Agents = .{ .definitions = &.{agents.default} };
@@ -19494,7 +19497,7 @@ test "examples/hooks/changed-files.lua notes files that changed since the model 
             \\require("hooks.changed-files")
             \\jig.tool {
             \\  name = "change",
-            \\  step = function(ctx, args)
+            \\  advance = function(ctx, args)
             \\    for _, path in ipairs(args.paths) do
             \\      if args.remove then ctx.fs.remove(path) else ctx.fs.write(path, "changed text\n") end
             \\    end
@@ -19760,7 +19763,7 @@ test "ctx.interrupt parses agent and reason and rejects invalid options" {
             \\  name = "trigger",
             \\  description = "test ctx.interrupt",
             \\  parameters = { type = "object", properties = { mode = { type = "string" } } },
-            \\  step = function(ctx, args)
+            \\  advance = function(ctx, args)
             \\    local mode = args.mode
             \\    if mode == "stop" then
             \\      assert(ctx.interrupt() == "interrupted")
@@ -20417,7 +20420,7 @@ test "stopping a host's background work cancels its tasks, and a later task is c
             \\closed, finished = false, false
             \\jig.tool {
             \\  name = "begin",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    task = ctx.async.start(function()
             \\      local guard <close> = setmetatable({}, { __close = function() closed = true end })
             \\      jig.time.sleep(2)
@@ -20459,7 +20462,7 @@ test "an interrupt of a tool call cancels its combinators and closed tasks, but 
             \\end
             \\jig.tool {
             \\  name = "hold",
-            \\  step = function(ctx, args)
+            \\  advance = function(ctx, args)
             \\    if args.how == "all" then
             \\      ctx.async.all(work("all", 5))
             \\    elseif args.how == "close" then
@@ -20528,14 +20531,14 @@ test "a canceled task does not block other callbacks while its background work s
         try t.loadClean(
             \\jig.tool {
             \\  name = "cancel_task",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local task = ctx.async.start(function() hold(); jig.time.sleep(10) end)
             \\    jig.time.sleep(0.01)
             \\    task:cancel()
             \\    return "canceled"
             \\  end,
             \\}
-            \\jig.tool { name = "ping", step = function() jig.time.sleep(0.5); return "pong" end }
+            \\jig.tool { name = "ping", advance = function() jig.time.sleep(0.5); return "pong" end }
         );
         try testing.expectEqualStrings("canceled", t.call("cancel_task", "{}").text);
         try testing.expectEqualStrings("pong", t.call("ping", "{}").text);
@@ -20558,7 +20561,7 @@ test "a failed task shows a notice unless a callback waits for it" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "fail",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local ok, err = ctx.async.start(function() error("waited", 0) end):wait()
             \\    assert(not ok and err == "waited")
             \\    local canceled = ctx.async.start(function() jig.time.sleep(5) end)
@@ -21245,7 +21248,7 @@ test "tool ctx.progress reports live progress, rejects calls after return, and r
             \\  name = "stepper",
             \\  description = "reports progress",
             \\  parameters = { type = "object", properties = {} },
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    leaked_progress = ctx.progress
             \\    ctx.progress("step 1")
             \\    ctx.progress(nil)
@@ -21266,7 +21269,7 @@ test "tool ctx.progress reports live progress, rejects calls after return, and r
             \\  name = "probe_leaked",
             \\  description = "calls leaked progress and renderprogress helper",
             \\  parameters = { type = "object", properties = {} },
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local ok, err = pcall(leaked_progress, "late")
             \\    assert(not ok and tostring(err):find("no longer running"), tostring(err))
             \\    local spans = ctx.tools.stepper_child.renderprogress({ summary = "job", progress = "2/3" })
@@ -21464,7 +21467,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\end)
             \\jig.tool({
             \\  name = "waiter",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local s1 = assert(ctx.spawn({ title = "task", prompt = "go" }))
             \\    assert(s1.number == nil and s1.agent == "s/1" and s1.job == nil)
             \\    local s2 = assert(ctx.spawn({ title = "task", agent = "scout", prompt = "go", cwd = "../other",
@@ -21500,7 +21503,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\})
             \\jig.tool({
             \\  name = "ping",
-            \\  step = function() return "pong" end,
+            \\  advance = function() return "pong" end,
             \\})
         );
 
@@ -21564,7 +21567,7 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
                     \\end)
                     \\jig.tool({
                     \\  name = "compose_spawn",
-                    \\  step = function(ctx)
+                    \\  advance = function(ctx)
                     \\    local child = assert(ctx.spawn({ title = "work", prompt = "do it" }))
                     \\    assert(child.number == nil and child.agent == "s/1" and child.job == nil)
                     \\    return assert(ctx.wait(child.agent)).text
@@ -21732,7 +21735,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\})
             \\jig.tool({
             \\  name = "check_perms",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    if ctx.agent.id == "s" then
             \\      -- Root (s): self wait fails; child (s/1) & grandchild (s/3) allowed; self interrupt allowed.
             \\      local wself, werr = ctx.wait("s")
@@ -21772,7 +21775,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\})
             \\jig.tool({
             \\  name = "try_spawn_deep",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local n, err = ctx.spawn({ title = "too deep", prompt = "nope" })
             \\    assert(n == nil and err:find("depth", 1, true), tostring(err))
             \\    return "depth-ok"
@@ -21962,7 +21965,7 @@ test "extension tool calling ctx.tools.job.wait unwinds cleanly on restart yield
         \\  name = "ext_waiter",
         \\  description = "waits on a job",
         \\  parameters = { type = "object", properties = {} },
-        \\  step = function(ctx)
+        \\  advance = function(ctx)
         \\    ctx.tools.job.wait.execute({ id = 1, timeout = 30 })
         \\    after_wait = true
         \\    return "done"
@@ -22181,7 +22184,7 @@ test "ctx.tools passes each value of a call to its callback until the callback r
         };
         try t.builder.register(.{ .name = "echo", .description = "", .parameters_json = "{}", .execute = Native.echo });
         try t.loadClean(
-            \\jig.tool { name = "probe", step = function(ctx)
+            \\jig.tool { name = "probe", advance = function(ctx)
             \\  local count = ctx.tools.count.execute
             \\  local seen = {}
             \\  local value, err = count({}, function(item)
@@ -22223,7 +22226,7 @@ test "a call with a callback does not receive the job of the tool that replaced 
     var counting: Counting = .{};
     try t.builder.register(counting.tool());
     try t.loadClean(
-        \\jig.tool { name = "count", step = function(ctx)
+        \\jig.tool { name = "count", advance = function(ctx)
         \\  result, problem = ctx.tools.count.execute({}, function(item) return item.n end)
         \\  return "ok"
         \\end }
@@ -22263,13 +22266,13 @@ test "a step of an extended tool returns its own text while the caller keeps its
         .name = "greet",
         .description = "Greets.",
         .parameters_json = "{}",
-        .step = Greeter.step,
+        .advance = Greeter.step,
     });
     try t.loadClean(
         \\jig.tool { name = "greet_again", extends = "greet" }
-        \\jig.tool { name = "loud", extends = "greet_again", step = function(ctx, args, state)
+        \\jig.tool { name = "loud", extends = "greet_again", advance = function(ctx, args, state)
         \\  if state == nil then ctx.output("note\n") end
-        \\  local text, err, next = ctx.tools.greet_again.step(args, state)
+        \\  local text, err, next = ctx.tools.greet_again.advance(args, state)
         \\  assert(not err, err)
         \\  if next then
         \\    assert(next.ready, "the state must be the state that the extended tool returned")
@@ -22289,7 +22292,7 @@ test "extending bash shares one CallOutput for spilling and preserves output on 
     try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool { extends = "bash", step = function(ctx, args)
+        \\jig.tool { extends = "bash", advance = function(ctx, args)
         \\  return ctx.tools.bash.execute(args)
         \\end }
     );
@@ -22342,7 +22345,7 @@ test "tool_result runs for model and script calls, skips extension calls, and al
         \\    event.output = event.output:gsub("sk%-%w+", "[out-only]")
         \\  end
         \\end)
-        \\jig.tool { name = "ext_read", step = function(ctx, args)
+        \\jig.tool { name = "ext_read", advance = function(ctx, args)
         \\  local r, err = ctx.tools.read.execute(args)
         \\  assert(err == nil and type(r) == "table" and r.content:find("sk-abc123", 1, true) ~= nil)
         \\  return "ext-ok"
@@ -22407,7 +22410,7 @@ test "a pending restart ends an extension tool that waits for the next value of 
     });
     try t.loadClean(
         \\after_wait = false
-        \\jig.tool { name = "outer", step = function(ctx)
+        \\jig.tool { name = "outer", advance = function(ctx)
         \\  ctx.tools.quiet.execute({}, print)
         \\  after_wait = true
         \\end }
@@ -22507,13 +22510,13 @@ test "extends wrapper forwarding to replaced tool does not increase nesting dept
     try t.loadClean(
         \\jig.tool {
         \\  extends = "probe",
-        \\  step = function(ctx, args)
+        \\  advance = function(ctx, args)
         \\    return ctx.tools.probe.execute(args)
         \\  end,
         \\}
         \\jig.tool {
         \\  name = "outer",
-        \\  step = function(ctx, args)
+        \\  advance = function(ctx, args)
         \\    return ctx.tools.probe.execute(args)
         \\  end,
         \\}
@@ -22580,7 +22583,7 @@ test "extension ctx.async runs concurrent ctx.tools, jig.exec, jig.models.text, 
     try t.loadClean(
         \\jig.tool {
         \\  name = "fanout",
-        \\  step = function(ctx)
+        \\  advance = function(ctx)
         \\    local results, errors = ctx.async.all(
         \\      function() return ctx.tools.sync_tool.execute({ id = 1 }) end,
         \\      function() return ctx.tools.sync_tool.execute({ id = 2 }) end,
@@ -22746,7 +22749,7 @@ test "extension ctx.async cancels in-flight ctx.tools, jig.models.text, ctx.wait
         try t.loadClean(
             \\jig.tool {
             \\  name = "cancel_all",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local ok1, err1 = ctx.async.timeout(0.05, function()
             \\      return ctx.tools.slow_tool.execute({})
             \\    end)
@@ -22791,7 +22794,7 @@ test "extension ctx.async cancels in-flight jig.exec promptly" {
     try t.loadClean(
         \\jig.tool {
         \\  name = "cancel_exec",
-        \\  step = function(ctx)
+        \\  advance = function(ctx)
         \\    local ok, err = ctx.async.timeout(0.05, function()
         \\      return jig.exec({ "sleep", "10" })
         \\    end)
@@ -22817,14 +22820,14 @@ test "a later callback can wait for a task" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "begin",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    saved = ctx.async.start(function() jig.time.sleep(10); return "late" end)
             \\    return tostring(saved:done())
             \\  end,
             \\}
             \\jig.tool {
             \\  name = "join",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    assert(ctx.async.waitany(saved) == saved)
             \\    return select(2, saved:wait())
             \\  end,
@@ -22848,7 +22851,7 @@ test "extension ctx.async preserves multiple returns, nil holes, error isolation
         try t.loadClean(
             \\jig.tool {
             \\  name = "semantics",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local ok, err = pcall(ctx.async.start, "not a fn")
             \\    assert(not ok and tostring(err):find("ctx.async.start expects a function", 1, true), tostring(err))
             \\
@@ -22930,7 +22933,7 @@ test "extension ctx.async waitany, race, all, timeout, and __close semantics" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "combinators",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    assert(not pcall(ctx.async.waitany))
             \\    assert(not pcall(ctx.async.waitany, 123))
             \\    assert(not pcall(ctx.async.race))
@@ -23029,7 +23032,7 @@ test "extension ctx.async enforces live task cap and queues beyond 16 concurrent
         try t.loadClean(
             \\jig.tool {
             \\  name = "caps",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local fns = {}
             \\    for i = 1, 20 do
             \\      fns[i] = function()
@@ -23089,7 +23092,7 @@ test "extension root ctx.tools image result survives work scratch teardown" {
         try t.loadClean(
             \\jig.tool {
             \\  name = "wrap_img",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    return ctx.tools.img_tool.execute({})
             \\  end,
             \\}
@@ -23113,7 +23116,7 @@ test "extension ctx.async skips post-wait side effects, cancels queued waits saf
         try t.loadClean(
             \\jig.tool {
             \\  name = "regressions",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local post_wait_ran = false
             \\    local closed_child = false
             \\    local t1 = ctx.async.start(function()
@@ -23169,7 +23172,7 @@ test "extension ctx.async clears UI call waiting flag on queued cancel and stops
         try t.loadClean(
             \\jig.tool {
             \\  name = "check_queued_ui_and_done_cancel",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local call = assert(jig.ui.action("nvim.cursor"))
             \\    local fns = {}
             \\    for i = 1, 16 do fns[i] = function() jig.time.sleep(10) end end
@@ -23247,7 +23250,7 @@ test "extension ctx.async external abort breaks mutual task wait cycle and dialo
         try t.loadClean(
             \\jig.tool {
             \\  name = "cycle",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local a, b
             \\    local gate = ctx.async.start(function() jig.time.sleep(0.05) end)
             \\    a = ctx.async.start(function()
@@ -23294,7 +23297,7 @@ test "extension ctx.async canceled child dialog wait cleans host waits and Host 
         try t.loadClean(
             \\jig.tool {
             \\  name = "canceled_dialog",
-            \\  step = function(ctx)
+            \\  advance = function(ctx)
             \\    local dlg = jig.ui.dialog({
             \\      items = { { text = "Q?", options = { "a", "b" } } },
             \\    })
@@ -23368,7 +23371,7 @@ test "a Lua converter converts the content of a surface that a Lua action sets" 
         \\})
         \\jig.tool({
         \\  name = "convert_count",
-        \\  step = function() return tostring(convert_calls) end,
+        \\  advance = function() return tostring(convert_calls) end,
         \\})
     );
 
@@ -23548,7 +23551,7 @@ test "Lua step forwards false state and reads fresh arguments" {
     defer t.deinit();
     try t.loadClean(
         \\local count = 0
-        \\jig.tool { name = "chain", step = function(ctx, args, state)
+        \\jig.tool { name = "chain", advance = function(ctx, args, state)
         \\  assert(ctx.continue == nil and args.n == 7)
         \\  args.n = 0
         \\  count = count + 1
@@ -23557,20 +23560,20 @@ test "Lua step forwards false state and reads fresh arguments" {
         \\  assert(state.a[1][2] == jig.json.null)
         \\  return state.a[1][1]
         \\end }
-        \\jig.tool { extends = "chain", step = function(ctx, args, state)
+        \\jig.tool { extends = "chain", advance = function(ctx, args, state)
         \\  local inner
         \\  if state ~= nil then assert(state.label == "outer") inner = state.inner end
-        \\  local r, e, s = ctx.tools.chain.step(args, inner)
+        \\  local r, e, s = ctx.tools.chain.advance(args, inner)
         \\  if e ~= nil then return nil, e end
         \\  if s ~= nil then return r, nil, { label = "outer", inner = s } end
         \\  return r + 1
         \\end }
-        \\jig.tool { extends = "chain", step = function(ctx, args, state)
-        \\  return ctx.tools.chain.step(args, state)
+        \\jig.tool { extends = "chain", advance = function(ctx, args, state)
+        \\  return ctx.tools.chain.advance(args, state)
         \\end }
-        \\jig.tool { name = "probe_steps", step = function(ctx)
+        \\jig.tool { name = "probe_steps", advance = function(ctx)
         \\  local args = {n = 7}
-        \\  local r, e, s = ctx.tools.chain.step(args)
+        \\  local r, e, s = ctx.tools.chain.advance(args)
         \\  assert(count == 1 and r == false and e == nil and s.inner == false)
         \\  local values = table.pack(ctx.tools.chain.execute(args))
         \\  assert(count == 4 and values.n == 2 and values[1] == 10 and values[2] == nil)
@@ -23612,7 +23615,7 @@ test "Lua scripts preserve job offers and two return values" {
     t.dir.jobs = &jobs;
     t.dir.metadata.agent_id = "s";
     try t.loadClean(
-        \\jig.tool { name = "offer", step = function(ctx, args, state)
+        \\jig.tool { name = "offer", advance = function(ctx, args, state)
         \\  if args.mode == "none" then return end
         \\  if args.mode == "fail" then return nil, "bad" end
         \\  if args.mode == "cycle" then local x = {} x.x = x return nil, nil, x end
@@ -23627,8 +23630,8 @@ test "Lua scripts preserve job offers and two return values" {
         \\  assert(state == jig.json.null)
         \\  return { value = args.value, n = jig.json.null }
         \\end }
-        \\jig.tool { name = "manual", step = function(ctx)
-        \\  local step = ctx.tools.offer.step
+        \\jig.tool { name = "manual", advance = function(ctx)
+        \\  local step = ctx.tools.offer.advance
         \\  local a = {value = false}
         \\  local r, e, s = step(a)
         \\  assert(r == nil and e == nil and s == false)
@@ -23686,12 +23689,12 @@ test "Lua scripts preserve job offers and two return values" {
     try testing.expectEqualStrings("ok", result.text);
 }
 
-test "ctx.tools.step returns unwrapped state when callee writes output and names step in render errors" {
+test "ctx.tools.advance returns unwrapped state when callee writes output and names advance in render errors" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool { name = "noisy", step = function(ctx, args, state)
+        \\jig.tool { name = "noisy", advance = function(ctx, args, state)
         \\  if state == nil then
         \\    ctx.output("first line\n")
         \\    return nil, nil, { count = 1, flag = true }
@@ -23700,16 +23703,16 @@ test "ctx.tools.step returns unwrapped state when callee writes output and names
         \\  ctx.output("second line\n")
         \\  return { done = state.count + 1 }
         \\end }
-        \\jig.tool { name = "caller", step = function(ctx)
-        \\  local r1, e1, s1 = ctx.tools.noisy.step({})
+        \\jig.tool { name = "caller", advance = function(ctx)
+        \\  local r1, e1, s1 = ctx.tools.noisy.advance({})
         \\  assert(r1 == nil and e1 == nil and type(s1) == "table")
         \\  assert(s1.count == 1 and s1.flag == true and s1["jig:output"] == nil)
-        \\  local r2, e2, s2 = ctx.tools.noisy.step({}, s1)
+        \\  local r2, e2, s2 = ctx.tools.noisy.advance({}, s1)
         \\  assert(e2 == nil and s2 == nil and r2.done == 2)
         \\  return "ok"
         \\end, rendercall = function(ctx)
-        \\  local ok, err = pcall(ctx.tools.noisy.step, {})
-        \\  assert(not ok and tostring(err):find("ctx.tools.noisy.step works only in step", 1, true))
+        \\  local ok, err = pcall(ctx.tools.noisy.advance, {})
+        \\  assert(not ok and tostring(err):find("ctx.tools.noisy.advance works only in advance", 1, true))
         \\  return "caller"
         \\end }
     );
