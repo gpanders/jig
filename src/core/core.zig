@@ -8,7 +8,6 @@ const owned_mem = @import("../base/owned.zig");
 const Pending = @import("../base/pending.zig").Pending;
 const RefCounted = @import("../base/ref_counted.zig").RefCounted;
 const trace = @import("../base/trace.zig");
-const tripwire = @import("../base/tripwire.zig");
 const agents = @import("../prompt/agents.zig");
 const FileCache = @import("../prompt/FileCache.zig");
 const system_prompt = @import("../prompt/prompt.zig");
@@ -220,8 +219,7 @@ pub const Core = struct {
         job_id: u32 = 0,
 
         pub fn deinit(self: Wake, gpa: std.mem.Allocator) void {
-            if (self.agent) |id| gpa.free(id);
-            self.post.deinit(gpa);
+            owned_mem.deinit(gpa, self);
         }
     };
 
@@ -230,8 +228,7 @@ pub const Core = struct {
         message: protocol.Message,
 
         pub fn deinit(self: JobOutput, gpa: std.mem.Allocator) void {
-            gpa.free(self.agent);
-            self.message.deinit(gpa);
+            owned_mem.deinit(gpa, self);
         }
     };
 
@@ -245,8 +242,7 @@ pub const Core = struct {
         time: i64,
 
         pub fn deinit(self: AuxiliaryUsage, gpa: std.mem.Allocator) void {
-            gpa.free(self.agent);
-            gpa.free(self.model);
+            owned_mem.deinit(gpa, self);
         }
     };
 
@@ -256,9 +252,7 @@ pub const Core = struct {
         message: protocol.Message,
 
         pub fn deinit(self: DisplayEvent, gpa: std.mem.Allocator) void {
-            gpa.free(self.agent);
-            Journal.freeDisplayParts(gpa, self.parts);
-            self.message.deinit(gpa);
+            owned_mem.deinit(gpa, self);
         }
     };
 
@@ -272,20 +266,7 @@ pub const Core = struct {
         time: i64,
 
         pub fn deinit(self: ToolCallEvent, gpa: std.mem.Allocator) void {
-            gpa.free(self.agent);
-            gpa.free(self.call_id);
-            if (self.parent_call_id) |p| gpa.free(p);
-            gpa.free(self.name);
-            if (self.args.len > 0) gpa.free(self.args);
-            switch (self.shown) {
-                .nothing => {},
-                .view => |view| {
-                    if (view.name) |n| gpa.free(n);
-                    if (view.icon) |i| gpa.free(i);
-                    view.summary.deinit(gpa);
-                    tools.content.deinitBody(gpa, view.body);
-                },
-            }
+            owned_mem.deinit(gpa, self);
         }
     };
 
@@ -302,12 +283,7 @@ pub const Core = struct {
         elapsed_ms: ?u64,
 
         pub fn deinit(self: ToolResultEvent, gpa: std.mem.Allocator) void {
-            gpa.free(self.agent);
-            gpa.free(self.call_id);
-            if (self.parent_call_id) |p| gpa.free(p);
-            self.summary.deinit(gpa);
-            tools.content.deinitBody(gpa, self.body);
-            if (self.details.len > 0) gpa.free(self.details);
+            owned_mem.deinit(gpa, self);
         }
     };
 
@@ -320,34 +296,18 @@ pub const Core = struct {
         summary: []const u8,
         text: []const u8,
 
-        /// Copies the strings of `borrowed` and replaces invalid UTF-8 in its
-        /// summary and text.
+        /// Copies `borrowed` and replaces invalid UTF-8 in its summary and text.
         fn dupe(borrowed: RenderProgress, gpa: std.mem.Allocator) std.mem.Allocator.Error!RenderProgress {
-            const agent = try gpa.dupe(u8, borrowed.agent);
-            errdefer gpa.free(agent);
-            const call_id = try gpa.dupe(u8, borrowed.call_id);
-            errdefer gpa.free(call_id);
-            const tool = try gpa.dupe(u8, borrowed.tool);
-            errdefer gpa.free(tool);
-            const summary = try gpa.print("{f}", .{std.unicode.fmtUtf8(borrowed.summary)});
-            errdefer gpa.free(summary);
-            return .{
-                .agent = agent,
-                .job_id = borrowed.job_id,
-                .seq = borrowed.seq,
-                .call_id = call_id,
-                .tool = tool,
-                .summary = summary,
-                .text = try gpa.print("{f}", .{std.unicode.fmtUtf8(borrowed.text)}),
-            };
+            var arena_state: std.heap.ArenaAllocator = .init(gpa);
+            defer arena_state.deinit();
+            var valid = borrowed;
+            valid.summary = try validText(arena_state.allocator(), borrowed.summary);
+            valid.text = try validText(arena_state.allocator(), borrowed.text);
+            return owned_mem.dupe(gpa, valid);
         }
 
         pub fn deinit(self: RenderProgress, gpa: std.mem.Allocator) void {
-            gpa.free(self.agent);
-            gpa.free(self.call_id);
-            gpa.free(self.tool);
-            gpa.free(self.summary);
-            gpa.free(self.text);
+            owned_mem.deinit(gpa, self);
         }
     };
 
@@ -640,11 +600,7 @@ pub const Core = struct {
         pub fn deinit(self: *TranscribePromptTask, gpa: std.mem.Allocator) void {
             gpa.free(self.agent);
             gpa.free(self.text);
-            for (self.images) |img| {
-                gpa.free(img.media_type);
-                gpa.free(img.data);
-            }
-            gpa.free(self.images);
+            owned_mem.deinit(gpa, self.images);
             gpa.free(self.audio_data);
             gpa.free(self.media_type);
             gpa.destroy(self);
@@ -716,9 +672,7 @@ pub const Core = struct {
         notices: []const Notice = &.{},
 
         pub fn deinit(self: UiReloaded, gpa: std.mem.Allocator) void {
-            gpa.free(self.options);
-            for (self.notices) |notice| notice.content.deinit(gpa);
-            gpa.free(self.notices);
+            owned_mem.deinit(gpa, self);
         }
     };
 
@@ -783,7 +737,7 @@ pub const Core = struct {
         name: []const u8 = "",
         options: []const u8 = "",
         actions: []const []const u8 = &.{},
-        notes: []const Notice = &.{},
+        notes: []Notice = &.{},
 
         pub fn deinit(self: Attached, gpa: std.mem.Allocator) void {
             const arena = self.arena orelse return;
@@ -2245,16 +2199,14 @@ pub const Core = struct {
         name: []const u8,
         usage: provider.Usage,
     ) void {
-        const owner = self.gpa.dupe(u8, agent) catch return;
-        const model = self.gpa.dupe(u8, name) catch return self.gpa.free(owner);
         const now = std.Io.Clock.real.now(self.io);
-        _ = self.postEvent(.{ .auxiliary_usage = .{
-            .agent = owner,
-            .model = model,
+        _ = self.postCopy(.auxiliary_usage, .{
+            .agent = agent,
+            .model = name,
             .usage = usage,
             .cost_usd = if (entry.cost) |prices| meter.cost(prices, usage) else null,
             .time = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_ms)),
-        } });
+        });
     }
 
     /// Stops a model call when a latch of its caller is set or its time is up.
@@ -2575,39 +2527,30 @@ pub const Core = struct {
     }
 
     pub fn protocolJob(self: *const Core, gpa: std.mem.Allocator, entry: Jobs.Snapshot) !protocol.Job {
-        const id = try gpa.print("{s}/{d}", .{ self.id, entry.id });
-        errdefer gpa.free(id);
-        const agent = try gpa.dupe(u8, if (entry.agent_id.len > 0) entry.agent_id else self.id);
-        errdefer gpa.free(agent);
-        const call = try gpa.dupe(u8, entry.call_id);
-        errdefer gpa.free(call);
-        const tool = try gpa.dupe(u8, entry.tool);
-        errdefer gpa.free(tool);
-        const icon_source = entry.icon orelse if (self.currentRegistry().find(entry.tool)) |found| found.icon else null;
-        const icon: ?[]const u8 = if (icon_source) |value| try gpa.dupe(u8, value) else null;
-        errdefer if (icon) |value| gpa.free(value);
-        const summary = try gpa.print("{f}", .{std.unicode.fmtUtf8(entry.label)});
-        errdefer gpa.free(summary);
-        const progress = try gpa.print("{f}", .{std.unicode.fmtUtf8(entry.progress)});
-        errdefer gpa.free(progress);
-        const display = try entry.display.dupe(gpa);
-        errdefer display.deinit(gpa);
-        const result = try tools.content.dupeBody(gpa, entry.result);
-        errdefer tools.content.deinitBody(gpa, result);
-        return .{
-            .id = id,
-            .agent = agent,
-            .call_id = call,
-            .tool = tool,
-            .icon = icon,
-            .summary = summary,
-            .progress = progress,
-            .display = display,
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        return owned_mem.dupe(gpa, protocol.Job{
+            .id = try arena.print("{s}/{d}", .{ self.id, entry.id }),
+            .agent = if (entry.agent_id.len > 0) entry.agent_id else self.id,
+            .call_id = entry.call_id,
+            .tool = entry.tool,
+            .icon = entry.icon orelse if (self.currentRegistry().find(entry.tool)) |found| found.icon else null,
+            .summary = try validText(arena, entry.label),
+            .progress = try validText(arena, entry.progress),
+            .display = entry.display,
             .started_ms = entry.started_ms,
             .status = entry.status,
-            .result = result,
+            .result = entry.result,
             .ended_ms = entry.ended_ms,
-        };
+        });
+    }
+
+    /// Returns `text` when it is valid UTF-8. Otherwise returns a copy in
+    /// `arena` with U+FFFD in place of each invalid sequence.
+    fn validText(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+        if (std.unicode.utf8ValidateSlice(text)) return text;
+        return arena.print("{f}", .{std.unicode.fmtUtf8(text)});
     }
 
     fn jobStarted(ctx: *anyopaque, entry: Jobs.Snapshot) void {
@@ -2616,19 +2559,10 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .message = .{ .job_started = job } }) catch unreachable;
     }
 
-    const job_output_tw = tripwire.Module(enum {
-        call,
-        clean,
-    }, std.mem.Allocator.Error);
-
-    const job_finished_tw = tripwire.Module(enum {
-        dupe_body,
-    }, std.mem.Allocator.Error);
-
-    fn jobOutput(ctx: *anyopaque, agent_id: []const u8, id: u32, call_id: []const u8, text: []const u8) void {
+    fn jobOutput(ctx: *anyopaque, agent_id: []const u8, _: u32, call_id: []const u8, text: []const u8) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         // ziglint-ignore: Z026
-        self.postJobOutput(agent_id, id, call_id, text) catch {};
+        self.postJobOutput(agent_id, call_id, text) catch {};
     }
 
     fn jobProgress(
@@ -2645,19 +2579,24 @@ pub const Core = struct {
         self.postProgress(agent_id, id, seq, call_id, tool, summary, progress);
     }
 
-    fn postJobOutput(self: *Core, agent_id: []const u8, _: u32, call_id: []const u8, text: []const u8) !void {
+    fn postJobOutput(self: *Core, agent_id: []const u8, call_id: []const u8, text: []const u8) !void {
         if (call_id.len == 0) return;
-        const owner = try self.gpa.dupe(u8, agent_id);
-        errdefer self.gpa.free(owner);
-        try job_output_tw.check(.call);
-        const call = try self.gpa.dupe(u8, call_id);
-        errdefer self.gpa.free(call);
-        try job_output_tw.check(.clean);
-        const clean = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)});
-        self.events.putUncancelable(self.io, .{ .posted = .{
-            .agent = owner,
-            .message = .{ .tool_output = .{ .call_id = call, .text = clean } },
-        } }) catch unreachable;
+        _ = self.postEvent(try self.outputEvent(agent_id, call_id, text));
+    }
+
+    fn outputEvent(
+        self: *const Core,
+        agent: []const u8,
+        call_id: []const u8,
+        text: []const u8,
+    ) std.mem.Allocator.Error!Event {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const valid = try validText(arena_state.allocator(), text);
+        return self.copyEvent(.posted, .{
+            .agent = agent,
+            .message = .{ .tool_output = .{ .call_id = call_id, .text = valid } },
+        });
     }
 
     fn jobFinished(
@@ -2680,15 +2619,13 @@ pub const Core = struct {
         ended_ms: i64,
     ) !void {
         const wire_id = try self.gpa.print("{s}/{d}", .{ self.id, id });
-        errdefer self.gpa.free(wire_id);
-        try job_finished_tw.check(.dupe_body);
-        const body = try tools.content.dupeBody(self.gpa, result);
-        self.events.putUncancelable(self.io, .{ .message = .{ .job_ended = .{
+        defer self.gpa.free(wire_id);
+        _ = self.postCopy(.message, .{ .job_ended = .{
             .id = wire_id,
             .status = status,
-            .result = body,
+            .result = result,
             .ended_ms = ended_ms,
-        } } }) catch unreachable;
+        } });
     }
 
     fn jobRemoved(ctx: *anyopaque, id: u32) void {
@@ -2707,15 +2644,6 @@ pub const Core = struct {
         _ = self.postEvent(.job_safe_wait);
     }
 
-    fn postAgentMessage(self: *Core, agent_id: []const u8, message: protocol.Message) void {
-        const owner = self.gpa.dupe(u8, agent_id) catch {
-            message.deinit(self.gpa);
-            return;
-        };
-        const posted: JobOutput = .{ .agent = owner, .message = message };
-        _ = self.postEvent(.{ .posted = posted });
-    }
-
     fn jobNestedCall(ctx: *anyopaque, agent_id: []const u8, call: tools.CallEvent) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         self.emitToolCall(agent_id, call);
@@ -2730,7 +2658,7 @@ pub const Core = struct {
     ) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const message = Session.buildNestedStart(self.gpa, call_id, started_ms, call_actions) catch return;
-        self.postAgentMessage(agent_id, message);
+        self.postTo(agent_id, message);
     }
 
     fn jobNestedResult(ctx: *anyopaque, agent_id: []const u8, result: tools.ResultEvent) void {
@@ -2739,13 +2667,42 @@ pub const Core = struct {
     }
 
     pub fn emitToolCall(self: *Core, agent_id: []const u8, call: tools.CallEvent) void {
-        const event = self.buildToolCallEvent(agent_id, call) catch return;
-        _ = self.postEvent(.{ .tool_call = event });
+        const shown: Journal.Assistant.Shown = if (call.hidden) .nothing else if (call.rendered) |rendered| shown: {
+            const renamed = if (rendered.name) |name| !std.mem.eql(u8, name, call.name) else false;
+            break :shown .{ .view = .{
+                .name = if (renamed) rendered.name else null,
+                .icon = rendered.icon,
+                .summary = tools.content.Block.init(self.gpa, rendered.summary) catch return,
+                .body = rendered.body,
+            } };
+        } else .nothing;
+        defer if (shown == .view) shown.view.summary.deinit(self.gpa);
+        _ = self.postCopy(.tool_call, .{
+            .agent = agent_id,
+            .call_id = call.call_id,
+            .parent_call_id = call.parent_call_id,
+            .name = call.name,
+            .args = call.args_json,
+            .shown = shown,
+            .time = call.time,
+        });
     }
 
     pub fn emitToolResult(self: *Core, agent_id: []const u8, result: tools.ResultEvent) void {
-        const event = self.buildToolResultEvent(agent_id, result) catch return;
-        _ = self.postEvent(.{ .tool_result = event });
+        const summary = tools.content.Block.init(self.gpa, result.summary) catch return;
+        defer summary.deinit(self.gpa);
+        _ = self.postCopy(.tool_result, .{
+            .agent = agent_id,
+            .call_id = result.call_id,
+            .parent_call_id = result.parent_call_id,
+            .hidden = result.hidden,
+            .is_error = result.is_error,
+            .summary = summary,
+            .body = result.body,
+            .details = result.details,
+            .time = result.time,
+            .elapsed_ms = result.elapsed_ms,
+        });
     }
 
     pub fn unscopeCallId(self: *const Core, agent_id: []const u8, id: []const u8) []const u8 {
@@ -2754,82 +2711,6 @@ pub const Core = struct {
             return id[agent_id.len + 1 ..];
         }
         return id;
-    }
-
-    fn buildToolCallEvent(
-        self: *const Core,
-        agent_id: []const u8,
-        call: tools.CallEvent,
-    ) std.mem.Allocator.Error!ToolCallEvent {
-        const gpa = self.gpa;
-        const agent = try gpa.dupe(u8, agent_id);
-        errdefer gpa.free(agent);
-        const call_id = try gpa.dupe(u8, call.call_id);
-        errdefer gpa.free(call_id);
-        const parent_call_id = if (call.parent_call_id) |p| try gpa.dupe(u8, p) else null;
-        errdefer if (parent_call_id) |p| gpa.free(p);
-        const name = try gpa.dupe(u8, call.name);
-        errdefer gpa.free(name);
-        const args = if (call.args_json.len > 0) try gpa.dupe(u8, call.args_json) else "";
-        errdefer if (args.len > 0) gpa.free(args);
-        const shown: Journal.Assistant.Shown = if (call.hidden) .nothing else if (call.rendered) |rendered| blk: {
-            const custom = if (rendered.name) |dn|
-                if (!std.mem.eql(u8, dn, call.name)) try gpa.dupe(u8, dn) else null
-            else
-                null;
-            errdefer if (custom) |dn| gpa.free(dn);
-            const icon = if (rendered.icon) |ic| try gpa.dupe(u8, ic) else null;
-            errdefer if (icon) |ic| gpa.free(ic);
-            const call_summary: tools.content.Block = try .init(gpa, rendered.summary);
-            errdefer call_summary.deinit(gpa);
-            const call_body = try tools.content.dupeBody(gpa, rendered.body);
-            break :blk .{ .view = .{
-                .name = custom,
-                .icon = icon,
-                .summary = call_summary,
-                .body = call_body,
-            } };
-        } else .nothing;
-        return .{
-            .agent = agent,
-            .call_id = call_id,
-            .parent_call_id = parent_call_id,
-            .name = name,
-            .args = args,
-            .shown = shown,
-            .time = call.time,
-        };
-    }
-
-    fn buildToolResultEvent(
-        self: *const Core,
-        agent_id: []const u8,
-        result: tools.ResultEvent,
-    ) std.mem.Allocator.Error!ToolResultEvent {
-        const gpa = self.gpa;
-        const agent = try gpa.dupe(u8, agent_id);
-        errdefer gpa.free(agent);
-        const call_id = try gpa.dupe(u8, result.call_id);
-        errdefer gpa.free(call_id);
-        const parent_call_id = if (result.parent_call_id) |p| try gpa.dupe(u8, p) else null;
-        errdefer if (parent_call_id) |p| gpa.free(p);
-        const summary: tools.content.Block = try .init(gpa, result.summary);
-        errdefer summary.deinit(gpa);
-        const body = try tools.content.dupeBody(gpa, result.body);
-        errdefer tools.content.deinitBody(gpa, body);
-        const details = if (result.details.len > 0) try gpa.dupe(u8, result.details) else "";
-        return .{
-            .agent = agent,
-            .call_id = call_id,
-            .parent_call_id = parent_call_id,
-            .hidden = result.hidden,
-            .is_error = result.is_error,
-            .summary = summary,
-            .body = body,
-            .details = details,
-            .time = result.time,
-            .elapsed_ms = result.elapsed_ms,
-        };
     }
 
     fn jobEnded(
@@ -2910,6 +2791,20 @@ pub const Core = struct {
         return true;
     }
 
+    fn copyEvent(
+        self: *const Core,
+        comptime tag: std.meta.Tag(Event),
+        payload: @FieldType(Event, @tagName(tag)),
+    ) std.mem.Allocator.Error!Event {
+        return @unionInit(Event, @tagName(tag), try owned_mem.dupe(self.gpa, payload));
+    }
+
+    /// Posts a copy of `payload`. Returns false when memory runs out or the
+    /// loop takes no more events.
+    fn postCopy(self: *Core, comptime tag: std.meta.Tag(Event), payload: @FieldType(Event, @tagName(tag))) bool {
+        return self.postEvent(self.copyEvent(tag, payload) catch return false);
+    }
+
     pub fn postDisplay(self: *Core, event: DisplayEvent) bool {
         return self.postEvent(.{ .display = event });
     }
@@ -2925,23 +2820,25 @@ pub const Core = struct {
                     if (self.reload) |reload| reload.discard(reload.ctx, ready.outcome.ready.token);
                 }
             },
-            .ui_reloaded => |reloaded| reloaded.deinit(self.gpa),
-            .message => |message| message.deinit(self.gpa),
+            inline .ui_reloaded,
+            .message,
+            .posted,
+            .display,
+            .auxiliary_usage,
+            .tool_call,
+            .tool_result,
+            .render_progress,
+            .progress_rendered,
+            .wake,
+            .trigger,
+            .compact,
+            .activity,
+            .retry,
+            .compacting,
+            => |payload| owned_mem.deinit(self.gpa, payload),
             .agent_message => |tagged| tagged.message.deinit(self.gpa),
-            .posted => |out| out.deinit(self.gpa),
-            .display => |disp| disp.deinit(self.gpa),
-            .auxiliary_usage => |used| used.deinit(self.gpa),
-            .tool_call => |call| call.deinit(self.gpa),
-            .tool_result => |result| result.deinit(self.gpa),
-            .render_progress => |work| work.deinit(self.gpa),
-            .progress_rendered => |out| if (out) |value| value.deinit(self.gpa),
+            .search_done => |done| owned_mem.deinit(self.gpa, done.outcome),
             .jobs_resumed, .call_finished => {},
-            .wake => |given| given.deinit(self.gpa),
-            .trigger => |asked| {
-                self.gpa.free(asked.agent);
-                self.gpa.free(asked.call_id);
-                self.gpa.free(asked.name);
-            },
             .ui_action_cancel => {},
             .ui_action => |req| {
                 self.gpa.free(req.targets);
@@ -2949,19 +2846,6 @@ pub const Core = struct {
                 self.gpa.free(req.name);
                 self.gpa.free(req.args);
             },
-            .compact => |asked| {
-                self.gpa.free(asked.agent);
-                self.gpa.free(asked.instructions);
-            },
-            .activity => |set| {
-                self.gpa.free(set.agent);
-                self.gpa.free(set.text);
-            },
-            .retry => |set| {
-                self.gpa.free(set.agent);
-                if (set.retry) |retry| retry.deinit(self.gpa);
-            },
-            .compacting => |set| self.gpa.free(set.agent),
             .dialog_opened => |open| open.dialog.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |ending| for (ending.prompts.items()) |prompt| prompt.deinit(self.gpa),
@@ -2997,7 +2881,6 @@ pub const Core = struct {
             .action_ended => |ended| ended.outcome.deinit(self.gpa),
             .content_ready => |job| job.destroy(self.gpa),
             .transcribe_prompt_done => |done| done.deinit(self.gpa),
-            .search_done => |done| owned_mem.deinit(self.gpa, done.outcome),
             .delivered,
             .stale,
             .marked,
@@ -3599,22 +3482,7 @@ pub const Core = struct {
     }
 
     fn postTrigger(self: *Core, agent: []const u8, call_id: []const u8, name: []const u8) bool {
-        const owned_agent = self.gpa.dupe(u8, agent) catch return false;
-        const owned_call = self.gpa.dupe(u8, call_id) catch {
-            self.gpa.free(owned_agent);
-            return false;
-        };
-        const owned_name = self.gpa.dupe(u8, name) catch {
-            self.gpa.free(owned_agent);
-            self.gpa.free(owned_call);
-            return false;
-        };
-        self.events.putUncancelable(self.io, .{ .trigger = .{
-            .agent = owned_agent,
-            .call_id = owned_call,
-            .name = owned_name,
-        } }) catch unreachable;
-        return true;
+        return self.postCopy(.trigger, .{ .agent = agent, .call_id = call_id, .name = name });
     }
 
     /// Replaces the attached-UI snapshot used by `runUiAction`. Owned by the loop.
@@ -3640,28 +3508,17 @@ pub const Core = struct {
     ) ?UiCall {
         if (!self.loop_running.load(.acquire)) return null;
         const targets = self.uiTargets(target_serial, ui_name, action_name) orelse return null;
-        const owned_ui = self.gpa.dupe(u8, ui_name) catch {
+        const strings = owned_mem.dupe(self.gpa, [_][]const u8{ ui_name, action_name, args_json }) catch {
             self.gpa.free(targets);
-            return null;
-        };
-        const owned_name = self.gpa.dupe(u8, action_name) catch {
-            self.gpa.free(targets);
-            self.gpa.free(owned_ui);
-            return null;
-        };
-        const owned_args = self.gpa.dupe(u8, args_json) catch {
-            self.gpa.free(targets);
-            self.gpa.free(owned_ui);
-            self.gpa.free(owned_name);
             return null;
         };
         const id = self.next_ui_call.fetchAdd(1, .monotonic);
         self.events.putUncancelable(self.io, .{ .ui_action = .{
             .call = id,
             .targets = targets,
-            .ui = owned_ui,
-            .name = owned_name,
-            .args = owned_args,
+            .ui = strings[0],
+            .name = strings[1],
+            .args = strings[2],
             .handler = handler,
         } }) catch unreachable;
         return .{ .id = id, .targets = @intCast(targets.len) };
@@ -3707,16 +3564,7 @@ pub const Core = struct {
     pub fn compactAgent(self: *Core, agent: []const u8, instructions: []const u8) bool {
         if (!self.loop_running.load(.acquire)) return false;
         if (!self.canRun(agent, actions.compact.name)) return false;
-        const owned_agent = self.gpa.dupe(u8, agent) catch return false;
-        const owned_instructions = self.gpa.dupe(u8, instructions) catch {
-            self.gpa.free(owned_agent);
-            return false;
-        };
-        self.events.putUncancelable(self.io, .{ .compact = .{
-            .agent = owned_agent,
-            .instructions = owned_instructions,
-        } }) catch unreachable;
-        return true;
+        return self.postCopy(.compact, .{ .agent = agent, .instructions = instructions });
     }
 
     /// Opens a dialog and returns its id. Callable from any task. Copies
@@ -4155,67 +4003,52 @@ pub const Core = struct {
 
     /// Transcribes `prompt_send.audio` on a worker task and posts the resulting voice prompt back to the loop.
     pub fn runTranscribePrompt(self: *Core, task: *TranscribePromptTask) void {
-        defer self.gpa.destroy(task);
-        defer self.gpa.free(task.audio_data);
-        defer self.gpa.free(task.media_type);
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const result = self.transcribe(arena, .{
-            .data = task.audio_data,
-            .media_type = task.media_type,
-            .abort = task.abort,
-        });
-        const outcome: TranscribePromptDone.Outcome = switch (result) {
-            .ok => |reply| blk: {
-                const transcript = std.mem.trim(u8, reply.text, &std.ascii.whitespace);
-                const combined = combinePromptText(self.gpa, task.text, transcript) catch {
-                    freeTaskPromptPayload(self.gpa, task);
-                    break :blk .{ .err = self.gpa.dupe(u8, "out of memory") catch "" };
-                };
-                self.gpa.free(task.text);
-                if (std.mem.trim(u8, combined, &std.ascii.whitespace).len == 0 and task.images.len == 0) {
-                    self.gpa.free(combined);
-                    self.gpa.free(task.images);
-                    break :blk .{ .err = self.gpa.dupe(u8, "transcription returned empty text") catch "" };
-                }
-                break :blk .{ .ok = .{
-                    .text = combined,
-                    .images = task.images,
-                    .medium = .voice,
-                    .typed = combined.len - transcript.len,
-                } };
-            },
-            .err => |msg| blk: {
-                freeTaskPromptPayload(self.gpa, task);
-                break :blk .{ .err = self.gpa.dupe(u8, msg) catch "" };
-            },
-            .oom => blk: {
-                freeTaskPromptPayload(self.gpa, task);
-                break :blk .{ .err = self.gpa.dupe(u8, "out of memory") catch "" };
-            },
-        };
+        defer task.deinit(self.gpa);
+        const outcome = self.transcribeTask(task) catch
+            TranscribePromptDone.Outcome{ .err = self.gpa.dupe(u8, "out of memory") catch "" };
         self.events.putUncancelable(self.io, .{ .transcribe_prompt_done = .{
             .reply = task.reply,
             .agent = task.agent,
             .interrupt = task.interrupt,
             .outcome = outcome,
         } }) catch unreachable;
+        task.agent = &.{};
+    }
+
+    /// Moves the images of `task` to the prompt when it succeeds.
+    fn transcribeTask(self: *Core, task: *TranscribePromptTask) std.mem.Allocator.Error!TranscribePromptDone.Outcome {
+        const gpa = self.gpa;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const reply = switch (self.transcribe(arena_state.allocator(), .{
+            .data = task.audio_data,
+            .media_type = task.media_type,
+            .abort = task.abort,
+        })) {
+            .ok => |reply| reply,
+            .err => |message| return .{ .err = try gpa.dupe(u8, message) },
+            .oom => return error.OutOfMemory,
+        };
+        const transcript = std.mem.trim(u8, reply.text, &std.ascii.whitespace);
+        const combined = try combinePromptText(gpa, task.text, transcript);
+        if (std.mem.trim(u8, combined, &std.ascii.whitespace).len == 0 and task.images.len == 0) {
+            gpa.free(combined);
+            return .{ .err = try gpa.dupe(u8, "transcription returned empty text") };
+        }
+        const images = task.images;
+        task.images = &.{};
+        return .{ .ok = .{
+            .text = combined,
+            .images = images,
+            .medium = .voice,
+            .typed = combined.len - transcript.len,
+        } };
     }
 
     fn combinePromptText(gpa: std.mem.Allocator, prefix: []const u8, transcript: []const u8) ![]u8 {
         if (prefix.len == 0) return gpa.dupe(u8, transcript);
         if (transcript.len == 0) return gpa.dupe(u8, prefix);
         return std.mem.concat(gpa, u8, &.{ prefix, "\n", transcript });
-    }
-
-    fn freeTaskPromptPayload(gpa: std.mem.Allocator, task: *TranscribePromptTask) void {
-        gpa.free(task.text);
-        for (task.images) |img| {
-            gpa.free(img.media_type);
-            gpa.free(img.data);
-        }
-        gpa.free(task.images);
     }
 
     pub fn endedDelivery(self: *Core) dialogs.Ended {
@@ -4290,12 +4123,8 @@ pub const Core = struct {
         content_bundle: tools.content.Bundle,
         alert: ?tools.Notify.Alert,
     ) void {
-        const copy = content_bundle.dupe(self.gpa) catch return;
-        const alert_copy = dupeAlert(self.gpa, alert) catch {
-            copy.deinit(self.gpa);
-            return;
-        };
-        self.send(.{ .notice = .{ .kind = kind, .content = copy, .alert = alert_copy } });
+        const notice = copyNotice(self.gpa, kind, content_bundle, alert) catch return;
+        self.send(.{ .notice = notice });
     }
 
     /// Resumes interrupted or paused runs after startup completes.
@@ -4465,32 +4294,9 @@ pub const Core = struct {
         history: []const Message,
     ) std.mem.Allocator.Error![]const Message {
         const out = try arena.alloc(Message, history.len + 1);
-        for (history, out[0..history.len]) |msg, *dst| dst.* = try dupeMessage(arena, msg);
+        for (history, out[0..history.len]) |msg, *dst| dst.* = try owned_mem.dupe(arena, msg);
         out[history.len] = .{ .user = .{ .text = "." } };
         return out;
-    }
-
-    fn dupeMessage(arena: std.mem.Allocator, msg: Message) std.mem.Allocator.Error!Message {
-        return switch (msg) {
-            .user => |prompt| .{ .user = try prompt.dupe(arena) },
-            .summary => |text| .{ .summary = try arena.dupe(u8, text) },
-            .post => |posted| .{ .post = try posted.dupe(arena) },
-            .tool_result => |res| .{ .tool_result = .{
-                .call_id = try arena.dupe(u8, res.call_id),
-                .text = try arena.dupe(u8, res.text),
-                .images = try provider.dupeImages(arena, res.images),
-            } },
-            .assistant => |said| blk: {
-                const calls = try arena.alloc(ToolCall, said.tool_calls.len);
-                for (said.tool_calls, calls) |call, *dst| dst.* = try call.dupe(arena);
-                break :blk .{ .assistant = .{
-                    .text = try arena.dupe(u8, said.text),
-                    .thinking = try arena.dupe(u8, said.thinking),
-                    .tool_calls = calls,
-                    .state = if (said.state) |st| try st.dupe(arena) else null,
-                } };
-            },
-        };
     }
 
     pub fn prepareReload(self: *Core, reply: Loop.Reply) void {
@@ -4545,19 +4351,11 @@ pub const Core = struct {
             .err,
             notes.arena.print("the UI {s} has no option {s}", .{ work.name, path }) catch continue,
         );
-        const options = try self.gpa.dupe(u8, changed.options_json);
-        errdefer self.gpa.free(options);
-        const copied_notes = try self.gpa.alloc(Notice, notes.list.items.len);
-        var copied: usize = 0;
-        errdefer {
-            for (copied_notes[0..copied]) |done| done.content.deinit(self.gpa);
-            self.gpa.free(copied_notes);
-        }
-        for (notes.list.items, copied_notes) |item, *dst| {
-            dst.* = .{ .kind = item.kind, .content = try item.content.dupe(self.gpa) };
-            copied += 1;
-        }
-        return .{ .serial = work.serial, .options = options, .notices = copied_notes };
+        return owned_mem.dupe(self.gpa, UiReloaded{
+            .serial = work.serial,
+            .options = changed.options_json,
+            .notices = notes.list.items,
+        });
     }
 
     /// Shows the output of a running call, on any task. The tool never waits
@@ -4574,31 +4372,29 @@ pub const Core = struct {
     ) void {
         if (call_id.len == 0) return;
         const clean = std.mem.trim(u8, std.mem.sliceTo(text, '\n'), " \t\r");
-        if (self.currentRegistry().hasRenderProgress(tool)) {
-            const borrowed: RenderProgress = .{
-                .agent = agent,
-                .job_id = job_id,
-                .seq = seq,
-                .call_id = call_id,
-                .tool = tool,
-                .summary = summary,
-                .text = clean,
-            };
-            const work = borrowed.dupe(self.gpa) catch return;
-            self.events.put(self.io, .{ .render_progress = work }) catch work.deinit(self.gpa);
-            return;
+        const event = self.progressEvent(.{
+            .agent = agent,
+            .job_id = job_id,
+            .seq = seq,
+            .call_id = call_id,
+            .tool = tool,
+            .summary = summary,
+            .text = clean,
+        }) catch return;
+        self.events.put(self.io, event) catch self.discardEvent(event);
+    }
+
+    fn progressEvent(self: *const Core, progress: RenderProgress) std.mem.Allocator.Error!Event {
+        if (self.currentRegistry().hasRenderProgress(progress.tool)) {
+            return .{ .render_progress = try progress.dupe(self.gpa) };
         }
-        const owner = self.gpa.dupe(u8, agent) catch return;
-        const cid = self.gpa.dupe(u8, call_id) catch return self.gpa.free(owner);
-        const copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(clean)}) catch {
-            self.gpa.free(cid);
-            return self.gpa.free(owner);
-        };
-        const posted: JobOutput = .{
-            .agent = owner,
-            .message = .{ .tool_progress = .{ .call_id = cid, .text = copy } },
-        };
-        self.events.put(self.io, .{ .posted = posted }) catch posted.deinit(self.gpa);
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const text = try validText(arena_state.allocator(), progress.text);
+        return self.copyEvent(.posted, .{
+            .agent = progress.agent,
+            .message = .{ .tool_progress = .{ .call_id = progress.call_id, .text = text } },
+        });
     }
 
     /// Jobs of a restarted core to start again from their continue steps.
@@ -4670,58 +4466,24 @@ pub const Core = struct {
             .session = if (self.recorded()) self.id else null,
             .tools = .{ .registry = self.currentRegistry() },
         };
-        const block: protocol.Block = blk: {
-            const shown = self.currentRegistry().renderProgress(arena, render_ctx, work.tool, .{
-                .summary = work.summary,
-                .progress = work.text,
-            }) catch null;
-            if (shown) |spans| {
-                break :blk protocol.Block.init(self.gpa, spans) catch .{};
-            }
-            break :blk .{};
-        };
+        const shown = self.currentRegistry().renderProgress(arena, render_ctx, work.tool, .{
+            .summary = work.summary,
+            .progress = work.text,
+        }) catch null;
+        const block: protocol.Block = if (shown) |spans| protocol.Block.init(arena, spans) catch .{} else .{};
         if (work.job_id) |jid| self.jobs.setDisplay(jid, work.seq, block);
-        const owner = self.gpa.dupe(u8, work.agent) catch {
-            block.deinit(self.gpa);
-            self.events.putUncancelable(self.io, .{ .progress_rendered = null }) catch unreachable;
-            return;
-        };
-        const cid = self.gpa.dupe(u8, work.call_id) catch {
-            self.gpa.free(owner);
-            block.deinit(self.gpa);
-            self.events.putUncancelable(self.io, .{ .progress_rendered = null }) catch unreachable;
-            return;
-        };
-        const text_copy = self.gpa.dupe(u8, work.text) catch {
-            self.gpa.free(owner);
-            self.gpa.free(cid);
-            block.deinit(self.gpa);
-            self.events.putUncancelable(self.io, .{ .progress_rendered = null }) catch unreachable;
-            return;
-        };
-        self.events.putUncancelable(self.io, .{ .progress_rendered = .{
-            .agent = owner,
-            .message = .{ .tool_progress = .{ .call_id = cid, .text = text_copy, .display = block } },
-        } }) catch unreachable;
+        const rendered = owned_mem.dupe(self.gpa, JobOutput{
+            .agent = work.agent,
+            .message = .{ .tool_progress = .{ .call_id = work.call_id, .text = work.text, .display = block } },
+        }) catch null;
+        self.events.putUncancelable(self.io, .{ .progress_rendered = rendered }) catch unreachable;
     }
 
     /// Shows the live output of the call `call_id` of the agent `agent`
     /// from any task. Drops it when the loop is behind.
     pub fn postOutput(self: *Core, agent: []const u8, call_id: []const u8, text: []const u8) void {
-        const owner = self.gpa.dupe(u8, agent) catch return;
-        const id = self.gpa.dupe(u8, call_id) catch return self.gpa.free(owner);
-        const copy = if (std.unicode.utf8ValidateSlice(text))
-            self.gpa.dupe(u8, text) catch {
-                self.gpa.free(id);
-                return self.gpa.free(owner);
-            }
-        else
-            self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch {
-                self.gpa.free(id);
-                return self.gpa.free(owner);
-            };
-        const posted: JobOutput = .{ .agent = owner, .message = .{ .tool_output = .{ .call_id = id, .text = copy } } };
-        self.events.tryPut(self.io, .{ .posted = posted }) catch posted.deinit(self.gpa);
+        const event = self.outputEvent(agent, call_id, text) catch return;
+        self.events.tryPut(self.io, event) catch self.discardEvent(event);
     }
 
     /// Sends `message` to the subscribers of the agent `agent`, from any
@@ -4744,47 +4506,34 @@ pub const Core = struct {
         content_bundle: tools.content.Bundle,
         alert: ?tools.Notify.Alert,
     ) void {
-        const copy = content_bundle.dupe(self.gpa) catch return;
-        const alert_copy = dupeAlert(self.gpa, alert) catch {
-            copy.deinit(self.gpa);
-            return;
-        };
-        self.postTo(agent, .{ .notice = .{ .kind = kind, .content = copy, .alert = alert_copy } });
+        const notice = copyNotice(self.gpa, kind, content_bundle, alert) catch return;
+        self.postTo(agent, .{ .notice = notice });
     }
 
-    fn dupeAlert(gpa: std.mem.Allocator, alert: ?tools.Notify.Alert) std.mem.Allocator.Error!?Notice.Alert {
-        const raw = alert orelse return null;
-        const body = try gpa.dupe(u8, raw.body);
-        errdefer gpa.free(body);
-        const title = if (raw.title) |t| try gpa.dupe(u8, t) else null;
-        return .{ .title = title, .body = body };
+    fn copyNotice(
+        gpa: std.mem.Allocator,
+        kind: Notice.Kind,
+        content_bundle: tools.content.Bundle,
+        alert: ?tools.Notify.Alert,
+    ) std.mem.Allocator.Error!Notice {
+        return owned_mem.dupe(gpa, Notice{
+            .kind = kind,
+            .content = content_bundle,
+            .alert = if (alert) |raw| .{ .title = raw.title, .body = raw.body } else null,
+        });
     }
 
     /// Sets the text of the activity of the turn of the agent `agent`, on
     /// any task.
     pub fn setActivity(self: *Core, agent: []const u8, text: []const u8) void {
-        const id = self.gpa.dupe(u8, agent) catch return;
-        const copy = self.gpa.dupe(u8, text) catch return self.gpa.free(id);
-        self.events.put(self.io, .{ .activity = .{ .agent = id, .text = copy } }) catch {
-            self.gpa.free(id);
-            self.gpa.free(copy);
-        };
+        const event = self.copyEvent(.activity, .{ .agent = agent, .text = text }) catch return;
+        self.events.put(self.io, event) catch self.discardEvent(event);
     }
 
     /// Sets or clears the retry state of the agent `agent`.
     pub fn setRetry(self: *Core, agent: []const u8, retry: ?protocol.Retry) void {
-        const id = self.gpa.dupe(u8, agent) catch return;
-        const owned: ?protocol.Retry = if (retry) |value| .{
-            .attempt = value.attempt,
-            .max_attempts = value.max_attempts,
-            .next_attempt_ms = value.next_attempt_ms,
-            .reason = self.gpa.dupe(u8, value.reason) catch return self.gpa.free(id),
-            .compaction = value.compaction,
-        } else null;
-        self.events.put(self.io, .{ .retry = .{ .agent = id, .retry = owned } }) catch {
-            self.gpa.free(id);
-            if (owned) |kept| kept.deinit(self.gpa);
-        };
+        const event = self.copyEvent(.retry, .{ .agent = agent, .retry = retry }) catch return;
+        self.events.put(self.io, event) catch self.discardEvent(event);
     }
 
     pub fn setCompacting(self: *Core, agent: []const u8, now: bool) void {
@@ -5732,22 +5481,11 @@ pub const Core = struct {
         }
 
         pub fn dupe(self: Post, gpa: std.mem.Allocator) std.mem.Allocator.Error!Post {
-            var out = self;
-            out.name = if (self.name.len > 0) try gpa.dupe(u8, self.name) else "";
-            errdefer if (out.name.len > 0) gpa.free(out.name);
-            out.text = if (self.text.len > 0) try gpa.dupe(u8, self.text) else "";
-            errdefer if (out.text.len > 0) gpa.free(out.text);
-            out.data = if (self.data) |data| try gpa.dupe(u8, data) else null;
-            errdefer if (out.data) |data| gpa.free(data);
-            out.from = if (self.from.len > 0) try gpa.dupe(u8, self.from) else "";
-            return out;
+            return owned_mem.dupe(gpa, self);
         }
 
         pub fn deinit(self: Post, gpa: std.mem.Allocator) void {
-            if (self.name.len > 0) gpa.free(self.name);
-            if (self.text.len > 0) gpa.free(self.text);
-            if (self.data) |data| gpa.free(data);
-            if (self.from.len > 0) gpa.free(self.from);
+            owned_mem.deinit(gpa, self);
         }
     };
 
@@ -6049,25 +5787,12 @@ const Notes = struct {
     list: std.ArrayList(Notice) = .empty,
 
     fn notify(self: *Notes) tools.Notify {
-        return .{ .ctx = self, .send = send, .send_bundle = sendBundle };
+        return .{ .ctx = self, .send = send };
     }
 
     fn send(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
         const self: *Notes = @ptrCast(@alignCast(ctx));
         self.add(kindOf(level), text);
-    }
-
-    fn sendBundle(
-        ctx: *anyopaque,
-        level: tools.Notify.Level,
-        content_bundle: tools.content.Bundle,
-        alert: ?tools.Notify.Alert,
-    ) void {
-        const self: *Notes = @ptrCast(@alignCast(ctx));
-        const copy = content_bundle.dupe(self.arena) catch return;
-        const alert_copy = Core.dupeAlert(self.arena, alert) catch return;
-        // ziglint-ignore: Z026 -- best-effort startup notice capture on OOM
-        self.list.append(self.arena, .{ .kind = kindOf(level), .content = copy, .alert = alert_copy }) catch {};
     }
 
     fn kindOf(level: tools.Notify.Level) Notice.Kind {
@@ -31174,21 +30899,6 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
                 .place = harness.core.root.place,
             }));
             try Session.create_tw.end(.reset);
-        }
-
-        {
-            defer Core.job_output_tw.reset();
-            for (std.meta.tags(Core.job_output_tw.FailPoint)) |point| {
-                Core.job_output_tw.errorAlways(point, error.OutOfMemory);
-                Core.jobOutput(harness.core, harness.core.id, 1, "c1", "chunk");
-                try Core.job_output_tw.end(.reset);
-            }
-        }
-        {
-            defer Core.job_finished_tw.reset();
-            Core.job_finished_tw.errorAlways(.dupe_body, error.OutOfMemory);
-            Core.jobFinished(harness.core, 1, .completed, &.{}, 0);
-            try Core.job_finished_tw.end(.reset);
         }
     }
 }

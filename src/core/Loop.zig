@@ -279,14 +279,9 @@ const Clients = struct {
             deep.deinit(gpa, self.actions);
             gpa.free(self.raw_options);
             freeAccept(gpa, self.option_maps);
-            freeNotes(gpa, self.notes);
+            deep.deinit(gpa, self.notes);
         }
     };
-
-    fn freeNotes(gpa: Allocator, notes: []const Notice) void {
-        for (notes) |note| note.content.deinit(gpa);
-        gpa.free(notes);
-    }
 
     const Events = std.enums.EnumSet(protocol.Event);
 
@@ -5653,7 +5648,8 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
     };
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = reply } };
     pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = outcome } }, .exempt);
-    const notes = copyNotes(gpa, attached.notes, self.clock()) catch &.{};
+    for (attached.notes) |*note| note.time = self.clock();
+    const notes: []const Notice = deep.dupe(gpa, attached.notes) catch &.{};
     self.clients.uis.appendAssumeCapacity(.{
         .peer = pending.peer,
         .name = pending.name,
@@ -5687,20 +5683,6 @@ fn resendActionsTo(self: *Loop, peer: Peer) void {
     }
 }
 
-fn copyNotes(gpa: Allocator, notes: @FieldType(Core.Attached, "notes"), time: i64) Allocator.Error![]const Notice {
-    const copies = try gpa.alloc(Notice, notes.len);
-    var done: usize = 0;
-    errdefer {
-        for (copies[0..done]) |copy| copy.content.deinit(gpa);
-        gpa.free(copies);
-    }
-    for (notes, copies) |note, *copy| {
-        copy.* = .{ .kind = note.kind, .content = try note.content.dupe(gpa), .time = time };
-        done += 1;
-    }
-    return copies;
-}
-
 /// Sends `peer` the open dialogs, and the notices and returned prompts
 /// that wait for it: the core's problems, those that no attached UI got, and
 /// the notes of its attach. Sends the running jobs too unless `peer` is
@@ -5726,15 +5708,15 @@ fn sendUiNotes(self: *Loop, peer: Peer) void {
     const ui = &self.clients.uis.items[index];
     const notes = ui.notes;
     ui.notes = &.{};
-    defer Clients.freeNotes(gpa, notes);
+    defer deep.deinit(gpa, notes);
     const before = self.clients.focus(peer, null, .full);
     defer self.clients.unfocus(before);
     for (notes) |note| {
-        const copy = note.content.dupe(gpa) catch {
+        const copy = deep.dupe(gpa, note) catch {
             self.lose(self.rootAgent(), .notice);
             continue;
         };
-        self.send(.{ .notice = .{ .kind = note.kind, .content = copy, .time = note.time } });
+        self.send(.{ .notice = copy });
     }
 }
 
