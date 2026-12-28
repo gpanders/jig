@@ -137,6 +137,18 @@ test "a documented command with an unknown option or subcommand is reported" {
     }
 }
 
+test "docs/web.md lists every endpoint of the web server" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const page = try Io.Dir.cwd().readFileAlloc(testing.io, "docs/web.md", arena, .limited(1 << 20));
+    for (web.routes) |route| {
+        const row = try arena.print("| `{t} {s}` |", .{ route.method, route.path });
+        errdefer std.debug.print("docs/web.md does not list {t} {s}\n", .{ route.method, route.path });
+        try testing.expect(std.mem.find(u8, page, row) != null);
+    }
+}
+
 test "jig accepts the commands and options in the documentation" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

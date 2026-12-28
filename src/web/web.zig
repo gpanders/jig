@@ -44,14 +44,37 @@ const DiskAsset = struct {
 
 const asset_cache_control = "private, no-cache";
 
-const api_get_paths: std.StaticStringMap(void) = .initComptime(.{
-    .{ "/events", {} },
-    .{ "/sessions", {} },
-    .{ "/status", {} },
-    .{ "/dirs", {} },
-    .{ "/search", {} },
-    .{ "/push", {} },
-});
+/// An endpoint of the HTTP API. Every endpoint needs the token.
+pub const Route = struct {
+    method: http.Method,
+    path: []const u8,
+    respond: *const fn (self: *App, arena: Allocator, req: *http.Server.Request, query_raw: []const u8) void,
+    /// The response takes over the connection, which closes after it.
+    takes_connection: bool = false,
+
+    fn find(method: http.Method, path: []const u8) ?Route {
+        for (routes) |route| {
+            if (route.method == method and std.mem.eql(u8, route.path, path)) return route;
+        }
+        return null;
+    }
+};
+
+pub const routes = [_]Route{
+    .{ .method = .GET, .path = "/events", .respond = App.handleEvents, .takes_connection = true },
+    .{ .method = .GET, .path = "/sessions", .respond = App.handleSessions },
+    .{ .method = .GET, .path = "/status", .respond = App.handleStatus },
+    .{ .method = .GET, .path = "/push", .respond = App.handlePushKey },
+    .{ .method = .GET, .path = "/dirs", .respond = App.handleDirs },
+    .{ .method = .GET, .path = "/search", .respond = App.handleSearch },
+    .{ .method = .POST, .path = "/rpc", .respond = App.handleRpc },
+    .{ .method = .POST, .path = "/open", .respond = App.handleOpen },
+    .{ .method = .POST, .path = "/unload", .respond = App.handleUnload },
+    .{ .method = .POST, .path = "/push", .respond = App.handlePushAdd },
+    .{ .method = .POST, .path = "/push/remove", .respond = App.handlePushRemove },
+    .{ .method = .POST, .path = "/reload", .respond = App.handleReload },
+    .{ .method = .DELETE, .path = "/sessions", .respond = App.handleDelete },
+};
 
 fn comptimeEtag(comptime data: []const u8, comptime suffix: []const u8) []const u8 {
     comptime {
@@ -896,31 +919,26 @@ pub const App = struct {
         const method = req.head.method;
         const keep_alive = req.head.keep_alive;
 
-        const is_static = method == .GET and !api_get_paths.has(path);
-
-        if (!self.hostAllowed(req) or (!is_static and !self.tokenAllowed(arena, query_raw))) {
+        const route: ?Route = .find(method, path);
+        const is_file = route == null and method == .GET;
+        if (!self.hostAllowed(req) or (!is_file and !self.tokenAllowed(arena, query_raw))) {
             respondText(req, .forbidden, "forbidden\n");
             return false;
         }
 
-        if (method == .GET) {
-            if (std.mem.eql(u8, path, "/events")) {
-                self.handleEvents(arena, req, query_raw);
+        if (route) |found| {
+            found.respond(self, arena, req, query_raw);
+            return keep_alive and !found.takes_connection and !self.stop_requested.load(.acquire);
+        }
+        switch (method) {
+            .GET => self.handleFile(arena, req, path),
+            .POST, .DELETE => respondText(req, .not_found, "not found\n"),
+            else => {
+                respondText(req, .method_not_allowed, "method not allowed\n");
                 return false;
-            }
-            self.handleGet(arena, req, path, query_raw);
-            return keep_alive;
+            },
         }
-        if (method == .POST) {
-            self.handlePost(arena, req, path, query_raw);
-            return keep_alive and !self.stop_requested.load(.acquire);
-        }
-        if (method == .DELETE) {
-            self.handleDelete(arena, req, path, query_raw);
-            return keep_alive;
-        }
-        respondText(req, .method_not_allowed, "method not allowed\n");
-        return false;
+        return keep_alive;
     }
 
     fn hostAllowed(self: *const App, req: *const http.Server.Request) bool {
@@ -940,49 +958,48 @@ pub const App = struct {
         return constantTimeEql(found, self.token);
     }
 
-    fn handleGet(
-        self: *App,
-        arena: Allocator,
-        req: *http.Server.Request,
-        path: []const u8,
-        query_raw: []const u8,
-    ) void {
-        if (std.mem.eql(u8, path, "/sessions")) {
-            const all_val = (queryParam(arena, query_raw, "all") catch null) orelse "0";
-            const show_all = std.mem.eql(u8, all_val, "1") or std.mem.eql(u8, all_val, "true");
-            const cwd = (queryParam(arena, query_raw, "cwd") catch null) orelse "";
-            const body = self.cores.listSessionsJson(arena, show_all, cwd) catch {
-                return respondText(req, .internal_server_error, "failed to list sessions\n");
-            };
-            return respondJson(req, .ok, body);
-        }
-        if (std.mem.eql(u8, path, "/status")) {
-            const body = self.cores.liveStatusJson(arena) catch {
-                return respondText(req, .internal_server_error, "failed to query status\n");
-            };
-            return respondJson(req, .ok, body);
-        }
-        if (std.mem.eql(u8, path, "/push")) {
-            const push = if (self.push) |*push| push else return respondText(req, .not_found, "push is off\n");
-            const body = std.json.Stringify.valueAlloc(arena, .{ .key = &push.subscribers.publicKey() }, .{}) catch {
-                return respondText(req, .internal_server_error, "oom\n");
-            };
-            return respondJson(req, .ok, body);
-        }
-        if (std.mem.eql(u8, path, "/dirs")) {
-            const raw = (queryParam(arena, query_raw, "path") catch null) orelse "";
-            const body = listDirsJson(arena, self.io, self.env, raw) catch {
-                return respondText(req, .internal_server_error, "failed to list directories\n");
-            };
-            return respondJson(req, .ok, body);
-        }
-        if (std.mem.eql(u8, path, "/search")) {
-            const raw = (queryParam(arena, query_raw, "q") catch null) orelse "";
-            const body = self.searchSessionsJson(arena, raw) catch {
-                return respondText(req, .internal_server_error, "failed to search sessions\n");
-            };
-            return respondJson(req, .ok, body);
-        }
+    fn handleSessions(self: *App, arena: Allocator, req: *http.Server.Request, query_raw: []const u8) void {
+        const all_val = (queryParam(arena, query_raw, "all") catch null) orelse "0";
+        const show_all = std.mem.eql(u8, all_val, "1") or std.mem.eql(u8, all_val, "true");
+        const cwd = (queryParam(arena, query_raw, "cwd") catch null) orelse "";
+        const body = self.cores.listSessionsJson(arena, show_all, cwd) catch {
+            return respondText(req, .internal_server_error, "failed to list sessions\n");
+        };
+        return respondJson(req, .ok, body);
+    }
+
+    fn handleStatus(self: *App, arena: Allocator, req: *http.Server.Request, _: []const u8) void {
+        const body = self.cores.liveStatusJson(arena) catch {
+            return respondText(req, .internal_server_error, "failed to query status\n");
+        };
+        return respondJson(req, .ok, body);
+    }
+
+    fn handlePushKey(self: *App, arena: Allocator, req: *http.Server.Request, _: []const u8) void {
+        const push = if (self.push) |*push| push else return respondText(req, .not_found, "push is off\n");
+        const body = std.json.Stringify.valueAlloc(arena, .{ .key = &push.subscribers.publicKey() }, .{}) catch {
+            return respondText(req, .internal_server_error, "oom\n");
+        };
+        return respondJson(req, .ok, body);
+    }
+
+    fn handleDirs(self: *App, arena: Allocator, req: *http.Server.Request, query_raw: []const u8) void {
+        const raw = (queryParam(arena, query_raw, "path") catch null) orelse "";
+        const body = listDirsJson(arena, self.io, self.env, raw) catch {
+            return respondText(req, .internal_server_error, "failed to list directories\n");
+        };
+        return respondJson(req, .ok, body);
+    }
+
+    fn handleSearch(self: *App, arena: Allocator, req: *http.Server.Request, query_raw: []const u8) void {
+        const raw = (queryParam(arena, query_raw, "q") catch null) orelse "";
+        const body = self.searchSessionsJson(arena, raw) catch {
+            return respondText(req, .internal_server_error, "failed to search sessions\n");
+        };
+        return respondJson(req, .ok, body);
+    }
+
+    fn handleFile(self: *App, arena: Allocator, req: *http.Server.Request, path: []const u8) void {
         if (std.mem.startsWith(u8, path, "/doc/")) {
             const dir = self.docs_dir orelse return respondText(req, .not_found, "not found\n");
             const asset = serveDiskAsset(arena, self.io, dir, path["/doc".len..]) orelse
@@ -1008,47 +1025,36 @@ pub const App = struct {
         respondText(req, .not_found, "not found\n");
     }
 
-    fn handlePost(
-        self: *App,
-        arena: Allocator,
-        req: *http.Server.Request,
-        path: []const u8,
-        query_raw: []const u8,
-    ) void {
-        if (std.mem.eql(u8, path, "/reload")) {
-            respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
-            self.requestReload();
-            return;
-        }
-        if (!std.mem.eql(u8, path, "/rpc") and
-            !std.mem.eql(u8, path, "/open") and
-            !std.mem.eql(u8, path, "/unload") and
-            !std.mem.eql(u8, path, "/push") and
-            !std.mem.eql(u8, path, "/push/remove"))
-        {
-            return respondText(req, .not_found, "not found\n");
-        }
-        const body = readBody(arena, req, max_rpc_body_bytes) catch |err| switch (err) {
-            error.TooLarge => return respondText(req, .payload_too_large, "body too large\n"),
-            else => return respondText(req, .bad_request, "invalid body\n"),
+    fn handleReload(self: *App, _: Allocator, req: *http.Server.Request, _: []const u8) void {
+        respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
+        self.requestReload();
+    }
+
+    const JsonBody = struct { text: []const u8, value: std.json.Value };
+
+    /// The JSON body of `req`. Null after a response that reports why there is none.
+    fn readJson(arena: Allocator, req: *http.Server.Request) ?JsonBody {
+        const text = readBody(arena, req, max_rpc_body_bytes) catch |err| {
+            switch (err) {
+                error.TooLarge => respondText(req, .payload_too_large, "body too large\n"),
+                else => respondText(req, .bad_request, "invalid body\n"),
+            }
+            return null;
         };
-        const parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch {
-            return respondText(req, .bad_request, "invalid JSON\n");
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch {
+            respondText(req, .bad_request, "invalid JSON\n");
+            return null;
         };
-        if (std.mem.eql(u8, path, "/open")) {
-            return self.handleOpen(arena, req, parsed.value);
-        }
-        if (std.mem.eql(u8, path, "/unload")) {
-            return self.handleUnload(arena, req, parsed.value);
-        }
-        if (std.mem.startsWith(u8, path, "/push")) {
-            return self.handlePush(arena, req, parsed.value, std.mem.eql(u8, path, "/push/remove"));
-        }
-        if (parsed.value != .object or parsed.value.object.get("method") == null) {
+        return .{ .text = text, .value = value };
+    }
+
+    fn handleRpc(self: *App, arena: Allocator, req: *http.Server.Request, query_raw: []const u8) void {
+        const body = readJson(arena, req) orelse return;
+        if (body.value != .object or body.value.object.get("method") == null) {
             return respondText(req, .bad_request, "not a request\n");
         }
         const client_id = (queryParam(arena, query_raw, "client") catch null) orelse "";
-        const compact = compactJson(arena, body) catch {
+        const compact = compactJson(arena, body.text) catch {
             return respondText(req, .bad_request, "invalid JSON\n");
         };
         switch (self.bridge.send(client_id, compact)) {
@@ -1059,7 +1065,16 @@ pub const App = struct {
         respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
     }
 
-    fn handleOpen(self: *App, arena: Allocator, req: *http.Server.Request, value: std.json.Value) void {
+    fn handlePushAdd(self: *App, arena: Allocator, req: *http.Server.Request, _: []const u8) void {
+        self.handlePush(arena, req, false);
+    }
+
+    fn handlePushRemove(self: *App, arena: Allocator, req: *http.Server.Request, _: []const u8) void {
+        self.handlePush(arena, req, true);
+    }
+
+    fn handleOpen(self: *App, arena: Allocator, req: *http.Server.Request, _: []const u8) void {
+        const value = (readJson(arena, req) orelse return).value;
         var sid: []const u8 = "";
         var raw_cwd: []const u8 = "";
         if (value == .object) {
@@ -1095,9 +1110,9 @@ pub const App = struct {
         self: *App,
         arena: Allocator,
         req: *http.Server.Request,
-        value: std.json.Value,
         remove: bool,
     ) void {
+        const value = (readJson(arena, req) orelse return).value;
         const push = if (self.push) |*push| push else return respondText(req, .not_found, "push is off\n");
         const result = if (remove) blk: {
             const target = std.json.parseFromValueLeaky(struct { endpoint: []const u8 }, arena, value, .{}) catch
@@ -1116,7 +1131,8 @@ pub const App = struct {
         respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
     }
 
-    fn handleUnload(self: *App, arena: Allocator, req: *http.Server.Request, value: std.json.Value) void {
+    fn handleUnload(self: *App, arena: Allocator, req: *http.Server.Request, _: []const u8) void {
+        const value = (readJson(arena, req) orelse return).value;
         if (value != .object) return respondText(req, .bad_request, "invalid session\n");
         const raw = value.object.get("session") orelse return respondText(req, .bad_request, "missing session\n");
         const sid = switch (raw) {
@@ -1137,12 +1153,8 @@ pub const App = struct {
         self: *App,
         arena: Allocator,
         req: *http.Server.Request,
-        path: []const u8,
         query_raw: []const u8,
     ) void {
-        if (!std.mem.eql(u8, path, "/sessions")) {
-            return respondText(req, .not_found, "not found\n");
-        }
         const sid = (queryParam(arena, query_raw, "session") catch null) orelse "";
         if (sid.len == 0) return respondText(req, .bad_request, "missing session\n");
         self.cores.deleteSession(arena, sid) catch |err| switch (err) {
@@ -3128,6 +3140,53 @@ test "web: DELETE /sessions removes unlocked sessions and rejects locked, missin
 
     const gone = try rawHttp(arena, io, port, "DELETE", del_url, host, "");
     try testing.expectEqual(@as(u16, 404), gone.status);
+}
+
+test "web: every endpoint refuses a request without the token" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const sessions_root = try Io.Dir.path.join(arena, &.{ tmp.path(), "sessions" });
+
+    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env = try tmp.env(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = sessions_root,
+        .assets_dir = null,
+    });
+    app.bridge.disconnect_grace_ms = 0;
+
+    var run_task = try io.concurrent(App.run, .{&app});
+    defer _ = app.close();
+    defer {
+        app.requestReload();
+        _ = run_task.await(io);
+    }
+
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+
+    for (routes) |route| {
+        const method = @tagName(route.method);
+        const missing = try rawHttp(arena, io, port, method, route.path, host, "{}");
+        try testing.expectEqual(403, missing.status);
+        const wrong = try rawHttp(arena, io, port, method, try arena.print("{s}?token=no", .{route.path}), host, "{}");
+        try testing.expectEqual(403, wrong.status);
+    }
+    try testing.expect(!app.stop_requested.load(.acquire));
 }
 
 test "web: GET /search requires token and returns matching session snippets" {
