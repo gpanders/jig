@@ -694,8 +694,7 @@ const Clients = struct {
 
     fn sendOnly(self: *Clients, gpa: Allocator, peer: Peer, agent: ?[]const u8, message: protocol.Message) void {
         if (!self.onlyGets(message)) return message.deinit(gpa);
-        const filtered = self.filterForPeer(gpa, peer, message);
-        if (agent) |name| peer.sendFor(name, filtered, self.budget) else peer.send(filtered, self.budget);
+        self.sendLast(gpa, .{ .peer = peer, .agent = agent }, message);
     }
 
     fn sendOrKeep(self: *Clients, gpa: Allocator, audience: Audience, message: protocol.Message) void {
@@ -781,7 +780,7 @@ const Clients = struct {
             }
         }
         const target = last orelse return false;
-        target.send(self.filterForPeer(gpa, target.peer, message), self.budget);
+        self.sendLast(gpa, target, message);
         return true;
     }
 
@@ -842,98 +841,62 @@ const Clients = struct {
         return sent;
     }
 
-    /// Filters a `tool_call`, `tool_result`, `job_started`, or `job_ended` body in place for one peer.
-    fn filterForPeer(self: *const Clients, gpa: Allocator, peer: Peer, message: protocol.Message) protocol.Message {
-        var out = message;
+    /// Removes the content and actions that `peer` does not accept from
+    /// `message`. Does not change `message` when it fails.
+    fn filterInPlace(
+        self: *const Clients,
+        gpa: Allocator,
+        peer: Peer,
+        message: *protocol.Message,
+    ) Allocator.Error!void {
         const accept = self.acceptOf(peer.serial);
-        switch (out) {
-            .tool_call => |*call| {
-                const filtered = tools.content.negotiateBody(gpa, call.body, accept) catch return out;
-                tools.content.deinitBody(gpa, call.body);
-                call.body = filtered;
-            },
-            .tool_result => |*result| {
-                const filtered = tools.content.negotiateBody(gpa, result.body, accept) catch return out;
-                tools.content.deinitBody(gpa, result.body);
-                result.body = filtered;
-            },
-            .job_started => |*job| {
-                const filtered = tools.content.negotiateBody(gpa, job.result, accept) catch return out;
-                tools.content.deinitBody(gpa, job.result);
-                job.result = filtered;
-            },
-            .job_ended => |*ended| {
-                const filtered = tools.content.negotiateBody(gpa, ended.result, accept) catch return out;
-                tools.content.deinitBody(gpa, ended.result);
-                ended.result = filtered;
-            },
-            .display => |*disp| {
-                const filtered = tools.content.negotiateBody(gpa, disp.parts, accept) catch return out;
-                tools.content.deinitBody(gpa, disp.parts);
-                disp.parts = filtered;
-            },
-            .surface_updated => |*surf| {
-                const filtered = offeredBody(gpa, surf.parts, accept, self.offer) catch return out;
-                tools.content.deinitBody(gpa, surf.parts);
-                surf.parts = filtered;
-            },
+        const body: *tools.content.Body = switch (message.*) {
+            .tool_call => |*call| &call.body,
+            .tool_result => |*result| &result.body,
+            .job_started => |*job| &job.result,
+            .job_ended => |*job| &job.result,
+            .display => |*shown| &shown.parts,
+            .surface_updated => |*surface| &surface.parts,
             .notice => |*notice| {
-                const filtered = tools.content.negotiateBundle(gpa, notice.content, accept) catch return out;
+                const filtered = try tools.content.negotiateBundle(gpa, notice.content, accept);
                 notice.content.deinit(gpa);
                 notice.content = filtered;
+                return;
             },
-            .actions => |list| {
-                const filtered = actions.filterForUi(
-                    gpa,
-                    list,
-                    self.uiName(peer.serial),
-                    self.custom_actions,
-                ) catch return out;
-                deep.deinit(gpa, list);
-                out = .{ .actions = filtered };
+            .actions => |*list| {
+                const filtered = try actions.filterForUi(gpa, list.*, self.uiName(peer.serial), self.custom_actions);
+                deep.deinit(gpa, list.*);
+                list.* = filtered;
+                return;
             },
-            else => {},
-        }
-        return out;
+            else => return,
+        };
+        const filtered = try offeredBody(gpa, body.*, accept, if (message.* == .surface_updated) self.offer else null);
+        tools.content.deinitBody(gpa, body.*);
+        body.* = filtered;
     }
 
-    /// Clones `message` with its body and action list filtered for `peer`.
+    /// Copies `message` with the content and actions that `peer` accepts.
     fn cloneFiltered(
         self: *const Clients,
         gpa: Allocator,
         peer: Peer,
         message: protocol.Message,
     ) Allocator.Error!protocol.Message {
-        if (message == .actions) {
-            return .{ .actions = try actions.filterForUi(
-                gpa,
-                message.actions,
-                self.uiName(peer.serial),
-                self.custom_actions,
-            ) };
-        }
-        const accept = self.acceptOf(peer.serial);
         var copy = try wire.own(protocol.Message, gpa, message);
         errdefer copy.deinit(gpa);
-        if (copy == .notice) {
-            const filtered = try tools.content.negotiateBundle(gpa, copy.notice.content, accept);
-            copy.notice.content.deinit(gpa);
-            copy.notice.content = filtered;
-            return copy;
-        }
-        const body_ptr: *tools.content.Body = switch (copy) {
-            .tool_call => |*v| &v.body,
-            .tool_result => |*v| &v.body,
-            .display => |*v| &v.parts,
-            .surface_updated => |*v| &v.parts,
-            .job_started => |*v| &v.result,
-            .job_ended => |*v| &v.result,
-            else => return copy,
-        };
-        const filtered = try offeredBody(gpa, body_ptr.*, accept, if (copy == .surface_updated) self.offer else null);
-        tools.content.deinitBody(gpa, body_ptr.*);
-        body_ptr.* = filtered;
+        try self.filterInPlace(gpa, peer, &copy);
         return copy;
+    }
+
+    /// Sends `message` to `target`, or frees it when it cannot be filtered.
+    fn sendLast(self: *Clients, gpa: Allocator, target: Target, message: protocol.Message) void {
+        var filtered = message;
+        self.filterInPlace(gpa, target.peer, &filtered) catch {
+            target.peer.lose(message);
+            return filtered.deinit(gpa);
+        };
+        target.send(filtered, self.budget);
     }
 
     /// Sends a copy of `message` to `last.*` and makes `peer` the last client.
@@ -9052,4 +9015,24 @@ test "returned prompts join in order, and an allocation failure leaves both valu
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Joined.check, .{});
+}
+
+test "a client gets only the content that it accepts, or no message when memory runs out" {
+    const Filtered = struct {
+        fn check(gpa: Allocator) !void {
+            const peer: Peer = .{ .serial = 1, .outbox = undefined };
+            var uis = [_]Clients.Ui{.{ .peer = peer, .name = "tui", .accept = &.{"text/markdown"} }};
+            const clients: Clients = .{ .uis = .fromOwnedSlice(&uis) };
+            const body: tools.content.Body = &.{.{ .bundle = .{ .entries = &.{
+                .{ .mime = "text/plain", .value = .{ .text = "plain" } },
+                .{ .mime = "text/html", .value = .{ .text = "<b>html</b>" } },
+            } } }};
+            const copy = try clients.cloneFiltered(gpa, peer, .{ .display = .{ .parts = body, .time = 1 } });
+            defer copy.deinit(gpa);
+            const entries = copy.display.parts[0].bundle.entries;
+            try testing.expectEqual(1, entries.len);
+            try testing.expectEqualStrings("text/plain", entries[0].mime);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Filtered.check, .{});
 }
