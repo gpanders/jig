@@ -1202,10 +1202,10 @@ pub const Tui = struct {
                 try self.armTimer(wait, onHintsTick);
                 return false;
             },
-            .show => try actions.copyList(self.gpa, latest),
+            .show => try owned.dupe(self.gpa, latest),
             .hide => &.{},
         };
-        actions.freeList(self.gpa, feed.hints);
+        owned.deinit(self.gpa, feed.hints);
         feed.hints = shown;
         return true;
     }
@@ -11017,11 +11017,11 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     tui.session.?.models = choices;
     try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("fake/a"), .level = .medium } });
     try startCall(&harness, "c1", "bash", "sleep 10", &.{"tool_background"});
-    try harness.apply(.{ .actions = try actions.copyList(gpa, &.{
+    try harness.apply(.{ .actions = try owned.dupe(gpa, @as([]const actions.Available, &.{
         actions.compact,
         .{ .name = "git.status", .label = "Git status", .description = "Show changed files" },
         .{ .name = "hidden.act", .label = "Hidden action", .source = .extension, .hidden = true },
-    }) });
+    })) });
 
     try testing.expect(try tui.handle(palette_key));
     try testing.expectEqual(dialog_view.Source.command_palette, tui.dialogs.focused().?.source);
@@ -11095,7 +11095,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     }
     try harness.key(vaxis.Key.escape);
 
-    try harness.apply(.{ .actions = try actions.copyList(gpa, &.{actions.stop}) });
+    try harness.apply(.{ .actions = try owned.dupe(gpa, @as([]const actions.Available, &.{actions.stop})) });
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "stop");
     try harness.key(vaxis.Key.enter);
@@ -11131,12 +11131,12 @@ test "parameterized actions step through static, skip_single, and dynamic option
             .required = true,
         },
     };
-    try harness.apply(.{ .actions = try actions.copyList(gpa, &.{.{
+    try harness.apply(.{ .actions = try owned.dupe(gpa, @as([]const actions.Available, &.{.{
         .name = "chat.reply",
         .label = "Reply in chat",
         .source = .extension,
         .params = &params,
-    }}) });
+    }})) });
 
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "reply in chat");

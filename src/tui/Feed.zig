@@ -4,7 +4,6 @@
 const std = @import("std");
 
 const owned = @import("../base/owned.zig");
-const actions = @import("../protocol/actions.zig");
 const protocol = @import("../protocol/protocol.zig");
 const ui_status = @import("../protocol/status.zig");
 const syntax = @import("text/syntax.zig");
@@ -106,7 +105,7 @@ pub fn destroy(self: *Feed, gpa: std.mem.Allocator) void {
     clearVars(gpa, &self.vars);
     self.vars.deinit(gpa);
     if (self.available) |message| message.deinit(gpa);
-    actions.freeList(gpa, self.hints);
+    owned.deinit(gpa, self.hints);
     gpa.destroy(self);
 }
 

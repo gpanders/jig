@@ -7,6 +7,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const Locked = @import("../base/locked.zig").Locked;
+const deep = @import("../base/owned.zig");
 const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
 const Journal = @import("../session/Journal.zig");
@@ -28,9 +29,7 @@ pub const Initial = struct {
     data_file: []const u8 = "",
 
     pub fn deinit(self: Initial, gpa: Allocator) void {
-        self.surface.deinit(gpa);
-        Journal.freeDisplayParts(gpa, self.journal_parts);
-        if (self.data_file.len > 0) gpa.free(self.data_file);
+        deep.deinit(gpa, self);
     }
 };
 
@@ -87,21 +86,7 @@ pub const Change = union(enum) {
     };
 
     pub fn deinit(self: Change, gpa: Allocator) void {
-        switch (self) {
-            .update => |upd| {
-                upd.surface.deinit(gpa);
-                gpa.free(upd.content_ids);
-                switch (upd.journal) {
-                    .none, .remove => {},
-                    .upsert => |j| {
-                        Journal.freeDisplayParts(gpa, j.parts);
-                        if (j.data.len > 0) gpa.free(j.data);
-                        if (j.data_file.len > 0) gpa.free(j.data_file);
-                    },
-                }
-            },
-            .remove => |rem| gpa.free(rem.id),
-        }
+        deep.deinit(gpa, self);
     }
 };
 
@@ -112,8 +97,7 @@ pub const Listed = struct {
     content_ids: []const DeferredContent.Id,
 
     pub fn deinit(self: Listed, gpa: Allocator) void {
-        self.surface.deinit(gpa);
-        gpa.free(self.content_ids);
+        deep.deinit(gpa, self);
     }
 };
 
@@ -126,10 +110,7 @@ const Entry = struct {
     data_file: []const u8 = "",
 
     fn deinit(self: Entry, gpa: Allocator) void {
-        self.surface.deinit(gpa);
-        gpa.free(self.content_ids);
-        Journal.freeDisplayParts(gpa, self.journal_parts);
-        if (self.data_file.len > 0) gpa.free(self.data_file);
+        deep.deinit(gpa, self);
     }
 };
 
@@ -140,9 +121,7 @@ const ClientViews = struct {
     views: []const protocol.SurfaceView,
 
     fn deinit(self: ClientViews, gpa: Allocator) void {
-        gpa.free(self.surface_id);
-        if (self.ui.len > 0) gpa.free(self.ui);
-        if (self.views.len > 0) gpa.free(self.views);
+        deep.deinit(gpa, self);
     }
 };
 
@@ -175,32 +154,19 @@ const State = struct {
         gpa: Allocator,
         surface_id: []const u8,
     ) Allocator.Error![]const Runtime.SurfaceViewer {
-        var count: usize = 0;
-        for (self.view_sets.items) |set| {
-            if (std.mem.eql(u8, set.surface_id, surface_id)) count += set.views.len;
-        }
-        if (count == 0) return &.{};
-        const out = try gpa.alloc(Runtime.SurfaceViewer, count);
-        var made: usize = 0;
-        errdefer {
-            Runtime.SurfaceViewer.deinitSlice(gpa, out[0..made]);
-            gpa.free(out);
-        }
+        var found: std.ArrayList(Runtime.SurfaceViewer) = .empty;
+        defer found.deinit(gpa);
         for (self.view_sets.items) |set| {
             if (!std.mem.eql(u8, set.surface_id, surface_id)) continue;
-            for (set.views) |v| {
-                const ui_copy: []const u8 = if (set.ui.len > 0) try gpa.dupe(u8, set.ui) else "";
-                out[made] = .{
-                    .ui = ui_copy,
-                    .cols = v.cols,
-                    .rows = v.rows,
-                    .width = v.width,
-                    .height = v.height,
-                };
-                made += 1;
-            }
+            for (set.views) |view| try found.append(gpa, .{
+                .ui = set.ui,
+                .cols = view.cols,
+                .rows = view.rows,
+                .width = view.width,
+                .height = view.height,
+            });
         }
-        return out;
+        return deep.dupe(gpa, found.items);
     }
 
     fn takeNotify(self: *State) ?Changed {
@@ -274,24 +240,19 @@ pub fn loadInitial(self: *Surfaces, initial: []const Initial) Allocator.Error!vo
     const state = guard.value;
     for (initial) |item| {
         assert(!item.surface.open);
-        var surf = try item.surface.dupe(self.gpa);
-        surf.open = false;
-        errdefer surf.deinit(self.gpa);
-        const content_ids = try DeferredContent.idsOf(self.gpa, surf.agent, surf.parts);
-        errdefer self.gpa.free(content_ids);
-        const jparts = try Journal.dupeDisplayParts(self.gpa, item.journal_parts);
-        errdefer Journal.freeDisplayParts(self.gpa, jparts);
-        const dfile: []const u8 = if (item.data_file.len > 0) try self.gpa.dupe(u8, item.data_file) else "";
-        errdefer if (dfile.len > 0) self.gpa.free(dfile);
-        state.seq += 1;
-        try state.entries.append(self.gpa, .{
-            .surface = surf,
+        const content_ids = try DeferredContent.idsOf(self.gpa, item.surface.agent, item.surface.parts);
+        defer self.gpa.free(content_ids);
+        const entry = try deep.dupe(self.gpa, Entry{
+            .surface = item.surface,
             .content_ids = content_ids,
             .persist = true,
-            .updated_seq = state.seq,
-            .journal_parts = jparts,
-            .data_file = dfile,
+            .updated_seq = state.seq + 1,
+            .journal_parts = item.journal_parts,
+            .data_file = item.data_file,
         });
+        errdefer entry.deinit(self.gpa);
+        try state.entries.append(self.gpa, entry);
+        state.seq += 1;
     }
 }
 
@@ -441,19 +402,12 @@ pub fn list(self: *Surfaces, gpa: Allocator) Allocator.Error![]const Listed {
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     const state = guard.value;
-    const out = try gpa.alloc(Listed, state.entries.items.len);
-    var made: usize = 0;
-    errdefer {
-        for (out[0..made]) |item| item.deinit(gpa);
-        gpa.free(out);
+    const shown = try gpa.alloc(Listed, state.entries.items.len);
+    defer gpa.free(shown);
+    for (shown, state.entries.items) |*item, entry| {
+        item.* = .{ .surface = entry.surface, .content_ids = entry.content_ids };
     }
-    for (state.entries.items) |entry| {
-        const surface = try entry.surface.dupe(gpa);
-        errdefer surface.deinit(gpa);
-        out[made] = .{ .surface = surface, .content_ids = try gpa.dupe(DeferredContent.Id, entry.content_ids) };
-        made += 1;
-    }
-    return out;
+    return deep.dupe(gpa, shown);
 }
 
 /// A copy of the source with this ID in `arena`, or null when no surface has it.
@@ -503,24 +457,18 @@ pub fn setClientViews(
 
     if (existing_idx) |idx| {
         const current = state.view_sets.items[idx];
-        if (std.mem.eql(u8, current.ui, ui) and equalViews(current.views, views)) {
+        if (std.mem.eql(u8, current.ui, ui) and deep.eql(current.views, views)) {
             return false;
         }
     }
 
-    const id_copy = try self.gpa.dupe(u8, surface_id);
-    errdefer self.gpa.free(id_copy);
-    const ui_copy: []const u8 = if (ui.len > 0) try self.gpa.dupe(u8, ui) else "";
-    errdefer if (ui_copy.len > 0) self.gpa.free(ui_copy);
-    const views_copy = try self.gpa.dupe(protocol.SurfaceView, views);
-    errdefer self.gpa.free(views_copy);
-
-    const replacement: ClientViews = .{
-        .surface_id = id_copy,
+    const replacement = try deep.dupe(self.gpa, ClientViews{
+        .surface_id = surface_id,
         .client = client,
-        .ui = ui_copy,
-        .views = views_copy,
-    };
+        .ui = ui,
+        .views = views,
+    });
+    errdefer replacement.deinit(self.gpa);
     if (existing_idx) |idx| {
         state.view_sets.items[idx].deinit(self.gpa);
         state.view_sets.items[idx] = replacement;
@@ -595,29 +543,14 @@ pub fn listWithViews(self: *Surfaces, gpa: Allocator) Allocator.Error![]const Ru
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     const state = guard.value;
-    if (state.entries.items.len == 0) return &.{};
-    const out = try gpa.alloc(Runtime.Surface, state.entries.items.len);
-    var made: usize = 0;
-    errdefer {
-        for (out[0..made]) |item| item.deinit(gpa);
-        gpa.free(out);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const shown = try arena.alloc(Runtime.Surface, state.entries.items.len);
+    for (shown, state.entries.items) |*item, entry| {
+        item.* = .{ .surface = entry.surface, .views = try state.collectViews(arena, entry.surface.id) };
     }
-    for (state.entries.items) |entry| {
-        const surf = try entry.surface.dupe(gpa);
-        errdefer surf.deinit(gpa);
-        const views = try state.collectViews(gpa, entry.surface.id);
-        out[made] = .{ .surface = surf, .views = views };
-        made += 1;
-    }
-    return out;
-}
-
-fn equalViews(a: []const protocol.SurfaceView, b: []const protocol.SurfaceView) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |lhs, rhs| {
-        if (!lhs.eql(rhs)) return false;
-    }
-    return true;
+    return deep.dupe(gpa, shown);
 }
 
 /// Reports whether surface `surface_id` allows invoking action `name`.
@@ -651,29 +584,22 @@ fn buildEntry(
     jparts_src: []const Journal.Display.Part,
     dfile_src: []const u8,
 ) Allocator.Error!Entry {
-    const surf: protocol.Surface = try (protocol.Surface{
-        .id = input.id,
-        .agent = input.agent,
-        .title = input.title,
-        .parts = input.parts,
-        .data = .{ .text = input.data },
-        .actions = input.actions,
-        .version = version,
-        .updated_ms = input.time,
-    }).dupe(gpa);
-    errdefer surf.deinit(gpa);
-    const ids = try gpa.dupe(DeferredContent.Id, content_ids);
-    errdefer gpa.free(ids);
-    const jparts = try Journal.dupeDisplayParts(gpa, jparts_src);
-    errdefer Journal.freeDisplayParts(gpa, jparts);
-    const dfile: []const u8 = if (dfile_src.len > 0) try gpa.dupe(u8, dfile_src) else "";
-    return .{
-        .surface = surf,
-        .content_ids = ids,
+    return deep.dupe(gpa, Entry{
+        .surface = .{
+            .id = input.id,
+            .agent = input.agent,
+            .title = input.title,
+            .parts = input.parts,
+            .data = .{ .text = input.data },
+            .actions = input.actions,
+            .version = version,
+            .updated_ms = input.time,
+        },
+        .content_ids = content_ids,
         .persist = input.persist,
-        .journal_parts = jparts,
-        .data_file = dfile,
-    };
+        .journal_parts = jparts_src,
+        .data_file = dfile_src,
+    });
 }
 
 fn buildUpdateChange(
@@ -682,26 +608,16 @@ fn buildUpdateChange(
     was_persisted: bool,
     open: bool,
 ) Allocator.Error!Change.Update {
-    var surf = try entry.surface.dupe(gpa);
-    errdefer surf.deinit(gpa);
-    surf.open = open;
-    const ids = try gpa.dupe(DeferredContent.Id, entry.content_ids);
-    errdefer gpa.free(ids);
-    const journal_op: Change.JournalOp = if (entry.persist) blk: {
-        const jparts = try Journal.dupeDisplayParts(gpa, entry.journal_parts);
-        errdefer Journal.freeDisplayParts(gpa, jparts);
-        const inline_data: []const u8 = if (entry.data_file.len == 0 and entry.surface.data.text.len > 0)
-            try gpa.dupe(u8, entry.surface.data.text)
-        else
-            "";
-        errdefer if (inline_data.len > 0) gpa.free(inline_data);
-        const dfile: []const u8 = if (entry.data_file.len > 0) try gpa.dupe(u8, entry.data_file) else "";
-        break :blk .{ .upsert = .{ .parts = jparts, .data = inline_data, .data_file = dfile } };
-    } else if (was_persisted)
-        .remove
-    else
-        .none;
-    return .{ .surface = surf, .content_ids = ids, .journal = journal_op };
+    var update: Change.Update = .{ .surface = entry.surface, .content_ids = entry.content_ids };
+    update.surface.open = open;
+    if (entry.persist) {
+        update.journal = .{ .upsert = .{
+            .parts = entry.journal_parts,
+            .data = if (entry.data_file.len == 0) entry.surface.data.text else "",
+            .data_file = entry.data_file,
+        } };
+    } else if (was_persisted) update.journal = .remove;
+    return deep.dupe(gpa, update);
 }
 
 test "separate LRU eviction limits keep persisted and non-persisted groups isolated" {
@@ -894,4 +810,24 @@ test "commitSet emits open hint only on live change and keeps stored surface ope
     try testing.expectEqual(@as(usize, 2), listed.len);
     try testing.expect(!listed[0].surface.open);
     try testing.expect(!listed[1].surface.open);
+}
+
+test "surfaces with views are copied or freed whole when memory runs out" {
+    const testing = std.testing;
+    var store: Surfaces = .init(testing.allocator, testing.io);
+    defer store.deinit();
+    try store.commitSet(.{ .id = "a", .title = "A", .actions = &.{"run"}, .time = 1, .persist = false });
+    _ = try store.setClientViews(1, "tui", "a", &.{ .{ .cols = 80 }, .{ .cols = 40 } });
+    _ = try store.setClientViews(2, "web", "a", &.{.{ .width = 900 }});
+
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: Allocator, surfaces: *Surfaces) !void {
+            const one = (try surfaces.getWithViews(gpa, "a")).?;
+            defer one.deinit(gpa);
+            try testing.expectEqual(3, one.views.len);
+            const all = try surfaces.listWithViews(gpa);
+            defer deep.deinit(gpa, all);
+            try testing.expectEqualStrings("web", all[0].views[2].ui);
+        }
+    }.run, .{&store});
 }

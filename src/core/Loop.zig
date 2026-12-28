@@ -889,7 +889,7 @@ const Clients = struct {
                     self.uiName(peer.serial),
                     self.custom_actions,
                 ) catch return out;
-                actions.freeList(gpa, list);
+                deep.deinit(gpa, list);
                 out = .{ .actions = filtered };
             },
             else => {},
@@ -1176,7 +1176,7 @@ const Calls = struct {
         fn deinit(self: *Running, gpa: Allocator) void {
             gpa.free(self.id);
             gpa.free(self.name);
-            actions.freeList(gpa, self.actions);
+            deep.deinit(gpa, self.actions);
             self.output.deinit(gpa);
             self.* = undefined;
         }
@@ -1283,8 +1283,8 @@ const Calls = struct {
     ) Allocator.Error!*Node {
         const id = try gpa.dupe(u8, started.call_id);
         errdefer gpa.free(id);
-        const list = try actions.copyList(gpa, started.actions);
-        errdefer actions.freeList(gpa, list);
+        const list = try deep.dupe(gpa, started.actions);
+        errdefer deep.deinit(gpa, list);
         var agent: *Node = fallback;
         var name: []const u8 = "";
         var has_parent = false;
@@ -1864,9 +1864,9 @@ pub fn main(core: *Core, root: *Session) void {
     }
     defer {
         self.clients.custom_actions = &.{};
-        actions.freeScopedList(core.gpa, self.custom_actions);
+        deep.deinit(core.gpa, self.custom_actions);
     }
-    defer actions.freeList(core.gpa, root_agent.published);
+    defer deep.deinit(core.gpa, root_agent.published);
     defer self.requested.deinit(core.gpa);
     self.reloadContent();
     _ = self.refreshCustomActions();
@@ -3476,10 +3476,10 @@ fn refreshCustomActions(self: *Loop) bool {
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
     const listed = list_fn(caller.ctx, arena_state.allocator()) catch return false;
-    if (actions.sameScopedList(listed, self.custom_actions)) return false;
-    const copy = actions.copyScopedList(core.gpa, listed) catch return false;
+    if (deep.eql(listed, self.custom_actions)) return false;
+    const copy = deep.dupe(core.gpa, listed) catch return false;
     self.clients.custom_actions = copy;
-    actions.freeScopedList(core.gpa, self.custom_actions);
+    deep.deinit(core.gpa, self.custom_actions);
     self.custom_actions = copy;
     return true;
 }
@@ -3577,30 +3577,28 @@ fn publishFor(self: *Loop, agent: *Node, force: bool) void {
     const custom = self.custom_actions;
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
-    const custom_avail = arena_state.allocator().alloc(actions.Available, custom.len) catch {
+    const listed = arena_state.allocator().alloc(actions.Available, builtin.len + custom.len) catch {
         return self.lose(agent, .actions);
     };
-    for (custom, custom_avail) |entry, *dst| dst.* = entry.available;
-    const published = agent.published;
-    if (!force and published.len == builtin.len + custom_avail.len and
-        actions.sameList(builtin, published[0..builtin.len]) and
-        actions.sameList(custom_avail, published[builtin.len..])) return;
+    @memcpy(listed[0..builtin.len], builtin);
+    for (custom, listed[builtin.len..]) |entry, *dst| dst.* = entry.available;
+    if (!force and deep.eql(@as([]const actions.Available, listed), agent.published)) return;
 
-    const copy = actions.copyConcat(core.gpa, builtin, custom_avail) catch return self.lose(agent, .actions);
+    const copy = deep.dupe(core.gpa, listed) catch return self.lose(agent, .actions);
     {
-        const shared = actions.copyList(core.gpa, copy) catch {
-            actions.freeList(core.gpa, copy);
+        const shared = deep.dupe(core.gpa, copy) catch {
+            deep.deinit(core.gpa, copy);
             return self.lose(agent, .actions);
         };
         const status_guard = core.status_lock.lock(core.io);
         defer status_guard.unlock(core.io);
         if (core.sessionWith(agent.id)) |session| {
-            actions.freeList(core.gpa, session.available);
+            deep.deinit(core.gpa, session.available);
             session.available = shared;
             session.core_actions = builtin.len;
-        } else actions.freeList(core.gpa, shared);
+        } else deep.deinit(core.gpa, shared);
     }
-    actions.freeList(core.gpa, agent.published);
+    deep.deinit(core.gpa, agent.published);
     agent.published = copy;
     self.sendActions(agent);
 }
@@ -3639,7 +3637,7 @@ fn publishCalls(self: *Loop, agent: *const Node) void {
 }
 
 fn sendActions(self: *Loop, agent: *const Node) void {
-    const copy = actions.copyList(self.core.gpa, agent.published) catch return self.lose(agent, .actions);
+    const copy = deep.dupe(self.core.gpa, agent.published) catch return self.lose(agent, .actions);
     self.sendTo(agent, .{ .actions = copy });
 }
 
@@ -6927,7 +6925,7 @@ fn freeChildWith(self: *Loop, agent: *Node, detached: bool) void {
     for (agent.hook_prompts.items()) |prompt| prompt.deinit(gpa);
     self.calls.dropAll(gpa, agent);
     if (agent.failure) |text| gpa.free(text);
-    actions.freeList(gpa, agent.published);
+    deep.deinit(gpa, agent.published);
     agent.streaming.deinit(gpa);
     agent.clearRecords(gpa);
     gpa.free(agent.title);

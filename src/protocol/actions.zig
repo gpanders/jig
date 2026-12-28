@@ -115,73 +115,6 @@ pub const Scoped = struct {
     }
 };
 
-pub fn sameParamOption(x: ParamOption, y: ParamOption) bool {
-    return std.mem.eql(u8, x.label, y.label) and
-        std.mem.eql(u8, x.detail, y.detail) and
-        std.mem.eql(u8, x.value.text, y.value.text);
-}
-
-pub fn sameParam(x: Param, y: Param) bool {
-    if (!std.mem.eql(u8, x.name, y.name) or
-        !std.mem.eql(u8, x.label, y.label) or
-        !std.mem.eql(u8, x.description, y.description) or
-        x.kind != y.kind or
-        x.required != y.required or
-        x.prompt != y.prompt or
-        !std.mem.eql(u8, x.placeholder, y.placeholder) or
-        !std.mem.eql(u8, x.value, y.value) or
-        x.multiple != y.multiple or
-        x.custom != y.custom or
-        x.skip_single != y.skip_single or
-        x.dynamic != y.dynamic) return false;
-    if (x.options.len != y.options.len) return false;
-    for (x.options, y.options) |ox, oy| {
-        if (!sameParamOption(ox, oy)) return false;
-    }
-    return std.mem.eql(u32, x.selected, y.selected);
-}
-
-pub fn sameAvailable(x: Available, y: Available) bool {
-    if (!std.mem.eql(u8, x.name, y.name) or
-        !std.mem.eql(u8, x.label, y.label) or
-        !std.mem.eql(u8, x.description, y.description) or
-        x.source != y.source or
-        x.hidden != y.hidden or
-        x.params.len != y.params.len) return false;
-    for (x.params, y.params) |px, py| {
-        if (!sameParam(px, py)) return false;
-    }
-    return true;
-}
-
-pub fn sameList(a: []const Available, b: []const Available) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| {
-        if (!sameAvailable(x, y)) return false;
-    }
-    return true;
-}
-
-pub fn sameScopedList(a: []const Scoped, b: []const Scoped) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| {
-        if (!sameAvailable(x.available, y.available)) return false;
-        if (x.ui.len != y.ui.len) return false;
-        for (x.ui, y.ui) |ux, uy| {
-            if (!std.mem.eql(u8, ux, uy)) return false;
-        }
-    }
-    return true;
-}
-
-pub fn copyScopedList(gpa: Allocator, list: []const Scoped) Allocator.Error![]const Scoped {
-    return owned.dupe(gpa, list);
-}
-
-pub fn freeScopedList(gpa: Allocator, list: []const Scoped) void {
-    owned.deinit(gpa, list);
-}
-
 pub fn allows(action: Available, ui_name: ?[]const u8, scoped: []const Scoped) bool {
     if (action.source != .extension) return true;
     for (scoped) |entry| {
@@ -205,46 +138,13 @@ pub fn filterForUi(
     ui_name: ?[]const u8,
     scoped: []const Scoped,
 ) Allocator.Error![]Available {
-    var count: usize = 0;
-    for (list) |action| {
-        if (allows(action, ui_name, scoped) and !isOverriddenForUi(action, list, ui_name, scoped)) count += 1;
-    }
-    const out = try gpa.alloc(Available, count);
-    var made: usize = 0;
-    errdefer {
-        for (out[0..made]) |action| owned.deinit(gpa, action);
-        gpa.free(out);
-    }
+    var kept: std.ArrayList(Available) = .empty;
+    defer kept.deinit(gpa);
     for (list) |action| {
         if (!allows(action, ui_name, scoped) or isOverriddenForUi(action, list, ui_name, scoped)) continue;
-        out[made] = try owned.dupe(gpa, action);
-        made += 1;
+        try kept.append(gpa, action);
     }
-    return out;
-}
-
-pub fn copyList(gpa: Allocator, list: []const Available) Allocator.Error![]Available {
-    return copyConcat(gpa, list, &.{});
-}
-
-pub fn copyConcat(gpa: Allocator, first: []const Available, second: []const Available) Allocator.Error![]Available {
-    const copied = try gpa.alloc(Available, first.len + second.len);
-    var made: usize = 0;
-    errdefer {
-        for (copied[0..made]) |action| owned.deinit(gpa, action);
-        gpa.free(copied);
-    }
-    for ([_][]const Available{ first, second }) |slice| {
-        for (slice) |action| {
-            copied[made] = try owned.dupe(gpa, action);
-            made += 1;
-        }
-    }
-    return copied;
-}
-
-pub fn freeList(gpa: Allocator, list: []const Available) void {
-    owned.deinit(gpa, list);
+    return owned.dupe(gpa, kept.items);
 }
 
 pub const interrupt: Available = .{ .name = "interrupt", .label = "Interrupt", .description = "Stop the active turn" };

@@ -719,6 +719,7 @@ test {
     _ = @import("tui/keys.zig");
     _ = @import("tui/layout.zig");
     _ = @import("protocol/actions.zig");
+    _ = @import("core/Surfaces.zig");
     _ = @import("core/Vars.zig");
     _ = @import("protocol/dialog.zig");
     _ = @import("protocol/options.zig");

@@ -483,7 +483,7 @@ pub fn deinit(self: *Session) void {
     const gpa = self.core.gpa;
     self.call_controls.clear(gpa, self.core.io, &self.abort);
     Journal.deinitHistory(gpa, &self.history);
-    actions.freeList(gpa, self.available);
+    deep.deinit(gpa, self.available);
     deep.deinit(gpa, self.running_calls);
     self.problem.deinit(gpa);
     meter.freeUsed(gpa, &self.used);
