@@ -1534,8 +1534,8 @@ const Inlines = struct {
 
     const bottom_kinds = 3 * 2 * 3;
 
-    /// Closers of the same kind accept the same openers, so where one finds no
-    /// opener, a later one finds none.
+    /// Closers of the same kind accept the same openers. When one finds no
+    /// opener, a later one skips the tokens before it.
     fn bottomKind(closing: Delimiter) usize {
         const char: usize = switch (closing.char) {
             '*' => 0,
