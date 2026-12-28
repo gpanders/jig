@@ -383,7 +383,7 @@ pub const Core = struct {
         agent_published: []const u8,
         /// Session surfaces changed and should be journaled and broadcast.
         surfaces_changed,
-        /// The conversion of a code block ended.
+        /// A `content_read` or `convert` worker job ended.
         content_ready: *ContentQueue.Job,
         /// The last history query of a session whose unload waited for it
         /// ended.

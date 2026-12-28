@@ -1,4 +1,4 @@
-//! Sources of the content that `content_read` returns, by ID.
+//! Source registry for `content_read`, keyed by opaque ID.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -212,7 +212,7 @@ fn partsOfDepth(
     return out;
 }
 
-/// Makes the artifacts of a display record readable.
+/// Registers a display record's artifacts for `content_read`.
 pub fn putArtifacts(
     self: *DeferredContent,
     session_id: []const u8,
@@ -310,7 +310,7 @@ fn entryAt(body: content.Body, index: usize, next: *usize, depth: usize) ?conten
     return null;
 }
 
-/// The source that `entry` holds, or null when its value is not valid.
+/// Decodes `entry` into a `Source.Body`, or returns null if invalid.
 pub fn bodyOf(arena: Allocator, entry: content.Bundle.Entry) Allocator.Error!?Source.Body {
     const value = requestable(entry) orelse return null;
     if (entry.value == .json) return .{ .json = value };

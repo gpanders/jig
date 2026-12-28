@@ -226,8 +226,8 @@ fn add(self: *ContentQueue, gpa: Allocator, reply: Loop.Reply, job: *Job) Alloca
     self.waiting += 1;
 }
 
-/// Starts the oldest requests that wait, up to the limit of each lane. Returns
-/// false when requests wait and none could start.
+/// Starts the oldest queued requests up to each lane's concurrency limit.
+/// Returns false when requests remain queued and none could start.
 pub fn start(self: *ContentQueue, core: *Core) bool {
     for (self.jobs.items) |job| {
         const running = self.running.getPtr(job.lane);
@@ -276,8 +276,8 @@ pub fn takeQueued(self: *ContentQueue) ?*Job {
     return null;
 }
 
-/// Removes one request of the connection `serial`, or any request when null.
-/// Drops a job that waits and has no other request.
+/// Removes one request of connection `serial`, or any request when null.
+/// Drops a queued job when its last waiter is removed.
 pub fn takeWaiter(self: *ContentQueue, gpa: Allocator, serial: ?u32) ?Waiter {
     for (self.jobs.items) |job| for (job.waiters.items, 0..) |waiter, index| {
         if (serial) |wanted| if (waiter.to.serial != wanted) continue;

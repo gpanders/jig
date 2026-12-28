@@ -293,7 +293,7 @@ In the TUI, these keys work in a dialog:
 
 In a terminal that supports the Kitty graphics protocol, such as kitty or Ghostty, an open tool call shows the PNG images in its result below its text. For example, an open `read` call of a PNG file shows the image. An image keeps its size when it fits. A larger image shrinks to fit the call's width, 100 columns, and 36 rows. Other terminals show the text of the result only.
 
-Inline `display` items start open in the transcript and toggle open or closed when clicked or focused. When a `display` item includes a PNG image (directly or via a registered [`jig.converter`](tools-and-hooks.md#converters-jigconverter)), the TUI renders it centered inline via the Kitty graphics protocol. Otherwise, it falls back to Markdown or plain text.
+Inline `display` items start open in the transcript and toggle open or closed when clicked or focused. The TUI requests deferred `display` and surface parts lazily via `content_read` when they become visible, forwarding the active [theme colors](tools-and-hooks.md#converter-colors) and reserving image height from `deferred.image_size` while loading. When a part resolves to a PNG image (directly or via a registered [`jig.converter`](tools-and-hooks.md#converters-jigconverter)), the TUI renders it centered inline via the Kitty graphics protocol. Otherwise, it renders Markdown, styled segments, or plain text.
 
 ## Syntax highlighting
 

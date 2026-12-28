@@ -614,7 +614,7 @@ Jig keeps recent conversions in memory until the configuration is reloaded. The 
 
 #### Converter colors
 
-`input.options` has the colors of the theme of the bundled UI that requested the conversion:
+`input.options` holds the requesting UI's theme colors:
 
 ```lua
 {

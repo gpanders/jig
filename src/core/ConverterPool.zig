@@ -426,8 +426,8 @@ fn sourceAcceptance(mime: []const u8, accept: []const []const u8) content.Accept
     return content.acceptance(accept, mime);
 }
 
-/// What `choose` returns for a source with the type `mime`, if every converter
-/// succeeds.
+/// Predicts whether `choose` returns the source, runs a converter, or returns
+/// nothing for a source of type `mime`.
 pub fn plan(reg: *const Registry, mime: []const u8, accept: []const []const u8) enum { source, convert, none } {
     const accepted = sourceAcceptance(mime, accept);
     if (accepted == .exact) return .source;
