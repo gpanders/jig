@@ -428,7 +428,8 @@ fn configureTestRun(
     if (test_grammars) |staged| step.step.dependOn(&staged.step);
     step.setCwd(b.path("."));
     // Tests read the docs and the examples, so a change to them runs the tests again.
-    for ([_][]const u8{ "docs", "examples" }) |dir| addFileInputs(b, step, dir);
+    for ([_][]const u8{ "docs", "examples", "site/content" }) |dir| addFileInputs(b, step, dir);
+    step.addFileInput(b.path("README.md"));
 }
 
 const ProtocolBuild = struct {

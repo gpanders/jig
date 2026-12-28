@@ -19,7 +19,7 @@ jig -c
 Continue a session from its ID:
 
 ```
-jig --session <id>
+jig attach <id>
 ```
 
 ## Building

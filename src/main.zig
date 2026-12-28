@@ -768,6 +768,7 @@ test {
     _ = @import("net/ws.zig");
     _ = @import("app/remote.zig");
     _ = @import("app/serve.zig");
+    _ = @import("app/docs_test.zig");
     _ = @import("app/session_cmd.zig");
     _ = @import("sandbox/sandbox.zig");
     _ = @import("session/Journal.zig");
