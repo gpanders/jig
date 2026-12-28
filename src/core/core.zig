@@ -4381,7 +4381,7 @@ pub const Core = struct {
             .summary = summary,
             .text = clean,
         }) catch return;
-        self.events.put(self.io, event) catch self.discardEvent(event);
+        self.events.tryPut(self.io, event) catch self.discardEvent(event);
     }
 
     fn progressEvent(self: *const Core, progress: RenderProgress) std.mem.Allocator.Error!Event {
@@ -30900,6 +30900,26 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
             }));
             try Session.create_tw.end(.reset);
         }
+    }
+}
+
+test "progress that finds the event queue full is dropped" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        const core = try Core.init(testing.allocator, io, testOptions(&.{}));
+        defer core.deinit();
+        const Posts = struct {
+            fn run(target: *Core, done: *std.Io.Event) void {
+                for (0..target.events_buffer.len + 1) |_| target.postProgress("s", null, 0, "c1", "demo", "", "1/2");
+                done.set(target.io);
+            }
+        };
+        var done: std.Io.Event = .unset;
+        var posts = try io.concurrent(Posts.run, .{ core, &done });
+        defer posts.cancel(io);
+        try done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     }
 }
 
