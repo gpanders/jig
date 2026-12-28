@@ -9,6 +9,7 @@ const commands = @import("app/commands.zig");
 const flags = @import("app/flags.zig");
 const serve = @import("app/serve.zig");
 const session_cmd = @import("app/session_cmd.zig");
+const handover = @import("base/handover.zig");
 const logging = @import("base/log.zig");
 const paths = @import("base/paths.zig");
 const trace = @import("base/trace.zig");
@@ -78,14 +79,7 @@ fn fail(comptime format: []const u8, args: anytype) noreturn {
 }
 
 pub fn main(start: std.process.Init) !void {
-    if (!start.environ_map.contains("JIG_RESTART_ID")) return run(start, null);
-    const id = serve.takeRestartId(start.environ_map);
     var init = start;
-    init.minimal.environ = .{ .block = try init.environ_map.createPosixBlock(init.arena.allocator(), .{}) };
-    return run(init, id);
-}
-
-fn run(init: std.process.Init, restart_id: ?u64) !void {
     const gpa = init.gpa;
     const io = init.io;
 
@@ -113,6 +107,8 @@ fn run(init: std.process.Init, restart_id: ?u64) !void {
     const argv = try init.minimal.args.toSlice(arena);
     const args = try arena.alloc([]const u8, argv.len);
     for (args, argv) |*arg, given| arg.* = given;
+    const taken = handover.take(arena, io, &init.minimal.environ, init.environ_map) catch |err|
+        fail("cannot restart: {t}", .{err});
     if (args.len > 1 and std.mem.eql(u8, args[1], "auth")) {
         const settings = try serve.loadSettings(gpa, arena, io, init.environ_map, cwd, &stderr.interface);
         std.process.exit(
@@ -132,9 +128,9 @@ fn run(init: std.process.Init, restart_id: ?u64) !void {
         const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
         const docs_dir = try docs.dir(arena, io, exe);
         const code = if (std.mem.eql(u8, args[1], "web"))
-            try web.command(gpa, arena, io, init.environ_map, args, docs_dir)
+            try web.command(gpa, arena, io, init.environ_map, args, taken, docs_dir)
         else
-            try web.docsCommand(gpa, arena, io, init.environ_map, args, docs_dir);
+            try web.docsCommand(gpa, arena, io, init.environ_map, args, taken, docs_dir);
         if (code != 0) std.process.exit(code);
         return;
     }
@@ -219,7 +215,7 @@ fn run(init: std.process.Init, restart_id: ?u64) !void {
 
     if (!serves) {
         const ui_args = if (attaching) |found| found.args else args;
-        const ended = try attach.runUi(init, ui_args, parsed, adopted, attach_session);
+        const ended = try attach.runUi(init, taken, ui_args, parsed, adopted, attach_session);
 
         if (ended.session_id.len > 0) {
             const stdout: std.Io.File = .stdout();
@@ -571,7 +567,7 @@ fn run(init: std.process.Init, restart_id: ?u64) !void {
     agent_kinds.root_agent = found_agents.root;
     var replacer: serve.Replacer = .{
         .env = init.environ_map,
-        .restart_id = restart_id,
+        .restart_id = if (taken.as(serve.Replacer.State, arena)) |state| state.restart_id else null,
         .io = io,
         .gpa = gpa,
         .exe = exe,
@@ -703,6 +699,7 @@ fn run(init: std.process.Init, restart_id: ?u64) !void {
 
 test {
     _ = @import("base/borrowed.zig");
+    _ = @import("base/handover.zig");
     _ = @import("base/JsonFields.zig");
     _ = @import("base/Latch.zig");
     _ = @import("base/locked.zig");

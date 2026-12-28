@@ -22,7 +22,7 @@ jig web --attach unix:///path/to/sock --port 0
 - `--port PORT` sets the port. The default is `7419`. `0` picks a free port.
 - `--attach TARGET` attaches to a session ID or a core socket (`unix://PATH`). A session without a live core resumes from disk.
 - `--jig PATH` sets the `jig` binary that starts cores. The default is the running `jig` executable.
-- `--token-file PATH` reads the token from a private (`0600`) file, or writes a new token to it. The URL then stays the same across restarts. `JIG_WEB_TOKEN` also sets the token.
+- `--token-file PATH` reads the token from a private (`0600`) file, or writes a new token to it. The URL then stays the same across restarts.
 - `--assets-dir DIR` serves the files in `DIR` instead of the bundled UI.
 
 Send `SIGHUP` to `jig web` to restart it in place with the same port and token. Connected pages then reload.

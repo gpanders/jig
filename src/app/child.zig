@@ -1833,6 +1833,21 @@ test "the built jig freezes Lua tool and hook registration after init" {
     return error.TestUnexpectedResult;
 }
 
+test "a command of the built jig does not inherit the handover variable" {
+    var tc: TestCore = undefined;
+    try tc.init(testing.io);
+    defer tc.deinit();
+    try tc.environ.put("JIG_HANDOVER", "1:9");
+    try tc.start(&.{ "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" });
+    try tc.attachAndRun("$ echo \"handover=[$JIG_HANDOVER]\"");
+    for (tc.messages.events.items) |event| {
+        if (event != .tool_result) continue;
+        const text = event.tool_result.body[0].bundle.plain().?;
+        return testing.expect(std.mem.find(u8, text, "handover=[]") != null);
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "built jig runs the ui_attach hooks on the options of a UI" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1885,16 +1900,13 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
     }
 }
 
-test "built jig consumes the restart ID before init.lua and reloads UI options in place" {
+test "built jig reloads UI options in place" {
     var tc: TestCore = undefined;
     try tc.init(testing.io);
     defer tc.deinit();
-    try tc.environ.put("JIG_RESTART_ID", "123");
     try tc.environ.put("JIG_TEST_ENV", "ok");
     try tc.writeInit(
-        \\assert(os.getenv("JIG_RESTART_ID") == nil)
         \\assert(os.getenv("JIG_TEST_ENV") == "ok")
-        \\assert(jig.exec({"/bin/sh", "-c", 'test -z "$JIG_RESTART_ID"'}).ok)
         \\jig.vars.set("phase", "v1")
         \\jig.vars.set("stale", "gone")
         \\jig.on("ui_attach", function(_, ui)
@@ -2530,7 +2542,6 @@ test "built jig with --log-file writes structured HTTP and retry logs" {
         \\}}
         \\jig.agents.default = {{ model = "demo/fast" }}
     , .{port}));
-    try tc.environ.put("JIG_RESTART_ID", "123");
     try tc.start(&.{ "serve", "--stdio", "--no-session", "--log-file", "core.log" });
     try tc.attachAndRun("ping");
     try testing.expectEqualStrings("ok", try tc.messages.text(arena));

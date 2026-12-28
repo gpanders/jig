@@ -2,6 +2,7 @@ const std = @import("std");
 
 const vaxis = @import("vaxis");
 
+const handover = @import("../base/handover.zig");
 const Locked = @import("../base/locked.zig").Locked;
 const logging = @import("../base/log.zig");
 const Core = @import("../core/core.zig").Core;
@@ -347,6 +348,7 @@ pub const AttachSession = struct {
 
 pub fn runUi(
     init: std.process.Init,
+    taken: handover.Taken,
     ui_args: []const []const u8,
     parsed: flags.Flags,
     adopted: ?Adopted,
@@ -363,7 +365,7 @@ pub fn runUi(
     });
     defer logging.setStderrMode(.errors_only);
 
-    const kept_slots = takeKeptSlots(arena, init.environ_map);
+    const kept_slots = taken.as([]const KeptSlot, arena) orelse &.{};
 
     const own_log = if (parsed.log_file == null) logPath(arena, io, init.environ_map, adopted == null) else null;
     defer if (own_log) |path| runtime.removeRoot(io, std.Io.Dir.path.dirname(path).?);
@@ -461,12 +463,6 @@ pub fn runUi(
                     .{ .fd = active.child.connection.socket.handle };
                 const argv = try flags.uiArgs(arena, exe, address, ui_args);
                 const next_cwd = try sessionCwd(arena, ui.session);
-                var next_env = try init.environ_map.clone(arena);
-                if (preserved.slots.len > 0) {
-                    try next_env.put(keep_slots_env, try encodeKeptSlots(arena, preserved.slots));
-                } else {
-                    _ = next_env.swapRemove(keep_slots_env);
-                }
                 ui.close();
                 if (next_cwd.len > 0) {
                     if (std.Io.Dir.cwd().openDir(io, next_cwd, .{})) |dir| {
@@ -475,7 +471,11 @@ pub fn runUi(
                         std.process.setCurrentDir(io, dir) catch {};
                     } else |_| {}
                 }
-                const err = replaceUi(io, argv, &next_env, preserved.files);
+                const err = handover.replace(arena, io, .{
+                    .argv = argv,
+                    .environ_map = init.environ_map,
+                    .files = preserved.files,
+                }, preserved.slots);
                 const what = try arena.print("cannot restart the TUI: {t}", .{err});
                 return .{
                     .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
@@ -730,8 +730,6 @@ pub fn writeResumeHint(term: std.Io.Terminal, session_id: []const u8) std.Io.Ter
     try term.writer.print("\njig attach {s}\n", .{session_id});
 }
 
-const keep_slots_env = "JIG_KEEP_SLOTS";
-
 const KeptSlot = struct {
     fd: std.posix.fd_t,
     pid: u32,
@@ -739,46 +737,6 @@ const KeptSlot = struct {
     cwd: []const u8 = "",
     socket: ?[]const u8 = null,
 };
-
-fn encodeKeptSlots(arena: std.mem.Allocator, slots: []const KeptSlot) std.mem.Allocator.Error![]const u8 {
-    return std.json.Stringify.valueAlloc(arena, slots, .{});
-}
-
-fn decodeKeptSlots(arena: std.mem.Allocator, raw: []const u8) []const KeptSlot {
-    if (raw.len == 0) return &.{};
-    const parsed = std.json.parseFromSliceLeaky([]const KeptSlot, arena, raw, .{
-        .ignore_unknown_fields = true,
-    }) catch return &.{};
-    return parsed;
-}
-
-fn takeKeptSlots(arena: std.mem.Allocator, environ: *std.process.Environ.Map) []const KeptSlot {
-    const raw = environ.get(keep_slots_env) orelse return &.{};
-    const copy = arena.dupe(u8, raw) catch return &.{};
-    _ = environ.swapRemove(keep_slots_env);
-    return decodeKeptSlots(arena, copy);
-}
-
-fn replaceUi(
-    io: std.Io,
-    argv: []const []const u8,
-    environ: *const std.process.Environ.Map,
-    inherit_files: []const std.Io.File,
-) anyerror {
-    var cleared: usize = 0;
-    defer for (inherit_files[0..cleared]) |file| {
-        _ = std.c.fcntl(file.handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
-    };
-    for (inherit_files) |file| {
-        if (std.c.fcntl(file.handle, std.c.F.SETFD, @as(c_int, 0)) != 0) return error.Unexpected;
-        cleared += 1;
-    }
-    return std.process.replace(io, .{
-        .argv = argv,
-        .environ_map = environ,
-        .inherit_files = inherit_files,
-    });
-}
 
 fn stopReason(arena: std.mem.Allocator, what: []const u8, output: []const u8, draft: []const u8) ![]const u8 {
     const shown = std.mem.trim(u8, output, &std.ascii.whitespace);
@@ -982,45 +940,6 @@ test "logPath wipes the process directory when fresh and keeps it when reused" {
     const reset = logPath(arena, testing.io, &env, true).?;
     try testing.expectEqualStrings(first, reset);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, reset, .{}));
-}
-
-test "kept background slots round-trip through JIG_KEEP_SLOTS and are stripped from env" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const original = [_]KeptSlot{
-        .{ .fd = 7, .pid = 1234, .id = "20261202T180000-01234567", .cwd = "/tmp/my project:1" },
-        .{
-            .fd = 9,
-            .pid = 0,
-            .id = "20261202T180001-89abcdef",
-            .cwd = "/tmp/other",
-            .socket = "/tmp/run/sock",
-        },
-    };
-    const encoded = try encodeKeptSlots(arena, &original);
-
-    var env: std.process.Environ.Map = .init(testing.allocator);
-    defer env.deinit();
-    try env.put(keep_slots_env, encoded);
-
-    const taken = takeKeptSlots(arena, &env);
-    try testing.expectEqual(@as(?[]const u8, null), env.get(keep_slots_env));
-    try testing.expectEqual(original.len, taken.len);
-    for (original, taken) |want, got| {
-        try testing.expectEqual(want.fd, got.fd);
-        try testing.expectEqual(want.pid, got.pid);
-        try testing.expectEqualStrings(want.id, got.id);
-        try testing.expectEqualStrings(want.cwd, got.cwd);
-        if (want.socket) |ws| {
-            try testing.expectEqualStrings(ws, got.socket.?);
-        } else {
-            try testing.expectEqual(@as(?[]const u8, null), got.socket);
-        }
-    }
-
-    try testing.expectEqual(@as(usize, 0), decodeKeptSlots(arena, "not json").len);
 }
 
 test "SessionPool keeps background core alive across adopt and reaps its PID" {

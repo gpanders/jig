@@ -10,6 +10,7 @@ const web_ui = @import("web_ui");
 
 const browser = @import("../base/browser.zig");
 const cli = @import("../base/cli.zig");
+const handover = @import("../base/handover.zig");
 const Locked = @import("../base/locked.zig").Locked;
 const workaround = @import("../base/workaround.zig");
 const net_http = @import("../net/http.zig");
@@ -27,7 +28,7 @@ const max_rpc_body_bytes: usize = 64 << 20;
 const private_dir: Io.File.Permissions = .fromMode(0o700);
 const private_file: Io.File.Permissions = .fromMode(0o600);
 const max_sse_batch_events: usize = 256;
-const keep_cores_env = "JIG_WEB_CORES";
+
 const max_sse_batch_bytes: usize = 256 * 1024;
 
 const EmbeddedAsset = struct {
@@ -261,11 +262,12 @@ pub fn command(
     arena: Allocator,
     io: Io,
     env: *const std.process.Environ.Map,
-    full_argv: []const []const u8,
+    args: []const []const u8,
+    taken: handover.Taken,
     docs_dir: ?[]const u8,
 ) !u8 {
     var bad_arg: []const u8 = "";
-    const opts = parseArgs(arena, full_argv[2..], &bad_arg) catch |err| {
+    const opts = parseArgs(arena, args[2..], &bad_arg) catch |err| {
         reportParseError(io, "web", err, bad_arg);
         return 2;
     };
@@ -273,7 +275,7 @@ pub fn command(
         writeStdout(io, usage);
         return 0;
     }
-    return serve(gpa, arena, io, env, full_argv, opts, docs_dir, null);
+    return serve(gpa, arena, io, env, args, taken, opts, docs_dir, null);
 }
 
 pub const docs_usage =
@@ -332,11 +334,12 @@ pub fn docsCommand(
     arena: Allocator,
     io: Io,
     env: *const std.process.Environ.Map,
-    full_argv: []const []const u8,
+    args: []const []const u8,
+    taken: handover.Taken,
     docs_dir: ?[]const u8,
 ) !u8 {
     var bad_arg: []const u8 = "";
-    const opts = parseDocsArgs(arena, full_argv[2..], &bad_arg) catch |err| {
+    const opts = parseDocsArgs(arena, args[2..], &bad_arg) catch |err| {
         reportParseError(io, "docs", err, bad_arg);
         return 2;
     };
@@ -359,7 +362,7 @@ pub fn docsCommand(
         try page.appendSlice(arena, "?q=");
         try appendQueryValue(arena, &page, opts.topic);
     }
-    return serve(gpa, arena, io, env, full_argv, .{ .port = opts.port }, dir, page.items);
+    return serve(gpa, arena, io, env, args, taken, .{ .port = opts.port }, dir, page.items);
 }
 
 fn appendQueryValue(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
@@ -390,7 +393,8 @@ fn serve(
     arena: Allocator,
     io: Io,
     env: *const std.process.Environ.Map,
-    full_argv: []const []const u8,
+    args: []const []const u8,
+    taken: handover.Taken,
     opts: Options,
     docs_dir: ?[]const u8,
     docs_page: ?[]const u8,
@@ -446,14 +450,16 @@ fn serve(
         break :blk try arena.dupe(u8, exe_buf[0..len]);
     };
 
-    const token = loadToken(arena, io, env, opts.token_file) catch |err| {
+    const last: ?LastServer = taken.as(LastServer, arena);
+    const token = if (opts.token_file) |path| loadToken(arena, io, path) catch |err| {
         reportErr("jig web: cannot load token: {t}\n", io, .{err});
         return 1;
-    };
+    } else if (last) |server| server.token else try randomToken(arena, io);
+    const port = if (last) |server| server.port else opts.port;
 
-    const address: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", opts.port) catch unreachable;
+    const address: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
     const listener = address.listen(io, .{ .reuse_address = true }) catch |err| {
-        reportErr("jig web: cannot listen on 127.0.0.1:{d}: {t}\n", io, .{ opts.port, err });
+        reportErr("jig web: cannot listen on 127.0.0.1:{d}: {t}\n", io, .{ port, err });
         return 1;
     };
     const bound_port = listener.socket.address.getPort();
@@ -464,11 +470,8 @@ fn serve(
 
     installSignals();
 
-    var clean_env = try env.clone(arena);
-    const kept_cores = takeKeptCores(arena, &clean_env);
-
     var app: App = undefined;
-    try app.init(gpa, arena, io, &clean_env, .{
+    try app.init(gpa, arena, io, env, .{
         .listener = listener,
         .port = bound_port,
         .token = token,
@@ -484,7 +487,7 @@ fn serve(
             null,
     });
 
-    for (kept_cores) |kept| {
+    if (last) |server| for (server.cores) |kept| {
         const adopted = app.cores.adoptCore(kept) catch {
             if (kept.stdin >= 3) (Io.File{ .handle = kept.stdin, .flags = .{ .nonblocking = false } }).close(io);
             if (kept.stdout >= 3) (Io.File{ .handle = kept.stdout, .flags = .{ .nonblocking = false } }).close(io);
@@ -493,7 +496,7 @@ fn serve(
         if (resume_session) |res| if (std.mem.eql(u8, kept.id, res.id)) {
             app.cores.first = .{ .spawned = adopted };
         };
-    }
+    };
 
     if (app.cores.first == null) {
         if (live_sock) |path| {
@@ -514,103 +517,55 @@ fn serve(
 
     const result = app.run();
     if (result == .reload) {
-        const handover = try app.prepareReload(arena);
-        defer for (handover.files) |file| file.close(io);
-        try execReload(arena, io, &clean_env, full_argv, bound_port, token, handover.cores, handover.files);
+        const kept = try app.prepareReload(arena);
+        defer for (kept.files) |file| file.close(io);
+        var exe_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const exe = exe_buf[0..try std.process.executablePath(io, &exe_buf)];
+        return handover.replace(arena, io, .{
+            .argv = try std.mem.concat(arena, []const u8, &.{ &.{exe}, args[1..] }),
+            .environ_map = env,
+            .files = kept.files,
+        }, LastServer{ .port = bound_port, .token = token, .cores = kept.cores });
     }
     const core_code = app.close();
     return if (resume_session != null) core_code else 0;
 }
 
-fn takeKeptCores(arena: Allocator, env: *std.process.Environ.Map) []const Cores.KeptCore {
-    const raw = env.get(keep_cores_env) orelse return &.{};
-    const copy = arena.dupe(u8, raw) catch return &.{};
-    _ = env.swapRemove(keep_cores_env);
-    if (copy.len == 0) return &.{};
-    return std.json.parseFromSliceLeaky([]const Cores.KeptCore, arena, copy, .{
-        .ignore_unknown_fields = true,
-    }) catch &.{};
-}
-
-fn execReload(
-    arena: Allocator,
-    io: Io,
-    env: *const std.process.Environ.Map,
-    orig_argv: []const []const u8,
+/// The state that a server passes to the server that replaces it.
+const LastServer = struct {
     port: u16,
     token: []const u8,
-    kept_cores: []const Cores.KeptCore,
-    inherit_files: []const Io.File,
-) !noreturn {
-    var next_env = try env.clone(arena);
-    try next_env.put("JIG_WEB_TOKEN", token);
-    if (kept_cores.len > 0) {
-        var encoded: Io.Writer.Allocating = .init(arena);
-        var jw: std.json.Stringify = .{ .writer = &encoded.writer };
-        try jw.write(kept_cores);
-        try next_env.put(keep_cores_env, encoded.written());
-    } else {
-        _ = next_env.swapRemove(keep_cores_env);
-    }
-    const exec_argv = try reloadArgv(arena, orig_argv, port);
-    var exe_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const len = try std.process.executablePath(io, &exe_buf);
-    exec_argv[0] = try arena.dupe(u8, exe_buf[0..len]);
+    cores: []const Cores.KeptCore = &.{},
+};
 
-    var cleared: usize = 0;
-    defer for (inherit_files[0..cleared]) |file| {
-        _ = std.c.fcntl(file.handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
-    };
-    for (inherit_files) |file| {
-        if (std.c.fcntl(file.handle, std.c.F.SETFD, @as(c_int, 0)) != 0) return error.Unexpected;
-        cleared += 1;
+/// The token in the file at `path`. Writes a new token there when it has none.
+pub fn loadToken(arena: Allocator, io: Io, path: []const u8) ![]const u8 {
+    if (Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096))) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) return trimmed;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
     }
-    return std.process.replace(io, .{
-        .argv = exec_argv,
-        .environ_map = &next_env,
-        .inherit_files = inherit_files,
-    });
-}
-
-pub fn loadToken(
-    arena: Allocator,
-    io: Io,
-    env: *const std.process.Environ.Map,
-    token_file: ?[]const u8,
-) ![]const u8 {
-    if (token_file) |path| {
-        if (Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096))) |raw| {
+    const generated = try randomToken(arena, io);
+    if (Io.Dir.path.dirname(path)) |parent| {
+        _ = try Io.Dir.cwd().createDirPathStatus(io, parent, private_dir);
+    }
+    const file = Io.Dir.cwd().createFile(io, path, .{
+        .exclusive = true,
+        .permissions = private_file,
+    }) catch |err| switch (err) {
+        error.PathAlreadyExists => {
+            const raw = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096));
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-            if (trimmed.len > 0) return trimmed;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
-        const generated = try randomToken(arena, io);
-        if (Io.Dir.path.dirname(path)) |parent| {
-            _ = try Io.Dir.cwd().createDirPathStatus(io, parent, private_dir);
-        }
-        const file = Io.Dir.cwd().createFile(io, path, .{
-            .exclusive = true,
-            .permissions = private_file,
-        }) catch |err| switch (err) {
-            error.PathAlreadyExists => {
-                const raw = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096));
-                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-                return if (trimmed.len > 0) trimmed else generated;
-            },
-            else => return err,
-        };
-        defer file.close(io);
-        const line = try arena.print("{s}\n", .{generated});
-        try file.writeStreamingAll(io, line);
-        return generated;
-    }
-    if (env.get("JIG_WEB_TOKEN")) |existing| {
-        const trimmed = std.mem.trim(u8, existing, " \t\r\n");
-        if (trimmed.len > 0) return arena.dupe(u8, trimmed);
-    }
-    return randomToken(arena, io);
+            return if (trimmed.len > 0) trimmed else generated;
+        },
+        else => return err,
+    };
+    defer file.close(io);
+    const line = try arena.print("{s}\n", .{generated});
+    try file.writeStreamingAll(io, line);
+    return generated;
 }
 
 fn randomToken(arena: Allocator, io: Io) Allocator.Error![]const u8 {
@@ -618,43 +573,6 @@ fn randomToken(arena: Allocator, io: Io) Allocator.Error![]const u8 {
     io.random(&bytes);
     const encoded = try arena.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(bytes.len));
     return std.base64.url_safe_no_pad.Encoder.encode(encoded, &bytes);
-}
-
-/// Rewrites `argv` for an in-place reload, pinning `--port` to the bound port.
-pub fn reloadArgv(arena: Allocator, argv: []const []const u8, port: u16) Allocator.Error![][]const u8 {
-    const port_str = try arena.print("{d}", .{port});
-    var out: std.ArrayList([]const u8) = .empty;
-    var i: usize = 0;
-    var saw_port = false;
-    while (i < argv.len) {
-        const arg = argv[i];
-        if (i >= 2 and std.mem.eql(u8, arg, "--")) {
-            if (!saw_port) {
-                try out.appendSlice(arena, &.{ "--port", port_str });
-                saw_port = true;
-            }
-            try out.appendSlice(arena, argv[i..]);
-            return out.toOwnedSlice(arena);
-        }
-        if (i >= 2 and std.mem.eql(u8, arg, "--port")) {
-            try out.appendSlice(arena, &.{ "--port", port_str });
-            saw_port = true;
-            i += 2;
-            continue;
-        }
-        if (i >= 2 and std.mem.startsWith(u8, arg, "--port=")) {
-            try out.appendSlice(arena, &.{ "--port", port_str });
-            saw_port = true;
-            i += 1;
-            continue;
-        }
-        try out.append(arena, arg);
-        i += 1;
-    }
-    if (!saw_port) {
-        try out.appendSlice(arena, &.{ "--port", port_str });
-    }
-    return out.toOwnedSlice(arena);
 }
 
 pub const AppConfig = struct {
@@ -778,9 +696,9 @@ pub const App = struct {
         self.status.deinit();
         self.bridge.deinit();
         self.listener.deinit(self.io);
-        const handover = try self.cores.prepareReload(arena);
+        const kept = try self.cores.prepareReload(arena);
         self.* = undefined;
-        return handover;
+        return kept;
     }
 
     pub fn requestStop(self: *App) void {
@@ -1793,24 +1711,6 @@ test "web: parseArgs handles attach targets, token-file, core args, and errors" 
     try testing.expectError(error.UnknownFlag, parseArgs(arena, &.{"--background"}, &bad));
 }
 
-test "web: reloadArgv pins bound port" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const argv = try reloadArgv(
-        arena,
-        &.{ "jig", "web", "--port", "0", "--", "--model", "fake" },
-        45123,
-    );
-    try testing.expectEqualDeep(@as([]const []const u8, &.{
-        "jig", "web", "--port", "45123", "--", "--model", "fake",
-    }), argv);
-
-    const added = try reloadArgv(arena, &.{ "jig", "web" }, 7419);
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "jig", "web", "--port", "7419" }), added);
-}
-
 test "web: loadToken creates private file and reuses existing value" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1820,18 +1720,14 @@ test "web: loadToken creates private file and reuses existing value" {
     var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const token_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "state", "web-token" });
-    var env: std.process.Environ.Map = .init(arena);
 
-    const first = try loadToken(arena, io, &env, token_path);
+    const first = try loadToken(arena, io, token_path);
     try testing.expect(first.len >= 16);
     const stat = try Io.Dir.cwd().statFile(io, token_path, .{});
     try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(stat.permissions.toMode())) & 0o777);
 
-    const second = try loadToken(arena, io, &env, token_path);
+    const second = try loadToken(arena, io, token_path);
     try testing.expectEqualStrings(first, second);
-
-    try env.put("JIG_WEB_TOKEN", "from-env");
-    try testing.expectEqualStrings("from-env", try loadToken(arena, io, &env, null));
 }
 
 test "web: embedded assets include every file of the UI build" {
@@ -1863,7 +1759,6 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     const root = tmp.path();
     const rt = try Io.Dir.path.join(arena, &.{ root, "rt" });
     try Io.Dir.cwd().createDirPath(io, rt);
-    const token_file = try Io.Dir.path.join(arena, &.{ root, "web-token" });
 
     var env: std.process.Environ.Map = .init(arena);
     try env.put("HOME", root);
@@ -1873,7 +1768,7 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     try env.put("XDG_CONFIG_HOME", try Io.Dir.path.join(arena, &.{ root, "config" }));
 
     const argv = [_][]const u8{
-        exe, "web", "--port", "0", "--token-file", token_file, "--", "--no-init", "--model", "fake",
+        exe, "web", "--port", "0", "--", "--no-init", "--model", "fake",
     };
     var proc = try std.process.spawn(io, .{
         .argv = &argv,

@@ -2,6 +2,7 @@ const std = @import("std");
 
 const vaxis = @import("vaxis");
 
+const handover = @import("../base/handover.zig");
 const Latch = @import("../base/Latch.zig");
 const paths = @import("../base/paths.zig");
 const RetireQueue = @import("../base/ref_counted.zig").RetireQueue;
@@ -1048,16 +1049,10 @@ pub const Reloader = struct {
     }
 };
 
-const restart_key = "JIG_RESTART_ID";
-
-pub fn takeRestartId(env: *std.process.Environ.Map) ?u64 {
-    const value = env.get(restart_key) orelse return null;
-    const id = std.fmt.parseInt(u64, value, 10) catch null;
-    _ = env.swapRemove(restart_key);
-    return id;
-}
-
 pub const Replacer = struct {
+    /// The state that a core passes to the core that replaces it.
+    pub const State = struct { restart_id: ?u64 };
+
     env: *const std.process.Environ.Map,
     restart_id: ?u64 = null,
     io: std.Io,
@@ -1099,12 +1094,8 @@ pub const Replacer = struct {
         defer scratch.deinit();
         const arena = scratch.allocator();
         const argv = try flags.argsOf(arena, start, self.args, session_id, selected);
-        var env = try self.env.clone(arena);
-        if (restart_id) |id|
-            try env.put(restart_key, try arena.print("{d}", .{id}))
-        else
-            _ = env.swapRemove(restart_key);
-        return std.process.replace(self.io, .{ .argv = argv, .environ_map = &env });
+        const state: State = .{ .restart_id = restart_id };
+        return handover.replace(arena, self.io, .{ .argv = argv, .environ_map = self.env }, state);
     }
 };
 
