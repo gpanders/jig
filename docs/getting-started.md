@@ -30,7 +30,7 @@ Or store a credential with `jig auth login`. For example, to use the built-in `w
 
 ```sh
 jig auth login workers-ai
-jig --model workers-ai/deepseek-v4.1-flash
+jig --model workers-ai/deepseek-v4.1-flash-1214
 ```
 
 `jig auth login` prompts for a credential and for each value that the provider URL and headers use, such as the Cloudflare account ID. It saves them in a file readable only by the current user. Providers also read credentials from environment variables or commands. See [Configuration](configuration.md#providers) to configure other providers or set a default model in `init.lua`.

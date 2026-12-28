@@ -14,7 +14,7 @@
                 .context_window = 262_140,
             },
             .{
-                .name = "deepseek-v4.1-flash",
+                .name = "deepseek-v4.1-flash-1214",
                 .id = "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
                 .levels = .{ .off = "none", .low = "low", .high = "high", .max = "max" },
                 .context_window = 1_048_576,

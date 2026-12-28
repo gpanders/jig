@@ -786,7 +786,7 @@ test "built-in config provides Workers AI models" {
 
     try testing.expectEqual(0, built.notices.len);
 
-    const deepseek = built.models[models.indexOf(built.models, "workers-ai/deepseek-v4.1-flash").?];
+    const deepseek = built.models[models.indexOf(built.models, "workers-ai/deepseek-v4.1-flash-1214").?];
     try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1214", deepseek.id);
     try testing.expectEqual(1_048_576, deepseek.context_window);
     try testing.expectEqual(16 * 1024, deepseek.max_output);
@@ -883,7 +883,7 @@ test "built-in AI Gateway provider expands id and routes Anthropic and OpenAI mo
     try testing.expectEqualStrings("xhigh", qwen.levels.get(.max).?);
     try testing.expectEqual(meter.Cost{ .input = 0.45, .output = 3.2, .cache_read = 0.05 }, qwen.cost.?);
     try testing.expectEqual(null, models.indexOf(built.models, "qwen3.8-27b"));
-    for ([_][]const u8{ "deepseek-v4.1-flash", "gpt-oss-120b" }) |name| {
+    for ([_][]const u8{ "deepseek-v4.1-flash-1214", "gpt-oss-120b" }) |name| {
         try testing.expectEqual(2, models.count(built.models, name));
     }
 
@@ -899,9 +899,9 @@ test "only models that accept images see them" {
     const built = try fixture.build(.{ .credentials = &builtin_credentials });
 
     const seeing = [_][]const u8{
-        "deepseek-v4.1-flash", "gemma-4-26b-a4b-it", "llama-4-scout-17b-16e-instruct",
-        "qwen3.8-27b",         "apertus-v1.5-8b",    "inkling-2-small",
-        "claude-opus-5.5",     "claude-sonnet-5.5",  "gpt-6.1-sol",
+        "deepseek-v4.1-flash-1214", "gemma-4-26b-a4b-it", "llama-4-scout-17b-16e-instruct",
+        "qwen3.8-27b",              "apertus-v1.5-8b",    "inkling-2-small",
+        "claude-opus-5.5",          "claude-sonnet-5.5",  "gpt-6.1-sol",
     };
     try testing.expect(built.models.len > seeing.len);
     for (built.models) |model| {
@@ -1563,7 +1563,7 @@ test "built-in providers set explicit cache ttl and resolved catalog urls" {
     try testing.expectEqual(null, built.provider("cloudflare-ai-gateway").?.catalog);
     try testing.expectEqual(
         @as(?u32, 300),
-        built.models[models.indexOf(built.models, "workers-ai/deepseek-v4.1-flash").?].cache_ttl,
+        built.models[models.indexOf(built.models, "workers-ai/deepseek-v4.1-flash-1214").?].cache_ttl,
     );
     try testing.expectEqual(
         @as(?u32, 300),

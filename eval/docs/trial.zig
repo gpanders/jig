@@ -118,7 +118,7 @@ test "an agent can use jig and its documentation, and nothing else of the user" 
     }
 }
 
-const default_model = "cloudflare-ai-gateway/deepseek-v4.1-flash";
+const default_model = "cloudflare-ai-gateway/deepseek-v4.1-flash-1214";
 /// Seconds that an agent can work on a task.
 const time_limit = 900;
 
