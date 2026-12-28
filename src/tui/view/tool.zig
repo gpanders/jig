@@ -258,10 +258,10 @@ const Body = struct {
     part: Part = .both,
     languages: ?*syntax.Languages = null,
     sources: bool = false,
-    icons: ?*tui_icons.Icons = null,
-    diagrams: ?*mermaid_canvas.Cache = null,
-    conversions: ?*Conversions = null,
-    palette: *const vaxis.Palette = &.{},
+    icons: ?*tui_icons.Icons,
+    diagrams: ?*mermaid_canvas.Cache,
+    conversions: ?*Conversions,
+    palette: *const vaxis.Palette,
     place: ?Place = null,
 
     const Part = enum { call, result, both };
@@ -589,8 +589,8 @@ const Region = struct {
     scope: ?Memo.Scope,
     place: ?Place,
     theme: *const Theme,
-    icons: ?*tui_icons.Icons = null,
-    palette: *const vaxis.Palette = &.{},
+    icons: ?*tui_icons.Icons,
+    palette: *const vaxis.Palette,
     /// The largest offset, from the last layout.
     max: u32 = 0,
     /// Whether the body is taller than `rows`, from the last layout.
@@ -705,15 +705,8 @@ const Region = struct {
         texts: [3][]const u8,
     ) std.mem.Allocator.Error!vxfw.Surface {
         const body = try ctx.arena.create(Body);
-        body.* = .{
-            .tool = self.body.tool,
-            .theme = self.body.theme,
-            .part = part,
-            .languages = self.body.languages,
-            .sources = self.body.sources,
-            .palette = self.palette,
-            .place = self.place,
-        };
+        body.* = self.body;
+        body.part = part;
         const scope = self.scope orelse return body.layout(ctx, width, null);
         return scope.memo.memoize(
             .{ .item = scope.id.item, .part = id },
@@ -1058,8 +1051,8 @@ const Header = struct {
     now_ms: i64,
     children: u32 = 0,
     place: ?Place = null,
-    icons: ?*tui_icons.Icons = null,
-    palette: *const vaxis.Palette = &.{},
+    icons: ?*tui_icons.Icons,
+    palette: *const vaxis.Palette,
     /// Collapse button shown on the header when a tall body is expanded to full height.
     collapse: ?Place = null,
 
@@ -2003,6 +1996,41 @@ fn releaseAt(arena: std.mem.Allocator, ctx: *vxfw.EventContext, surface: vxfw.Su
         .type = .release,
         .mods = .{},
     } });
+}
+
+test "an open call requests the deferred content that it shows" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var transcript: transcripts.Transcript = .init(arena);
+    transcript.apply(.{ .tool_call = .{
+        .call_id = "c1",
+        .name = "bash",
+        .summary = try .init(arena, &.{.{ .text = "report" }}),
+    } });
+    const tool = transcript.items.items[0].tool;
+    tool.state = .ok;
+    tool.open = true;
+    tool.expanded = try .init(arena, &.{.{ .text = "[text/csv]" }});
+    tool.sections = try arena.dupe(body_view.Section, &.{.{
+        .kind = .content,
+        .key = std.mem.zeroes(folding.Key),
+        .depth = 0,
+        .fold = .none,
+        .first_run = 0,
+        .end_run = 1,
+        .deferred = .{ .id = "d1", .mime = "text/csv" },
+    }});
+    var conversions: Conversions = .init(testing.allocator);
+    defer conversions.deinit();
+    _ = conversions.setColors(.{ .theme_mode = .dark });
+
+    const built = try widget(arena, tool, &themes.default, 0, .{ .conversions = &conversions });
+    const bounds = context(arena).withConstraints(.{ .width = 30, .height = 1 }, .{ .width = 30, .height = null });
+    _ = try built.draw(bounds);
+    try testing.expect(conversions.next() != null);
 }
 
 test "a call too long for its row ends in an ellipsis and keeps the summary" {

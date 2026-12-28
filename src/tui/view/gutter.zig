@@ -33,8 +33,8 @@ pub const Gutter = struct {
     mark: ?Mark = null,
     child: vxfw.Widget,
     repeat: bool = false,
-    icons: ?*tui_icons.Icons = null,
-    palette: *const vaxis.Palette = &.{},
+    icons: ?*tui_icons.Icons,
+    palette: *const vaxis.Palette,
 
     pub fn widget(self: *const Gutter) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn, .measureFn = typeErasedMeasureFn };
@@ -120,7 +120,7 @@ pub fn gutterStyled(
 /// `child` right of a gutter with `mark` repeated on every row.
 pub fn gutterBar(arena: Allocator, mark: ?Mark, child: vxfw.Widget) Allocator.Error!vxfw.Widget {
     const out = try arena.create(Gutter);
-    out.* = .{ .mark = mark, .child = child, .repeat = true };
+    out.* = .{ .mark = mark, .child = child, .repeat = true, .icons = null, .palette = &.{} };
     return out.widget();
 }
 

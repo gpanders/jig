@@ -267,10 +267,10 @@ const Context = struct {
     depth: usize = 0,
     /// Source origin for copying rendered Markdown.
     origin: ?*const source.Origin = null,
-    icons: ?*tui_icons.Icons = null,
-    diagrams: ?*mermaid_canvas.Cache = null,
-    conversions: ?*Conversions = null,
-    palette: *const vaxis.Palette = &.{},
+    icons: ?*tui_icons.Icons,
+    diagrams: ?*mermaid_canvas.Cache,
+    conversions: ?*Conversions,
+    palette: *const vaxis.Palette,
 };
 
 /// Segments paired with their byte-level source pieces.
@@ -592,8 +592,8 @@ const IconPrefix = struct {
     cols: u16 = 1,
     style: vaxis.Style,
     child: vxfw.Widget,
-    icons: ?*tui_icons.Icons = null,
-    palette: *const vaxis.Palette = &.{},
+    icons: ?*tui_icons.Icons,
+    palette: *const vaxis.Palette,
 
     fn widget(self: *const IconPrefix) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = draw, .measureFn = measure };
