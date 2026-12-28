@@ -3,11 +3,12 @@
 // browser auto-detection.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
+import { cleanupOf } from "./cleanup.mjs";
 
 function isExecutable(filePath) {
   try {
@@ -182,6 +183,7 @@ const helpers = `
 `;
 
 let root;
+let cleanup;
 let web;
 let browser;
 let devtools;
@@ -250,6 +252,7 @@ before(async () => {
   if (skip) return;
   // macOS limits a socket's path to 104 bytes, which its temporary directory nearly fills.
   root = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "jw-"));
+  cleanup = cleanupOf(root);
   const configDir = join(root, "config", "jig");
   mkdirSync(configDir, { recursive: true });
   writeFileSync(
@@ -344,20 +347,20 @@ before(async () => {
     XDG_STATE_HOME: join(root, "state"),
     XDG_CONFIG_HOME: join(root, "config"),
   };
-  web = spawn(jig, ["web", "--port", "0", "--token-file", join(root, "token"), "--", "--model", "fake"], {
+  web = cleanup.own(spawn(jig, ["web", "--port", "0", "--token-file", join(root, "token"), "--", "--model", "fake"], {
     cwd: root,
     env,
     detached: true,
     stdio: ["ignore", "pipe", "ignore"],
-  });
-  browser = spawn(chromium, [
+  }));
+  browser = cleanup.own(spawn(chromium, [
     "--headless=new",
     "--remote-debugging-port=0",
     `--user-data-dir=${join(root, "chromium")}`,
     "--window-size=1400,1000",
     "--no-first-run",
     "about:blank",
-  ], { detached: true, stdio: ["ignore", "ignore", "pipe"] });
+  ], { detached: true, stdio: ["ignore", "ignore", "pipe"] }));
   page = await lineFrom(web.stdout, /(http:\/\/127\.0\.0\.1:\d+\/\?token=\S+)/);
   devtools = new Devtools(await lineFrom(browser.stderr, /DevTools listening on (ws:\S+)/));
   await devtools.open();
@@ -367,14 +370,9 @@ before(async () => {
   await devtools.send("Page.addScriptToEvaluateOnNewDocument", { source: helpers }, session);
 });
 
-after(() => {
+after(async () => {
   devtools?.socket.close();
-  for (const child of [browser, web]) {
-    try {
-      if (child) process.kill(-child.pid, "SIGKILL");
-    } catch {}
-  }
-  if (root) rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+  await cleanup?.run();
 });
 
 test("a prompt goes to the pane's agent", { skip }, async () => {
