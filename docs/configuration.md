@@ -18,7 +18,7 @@ Place extensions in separate `.lua` modules and load them with `require`:
 require("tools.now")
 ```
 
-For `tools.now`, `require` searches for `tools/now.lua` and `tools/now/init.lua`. It checks `$XDG_DATA_HOME/jig/plugin` (default: `~/.local/share/jig/plugin`) before the configuration directory. To load a machine-local module only when present, test for it first:
+For `tools.now`, `require` searches for `tools/now.lua` and `tools/now/init.lua`. It checks `$XDG_DATA_HOME/jig/extensions` (default: `~/.local/share/jig/extensions`) before the configuration directory. To load a machine-local module only when present, test for it first:
 
 ```lua
 if package.searchpath("local", package.path) then
@@ -543,14 +543,14 @@ When session saving is active, Jig writes each child agent's conversation to `<s
 
 `jig.paths` provides six read-only directory and file paths: `config`, `sessions`, `program`, `docs`, `data`, and `socket`. `data` is `$XDG_DATA_HOME/jig` (default: `~/.local/share/jig`), where extensions can keep their own data. `socket` is the core's listening Unix socket path, populated once the core is listening (`nil` during `init.lua`). Any path Jig cannot determine is `nil`.
 
-For Lua language server completion and type checking, add the installed `types` directory and Lua module directory to `~/.config/jig/.luarc.json` using absolute paths:
+For Lua language server completion and type checking, add the installed `types` directory and extensions directory to `~/.config/jig/.luarc.json` using absolute paths:
 
 ```json
 {
   "runtime.version": "Lua 5.5",
   "workspace.library": [
     "/home/you/.local/share/jig/types",
-    "/home/you/.local/share/jig/plugin"
+    "/home/you/.local/share/jig/extensions"
   ]
 }
 ```

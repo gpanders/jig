@@ -76,11 +76,11 @@ pub fn bootstrapHost(
     errdefer lua_host.destroy();
     lua_host.cwd = cwd;
     lua_host.environ = env;
-    const modules_dir: ?[]const u8 = paths.modulesDir(arena, env) catch |err| switch (err) {
+    const extensions_dir: ?[]const u8 = paths.extensionsDir(arena, env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => null,
     };
-    try lua_host.setModuleDirs(if (modules_dir) |dir| &.{ dir, config_dir } else &.{config_dir});
+    try lua_host.setModuleDirs(if (extensions_dir) |dir| &.{ dir, config_dir } else &.{config_dir});
     try lua_host.setPaths(.{
         .config = config_dir,
         .sessions = session_dirs.root(arena, env) catch |err| switch (err) {

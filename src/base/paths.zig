@@ -28,11 +28,11 @@ pub fn dataDir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, No
     return xdgDir(arena, env, "XDG_DATA_HOME", &.{ ".local", "share" });
 }
 
-pub fn modulesDir(
+pub fn extensionsDir(
     arena: Allocator,
     env: *const Environ.Map,
 ) error{ OutOfMemory, NoHome }![]const u8 {
-    return Io.Dir.path.join(arena, &.{ try dataDir(arena, env), "plugin" });
+    return Io.Dir.path.join(arena, &.{ try dataDir(arena, env), "extensions" });
 }
 
 const testing = std.testing;
@@ -66,9 +66,9 @@ test "the data is in the XDG data directory, or below the home directory" {
     try testing.expectEqualStrings("/home/u/.local/share/jig", try dataDir(arena, &env));
     try env.put("XDG_DATA_HOME", "/data");
     try testing.expectEqualStrings("/data/jig", try dataDir(arena, &env));
-    try testing.expectEqualStrings("/data/jig/plugin", try modulesDir(arena, &env));
+    try testing.expectEqualStrings("/data/jig/extensions", try extensionsDir(arena, &env));
     _ = env.swapRemove("HOME");
     _ = env.swapRemove("XDG_DATA_HOME");
     try testing.expectError(error.NoHome, dataDir(arena, &env));
-    try testing.expectError(error.NoHome, modulesDir(arena, &env));
+    try testing.expectError(error.NoHome, extensionsDir(arena, &env));
 }
