@@ -20441,8 +20441,22 @@ test "the job of an agent__spawn call shows the child agent's activity as its pr
         try harness.submit("go");
         try harness.log.waitForRunEnds(1);
         try harness.script.waitForStep(2);
-        harness.core.setActivity(try arena.print("{s}/1", .{harness.core.id}), "reading notes");
         try harness.log.waitFor(.tool_progress, 1);
+        var before_status: []const u8 = "";
+        for (harness.log.events.items) |event| switch (event) {
+            .tool_progress => |progress| if (std.mem.eql(u8, progress.call_id, "a")) {
+                before_status = progress.text;
+            },
+            else => {},
+        };
+        try testing.expectEqualStrings("step 1 \u{00b7} working", before_status);
+
+        const job_before = (try harness.core.jobs.statusOf(arena, harness.core.id, 1)).?;
+        try testing.expectEqualStrings("step 1 \u{00b7} working", job_before.progress);
+
+        const before_count = harness.log.count(.tool_progress);
+        harness.core.setActivity(try arena.print("{s}/1", .{harness.core.id}), "reading notes");
+        try harness.log.waitFor(.tool_progress, before_count + 1);
         var shown: []const u8 = "";
         for (harness.log.events.items) |event| switch (event) {
             .tool_progress => |progress| if (std.mem.eql(u8, progress.call_id, "a")) {
@@ -20450,7 +20464,84 @@ test "the job of an agent__spawn call shows the child agent's activity as its pr
             },
             else => {},
         };
-        try testing.expectEqualStrings("reading notes", shown);
+        try testing.expectEqualStrings("step 1 \u{00b7} reading notes", shown);
+        const job_after = (try harness.core.jobs.statusOf(arena, harness.core.id, 1)).?;
+        try testing.expectEqualStrings("step 1 \u{00b7} reading notes", job_after.progress);
+        harness.script.release();
+        try harness.log.waitForRunEnds(2);
+    }
+}
+
+test "the job of an agent__spawn call shows the child agent's running tool and step" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const SlowGate = struct {
+            const Self = @This();
+            entered: std.Io.Event = .unset,
+            release: std.Io.Event = .unset,
+            fn run(self_tool: *const tools.Tool, ctx: tools.Context, a: std.mem.Allocator, _: []const u8) tools.Result {
+                const self: *Self = @ptrCast(@alignCast(self_tool.ctx.?));
+                self.entered.set(ctx.env.io);
+                self.release.waitUncancelable(ctx.env.io);
+                return tools.plainResult(a, "ok", false);
+            }
+        };
+        var gate: SlowGate = .{};
+        var builder: Registry.Builder = try .init(arena);
+        try builder.register(.{
+            .name = "slow__check",
+            .description = "Waits for a test gate.",
+            .parameters_json = "{\"type\":\"object\"}",
+            .ctx = &gate,
+            .execute = SlowGate.run,
+        });
+        try builder.register(tools.agent.spawn_tool);
+        try builder.register(tools.agent.message_tool);
+        try builder.register(tools.agent.interrupt_tool);
+        var kinds: tools.agent.Agents = .{};
+        var default = agents.default;
+        default.prompt = "sub system";
+        kinds.definitions = try arena.dupe(agents.Definition, &.{default});
+        const registry = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+            .{
+                .calls = &.{toolCall("c1", "slow__check", "{}")},
+                .finish = .tool_calls,
+                .prompt = "look",
+            },
+            .{ .text = &.{"found"}, .hold = true, .prompt = "look" },
+            .{ .text = &.{"thanks"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+
+        try harness.submit("go");
+        try harness.log.waitForRunEnds(1);
+        gate.entered.waitUncancelable(io);
+        try harness.log.waitFor(.tool_progress, 2);
+        const during_tool = (try harness.core.jobs.statusOf(arena, harness.core.id, 1)).?;
+        try testing.expectEqualStrings("step 1 \u{00b7} slow.check", during_tool.progress);
+
+        const before_step2 = harness.log.count(.tool_progress);
+        gate.release.set(io);
+        try harness.script.waitForStep(3);
+        try harness.log.waitFor(.tool_progress, before_step2 + 1);
+        const on_step2 = (try harness.core.jobs.statusOf(arena, harness.core.id, 1)).?;
+        try testing.expectEqualStrings("step 2 \u{00b7} working", on_step2.progress);
+
         harness.script.release();
         try harness.log.waitForRunEnds(2);
     }

@@ -93,6 +93,7 @@ jig = {}
 ---@field progress string Live one-line progress text while running, or `""` when unset or ended.
 ---@field status jig.JobStatus Current or terminal state of the job.
 ---@field elapsed number Elapsed time in seconds.
+---@field active_ago? number Seconds since the last output or progress update while running, or nil before any activity and once ended.
 ---@field output? string Buffered output or result text (present on `ctx.jobs.get(id)`).
 
 ---@class jig.Jobs

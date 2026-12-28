@@ -34,6 +34,8 @@ fn lifecycle(status: ?Jobs.Status) Lifecycle {
 const JobData = struct {
     job: ?u32 = null,
     status: ?Lifecycle = null,
+    progress: ?[]const u8 = null,
+    active_ago: ?f64 = null,
     result: ?std.json.Value = null,
     @"error": ?[]const u8 = null,
     output: ?[]const u8 = null,
@@ -49,6 +51,8 @@ pub const JobOutput = struct {
     text: []const u8,
     job: ?u32 = null,
     status: ?Lifecycle = null,
+    progress: ?[]const u8 = null,
+    active_ago: ?f64 = null,
     details_json: []const u8 = "",
     failure: ?[]const u8 = null,
     output: ?[]const u8 = null,
@@ -73,6 +77,8 @@ fn jobData(arena: Allocator, output: JobOutput) Allocator.Error!JobData {
     return .{
         .job = output.job,
         .status = output.status,
+        .progress = output.progress,
+        .active_ago = output.active_ago,
         .result = result,
         .@"error" = output.failure,
         .output = if (output.job == null) output.text else output.output,
@@ -246,9 +252,21 @@ pub const wait_tool = struct {
         const outcome = try lease.jobs.wait(arena, agent_id, id, timeout_ms, call.abort, call.restart) orelse
             return missing(detail, arena, id);
         const note: ?[]const u8 = if (outcome.aborted)
-            try arena.print("[wait interrupted; job {d} is still running]", .{id})
+            try formatRunningLine(
+                arena,
+                try arena.print("wait interrupted; job {d} is still running", .{id}),
+                outcome.report.elapsed_ms,
+                outcome.report.since_activity_ms,
+                outcome.report.progress,
+            )
         else if (outcome.timed_out)
-            try arena.print("[job {d} is still running after waiting {d}s]", .{ id, seconds })
+            try formatRunningLine(
+                arena,
+                try arena.print("job {d} is still running after waiting {d}s", .{ id, seconds }),
+                outcome.report.elapsed_ms,
+                outcome.report.since_activity_ms,
+                outcome.report.progress,
+            )
         else
             null;
         return formatReport(arena, id, outcome.report, note);
@@ -316,17 +334,51 @@ fn summarize(arena: Allocator, id: i64) Allocator.Error!tools.RenderedCall {
     return .{ .summary = try tools.content.text(arena, try arena.print("job {d}", .{id})) };
 }
 
+fn secondsOf(ms: u64) f64 {
+    return @as(f64, @floatFromInt(ms)) / std.time.ms_per_s;
+}
+
+fn optionalSeconds(ms: ?u64) ?f64 {
+    return if (ms) |value| secondsOf(value) else null;
+}
+
+fn formatRunningLine(
+    arena: Allocator,
+    prefix: []const u8,
+    elapsed_ms: u64,
+    since_activity_ms: ?u64,
+    progress: []const u8,
+) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "[{s}, elapsed {d:.2}s", .{ prefix, secondsOf(elapsed_ms) });
+    if (since_activity_ms) |ms| {
+        try out.print(arena, ", active {d:.2}s ago", .{secondsOf(ms)});
+    }
+    if (progress.len > 0) {
+        try out.print(arena, ": {f}", .{std.unicode.fmtUtf8(progress)});
+    }
+    try out.append(arena, ']');
+    return out.items;
+}
+
 fn formatStatus(arena: Allocator, info: Jobs.Summary) !JobOutput {
-    const seconds = @as(f64, @floatFromInt(info.elapsed_ms)) / std.time.ms_per_s;
     var line_buffer: [256]u8 = undefined;
     const text = if (info.status) |ended|
-        try arena.print("[{s}]", .{statusLine(&line_buffer, info.id, ended, seconds)})
+        try arena.print("[{s}]", .{statusLine(&line_buffer, info.id, ended, secondsOf(info.elapsed_ms))})
     else
-        try arena.print("[job {d} ({s}) is running, elapsed {d:.2}s]", .{ info.id, info.tool, seconds });
+        try formatRunningLine(
+            arena,
+            try arena.print("job {d} ({s}) is running", .{ info.id, info.tool }),
+            info.elapsed_ms,
+            info.since_activity_ms,
+            info.progress,
+        );
     return .{
         .text = text,
         .job = info.id,
         .status = lifecycle(info.status),
+        .progress = if (info.progress.len > 0) info.progress else null,
+        .active_ago = optionalSeconds(info.since_activity_ms),
     };
 }
 
@@ -337,7 +389,7 @@ fn formatList(arena: Allocator, listed: []const Jobs.Summary) !JobOutput {
     var out: std.ArrayList(u8) = .empty;
     for (listed, 0..) |info, index| {
         if (index > 0) try out.append(arena, '\n');
-        const seconds = @as(f64, @floatFromInt(info.elapsed_ms)) / std.time.ms_per_s;
+        const seconds = secondsOf(info.elapsed_ms);
         if (info.status) |ended| {
             var line_buffer: [256]u8 = undefined;
             try out.print(
@@ -346,7 +398,14 @@ fn formatList(arena: Allocator, listed: []const Jobs.Summary) !JobOutput {
                 .{ statusLine(&line_buffer, info.id, ended, seconds), info.tool },
             );
         } else {
-            try out.print(arena, "job {d} ({s}): running ({d:.2}s)", .{ info.id, info.tool, seconds });
+            try out.print(arena, "job {d} ({s}): running ({d:.2}s", .{ info.id, info.tool, seconds });
+            if (info.since_activity_ms) |ms| {
+                try out.print(arena, ", active {d:.2}s ago", .{secondsOf(ms)});
+            }
+            try out.append(arena, ')');
+            if (info.progress.len > 0) {
+                try out.print(arena, " \u{2014} {f}", .{std.unicode.fmtUtf8(info.progress)});
+            }
         }
     }
     return .{ .text = out.items };
@@ -358,15 +417,20 @@ fn formatReport(
     report: Jobs.Report,
     override_line: ?[]const u8,
 ) !JobOutput {
-    const seconds = @as(f64, @floatFromInt(report.elapsed_ms)) / std.time.ms_per_s;
     var line_buffer: [256]u8 = undefined;
     const line = override_line orelse if (report.status) |ended|
         try arena.print("[{s}{s}]", .{
-            statusLine(&line_buffer, id, ended, seconds),
+            statusLine(&line_buffer, id, ended, secondsOf(report.elapsed_ms)),
             if (report.incomplete) Jobs.incomplete_note else "",
         })
     else
-        try arena.print("[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
+        try formatRunningLine(
+            arena,
+            try arena.print("job {d} is running", .{id}),
+            report.elapsed_ms,
+            report.since_activity_ms,
+            report.progress,
+        );
     const total = report.text.len + report.omitted;
     const shaped = try tools.CallOutput.shape(arena, report.text, total, &.{}, line, report.file);
     const file = report.file orelse Spilled{};
@@ -385,6 +449,8 @@ fn formatReport(
             &.{},
         .job = id,
         .status = lifecycle(report.status),
+        .progress = if (report.progress.len > 0) report.progress else null,
+        .active_ago = optionalSeconds(report.since_activity_ms),
     };
 }
 
@@ -668,6 +734,7 @@ pub const Jobs = struct {
         progress: []const u8 = "",
         status: ?Status,
         elapsed_ms: u64,
+        since_activity_ms: ?u64 = null,
     };
 
     pub const Inspect = struct {
@@ -678,6 +745,7 @@ pub const Jobs = struct {
     pub const Report = struct {
         details_json: []const u8 = "",
         tool: []const u8,
+        progress: []const u8 = "",
         /// The output since the last read, at most `max_read` bytes of its end.
         text: []const u8,
         /// How many bytes of that output were left out.
@@ -687,6 +755,7 @@ pub const Jobs = struct {
         /// Ended without reading the output pipe to EOF.
         incomplete: bool,
         elapsed_ms: u64,
+        since_activity_ms: ?u64 = null,
         /// The file that keeps all of the output, or why it failed.
         file: ?Spilled = null,
         /// Optional MIME-bundled body returned by the underlying tool when finished.
@@ -751,6 +820,13 @@ pub const Jobs = struct {
         self.* = undefined;
     }
 
+    fn callMeta(ctx: tools.Context, tool: *const tools.Tool) struct { label: []const u8, call_id: []const u8 } {
+        return .{
+            .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
+            .call_id = if (ctx.call.hidden) "" else ctx.call.call_id,
+        };
+    }
+
     /// Starts `tool` with `args_json` as a background job for the caller in
     /// `ctx`, returning the assigned job id.
     pub fn startCall(
@@ -759,10 +835,11 @@ pub const Jobs = struct {
         tool: *const tools.Tool,
         args_json: []const u8,
     ) Error!u32 {
+        const meta = callMeta(ctx, tool);
         return self.startCallState(ctx, tool, args_json, .{
             .tool = tool.name,
-            .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
-            .call_id = ctx.call.call_id,
+            .label = meta.label,
+            .call_id = meta.call_id,
         });
     }
 
@@ -815,10 +892,11 @@ pub const Jobs = struct {
         const state = if (response.initial) |first| first.next orelse return error.InvalidState else "";
         const output = if (response.initial) |first| first.saved_output orelse "" else "";
         if (response.initial != null) try validateCheckpoint(self.gpa, args_json, state, output);
+        const meta = callMeta(ctx, tool);
         _ = try self.startCallState(ctx, tool, args_json, .{
             .tool = tool.name,
-            .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
-            .call_id = ctx.call.call_id,
+            .label = meta.label,
+            .call_id = meta.call_id,
             .next_state = state,
             .next_output = output,
             .response = response,
@@ -1064,13 +1142,14 @@ pub const Jobs = struct {
         };
         defer self.gpa.free(seen_copy);
 
+        const meta = callMeta(ctx, tool);
         const id = try self.startTask(ctx.env.metadata.agent_id orelse "", .{
             .restart_point = &state.call.restart_point,
             .resumable = state.call.ctx.env.resumable,
             .tool = tool.name,
             .icon = tool.icon,
-            .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
-            .call_id = ctx.call.call_id,
+            .label = meta.label,
+            .call_id = meta.call_id,
             .args_json = state.call.args_json,
             .started = started,
             .seen = seen_copy,
@@ -1138,6 +1217,7 @@ pub const Jobs = struct {
             .next_state = next_state,
             .next_output = next_output,
             .started = task.started,
+            .last_activity = if (task.seen.len > 0) Io.Clock.awake.now(self.io) else null,
             .started_ms = started_ms,
             .state = task.state,
             .run_fn = task.run,
@@ -1499,24 +1579,31 @@ pub const Jobs = struct {
         }
     };
 
+    pub const ProgressUpdateResult = union(enum) {
+        updated: UpdatedProgress,
+        unchanged,
+        gone,
+    };
+
     /// Updates live progress text for running job `id` without invoking `ended.on_progress`.
     /// Callers on the event-loop thread use this to avoid posting back to their own queue.
-    pub fn updateProgress(self: *Jobs, gpa: Allocator, id: u32, raw: []const u8) ?UpdatedProgress {
+    pub fn updateProgress(self: *Jobs, gpa: Allocator, id: u32, raw: []const u8) ProgressUpdateResult {
         const clean = std.mem.trim(u8, std.mem.sliceTo(raw, '\n'), " \t\r");
         const guard = self.mutex.lock(self.io);
         defer guard.unlock(self.io);
-        const job = self.entries.get(id) orelse return null;
-        const seq = job.applyProgressLocked(clean) orelse return null;
-        const agent = gpa.dupe(u8, job.agent_id) catch return null;
+        const job = self.entries.get(id) orelse return .gone;
+        if (job.status != null) return .gone;
+        const seq = job.applyProgressLocked(clean, false) orelse return .unchanged;
+        const agent = gpa.dupe(u8, job.agent_id) catch return .unchanged;
         errdefer gpa.free(agent);
-        const call_id = gpa.dupe(u8, job.call_id) catch return null;
+        const call_id = gpa.dupe(u8, job.call_id) catch return .unchanged;
         errdefer gpa.free(call_id);
-        const tool = gpa.dupe(u8, job.tool) catch return null;
+        const tool = gpa.dupe(u8, job.tool) catch return .unchanged;
         errdefer gpa.free(tool);
-        const summary = gpa.dupe(u8, job.label) catch return null;
+        const summary = gpa.dupe(u8, job.label) catch return .unchanged;
         errdefer gpa.free(summary);
-        const text = if (clean.len > 0) gpa.dupe(u8, clean) catch return null else "";
-        return .{
+        const text = if (clean.len > 0) gpa.dupe(u8, clean) catch return .unchanged else "";
+        return .{ .updated = .{
             .agent = agent,
             .job_id = job.id,
             .seq = seq,
@@ -1524,7 +1611,7 @@ pub const Jobs = struct {
             .tool = tool,
             .summary = summary,
             .text = text,
-        };
+        } };
     }
 
     /// Updates live progress text for running job `id` and notifies the listener.
@@ -1541,7 +1628,7 @@ pub const Jobs = struct {
             const guard = self.mutex.lock(self.io);
             defer guard.unlock(self.io);
             const job = self.entries.get(id) orelse return;
-            seq = job.applyProgressLocked(clean) orelse return;
+            seq = job.applyProgressLocked(clean, true) orelse return;
             if (self.ended) |ended| {
                 if (ended.on_progress != null) {
                     agent_copy = if (job.agent_id.len > 0) self.gpa.dupe(u8, job.agent_id) catch "" else "";
@@ -1736,28 +1823,38 @@ pub const Jobs = struct {
     /// How many jobs still run across all agents (including ones whose end
     /// event is still being delivered).
     pub fn running(self: *Jobs) usize {
-        return self.runningCount(null, false);
+        return self.runningCount(null, .{});
     }
 
     /// Running jobs that a restart cannot resume: the jobs not in a continue
     /// step. Completing jobs whose end event is in flight still count.
     pub fn runningUnresumable(self: *Jobs) usize {
-        return self.runningCount(null, true);
+        return self.runningCount(null, .{ .exclude_continuing = true });
     }
 
     /// How many jobs started by `agent_id` still run (including ones whose end
     /// event is still being delivered).
     pub fn runningFor(self: *Jobs, agent_id: []const u8) usize {
-        return self.runningCount(agent_id, false);
+        return self.runningCount(agent_id, .{});
     }
 
-    fn runningCount(self: *Jobs, agent_id: ?[]const u8, exclude_continuing: bool) usize {
+    /// How many jobs started by `agent_id` have not ended yet.
+    pub fn activeFor(self: *Jobs, agent_id: []const u8) usize {
+        return self.runningCount(agent_id, .{ .include_notifying = false });
+    }
+
+    const CountFilter = struct {
+        exclude_continuing: bool = false,
+        include_notifying: bool = true,
+    };
+
+    fn runningCount(self: *Jobs, agent_id: ?[]const u8, filter: CountFilter) usize {
         const guard = self.mutex.lock(self.io);
         defer guard.unlock(self.io);
         var count: usize = 0;
         for (self.entries.values()) |job| {
-            if (job.status != null and !job.notifying) continue;
-            if (exclude_continuing and job.next_state.len > 0 and !job.cooperating) continue;
+            if (job.status != null and (!filter.include_notifying or !job.notifying)) continue;
+            if (filter.exclude_continuing and job.next_state.len > 0 and !job.cooperating) continue;
             if (agent_id) |owner| if (!std.mem.eql(u8, job.agent_id, owner)) continue;
             count += 1;
         }
@@ -2282,6 +2379,7 @@ const Job = struct {
     display: tools.content.Block = .{},
     progress_seq: u64 = 0,
     started: Io.Timestamp,
+    last_activity: ?Io.Timestamp = null,
     started_ms: i64,
     /// Spill file metadata returned by the call, owned by the jobs allocator.
     spilled: ?tools.CallOutput.Spilled = null,
@@ -2369,6 +2467,13 @@ const Job = struct {
         return @intCast(@divTrunc(@max(span.nanoseconds, 0), std.time.ns_per_ms));
     }
 
+    fn sinceActivityMs(self: *const Job, io: Io) ?u64 {
+        if (self.status != null) return null;
+        const last = self.last_activity orelse return null;
+        const span = last.untilNow(io, .awake);
+        return @intCast(@divTrunc(@max(span.nanoseconds, 0), std.time.ns_per_ms));
+    }
+
     fn summary(self: *const Job, arena: Allocator, io: Io) Allocator.Error!Jobs.Summary {
         return .{
             .id = self.id,
@@ -2377,6 +2482,7 @@ const Job = struct {
             .progress = try arena.dupe(u8, self.progress),
             .status = self.status,
             .elapsed_ms = self.elapsedMs(io),
+            .since_activity_ms = self.sinceActivityMs(io),
         };
     }
 
@@ -2407,6 +2513,7 @@ const Job = struct {
             if (self.has_outcome_body) body = try tools.content.dupeBody(arena, self.end_body);
         }
         const tool_name = try arena.dupe(u8, self.tool);
+        const progress = try arena.dupe(u8, self.progress);
         const file = if (self.spilled) |found|
             try owned.dupe(arena, found)
         else
@@ -2420,12 +2527,14 @@ const Job = struct {
         if (self.status != null and lost + skip == 0) self.result_read = true;
         return .{
             .tool = tool_name,
+            .progress = progress,
             .text = text,
             .omitted = lost + skip,
             .details_json = details,
             .status = self.status,
             .incomplete = self.incomplete,
             .elapsed_ms = self.elapsedMs(io),
+            .since_activity_ms = self.sinceActivityMs(io),
             .file = file,
             .body = body,
         };
@@ -2457,6 +2566,9 @@ const Job = struct {
             defer guard.unlock(jobs.io);
             self.kept.appendSlice(jobs.gpa, bytes) catch return;
             self.total += bytes.len;
+            if (bytes.len > 0 and self.status == null) {
+                self.last_activity = Io.Clock.awake.now(jobs.io);
+            }
             if (self.kept.items.len > max_kept) {
                 @memmove(self.kept.items[0..max_read], self.kept.items[self.kept.items.len - max_read ..]);
                 self.kept.shrinkRetainingCapacity(max_read);
@@ -2492,13 +2604,21 @@ const Job = struct {
         self.setProgress(text);
     }
 
-    fn applyProgressLocked(self: *Job, clean: []const u8) ?u64 {
+    fn applyProgressLocked(self: *Job, clean: []const u8, refresh_on_same: bool) ?u64 {
         const jobs = self.jobs;
         if (self.status != null) return null;
-        if (std.mem.eql(u8, self.progress, clean)) return null;
+        if (std.mem.eql(u8, self.progress, clean)) {
+            if (refresh_on_same and clean.len > 0) {
+                self.last_activity = Io.Clock.awake.now(jobs.io);
+            }
+            return null;
+        }
         const next = if (clean.len > 0) jobs.gpa.dupe(u8, clean) catch return null else "";
         if (self.progress.len > 0) jobs.gpa.free(self.progress);
         self.progress = next;
+        if (clean.len > 0) {
+            self.last_activity = Io.Clock.awake.now(jobs.io);
+        }
         self.display.deinit(jobs.gpa);
         self.display = .{};
         self.progress_seq +%= 1;
@@ -2515,7 +2635,7 @@ const Job = struct {
         {
             const guard = jobs.mutex.lock(jobs.io);
             defer guard.unlock(jobs.io);
-            seq = self.applyProgressLocked(clean) orelse return;
+            seq = self.applyProgressLocked(clean, true) orelse return;
             if (jobs.ended) |ended| {
                 if (ended.on_progress != null) {
                     label_copy = jobs.gpa.dupe(u8, self.label) catch "";
@@ -3511,6 +3631,145 @@ test "job progress updates Snapshot, Summary, and display with monotonic seq gua
     const snaps3 = try jobs.snapshot(arena);
     try testing.expectEqualStrings("", snaps3[0].progress);
     try testing.expectEqualStrings("", snaps3[0].display.text);
+}
+
+test "job__status, job__output, and job__wait report live progress and activity age" {
+    const testing = std.testing;
+    const Registry = @import("registry.zig").Registry;
+    const Sim = @import("../testing/Sim.zig");
+    var seeds = Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var builder: Registry.Builder = try .init(arena);
+        const reg = builder.registry();
+
+        const Watcher = struct {
+            calls: usize = 0,
+            const Self = @This();
+            fn noop(
+                _: *anyopaque,
+                _: []const u8,
+                _: []const u8,
+                _: u32,
+                _: []const u8,
+                _: []const tools.content.Part,
+            ) void {}
+            fn onProgress(
+                raw: *anyopaque,
+                _: []const u8,
+                _: u32,
+                _: u64,
+                _: []const u8,
+                _: []const u8,
+                _: []const u8,
+                _: []const u8,
+            ) void {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                self.calls += 1;
+            }
+        };
+        var watcher: Watcher = .{};
+
+        var jobs: Jobs = .init(testing.allocator, io);
+        defer jobs.deinit();
+        jobs.ended = .{ .ctx = &watcher, .send = Watcher.noop, .on_progress = Watcher.onProgress };
+
+        var done: Io.Event = .unset;
+        defer done.set(io);
+        const Runner = struct {
+            done: *Io.Event,
+            const Self = @This();
+            fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                self.done.waitUncancelable(handle.io());
+                return .{ .status = .completed };
+            }
+            fn noopDeinit(_: Allocator, _: Io, _: *anyopaque) void {}
+        };
+        var runner: Runner = .{ .done = &done };
+        const id = try jobs.startTask("a1", .{
+            .call_id = "c1",
+            .tool = "worker",
+            .label = "run task",
+            .started = Io.Clock.awake.now(io),
+            .state = &runner,
+            .run = Runner.run,
+            .deinit = Runner.noopDeinit,
+        });
+
+        var abort: Latch = .{};
+        const ctx: tools.Context = .{
+            .env = .{
+                .io = io,
+                .gpa = testing.allocator,
+                .environ = .empty,
+                .metadata = .{ .agent_id = "a1" },
+            },
+            .call = .{ .abort = &abort },
+            .runtime = .{ .direct_jobs = &jobs },
+        };
+
+        try io.sleep(.fromSeconds(2), .awake);
+        const before = reg.call(ctx, arena, "job__status", "{\"id\":1}");
+        try testing.expect(!before.is_error);
+        try testing.expect(std.mem.find(u8, before.text, "active ") == null);
+        const before_json = try std.json.parseFromSliceLeaky(std.json.Value, arena, before.details_json, .{});
+        try testing.expect(before_json.object.get("progress") == null);
+        try testing.expect(before_json.object.get("active_ago") == null);
+
+        jobs.setProgress(id, "phase 1");
+        try testing.expectEqual(@as(usize, 1), watcher.calls);
+        try io.sleep(.fromSeconds(3), .awake);
+
+        const asFloat = struct {
+            fn get(val: std.json.Value) f64 {
+                return switch (val) {
+                    .float => |f| f,
+                    .integer => |i| @floatFromInt(i),
+                    else => unreachable,
+                };
+            }
+        }.get;
+
+        const single = reg.call(ctx, arena, "job__status", "{\"id\":1}");
+        try testing.expect(std.mem.find(u8, single.text, "active 3.00s ago") != null);
+        try testing.expect(std.mem.find(u8, single.text, "phase 1") != null);
+        const single_json = try std.json.parseFromSliceLeaky(std.json.Value, arena, single.details_json, .{});
+        try testing.expectEqualStrings("phase 1", single_json.object.get("progress").?.string);
+        try testing.expectApproxEqAbs(@as(f64, 3.0), asFloat(single_json.object.get("active_ago").?), 0.05);
+
+        const listed = reg.call(ctx, arena, "job__status", "{}");
+        try testing.expect(std.mem.find(u8, listed.text, "active 3.00s ago") != null);
+        try testing.expect(std.mem.find(u8, listed.text, "phase 1") != null);
+
+        const out = reg.call(ctx, arena, "job__output", "{\"id\":1}");
+        try testing.expect(std.mem.find(u8, out.text, "active 3.00s ago") != null);
+        try testing.expect(std.mem.find(u8, out.text, "phase 1") != null);
+        const out_json = try std.json.parseFromSliceLeaky(std.json.Value, arena, out.details_json, .{});
+        try testing.expectEqualStrings("phase 1", out_json.object.get("progress").?.string);
+        try testing.expectApproxEqAbs(@as(f64, 3.0), asFloat(out_json.object.get("active_ago").?), 0.05);
+
+        jobs.setProgress(id, "phase 1");
+        try testing.expectEqual(@as(usize, 1), watcher.calls);
+        const refreshed = reg.call(ctx, arena, "job__status", "{\"id\":1}");
+        const refreshed_json = try std.json.parseFromSliceLeaky(std.json.Value, arena, refreshed.details_json, .{});
+        try testing.expectApproxEqAbs(@as(f64, 0.0), asFloat(refreshed_json.object.get("active_ago").?), 0.05);
+
+        const waited = reg.call(ctx, arena, "job__wait", "{\"id\":1,\"timeout\":1}");
+        try testing.expect(std.mem.find(u8, waited.text, "phase 1") != null);
+        try testing.expect(std.mem.find(u8, waited.text, "active 1.00s ago") != null);
+
+        done.set(io);
+        const finished = reg.call(ctx, arena, "job__wait", "{\"id\":1,\"timeout\":5}");
+        const finished_json = try std.json.parseFromSliceLeaky(std.json.Value, arena, finished.details_json, .{});
+        try testing.expect(finished_json.object.get("progress") == null);
+        try testing.expect(finished_json.object.get("active_ago") == null);
+    }
 }
 
 test "Jobs.setMaxRunning caps concurrent running jobs and frees capacity on completion" {

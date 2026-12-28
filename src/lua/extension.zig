@@ -13743,7 +13743,45 @@ test "Lua tools declare a background flag, run in background as coroutines, and 
         try testing.expectEqualStrings("always_bg", one.get("tool").?.string);
         try testing.expectEqualStrings("completed", one.get("status").?.string);
         try testing.expect(!one.contains("running"));
+        try testing.expect(!one.contains("active_ago"));
         try testing.expect(std.mem.find(u8, one.get("output").?.string, "read:1│ world") != null);
+
+        const Gate = struct {
+            const Self = @This();
+            started: Io.Event = .unset,
+            release: Io.Event = .unset,
+            fn run(self_tool: *const tools.Tool, tool_ctx: tools.Context, a: Allocator, _: []const u8) tools.Result {
+                const self: *Self = @ptrCast(@alignCast(self_tool.ctx.?));
+                const p = tool_ctx.call.progress.?;
+                p.set(p.ctx, tool_ctx.call.call_id, "hold", "", "waiting");
+                self.started.set(tool_ctx.env.io);
+                self.release.waitUncancelable(tool_ctx.env.io);
+                return tools.plainResult(a, "done", false);
+            }
+        };
+        var gate: Gate = .{};
+        try t.builder.register(.{
+            .name = "hold",
+            .description = "Holds until released.",
+            .parameters_json = "{\"type\":\"object\"}",
+            .ctx = &gate,
+            .execute = Gate.run,
+        });
+        const live_reg = t.builder.registry();
+        var live_ctx = ctx;
+        live_ctx.runtime = .{ .direct_jobs = &jobs, .tools = .{ .registry = &live_reg } };
+        const held = live_reg.call(live_ctx, t.dir.arena(), "hold", "{\"background\":true}");
+        try testing.expect(!held.is_error);
+        gate.started.waitUncancelable(io);
+        const live_inspected = live_reg.call(live_ctx, t.dir.arena(), "inspect_jobs", "{\"id\":2}");
+        try testing.expect(!live_inspected.is_error);
+        const live_parsed = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), live_inspected.text, .{});
+        const live_one = live_parsed.object.get("one").?.object;
+        try testing.expectEqualStrings("running", live_one.get("status").?.string);
+        try testing.expectEqualStrings("waiting", live_one.get("progress").?.string);
+        try testing.expect(live_one.contains("active_ago"));
+        gate.release.set(io);
+        _ = live_reg.call(live_ctx, t.dir.arena(), "job__wait", "{\"id\":2,\"timeout\":5}");
 
         var other = ctx;
         other.env.metadata.agent_id = "agent-b";

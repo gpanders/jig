@@ -1646,6 +1646,11 @@ pub fn dottedToolName(arena: std.mem.Allocator, name: []const u8) std.mem.Alloca
     return arena.print("{s}.{s}", .{ name[0..i], name[i + 2 ..] });
 }
 
+pub fn dottedToolNameBuf(buf: []u8, name: []const u8) []const u8 {
+    const i = std.mem.find(u8, name, "__") orelse return name;
+    return std.mem.print(buf, "{s}.{s}", .{ name[0..i], name[i + 2 ..] }) catch name;
+}
+
 pub fn internalToolName(arena: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]const u8 {
     const i = std.mem.findScalar(u8, name, '.') orelse return name;
     return arena.print("{s}__{s}", .{ name[0..i], name[i + 1 ..] });
@@ -1660,7 +1665,9 @@ test "tool names round trip across the Lua boundary" {
         .{ "docs___list", "docs._list" },
         .{ "docs__find__all", "docs.find__all" },
     }) |pair| {
+        var buf: [64]u8 = undefined;
         try testing.expectEqualStrings(pair[1], try dottedToolName(arena.allocator(), pair[0]));
+        try testing.expectEqualStrings(pair[1], dottedToolNameBuf(&buf, pair[0]));
         try testing.expectEqualStrings(pair[0], try internalToolName(arena.allocator(), pair[1]));
     }
 }

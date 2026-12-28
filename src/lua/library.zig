@@ -2279,6 +2279,10 @@ pub fn pushJobInfo(
     output: ?[]const u8,
 ) void {
     const status_name: []const u8 = if (summary.status) |ended| @tagName(ended) else "running";
+    const active_ago: ?f64 = if (summary.since_activity_ms) |ms|
+        @as(f64, @floatFromInt(ms)) / std.time.ms_per_s
+    else
+        null;
     lua.push(state, .{
         .id = summary.id,
         .tool = protocol.dottedToolName(arena, summary.tool) catch outOfMemory(state),
@@ -2286,6 +2290,7 @@ pub fn pushJobInfo(
         .progress = summary.progress,
         .status = status_name,
         .elapsed = @as(f64, @floatFromInt(summary.elapsed_ms)) / std.time.ms_per_s,
+        .active_ago = active_ago,
         .output = output,
     });
 }

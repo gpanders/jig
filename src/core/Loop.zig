@@ -133,6 +133,8 @@ ephemeral_agents: u32 = 0,
 saved_number: u32 = 0,
 /// Whether an agent waits to be stopped because it used its last step.
 step_limit_reached: bool = false,
+/// Whether any agent has wait-job progress to flush.
+wait_progress_dirty: bool = false,
 /// When the loop started, in Unix milliseconds.
 started_ms: i64 = 0,
 
@@ -1106,7 +1108,7 @@ const Calls = struct {
         id: []const u8,
         /// The name of the tool.
         name: []const u8,
-        agent: *const Node,
+        agent: *Node,
         has_parent: bool = false,
 
         fn deinit(self: *Pending, gpa: Allocator) void {
@@ -1123,7 +1125,7 @@ const Calls = struct {
         started_ms: i64,
         actions: []const actions.Available,
         /// The agent that makes the call.
-        agent: *const Node,
+        agent: *Node,
         has_parent: bool = false,
         /// The end of the call's output, for a replay.
         output: std.ArrayList(u8) = .empty,
@@ -1211,7 +1213,7 @@ const Calls = struct {
         self: *Calls,
         gpa: Allocator,
         call: @FieldType(protocol.Message, "tool_call"),
-        agent: *const Node,
+        agent: *Node,
     ) void {
         const copy = gpa.dupe(u8, call.call_id) catch return;
         const name = gpa.dupe(u8, call.name) catch {
@@ -1234,13 +1236,13 @@ const Calls = struct {
         self: *Calls,
         gpa: Allocator,
         started: @FieldType(protocol.Message, "tool_started"),
-        fallback: *const Node,
-    ) Allocator.Error!void {
+        fallback: *Node,
+    ) Allocator.Error!*Node {
         const id = try gpa.dupe(u8, started.call_id);
         errdefer gpa.free(id);
         const list = try actions.copyList(gpa, started.actions);
         errdefer actions.freeList(gpa, list);
-        var agent: *const Node = fallback;
+        var agent: *Node = fallback;
         var name: []const u8 = "";
         var has_parent = false;
         errdefer gpa.free(name);
@@ -1261,6 +1263,7 @@ const Calls = struct {
             .agent = agent,
             .has_parent = has_parent,
         });
+        return agent;
     }
 
     fn show(self: *Calls, gpa: Allocator, id: []const u8, text: []const u8) void {
@@ -1270,12 +1273,13 @@ const Calls = struct {
         call.show(gpa, text) catch {};
     }
 
-    /// Drops the call `id`. False when it does not run.
-    fn end(self: *Calls, gpa: Allocator, id: []const u8) bool {
+    /// Drops the call `id`. Returns the owning agent when it was running.
+    fn end(self: *Calls, gpa: Allocator, id: []const u8) ?*Node {
         if (self.index(id)) |at| {
             var call = self.running.orderedRemove(at);
+            const agent = call.agent;
             call.deinit(gpa);
-            return true;
+            return agent;
         }
         for (self.pending.items, 0..) |pending, at| {
             if (!std.mem.eql(u8, pending.id, id)) continue;
@@ -1283,7 +1287,7 @@ const Calls = struct {
             found.deinit(gpa);
             break;
         }
-        return false;
+        return null;
     }
 
     fn index(self: *const Calls, id: []const u8) ?usize {
@@ -1435,6 +1439,12 @@ pub const Node = struct {
     /// The reply of the agent's current work while a caller waits for it.
     /// The loop holds a reference.
     reply: ?*Core.Reply = null,
+    /// Job ids waiting for this agent's current work to become quiescent.
+    wait_jobs: std.ArrayList(u32) = .empty,
+    /// True when this agent's derived wait-job progress needs flushing.
+    wait_progress_dirty: bool = false,
+    /// Last observed running background job count for this agent.
+    running_jobs: usize = 0,
     /// Its current period of work, or the last one while it is quiescent.
     work: Work = .{},
     lifetime: Session.Lifetime = .session,
@@ -1750,12 +1760,17 @@ const Dialogs = struct {
     }
 
     /// Whether the agent `id` waits for an open dialog.
-    fn holds(self: *const Dialogs, id: []const u8) bool {
+    fn findForAgent(self: *const Dialogs, id: []const u8) ?dialogs.Dialog {
+        const bare = protocol.bareId(id);
         for (self.open.items) |open| {
             const asker = open.dialog.agent;
-            if (asker.len > 0 and std.mem.eql(u8, protocol.bareId(asker), id)) return true;
+            if (asker.len > 0 and std.mem.eql(u8, protocol.bareId(asker), bare)) return open.dialog;
         }
-        return false;
+        return null;
+    }
+
+    fn holds(self: *const Dialogs, id: []const u8) bool {
+        return self.findForAgent(id) != null;
     }
 
     /// Copies of the open dialogs. Leaves out those that memory does not hold.
@@ -1826,6 +1841,7 @@ pub fn main(core: *Core, root: *Session) void {
         const next = switch (taken) {
             .requests => |incoming| {
                 self.handle(incoming);
+                if (self.wait_progress_dirty) self.flushWaitProgress();
                 if (self.restart_pending) self.tryPendingRestart();
                 continue;
             },
@@ -1835,6 +1851,9 @@ pub fn main(core: *Core, root: *Session) void {
             .message => |message| {
                 self.observe(self.rootAgent(), message);
                 const jobs_changed = message == .job_started or message == .job_ended;
+                if (message == .job_ended) {
+                    if (parseTreeNumber(core.id, message.job_ended.id)) |jid| self.removeWaitJob(jid);
+                }
                 self.send(message);
                 if (jobs_changed) self.showStates();
             },
@@ -2122,6 +2141,7 @@ pub fn main(core: *Core, root: *Session) void {
                 if (self.agentWith(set.agent)) |agent| {
                     agent.compacting = set.now;
                     self.showActivity(agent);
+                    self.markWaitProgress(agent);
                 }
             },
             .models => |list| {
@@ -2164,7 +2184,7 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .dialog_opened => |open| self.openDialog(open.dialog, open.handler),
             .dialog_closed => |id| if (self.open_dialogs.index(id)) |index| {
-                _ = self.open_dialogs.remove(self.core.gpa, index);
+                _ = self.closeDialog(index);
                 self.send(.{ .dialog_closed = id });
             },
             .jobs_changed => self.showStates(),
@@ -2175,6 +2195,7 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .idle_compress_fired => |fired| self.onIdleCompressFired(fired.generation),
         }
+        if (self.wait_progress_dirty) self.flushWaitProgress();
         if (self.restart_pending) self.tryPendingRestart();
     }
     while (self.requested.takeWaiter(core.gpa, null)) |waiter| switch (waiter.task) {
@@ -2196,16 +2217,20 @@ pub fn main(core: *Core, root: *Session) void {
     self.flushSurfaces();
     assert(!self.anyRuns());
     var all = self.tree.iterate();
-    while (all.next()) |agent| if (agent.reply) |reply| {
-        agent.reply = null;
-        reply.resolve(.stopped, "", "", .{});
-        reply.release();
-    };
+    while (all.next()) |agent| {
+        agent.wait_jobs.clearRetainingCapacity();
+        if (agent.reply) |reply| {
+            agent.reply = null;
+            reply.resolve(.stopped, "", "", .{});
+            reply.release();
+        }
+    }
     all = self.tree.iterateChildren();
     while (all.next()) |child| self.freeChild(child);
     self.calls.deinit(core.gpa);
     for (root_agent.events.items) |event| event.deinit(core.gpa);
     root_agent.events.deinit(core.gpa);
+    root_agent.wait_jobs.deinit(core.gpa);
     for (root_agent.hook_prompts.items()) |prompt| prompt.deinit(core.gpa);
     if (root_agent.activity_text) |text| core.gpa.free(text);
     if (root_agent.failure) |text| core.gpa.free(text);
@@ -2408,29 +2433,132 @@ fn setActivityText(self: *Loop, agent: *Node, text: ?[]const u8) void {
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = text;
     self.showActivity(agent);
-    self.showWaitProgress(agent, text orelse "");
+    self.markWaitProgress(agent);
 }
 
-/// Shows `text` as the progress of each job of an agent above `agent` that
-/// waits for it.
-fn showWaitProgress(self: *Loop, agent: *const Node, text: []const u8) void {
-    var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var above = agent.parent();
-    while (above) |owner| : (above = owner.parent()) {
-        const open = self.core.jobs.continuing(arena, owner.id) catch return;
-        for (open) |job| {
-            if (job.steps_ended) continue;
-            const waited = tools.agent.waitingFor(arena, job.tool, job.state);
-            if (containsId(waited, agent.id)) self.showJobProgress(job.id, text);
+fn registerWaitJob(self: *Loop, agent: *Node, job: u32) void {
+    if (job == 0) return;
+    for (agent.wait_jobs.items) |existing| {
+        if (existing == job) {
+            self.markWaitProgress(agent);
+            return;
+        }
+    }
+    agent.wait_jobs.append(self.core.gpa, job) catch return;
+    self.markWaitProgress(agent);
+}
+
+fn removeWaitJob(self: *Loop, job: u32) void {
+    var all = self.tree.iterate();
+    while (all.next()) |agent| {
+        var i: usize = 0;
+        while (i < agent.wait_jobs.items.len) {
+            if (agent.wait_jobs.items[i] == job) {
+                _ = agent.wait_jobs.swapRemove(i);
+            } else {
+                i += 1;
+            }
         }
     }
 }
 
-fn showJobProgress(self: *Loop, jid: u32, text: []const u8) void {
-    const updated = self.core.jobs.updateProgress(self.core.gpa, jid, text) orelse return;
-    if (updated.call_id.len == 0) return updated.deinit(self.core.gpa);
+fn markWaitProgress(self: *Loop, agent: *Node) void {
+    if (agent.wait_jobs.items.len == 0) return;
+    agent.wait_progress_dirty = true;
+    self.wait_progress_dirty = true;
+}
+
+fn markWaitProgressById(self: *Loop, id: []const u8) void {
+    if (id.len == 0) return;
+    if (self.agentWith(id)) |agent| self.markWaitProgress(agent);
+}
+
+fn waitProgressText(self: *const Loop, agent: *const Node, buf: *[Reported.max_bytes]u8) []const u8 {
+    var body_buf: [Reported.max_bytes]u8 = undefined;
+    const body: []const u8 = blk: {
+        if (agent.compacting) break :blk "compacting";
+        if (agent.retry) |retry| {
+            break :blk std.mem.print(&body_buf, "retrying ({d}/{d})", .{
+                retry.attempt,
+                retry.max_attempts,
+            }) catch "retrying";
+        }
+        if (self.open_dialogs.findForAgent(agent.id)) |dialog| {
+            const trimmed = std.mem.trim(u8, dialog.activity, " \t\r\n");
+            break :blk if (trimmed.len > 0) trimmed else "waiting for input";
+        }
+        if (agent.activity_text) |text| {
+            const trimmed = std.mem.trim(u8, text, " \t\r\n");
+            if (trimmed.len > 0) break :blk trimmed;
+        }
+        var first_tool: []const u8 = "";
+        var extra_tools: usize = 0;
+        for (self.calls.running.items) |call| {
+            if (call.agent != agent or call.has_parent or call.name.len == 0) continue;
+            if (first_tool.len == 0) {
+                first_tool = call.name;
+            } else {
+                extra_tools += 1;
+            }
+        }
+        if (first_tool.len > 0) {
+            var name_buf: [128]u8 = undefined;
+            const dotted = protocol.dottedToolNameBuf(&name_buf, first_tool);
+            if (extra_tools > 0) {
+                break :blk std.mem.print(&body_buf, "{s} (+{d})", .{ dotted, extra_tools }) catch dotted;
+            }
+            break :blk std.mem.print(&body_buf, "{s}", .{dotted}) catch dotted;
+        }
+        if (agent.machine().busy()) break :blk "working";
+        const running = self.core.jobs.activeFor(agent.id);
+        if (running == 1) break :blk "waiting on 1 job";
+        if (running > 1) {
+            break :blk std.mem.print(&body_buf, "waiting on {d} jobs", .{running}) catch "waiting on jobs";
+        }
+        break :blk "";
+    };
+    if (body.len == 0) return "";
+    if (agent.work.step > 0) {
+        const prefix = std.mem.print(buf, "step {d} \u{00b7} ", .{agent.work.step}) catch return "";
+        const cut = content.cut(body, buf.len - prefix.len);
+        @memcpy(buf[prefix.len..][0..cut], body[0..cut]);
+        return buf[0 .. prefix.len + cut];
+    }
+    const cut = content.cut(body, buf.len);
+    @memcpy(buf[0..cut], body[0..cut]);
+    return buf[0..cut];
+}
+
+fn flushWaitProgress(self: *Loop) void {
+    self.wait_progress_dirty = false;
+    var all = self.tree.iterate();
+    while (all.next()) |agent| {
+        if (!agent.wait_progress_dirty) continue;
+        agent.wait_progress_dirty = false;
+        if (agent.wait_jobs.items.len == 0) continue;
+        var buf: [Reported.max_bytes]u8 = undefined;
+        const text = self.waitProgressText(agent, &buf);
+        var i: usize = 0;
+        while (i < agent.wait_jobs.items.len) {
+            if (self.showJobProgress(agent.wait_jobs.items[i], text)) {
+                i += 1;
+            } else {
+                _ = agent.wait_jobs.swapRemove(i);
+            }
+        }
+    }
+}
+
+fn showJobProgress(self: *Loop, jid: u32, text: []const u8) bool {
+    const updated = switch (self.core.jobs.updateProgress(self.core.gpa, jid, text)) {
+        .updated => |u| u,
+        .unchanged => return true,
+        .gone => return false,
+    };
+    if (updated.call_id.len == 0) {
+        updated.deinit(self.core.gpa);
+        return true;
+    }
     if (self.core.currentRegistry().hasRenderProgress(updated.tool)) {
         self.dispatchRenderProgress(.{
             .agent = updated.agent,
@@ -2441,22 +2569,28 @@ fn showJobProgress(self: *Loop, jid: u32, text: []const u8) void {
             .summary = updated.summary,
             .text = updated.text,
         });
-        return;
+        return true;
     }
     defer updated.deinit(self.core.gpa);
-    const target = self.agentWith(updated.agent) orelse return;
-    const cid = self.core.gpa.dupe(u8, updated.call_id) catch return self.lose(target, .tool_progress);
+    const target = self.agentWith(updated.agent) orelse return true;
+    const cid = self.core.gpa.dupe(u8, updated.call_id) catch {
+        self.lose(target, .tool_progress);
+        return true;
+    };
     const txt = self.core.gpa.print("{f}", .{std.unicode.fmtUtf8(updated.text)}) catch {
         self.core.gpa.free(cid);
-        return self.lose(target, .tool_progress);
+        self.lose(target, .tool_progress);
+        return true;
     };
     self.received(target, .{ .tool_progress = .{ .call_id = cid, .text = txt } });
+    return true;
 }
 
 fn setRetry(self: *Loop, agent: *Node, retry: ?protocol.Retry) void {
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = retry;
     self.sendAgent(agent);
+    self.markWaitProgress(agent);
 }
 
 fn sendAgent(self: *Loop, agent: *const Node) void {
@@ -2950,14 +3084,18 @@ fn parseTreeNumber(session_id: []const u8, raw: []const u8) ?u32 {
 
 /// Tracks the active tool call from its messages so actions route
 /// without locking.
-fn observe(self: *Loop, agent: *const Node, message: protocol.Message) void {
+fn observe(self: *Loop, agent: *Node, message: protocol.Message) void {
     switch (message) {
         .tool_started => |start| {
-            self.calls.start(self.core.gpa, start, agent) catch return;
+            const owner = self.calls.start(self.core.gpa, start, agent) catch return;
             self.publish();
+            self.markWaitProgress(owner);
         },
         .tool_output => |output| self.calls.show(self.core.gpa, output.call_id, output.text),
-        .tool_result => |result| if (self.calls.end(self.core.gpa, result.call_id)) self.publish(),
+        .tool_result => |result| if (self.calls.end(self.core.gpa, result.call_id)) |owner| {
+            self.publish();
+            self.markWaitProgress(owner);
+        },
         else => {},
     }
 }
@@ -3245,6 +3383,7 @@ fn openDialog(self: *Loop, dialog: dialogs.Dialog, handler: Core.DialogHandler) 
     show: {
         if (self.tree.stopping) break :show;
         self.open_dialogs.add(gpa, dialog, handler) catch break :show;
+        self.markWaitProgressById(dialog.agent);
         self.send(.{ .dialog_opened = dialog });
         return;
     }
@@ -3266,12 +3405,18 @@ fn deliver(self: *Loop, handler: Core.DialogHandler, dialog_reply: dialogs.Reply
 }
 
 /// Cancels and closes every open dialog.
+fn closeDialog(self: *Loop, index: usize) Core.DialogHandler {
+    self.markWaitProgressById(self.open_dialogs.open.items[index].dialog.agent);
+    return self.open_dialogs.remove(self.core.gpa, index);
+}
+
 fn cancelDialogs(self: *Loop) void {
     {
         self.open_dialogs.open.lockPointers();
         defer self.open_dialogs.open.unlockPointers();
         for (self.open_dialogs.open.items) |open| {
             const id = open.dialog.id;
+            self.markWaitProgressById(open.dialog.agent);
             open.dialog.deinit(self.core.gpa);
             self.deliver(open.handler, .{ .id = id, .answer = .cancel });
             self.send(.{ .dialog_closed = id });
@@ -3552,6 +3697,11 @@ fn showStates(self: *Loop) void {
     defer self.tree.unlockPointers();
     var all = self.tree.iterate();
     while (all.next()) |agent| {
+        const active = self.core.jobs.activeFor(agent.id);
+        if (active != agent.running_jobs) {
+            agent.running_jobs = active;
+            self.markWaitProgress(agent);
+        }
         const running = self.hasRunningJobs(agent);
         if (running != agent.machine().has_jobs) {
             self.advanceAgent(agent, .{ .jobs_running = running });
@@ -4294,7 +4444,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 dialog_reply.deinit(self.core.gpa);
                 return self.fail(reply, .unknown_action);
             };
-            const handler = self.open_dialogs.remove(self.core.gpa, index);
+            const handler = self.closeDialog(index);
             self.answer(reply, .dialog_reply);
             self.send(.{ .dialog_closed = dialog_reply.id });
             self.deliver(handler, dialog_reply);
@@ -6207,7 +6357,7 @@ fn startWait(self: *Loop, operation: *Core.Operation, target: *Node) void {
     const reply = self.replyOf(target) catch return refuse(operation, "out of memory");
     reply.retain();
     operation.reply = reply;
-    if (operation.job != 0) if (target.activity_text) |text| self.showJobProgress(operation.job, text);
+    self.registerWaitJob(target, operation.job);
 }
 
 /// Takes the queued prompts of `agent` for the caller of an operation.
@@ -6722,6 +6872,7 @@ fn freeChildWith(self: *Loop, agent: *Node, detached: bool) void {
     }
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
+    agent.wait_jobs.deinit(gpa);
     for (agent.queued.items) |queued| queued.prompt.deinit(gpa);
     agent.queued.deinit(gpa);
     if (agent.stop_reason) |reason| gpa.free(reason);
@@ -6873,6 +7024,7 @@ fn syncWorkTimer(self: *Loop) void {
 
 /// Resolves the reply of `agent`, which is quiescent.
 fn finishWork(self: *Loop, agent: *Node) void {
+    agent.wait_jobs.clearRetainingCapacity();
     const reply = agent.reply orelse return;
     agent.reply = null;
     const outcome = workOutcome(self.core.gpa, agent);
@@ -7064,6 +7216,7 @@ fn startActivity(self: *Loop, agent: *Node) void {
     _ = self.syncActivity(agent);
     self.sendAgent(agent);
     self.showState(agent);
+    self.markWaitProgress(agent);
 }
 
 fn stopActivity(self: *Loop, agent: *Node) void {
@@ -7074,7 +7227,6 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     }
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = null;
-    self.showWaitProgress(agent, "");
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = null;
     agent.turn_started_ms = null;
@@ -7096,6 +7248,7 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     _ = self.syncActivity(agent);
     self.sendAgent(agent);
     self.showState(agent);
+    self.markWaitProgress(agent);
 }
 
 fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Agent.Event {
@@ -7228,6 +7381,7 @@ fn executeRun(
                 _ = ensureFreshPlace(agent);
                 if (!repeatsStep(agent)) agent.work.step += 1;
                 agent.session.require().step = agent.work.step;
+                self.markWaitProgress(agent);
             }
             if (self.runCommand(agent, command)) |event| return .{ .turn = event };
             return null;
