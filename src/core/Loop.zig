@@ -275,10 +275,10 @@ const Clients = struct {
 
         fn deinit(self: Ui, gpa: Allocator) void {
             gpa.free(self.name);
-            freeAccept(gpa, self.accept);
+            deep.deinit(gpa, self.accept);
             deep.deinit(gpa, self.actions);
             gpa.free(self.raw_options);
-            freeAccept(gpa, self.option_maps);
+            deep.deinit(gpa, self.option_maps);
             deep.deinit(gpa, self.notes);
         }
     };
@@ -339,17 +339,12 @@ const Clients = struct {
 
         fn deinit(self: PendingAttach, gpa: Allocator) void {
             gpa.free(self.name);
-            freeAccept(gpa, self.accept);
+            deep.deinit(gpa, self.accept);
             deep.deinit(gpa, self.actions);
             gpa.free(self.raw_options);
-            freeAccept(gpa, self.option_maps);
+            deep.deinit(gpa, self.option_maps);
         }
     };
-
-    fn freeAccept(gpa: Allocator, list: []const []const u8) void {
-        for (list) |mime| gpa.free(mime);
-        gpa.free(list);
-    }
 
     fn deinit(self: *Clients, gpa: Allocator) void {
         for (self.unseen.items) |notice| (protocol.Message{ .notice = notice }).deinit(gpa);
@@ -458,40 +453,26 @@ const Clients = struct {
         gpa: Allocator,
         id: protocol.RequestId,
         peer: Peer,
-        name: []const u8,
-        accept: []const []const u8,
-        ui_actions: []const []const u8,
-        raw_options: []const u8,
-        option_maps: []const []const u8,
+        request: @FieldType(Request.Method, "attach"),
     ) Allocator.Error!u32 {
-        const owned_name = try gpa.dupe(u8, name);
-        errdefer gpa.free(owned_name);
-        const owned_accept = try deep.dupe(gpa, accept);
-        errdefer deep.deinit(gpa, owned_accept);
-        const owned_actions = try deep.dupe(gpa, ui_actions);
-        errdefer deep.deinit(gpa, owned_actions);
-        const owned_options = try gpa.dupe(u8, raw_options);
-        errdefer gpa.free(owned_options);
-        const owned_maps = try gpa.alloc([]const u8, option_maps.len);
-        var copied_maps: usize = 0;
-        errdefer {
-            for (owned_maps[0..copied_maps]) |entry| gpa.free(entry);
-            gpa.free(owned_maps);
-        }
-        for (option_maps, owned_maps) |entry, *dst| {
-            dst.* = try gpa.dupe(u8, entry);
-            copied_maps += 1;
-        }
+        const ui = try deep.dupe(gpa, .{
+            .name = request.name,
+            .accept = request.accept,
+            .actions = request.actions,
+            .raw_options = request.options.text,
+            .option_maps = request.option_maps,
+        });
+        errdefer deep.deinit(gpa, ui);
         const seq = self.attach_seq +% 1;
         try self.pending.append(gpa, .{
             .id = id,
             .peer = peer,
             .seq = seq,
-            .name = owned_name,
-            .accept = owned_accept,
-            .actions = owned_actions,
-            .raw_options = owned_options,
-            .option_maps = owned_maps,
+            .name = ui.name,
+            .accept = ui.accept,
+            .actions = ui.actions,
+            .raw_options = ui.raw_options,
+            .option_maps = ui.option_maps,
         });
         self.attach_seq = seq;
         if (self.connection(peer.serial)) |open| open.ui = true;
@@ -1666,15 +1647,7 @@ const PendingRecord = struct {
 
     fn deinit(self: PendingRecord, gpa: Allocator) void {
         switch (self.kind) {
-            .surface => |surf| {
-                gpa.free(surf.id);
-                if (surf.agent.len > 0) gpa.free(surf.agent);
-                if (surf.title.len > 0) gpa.free(surf.title);
-                Journal.freeDisplayParts(gpa, surf.parts);
-                if (surf.data.len > 0) gpa.free(surf.data);
-                if (surf.data_file.len > 0) gpa.free(surf.data_file);
-                deep.deinit(gpa, surf.actions);
-            },
+            .surface => |surf| deep.deinit(gpa, surf),
             .surface_remove => |id| gpa.free(id),
             .usage => |used| used.deinit(gpa),
         }
@@ -2359,51 +2332,35 @@ fn inspect(self: *Loop, seen: *Inspect) void {
 
 fn listAgents(self: *Loop, snap: *Core.AgentsSnapshot) void {
     defer snap.done.set(self.core.io);
-    const arena = snap.arena;
+    snap.items = self.agentSummaries(snap.arena) catch {
+        snap.oom = true;
+        return;
+    };
+}
+
+fn agentSummaries(self: *Loop, arena: Allocator) Allocator.Error![]const tools.lua.AgentSummary {
     var items: std.ArrayList(tools.lua.AgentSummary) = .empty;
     var all = self.tree.iterate();
     while (all.next()) |node| {
-        const meta = self.core.agentMetadata(arena, node.id) catch {
-            snap.oom = true;
-            return;
-        };
-        const state_name: []const u8 = if (node.isActive())
-            "running"
-        else if (node.machine().quiescent())
-            "quiescent"
-        else
-            "idle";
-        items.append(arena, .{
-            .id = arena.dupe(u8, node.id) catch {
-                snap.oom = true;
-                return;
-            },
-            .parent = if (node.parent()) |p| arena.dupe(u8, p.id) catch {
-                snap.oom = true;
-                return;
-            } else null,
-            .name = arena.dupe(u8, if (node.name.len > 0) node.name else "default") catch {
-                snap.oom = true;
-                return;
-            },
-            .title = arena.dupe(u8, node.title) catch {
-                snap.oom = true;
-                return;
-            },
-            .state = state_name,
+        const meta = try self.core.agentMetadata(arena, node.id);
+        try items.append(arena, .{
+            .id = try arena.dupe(u8, node.id),
+            .parent = if (node.parent()) |parent| try arena.dupe(u8, parent.id) else null,
+            .name = try arena.dupe(u8, if (node.name.len > 0) node.name else "default"),
+            .title = try arena.dupe(u8, node.title),
+            .state = if (node.isActive())
+                "running"
+            else if (node.machine().quiescent())
+                "quiescent"
+            else
+                "idle",
             .model = if (meta) |m| m.model else null,
             .thinking = if (meta) |m| m.thinking else null,
-            .cwd = arena.dupe(u8, node.cwd) catch {
-                snap.oom = true;
-                return;
-            },
+            .cwd = try arena.dupe(u8, node.cwd),
             .running_jobs = @intCast(self.core.jobs.runningFor(node.id)),
-        }) catch {
-            snap.oom = true;
-            return;
-        };
+        });
     }
-    snap.items = items.items;
+    return items.items;
 }
 
 /// Whether any agent runs or compacts.
@@ -2868,21 +2825,20 @@ fn dupeSurfaceMeta(
     inline_data: []const u8,
     data_file: []const u8,
 ) Allocator.Error!PendingRecord.SurfaceMeta {
-    const id = try gpa.dupe(u8, surf.id);
-    errdefer gpa.free(id);
-    const agent: []const u8 = if (surf.agent.len > 0) try gpa.dupe(u8, surf.agent) else "";
-    errdefer if (agent.len > 0) gpa.free(agent);
-    const title: []const u8 = if (surf.title.len > 0) try gpa.dupe(u8, surf.title) else "";
-    errdefer if (title.len > 0) gpa.free(title);
-    const surf_actions = try deep.dupe(gpa, surf.actions);
+    const copy = try deep.dupe(gpa, .{
+        .id = surf.id,
+        .agent = surf.agent,
+        .title = surf.title,
+        .actions = surf.actions,
+    });
     return .{
-        .id = id,
-        .agent = agent,
-        .title = title,
+        .id = copy.id,
+        .agent = copy.agent,
+        .title = copy.title,
         .parts = jparts,
         .data = inline_data,
         .data_file = data_file,
-        .actions = surf_actions,
+        .actions = copy.actions,
     };
 }
 
@@ -4293,26 +4249,12 @@ fn syncAttachedUis(self: *Loop) void {
     self.failUiActions(false);
     const gpa = self.core.gpa;
     const uis = self.clients.uis.items;
-    const entries = gpa.alloc(Core.AttachedUi, uis.len) catch return;
-    var made: usize = 0;
-    for (uis) |ui| {
-        entries[made] = deep.dupe(gpa, Core.AttachedUi{
-            .serial = ui.peer.serial,
-            .name = ui.name,
-            .actions = ui.actions,
-            .accept = ui.accept,
-        }) catch {
-            freeAttachedSlice(gpa, entries[0..made], entries);
-            return;
-        };
-        made += 1;
+    const borrowed = gpa.alloc(Core.AttachedUi, uis.len) catch return;
+    defer gpa.free(borrowed);
+    for (uis, borrowed) |ui, *entry| {
+        entry.* = .{ .serial = ui.peer.serial, .name = ui.name, .actions = ui.actions, .accept = ui.accept };
     }
-    self.core.setAttachedUis(entries);
-}
-
-fn freeAttachedSlice(gpa: Allocator, built: []const Core.AttachedUi, full: []Core.AttachedUi) void {
-    for (built) |entry| deep.deinit(gpa, entry);
-    gpa.free(full);
+    self.core.setAttachedUis(deep.dupe(gpa, borrowed) catch return);
 }
 
 fn handle(self: *Loop, incoming: connection.Incoming) void {
@@ -4352,7 +4294,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.subscribe(reply, sub);
         },
         .unsubscribe => |given| {
-            defer if (given) |id| self.core.gpa.free(id);
+            defer deep.deinit(self.core.gpa, given);
             const agent = if (given) |id|
                 (self.agentWith(id) orelse return self.fail(reply, .unknown_agent)).id
             else
@@ -4361,7 +4303,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.answer(reply, .unsubscribe);
         },
         .replay => |*req| {
-            defer self.core.gpa.free(req.agent);
+            defer deep.deinit(self.core.gpa, req.*);
             self.handleReplay(reply, req);
         },
         .search => |req| {
@@ -4369,7 +4311,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.startSearch(reply, req);
         },
         .status => |req| {
-            defer if (req.agent) |id| self.core.gpa.free(id);
+            defer deep.deinit(self.core.gpa, req);
             self.status(reply, req);
         },
         .stop => {
@@ -4382,11 +4324,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.core.end();
         },
         .action_run => |action| {
-            defer self.core.gpa.free(action.agent);
-            defer self.core.gpa.free(action.name);
-            defer self.core.gpa.free(action.call_id);
-            defer self.core.gpa.free(action.surface);
-            defer self.core.gpa.free(action.args.text);
+            defer deep.deinit(self.core.gpa, action);
             const agent = self.agentWith(action.agent) orelse return self.fail(reply, .unknown_agent);
             if (action.surface.len > 0 and !self.surfaceAllowsAction(action.surface, action.name)) {
                 return self.fail(reply, .unknown_action);
@@ -4412,10 +4350,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.readContent(reply, req.id, req.options.text);
         },
         .action_options => |req| {
-            defer self.core.gpa.free(req.agent);
-            defer self.core.gpa.free(req.name);
-            defer self.core.gpa.free(req.param);
-            defer self.core.gpa.free(req.args.text);
+            defer deep.deinit(self.core.gpa, req);
             const agent = self.agentWith(req.agent) orelse return self.fail(reply, .unknown_agent);
             const ui_name = self.clients.uiName(reply.to.serial);
             switch (self.runActionOptions(
@@ -4434,7 +4369,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             }
         },
         .action_reply => |action_reply| {
-            defer (Request{ .id = 0, .method = .{ .action_reply = action_reply } }).deinit(self.core.gpa);
+            defer deep.deinit(self.core.gpa, action_reply);
             const index = self.openActionIndex(action_reply.id) orelse return self.fail(reply, .unknown_action);
             if (self.open_actions.items[index].serial != reply.to.serial) return self.fail(reply, .unknown_action);
             self.answer(reply, .action_reply);
@@ -4472,8 +4407,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.answer(reply, .surface_remove);
         },
         .surface_view => |req| {
-            defer self.core.gpa.free(req.surface);
-            defer self.core.gpa.free(req.views);
+            defer deep.deinit(self.core.gpa, req);
             if (req.surface.len == 0 or req.views.len > protocol.max_surface_views) {
                 return self.fail(reply, .invalid);
             }
@@ -5515,16 +5449,7 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
         (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
         return self.fail(reply, code);
     }
-    const seq = self.clients.queueAttach(
-        gpa,
-        id,
-        reply.to,
-        request.name,
-        request.accept,
-        request.actions,
-        request.options.text,
-        request.option_maps,
-    ) catch {
+    const seq = self.clients.queueAttach(gpa, id, reply.to, request) catch {
         (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
         return self.fail(reply, .busy);
     };
