@@ -921,7 +921,8 @@ pub const App = struct {
 
         const route: ?Route = .find(method, path);
         const is_file = route == null and method == .GET;
-        if (!self.hostAllowed(req) or (!is_file and !self.tokenAllowed(arena, query_raw))) {
+        const allowed = is_file or (fromPage(req) and self.tokenAllowed(arena, query_raw));
+        if (!self.hostAllowed(req) or !allowed) {
             respondText(req, .forbidden, "forbidden\n");
             return false;
         }
@@ -950,6 +951,17 @@ pub const App = struct {
             }
         }
         return false;
+    }
+
+    /// Whether the request can be from the UI's own page. Browsers state where a
+    /// request comes from. Other clients send no such header.
+    fn fromPage(req: *const http.Server.Request) bool {
+        var it = req.iterateHeaders();
+        while (it.next()) |hdr| {
+            if (!std.ascii.eqlIgnoreCase(hdr.name, "sec-fetch-site")) continue;
+            return std.mem.eql(u8, hdr.value, "same-origin") or std.mem.eql(u8, hdr.value, "none");
+        }
+        return true;
     }
 
     fn tokenAllowed(self: *const App, arena: Allocator, query_raw: []const u8) bool {
@@ -2532,6 +2544,57 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
 
     const outcome = run_task.await(io);
     try testing.expectEqual(RunOutcome.reload, outcome);
+}
+
+test "web: only the page itself can call the API from a browser" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+
+    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env: std.process.Environ.Map = .init(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = null,
+        .assets_dir = null,
+    });
+
+    var run_task = try io.concurrent(App.run, .{&app});
+    defer {
+        app.stop_requested.store(true, .release);
+        app.cores.changed.set(io);
+        _ = run_task.await(io);
+        _ = app.close();
+    }
+
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+    const cases = [_]struct { []const u8, u16 }{
+        .{ "", 200 },
+        .{ "Sec-Fetch-Site: same-origin\r\n", 200 },
+        .{ "Sec-Fetch-Site: none\r\n", 200 },
+        .{ "Sec-Fetch-Site: same-site\r\n", 403 },
+        .{ "Sec-Fetch-Site: cross-site\r\n", 403 },
+    };
+    for (cases) |case| {
+        const headers, const expected = case;
+        const res = try rawHttpWithHeaders(arena, io, port, "GET", "/status?token=tok123", host, headers, "");
+        try testing.expectEqual(expected, res.status);
+    }
+    const link = try rawHttpWithHeaders(arena, io, port, "GET", "/sw.js", host, "Sec-Fetch-Site: cross-site\r\n", "");
+    try testing.expect(link.status != 403);
 }
 
 test "web: static embedded assets send ETag, Cache-Control, and 304 on If-None-Match" {

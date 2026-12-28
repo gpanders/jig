@@ -220,7 +220,7 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 
 ## HTTP API
 
-`jig web` accepts only requests with a `Host` of `127.0.0.1:PORT` or `localhost:PORT`. All API requests need the `token` query parameter. Files of the UI and of the docs do not need it. These checks stop other web pages from sending prompts to an agent.
+`jig web` accepts only requests with a `Host` of `127.0.0.1:PORT` or `localhost:PORT`. All API requests need the `token` query parameter. Files of the UI and of the docs do not need it. `jig web` also refuses API requests that a browser sends for another web page or for an artifact. These checks stop other web pages and artifacts from sending prompts to an agent.
 
 | Request | Does |
 | --- | --- |
