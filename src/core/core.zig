@@ -35526,3 +35526,65 @@ test "content_read converts a large artifact and passes its path" {
     });
     try testing.expectEqual(null, try ContentReads.read(&harness, &web, "gone", ""));
 }
+
+test "content_read returns structured segments from a converter across cache hits" {
+    const Fake = struct {
+        const Self = @This();
+        runs: u32 = 0,
+
+        fn convert(
+            ctx: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: tools.Context.Metadata,
+            input: Converter.Input,
+            _: ?*const Latch,
+            _: *Diagnostics,
+        ) anyerror!?Converter.Output {
+            const self: *Self = @ptrCast(@alignCast(ctx orelse return null));
+            self.runs += 1;
+            return .{
+                .mime = input.to,
+                .data = "{\"text\":\"ok\",\"runs\":[{\"start\":0,\"len\":2,\"style\":{\"role\":\"accent\"}}]}",
+            };
+        }
+    };
+
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var fake: Fake = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.converter(.{
+        .name = "log-segments",
+        .ctx = &fake,
+        .from = .{ .mime = &.{"text/x-log"} },
+        .to = ui_content.mime_segments,
+        .convert = Fake.convert,
+    });
+    const reg = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &reg;
+    var ui: EventLog = .{ .io = io };
+    defer ui.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, options);
+    defer harness.deinit();
+    try BlockConversions.attach(&harness, &ui, "tui", &.{ ui_content.mime_segments, "text/*" });
+    try ContentReads.put(&harness, "log", "text/x-log", "raw");
+
+    for (0..2) |_| {
+        const result = try ContentReads.read(&harness, &ui, "log", "") orelse return error.TestExpectedEqual;
+        try testing.expectEqualStrings(ui_content.mime_segments, result.mime);
+        try testing.expect(result.value == .segments);
+        try testing.expectEqualStrings("ok", result.value.segments.text);
+        try testing.expectEqual(1, result.value.segments.runs.len);
+        const json_text = try std.json.Stringify.valueAlloc(testing.allocator, result, .{});
+        defer testing.allocator.free(json_text);
+        const tree = try std.json.parseFromSlice(std.json.Value, testing.allocator, json_text, .{});
+        defer tree.deinit();
+        const parsed = try std.json.parseFromValue(protocol.ContentResult, testing.allocator, tree.value, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("ok", parsed.value.value.segments.text);
+    }
+    try testing.expectEqual(1, fake.runs);
+}

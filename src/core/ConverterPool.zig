@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 
 const Latch = @import("../base/Latch.zig");
 const Locked = @import("../base/locked.zig").Locked;
+const deep = @import("../base/owned.zig");
 const actions = @import("../protocol/actions.zig");
 const content = @import("../protocol/content.zig");
 const Journal = @import("../session/Journal.zig");
@@ -284,11 +285,16 @@ fn runContent(
     switch (self.chooseFor(arena, core, job)) {
         .none => {},
         .converted => |converted| {
-            task.converted = true;
+            const mime = try out.dupe(u8, converted.mime);
+            const value = try out.dupe(u8, converted.value);
+            task.cached = .{ .mime = mime, .value = value };
             task.result = .{
-                .mime = try out.dupe(u8, converted.mime),
-                .value = .{ .text = try out.dupe(u8, converted.value) },
-                .bytes = sizeOf(converted.mime, converted.value),
+                .mime = mime,
+                .value = if (std.mem.eql(u8, mime, content.mime_segments))
+                    .{ .segments = (try parseSegments(out, value)) orelse unreachable }
+                else
+                    .{ .text = value },
+                .bytes = sizeOf(mime, value),
             };
         },
         .source => {
@@ -335,6 +341,30 @@ fn readOutputFile(arena: Allocator, io: Io, cwd: []const u8, raw_path: []const u
 fn encodeBase64(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
     const encoded = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
     return std.base64.standard.Encoder.encode(encoded, bytes);
+}
+
+/// Decodes a validated cached value for `mime` into a `Bundle.Value` owned by `gpa`.
+pub fn contentValue(
+    gpa: Allocator,
+    mime: []const u8,
+    value: []const u8,
+) Allocator.Error!content.Bundle.Value {
+    if (!std.mem.eql(u8, mime, content.mime_segments)) return .{ .text = try gpa.dupe(u8, value) };
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const block = (try parseSegments(scratch.allocator(), value)) orelse return .{ .segments = .{} };
+    return .{ .segments = try deep.dupe(gpa, block) };
+}
+
+fn parseSegments(arena: Allocator, bytes: []const u8) Allocator.Error!?content.Block {
+    const block = std.json.parseFromSliceLeaky(content.Block, arena, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    for (block.runs) |run| {
+        if (run.start > block.text.len or run.len > block.text.len - run.start) return null;
+    }
+    return block;
 }
 
 /// Size of the content that `value` encodes for the wire.
@@ -416,20 +446,24 @@ pub fn reaches(
 ) bool {
     for (converters) |*entry| {
         if (entry.match(.{ .mime = mime }, &.{}) == null) continue;
-        if (content.acceptance(accept, entry.to) == level or leads(converters, entry.to, accept, level)) return true;
+        if (content.acceptance(accept, entry.to) == level or leads(converters, mime, entry.to, accept, level)) {
+            return true;
+        }
     }
     return false;
 }
 
 /// Whether a converter accepts `mime` and returns a type that `accept` matches
-/// at `level`.
+/// at `level` without returning `source`.
 fn leads(
     converters: []const registry.Converter,
+    source: ?[]const u8,
     mime: []const u8,
     accept: []const []const u8,
     level: content.Acceptance,
 ) bool {
     for (converters) |*next| {
+        if (source) |origin| if (std.mem.eql(u8, next.to, origin)) continue;
         if (content.acceptance(accept, next.to) != level) continue;
         if (next.match(.{ .mime = mime }, &.{}) != null) return true;
     }
@@ -437,9 +471,12 @@ fn leads(
 }
 
 fn isText(mime: []const u8) bool {
-    return !Journal.isBinaryArtifactMime(mime) and
-        !std.mem.startsWith(u8, mime, "image/") and
-        !std.mem.eql(u8, mime, content.mime_html);
+    if (std.mem.eql(u8, mime, content.mime_html)) return false;
+    if (std.mem.startsWith(u8, mime, "text/")) return true;
+    return std.mem.startsWith(u8, mime, "application/") and (std.mem.eql(u8, mime, "application/json") or
+        std.mem.endsWith(u8, mime, "+json") or
+        std.mem.eql(u8, mime, "application/xml") or
+        std.mem.endsWith(u8, mime, "+xml"));
 }
 
 /// Runs each converter on the source at most once.
@@ -466,10 +503,14 @@ const Search = struct {
             const output = try self.runFirst(index) orelse continue;
             if (self.encode(output, level)) |encoded| return encoded;
         }
+        const origin: ?[]const u8 = switch (self.request.source) {
+            .mime => |mime| mime,
+            .lang => null,
+        };
         for (self.converters, 0..) |*entry, index| {
             if (content.acceptance(self.accept, entry.to) == level) continue;
             if (entry.match(self.request.source, &.{}) == null) continue;
-            if (!leads(self.converters, entry.to, self.accept, level)) continue;
+            if (!leads(self.converters, origin, entry.to, self.accept, level)) continue;
             const between = try self.runFirst(index) orelse continue;
             if (self.encode(between, level)) |encoded| return encoded;
             if (try self.convertAgain(between, level)) |encoded| return encoded;
@@ -498,9 +539,15 @@ const Search = struct {
         next.source = .{ .mime = between.mime };
         next.data = self.pool.outputBytes(self.arena, self.about, between) orelse return null;
         next.path = between.path;
+        const origin: ?[]const u8 = switch (self.request.source) {
+            .mime => |mime| mime,
+            .lang => null,
+        };
         for (self.converters) |*entry| {
+            if (origin) |src| if (std.mem.eql(u8, entry.to, src)) continue;
             if (content.acceptance(self.accept, entry.to) != level) continue;
             const output = try self.run(entry, next) orelse continue;
+            if (origin) |src| if (std.mem.eql(u8, output.mime, src)) continue;
             if (self.encode(output, level)) |encoded| return encoded;
         }
         return null;
@@ -549,7 +596,11 @@ fn outputBytes(
     if (bytes.len == 0 or bytes.len > content.max_image_bytes) return null;
     if (Journal.isBinaryArtifactMime(output.mime)) return bytes;
     const valid = std.unicode.utf8ValidateSlice(bytes) and std.mem.findScalar(u8, bytes, 0) == null;
-    return if (valid) bytes else null;
+    if (!valid) return null;
+    if (std.mem.eql(u8, output.mime, content.mime_segments)) {
+        if ((parseSegments(arena, bytes) catch return null) == null) return null;
+    }
+    return bytes;
 }
 
 /// Encodes `output` for the wire, or returns null when `accept` has no match for it.
@@ -829,10 +880,80 @@ test "a client without accepted types receives text sources and no conversions" 
     for ([_][]const u8{ "text/vnd.graphviz", content.mime_markdown, "application/json" }) |mime| {
         try converters.expect(mime, &.{}, "source");
     }
-    for ([_][]const u8{ "image/png", content.mime_svg, content.mime_html }) |mime| {
+    for ([_][]const u8{
+        "image/png",
+        content.mime_svg,
+        content.mime_html,
+        "application/zip",
+        "application/pdf",
+        "audio/wav",
+    }) |mime| {
         try converters.expect(mime, &.{}, "none");
     }
     try testing.expectEqual(0, entries[0].runs);
+}
+
+test "a two-hop converter cycle back to the source type is not planned or chosen" {
+    var entries = [_]TestConverters.Entry{
+        .{ .from = .{ .mime = &.{"text/x-a"} }, .to = "application/x-b" },
+        .{ .from = .{ .mime = &.{"application/x-b"} }, .to = "text/x-a" },
+    };
+    var converters: TestConverters = undefined;
+    try converters.init(testing.io, &entries);
+    defer converters.deinit();
+
+    try testing.expect(!reaches(converters.reg.converters, "text/x-a", &.{"text/*"}, .wildcard));
+    try converters.expect("text/x-a", &.{"text/*"}, "source");
+    try testing.expectEqual(0, entries[0].runs);
+}
+
+test "a converter returning segments validates block JSON" {
+    const Fake = struct {
+        const Self = @This();
+        payload: []const u8,
+
+        fn convert(
+            ctx: ?*anyopaque,
+            _: Allocator,
+            _: tools.Context.Metadata,
+            input: registry.Converter.Input,
+            _: ?*const Latch,
+            _: *registry.Diagnostics,
+        ) anyerror!?registry.Converter.Output {
+            const self: *Self = @ptrCast(@alignCast(ctx orelse return null));
+            return .{ .mime = input.to, .data = self.payload };
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ok_json = "{\"text\":\"hello\",\"runs\":[{\"start\":0,\"len\":5,\"style\":{\"bold\":true}}]}";
+    var fake: Fake = .{ .payload = ok_json };
+    var builder: Registry.Builder = try .init(arena);
+    try builder.converter(.{
+        .name = "to-segments",
+        .ctx = &fake,
+        .from = .{ .mime = &.{"text/x-log"} },
+        .to = content.mime_segments,
+        .convert = Fake.convert,
+    });
+    const reg = builder.registry();
+    var pool: ConverterPool = .init(testing.allocator, testing.io);
+    defer pool.deinit();
+
+    const accept: []const []const u8 = &.{ content.mime_segments, "text/*" };
+    const req: registry.Converter.Request = .{ .source = .{ .mime = "text/x-log" }, .data = "raw" };
+    const valid = pool.choose(arena, &reg, .{}, req, accept, null, null);
+    try testing.expectEqualStrings(content.mime_segments, valid.converted.mime);
+
+    fake.payload = "not json";
+    const invalid_json = pool.choose(arena, &reg, .{}, req, accept, null, null);
+    try testing.expect(invalid_json == .source);
+
+    fake.payload = "{\"text\":\"hi\",\"runs\":[{\"start\":0,\"len\":9}]}";
+    const bad_run = pool.choose(arena, &reg, .{}, req, accept, null, null);
+    try testing.expect(bad_run == .source);
 }
 
 test "a failed conversion falls back to the next choice and does not run again" {

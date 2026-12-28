@@ -50,8 +50,8 @@ pub const Job = struct {
         content: struct {
             source: DeferredContent.Source.Body,
             result: ?content.ContentResult = null,
-            /// Whether a converter produced `result`.
-            converted: bool = false,
+            /// Cached output when a converter produced `result`.
+            cached: ?ConverterPool.Cached = null,
         },
     };
 
@@ -190,10 +190,20 @@ pub fn read(self: *ContentQueue, core: *Core, reply: Loop.Reply, asked: Read) Al
     const digest = digestOfRead(asked, source);
     if (lane == .convert) if (try core.converter_pool.lookup(gpa, cache_content, digest)) |hit| {
         arena_state.deinit();
+        const bytes = ConverterPool.sizeOf(hit.mime, hit.value);
+        if (std.mem.eql(u8, hit.mime, content.mime_segments)) {
+            defer gpa.free(hit.value);
+            errdefer gpa.free(hit.mime);
+            return .{ .ready = .{
+                .mime = hit.mime,
+                .value = try ConverterPool.contentValue(gpa, hit.mime, hit.value),
+                .bytes = bytes,
+            } };
+        }
         return .{ .ready = .{
             .mime = hit.mime,
             .value = .{ .text = hit.value },
-            .bytes = ConverterPool.sizeOf(hit.mime, hit.value),
+            .bytes = bytes,
         } };
     };
     if (self.waiting >= max_waiting) {
@@ -279,9 +289,8 @@ pub fn finish(self: *ContentQueue, core: *Core, job: *Job) void {
         .block => |json| if (json) |result| {
             core.converter_pool.store(cache_source, job.digest, .{ .mime = "", .value = result });
         },
-        .content => |done| if (done.result) |result| if (done.converted) {
-            const made: ConverterPool.Cached = .{ .mime = result.mime, .value = result.value.text };
-            core.converter_pool.store(cache_content, job.digest, made);
+        .content => |done| if (done.cached) |cached| {
+            core.converter_pool.store(cache_content, job.digest, cached);
         },
     }
 }
