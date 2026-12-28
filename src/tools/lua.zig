@@ -1551,6 +1551,35 @@ const Runner = struct {
     managed_ref: i32 = lua.c.LUA_NOREF,
     error_thread: ?lua.State = null,
     error_thread_ref: i32 = lua.c.LUA_NOREF,
+    missing_tool_buf: [256]u8 = undefined,
+    missing_tool_len: usize = 0,
+    missing_key_offset: usize = 0,
+
+    fn recordMissingToolLookup(self: *Runner, prefix: []const u8, key: []const u8) void {
+        if (key.len == 0) return;
+        if (prefix.len == 0) {
+            if (key.len > self.missing_tool_buf.len) return;
+            @memcpy(self.missing_tool_buf[0..key.len], key);
+            self.missing_tool_len = key.len;
+            self.missing_key_offset = 0;
+            return;
+        }
+        const total = prefix.len + 1 + key.len;
+        if (total > self.missing_tool_buf.len) return;
+        @memcpy(self.missing_tool_buf[0..prefix.len], prefix);
+        self.missing_tool_buf[prefix.len] = '.';
+        @memcpy(self.missing_tool_buf[prefix.len + 1 .. total], key);
+        self.missing_tool_len = total;
+        self.missing_key_offset = prefix.len + 1;
+    }
+
+    fn missingTool(self: *const Runner) []const u8 {
+        return self.missing_tool_buf[0..self.missing_tool_len];
+    }
+
+    fn missingKey(self: *const Runner) []const u8 {
+        return self.missing_tool_buf[self.missing_key_offset..self.missing_tool_len];
+    }
 
     fn isManagedThread(self: *const Runner, state: lua.State) bool {
         if (self.managed_ref == lua.c.LUA_NOREF) return false;
@@ -3008,6 +3037,7 @@ const Runner = struct {
             return lua.raise(state, "tool calls cannot run inside a C callback such as table.sort", .{});
         }
         const self = fromUpvalue(state);
+        self.missing_tool_len = 0;
         if (!self.isManagedThread(state)) {
             return lua.raise(state, "tool calls: cannot wait here", .{});
         }
@@ -3302,6 +3332,27 @@ const Runner = struct {
         return arena.print("({s}, callback?: fun(value: {s}): any)", .{ param_info.type_text, value_type });
     }
 
+    fn luaToolsMissingIndex(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw orelse return 0;
+        const self = fromUpvalue(state);
+        const prefix = lua.string(state, lua.c.lua_upvalueindex(2)) orelse "";
+        if (lua.c.lua_type(state, 2) == lua.c.LUA_TSTRING) {
+            if (lua.string(state, 2)) |key| self.recordMissingToolLookup(prefix, key);
+        }
+        lua.c.lua_pushnil(state);
+        return 1;
+    }
+
+    fn setMissingIndexMetatable(self: *Runner, state: lua.State, table_index: c_int, prefix: []const u8) void {
+        const abs_index = lua.c.lua_absindex(state, table_index);
+        lua.c.lua_createtable(state, 0, 1);
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.pushString(state, prefix);
+        lua.c.lua_pushcclosure(state, luaToolsMissingIndex, 2);
+        lua.c.lua_setfield(state, -2, "__index");
+        _ = lua.c.lua_setmetatable(state, abs_index);
+    }
+
     fn pushToolsTable(self: *Runner, state: lua.State) void {
         pushWatchFunction(state, self);
         lua.c.lua_createtable(state, 0, @intCast(self.offered_tools.len));
@@ -3312,6 +3363,15 @@ const Runner = struct {
             lua.c.lua_pushcclosure(state, luaToolCall, 3);
             lua.setTool(state, tool.name);
         }
+        const tools_idx = lua.c.lua_absindex(state, -1);
+        lua.c.lua_pushnil(state);
+        while (lua.c.lua_next(state, tools_idx) != 0) {
+            if (lua.c.lua_type(state, -1) == lua.c.LUA_TTABLE and lua.c.lua_type(state, -2) == lua.c.LUA_TSTRING) {
+                if (lua.string(state, -2)) |ns| self.setMissingIndexMetatable(state, -1, ns);
+            }
+            lua.c.lua_pop(state, 1);
+        }
+        self.setMissingIndexMetatable(state, tools_idx, "");
         lua.c.lua_rotate(state, -2, 1);
         lua.c.lua_settop(state, -2);
     }
@@ -4389,18 +4449,35 @@ fn suggestUnknownTool(
     arena: Allocator,
     offered: []const Offered,
     script: []const u8,
+    missing_tool: []const u8,
+    missing_key: []const u8,
     message: []const u8,
 ) Allocator.Error![]const u8 {
-    const access: NilAccess, const field = for ([_]struct { NilAccess, []const u8 }{
-        .{ .call, "attempt to call a nil value (field '" },
-        .{ .index, "attempt to index a nil value (field '" },
-    }) |marker| {
-        const start_idx = std.mem.find(u8, message, marker[1]) orelse continue;
-        const rest = message[start_idx + marker[1].len ..];
+    const access: NilAccess = if (std.mem.find(u8, message, "attempt to call a nil value") != null)
+        .call
+    else if (std.mem.find(u8, message, "attempt to index a nil value") != null)
+        .index
+    else
+        return message;
+    const field: ?[]const u8 = blk: {
+        const marker = switch (access) {
+            .call => "attempt to call a nil value (field '",
+            .index => "attempt to index a nil value (field '",
+        };
+        const start_idx = std.mem.find(u8, message, marker) orelse break :blk null;
+        const rest = message[start_idx + marker.len ..];
         const end_idx = std.mem.findScalar(u8, rest, '\'') orelse return message;
-        break .{ marker[0], rest[0..end_idx] };
-    } else return message;
-    const missing = try missingToolName(arena, script, message, field, access) orelse return message;
+        break :blk rest[0..end_idx];
+    };
+    const missing = blk: {
+        if (field) |name| {
+            if (try missingToolName(arena, script, message, name, access)) |direct| break :blk direct;
+            if (missing_tool.len > 0 and std.mem.eql(u8, missing_key, name)) break :blk missing_tool;
+            return message;
+        }
+        if (missing_tool.len > 0) break :blk missing_tool;
+        return message;
+    };
     if (missing.len == 0 or offered.len == 0) return message;
 
     const ns_prefix: []const u8 = if (access == .index)
@@ -4472,7 +4549,14 @@ fn yieldScriptForRestart(runner: *Runner) Allocator.Error!Output {
 }
 
 fn failScript(vm: *lua.Vm, runner: *Runner, thread: lua.State, message: []const u8) Allocator.Error!Output {
-    const detailed = try suggestUnknownTool(runner.arena, runner.offered_tools, runner.script, message);
+    const detailed = try suggestUnknownTool(
+        runner.arena,
+        runner.offered_tools,
+        runner.script,
+        runner.missingTool(),
+        runner.missingKey(),
+        message,
+    );
     const trace_thread = runner.error_thread orelse thread;
     const problem = try formatError(vm, runner.arena, "", detailed, trace_thread);
     const rest = try runner.unshown(problem);
@@ -5962,6 +6046,22 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         .{
             .script = "jig.tools.cf_portal.get_zone({})",
             .hint = "hint: unknown tool 'cf_portal.get_zone'; similar: cf-portal.get_zone",
+        },
+        .{
+            .script = "local ns = jig.tools[\"cf-portal\"]\nns.get_zon({})",
+            .hint = "hint: unknown tool 'cf-portal.get_zon'; similar: cf-portal.get_zone",
+        },
+        .{
+            .script = "local f = jig.tools.tracker.get_issue\nf({})",
+            .hint = "hint: unknown tool 'tracker.get_issue'; similar: tracker.get_ticket",
+        },
+        .{
+            .script = "local sc = jig.tools.cf_portal\nsc.get_zone({})",
+            .hint = "hint: unknown tool 'cf_portal'; similar: cf-portal.get_zone",
+        },
+        .{
+            .script = "local _ = jig.tools.tracker.get_issue\nlocal t = {}\nt.search()",
+            .hint = null,
         },
         .{ .script = "local t = {}\nt.search()", .hint = null },
         .{ .script = "local t = {}\nt.docs.search()", .hint = null },
