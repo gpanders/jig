@@ -231,6 +231,22 @@ const Clients = struct {
             gpa.free(self.text);
             deep.deinit(gpa, self.images);
         }
+
+        /// Joins the texts with a blank line and the images in order. Takes
+        /// ownership of both values, except when it returns an error.
+        fn join(gpa: Allocator, first: ReturnedPrompts, second: ReturnedPrompts) Allocator.Error!ReturnedPrompts {
+            const text = if (first.text.len == 0 or second.text.len == 0)
+                try std.mem.concat(gpa, u8, &.{ first.text, second.text })
+            else
+                try std.mem.join(gpa, "\n\n", &.{ first.text, second.text });
+            errdefer gpa.free(text);
+            const images = try std.mem.concat(gpa, tools.content.Image, &.{ first.images, second.images });
+            for ([_]ReturnedPrompts{ first, second }) |joined| {
+                gpa.free(joined.text);
+                gpa.free(joined.images);
+            }
+            return .{ .text = text, .images = images };
+        }
     };
 
     const max_unseen = 16;
@@ -1056,36 +1072,7 @@ const Clients = struct {
             self.returned = next;
             return;
         };
-        defer next.deinit(gpa);
-        const joined_text = if (old.text.len == 0)
-            gpa.dupe(u8, next.text) catch return
-        else if (next.text.len == 0)
-            gpa.dupe(u8, old.text) catch return
-        else
-            std.mem.join(gpa, "\n\n", &.{ old.text, next.text }) catch return;
-        errdefer gpa.free(joined_text);
-        const combined_images = gpa.alloc(tools.content.Image, old.images.len + next.images.len) catch return;
-        var built: usize = 0;
-        errdefer {
-            for (combined_images[0..built]) |img| deep.deinit(gpa, img);
-            gpa.free(combined_images);
-        }
-        for (old.images) |img| {
-            combined_images[built] = .{
-                .media_type = gpa.dupe(u8, img.media_type) catch return,
-                .data = gpa.dupe(u8, img.data) catch return,
-            };
-            built += 1;
-        }
-        for (next.images) |img| {
-            combined_images[built] = .{
-                .media_type = gpa.dupe(u8, img.media_type) catch return,
-                .data = gpa.dupe(u8, img.data) catch return,
-            };
-            built += 1;
-        }
-        old.deinit(gpa);
-        self.returned = .{ .text = joined_text, .images = combined_images };
+        self.returned = ReturnedPrompts.join(gpa, old, next) catch return next.deinit(gpa);
     }
 
     /// Keeps a notice, which it owns, for the next UI, in place of the
@@ -2550,7 +2537,8 @@ fn flushWaitProgress(self: *Loop) void {
 }
 
 fn showJobProgress(self: *Loop, jid: u32, text: []const u8) bool {
-    const updated = switch (self.core.jobs.updateProgress(self.core.gpa, jid, text)) {
+    const result = self.core.jobs.updateProgress(self.core.gpa, jid, text) catch return true;
+    const updated = switch (result) {
         .updated => |u| u,
         .unchanged => return true,
         .gone => return false,
@@ -3960,22 +3948,26 @@ fn startMcpRefresh(self: *Loop, args_json: []const u8, reply: ?Reply) ActionRun 
         error.Invalid => return .invalid,
         error.OutOfMemory => return .busy,
     };
-    errdefer if (server) |s| core.gpa.free(s);
-    const done = core.actionDoneWorker(reply) catch return .busy;
-    errdefer core.cancelActionDone(done);
-    const task = core.gpa.create(Core.McpRefreshTask) catch return .busy;
-    task.* = .{
-        .dyn_ctx = dyn.ctx,
-        .refresh_fn = refresh_fn,
-        .server = server,
-        .done = done,
-    };
-    self.workers.start(core.io, Core.runMcpRefresh, .{ core, task }) catch {
-        task.deinit(core.gpa);
-        core.cancelActionDone(done);
-        return .busy;
-    };
+    self.runMcpRefresh(dyn.ctx, refresh_fn, server, reply) catch return .busy;
     return .pending;
+}
+
+/// Starts a worker that refreshes `server`. Takes ownership of `server`.
+fn runMcpRefresh(
+    self: *Loop,
+    dyn_ctx: *anyopaque,
+    refresh_fn: @FieldType(Core.McpRefreshTask, "refresh_fn"),
+    server: ?[]u8,
+    reply: ?Reply,
+) !void {
+    const core = self.core;
+    errdefer if (server) |name| core.gpa.free(name);
+    const done = try core.actionDoneWorker(reply);
+    errdefer core.cancelActionDone(done);
+    const task = try core.gpa.create(Core.McpRefreshTask);
+    errdefer core.gpa.destroy(task);
+    task.* = .{ .dyn_ctx = dyn_ctx, .refresh_fn = refresh_fn, .server = server, .done = done };
+    try self.workers.start(core.io, Core.runMcpRefresh, .{ core, task });
 }
 
 const max_transcribe_workers: u32 = 4;
@@ -7948,10 +7940,6 @@ fn returnQueued(self: *Loop, agent: *Node) void {
         agent.queued.lockPointers();
         defer agent.queued.unlockPointers();
         var returned_images: std.ArrayList(tools.content.Image) = .empty;
-        errdefer {
-            for (returned_images.items) |img| deep.deinit(gpa, img);
-            returned_images.deinit(gpa);
-        }
         var image_oom = false;
         for (taken) |queued| {
             const prompt = queued.prompt;
@@ -8983,4 +8971,31 @@ test "a worker counts as working until it tells that it ended" {
     try testing.expect(workers.idle());
     workers.await(testing.io);
     awaited = true;
+}
+
+test "returned prompts join in order, and an allocation failure leaves both values usable" {
+    const Joined = struct {
+        fn prompts(gpa: Allocator, text: []const u8, data: []const u8) !Clients.ReturnedPrompts {
+            const owned_text = try gpa.dupe(u8, text);
+            errdefer gpa.free(owned_text);
+            const images: []const tools.content.Image = &.{.{ .media_type = "image/png", .data = data }};
+            return .{ .text = owned_text, .images = try deep.dupe(gpa, images) };
+        }
+
+        fn check(gpa: Allocator) !void {
+            const joined = joined: {
+                const first = try prompts(gpa, "one", "a");
+                errdefer first.deinit(gpa);
+                const second = try prompts(gpa, "two", "b");
+                errdefer second.deinit(gpa);
+                break :joined try Clients.ReturnedPrompts.join(gpa, first, second);
+            };
+            defer joined.deinit(gpa);
+            try testing.expectEqualStrings("one\n\ntwo", joined.text);
+            try testing.expectEqual(2, joined.images.len);
+            try testing.expectEqualStrings("a", joined.images[0].data);
+            try testing.expectEqualStrings("b", joined.images[1].data);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Joined.check, .{});
 }

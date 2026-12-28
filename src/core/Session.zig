@@ -2937,10 +2937,6 @@ fn sendNotRun(self: *Session, raw_id: []const u8) void {
 fn discardStream(self: *Session, stream: *const Stream) void {
     const gpa = self.core.gpa;
     var discarded: std.ArrayList([]const u8) = .empty;
-    errdefer {
-        for (discarded.items) |id| gpa.free(id);
-        discarded.deinit(gpa);
-    }
     if (!self.quiet) {
         for (stream.streaming_calls.items) |entry| {
             if (!entry.shown or entry.completed) continue;

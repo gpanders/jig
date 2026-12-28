@@ -320,6 +320,28 @@ pub const Core = struct {
         summary: []const u8,
         text: []const u8,
 
+        /// Copies the strings of `borrowed` and replaces invalid UTF-8 in its
+        /// summary and text.
+        fn dupe(borrowed: RenderProgress, gpa: std.mem.Allocator) std.mem.Allocator.Error!RenderProgress {
+            const agent = try gpa.dupe(u8, borrowed.agent);
+            errdefer gpa.free(agent);
+            const call_id = try gpa.dupe(u8, borrowed.call_id);
+            errdefer gpa.free(call_id);
+            const tool = try gpa.dupe(u8, borrowed.tool);
+            errdefer gpa.free(tool);
+            const summary = try gpa.print("{f}", .{std.unicode.fmtUtf8(borrowed.summary)});
+            errdefer gpa.free(summary);
+            return .{
+                .agent = agent,
+                .job_id = borrowed.job_id,
+                .seq = borrowed.seq,
+                .call_id = call_id,
+                .tool = tool,
+                .summary = summary,
+                .text = try gpa.print("{f}", .{std.unicode.fmtUtf8(borrowed.text)}),
+            };
+        }
+
         pub fn deinit(self: RenderProgress, gpa: std.mem.Allocator) void {
             gpa.free(self.agent);
             gpa.free(self.call_id);
@@ -4553,24 +4575,16 @@ pub const Core = struct {
         if (call_id.len == 0) return;
         const clean = std.mem.trim(u8, std.mem.sliceTo(text, '\n'), " \t\r");
         if (self.currentRegistry().hasRenderProgress(tool)) {
-            const owner = self.gpa.dupe(u8, agent) catch return;
-            errdefer self.gpa.free(owner);
-            const cid = self.gpa.dupe(u8, call_id) catch return;
-            errdefer self.gpa.free(cid);
-            const tool_copy = self.gpa.dupe(u8, tool) catch return;
-            errdefer self.gpa.free(tool_copy);
-            const summary_copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(summary)}) catch return;
-            errdefer self.gpa.free(summary_copy);
-            const text_copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(clean)}) catch return;
-            const work: RenderProgress = .{
-                .agent = owner,
+            const borrowed: RenderProgress = .{
+                .agent = agent,
                 .job_id = job_id,
                 .seq = seq,
-                .call_id = cid,
-                .tool = tool_copy,
-                .summary = summary_copy,
-                .text = text_copy,
+                .call_id = call_id,
+                .tool = tool,
+                .summary = summary,
+                .text = clean,
             };
+            const work = borrowed.dupe(self.gpa) catch return;
             self.events.put(self.io, .{ .render_progress = work }) catch work.deinit(self.gpa);
             return;
         }
@@ -6191,6 +6205,27 @@ fn testOptions(providers: []const Core.NamedProvider) Core.Options {
         .idle_compress_s = 0,
     };
 }
+test "a copy of rendered progress replaces invalid UTF-8 and survives allocation failures" {
+    const Copy = struct {
+        fn check(gpa: std.mem.Allocator) !void {
+            const borrowed: Core.RenderProgress = .{
+                .agent = "a1",
+                .seq = 3,
+                .call_id = "c1",
+                .tool = "worker",
+                .summary = "run",
+                .text = "\xff",
+            };
+            const copy = try borrowed.dupe(gpa);
+            defer copy.deinit(gpa);
+            try testing.expectEqual(3, copy.seq);
+            try testing.expectEqualStrings("c1", copy.call_id);
+            try testing.expectEqualStrings("\u{fffd}", copy.text);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Copy.check, .{});
+}
+
 test "published values reach the UI as they change and in the attach snapshot" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();

@@ -1587,22 +1587,27 @@ pub const Jobs = struct {
 
     /// Updates live progress text for running job `id` without invoking `ended.on_progress`.
     /// Callers on the event-loop thread use this to avoid posting back to their own queue.
-    pub fn updateProgress(self: *Jobs, gpa: Allocator, id: u32, raw: []const u8) ProgressUpdateResult {
+    pub fn updateProgress(
+        self: *Jobs,
+        gpa: Allocator,
+        id: u32,
+        raw: []const u8,
+    ) Allocator.Error!ProgressUpdateResult {
         const clean = std.mem.trim(u8, std.mem.sliceTo(raw, '\n'), " \t\r");
         const guard = self.mutex.lock(self.io);
         defer guard.unlock(self.io);
         const job = self.entries.get(id) orelse return .gone;
         if (job.status != null) return .gone;
         const seq = job.applyProgressLocked(clean, false) orelse return .unchanged;
-        const agent = gpa.dupe(u8, job.agent_id) catch return .unchanged;
+        const agent = try gpa.dupe(u8, job.agent_id);
         errdefer gpa.free(agent);
-        const call_id = gpa.dupe(u8, job.call_id) catch return .unchanged;
+        const call_id = try gpa.dupe(u8, job.call_id);
         errdefer gpa.free(call_id);
-        const tool = gpa.dupe(u8, job.tool) catch return .unchanged;
+        const tool = try gpa.dupe(u8, job.tool);
         errdefer gpa.free(tool);
-        const summary = gpa.dupe(u8, job.label) catch return .unchanged;
+        const summary = try gpa.dupe(u8, job.label);
         errdefer gpa.free(summary);
-        const text = if (clean.len > 0) gpa.dupe(u8, clean) catch return .unchanged else "";
+        const text = if (clean.len > 0) try gpa.dupe(u8, clean) else "";
         return .{ .updated = .{
             .agent = agent,
             .job_id = job.id,
@@ -3505,6 +3510,41 @@ test "job output and wait forward the underlying tool's rich MIME body" {
     try testing.expect(!waited.is_error);
     try testing.expectEqual(@as(usize, 1), waited.body.len);
     try testing.expectEqualStrings("-old\n+new\n", waited.body[0].bundle.diff().?);
+}
+
+test "a progress update frees its copies when memory runs out" {
+    const testing = std.testing;
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var done: Io.Event = .unset;
+    defer done.set(testing.io);
+    const Runner = struct {
+        fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
+            const event: *Io.Event = @ptrCast(@alignCast(raw));
+            event.waitUncancelable(handle.io());
+            return .{ .status = .completed };
+        }
+
+        fn noopDeinit(_: Allocator, _: Io, _: *anyopaque) void {}
+
+        fn update(gpa: Allocator, running: *Jobs, id: u32) !void {
+            running.setProgress(id, "");
+            const updated = (try running.updateProgress(gpa, id, "step 1")).updated;
+            defer updated.deinit(gpa);
+            try testing.expectEqualStrings("a1", updated.agent);
+            try testing.expectEqualStrings("step 1", updated.text);
+        }
+    };
+    const id = try jobs.startTask("a1", .{
+        .call_id = "c1",
+        .tool = "worker",
+        .label = "run task",
+        .started = Io.Clock.awake.now(testing.io),
+        .state = &done,
+        .run = Runner.run,
+        .deinit = Runner.noopDeinit,
+    });
+    try testing.checkAllAllocationFailures(testing.allocator, Runner.update, .{ &jobs, id });
 }
 
 test "job progress updates Snapshot, Summary, and display with monotonic seq guard, and clears on finish" {
