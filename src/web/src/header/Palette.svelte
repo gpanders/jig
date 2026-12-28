@@ -20,6 +20,7 @@
     toggleSortReverse,
     unarchiveSession,
   } from "../sidebar/store.svelte.ts";
+  import { search } from "../search.svelte.ts";
   import { app, levels, small } from "../state.svelte.ts";
   import { cancelReload, openSession, reloadAll, showSidebar, unloadSession, view, workspace } from "../stream.ts";
 
@@ -193,6 +194,7 @@
         }
       }
     }
+    if (feed) add("Search transcript", () => search.toggle(), "Find text in the transcript");
     if (pane.toggleVoice) add("Dictate", () => pane.toggleVoice?.(), "Record a voice prompt");
     if (connection.surfaces.size > 0) {
       const surfaces = [...connection.surfaces.values()];

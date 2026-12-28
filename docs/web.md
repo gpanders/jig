@@ -75,6 +75,18 @@ The settings (the gear icon) choose the theme, the fonts, the column width, the 
 - When the core restarts, each browser tab reconnects and attaches to the new core. A page that lost its connection also reconnects when it becomes visible or the network returns.
 - `Reload` in Settings or `Restart` in the command palette reloads configuration and extensions in place when the binary is unchanged, or restarts the active core and `jig web` at the next safe point (use `Cancel restart` or `Force restart` while pending; see [Sessions and restarts](getting-started.md#sessions-and-restarts)).
 
+### Search
+
+`web.search` (`ctrl+shift+f` or `super+shift+f`), or "Search transcript" in the command palette, searches the focused pane's transcript, including history that is not loaded. A find bar opens and the transcript moves to the latest match.
+
+- `up` and `down` go to the previous and the next match in the transcript. `enter` and `shift+enter` do the same, but `enter` first shows the selected match if the transcript does not. They also work as `f3` and `shift+f3` outside the search field.
+- **Prompts**, **Replies**, and **Tools** limit which entries match.
+- The list button expands the find bar to a side pane that lists the matches in transcript order, with the latest last. Click a match to show it. Drag the pane's edge to resize it, or double-click it to reset its width.
+- **All agents**, or the key again, searches every agent in the session. Typing then updates only the list. A match shows in its agent's transcript. The list groups the matches by agent or sorts them by time.
+- `esc` closes the search and leaves the transcript where it is.
+
+A search skips thinking while it is hidden.
+
 ### On a phone
 
 On a narrow screen, the session list covers the page. The sessions that need you, the ones that are working, and the pinned ones come first. The rest are grouped by project, as in the sidebar. Each group lists loaded sessions before unloaded ones, which render dimmer. Projects and sessions otherwise list the latest change first, and pinned projects come before the others. An idle session whose background jobs still run stays in its project, with a gray ring and the number of jobs. Tap a project to collapse or expand it.
@@ -150,6 +162,7 @@ end)
 The web UI has these actions, with their default keys:
 
 - `web.command_palette` (`ctrl+k`, `super+k`, `ctrl+shift+p`, `super+shift+p`): opens or closes the command palette
+- `web.search` (`ctrl+shift+f`, `super+shift+f`): opens the [search](#search). While it is open in the focused pane, switches between the pane's agent and all agents. Otherwise it moves to the focused pane.
 - `web.record` (`ctrl+m`): starts a voice recording, or stops it and attaches it to the prompt. Available when a [transcription model](configuration.md#transcription-model) is available and no recording is attached.
 - `web.prev_prompt` (`alt+up`), `web.next_prompt` (`alt+down`): scroll to your previous or next prompt. After the last prompt, `web.next_prompt` jumps to the bottom. `web.next_prompt` is available while the transcript does not follow new output.
 

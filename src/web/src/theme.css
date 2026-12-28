@@ -53,6 +53,12 @@
   --syn-keyword: #afa9ec; --syn-string: #a6d27a; --syn-number: #5dcaa5; --syn-type: #fac775; --syn-function: #85b7eb;
 }
 
+[data-theme] {
+  --search-match: color-mix(in srgb, var(--warning-dot) 35%, transparent);
+  --search-current: var(--warning-dot); --search-current-fg: var(--fg);
+}
+[data-theme].dark { --search-current-fg: var(--bg); }
+
 * { box-sizing: border-box; }
 body {
   height: 100dvh; margin: 0; display: flex; background: var(--bg); color: var(--fg);

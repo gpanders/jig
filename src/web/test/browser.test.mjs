@@ -159,6 +159,22 @@ const helpers = `
       this.#inner.close();
     }
   };
+  window.searchFor = (text) => {
+    const box = document.querySelector("search input");
+    box.value = text;
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  window.matched = (more = 0) => {
+    const range = [...(CSS.highlights.get("search-current") ?? [])][0];
+    if (!range) return "";
+    const { data = "" } = range.endContainer;
+    return data.slice(range.startOffset, range.endOffset + more).trim();
+  };
+  window.inView = (elements, text) => {
+    const view = document.querySelector("#transcript").getBoundingClientRect();
+    const rect = [...elements].find((element) => element.innerText.includes(text))?.getBoundingClientRect();
+    return rect !== undefined && rect.top >= view.top && rect.top < view.bottom;
+  };
   window.press = (index, label) => {
     const button = [...paneAt(index).querySelectorAll("button")].find((button) => button.title === label);
     button.click();
@@ -816,6 +832,144 @@ test("a jump to the previous prompt loads older history until it finds one", { s
     const shown = [...${prompts}].find((prompt) => Math.abs(prompt.getBoundingClientRect().top - top - 20) < 3);
     return shown?.innerText.includes("turn ${first - 1}");
   })()`);
+
+  await evaluate(`location.reload()`);
+  await until(`typeof paneAt === "function" && document.querySelector(".list > .gap") && ${ready}`);
+  await evaluate(openSearch);
+  await evaluate(`searchFor("turn 5")`);
+  await until(`matched() === "turn 5" && inView(${prompts}, "turn 5")`);
+});
+
+const openSearch = `document.body.dispatchEvent(new KeyboardEvent("keydown", {
+  key: "F", code: "KeyF", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+}))`;
+
+test("a search steps through every match in transcript order", { skip }, async () => {
+  await load();
+  const ready = `document.querySelector("footer .status")?.textContent.trim() === "Ready"`;
+  const prompts = `document.querySelectorAll(".list > .user:not(.queued)")`;
+  for (const [index, text] of ["alpha needle", "needle one, needle two"].entries()) {
+    await evaluate(`send(0, "${text}")`);
+    await until(`${prompts}.length === ${index + 1} && ${ready}`);
+  }
+  await evaluate(openSearch);
+  await evaluate(`[...document.querySelectorAll("search label")].find((label) => label.textContent.trim() === "Prompts").click()`);
+  await evaluate(`searchFor("needle")`);
+  const count = `document.querySelector("search [role=status]").textContent`;
+  const key = (name) => evaluate(`document.querySelector("search input").dispatchEvent(
+    new KeyboardEvent("keydown", { key: "${name}", bubbles: true, cancelable: true }))`);
+  await until(`${count} === "1 of 3" && matched(4) === "needle two"`);
+  assert.equal(await evaluate(`CSS.highlights.get("search").size`), 3);
+  for (const [name, at, text] of [
+    ["ArrowUp", 2, "needle one"], ["Enter", 3, "needle"], ["ArrowUp", 3, "needle"], ["ArrowDown", 2, "needle one"], ["ArrowDown", 1, "needle two"],
+  ]) {
+    await key(name);
+    await until(`${count} === "${at} of 3" && matched(4) === "${text}"`);
+  }
+
+  await evaluate(`document.querySelector("search [aria-label='List of matches']").click()`);
+  await until(`document.querySelectorAll("search .match").length === 3`);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll("search .match")].map((match) => match.getAttribute("aria-current"))`), ["false", "false", "true"]);
+  await evaluate(`document.querySelector("search .match").click()`);
+  await until(`${count} === "3 of 3" && matched(4) === "needle"`);
+  await key("Escape");
+  await until(`!document.querySelector("search") && !CSS.highlights.has("search") && document.activeElement === composer(0)`);
+});
+
+test("older matches load above the selected one, which keeps its place in the list", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "needle ".repeat(250))`);
+  await until(`document.querySelector("footer .status")?.textContent.trim() === "Ready" && document.querySelector(".list > .user:not(.queued)")`);
+  await evaluate(openSearch);
+  await evaluate(`[...document.querySelectorAll("search label")].find((label) => label.textContent.trim() === "Prompts").click()`);
+  await evaluate(`document.querySelector("search [aria-label='List of matches']").click()`);
+  await evaluate(`searchFor("needle")`);
+  await until(`document.querySelectorAll("search .match").length === 200`);
+  await evaluate(`document.querySelectorAll("search .match")[20].click()`);
+  const top = `document.querySelector("search .match[aria-current=true]").getBoundingClientRect().top`;
+  await until(`document.querySelector("search [role=status]").textContent === "180 of 200+"`);
+  await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  const before = await evaluate(top);
+  await evaluate(`document.querySelector("search .more").click()`);
+  await until(`document.querySelectorAll("search .match").length === 250 && !document.querySelector("search .more")`);
+  await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  assert.equal(await evaluate(`[...document.querySelectorAll("search .match")].findIndex((match) => match.ariaCurrent === "true")`), 70);
+  const moved = Math.abs((await evaluate(top)) - before);
+  assert.ok(moved < 2, `the selected match moved by ${moved}px`);
+});
+
+test("a search of all agents groups the matches and shows each in its agent's transcript", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "agent")`);
+  await until(`document.querySelector(".tool .open-agent")`);
+  await evaluate(openSearch);
+  await evaluate(openSearch);
+  const groups = `document.querySelectorAll("search details")`;
+  await evaluate(`searchFor("a")`);
+  await until(`${groups}.length === 2 && document.querySelector("search .match[aria-current=true]")`);
+  assert.equal(await evaluate(`paneAt(0).querySelector(".list > .agent-message") === null`), true);
+
+  await evaluate(`[...${groups}].at(-1).querySelector("summary").click()`);
+  await until(`![...${groups}].at(-1).open`);
+  await evaluate(`[...document.querySelectorAll("search label")].find((label) => label.textContent.trim() === "By time").click()`);
+  await until(`${groups}.length === 0 && document.querySelector("search .match .agent")`);
+  await evaluate(`[...document.querySelectorAll("search .match")].find((match) => !match.querySelector(".agent").textContent.includes("agent")
+    || match.querySelector(".agent").textContent.startsWith("Agent"))?.click()`);
+  await until(`document.querySelector(".session.agent.current") && matched().toLowerCase() === "a"`);
+});
+
+test("an answer to an earlier query is not shown", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "alpha needle")`);
+  await until(`document.querySelector("footer .status")?.textContent.trim() === "Ready" && document.querySelector(".list > .user:not(.queued)")`);
+  await evaluate(openSearch);
+  await evaluate(`(() => {
+    const { fetch } = window;
+    window.statuses = [];
+    window.fetch = (...args) => {
+      const sent = fetch(...args);
+      if (String(args[1]?.body).includes('"needle"')) {
+        searchFor("missing");
+        const status = document.querySelector("search [role=status]");
+        new MutationObserver(() => statuses.push(status.textContent)).observe(status, { childList: true, characterData: true, subtree: true });
+      }
+      return sent;
+    };
+  })()`);
+  await evaluate(`searchFor("needle")`);
+  await until(`statuses.at(-1) === "No matches"`);
+  assert.deepEqual(await evaluate(`statuses.filter((status) => status.includes(" of "))`), []);
+});
+
+test("a search moves to the focused pane, and leaves focus on its controls", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "needle " + "line\\n".repeat(200))`);
+  await until(`document.querySelector("footer .status")?.textContent.trim() === "Ready" && document.querySelector(".list > .user:not(.queued)")`);
+  await evaluate(openSearch);
+  await evaluate(`searchFor("needle")`);
+  await until(`matched() === "needle"`);
+
+  await evaluate(`document.querySelector("search .scope input").focus()`);
+  await evaluate(`document.activeElement.click()`);
+  await until(`document.querySelector("search.side")`);
+  assert.equal(await evaluate(`document.activeElement === document.querySelector("search .scope input")`), true);
+
+  await evaluate(`[...paneAt(0).querySelectorAll("button")].find((button) => button.textContent.trim() === "Jump to bottom")?.click()`);
+  const atEnd = `(() => { const view = document.querySelector("#transcript"); return view.scrollHeight - view.scrollTop - view.clientHeight < 40; })()`;
+  await until(atEnd);
+  await evaluate(`document.querySelector("search").style.width = "300px"`);
+  await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  assert.equal(await evaluate(atEnd), true);
+
+  await evaluate(`document.querySelector('header button[aria-label="Split right"]').click()`);
+  await until(`paneAt(1)?.querySelector("textarea")`);
+  await evaluate(`paneAt(1).querySelector("textarea").focus()`);
+  await evaluate(openSearch);
+  await until(`paneAt(1).querySelector("search") && !paneAt(0).querySelector("search")`);
+  await evaluate(`paneAt(0).querySelector("textarea").focus()`);
+  await evaluate(`document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+  await until(`!document.querySelector("search") && !CSS.highlights.has("search")`);
+  assert.equal(await evaluate(`document.activeElement === composer(0)`), true);
 });
 
 test("scrolling into unloaded history loads it and keeps the text in view in place", { skip }, async () => {

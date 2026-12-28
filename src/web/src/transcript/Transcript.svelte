@@ -1,9 +1,11 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { usePane } from "../context.ts";
   import { labelFor } from "../keys.ts";
+  import { search, type SearchHit } from "../search.svelte.ts";
   import { app } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
+  import { kindsOf, openItem, rangeOf, textMatches } from "./find.ts";
   import Item from "./Item.svelte";
   import { MAX_LOADED_BYTES, type EntryRange, type Gap, type Item as TranscriptItem } from "./model.svelte.ts";
   import Queue from "./Queue.svelte";
@@ -17,6 +19,8 @@
   const LOAD_MARGIN_PX = 1500;
   /** The space above a prompt that a jump scrolls to, in pixels. */
   const PROMPT_MARGIN_PX = 20;
+  /** The least space between a search match and the edges of the view, in pixels. */
+  const MATCH_MARGIN_PX = 48;
 
   let view: HTMLElement;
   let list: HTMLElement;
@@ -43,6 +47,7 @@
     const top = view.scrollTop;
     if (top === lastTop || view.clientWidth !== lastWidth) return;
     seeking = null;
+    holding = false;
     look();
     measure();
     if (atEnd) pane.pinned = true;
@@ -114,6 +119,7 @@
         : transcript.items.slice(transcript.items.indexOf(close[0]), transcript.items.lastIndexOf(close.at(-1)!) + 1);
       transcript.see(items);
       transcript.unload(MAX_LOADED_BYTES, kept(items), heightOf);
+      markMatches();
     });
   }
 
@@ -156,6 +162,7 @@
     } else if (pane.pinned) {
       view.scrollTop = view.scrollHeight;
     }
+    if (holding) return showHeld();
     lastTop = view.scrollTop;
     measure();
     if (atEnd) pane.pinned = true;
@@ -223,6 +230,7 @@
   $effect(() => {
     void transcript.placed;
     if (pane.pinned) {
+      holding = false;
       view.scrollTop = view.scrollHeight;
     } else {
       restorePlace();
@@ -232,6 +240,7 @@
     measure();
     untrack(() => {
       if (seeking) jumpToPrompt(seeking);
+      reveal();
       look();
     });
   });
@@ -263,6 +272,102 @@
     scrollTo(view.scrollTop + target.offset + (direction === "previous" ? height : 0));
     transcript.load(direction === "previous" ? { to: gap.to } : { from: gap.from, to: gap.to });
     seeking = direction;
+  }
+
+  /** Whether the shown match keeps its place in the view, until the user scrolls. */
+  let holding = false;
+  /** The search match that the transcript showed last. */
+  let held: { hit: SearchHit; item: TranscriptItem; element: Element | undefined } | null = null;
+
+  $effect(() => {
+    if (pane.target) untrack(reveal);
+  });
+
+  $effect(() => {
+    void [search.query, search.filter, search.current, transcript.placed];
+    markMatches();
+  });
+
+  $effect(() => () => clearMatches());
+
+  function clearMatches() {
+    if (search.pane !== pane) return;
+    CSS.highlights?.delete("search");
+    CSS.highlights?.delete("search-current");
+  }
+
+  function heldRange() {
+    if (!held || held.hit !== search.current) return;
+    const { item } = held;
+    if (!held.element?.isConnected) held.element = [...list.querySelectorAll("*")].find((element) => itemOf(element) === item);
+    return held.element && rangeOf(held.element, search.query, held.hit, search.later);
+  }
+
+  function markMatches() {
+    if (!CSS.highlights || !view) return;
+    if (search.pane !== pane || !search.open || !search.query) {
+      held = null;
+      holding = false;
+      return clearMatches();
+    }
+    const shown = near(400).filter((element) => {
+      const item = itemOf(element);
+      return item && kindsOf(item).some((kind) => search.kinds.includes(kind));
+    });
+    CSS.highlights.set("search", new Highlight(...shown.flatMap((element) => textMatches(element, search.query).ranges)));
+    const range = heldRange();
+    if (!range) return void CSS.highlights.delete("search-current");
+    const current = new Highlight(range);
+    current.priority = 1;
+    CSS.highlights.set("search-current", current);
+  }
+
+  /** Scrolls each box around `range` that hides it or shows it close to an edge, from the inside out. */
+  function scrollToRange(range: Range) {
+    for (let box = range.startContainer.parentElement; box; box = box.parentElement) {
+      if (box !== view && (box.scrollHeight <= box.clientHeight + 1 || getComputedStyle(box).overflowY === "visible")) continue;
+      const at = range.getBoundingClientRect();
+      const frame = box.getBoundingClientRect();
+      const margin = Math.min(MATCH_MARGIN_PX, box.clientHeight / 4);
+      if (at.top < frame.top + margin || at.bottom > frame.bottom - margin) box.scrollTop += at.top - frame.top - box.clientHeight * 0.4;
+      if (box === view) break;
+    }
+  }
+
+  function showHeld() {
+    if (!held) return;
+    const range = heldRange();
+    if (range) scrollToRange(range);
+    else held.element?.scrollIntoView({ block: "nearest" });
+    lastTop = view.scrollTop;
+    anchor = topItem();
+    measure();
+    look();
+  }
+
+  /** Shows the entry of the pane's search match, and loads it first when needed. */
+  function reveal() {
+    const hit = pane.target;
+    if (!hit || transcript.replaying) return;
+    pane.pinned = false;
+    const item = openItem(transcript.items, hit);
+    if (item) {
+      pane.target = null;
+      held = { hit, item, element: undefined };
+      holding = true;
+      void tick().then(showHeld);
+      return;
+    }
+    const gap = transcript.items.find((entry) => entry.kind === "gap" && entry.from <= hit.id && entry.to >= hit.id);
+    if (gap?.kind !== "gap" || gap.failed) return;
+    const element = [...list.children].find((child) => itemOf(child) === gap);
+    if (element) {
+      const { top, height } = element.getBoundingClientRect();
+      const share = (hit.id - gap.from) / (gap.to - gap.from + 1);
+      scrollTo(view.scrollTop + top + share * height - view.getBoundingClientRect().top);
+      pane.pinned = false;
+    }
+    transcript.load({ from: hit.id, to: gap.to });
   }
 
   $effect(() => {
@@ -301,7 +406,7 @@
 </div>
 
 <style>
-  .wrap { position: relative; flex: 1; display: flex; min-height: 0; }
+  .wrap { position: relative; flex: 1; display: flex; min-width: 0; min-height: 0; }
   main {
     --transcript-end: 28px;
     flex: 1;

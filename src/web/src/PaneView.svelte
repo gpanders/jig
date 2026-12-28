@@ -7,6 +7,8 @@
   import PaneHeader from "./PaneHeader.svelte";
   import type { Pane } from "./pane.svelte.ts";
   import { workspace } from "./stream.ts";
+  import { search } from "./search.svelte.ts";
+  import Search from "./Search.svelte";
   import SurfaceView from "./SurfaceView.svelte";
   import Toast from "./Toast.svelte";
   import Transcript from "./transcript/Transcript.svelte";
@@ -16,6 +18,13 @@
   // The each blocks that show panes are keyed, so a component keeps its pane.
   // svelte-ignore state_referenced_locally
   providePane(pane);
+
+  $effect(() => {
+    if (pane.surface != null) return;
+    return () => {
+      if (search.pane === pane) search.close();
+    };
+  });
 </script>
 
 <div
@@ -31,7 +40,10 @@
     <SurfaceView />
     {#if workspace.focused === pane}<Toast />{/if}
   {:else}
-    <Transcript />
+    <div class="middle">
+      <Transcript />
+      {#if search.pane === pane}<Search {pane} />{/if}
+    </div>
     {#if workspace.focused === pane}<Toast />{/if}
     <Dialogs {tab} />
     <Footer />
@@ -40,4 +52,5 @@
 
 <style>
   .pane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+  .middle { position: relative; flex: 1; min-height: 0; display: flex; }
 </style>

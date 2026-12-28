@@ -2,6 +2,7 @@ import type { Connection } from "./connection.svelte.ts";
 import type { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
 import type { Audio, Image } from "$protocol";
+import type { SearchHit } from "./search.svelte.ts";
 import { showToast } from "./toast.svelte.ts";
 
 export interface Attachment {
@@ -76,6 +77,8 @@ export class Pane {
   toggleVoice: (() => void) | null = null;
   /** Bound by the mounted transcript to scroll to the user prompt above or below the top of the view. */
   jumpToPrompt: ((direction: "previous" | "next") => void) | null = null;
+  /** The search match to show once its entry loads. */
+  target = $state.raw<SearchHit | null>(null);
   #submitting = false;
   #awaited = 0;
   #sent = $state<SentPrompt[]>([]);
@@ -117,6 +120,7 @@ export class Pane {
     if (this.surface == null && key === this.agent && connection === this.connection) return;
     if (this.surface == null) this.connection.release(this.agent);
     this.surface = null;
+    this.target = null;
     this.connection = connection;
     this.agent = key;
     this.#awaited = 0;
@@ -133,6 +137,7 @@ export class Pane {
       this.connection.release(this.agent);
       this.feed = null!;
     }
+    this.target = null;
     this.connection = connection;
     this.agent = rootId(connection.root || this.agent);
     this.surface = surfaceId;

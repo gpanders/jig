@@ -7,6 +7,8 @@
   import SessionInfo from "./header/SessionInfo.svelte";
   import Settings from "./settings/Settings.svelte";
   import { needsParamPrompt } from "./header/actionParams.ts";
+  import { closeSearch } from "./Search.svelte";
+  import { search } from "./search.svelte.ts";
   import { rootId } from "./ids.ts";
   import { findBinding, type KeyBinding } from "./keys.ts";
   import type { LiveStatus } from "$proxy";
@@ -136,6 +138,7 @@
     if (action === "web.command_palette") return true;
     const pane = workspace.focused;
     if (!pane || listShown() || document.querySelector("dialog:modal")) return false;
+    if (action === "web.search") return pane.surface == null;
     if (action === "web.prev_prompt") return pane.jumpToPrompt !== null;
     if (action === "web.next_prompt") return pane.jumpToPrompt !== null && !pane.pinned;
     return action === "web.record" ? pane.toggleVoice !== null : (pane.feed?.available.has(action!) ?? false);
@@ -145,6 +148,8 @@
     const pane = workspace.focused;
     if (action === "web.command_palette") {
       app.paletteOpen = !app.paletteOpen;
+    } else if (action === "web.search") {
+      search.toggle();
     } else if (action === "web.record") {
       pane?.toggleVoice?.();
     } else if (action === "web.prev_prompt") {
@@ -164,6 +169,13 @@
 
   function keydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing || sidebar.refused) return;
+    if (search.open && (event.key === "F3" || event.key === "Escape") && !document.querySelector("dialog:modal")) {
+      event.preventDefault();
+      if (event.key === "Escape") closeSearch();
+      else if (event.shiftKey) search.step("newer");
+      else search.next();
+      return;
+    }
     const { target } = event;
     const typing = target instanceof HTMLElement && (target.isContentEditable || target.matches("input, textarea, select"));
     const binding = findBinding(app.options.keys, event, canRun, typing);

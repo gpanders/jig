@@ -13,14 +13,18 @@ export type NotifyEvent = (typeof notifyEvents)[number];
 export interface Look {
   sidebar: boolean;
   sidebarWidth: number;
+  searchWidth: number;
   notifications: boolean;
   notify: Record<NotifyEvent, boolean>;
 }
+
+export const SEARCH_WIDTH = 380;
 
 function loadLook(): Look {
   const look: Look = {
     sidebar: true,
     sidebarWidth: 250,
+    searchWidth: SEARCH_WIDTH,
     notifications: true,
     notify: { waiting: true, failed: true, finished: false, alert: true },
   };
