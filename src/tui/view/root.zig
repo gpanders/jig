@@ -92,7 +92,8 @@ const Prompt = struct {
 
 const testing = std.testing;
 
-const prompt_mark = "\u{2501}";
+const compaction_mark = "\u{2500}";
+const search_mark = "\u{2501}";
 const scrollbar_thumb = "\u{2590}";
 const scrollbar_hover = "\u{2588}";
 /// How soon a press after another at the same place counts as a double or
@@ -286,8 +287,16 @@ pub const View = struct {
     row_cache: vxfw.ScrollView.RowCache,
     /// Each item's layout as of the last frame, to find items whose rows may differ.
     item_layouts: std.ArrayList(ItemLayout) = .empty,
-    /// The scrollbar's marks, one for each user prompt.
-    prompt_marks: std.ArrayList(vxfw.ScrollBars.Mark) = .empty,
+    /// The scrollbar's marks, one for each compaction.
+    compaction_marks: std.ArrayList(vxfw.ScrollBars.Mark) = .empty,
+    /// When true, `search_marks` replaces `compaction_marks` on the scrollbar.
+    search_marks_active: bool = false,
+    /// Scrollbar marks for the active transcript search.
+    search_marks: std.ArrayList(vxfw.ScrollBars.Mark) = .empty,
+    /// Search hit index corresponding to each entry in `search_marks`.
+    search_mark_hits: std.ArrayList(usize) = .empty,
+    /// Search hit index clicked on the scrollbar, consumed by the TUI after mouse routing.
+    clicked_search_hit: ?usize = null,
     /// The scroll position after the last draw.
     drawn_place: Place = .{},
     /// The settings that the cached rows match.
@@ -494,7 +503,9 @@ pub const View = struct {
         self.memo.deinit();
         self.checkRows();
         self.item_layouts.deinit(self.row_cache.gpa);
-        self.prompt_marks.deinit(self.row_cache.gpa);
+        self.compaction_marks.deinit(self.row_cache.gpa);
+        self.search_marks.deinit(self.row_cache.gpa);
+        self.search_mark_hits.deinit(self.row_cache.gpa);
         self.row_cache.deinit();
         self.layout_arena.deinit();
         self.arena.deinit();
@@ -814,6 +825,14 @@ pub const View = struct {
             try self.restorePlace(ctx, size.width -| 1, held);
         }
 
+        self.bars.userdata = self;
+        self.bars.onMarkClick = onScrollbarMarkClick;
+        self.bars.marks = if (self.search_marks_active)
+            self.search_marks.items
+        else if (self.compaction_marks.items.len <= track_rows / 2)
+            self.compaction_marks.items
+        else
+            &.{};
         self.bars.inset = .{ .bottom = track_rows - list_rows };
         var bars = try self.bars.draw(ctx.withConstraints(
             .{ .width = size.width, .height = track_rows },
@@ -1768,18 +1787,18 @@ pub const View = struct {
         const known = self.item_layouts.items.len;
         try self.item_layouts.resize(self.row_cache.gpa, count);
         self.bars.marks = &.{};
-        self.prompt_marks.clearRetainingCapacity();
-        defer self.bars.marks = self.prompt_marks.items;
+        self.compaction_marks.clearRetainingCapacity();
         const dividers = self.builder.dividers;
         var above_tool: ?bool = null;
         for (self.item_layouts.items, transcript.items.items, 0..) |*layout, *item, index| {
             const marked = switch (item.*) {
-                .gap => |gap| transcript.startsWithPrompt(gap),
-                else => item.isUserPrompt(),
+                .gap => |gap| transcript.startsWithCompaction(gap),
+                .compaction => true,
+                else => false,
             };
-            if (marked) try self.prompt_marks.append(self.row_cache.gpa, .{
+            if (marked) try self.compaction_marks.append(self.row_cache.gpa, .{
                 .position = .{ .item = @intCast(index) },
-                .cell = .{ .char = .{ .grapheme = prompt_mark, .width = 1 }, .style = self.theme.user_mark },
+                .cell = .{ .char = .{ .grapheme = compaction_mark, .width = 1 }, .style = self.theme.decoration },
             });
             const place = self.builder.placeOf(index);
             const is_tool = item.* == .tool;
@@ -2367,6 +2386,55 @@ pub const View = struct {
         if (!self.follow) self.unseen_below = true;
     }
 
+    /// Replaces the scrollbar's compaction marks with empty search marks.
+    pub fn beginSearchMarks(self: *View) void {
+        self.bars.marks = &.{};
+        self.search_marks_active = true;
+        self.search_marks.clearRetainingCapacity();
+        self.search_mark_hits.clearRetainingCapacity();
+    }
+
+    /// Appends a scrollbar mark for search hit `hit_index` at transcript item `item_index`.
+    pub fn addSearchMark(
+        self: *View,
+        item_index: usize,
+        hit_index: usize,
+        current: bool,
+    ) std.mem.Allocator.Error!void {
+        const base = if (current) self.theme.search_current else self.theme.search_match;
+        const style: vaxis.Style = if (base.bg != .default) .{ .fg = base.bg } else .{ .fg = base.fg };
+        try self.search_marks.append(self.row_cache.gpa, .{
+            .position = .{ .item = @intCast(item_index) },
+            .cell = .{ .char = .{ .grapheme = search_mark, .width = 1 }, .style = style },
+        });
+        try self.search_mark_hits.append(self.row_cache.gpa, hit_index);
+    }
+
+    /// Restores normal compaction marks on the scrollbar.
+    pub fn clearSearchMarks(self: *View) void {
+        if (!self.search_marks_active and self.clicked_search_hit == null) return;
+        self.bars.marks = &.{};
+        self.search_marks_active = false;
+        self.clicked_search_hit = null;
+        self.search_marks.clearRetainingCapacity();
+        self.search_mark_hits.clearRetainingCapacity();
+    }
+
+    /// Returns and clears the search hit index clicked on the scrollbar, if any.
+    pub fn takeClickedSearchHit(self: *View) ?usize {
+        const hit = self.clicked_search_hit;
+        self.clicked_search_hit = null;
+        return hit;
+    }
+
+    fn onScrollbarMarkClick(ptr: ?*anyopaque, _: *vxfw.EventContext, index: usize) anyerror!void {
+        const self: *View = @ptrCast(@alignCast(ptr orelse return));
+        if (!self.search_marks_active) return;
+        if (index < self.search_mark_hits.items.len) {
+            self.clicked_search_hit = self.search_mark_hits.items[index];
+        }
+    }
+
     /// Jumps to the newest output and keeps following it.
     pub fn toBottom(self: *View) void {
         self.selection = null;
@@ -2490,6 +2558,13 @@ const Draw = struct {
     fn notice(self: *Draw, kind: protocol.Notice.Kind, text: []const u8) void {
         const item = protocol.Notice.initPlain(testing.allocator, kind, text) catch unreachable;
         self.transcript.appendItem(.{ .notice = item }) catch unreachable;
+    }
+
+    fn compaction(self: *Draw) void {
+        self.transcript.appendItem(.{ .compaction = .{
+            .tokens_before = 100_000,
+            .tokens_after = 20_000,
+        } }) catch unreachable;
     }
 };
 
@@ -3230,35 +3305,48 @@ test "a scrollbar at the right shows where the view is once the transcript is ta
     try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, track - 1).?.char.grapheme));
 }
 
-test "the scrollbar marks the user prompts outside the thumb" {
+test "the scrollbar marks compactions outside the thumb and hides marks when dense" {
     var draw_state: Draw = undefined;
     try draw_state.init(testing.io, 14, 20);
     defer draw_state.deinit();
     for (&[_][]const u8{ "one", "two", "three" }) |msg| {
         draw_state.user(msg);
         for (0..10) |_| draw_state.assistant("reply");
-        try draw_state.transcript.appendItem(.{ .user = .{
-            .text = try testing.allocator.dupe(u8, "note"),
-            .time = 0,
-            .from = try testing.allocator.dupe(u8, "agent-2"),
-        } });
     }
     try draw_state.redraw();
-    const bottom = markRows(&draw_state);
+    try testing.expectEqual(0, markRows(&draw_state).count());
+
+    var compacted: Draw = undefined;
+    try compacted.init(testing.io, 14, 20);
+    defer compacted.deinit();
+    for (0..3) |_| {
+        compacted.compaction();
+        for (0..10) |_| compacted.assistant("reply");
+    }
+    try compacted.redraw();
+    const bottom = markRows(&compacted);
     try testing.expectEqual(3, bottom.count());
     try testing.expect(bottom.isSet(0));
     const row: u16 = @intCast(bottom.findFirstSet() orelse return error.TestUnexpectedResult);
-    try testing.expectEqual(themes.default.user_mark.fg, draw_state.fixture.style(19, row).fg);
+    try testing.expectEqual(themes.default.decoration, compacted.fixture.style(19, row));
 
-    draw_state.view.scrollUp(1000);
-    try draw_state.redraw();
-    const top = markRows(&draw_state);
+    compacted.view.scrollUp(1000);
+    try compacted.redraw();
+    const top = markRows(&compacted);
     try testing.expectEqual(2, top.count());
     try testing.expect(!top.isSet(0));
 
-    draw_state.user("four");
-    try draw_state.redraw();
-    try testing.expectEqual(3, markRows(&draw_state).count());
+    compacted.compaction();
+    try compacted.redraw();
+    try testing.expectEqual(3, markRows(&compacted).count());
+
+    const track = compacted.view.bars.last_frame_size.height;
+    for (0..track) |_| {
+        compacted.compaction();
+        compacted.assistant("reply");
+    }
+    try compacted.redraw();
+    try testing.expectEqual(0, markRows(&compacted).count());
 }
 
 /// The rows of the scrollbar's track that show a mark.
@@ -3266,7 +3354,7 @@ fn markRows(draw_state: *Draw) std.bit_set.Static(64) {
     var rows: std.bit_set.Static(64) = .empty;
     for (0..draw_state.view.bars.last_frame_size.height) |row| {
         const cell = draw_state.fixture.win.readCell(19, @intCast(row)) orelse continue;
-        if (std.mem.eql(u8, prompt_mark, cell.char.grapheme)) rows.set(row);
+        if (std.mem.eql(u8, "\u{2500}", cell.char.grapheme)) rows.set(row);
     }
     return rows;
 }

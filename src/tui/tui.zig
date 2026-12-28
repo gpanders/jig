@@ -1762,7 +1762,7 @@ pub const Tui = struct {
                                 try self.note(feed, .info, "The conversation above is what the session file recorded");
                             }
                             self.toBottom(feed);
-                            if (feed.hasGaps()) try self.findPrompts(feed, null);
+                            if (feed.hasGaps()) try self.findCompactions(feed, null);
                         }
                         self.syncTranscriptJobs(feed);
                         feed.transcript.finishReplay(std.Io.Clock.awake.now(self.io).toMilliseconds());
@@ -2016,8 +2016,8 @@ pub const Tui = struct {
                     if (self.search.stale) try self.runSearch(false);
                     return false;
                 }
-                for (self.workspace.feeds.items) |feed| if (feed.finding_prompts == response.id) {
-                    feed.finding_prompts = null;
+                for (self.workspace.feeds.items) |feed| if (feed.finding_compactions == response.id) {
+                    feed.finding_compactions = null;
                     return false;
                 };
                 if (self.action_flow) |*flow| {
@@ -2120,7 +2120,7 @@ pub const Tui = struct {
                     if (self.search.request == response.id)
                         try self.takeSearch(page)
                     else
-                        try self.takePrompts(response.id, page);
+                        try self.takeCompactions(response.id, page);
                 },
                 .action_options => |opts| {
                     defer opts.deinit(self.gpa);
@@ -2280,7 +2280,7 @@ pub const Tui = struct {
         feed.transcript.discardPage();
         feed.replaying = false;
         feed.loading = null;
-        feed.finding_prompts = null;
+        feed.finding_compactions = null;
         feed.clearPendingOpenCall(self.gpa);
         self.screen.dropFrame();
         for (self.workspace.panes.items) |pane| if (pane.feed == feed) {
@@ -2458,36 +2458,36 @@ pub const Tui = struct {
         try self.loadEntries(pane.feed, range);
     }
 
-    /// Requests the ids of the user prompts before the cursor `before`, to mark
+    /// Requests the ids of the compactions before the cursor `before`, to mark
     /// them on the scrollbar.
-    fn findPrompts(self: *Tui, feed: *Feed, before: ?[]const u8) !void {
+    fn findCompactions(self: *Tui, feed: *Feed, before: ?[]const u8) !void {
         if (self.session == null or !self.attached or !self.canRequest()) return;
         const id = self.next_id;
         const search = try owned.dupe(self.gpa, protocol.SearchRequest{
             .agent = self.agentOf(feed),
-            .kinds = &.{.user_message},
+            .kinds = &.{.compaction},
             .limit = protocol.SearchRequest.max_limit,
             .before = before,
         });
         if (!self.request(.{ .search = search }, null)) return owned.deinit(self.gpa, search);
-        feed.finding_prompts = id;
+        feed.finding_compactions = id;
     }
 
-    /// Splits the gaps at the prompts in `page`, and requests the next page.
-    fn takePrompts(self: *Tui, id: protocol.RequestId, page: protocol.SearchResult) !void {
+    /// Splits the gaps at the compactions in `page`, and requests the next page.
+    fn takeCompactions(self: *Tui, id: protocol.RequestId, page: protocol.SearchResult) !void {
         const feed = for (self.workspace.feeds.items) |feed| {
-            if (feed.finding_prompts == id) break feed;
+            if (feed.finding_compactions == id) break feed;
         } else return;
-        feed.finding_prompts = null;
+        feed.finding_compactions = null;
         const transcript = &feed.transcript;
-        for (page.hits) |hit| try transcript.notePrompt(hit.id);
+        for (page.hits) |hit| try transcript.noteCompaction(hit.id);
         var index = transcript.items.items.len;
         while (index > 0) {
             index -= 1;
             if (transcript.items.items[index] != .gap) continue;
             if (try transcript.splitGap(index)) |splice| self.applySplice(feed, splice);
         }
-        if (page.cursor) |cursor| if (page.hits.len > 0) try self.findPrompts(feed, cursor);
+        if (page.cursor) |cursor| if (page.hits.len > 0) try self.findCompactions(feed, cursor);
     }
 
     fn loadLastGap(self: *Tui, feed: *Feed) !void {
@@ -2516,6 +2516,7 @@ pub const Tui = struct {
     fn resetConnection(self: *Tui) void {
         self.attached = false;
         self.search.reset();
+        self.clearSearchMarks();
         _ = self.keymap.popModeNamed("search");
         self.dialogs.clear();
         self.info.close();
@@ -8159,6 +8160,7 @@ pub const Tui = struct {
         if (self.search.wide and !self.search.accepted) try self.showOrigin();
         self.search.open = false;
         self.search.target = null;
+        self.clearSearchMarks();
         self.cancelPendingKeys();
         self.screen.dropFrame();
     }
@@ -8231,9 +8233,15 @@ pub const Tui = struct {
         try self.goToHit(self.search.neighbor(down) orelse self.search.selected);
     }
 
-    /// Runs the click that the search pane got.
+    /// Runs the click that the search pane or scrollbar search marks received.
     fn takeSearchClick(self: *Tui) !void {
         const state = &self.search;
+        if (self.pane.view.takeClickedSearchHit()) |index| {
+            try self.goToHit(index);
+            self.dirty = true;
+            self.urgent_frame = true;
+            return;
+        }
         const clicked = state.pane.clicked orelse return;
         state.pane.clicked = null;
         switch (clicked) {
@@ -8421,6 +8429,54 @@ pub const Tui = struct {
         return .{ .x = 0, .y = 0, .width = 0, .height = 0 };
     }
 
+    fn clearSearchMarks(self: *Tui) void {
+        for (self.workspace.panes.items) |pane| pane.view.clearSearchMarks();
+    }
+
+    fn hitItemIndex(transcript: *const transcripts.Transcript, hit: searching.Hit) ?usize {
+        if (transcript.callIndex(hit.call_id)) |index| return index;
+        for (transcript.items.items, 0..) |*item, index| {
+            if (item.entryId() != hit.id or item.* == .tool) continue;
+            const same = switch (hit.kind) {
+                .user_message => item.* == .user,
+                .reply => item.* == .assistant,
+                .thinking => item.* == .thinking,
+                .compaction => item.* == .compaction,
+                else => true,
+            };
+            if (same) return index;
+        }
+        for (transcript.items.items, 0..) |item, index| {
+            if (item == .gap and item.gap.from <= hit.id and hit.id <= item.gap.to) return index;
+        }
+        return null;
+    }
+
+    fn updateSearchMarks(self: *Tui) !void {
+        const state = &self.search;
+        for (self.workspace.panes.items) |pane| {
+            if (pane != self.pane) pane.view.clearSearchMarks();
+        }
+        const view = &self.pane.view;
+        view.beginSearchMarks();
+        const agent = self.agentOf(self.pane.feed);
+        const transcript = &self.pane.feed.transcript;
+        for (state.hits.items, 0..) |hit, index| {
+            if (index == state.selected) continue;
+            if (!std.mem.eql(u8, hit.agent, agent)) continue;
+            const item_index = hitItemIndex(transcript, hit) orelse continue;
+            try view.addSearchMark(item_index, index, false);
+        }
+        if (state.selected < state.hits.items.len) {
+            const hit = state.hits.items[state.selected];
+            if (std.mem.eql(u8, hit.agent, agent)) {
+                if (hitItemIndex(transcript, hit)) |item_index| {
+                    try view.addSearchMark(item_index, state.selected, true);
+                }
+            }
+        }
+    }
+
     /// Draws a frame with the search over it, after it scrolls to the target hit.
     fn drawSearched(self: *Tui, win: vaxis.Window) !void {
         const state = &self.search;
@@ -8429,7 +8485,10 @@ pub const Tui = struct {
         self.screen.side = null;
         self.screen.main_width = null;
         if (state.returning) try self.returnToOrigin();
-        if (!state.open) return self.render(win);
+        if (!state.open) {
+            self.clearSearchMarks();
+            return self.render(win);
+        }
         _ = state.frame_arena.reset(.retain_capacity);
         const arena = state.frame_arena.allocator();
         const drawn_borders = view.borders;
@@ -8447,6 +8506,7 @@ pub const Tui = struct {
             self.screen.main_width = self.width;
         }
         const target = try self.revealTarget();
+        try self.updateSearchMarks();
         try self.render(win);
         const area = try self.transcriptArea();
         if (target) |index| if (!try self.showsMatch(win, area, index)) {
@@ -14029,7 +14089,6 @@ test "unloading history keeps the rows on screen, and scrolling back loads it ag
 
     try testing.expect(try tui.unloadCold(feed, 0));
     try testing.expect(feed.transcript.items.items[0] == .gap);
-    try testing.expect(feed.transcript.startsWithPrompt(feed.transcript.items.items[0].gap));
     try tui.draw(screen.win);
     try testing.expectEqual(row, try screenRow(&screen, arena, "entry 501."));
     try testing.expectEqual(total, view.row_cache.rowsBefore(@intCast(feed.transcript.items.items.len)));
@@ -15170,14 +15229,14 @@ test "a drag of the scrollbar's thumb scrolls the transcript and stops it follow
     try testing.expectStringStartsWith(try screen.row(0, arena), "  reply 0");
 }
 
-test "a click on a scrollbar mark scrolls to its prompt and stops following" {
+test "a click on a scrollbar mark scrolls to its compaction and stops following" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     const view = &tui.pane.view;
-    for (&[_][]const u8{ "one", "two", "three" }) |msg| {
-        try harness.apply(.{ .user_message = .{ .text = try dupe(msg), .time = 1 } });
+    for ([_]u64{ 100_000, 200_000, 300_000 }) |tokens_before| {
+        try harness.apply(.{ .compaction = .{ .tokens_before = tokens_before, .tokens_after = 20_000 } });
         try harness.apply(.{ .reply_started = .{ .time = 1 } });
         try harness.apply(.{ .text_delta = try dupe("a\n\nb\n\nc\n\nd\n\ne\n\nf\n\ng\n\nh\n\ni\n\nj") });
     }
@@ -15190,7 +15249,7 @@ test "a click on a scrollbar mark scrolls to its prompt and stops following" {
     var marks: [3]i16 = undefined;
     var found: usize = 0;
     for (0..view.bars.last_frame_size.height) |row| {
-        if (!std.mem.eql(u8, "\u{2501}", screen.win.readCell(39, @intCast(row)).?.char.grapheme)) continue;
+        if (!std.mem.eql(u8, "\u{2500}", screen.win.readCell(39, @intCast(row)).?.char.grapheme)) continue;
         try testing.expect(found < marks.len);
         marks[found] = @intCast(row);
         found += 1;
@@ -15203,15 +15262,15 @@ test "a click on a scrollbar mark scrolls to its prompt and stops following" {
     const scroll = &view.bars.scroll_view.scroll;
     const items = tui.pane.feed.transcript.items.items;
     try testing.expect(!view.follow);
-    try testing.expectEqualStrings("two", items[scroll.top].user.text);
+    try testing.expectEqual(200_000, items[scroll.top].compaction.tokens_before);
     try testing.expectEqual(0, scroll.vertical_offset);
 
     try click(tui, marks[0], 39);
     try tui.draw(screen.win);
-    try testing.expectEqualStrings("one", items[scroll.top].user.text);
+    try testing.expectEqual(100_000, items[scroll.top].compaction.tokens_before);
 }
 
-test "a click on the mark of an unloaded prompt loads the prompt at the top of the view" {
+test "a click on the mark of an unloaded compaction loads the compaction at the top of the view" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -15223,13 +15282,13 @@ test "a click on the mark of an unloaded prompt loads the prompt at the top of t
     try applyPage(&harness, .{ .from = 900, .to = 1000, .last = 1000 });
 
     const search = harness.sent.requests.getLast();
-    try testing.expectEqual(.user_message, search.method.search.kinds.?[0]);
+    try testing.expectEqual(.compaction, search.method.search.kinds.?[0]);
     try harness.apply(.{ .response = .{ .id = search.id, .outcome = .{ .result = .{ .search = try owned.dupe(
         testing.allocator,
         protocol.SearchResult{
             .hits = &.{
-                .{ .agent = "s1", .kind = .user_message, .time = 1, .id = 910 },
-                .{ .agent = "s1", .kind = .user_message, .time = 1, .id = 450 },
+                .{ .agent = "s1", .kind = .compaction, .time = 1, .id = 910 },
+                .{ .agent = "s1", .kind = .compaction, .time = 1, .id = 450 },
             },
             .cursor = "next",
         },
@@ -15239,17 +15298,129 @@ test "a click on the mark of an unloaded prompt loads the prompt at the top of t
     try tui.draw(screen.win);
     const view = &tui.pane.view;
     const row = for (0..view.bars.last_frame_size.height) |row| {
-        if (std.mem.eql(u8, "\u{2501}", screen.win.readCell(39, @intCast(row)).?.char.grapheme)) break row;
+        if (std.mem.eql(u8, "\u{2500}", screen.win.readCell(39, @intCast(row)).?.char.grapheme)) break row;
     } else return error.TestUnexpectedResult;
     try click(tui, @intCast(row), 39);
     try tui.draw(screen.win);
     const wanted = harness.sent.requests.getLast().method.replay;
     try testing.expectEqual(450, wanted.from);
 
-    try applyPage(&harness, .{ .from = 450, .to = 480, .last = 1000 });
+    try harness.apply(.{ .replay_started = .{ .from = 450, .to = 480, .last = 1000 } });
+    try harness.apply(.{ .compaction = .{ .id = 450, .tokens_before = 150_000, .tokens_after = 30_000 } });
+    var id: u32 = 451;
+    while (id <= 480) : (id += 1) {
+        try harness.apply(.{ .user_message = .{
+            .id = id,
+            .text = try testing.allocator.print("entry {d}.", .{id}),
+            .time = 1,
+        } });
+    }
+    try harness.apply(.{ .replay_ended = .{ .from = 450, .to = 480, .last = 1000 } });
     try tui.draw(screen.win);
     const top = view.bars.scroll_view.scroll.top;
-    try testing.expectEqualStrings("entry 450.", tui.pane.feed.transcript.items.items[top].user.text);
+    try testing.expectEqual(150_000, tui.pane.feed.transcript.items.items[top].compaction.tokens_before);
+}
+
+test "search mode replaces compaction marks with clickable search match marks" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    const view = &tui.pane.view;
+
+    var id: u32 = 1;
+    for ([_]u32{ 1, 2, 3 }) |group| {
+        try harness.apply(.{ .compaction = .{ .id = id, .tokens_before = group * 100_000, .tokens_after = 20_000 } });
+        id += 1;
+        for (0..10) |n| {
+            try harness.apply(.{ .user_message = .{
+                .id = id,
+                .text = if (n == 5)
+                    try testing.allocator.print("needle {d}", .{group})
+                else
+                    try testing.allocator.print("filler {d}-{d}", .{ group, n }),
+                .time = 1,
+            } });
+            id += 1;
+        }
+    }
+    var screen: Fixture = undefined;
+    try screen.init(16, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    var compactions_before: usize = 0;
+    for (0..view.bars.last_frame_size.height) |row| {
+        if (std.mem.eql(u8, "\u{2500}", screen.win.readCell(39, @intCast(row)).?.char.grapheme)) {
+            compactions_before += 1;
+        }
+    }
+    try testing.expectEqual(3, compactions_before);
+
+    try tui.openSearch();
+    try tui.draw(screen.win);
+    for (0..view.bars.last_frame_size.height) |row| {
+        const g = screen.win.readCell(39, @intCast(row)).?.char.grapheme;
+        try testing.expect(!std.mem.eql(u8, "\u{2500}", g));
+        try testing.expect(!std.mem.eql(u8, "\u{2501}", g));
+    }
+
+    try tui.search.editor.insert("needle");
+    try tui.runSearch(false);
+    const req = harness.sent.requests.getLast();
+    try harness.apply(.{ .response = .{ .id = req.id, .outcome = .{ .result = .{ .search = try owned.dupe(
+        testing.allocator,
+        protocol.SearchResult{
+            .hits = &.{
+                .{ .agent = "s1", .kind = .user_message, .time = 1, .id = 29 },
+                .{ .agent = "s1", .kind = .user_message, .time = 1, .id = 18 },
+                .{ .agent = "s1", .kind = .user_message, .time = 1, .id = 7 },
+            },
+        },
+    ) } } } });
+    try tui.draw(screen.win);
+
+    var search_rows: [3]i16 = undefined;
+    var found: usize = 0;
+    for (0..view.bars.last_frame_size.height) |row| {
+        const cell = screen.win.readCell(39, @intCast(row)).?;
+        try testing.expect(!std.mem.eql(u8, "\u{2500}", cell.char.grapheme));
+        if (!std.mem.eql(u8, "\u{2501}", cell.char.grapheme)) continue;
+        try testing.expectEqual(tui.screen.theme.search_match.bg, cell.style.fg);
+        try testing.expect(found < search_rows.len);
+        search_rows[found] = @intCast(row);
+        found += 1;
+    }
+    try testing.expectEqual(2, found);
+
+    try click(tui, search_rows[0], 39);
+    try tui.draw(screen.win);
+    try testing.expectEqual(2, tui.search.selected);
+    try testing.expectEqual(7, tui.pane.feed.transcript.items.items[view.bars.scroll_view.scroll.top].user.id.?);
+
+    view.scrollDown(1000);
+    try tui.draw(screen.win);
+    var saw_current = false;
+    for (0..view.bars.last_frame_size.height) |row| {
+        const cell = screen.win.readCell(39, @intCast(row)).?;
+        if (std.mem.eql(u8, "\u{2501}", cell.char.grapheme) and
+            std.meta.eql(tui.screen.theme.search_current.bg, cell.style.fg))
+        {
+            saw_current = true;
+        }
+    }
+    try testing.expect(saw_current);
+
+    try tui.closeSearch();
+    try tui.draw(screen.win);
+    var compactions_after: usize = 0;
+    for (0..view.bars.last_frame_size.height) |row| {
+        const g = screen.win.readCell(39, @intCast(row)).?.char.grapheme;
+        try testing.expect(!std.mem.eql(u8, "\u{2501}", g));
+        if (std.mem.eql(u8, "\u{2500}", g)) compactions_after += 1;
+    }
+    try testing.expect(compactions_after > 0);
 }
 
 test "clicking the scrollbar track pages up from follow and pages down back to follow" {

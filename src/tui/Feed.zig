@@ -43,8 +43,8 @@ replaying: bool = false,
 checked_items: usize = 0,
 /// The request for a page of entries that are not loaded, or null when idle.
 loading: ?Loading = null,
-/// The request that finds the user prompts in the gaps.
-finding_prompts: ?protocol.RequestId = null,
+/// The request that finds the compactions in the gaps.
+finding_compactions: ?protocol.RequestId = null,
 /// Tool call id waiting to open once earlier replay pages load it. Owned.
 pending_open_call: ?[]u8 = null,
 /// True when a run ended while this feed was not shown in the active tab or the terminal was unfocused.
