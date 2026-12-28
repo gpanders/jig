@@ -169,8 +169,9 @@
         <div class="prose">
           <h2>The jig program</h2>
           <p>
-            Each benchmark runs a <code>ReleaseSafe</code> build of <code>jig</code> on a fake model. The fake model
-            replies at once, so the results show jig's own cost.
+            Each benchmark runs a release build of <code>jig</code> with safety
+            checks enabled on a fake model. The fake model replies at once, so
+            the results show jig's own cost.
           </p>
         </div>
 
