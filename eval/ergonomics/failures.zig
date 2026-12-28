@@ -139,6 +139,46 @@ test "classify detects Pydantic validation errors, read FileNotFound as domain, 
         .text = "script:13: '}' expected (to close '{' at line 883) near '='",
     };
     try std.testing.expectEqual(.lua_syntax, classify(eof_syntax).?);
+
+    const nested_aborted: Session.Call = .{
+        .name = "svc__watch_event",
+        .turn = 0,
+        .id = "f",
+        .parent = "p",
+        .failed = true,
+        .facts = .{ .recorded = true, .killed = .aborted },
+    };
+    try std.testing.expectEqual(.aborted, classify(nested_aborted).?);
+
+    const legacy_hidden_watch: Session.Call = .{
+        .name = "svc__watch_event",
+        .turn = 0,
+        .id = "g",
+        .parent = "p",
+        .failed = true,
+        .elapsed_ms = 600_000,
+    };
+    try std.testing.expectEqual(.aborted, classify(legacy_hidden_watch).?);
+
+    const short_hidden_watch: Session.Call = .{
+        .name = "svc__watch_event",
+        .turn = 0,
+        .id = "h",
+        .parent = "p",
+        .failed = true,
+        .elapsed_ms = 2_000,
+    };
+    try std.testing.expectEqual(.nested_error, classify(short_hidden_watch).?);
+
+    const hidden_non_watch: Session.Call = .{
+        .name = "svc__fetch",
+        .turn = 0,
+        .id = "i",
+        .parent = "p",
+        .failed = true,
+        .elapsed_ms = 600_000,
+    };
+    try std.testing.expectEqual(.nested_error, classify(hidden_non_watch).?);
 }
 
 const has = std.mem.find;
@@ -183,6 +223,8 @@ pub fn classify(call: Session.Call) ?Episode.Kind {
     if (!call.facts.recorded) {
         if (has(u8, text, "aborted by user") != null or has(u8, text, "stopped by user") != null) return .aborted;
         if (has(u8, text, "timed out") != null) return .timeout;
+        if (call.parent != null and trimmed.len == 0 and
+            has(u8, call.name, "__watch_") != null and (call.elapsed_ms orelse 0) >= 60_000) return .aborted;
     }
     if (has(u8, text, "unknown tool") != null or has(u8, text, "did not offer") != null) return .unknown_tool;
     if (hasIgnoreCase(text, "invalid arguments") or hasIgnoreCase(text, "validation error")) return .invalid_args;

@@ -3724,6 +3724,12 @@ fn executeNestedCall(
     const elapsed_ns = started.untilNow(ctx.env.io, .awake).nanoseconds;
     const elapsed_ms: u64 = @intCast(@divTrunc(@max(elapsed_ns, 0), std.time.ns_per_ms));
     const finished_ms = std.Io.Clock.real.now(ctx.env.io).toMilliseconds();
+    const journal_details = blk: {
+        const details = result.journalDetails();
+        if (details.len > 0) break :blk details;
+        if (result.is_error and child_ctx.call.abort.isSet()) break :blk "{\"killed\":\"aborted\"}";
+        break :blk "";
+    };
     if (ctx.call.nested) |nested| {
         nested.on_result(nested.ctx, .{
             .call_id = child_id,
@@ -3732,7 +3738,7 @@ fn executeNestedCall(
             .is_error = result.is_error,
             .summary = if (hidden) &.{} else result.summary,
             .body = if (hidden) &.{} else result.body,
-            .details = result.journalDetails(),
+            .details = journal_details,
             .time = finished_ms,
             .elapsed_ms = elapsed_ms,
         });
@@ -6288,6 +6294,70 @@ test "lua signatures format const literals and surface numeric and length constr
     const args = try std.json.Stringify.valueAlloc(dir_arena, .{ .script = script }, .{});
     const res = registry.call(ctx, dir_arena, "lua", args);
     try testing.expect(!res.is_error);
+}
+
+test "cancelled hidden nested tool call records killed aborted details" {
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    const State = struct {
+        const Self = @This();
+        seen_error: bool = false,
+        seen_empty_body: bool = false,
+        details: []const u8 = "",
+        arena: Allocator,
+
+        fn onCall(_: *anyopaque, _: tools.CallEvent) void {}
+        fn onStart(_: *anyopaque, _: []const u8, _: i64, _: []const tools.Action) void {}
+        fn onResult(raw: *anyopaque, event: tools.ResultEvent) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.seen_error = event.is_error;
+            self.seen_empty_body = event.body.len == 0;
+            self.details = self.arena.dupe(u8, event.details) catch "";
+        }
+
+        fn waitUntilAborted(_: *const tools.Tool, ctx: tools.Context, a: Allocator, _: []const u8) tools.Result {
+            _ = ctx.call.abort.wait(ctx.env.io, .none);
+            return tools.plainResult(a, "aborted by user", true);
+        }
+    };
+
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "watch__wait",
+        .description = "Wait until aborted.",
+        .parameters_json = "{}",
+        .visibility = .lua,
+        .execute = State.waitUntilAborted,
+    });
+    const registry = builder.registry();
+
+    var state: State = .{ .arena = arena };
+    var ctx = dir.context();
+    ctx.call.hidden = true;
+    ctx.call.call_id = "call-parent";
+    ctx.call.nested = .{
+        .ctx = &state,
+        .on_call = State.onCall,
+        .on_start = State.onStart,
+        .on_result = State.onResult,
+    };
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
+
+    const script =
+        \\local ok, err = jig.async.timeout(0.02, function()
+        \\  return jig.tools.watch.wait({})
+        \\end)
+        \\assert(not ok and err == "timeout")
+        \\return "done"
+    ;
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+    const res = registry.call(ctx, arena, "lua", args);
+    try testing.expect(!res.is_error);
+    try testing.expect(state.seen_error);
+    try testing.expect(state.seen_empty_body);
+    try testing.expectEqualStrings("{\"killed\":\"aborted\"}", state.details);
 }
 
 test "lua renderCall emits a lua code part with the script lines" {

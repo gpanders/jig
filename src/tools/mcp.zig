@@ -4270,7 +4270,7 @@ const EventWait = struct {
         };
         defer self.clearPosition();
         const pending = if (ctx.call.callback == null) ctx.call.registerCheckpointWait() else null;
-        if (ctx.call.abort.isSet()) return tools.plainResult(arena, "aborted by user", true);
+        if (ctx.call.abort.isSet()) return abortedResult(arena);
         if (pending) |signal| if (signal.isSet()) return tools.continueWith(arena, .{ .position = state.position });
         var subscription: Subscription = undefined;
         subscription.start(self.gpa, connection.owner.io, source.source(), mode, .{
@@ -4298,7 +4298,7 @@ const EventWait = struct {
         while (true) {
             _ = item_arena.reset(.{ .retain_with_limit = 64 * 1024 });
             const item = subscription.next(item_arena.allocator(), self.call.abort, pending) catch |err| switch (err) {
-                error.Aborted, error.Canceled => return tools.plainResult(arena, "aborted by user", true),
+                error.Aborted, error.Canceled => return abortedResult(arena),
                 error.OutOfMemory => return tools.fail(arena, "out of memory", .{}),
                 error.Restarting => {
                     if (preparation != null) {
@@ -4329,9 +4329,15 @@ const EventWait = struct {
             switch (callback.call(callback.ctx, text)) {
                 .more => {},
                 .done => |json| return found(arena, json, .value),
-                .aborted => return tools.plainResult(arena, "aborted by user", true),
+                .aborted => return abortedResult(arena),
             }
         }
+    }
+
+    fn abortedResult(arena: Allocator) tools.Result {
+        var result = tools.plainResult(arena, "aborted by user", true);
+        result.details_json = "{\"killed\":\"aborted\"}";
+        return result;
     }
 
     fn found(arena: Allocator, text: []const u8, kind: enum { value, failure }) tools.Result {
@@ -5959,6 +5965,7 @@ test "foreground MCP event waits yield on restart and cancel in callbacks and ne
         const ended = tool.run(context, dir.arena(), "{}");
         try testing.expect(ended.is_error);
         try testing.expect(ended.next == null);
+        if (index != 0) try testing.expectEqualStrings("{\"killed\":\"aborted\"}", ended.details_json);
         try testing.expectEqual(index == 0, restart.didYield());
         try testing.expect(!restart.inSafeWait());
         try testing.expectEqual(index + 1, fake.streams.load(.acquire));
