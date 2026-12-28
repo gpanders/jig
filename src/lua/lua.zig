@@ -1038,7 +1038,7 @@ test "Lua stdlibs exclude io/os and block loading C modules" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "chunk.lua", .data = "return 42" });
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const path = path_buffer[0..try tmp.dir.realPathFile(testing.io, "chunk.lua", &path_buffer)];
     const load = try testing.allocator.print(
         "assert(dofile('{s}') == 42 and loadfile('{s}')() == 42)",
@@ -1100,7 +1100,7 @@ test "a loop without an end stops soon after the interrupt" {
         var setter = try io.concurrent(Setter.run, .{ io, &abort });
         defer setter.await(io);
 
-        const started = Io.Timestamp.now(io, .awake);
+        const started: Io.Timestamp = .now(io, .awake);
         try testing.expectError(error.Lua, vm.run("while true do end", "=test"));
         try testing.expectEqualStrings("interrupted", vm.takeMessage());
         try testing.expect(started.untilNow(io, .awake).nanoseconds < 5 * std.time.ns_per_s);
@@ -1182,7 +1182,7 @@ test "a thread whose error cannot become text leaves the error for takeError" {
 test "Lua code that runs past its deadline stops with an error" {
     const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
     defer vm.destroy();
-    const started = Io.Timestamp.now(testing.io, .awake);
+    const started: Io.Timestamp = .now(testing.io, .awake);
     vm.deadline = started.addDuration(.fromMilliseconds(20));
 
     try testing.expectError(error.Lua, vm.run("while true do end", "=test"));
@@ -1208,7 +1208,7 @@ test "Lua code with a hook cost runs past its deadline on a simulated Io" {
         const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
         defer vm.destroy();
         vm.hook_cost = .fromMicroseconds(10);
-        const started = Io.Timestamp.now(io, .awake);
+        const started: Io.Timestamp = .now(io, .awake);
         vm.deadline = started.addDuration(.fromMilliseconds(20));
 
         try testing.expectError(error.Lua, vm.run("while true do end", "=test"));

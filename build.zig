@@ -1,7 +1,5 @@
 const std = @import("std");
 
-const ziglint = @import("ziglint");
-
 const workaround = @import("src/base/workaround.zig");
 
 pub fn build(b: *std.Build) void {
@@ -184,7 +182,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const chose_mode = b.user_input_options.get("optimize") != null or b.graph.release_mode != .off;
-    const release_optimize: std.builtin.Optimize = if (chose_mode) optimize else .fast;
+    const release_optimize: std.lang.Optimize = if (chose_mode) optimize else .fast;
     const bench_module = b.createModule(.{
         .root_source_file = b.path("bench.zig"),
         .target = target,
@@ -222,7 +220,7 @@ pub fn build(b: *std.Build) void {
     const bench_test_module = b.createModule(.{
         .root_source_file = b.path("bench.zig"),
         .target = b.graph.host,
-        .optimize = .Debug,
+        .optimize = .debug,
         .imports = &.{
             .{ .name = "vaxis", .module = vaxis.module("vaxis") },
             .{ .name = "z2d", .module = z2d.module("z2d") },
@@ -250,7 +248,7 @@ pub fn build(b: *std.Build) void {
     const eval_test_module = b.createModule(.{
         .root_source_file = b.path("eval.zig"),
         .target = b.graph.host,
-        .optimize = .Debug,
+        .optimize = .debug,
     });
     wireModule(eval_test_module, build_options_mod, lua_c_mod, lua_library, mbedtls_build, ts_build);
     eval_test_module.addImport("test_options", test_options_mod);
@@ -269,42 +267,28 @@ pub fn build(b: *std.Build) void {
     const lint_module = b.createModule(.{
         .root_source_file = b.path("lint/main.zig"),
         .target = b.graph.host,
-        .optimize = .Debug,
+        .optimize = .fast,
     });
+    const ziglint = b.dependency("ziglint", .{ .target = b.graph.host, .optimize = .fast });
+    lint_module.addImport("cli", b.createModule(.{ .root_source_file = b.path("src/base/cli.zig") }));
+    lint_module.addImport("ziglint", ziglint.module("ziglint"));
     const lint_exe = b.addExecutable(.{ .name = "lint", .root_module = lint_module });
     const run_lint = b.addRunArtifact(lint_exe);
-    run_lint.setCwd(b.path("."));
-    run_lint.addFileArg(b.path("lint/config.zon"));
-    run_lint.addFileInput(b.path("AGENTS.md"));
-    for ([_][]const u8{ "src", "docs", "examples", "site/content", "lint", "bench", "eval", "scripts" }) |dir| {
+    const fix = b.addRunArtifact(lint_exe);
+    for ([_]*std.Build.Step.Run{ run_lint, fix }) |lint_run| {
+        lint_run.setCwd(b.path("."));
+        lint_run.addFileArg(b.path("lint/config.zon"));
+        lint_run.addDirectoryArg(.zig_lib);
+    }
+    fix.addArg("--fix");
+    fix.has_side_effects = true;
+    b.step("lint-fix", "Apply automatic fixes and report remaining findings").dependOn(&fix.step);
+    for ([_][]const u8{ "AGENTS.md", "build.zig", "bench.zig", "eval.zig" }) |path| run_lint.addFileInput(b.path(path));
+    for ([_][]const u8{ "src", "docs", "examples", "site/content", "lint", "bench", "eval", "scripts", "test" }) |dir| {
         addFileInputs(b, run_lint, dir);
     }
     run_lint.expectExitCode(0);
-
-    const ziglint_dep = b.dependency("ziglint", .{ .optimize = .fast });
-    const ziglint_paths = [_]std.Build.LazyPath{
-        b.path("build.zig"),
-        b.path("bench.zig"),
-        b.path("eval.zig"),
-        b.path("src"),
-        b.path("bench"),
-        b.path("eval"),
-        b.path("lint"),
-        b.path("test"),
-    };
-    const run_ziglint = ziglint.addLint(b, ziglint_dep, &ziglint_paths);
-    const ziglint_run: *std.Build.Step.Run = @fieldParentPtr("step", run_ziglint);
-    ziglint_run.addFileInput(b.path(".ziglint.zon"));
-
-    const run_ziglint_fix = ziglint.addLint(b, ziglint_dep, &ziglint_paths);
-    const ziglint_fix_run: *std.Build.Step.Run = @fieldParentPtr("step", run_ziglint_fix);
-    ziglint_fix_run.addArg("--fix");
-    ziglint_fix_run.has_side_effects = true;
-    b.step("lint-fix", "Apply ziglint's automatic fixes and report the remaining findings")
-        .dependOn(run_ziglint_fix);
-
-    const lint_step = b.step("lint", "Run ziglint and check the rules of jig's source layout");
-    lint_step.dependOn(run_ziglint);
+    const lint_step = b.step("lint", "Check Zig sources and repository rules");
     lint_step.dependOn(&run_lint.step);
     b.getInstallStep().dependOn(lint_step);
     const lint_tests = b.addTest(.{ .root_module = lint_module, .filters = test_filters });
@@ -314,7 +298,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/test_timing.zig"),
             .target = b.graph.host,
-            .optimize = .Debug,
+            .optimize = .debug,
         }),
         .filters = test_filters,
     });
@@ -327,12 +311,12 @@ pub fn build(b: *std.Build) void {
     const temp_dir_module = b.createModule(.{
         .root_source_file = b.path("src/testing/TempDir.zig"),
         .target = target,
-        .optimize = .Debug,
+        .optimize = .debug,
     });
     const driver_module = b.createModule(.{
         .root_source_file = b.path("test/driver/main.zig"),
         .target = target,
-        .optimize = .Debug,
+        .optimize = .debug,
         .imports = &.{
             .{ .name = "driver_options", .module = driver_options.createModule() },
             .{ .name = "vaxis", .module = vaxis.module("vaxis") },
@@ -351,7 +335,7 @@ pub fn build(b: *std.Build) void {
     const approve_module = b.createModule(.{
         .root_source_file = b.path("lint/approve.zig"),
         .target = b.graph.host,
-        .optimize = .Debug,
+        .optimize = .debug,
     });
     const run_approve = b.addRunArtifact(b.addExecutable(.{ .name = "approve", .root_module = approve_module }));
     run_approve.setCwd(b.path("."));
@@ -363,7 +347,7 @@ pub fn build(b: *std.Build) void {
     const review_module = b.createModule(.{
         .root_source_file = b.path("lint/review.zig"),
         .target = b.graph.host,
-        .optimize = .Debug,
+        .optimize = .debug,
     });
     const run_review = b.addRunArtifact(b.addExecutable(.{ .name = "review", .root_module = review_module }));
     run_review.setCwd(b.path("."));
@@ -406,13 +390,13 @@ fn addWasm(b: *std.Build, module: WasmModule) *std.Build.Step.Compile {
     const root = b.createModule(.{
         .root_source_file = b.path("src/wasm.zig"),
         .target = target,
-        .optimize = .ReleaseSafe,
+        .optimize = .safe,
         .strip = true,
     });
     root.addImport("wasm_options", options.createModule());
     if (module == .journal) root.addImport("marionette", b.dependency("marionette", .{
         .target = target,
-        .optimize = .ReleaseSafe,
+        .optimize = .safe,
     }).module("marionette"));
     const wasm = b.addExecutable(.{ .name = @tagName(module), .root_module = root });
     wasm.entry = .disabled;
@@ -443,7 +427,7 @@ fn generator(b: *std.Build, comptime name: []const u8) *std.Build.Step.Run {
     const module = b.createModule(.{
         .root_source_file = b.path("src/generate_" ++ name ++ ".zig"),
         .target = b.graph.host,
-        .optimize = .Debug,
+        .optimize = .debug,
     });
     return b.addRunArtifact(b.addExecutable(.{ .name = "generate-" ++ name, .root_module = module }));
 }
@@ -536,7 +520,7 @@ fn addLua(
     b: *std.Build,
     lua: *std.Build.Dependency,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.Optimize,
+    optimize: std.lang.Optimize,
 ) *std.Build.Step.Compile {
     const module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
     module.addCSourceFiles(.{
@@ -595,7 +579,7 @@ const MbedtlsBuild = struct {
 fn addMbedtls(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) MbedtlsBuild {
     const mbedtls = b.dependency("mbedtls", .{});
     const module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
@@ -769,7 +753,7 @@ const ts_grammars = [_]GrammarSpec{
 fn addTreeSitter(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.Optimize,
+    optimize: std.lang.Optimize,
 ) ?TreeSitterBuild {
     const ts = b.dependencyLazy("tree_sitter", .{}) catch return null;
     const runtime_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
@@ -802,7 +786,7 @@ fn addTreeSitter(
 fn installTreeSitterGrammars(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.Optimize,
+    optimize: std.lang.Optimize,
 ) ?*std.Build.Step.WriteFile {
     const ext = if (target.result.os.tag.isDarwin()) "dylib" else "so";
     const staged = b.addWriteFiles();

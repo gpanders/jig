@@ -276,7 +276,7 @@ fn copyAuthFile(a: Allocator, io: Io, parent_env: *const std.process.Environ.Map
         a.print("{s}/.local/state/jig/auth.json", .{home}) catch return
     else
         return;
-    const dir = Dir.cwd();
+    const dir: Dir = .cwd();
     const data = dir.readFileAlloc(io, src, a, .limited(1 << 20)) catch return;
     const dest_dir = a.print("{s}/jig", .{state}) catch return;
     dir.createDirPath(io, dest_dir) catch return;
@@ -292,7 +292,7 @@ fn trial(
     exe: Str,
     comptime detect: anytype,
 ) !Result {
-    const dir = Dir.cwd();
+    const dir: Dir = .cwd();
     var random: [12]u8 = undefined;
     io.random(&random);
     const path = try a.print("/tmp/jig-eval-{x}", .{random});

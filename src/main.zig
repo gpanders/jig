@@ -94,7 +94,7 @@ fn run(init: std.process.Init, restart_id: ?u64) !void {
 
     // A shim runs outside the sandbox, so it does the least it can, before
     // jig reads anything else.
-    var image_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var image_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (shims.imagePath(&image_buffer)) |image| if (shims.isShim(io, image)) {
         const shim_arena = init.arena.allocator();
         const shim_argv = try init.minimal.args.toSlice(shim_arena);
@@ -105,7 +105,7 @@ fn run(init: std.process.Init, restart_id: ?u64) !void {
 
     trace.init();
 
-    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var cwd_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const cwd_length = try std.process.currentPath(io, &cwd_buffer);
     const cwd = cwd_buffer[0..cwd_length];
 
@@ -128,7 +128,7 @@ fn run(init: std.process.Init, restart_id: ?u64) !void {
     }
     if (args.len > 1 and (std.mem.eql(u8, args[1], "web") or std.mem.eql(u8, args[1], "docs"))) {
         logging.configureProcess(arena, io, init.environ_map, .{ .role = "web" });
-        var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var exe_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
         const docs_dir = try docs.dir(arena, io, exe);
         const code = if (std.mem.eql(u8, args[1], "web"))
@@ -199,7 +199,7 @@ fn run(init: std.process.Init, restart_id: ?u64) !void {
                 else
                     null;
                 const session_cwd = found_cwd orelse fail("jig attach: session {s} not found", .{sid});
-                var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+                var cwd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
                 const current_cwd: ?[]const u8 = if (std.Io.Dir.cwd().realPath(io, &cwd_buf)) |len|
                     cwd_buf[0..len]
                 else |_|
@@ -267,7 +267,7 @@ fn run(init: std.process.Init, restart_id: ?u64) !void {
         else => fail("cannot read {s}: {t}", .{ path, err }),
     } else null;
 
-    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var exe_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
     const fingerprint = serve.BinaryFingerprint.capture(io, exe) catch null;
     if (runtime.runtimeParent(arena, io, init.environ_map)) |parent| {
@@ -395,7 +395,7 @@ fn run(init: std.process.Init, restart_id: ?u64) !void {
                 error.WouldBlock => fail("session {s} is already in use", .{id}),
                 error.Invalid, error.UnsupportedVersion => {
                     const name = try arena.print("{s}{s}", .{ id, Journal.extension });
-                    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
                     const path = if (dir.realPath(
                         io,
                         &path_buffer,

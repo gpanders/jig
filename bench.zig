@@ -12,7 +12,7 @@
 //!
 //! `--jig PATH` also runs the program benchmarks on the `jig` executable at
 //! PATH (see `bench/program.zig`). Build it with
-//! `-Doptimize=ReleaseSafe -Dfake-model`.
+//! `-Doptimize=safe -Dfake-model`.
 //!
 //! `--write-session STATE CWD MB` runs no benchmark. It writes a synthetic
 //! session of about MB megabytes for the project in CWD, under the state

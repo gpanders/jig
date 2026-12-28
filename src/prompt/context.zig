@@ -105,7 +105,7 @@ const Tree = struct {
         self.arena_state = .init(testing.allocator);
         errdefer self.arena_state.deinit();
         self.cache = .{ .gpa = testing.allocator };
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
         self.root = try self.arena_state.allocator().dupe(
             u8,
             buffer[0..try self.tmp.dir.realPath(io, &buffer)],

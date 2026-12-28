@@ -1383,7 +1383,7 @@ test "async auth commands retry after failure and refresh tokens on demand" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
     const token_file = try Io.Dir.path.join(arena, &.{ root, "token" });
 
@@ -1428,7 +1428,7 @@ test "credential file entries are flat objects with a type field" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     const path = try Io.Dir.path.join(arena, &.{ root, "auth.json" });
 
@@ -1488,7 +1488,7 @@ test "credential file is private, round-trips entries and defaults to empty" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     const path = try Io.Dir.path.join(arena, &.{ root, "state", "jig", "auth.json" });
 
@@ -1530,7 +1530,7 @@ const Cli = struct {
         self.io = io;
         self.tmp = testing.tmpDir(.{});
         self.arena_state = .init(testing.allocator);
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
         const root = buffer[0..try self.tmp.dir.realPath(io, &buffer)];
         self.path = try Io.Dir.path.join(self.arena_state.allocator(), &.{ root, "jig", "auth.json" });
         self.out = .init(testing.allocator);
@@ -1703,7 +1703,7 @@ test "saveEntry and removeEntry preserve sibling entries and OAuth metadata" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     const path = try Io.Dir.path.join(arena, &.{ root, "jig", "auth.json" });
 

@@ -1075,7 +1075,7 @@ fn testHandshake(
     cert_pem: [:0]const u8,
     key_pem: [:0]const u8,
 ) !void {
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -1099,7 +1099,7 @@ fn testHandshake(
     var task = try io.concurrent(Accept.run, .{ &listener, io, cert_pem, key_pem });
     defer task.await(io);
 
-    const connect_addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(port) };
+    const connect_addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
     var sock = try connect_addr.connect(io, .{ .mode = .stream });
     defer sock.close(io);
     var sr_buf: [4096]u8 = undefined;
@@ -1170,7 +1170,7 @@ test "TrustStore loads host OS root certificates and extra PEM file" {
 
 test "Stream transfers multi-record payload over loopback TCP with P-521 CA" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -1216,7 +1216,7 @@ test "Stream transfers multi-record payload over loopback TCP with P-521 CA" {
     try trust.initPem(test_p521_root_pem);
     defer trust.deinit(testing.allocator);
 
-    const connect_addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(port) };
+    const connect_addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
     var sock = try connect_addr.connect(io, .{ .mode = .stream });
     defer sock.close(io);
 
@@ -1246,7 +1246,7 @@ test "Stream transfers multi-record payload over loopback TCP with P-521 CA" {
 
 test "tls.Stream reports TlsConnectionTruncated on abrupt TCP EOF" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -1284,7 +1284,7 @@ test "tls.Stream reports TlsConnectionTruncated on abrupt TCP EOF" {
     try trust.initPem(test_p521_root_pem);
     defer trust.deinit(testing.allocator);
 
-    const connect_addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(port) };
+    const connect_addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
     {
         var sock = try connect_addr.connect(io, .{ .mode = .stream });
         defer sock.close(io);
@@ -1333,7 +1333,7 @@ test "TrustStore.initSystem handles invalid SSL_CERT_FILE and Stream.init reject
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.pem", .data = "not a pem" });
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
     const bad_path = try Io.Dir.path.join(testing.allocator, &.{ root, "bad.pem" });
     defer testing.allocator.free(bad_path);
@@ -1453,18 +1453,18 @@ fn checkDuplexFullDuplex(io: Io, listener: *Io.net.Server, connect_addr: Io.net.
 
 test "tls.Duplex runs concurrent full-duplex transfers and clean close_notify" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const connect_addr: Io.net.IpAddress = .{
-        .ip4 = Io.net.Ip4Address.loopback(listener.socket.address.getPort()),
+        .ip4 = .loopback(listener.socket.address.getPort()),
     };
     try checkDuplexFullDuplex(io, &listener, connect_addr);
 }
 
 test "tls.Duplex socket shutdown unblocks concurrent read" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -1498,7 +1498,7 @@ test "tls.Duplex socket shutdown unblocks concurrent read" {
     try trust.initPem(test_p521_root_pem);
     defer trust.deinit(testing.allocator);
 
-    const connect_addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(port) };
+    const connect_addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
     var sock = try connect_addr.connect(io, .{ .mode = .stream });
     defer sock.close(io);
     var sr_buf: [4096]u8 = undefined;

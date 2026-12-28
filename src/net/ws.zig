@@ -1025,7 +1025,7 @@ fn applyMask(data: []u8, mask: [4]u8, start_offset: usize) void {
 const testing = std.testing;
 
 fn listenLoopback(io: Io) !Io.net.Server {
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     return addr.listen(io, .{ .reuse_address = true });
 }
 

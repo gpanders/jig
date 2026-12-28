@@ -3443,7 +3443,7 @@ test "nested calls arriving during streaming do not split assistant text, thinki
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "more") });
 
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "finished (`ef43480") });
-    transcript.apply(.{ .notice = try protocol.Notice.initPlain(gpa, .info, "aside") });
+    transcript.apply(.{ .notice = try .initPlain(gpa, .info, "aside") });
     transcript.apply(try nestedCall(gpa, "l1/2", "l1"));
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "9`, `ok`)") });
 
@@ -3722,7 +3722,7 @@ test "an aside, agent post, or notice during a reply shows after it, so the repl
         .origin = .client,
         .time = 103,
     } });
-    transcript.apply(.{ .notice = try protocol.Notice.initPlain(gpa, .info, "retrying") });
+    transcript.apply(.{ .notice = try .initPlain(gpa, .info, "retrying") });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "- two") });
     try testing.expectEqual(1, transcript.items.items.len);
     try testing.expectEqualStrings("- one\n- two", transcript.items.items[0].assistant.text.items);
@@ -3789,9 +3789,9 @@ test "stream_discarded removes failed partial thinking and text without touching
     transcript.setRunning(true);
     try transcript.appendItem(.{ .user = .{ .text = try gpa.dupe(u8, "hello"), .time = 0 } });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "partial thought") });
-    transcript.apply(.{ .notice = try protocol.Notice.initPlain(gpa, .info, "mid-thought") });
+    transcript.apply(.{ .notice = try .initPlain(gpa, .info, "mid-thought") });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "half reply") });
-    transcript.apply(.{ .notice = try protocol.Notice.initPlain(gpa, .info, "held") });
+    transcript.apply(.{ .notice = try .initPlain(gpa, .info, "held") });
     transcript.apply(.{ .stream_discarded = .{ .text = "half reply".len, .thinking = "partial thought".len } });
     try testing.expectEqual(@as(usize, 3), transcript.items.items.len);
     try testing.expectEqualStrings("hello", transcript.items.items[0].user.text);
@@ -3811,7 +3811,7 @@ test "a failed result marks the tool failed and notices are kept" {
 
     transcript.apply(try makeCall(gpa, "call-1"));
     transcript.apply(try makeResult(gpa, "call-1", "bad", "bad", true));
-    transcript.apply(.{ .notice = try protocol.Notice.initPlain(gpa, .warning, "interrupted") });
+    transcript.apply(.{ .notice = try .initPlain(gpa, .warning, "interrupted") });
 
     try testing.expectEqual(State.failed, transcript.items.items[0].tool.state);
     try testing.expectEqual(@as(usize, 2), transcript.items.items.len);

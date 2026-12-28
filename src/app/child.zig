@@ -604,7 +604,7 @@ test "a core that does not end after its input closed is killed and reaped once 
     );
     child.setPatience(.fromMilliseconds(100));
     const pid = child.process.inner.child.id.?;
-    const started = Io.Timestamp.now(testing.io, .awake);
+    const started: Io.Timestamp = .now(testing.io, .awake);
 
     child.stop();
 
@@ -656,7 +656,7 @@ test "a core whose stop cannot start a timer is killed and reaped at once" {
         ending.sink(),
     );
     const pid = child.process.inner.child.id.?;
-    const started = Io.Timestamp.now(testing.io, .awake);
+    const started: Io.Timestamp = .now(testing.io, .awake);
 
     child.stop();
 
@@ -716,7 +716,7 @@ test "stop gives up on held stdout without reporting an unexpected end" {
     );
     defer killListed(testing.io, tmp.dir, "pid") catch {};
     child.setPatience(.fromMilliseconds(100));
-    const started = Io.Timestamp.now(testing.io, .awake);
+    const started: Io.Timestamp = .now(testing.io, .awake);
 
     child.stop();
 
@@ -1497,7 +1497,7 @@ test "a child whose reader cannot start is stopped before start fails" {
     };
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const ready = try Io.Dir.path.join(
         testing.allocator,
         &.{ buffer[0..try tmp.dir.realPath(testing.io, &buffer)], "ready" },
@@ -1553,9 +1553,9 @@ test "a core compresses its session file when it ends and a new core goes on wit
         &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
         &.{ exe, "serve", "--stdio", "--no-init", "--continue" },
     }) |argv| {
-        var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
+        var messages: Messages = .{ .io = io, .skip = protocol_testing.isState };
         defer messages.deinit();
-        var ending: Ending = .{ .io = testing.io };
+        var ending: Ending = .{ .io = io };
         defer ending.deinit();
         const child = try Child.start(
             testing.allocator,
@@ -1683,9 +1683,9 @@ test "a core that restarts before the first prompt keeps the model that it start
         &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake", "--thinking", "low" },
         &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake", "--no-session" },
     }, 0..) |argv, case| {
-        var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
+        var messages: Messages = .{ .io = io, .skip = protocol_testing.isState };
         defer messages.deinit();
-        var ending: Ending = .{ .io = testing.io };
+        var ending: Ending = .{ .io = io };
         defer ending.deinit();
         const child = try Child.start(
             testing.allocator,
@@ -1859,9 +1859,9 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
         },
         .{ &.{ exe, "serve", "--stdio", "--no-session" }, "{\"footer\":[[\"default changed\"]]}" },
     }) |case| {
-        var messages: Messages = .{ .io = testing.io };
+        var messages: Messages = .{ .io = io };
         defer messages.deinit();
-        var ending: Ending = .{ .io = testing.io };
+        var ending: Ending = .{ .io = io };
         defer ending.deinit();
         const child = try Child.start(
             testing.allocator,
@@ -2059,9 +2059,9 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const sibling = try Io.Dir.path.join(arena, &.{ live, "live" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = sibling, .data = "another live core" });
 
-    var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
+    var messages: Messages = .{ .io = io, .skip = protocol_testing.isState };
     defer messages.deinit();
-    var ending: Ending = .{ .io = testing.io };
+    var ending: Ending = .{ .io = io };
     defer ending.deinit();
     const child = try Child.start(
         testing.allocator,
@@ -2183,9 +2183,9 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     , .{work}) });
     const environ = try tmp.env(arena);
 
-    var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
+    var messages: Messages = .{ .io = io, .skip = protocol_testing.isState };
     defer messages.deinit();
-    var ending: Ending = .{ .io = testing.io };
+    var ending: Ending = .{ .io = io };
     defer ending.deinit();
     const child = try Child.start(
         testing.allocator,
@@ -2470,7 +2470,7 @@ test "built jig with --log-file writes structured HTTP and retry logs" {
     const arena = tc.arena();
     const io = testing.io;
 
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();

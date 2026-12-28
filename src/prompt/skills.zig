@@ -165,7 +165,7 @@ test "skills sanitize invalid UTF-8 and do not split --- across chunk boundaries
     try tmp.dir.createDirPath(io, "split");
     try tmp.dir.writeFile(io, .{ .sub_path = "split/SKILL.md", .data = padded.items });
 
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
     var cache: FileCache = .{ .gpa = testing.allocator };
     defer cache.deinit();
@@ -193,7 +193,7 @@ test "higher-priority skill wins with notice for distinct files and sorts by nam
         try tmp.dir.createDirPath(io, Io.Dir.path.dirname(file[0]).?);
         try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     }
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
     const project = try Io.Dir.path.join(arena, &.{ root, "project" });
     const global = try Io.Dir.path.join(arena, &.{ root, "global" });
@@ -235,7 +235,7 @@ test "a skill with a long body is listed" {
             long,
         }),
     });
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
 
     var cache: FileCache = .{ .gpa = testing.allocator };

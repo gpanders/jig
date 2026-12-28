@@ -2005,7 +2005,7 @@ fn emitSurface(
 
 fn changeDir(ctx: *anyopaque, cwd: []const u8) anyerror!void {
     const self: *Session = @ptrCast(@alignCast(ctx));
-    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const real = realPathOf(self.core.io, cwd, &real_buf) catch cwd;
     if (!try self.mayEnter(real)) return error.NotAllowed;
     const old = self.place.cwd;
@@ -2018,7 +2018,7 @@ fn changeDir(ctx: *anyopaque, cwd: []const u8) anyerror!void {
     core.currentRegistry().changeDirectory(self.metadata(), change, &self.abort, self.notifier());
 }
 
-fn realPathOf(io: std.Io, path: []const u8, buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
+fn realPathOf(io: std.Io, path: []const u8, buf: *[std.Io.Dir.max_path_bytes]u8) ![]const u8 {
     const dir = try std.Io.Dir.cwd().openDir(io, path, .{});
     defer dir.close(io);
     return buf[0..try dir.realPath(io, buf)];

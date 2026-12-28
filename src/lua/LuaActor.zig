@@ -741,7 +741,7 @@ fn proceedWith(self: *LuaActor, request: *Request, args: c_int) void {
     assert(request.phase == .running);
     assert(self.running == null);
     self.running = request;
-    const started = Io.Timestamp.now(self.io, .awake);
+    const started: Io.Timestamp = .now(self.io, .awake);
     self.vm.abort = request.abort;
     self.vm.cancel = &request.cancel;
     self.vm.deadline = if (request.kind.budget()) |budget| started.addDuration(.{

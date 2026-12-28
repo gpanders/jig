@@ -8,6 +8,8 @@
 //! socket path limit.
 
 const std = @import("std");
+const Elf64 = std.elf.Elf64;
+const Ehdr = Elf64.Ehdr;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -178,7 +180,7 @@ fn prepareRun(
     jig: []const u8,
     program: Program,
 ) !RunEnv {
-    var tmp = try Io.Dir.openDirAbsolute(io, "/tmp", .{});
+    var tmp: Io.Dir = try .openDirAbsolute(io, "/tmp", .{});
     errdefer tmp.close(io);
 
     var rand: [8]u8 = undefined;
@@ -424,25 +426,25 @@ fn writeTestElf(
     dir: Io.Dir,
     name: []const u8,
     shstrndx: u16,
-    sections: []const std.elf.Elf64_Shdr,
+    sections: []const Elf64.Shdr,
     strtab: []const u8,
     pad_bytes: usize,
 ) !Io.File {
-    const ehdr_size = @sizeOf(std.elf.Elf64_Ehdr);
+    const ehdr_size = @sizeOf(Ehdr);
     const shoff: u64 = ehdr_size + strtab.len + pad_bytes;
-    var ehdr = std.mem.zeroes(std.elf.Elf64_Ehdr);
-    @memcpy(ehdr.e_ident[0..4], std.elf.MAGIC);
-    ehdr.e_ident[std.elf.EI_CLASS] = std.elf.ELFCLASS64;
-    ehdr.e_ident[std.elf.EI_DATA] = std.elf.ELFDATA2LSB;
-    ehdr.e_ident[std.elf.EI_VERSION] = 1;
-    ehdr.e_type = .EXEC;
-    ehdr.e_machine = .X86_64;
-    ehdr.e_version = 1;
-    ehdr.e_shoff = if (sections.len > 0) shoff else 0;
-    ehdr.e_ehsize = ehdr_size;
-    ehdr.e_shentsize = @sizeOf(std.elf.Elf64_Shdr);
-    ehdr.e_shnum = @intCast(sections.len);
-    ehdr.e_shstrndx = shstrndx;
+    var ehdr = std.mem.zeroes(Ehdr);
+    ehdr.ident.magic = std.elf.MAGIC.*;
+    ehdr.ident.class = .@"64";
+    ehdr.ident.data = .@"2LSB";
+    ehdr.ident.version = 1;
+    ehdr.type = .EXEC;
+    ehdr.machine = .X86_64;
+    ehdr.version = 1;
+    ehdr.shoff = if (sections.len > 0) shoff else 0;
+    ehdr.ehsize = ehdr_size;
+    ehdr.shentsize = @sizeOf(Elf64.Shdr);
+    ehdr.shnum = @intCast(sections.len);
+    ehdr.shstrndx = shstrndx;
 
     var file = try dir.createFile(io, name, .{ .read = true });
     errdefer file.close(io);
@@ -463,7 +465,7 @@ fn writeTestElf(
     }
     for (sections) |sh| {
         try file.writePositionalAll(io, std.mem.asBytes(&sh), pos);
-        pos += @sizeOf(std.elf.Elf64_Shdr);
+        pos += @sizeOf(Elf64.Shdr);
     }
     return file;
 }
@@ -479,58 +481,22 @@ test "debugBytesFile sums non-NOBITS .debug sections and ignores non-ELF files" 
     try testing.expectEqual(0, try debugBytesFile(testing.allocator, testing.io, macho, 8));
 
     const strtab = "\x00.shstrtab\x00.text\x00.debug_info\x00.debug_bss\x00";
-    const shstr_off = @sizeOf(std.elf.Elf64_Ehdr);
-    const sections = [_]std.elf.Elf64_Shdr{
-        std.mem.zeroes(std.elf.Elf64_Shdr),
-        .{
-            .sh_name = 1,
-            .sh_type = @backingInt(std.elf.SHT.STRTAB),
-            .sh_flags = 0,
-            .sh_addr = 0,
-            .sh_offset = shstr_off,
-            .sh_size = strtab.len,
-            .sh_link = 0,
-            .sh_info = 0,
-            .sh_addralign = 1,
-            .sh_entsize = 0,
-        },
-        .{
-            .sh_name = 11,
-            .sh_type = @backingInt(std.elf.SHT.PROGBITS),
-            .sh_flags = 0,
-            .sh_addr = 0,
-            .sh_offset = 0,
-            .sh_size = 50,
-            .sh_link = 0,
-            .sh_info = 0,
-            .sh_addralign = 1,
-            .sh_entsize = 0,
-        },
-        .{
-            .sh_name = 17,
-            .sh_type = @backingInt(std.elf.SHT.PROGBITS),
-            .sh_flags = 0,
-            .sh_addr = 0,
-            .sh_offset = 0,
-            .sh_size = 120,
-            .sh_link = 0,
-            .sh_info = 0,
-            .sh_addralign = 1,
-            .sh_entsize = 0,
-        },
-        .{
-            .sh_name = 29,
-            .sh_type = @backingInt(std.elf.SHT.NOBITS),
-            .sh_flags = 0,
-            .sh_addr = 0,
-            .sh_offset = 0,
-            .sh_size = 400,
-            .sh_link = 0,
-            .sh_info = 0,
-            .sh_addralign = 1,
-            .sh_entsize = 0,
-        },
-    };
+    const shstr_off = @sizeOf(Ehdr);
+    var sections = std.mem.zeroes([5]Elf64.Shdr);
+    sections[1].name = 1;
+    sections[1].type = .STRTAB;
+    sections[1].offset = shstr_off;
+    sections[1].size = strtab.len;
+    sections[2].name = 11;
+    sections[2].type = .PROGBITS;
+    sections[2].size = 50;
+    sections[3].name = 17;
+    sections[3].type = .PROGBITS;
+    sections[3].size = 120;
+    sections[4].name = 29;
+    sections[4].type = .NOBITS;
+    sections[4].size = 400;
+    for (sections[1..]) |*section| section.addralign = 1;
     const elf = try writeTestElf(testing.io, tmp.dir, "good.elf", 1, &sections, strtab, 128);
     defer elf.close(testing.io);
     const elf_size = (try elf.stat(testing.io)).size;
@@ -550,7 +516,7 @@ test "debugBytesFile sums non-NOBITS .debug sections and ignores non-ELF files" 
     );
 
     var oversized_sections = sections;
-    oversized_sections[3].sh_size = 999_999;
+    oversized_sections[3].size = 999_999;
     const oversized = try writeTestElf(testing.io, tmp.dir, "oversized.elf", 1, &oversized_sections, strtab, 0);
     defer oversized.close(testing.io);
     const oversized_size = (try oversized.stat(testing.io)).size;

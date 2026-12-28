@@ -1130,9 +1130,9 @@ test "a second client reaches the core through its socket and gets the transcrip
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var messages: Messages = .{ .io = testing.io };
+    var messages: Messages = .{ .io = io };
     defer messages.deinit();
-    var watcher: Messages = .{ .io = testing.io };
+    var watcher: Messages = .{ .io = io };
     defer watcher.deinit();
     var link: TestLink = undefined;
     try link.init(io, &.{.{ .text = &.{"pong"} }});
@@ -1221,7 +1221,7 @@ test "after a restart, the core's end reads nothing more until it reads on" {
     var fixture: CoreFixture = undefined;
     fixture.init(io);
     defer fixture.deinit();
-    var requests: Requests = .{ .io = testing.io };
+    var requests: Requests = .{ .io = io };
     defer requests.deinit();
     var serving = try io.concurrent(CoreEnd.serve, .{ &fixture.end, &in.interface, requests.nonblockingSink() });
     defer _ = serving.cancel(io) catch {};
@@ -1248,7 +1248,7 @@ test "a restart whose answer cannot be written ends the wait of the core's end" 
     var log: Io.Writer.Allocating = .init(testing.allocator);
     defer log.deinit();
     var end: CoreEnd = .{ .gpa = testing.allocator, .io = io, .out = .init(&out), .log = &log.writer };
-    var requests: Requests = .{ .io = testing.io };
+    var requests: Requests = .{ .io = io };
     defer requests.deinit();
     var in: Io.Reader = .fixed("{\"id\":1,\"method\":\"restart\"}\n");
     var serving = try io.concurrent(CoreEnd.serve, .{ &end, &in, requests.nonblockingSink() });
@@ -1390,7 +1390,7 @@ test "pauseReading during a direct restart leaves the restart wait intact until 
 
 test "an accepted stop closes the core remote" {
     const io = testing.io;
-    var messages: Messages = .{ .io = testing.io };
+    var messages: Messages = .{ .io = io };
     defer messages.deinit();
     var link: TestLink = undefined;
     try link.init(io, &.{});

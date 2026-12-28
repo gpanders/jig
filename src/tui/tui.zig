@@ -453,7 +453,7 @@ pub const Tui = struct {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         if (std.process.executablePath(io, &exe_buf)) |len| {
             if (try syntax.Languages.defaultDir(arena, io, exe_buf[0..len])) |dir| {
                 return syntax.Languages.init(gpa, io, &.{dir});
@@ -486,7 +486,7 @@ pub const Tui = struct {
             try dirs.append(arena, try std.Io.Dir.path.join(arena, &.{ home, ".local", "share", "jig", "grammars" }));
         }
 
-        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         if (std.process.executablePath(self.io, &exe_buf)) |len| {
             if (try syntax.Languages.defaultDir(arena, self.io, exe_buf[0..len])) |dir| {
                 try dirs.append(arena, dir);
@@ -12063,7 +12063,7 @@ test "a notice shows in the feeds of the agents it lists, or in every feed" {
     try testing.expectEqual(0, other.transcript.items.items.len);
     try testing.expectEqualStrings("careful", child.transcript.items.items[0].notice.text());
 
-    try harness.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .info, "hello") });
+    try harness.apply(.{ .notice = try .initPlain(testing.allocator, .info, "hello") });
     for ([_]*Feed{ root, child, other }) |feed| {
         const items = feed.transcript.items.items;
         try testing.expectEqualStrings("hello", items[items.len - 1].notice.text());
@@ -13581,7 +13581,7 @@ test "replay_started replaces pre-replay transcript items without dropping notic
     defer harness.deinit();
     const tui = harness.tui;
 
-    try harness.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .warning, "startup warning") });
+    try harness.apply(.{ .notice = try .initPlain(testing.allocator, .warning, "startup warning") });
     try harness.apply(.{ .text_delta = try dupe("live before replay") });
 
     try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
@@ -14246,7 +14246,7 @@ test "streaming deltas pace to 60fps while interactive and non-delta events draw
     tui.urgent_frame = false;
     try harness.apply(.{ .text_delta = try dupe("!") });
     try testing.expectEqual(@as(?u32, 12), tui.frameDeferMs(t0 + 4 * std.time.ns_per_ms));
-    try harness.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .info, "done") });
+    try harness.apply(.{ .notice = try .initPlain(testing.allocator, .info, "done") });
     try testing.expectEqual(@as(?u32, null), tui.frameDeferMs(t0 + 4 * std.time.ns_per_ms));
 
     // Spinner animation ticks also respect the 60fps pacing window.
@@ -14689,7 +14689,7 @@ test "a status with a long message goes to the terminal once" {
     const long = try testing.allocator.alloc(u8, 300);
     defer testing.allocator.free(long);
     @memset(long, 'x');
-    try harness.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .err, long) });
+    try harness.apply(.{ .notice = try .initPlain(testing.allocator, .err, long) });
     try harness.endTurn();
 
     try testing.expect(tui.nextStatus() != null);

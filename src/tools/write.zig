@@ -86,7 +86,7 @@ fn makeParents(env: tools.Env, detail: tools.Detail, arena: std.mem.Allocator, p
                 while (rest.next()) |later| {
                     if (std.mem.eql(u8, later, "..")) return error.FileNotFound;
                 }
-                var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
                 const parent = buffer[0..try dir.realPath(io, &buffer)];
                 try tools.permit(env, detail, arena, .write, try std.Io.Dir.path.join(arena, &.{ parent, part }));
                 dir.createDir(io, part, .default_dir) catch |e| switch (e) {

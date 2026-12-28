@@ -839,7 +839,7 @@ fn walk(arena: Allocator, io: Io, full: []const u8, depth: usize) ![]const u8 {
             error.FileNotFound => {},
             else => return err,
         }
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
         if (Io.Dir.readLinkAbsolute(io, next, &buffer)) |length| {
             const target = buffer[0..length];
             const from = if (Io.Dir.path.isAbsolute(
@@ -864,7 +864,7 @@ const Fixture = struct {
 
     fn init(self: *Fixture, io: Io) !void {
         self.* = .{ .io = io, .arena_state = .init(testing.allocator), .tmp = testing.tmpDir(.{}) };
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
         const length = try self.tmp.dir.realPath(io, &buffer);
         self.root = try self.arena().dupe(u8, buffer[0..length]);
     }

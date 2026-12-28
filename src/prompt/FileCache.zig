@@ -147,7 +147,7 @@ test "a file is read again only when its inode, its size or its modification tim
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
     const path = try Io.Dir.path.join(arena, &.{ root, "notes" });
     var cache: FileCache = .{ .gpa = testing.allocator };

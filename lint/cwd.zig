@@ -3,11 +3,11 @@
 //! must resolve paths against that one.
 
 const std = @import("std");
-const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
 const Baseline = @import("Baseline.zig");
+const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
 
@@ -27,11 +27,18 @@ pub const Config = struct {
     baseline: []const Baseline.Count = &.{},
 };
 
-pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(Finding)) !void {
-    for (try Source.all(arena, io, config.root)) |source| {
+pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
+    const arena = ctx.arena;
+    const io = ctx.io;
+    const sources = try Source.all(arena, io, config.root);
+    var table: Baseline.Table = .{ .ctx = ctx, .path = ctx.config_path, .section = name, .key = "uses" };
+    for (sources) |source| {
         if (isSkipped(config, source.path)) continue;
-        try checkFile(arena, config, source.path, source.ast, findings);
+        if (try checkFile(arena, config, source.path, source.ast, findings)) |count| {
+            try table.lower(source.path, count, findings);
+        }
     }
+    try table.missing(baseline.code, config.root, config.baseline, sources, findings);
 }
 
 fn isSkipped(config: Config, path: []const u8) bool {
@@ -43,7 +50,7 @@ fn isSkipped(config: Config, path: []const u8) bool {
     return false;
 }
 
-fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findings: *std.ArrayList(Finding)) !void {
+fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findings: *std.ArrayList(Finding)) !?usize {
     const tests = try Source.testSpans(arena, ast);
     var uses: std.ArrayList(Ast.TokenIndex) = .empty;
     for (0..ast.tokens.len) |index| {
@@ -51,7 +58,7 @@ fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findi
         if (isUse(ast, token) and !Source.within(tests, token)) try uses.append(arena, token);
     }
 
-    try baseline.check(arena, config.baseline, config.root, path, ast, uses.items, findings);
+    return baseline.check(arena, config.baseline, config.root, path, ast, uses.items, findings);
 }
 
 const process_calls = [_][]const u8{ "currentPath", "currentPathAlloc", "setCurrentDir", "setCurrentPath" };
@@ -86,7 +93,7 @@ const test_config: Config = .{
 
 fn found(arena: Allocator, path: []const u8, source: [:0]const u8) ![]const []const u8 {
     var findings: std.ArrayList(Finding) = .empty;
-    try checkFile(arena, test_config, path, try Ast.parse(arena, source, .{}), &findings);
+    _ = try checkFile(arena, test_config, path, try Ast.parse(arena, source, .{}), &findings);
     const lines = try arena.alloc([]const u8, findings.items.len);
     for (findings.items, lines) |finding, *line| line.* = try arena.print("{f}", .{finding});
     return lines;

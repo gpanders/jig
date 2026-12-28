@@ -86,7 +86,7 @@ pub fn startSession() void {
 pub fn writePid(io: Io, root: []const u8, pid: std.c.pid_t) !void {
     var data_buf: [32]u8 = undefined;
     const data = try std.mem.print(&data_buf, "{d}", .{pid});
-    var final_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var final_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const final = try std.mem.print(&final_buf, "{s}/{s}", .{ root, pid_name });
     var file = try Io.Dir.cwd().createFileAtomic(io, final, .{ .permissions = .fromMode(0o600), .replace = true });
     defer file.deinit(io);
@@ -95,7 +95,7 @@ pub fn writePid(io: Io, root: []const u8, pid: std.c.pid_t) !void {
 }
 
 pub fn readPid(io: Io, root: []const u8) ?u32 {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const path = std.mem.print(&path_buf, "{s}/{s}", .{ root, pid_name }) catch return null;
     var data_buf: [32]u8 = undefined;
     const raw = Io.Dir.cwd().readFile(io, path, &data_buf) catch return null;
@@ -323,14 +323,14 @@ const darwin_user_temp_dir = 65537;
 
 pub fn runtimeParent(arena: Allocator, io: Io, env: *const std.process.Environ.Map) ![]const u8 {
     if (builtin.os.tag.isDarwin()) {
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
         const temp = if (env.get("TMPDIR")) |dir| if (dir.len > 0) dir else null else null;
         const base = temp orelse base: {
             const len = confstr(darwin_user_temp_dir, &buffer, buffer.len);
             if (len == 0 or len > buffer.len) return error.NoTempDir;
             break :base buffer[0 .. len - 1];
         };
-        var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var real_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
         const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, base, &real_buffer)];
         if (std.mem.eql(u8, real, "/tmp") or std.mem.eql(u8, real, "/private/tmp")) {
             return arena.print("{s}/jig-{d}", .{ real, std.c.getuid() });
@@ -368,7 +368,7 @@ pub fn removeOwned(gpa: Allocator, io: Io, parent: []const u8) void {
         const entry = (entries.next(io) catch null) orelse break;
         if (entry.kind != .directory and entry.kind != .unknown) continue;
         if (std.mem.startsWith(u8, entry.name, "ui-")) continue;
-        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const sub = std.mem.print(&dir_buf, "{s}/{s}", .{ parent, entry.name }) catch continue;
         if (readPid(io, sub) != self_pid) continue;
         const copy = gpa.dupe(u8, entry.name) catch return;

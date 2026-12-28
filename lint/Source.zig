@@ -19,7 +19,7 @@ pub fn all(arena: Allocator, io: Io, root: []const u8) ![]const Source {
             .directory => if (!std.mem.eql(u8, entry.basename, "node_modules")) try walker.enter(io, entry),
             .file => if (std.mem.endsWith(u8, entry.basename, ".zig")) {
                 const path = try arena.dupe(u8, entry.path);
-                std.mem.replaceScalar(u8, path, std.fs.path.sep, '/');
+                std.mem.replaceScalar(u8, path, Io.Dir.path.sep, '/');
                 const text = try dir.readFileAllocOptions(io, path, arena, .limited(16 << 20), .of(u8), 0);
                 try sources.append(arena, .{ .path = path, .ast = try Ast.parse(arena, text, .{}) });
             },

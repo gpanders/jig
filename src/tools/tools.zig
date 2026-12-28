@@ -1594,7 +1594,7 @@ pub const Target = struct {
                 else => return err,
             };
             if (entry == null or entry.?.kind != .sym_link) {
-                var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
                 const real = buffer[0..try dir.realPath(io, &buffer)];
                 return .{
                     .dir = dir,
@@ -1602,7 +1602,7 @@ pub const Target = struct {
                     .path = try std.Io.Dir.path.join(arena, &.{ real, name }),
                 };
             }
-            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const link = buffer[0..try dir.readLink(io, name, &buffer)];
             current = if (std.Io.Dir.path.isAbsolute(link))
                 try arena.dupe(u8, link)
@@ -1710,7 +1710,7 @@ pub const TestDir = struct {
 
     /// Path relative to the process working directory.
     pub fn relative(self: *TestDir, sub: []const u8) ![]const u8 {
-        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var cwd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const cwd = cwd_buf[0..try std.Io.Dir.cwd().realPath(self.tmp.io, &cwd_buf)];
         const target = try self.path(sub);
         return std.Io.Dir.path.relativeAllocPosix(self.arena(), cwd, cwd, target);

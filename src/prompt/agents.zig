@@ -471,7 +471,7 @@ test "higher-priority agent wins, the default agent is built in unless overridde
         if (Io.Dir.path.dirname(file[0])) |dir| try tmp.dir.createDirPath(io, dir);
         try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     }
-    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var root_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     const dirs: []const []const u8 = &.{
         try Io.Dir.path.join(arena, &.{ root, "project" }),

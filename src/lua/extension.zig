@@ -203,7 +203,7 @@ pub const Host = struct {
 
         fn now(self: *const TimerState, io: Io) Io.Timestamp {
             if (self.now_ns) |clock| return .{ .nanoseconds = clock.load(.acquire) };
-            return Io.Timestamp.now(io, .awake);
+            return .now(io, .awake);
         }
     };
 
@@ -992,7 +992,7 @@ pub const Host = struct {
         defer guard.unlock(self.io);
         if (timeout) |dur| {
             if (dur.nanoseconds == 0) return guard.value.idle();
-            const deadline = Io.Timeout.toDeadline(
+            const deadline: Io.Timeout = .toDeadline(
                 .{ .duration = .{ .raw = dur, .clock = .awake } },
                 self.io,
             );
@@ -9860,7 +9860,7 @@ test "interrupted Lua tool stops promptly and leaves VM usable" {
             }
         };
         var setter = try io.concurrent(Setter.run, .{ io, &t.dir.abort });
-        const started = Io.Timestamp.now(io, .awake);
+        const started: Io.Timestamp = .now(io, .awake);
         const result = t.call("spin", "{\"forever\":true}");
         setter.await(io);
         try testing.expect(result.is_error);

@@ -129,7 +129,7 @@ pub fn loadSettings(
         };
     };
 
-    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var exe_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const exe: ?[]const u8 = if (std.process.executablePath(io, &exe_buffer)) |len|
         exe_buffer[0..len]
     else |_|
@@ -455,7 +455,7 @@ fn explainStart(
 }
 
 pub fn spillFor(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, id: []const u8) !tools.Context.Spill {
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const sub_path = try std.Io.Dir.path.join(arena, &.{ id, "output" });
     const path = try std.Io.Dir.path.join(arena, &.{ buffer[0..try dir.realPath(io, &buffer)], sub_path });
     return .{ .dir = dir, .sub_path = sub_path, .path = path };

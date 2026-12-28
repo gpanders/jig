@@ -574,7 +574,7 @@ test "display emits inline HTML and detects PNG from disk" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const png_bytes = "\x89PNG\r\n\x1a\nfake-png";
     try tmp.dir.writeFile(io, .{ .sub_path = "shot.bin", .data = png_bytes });
@@ -669,7 +669,7 @@ test "display emits code slices with annotations on a named surface" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     try tmp.dir.writeFile(io, .{
         .sub_path = "demo.zig",

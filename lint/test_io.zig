@@ -3,10 +3,10 @@
 //! `Io` of a simulated world instead.
 
 const std = @import("std");
-const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
+const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
 
@@ -16,7 +16,9 @@ pub const Config = struct {
     root: []const u8,
 };
 
-pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(Finding)) !void {
+pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
+    const arena = ctx.arena;
+    const io = ctx.io;
     for (try Source.all(arena, io, config.root)) |source| {
         try checkFile(arena, config, source.path, source.ast, findings);
     }

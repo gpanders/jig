@@ -84,7 +84,7 @@ fn start(arena: Allocator, io: Io, dir: []const u8, jig: []const u8) !void {
         else => return err,
     }
 
-    const cwd = Io.Dir.cwd();
+    const cwd: Io.Dir = .cwd();
     for ([_][]const u8{ "home", "tmp", "work" }) |name| {
         try cwd.createDirPath(io, try paths.join(arena, &.{ dir, name }));
     }
@@ -293,7 +293,7 @@ fn screen(
     size: vaxis.Winsize,
     until: ?[]const u8,
 ) ![]const u8 {
-    const cwd = Io.Dir.cwd();
+    const cwd: Io.Dir = .cwd();
     const socket = try cwd.realPathFileAlloc(io, try socketPath(arena, io, dir), arena);
     const root = try cwd.realPathFileAlloc(io, dir, arena);
     const exe = try cwd.realPathFileAlloc(io, jig, arena);
@@ -364,7 +364,7 @@ fn render(arena: Allocator, io: Io, terminal: *vaxis.widgets.Terminal) ![]const 
 fn trace(arena: Allocator, io: Io, dir: []const u8, request: []const u8) ![]const u8 {
     if (!driver_options.trace) return error.NotTraced;
     const session = try sessionOf(arena, io, dir);
-    const cwd = Io.Dir.cwd();
+    const cwd: Io.Dir = .cwd();
     const pid_path = try paths.join(arena, &.{ dir, "tmp", "jig", session, "pid" });
     const pid = std.mem.trim(u8, try cwd.readFileAlloc(io, pid_path, arena, .limited(64)), " \n");
     const output = try paths.join(arena, &.{ try cwd.realPathFileAlloc(io, dir, arena), "trace.trace" });
@@ -491,7 +491,7 @@ const Connection = struct {
 
     fn connect(arena: Allocator, io: Io, dir: []const u8) !*Connection {
         const path = try socketPath(arena, io, dir);
-        const address = try Io.net.UnixAddress.init(path);
+        const address: Io.net.UnixAddress = try .init(path);
         const stream = address.connect(io) catch |err| switch (err) {
             error.FileNotFound, error.ConnectionRefused => return error.NotRunning,
             else => return err,

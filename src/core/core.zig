@@ -3089,7 +3089,7 @@ pub const Core = struct {
             },
             else => return .{ .path = &.{}, .bytes = null },
         };
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const len = dir.realPathFile(self.io, found.rel, &path_buf) catch return .{ .path = &.{}, .bytes = found.size };
         const full = gpa.dupe(u8, path_buf[0..len]) catch return .{ .path = &.{}, .bytes = found.size };
         return .{ .path = full, .bytes = found.size };
@@ -3407,7 +3407,7 @@ pub const Core = struct {
     pub fn artifactPath(self: *Core, arena: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?[]const u8 {
         const dir = self.session_dir orelse return null;
         const relative = try arena.print("{s}/artifacts/{s}", .{ self.id, name });
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const len = dir.realPathFile(self.io, relative, &buffer) catch return null;
         return try arena.dupe(u8, buffer[0..len]);
     }
@@ -5192,7 +5192,7 @@ pub const Core = struct {
         aborts: []const *const Latch,
     ) !bool {
         const limits = caller_place.sandbox orelse return true;
-        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var cwd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const here = blk: {
             const dir = std.Io.Dir.cwd().openDir(self.io, caller_place.cwd, .{}) catch break :blk caller_place.cwd;
             defer dir.close(self.io);
@@ -5246,7 +5246,7 @@ pub const Core = struct {
             return .{ .err = text };
         };
         defer dir.close(self.io);
-        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const real_len = dir.realPath(self.io, &real_buf) catch |err| {
             const text = arena.print("{s}: {s}", .{ resolved, @errorName(err) }) catch "invalid working directory";
             return .{ .err = text };
@@ -13672,12 +13672,12 @@ test "Session.journaled_cwd stays valid after reload frees a built Place" {
     try tmp.dir.createDir(io, "a", .default_dir);
     try tmp.dir.createDir(io, "b", .default_dir);
 
-    var a_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var a_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const a_dir = try tmp.dir.openDir(io, "a", .{});
     defer a_dir.close(io);
     const a_real = a_buf[0..try a_dir.realPath(io, &a_buf)];
 
-    var b_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var b_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const b_dir = try tmp.dir.openDir(io, "b", .{});
     defer b_dir.close(io);
     const b_real = b_buf[0..try b_dir.realPath(io, &b_buf)];
@@ -15845,7 +15845,7 @@ test "a root and its child agent read the place of the root's directory" {
 
         var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
         try tmp.dir.createDirPath(io, "work");
         try tmp.dir.createDirPath(io, "other");
@@ -15973,7 +15973,7 @@ test "a cd moves the agent to the place of another directory and its later child
 
     var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
     try tmp.dir.createDirPath(io, "work");
     try tmp.dir.createDirPath(io, "other");
@@ -16098,7 +16098,7 @@ test "a cd out of the writable directories asks, and an allow for the session as
 
         var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
         try tmp.dir.createDirPath(io, "work/sub");
         try tmp.dir.createDirPath(io, "other");
@@ -16176,7 +16176,7 @@ test "cd through a symlink pointing outside the working directory asks the user"
 
     var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
     try tmp.dir.createDirPath(io, "work");
     try tmp.dir.createDirPath(io, "other");
@@ -16224,7 +16224,7 @@ test "a UI cd moves the root agent and changes the header of a session with no f
 
         var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
         try tmp.dir.createDirPath(io, "work");
         try tmp.dir.createDirPath(io, "other");
@@ -16289,7 +16289,7 @@ test "a cd runs the change_directory hooks with the old and new directory and th
 
         var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
         try tmp.dir.createDirPath(io, "work");
         try tmp.dir.createDirPath(io, "other");
@@ -16422,7 +16422,7 @@ test "a UI cd finishes its change_directory hooks before the next turn starts" {
 
         var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
         try tmp.dir.createDirPath(io, "work");
         try tmp.dir.createDirPath(io, "other");
@@ -16497,7 +16497,7 @@ test "the tools of an agent use the limits of its place" {
 
         var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
         try tmp.dir.createDirPath(io, "work");
         try tmp.dir.createDirPath(io, "other");
@@ -22823,12 +22823,12 @@ test "spawnFrom and agent__spawn accept optional cwd and reject invalid director
         f.close(io);
     }
 
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root_dir = try tmp.dir.openDir(io, "root", .{});
     defer root_dir.close(io);
     const root_real = root_buf[0..try root_dir.realPath(io, &root_buf)];
 
-    var other_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var other_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const other_dir = try tmp.dir.openDir(io, "other", .{});
     defer other_dir.close(io);
     const other_real = other_buf[0..try other_dir.realPath(io, &other_buf)];
@@ -30028,7 +30028,7 @@ test "display with surface broadcasts surface_updated, snapshots on attach, and 
     const io = testing.io;
     var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
 
     try tmp.dir.writeFile(io, .{
@@ -30181,7 +30181,7 @@ test "jig.ui.surfaces.set with data and actions persists, negotiates json, and e
     const io = testing.io;
     var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
 
     const ResultCaller = struct {
@@ -32624,7 +32624,7 @@ test "agent_update cwd succeeds while idle cache warming is waiting and disarms 
         defer arena_state.deinit();
         var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
         try tmp.dir.createDirPath(io, "other");
         const Places = struct {

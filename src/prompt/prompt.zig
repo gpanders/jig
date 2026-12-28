@@ -585,7 +585,7 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(testing.io, &buffer)]);
     const skill_dir = try Io.Dir.path.join(arena, &.{ root, "skills" });
     var context_cache: FileCache = .{ .gpa = testing.allocator };
@@ -770,7 +770,7 @@ test "root and custom child agents share a byte-identical static prefix" {
         .{ .sub_path = "skills/pdf/SKILL.md", .data = "---\nname: pdf\ndescription: PDF files.\n---\n" },
     );
 
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const root_dir = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(testing.io, &buffer)]);
     const work_dir = try Io.Dir.path.join(arena, &.{ root_dir, "work" });
     const sub_dir = try Io.Dir.path.join(arena, &.{ work_dir, "sub" });

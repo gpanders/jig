@@ -49,7 +49,7 @@ pub fn save(self: *OutputFile, io: std.Io, all: []const u8, new: []const u8, tot
     var bytes = new;
     if (self.file == null and self.bytes > 0) {
         if (new.len == 0) return;
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const opened = self.spill.dir.openFile(io, self.filePath(&path_buf), .{ .mode = .write_only }) catch |err|
             return self.fail(io, err);
         opened.setLength(io, self.bytes) catch |err| {
@@ -106,7 +106,7 @@ pub fn close(self: *OutputFile, io: std.Io) void {
 pub fn spilled(self: *const OutputFile, arena: std.mem.Allocator, total: u64) std.mem.Allocator.Error!?Spilled {
     if (self.failure) |err| return .{ .failure = @errorName(err) };
     if (self.bytes == 0) return null;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const sub_name = self.filePath(&path_buf);
     return .{
         .path = try std.Io.Dir.path.join(arena, &.{ self.spill.path, std.Io.Dir.path.basename(sub_name) }),
@@ -115,7 +115,7 @@ pub fn spilled(self: *const OutputFile, arena: std.mem.Allocator, total: u64) st
     };
 }
 
-fn filePath(self: *const OutputFile, buffer: *[std.fs.max_path_bytes]u8) []const u8 {
+fn filePath(self: *const OutputFile, buffer: *[std.Io.Dir.max_path_bytes]u8) []const u8 {
     return if (self.suffix == 0)
         std.mem.print(buffer, "{s}.txt", .{self.name}) catch unreachable
     else
@@ -124,7 +124,7 @@ fn filePath(self: *const OutputFile, buffer: *[std.fs.max_path_bytes]u8) []const
 
 fn create(self: *OutputFile, io: std.Io) !std.Io.File {
     _ = try self.spill.dir.createDirPathStatus(io, self.spill.sub_path, Journal.private_dir);
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var attempt: u16 = 0;
     while (attempt < 64) : (attempt += 1) {
         self.suffix = if (attempt == 0) 0 else attempt + 1;
@@ -144,7 +144,7 @@ fn create(self: *OutputFile, io: std.Io) !std.Io.File {
 fn fail(self: *OutputFile, io: std.Io, err: anyerror) void {
     if (self.file) |file| {
         file.close(io);
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         // ziglint-ignore: Z026 -- best-effort cleanup of a failed spill file
         self.spill.dir.deleteFile(io, self.filePath(&path_buf)) catch {};
         self.file = null;

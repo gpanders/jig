@@ -107,7 +107,7 @@ pub fn defaultPath(arena: Allocator, environ: *const std.process.Environ.Map) er
 /// meets or exceeds `max_bytes`. Keeps the file open until `closeFile` or
 /// process exit so `SafeAllocator` leak reports after `main` are captured.
 pub fn openFile(io: Io, path: []const u8, max_bytes: u64) !void {
-    const cwd = Io.Dir.cwd();
+    const cwd: Io.Dir = .cwd();
     if (Io.Dir.path.dirname(path)) |parent| {
         if (parent.len > 0) {
             _ = try cwd.createDirPathStatus(io, parent, .fromMode(0o700));
@@ -358,7 +358,7 @@ fn rotateIfLarge(io: Io, cwd: Io.Dir, path: []const u8, max_bytes: u64) void {
     if (max_bytes == 0) return;
     const stat = cwd.statFile(io, path, .{}) catch return;
     if (stat.size < max_bytes) return;
-    var backup_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var backup_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const backup = std.mem.print(&backup_buf, "{s}.1", .{path}) catch return;
     // ziglint-ignore: Z026
     cwd.rename(path, cwd, backup, io) catch {};

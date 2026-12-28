@@ -981,7 +981,7 @@ pub fn socketAccepts(io: Io, path: []const u8) bool {
 }
 
 fn liveAlive(io: Io, sock_path: []const u8) bool {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     if (Io.Dir.path.dirname(sock_path)) |dir| {
         if (std.mem.print(&path_buf, "{s}/pid", .{dir})) |pid_path| {
             var pid_buf: [32]u8 = undefined;

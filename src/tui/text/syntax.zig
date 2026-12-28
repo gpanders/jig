@@ -411,7 +411,7 @@ pub const Languages = struct {
     /// Resolves the installed grammars directory next to `program`, following symlinks.
     /// Returns null if the directory does not exist.
     pub fn defaultDir(arena: Allocator, io: Io, program: []const u8) Allocator.Error!?[]const u8 {
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
         const real = if (Io.Dir.cwd().realPathFile(io, program, &buffer)) |len|
             buffer[0..len]
         else |_|
@@ -550,7 +550,7 @@ pub const Languages = struct {
         canonical: []const u8,
         lib_path: []const u8,
     ) Allocator.Error!LoadResult {
-        var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var abs_buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const resolved = Io.Dir.cwd().realPathFile(io, lib_path, &abs_buf) catch {
             return failedLoad(gpa, canonical, dir, "cannot resolve library path");
         };

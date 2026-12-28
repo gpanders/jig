@@ -2597,7 +2597,7 @@ test "HTTP 401 refreshes a command-backed token and retries once" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
     const token_file = try std.Io.Dir.path.join(arena, &.{ root, "token" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "stale-token\n" });
@@ -3016,7 +3016,7 @@ test "an abort before the response head ends the request without a retry" {
 
 test "an abort ends a request during a stalled TLS handshake" {
     const io = testing.io;
-    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -4100,7 +4100,7 @@ test "Responses WebSocket runs full turns over ws and wss with query preservatio
     const io = testing.io;
     const runMode = struct {
         fn exec(io_arg: std.Io, use_tls: bool) !void {
-            const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+            const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
             var listener = try addr.listen(io_arg, .{ .reuse_address = true });
             defer listener.deinit(io_arg);
             const port = listener.socket.address.getPort();
@@ -4264,7 +4264,7 @@ test "Responses WebSocket runs full turns over ws and wss with query preservatio
 
 test "Responses WebSocket falls back to full history on previous_response_not_found" {
     const io = testing.io;
-    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -4373,7 +4373,7 @@ test "Responses WebSocket refreshes command-backed token on 401 handshake" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const token_file = try std.Io.Dir.path.join(arena, &.{ root, "token" });
     try tmp.dir.writeFile(io, .{ .sub_path = "token", .data = "stale-ws\n" });
@@ -4394,7 +4394,7 @@ test "Responses WebSocket refreshes command-backed token on 401 handshake" {
     defer initial.deinit(testing.allocator);
     try testing.expectEqualStrings("stale-ws", initial.result.token);
 
-    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -4486,7 +4486,7 @@ test "Responses WebSocket refreshes command-backed token on 401 handshake" {
 
 test "Responses WebSocket mid-stream abort unblocks promptly and discards dirty socket" {
     const io = testing.io;
-    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();

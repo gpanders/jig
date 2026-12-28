@@ -3,6 +3,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
+const Baseline = @import("Baseline.zig");
+const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
 
@@ -24,23 +26,18 @@ pub const Count = struct {
 
 const code = "J010";
 
-pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(Finding)) !void {
+pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
+    const arena = ctx.arena;
+    const io = ctx.io;
     const data = try readData(arena, io, config.data);
     const sources = try Source.all(arena, io, config.root);
-    for (sources) |source| try checkFile(arena, config, data, source.path, source.ast, findings);
-    for (data.baseline) |entry| {
-        for (sources) |source| {
-            if (std.mem.eql(u8, source.path, entry.path)) break;
-        } else try findings.append(arena, .{
-            .code = code,
-            .path = config.data,
-            .line = 1,
-            .message = try arena.print("the baseline names {s}/{s}, which does not exist", .{
-                config.root,
-                entry.path,
-            }),
-        });
+    var table: Baseline.Table = .{ .ctx = ctx, .path = config.data, .key = "bare" };
+    for (sources) |source| {
+        if (try checkFile(arena, config, data, source.path, source.ast, findings)) |count| {
+            try table.lower(source.path, count, findings);
+        }
     }
+    try table.missing(code, config.root, data.baseline, sources, findings);
 }
 
 fn readData(arena: Allocator, io: Io, path: []const u8) !Data {
@@ -73,10 +70,10 @@ fn checkFile(
     path: []const u8,
     ast: Ast,
     findings: *std.ArrayList(Finding),
-) Allocator.Error!void {
+) Allocator.Error!?usize {
     const lines = try bareLines(arena, ast);
     const limit = allowed(data, path);
-    if (lines.len == limit) return;
+    if (lines.len == limit) return null;
 
     const fix = if (lines.len > limit)
         "add a justification after '--' (for example // ziglint-ignore: Z026 -- reason)"
@@ -92,6 +89,7 @@ fn checkFile(
             fix,
         }),
     });
+    return if (lines.len < limit) lines.len else null;
 }
 
 fn bareLines(arena: Allocator, ast: Ast) Allocator.Error![]const usize {
@@ -194,7 +192,7 @@ test "bare ziglint-ignore directives fail when above baseline and pass when just
     ;
     const ast: Ast = try .parse(arena, source, .{});
     var findings: std.ArrayList(Finding) = .empty;
-    try checkFile(arena, config, .{}, "x.zig", ast, &findings);
+    _ = try checkFile(arena, config, .{}, "x.zig", ast, &findings);
     try testing.expectEqual(@as(usize, 1), findings.items.len);
     try testing.expectEqual(@as(usize, 4), findings.items[0].line);
     try testing.expectEqualStrings("J010", findings.items[0].code);

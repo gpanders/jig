@@ -43,8 +43,8 @@ fn hashedName(path: []const u8) [hash_name_len]u8 {
 
 fn dirName(io: Io, buffer: *[max_name_bytes]u8, root_path: []const u8, path: []const u8) ![]const u8 {
     const readable = readableName(buffer, path);
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var owner_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    var owner_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const fits = readable.len < max_name_bytes;
     if (fits) {
         const owner_path = try std.mem.print(&path_buffer, "{s}{c}{s}{c}path", .{
@@ -66,11 +66,11 @@ fn dirName(io: Io, buffer: *[max_name_bytes]u8, root_path: []const u8, path: []c
 }
 
 pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
-    var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var real_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, cwd, &real_buffer)];
     var name_buffer: [max_name_bytes]u8 = undefined;
     const name = try dirName(io, &name_buffer, root_path, real);
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const path = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, name });
     _ = try Io.Dir.cwd().createDirPathStatus(io, path, Journal.private_dir);
     const dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
@@ -96,7 +96,7 @@ fn writePath(io: Io, dir: Io.Dir, real: []const u8) !void {
 
 pub fn openDirExisting(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
     if (try openNamed(io, root_path, cwd)) |dir| return dir;
-    var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var real_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, cwd, &real_buffer)];
     return try openNamed(io, root_path, real) orelse error.FileNotFound;
 }
@@ -104,7 +104,7 @@ pub fn openDirExisting(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
 fn openNamed(io: Io, root_path: []const u8, path: []const u8) !?Io.Dir {
     var name_buffer: [max_name_bytes]u8 = undefined;
     const name = try dirName(io, &name_buffer, root_path, path);
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const full = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, name });
     return Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => null,
@@ -324,7 +324,7 @@ pub fn findSessionCwd(arena: Allocator, io: Io, root_path: []const u8, id: []con
             _ = sub.statFile(io, name, .{}) catch continue;
             break name;
         } else continue;
-        if (sub.readFileAlloc(io, "path", arena, .limited(std.fs.max_path_bytes))) |raw| {
+        if (sub.readFileAlloc(io, "path", arena, .limited(Io.Dir.max_path_bytes))) |raw| {
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
             if (trimmed.len > 0) return trimmed;
         } else |_| {}
@@ -502,7 +502,7 @@ pub fn moveSession(
         defer locked_file.close(io);
 
         var old_cwd: []const u8 = "";
-        if (sub.readFileAlloc(io, "path", arena, .limited(std.fs.max_path_bytes))) |raw| {
+        if (sub.readFileAlloc(io, "path", arena, .limited(Io.Dir.max_path_bytes))) |raw| {
             old_cwd = std.mem.trim(u8, raw, " \t\r\n");
         } else |_| {}
         if (old_cwd.len == 0) {
@@ -923,12 +923,12 @@ fn scanDir(
     read_buf: []u8,
     options: ListOptions,
 ) !void {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const dir_cwd: ?[]const u8 = if (dir.readFile(io, "path", &path_buf)) |raw| blk: {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
         break :blk if (trimmed.len > 0) trimmed else null;
     } else |_| null;
-    var key_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var key_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     var entries = dir.iterate();
     while (try entries.next(io)) |entry| {
         const sid = sessionId(entry.name) orelse continue;
@@ -1262,7 +1262,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
     try tmp.dir.createDirPath(io, "project");
     try tmp.dir.createDirPath(io, "other");
@@ -1337,7 +1337,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         }
 
         // A header that a journal writes for the longest cwd is still only a header.
-        const escaped_cwd: [std.fs.max_path_bytes - 1]u8 = @splat(1);
+        const escaped_cwd: [Io.Dir.max_path_bytes - 1]u8 = @splat(1);
         try journal.create(io, dir, newer, &escaped_cwd);
         journal.close();
         try setModified(io, dir, newer, 2);
@@ -1378,7 +1378,7 @@ test "a session directory is named after its project's path" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
     const sessions = try Io.Dir.path.join(arena, &.{ base, "state" });
 
@@ -1464,7 +1464,7 @@ test "a session directory opens when creating its path file fails at first" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const base = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     const sessions = try Io.Dir.path.join(arena, &.{ base, "state" });
 
@@ -1485,7 +1485,7 @@ test "list scans cwd or all project dirs with previews, counts, lock state and s
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
     try tmp.dir.createDirPath(io, "alpha");
     try tmp.dir.createDirPath(io, "beta");
@@ -1579,7 +1579,7 @@ test "list reads the latest title record and clears it on an empty title" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
     try tmp.dir.createDirPath(io, "proj");
     const state = try Io.Dir.path.join(arena, &.{ base, "state" });

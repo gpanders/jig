@@ -337,7 +337,7 @@ pub fn isShim(io: Io, image: []const u8) bool {
     const bin = Io.Dir.path.dirname(image) orelse return false;
     if (!std.mem.eql(u8, Io.Dir.path.basename(bin), "bin")) return false;
     const root = Io.Dir.path.dirname(bin) orelse return false;
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const socket = std.mem.print(&buffer, "{s}/{s}", .{ root, runtime.socket_name }) catch return false;
     Io.Dir.cwd().access(io, socket, .{}) catch return false;
     return true;
@@ -382,7 +382,7 @@ fn runOrFail(
     }
 
     const socket = try Io.Dir.path.join(arena, &.{ Io.Dir.path.dirname(bin).?, runtime.socket_name });
-    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var cwd_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const cwd = cwd_buffer[0..try std.process.currentPath(io, &cwd_buffer)];
     const call = std.fmt.parseInt(u64, env.get(sandbox.call_variable) orelse "0", 10) catch 0;
     const outcome = query(
@@ -496,7 +496,7 @@ test "find takes the first program in PATH outside the directory to skip" {
             },
         );
     }
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     const shims = try Io.Dir.path.join(arena, &.{ root, "shims" });
     const path = try arena.print("{s}:{s}/a:{s}/b", .{ shims, root, root });
@@ -527,7 +527,7 @@ test "shim ask entries run only on approval and respect abandonment" {
         testing.io,
         .{ .sub_path = "tool", .data = "", .flags = .{ .permissions = .executable_file } },
     );
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const dir = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     var env: std.process.Environ.Map = .init(arena);
     try env.put("PATH", dir);
@@ -620,7 +620,7 @@ test "an ask prompt ends with its bash call while other entries outlive the call
         testing.io,
         .{ .sub_path = name, .data = "", .flags = .{ .permissions = .executable_file } },
     );
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const dir = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     var env: std.process.Environ.Map = .init(arena);
     try env.put("PATH", dir);
@@ -699,7 +699,7 @@ test "a check takes the rules of its call's place, or of the directory it runs i
         .{ .sub_path = "tool", .data = "", .flags = .{ .permissions = .executable_file } },
     );
     for ([_][]const u8{ "work", "other", "elsewhere" }) |name| try tmp.dir.createDirPath(testing.io, name);
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const dir = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     const work = try Io.Dir.path.join(arena, &.{ dir, "work" });
     const other = try Io.Dir.path.join(arena, &.{ dir, "other" });
@@ -755,7 +755,7 @@ test "shim function entries decide each run dynamically" {
         testing.io,
         .{ .sub_path = "gate", .data = "", .flags = .{ .permissions = .executable_file } },
     );
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const dir = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     var env: std.process.Environ.Map = .init(arena);
     try env.put("PATH", dir);

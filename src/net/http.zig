@@ -1154,7 +1154,7 @@ pub const Diagnostics = struct {
 const testing = std.testing;
 
 fn listenLoopback(io: Io) !Io.net.Server {
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     return addr.listen(io, .{ .reuse_address = true });
 }
 
@@ -1499,7 +1499,7 @@ test "http.Client rejects CRLF in URI path/query and invalid or managed headers"
 
 test "http.Client replaces default User-Agent when extra_headers provides one" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -1573,7 +1573,7 @@ test "http.Client replaces default User-Agent when extra_headers provides one" {
 
 test "http.Client detects truncated Content-Length and does not block in Request.deinit" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -1646,7 +1646,7 @@ test "http.Client detects truncated Content-Length and does not block in Request
 
 test "http.Client handles HEAD, 204, unsupported encoding, and too many 1xx responses" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -2015,7 +2015,7 @@ test "http.Client closes the connection of a response that is abandoned before i
 
 test "http.Client sets TCP keepalive, no delay, and outbound retransmit timeout on connections" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -2071,7 +2071,7 @@ test "http.Client sets TCP keepalive, no delay, and outbound retransmit timeout 
 
 test "http.Client evicts server-closed idle connection before reuse" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -2250,7 +2250,7 @@ test "http.Client evicts pooled TLS connection after delayed close_notify in ker
 
 test "http.Client evicts pooled connections past max_idle_age" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -2335,7 +2335,7 @@ test "http.Client evicts pooled connections past max_idle_age" {
 
 test "http.Client cancels promptly during stalled TLS handshake" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();

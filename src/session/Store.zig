@@ -204,7 +204,7 @@ fn clearInMemory(self: *Store, state: *State) void {
 
 fn loadExisting(self: *Store, state: *State) !void {
     const dir = self.session_dir orelse return;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const rel = try std.mem.print(&path_buf, "{s}/{s}", .{ self.session_id, file_name });
     const raw = dir.readFileAlloc(self.io, rel, self.gpa, .limited(state.max_bytes *| 2 +| 64 * 1024)) catch |err| {
         if (err == error.FileNotFound) return;
@@ -268,8 +268,8 @@ fn persistLocked(self: *Store, state: *const State) !void {
     }
     try w.writeByte('}');
 
-    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var final_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var tmp_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var final_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = try std.mem.print(&tmp_buf, "{s}/{s}", .{ self.session_id, temp_file_name });
     const final_path = try std.mem.print(&final_buf, "{s}/{s}", .{ self.session_id, file_name });
 
@@ -290,7 +290,7 @@ fn persistLocked(self: *Store, state: *const State) !void {
 
 fn removeFileLocked(self: *Store) !void {
     const dir = self.session_dir orelse return;
-    var final_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var final_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const final_path = try std.mem.print(&final_buf, "{s}/{s}", .{ self.session_id, file_name });
     dir.deleteFile(self.io, final_path) catch |err| switch (err) {
         error.FileNotFound => {},

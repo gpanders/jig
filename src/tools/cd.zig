@@ -46,7 +46,7 @@ pub fn execute(
         return tools.pathError(detail, arena, resolved, err);
     };
     defer dir.close(env.io);
-    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const real_len = dir.realPath(env.io, &real_buf) catch |err|
         return tools.pathError(detail, arena, resolved, err);
     const path = try arena.dupe(u8, real_buf[0..real_len]);

@@ -125,12 +125,12 @@ pub const Fake = struct {
 
     /// Writes two files and prints two lines in `cwd`.
     fn toolTour(self: *Fake, out: provider.StreamSink) provider.StreamError!provider.Finish {
-        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.mem.print(&path_buffer, "{s}/fake.txt", .{self.cwd}) catch return error.Provider;
-        var other_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var other_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const other = std.mem.print(&other_buffer, "{s}/other.txt", .{self.cwd}) catch return error.Provider;
         // The sink copies each call, so the arguments can live on the stack.
-        var buffers: [4][std.fs.max_path_bytes + 256]u8 = undefined;
+        var buffers: [4][std.Io.Dir.max_path_bytes + 256]u8 = undefined;
         const calls = [_]struct { []const u8, []const u8, []const u8 }{
             .{
                 "call-write",
@@ -188,10 +188,10 @@ pub const Fake = struct {
 
     /// Writes `fake.png` in `cwd` and reads it.
     fn image(self: *Fake, out: provider.StreamSink) provider.StreamError!provider.Finish {
-        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.mem.print(&path_buffer, "{s}/fake.png", .{self.cwd}) catch return error.Provider;
         std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = png }) catch return error.Provider;
-        var buffer: [std.fs.max_path_bytes + 32]u8 = undefined;
+        var buffer: [std.Io.Dir.max_path_bytes + 32]u8 = undefined;
         const args = std.mem.print(&buffer, "{f}", .{std.json.fmt(.{ .path = path }, .{})}) catch return error.Provider;
         out.textDelta("reading an image");
         out.toolCall(.{ .id = "call-image", .name = "read", .args_json = args });
@@ -290,7 +290,7 @@ pub const Fake = struct {
     }
 
     fn sleepCall(self: *Fake, out: provider.StreamSink) provider.StreamError!provider.Finish {
-        var buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
+        var buffer: [std.Io.Dir.max_path_bytes + 256]u8 = undefined;
         const args = std.mem.print(
             &buffer,
             "{f}",

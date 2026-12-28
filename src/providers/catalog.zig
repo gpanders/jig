@@ -37,7 +37,7 @@ pub const Cached = struct {
 
 /// The copy at `path`. Null when there is none or it cannot be read.
 pub fn load(arena: Allocator, io: Io, path: []const u8) error{OutOfMemory}!?Cached {
-    const cwd = Io.Dir.cwd();
+    const cwd: Io.Dir = .cwd();
     const body = cwd.readFileAlloc(io, path, arena, .limited(max_bytes)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -52,7 +52,7 @@ pub fn load(arena: Allocator, io: Io, path: []const u8) error{OutOfMemory}!?Cach
 
 /// Keeps `cached` at `path`. A reader gets the old copy or the new one.
 pub fn save(arena: Allocator, io: Io, path: []const u8, cached: Cached) !void {
-    const cwd = Io.Dir.cwd();
+    const cwd: Io.Dir = .cwd();
     _ = try cwd.createDirPathStatus(io, Io.Dir.path.dirname(path) orelse ".", .default_dir);
     try writeAtomic(io, path, cached.body);
     // An old tag with a new body only costs one more download.
@@ -926,7 +926,7 @@ test "catalog fetch cancels promptly during stalled TLS handshake and stalled bo
     };
 
     inline for (.{ false, true }) |send_head| {
-        const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var listener = try addr.listen(io, .{ .reuse_address = true });
         defer listener.deinit(io);
         const port = listener.socket.address.getPort();

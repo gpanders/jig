@@ -446,7 +446,7 @@ const Box = struct {
 
     /// `given` is a directory of files for the agent. `tools` is the list of its tools in Lua.
     fn init(a: Allocator, io: Io, parent: *const Environ, plan: Plan, given: ?Str, tools: Str) !Box {
-        const cwd = Dir.cwd();
+        const cwd: Dir = .cwd();
         var random: [6]u8 = undefined;
         io.random(&random);
         const path = try a.print("/tmp/jig-trial-{x}", .{random});

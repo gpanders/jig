@@ -3,6 +3,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
+const Baseline = @import("Baseline.zig");
+const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
 
@@ -29,23 +31,18 @@ pub const Approved = struct {
     hash: u64,
 };
 
-pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(Finding)) !void {
+pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
+    const arena = ctx.arena;
+    const io = ctx.io;
     const data = try readData(arena, io, config.data);
     const sources = try Source.all(arena, io, config.root);
-    for (sources) |source| try checkFile(arena, config, data, source.path, source.ast, findings);
-    for (data.baseline) |entry| {
-        for (sources) |source| {
-            if (std.mem.eql(u8, source.path, entry.path)) break;
-        } else try findings.append(arena, .{
-            .code = code,
-            .path = config.data,
-            .line = 1,
-            .message = try arena.print("the baseline names {s}/{s}, which does not exist", .{
-                config.root,
-                entry.path,
-            }),
-        });
+    var table: Baseline.Table = .{ .ctx = ctx, .path = config.data, .key = "lines" };
+    for (sources) |source| {
+        if (try checkFile(arena, config, data, source.path, source.ast, findings)) |count| {
+            try table.lower(source.path, count, findings);
+        }
     }
+    try table.missing(code, config.root, data.baseline, sources, findings);
 }
 
 pub fn readData(arena: Allocator, io: Io, path: []const u8) !Data {
@@ -80,10 +77,10 @@ fn checkFile(
     path: []const u8,
     ast: Ast,
     findings: *std.ArrayList(Finding),
-) Allocator.Error!void {
+) Allocator.Error!?usize {
     const counted = try commentLines(arena, data, path, ast);
     const limit = allowed(data, path);
-    if (counted.len == limit) return;
+    if (counted.len == limit) return null;
 
     const fix = if (counted.len > limit)
         "remove the new comments"
@@ -99,6 +96,7 @@ fn checkFile(
             fix,
         }),
     });
+    return if (counted.len < limit) counted.len else null;
 }
 
 pub const Line = struct {
@@ -161,7 +159,7 @@ const test_config: Config = .{ .root = "src", .data = "lint/comments.zon" };
 fn findingsOf(arena: Allocator, data: Data, path: []const u8, source: [:0]const u8) ![]const []const u8 {
     const ast: Ast = try .parse(arena, source, .{});
     var findings: std.ArrayList(Finding) = .empty;
-    try checkFile(arena, test_config, data, path, ast, &findings);
+    _ = try checkFile(arena, test_config, data, path, ast, &findings);
     const lines = try arena.alloc([]const u8, findings.items.len);
     for (findings.items, lines) |finding, *line| line.* = try arena.print("{f}", .{finding});
     return lines;

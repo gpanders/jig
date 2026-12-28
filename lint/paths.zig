@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
 
 pub const name = "paths";
@@ -18,8 +19,10 @@ pub const Config = struct {
     allowed: []const Allowed = &.{},
 };
 
-pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(Finding)) !void {
-    const cwd = Io.Dir.cwd();
+pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
+    const arena = ctx.arena;
+    const io = ctx.io;
+    const cwd: Io.Dir = .cwd();
     for (config.files) |path| {
         const text = try cwd.readFileAlloc(io, path, arena, .limited(16 << 20));
         try checkMarkdown(arena, io, cwd, config, path, text, findings);
@@ -33,7 +36,7 @@ pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(
         while (try walker.next(io)) |entry| {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".md")) continue;
             const path = try arena.print("{s}/{s}", .{ root, entry.path });
-            std.mem.replaceScalar(u8, path, std.fs.path.sep, '/');
+            std.mem.replaceScalar(u8, path, Io.Dir.path.sep, '/');
             const text = try dir.readFileAlloc(io, entry.path, arena, .limited(16 << 20));
             try checkMarkdown(arena, io, cwd, config, path, text, findings);
         }

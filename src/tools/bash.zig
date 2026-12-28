@@ -1642,7 +1642,7 @@ test "bash requires only command and defaults to working directory" {
 
     const result = dir.callJson("bash", "{\"command\":\"pwd\"}");
     try testing.expect(!result.is_error);
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const here = buffer[0..try std.process.currentPath(testing.io, &buffer)];
     try testing.expectStringStartsWith(result.text, here);
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");

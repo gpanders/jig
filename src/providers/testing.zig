@@ -13,7 +13,7 @@ pub const Scripted = struct {
     steps: []const Step,
     requests: std.ArrayList(Request) = .empty,
     /// The steps that a request took.
-    taken: std.DynamicBitSetUnmanaged = .{},
+    taken: std.bit_set.Dynamic = .{},
     released: std.Io.Event = .unset,
     /// Requests can come from several tasks at once.
     lock: std.Io.Mutex = .init,

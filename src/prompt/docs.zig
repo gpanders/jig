@@ -9,7 +9,7 @@ const below_prefix = "share/jig/doc";
 /// Resolves the installed docs directory next to `program`, following symlinks.
 /// Returns null if the docs directory or `index.md` does not exist.
 pub fn dir(arena: Allocator, io: Io, program: []const u8) Allocator.Error!?[]const u8 {
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const real = if (Io.Dir.cwd().realPathFile(io, program, &buffer)) |len|
         buffer[0..len]
     else |_|
@@ -58,7 +58,7 @@ const Prefix = struct {
             .{ .sub_path = below_prefix ++ "/guide/keys.md", .data = "Register an action with jig.action.\n" },
         );
         try tmp.dir.writeFile(io, .{ .sub_path = below_prefix ++ "/notes.txt", .data = "sandbox\n" });
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
         return .{ .tmp = tmp, .root = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(io, &buffer)]) };
     }
 };

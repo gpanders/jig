@@ -6,6 +6,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
+const Baseline = @import("Baseline.zig");
+const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
 
@@ -37,38 +39,28 @@ const Span = struct {
     }
 };
 
-pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(Finding)) !void {
+pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
+    const arena = ctx.arena;
+    const io = ctx.io;
     const data = try readData(arena, io, config.data);
     const sources = try Source.all(arena, io, config.root);
+    var table: Baseline.Table = .{ .ctx = ctx, .path = config.data, .key = "unwraps" };
     for (sources) |source| {
         if (isSkipped(config, source.path)) continue;
-        try checkFile(arena, config, data, source.path, source.ast, findings);
+        if (try checkFile(arena, config, data, source.path, source.ast, findings)) |count| {
+            try table.lower(source.path, count, findings);
+        }
     }
     for (data.baseline) |entry| {
-        if (isSkipped(config, entry.path)) {
-            try findings.append(arena, .{
-                .code = code,
-                .path = config.data,
-                .line = 1,
-                .message = try arena.print("the baseline lists skipped file {s}/{s}", .{
-                    config.root,
-                    entry.path,
-                }),
-            });
-            continue;
-        }
-        for (sources) |source| {
-            if (std.mem.eql(u8, source.path, entry.path)) break;
-        } else try findings.append(arena, .{
+        if (!isSkipped(config, entry.path)) continue;
+        try findings.append(arena, .{
             .code = code,
             .path = config.data,
             .line = 1,
-            .message = try arena.print("the baseline specifies {s}/{s}, which does not exist", .{
-                config.root,
-                entry.path,
-            }),
+            .message = try arena.print("the baseline lists skipped file {s}/{s}", .{ config.root, entry.path }),
         });
     }
+    try table.missing(code, config.root, data.baseline, sources, findings);
 }
 
 fn isSkipped(config: Config, path: []const u8) bool {
@@ -109,10 +101,10 @@ fn checkFile(
     path: []const u8,
     ast: Ast,
     findings: *std.ArrayList(Finding),
-) Allocator.Error!void {
+) Allocator.Error!?usize {
     const lines = try unwrapLines(arena, ast);
     const limit = allowed(data, path);
-    if (lines.len == limit) return;
+    if (lines.len == limit) return null;
 
     const fix = if (lines.len > limit)
         "handle null explicitly, or justify with '// lint-ignore: J011 -- <reason>'"
@@ -128,6 +120,7 @@ fn checkFile(
             fix,
         }),
     });
+    return if (lines.len < limit) lines.len else null;
 }
 
 fn unwrapLines(arena: Allocator, ast: Ast) Allocator.Error![]const usize {
@@ -229,7 +222,7 @@ const test_config: Config = .{ .root = "src", .data = "lint/unwraps.zon" };
 fn findingsOf(arena: Allocator, data: Data, path: []const u8, source: [:0]const u8) ![]const []const u8 {
     const ast: Ast = try .parse(arena, source, .{});
     var findings: std.ArrayList(Finding) = .empty;
-    try checkFile(arena, test_config, data, path, ast, &findings);
+    _ = try checkFile(arena, test_config, data, path, ast, &findings);
     const out = try arena.alloc([]const u8, findings.items.len);
     for (findings.items, out) |finding, *line| line.* = try arena.print("{f}", .{finding});
     return out;

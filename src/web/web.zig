@@ -441,7 +441,7 @@ fn serve(
     };
 
     const jig_exe = opts.jig orelse blk: {
-        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var exe_buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const len = try std.process.executablePath(io, &exe_buf);
         break :blk try arena.dupe(u8, exe_buf[0..len]);
     };
@@ -553,7 +553,7 @@ fn execReload(
         _ = next_env.swapRemove(keep_cores_env);
     }
     const exec_argv = try reloadArgv(arena, orig_argv, port);
-    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var exe_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const len = try std.process.executablePath(io, &exe_buf);
     exec_argv[0] = try arena.dupe(u8, exe_buf[0..len]);
 
@@ -1352,7 +1352,7 @@ fn resolveExistingDir(
     const expanded = try expandHome(arena, env, trimmed);
     var dir = Io.Dir.cwd().openDir(io, expanded, .{}) catch return error.InvalidDir;
     defer dir.close(io);
-    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var real_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const real_len = dir.realPath(io, &real_buf) catch return error.InvalidDir;
     return arena.dupe(u8, real_buf[0..real_len]);
 }
@@ -1998,7 +1998,7 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     try testing.expect(found_ws);
     try testing.expect(found_saved);
 
-    const sse_addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const sse_addr: Io.net.IpAddress = try .parse("127.0.0.1", port);
     const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
     defer sse_stream.close(io);
     var sse_wbuf: [512]u8 = undefined;
@@ -2453,7 +2453,7 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
                 var r = conn.reader(task_io, &rbuf);
                 var w = conn.writer(task_io, &wbuf);
                 var line_buf: [1024]u8 = undefined;
-                var aw = Io.Writer.fixed(&line_buf);
+                var aw: Io.Writer = .fixed(&line_buf);
                 _ = r.interface.streamDelimiterLimit(&aw, '\n', .limited(line_buf.len)) catch continue;
                 w.interface.writeAll(aw.buffered()) catch continue;
                 w.interface.writeByte('\n') catch continue;
@@ -2488,7 +2488,7 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
     defer _ = app.close();
 
     const host = try arena.print("127.0.0.1:{d}", .{port});
-    const sse_addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const sse_addr: Io.net.IpAddress = try .parse("127.0.0.1", port);
     const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
     defer sse_stream.close(io);
     var sse_wbuf: [512]u8 = undefined;
@@ -2658,7 +2658,7 @@ test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" 
                 var r = conn.reader(task_io, &rbuf);
                 var w = conn.writer(task_io, &wbuf);
                 var line_buf: [1024]u8 = undefined;
-                var aw = Io.Writer.fixed(&line_buf);
+                var aw: Io.Writer = .fixed(&line_buf);
                 _ = r.interface.streamDelimiterLimit(&aw, '\n', .limited(line_buf.len)) catch continue;
                 w.interface.writeAll(aw.buffered()) catch continue;
                 w.interface.writeByte('\n') catch continue;
@@ -2699,7 +2699,7 @@ test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" 
     }
 
     const host = try arena.print("127.0.0.1:{d}", .{port});
-    const sse_addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const sse_addr: Io.net.IpAddress = try .parse("127.0.0.1", port);
     const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
     defer sse_stream.close(io);
     var sse_wbuf: [512]u8 = undefined;
@@ -2733,7 +2733,7 @@ test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" 
             try compressed.writer.writeAll(avail);
             sse_r.interface.tossBuffered();
             const partial = decompressPrefix(arena, compressed.written());
-            var partial_r = Io.Reader.fixed(partial);
+            var partial_r: Io.Reader = .fixed(partial);
             if (readSseEventData(arena, &partial_r, "hello") catch null) |hello_json| {
                 const parsed_hello = try std.json.parseFromSlice(std.json.Value, arena, hello_json, .{});
                 break :blk parsed_hello.value.object.get("client").?.string;
@@ -2773,7 +2773,7 @@ test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" 
         sse_r.interface.tossBuffered();
     }
 
-    var full_in = Io.Reader.fixed(compressed.written());
+    var full_in: Io.Reader = .fixed(compressed.written());
     const dec_buf = try arena.alloc(u8, std.compress.flate.max_window_len);
     var dec: std.compress.flate.Decompress = .init(&full_in, .gzip, dec_buf);
     var plain: Io.Writer.Allocating = .init(arena);
@@ -2815,7 +2815,7 @@ test "web: /events with attach pipelines the client's attach, subscribe, and rep
                 var ok = true;
                 while (n < 3) : (n += 1) {
                     var line_buf: [4096]u8 = undefined;
-                    var aw = Io.Writer.fixed(&line_buf);
+                    var aw: Io.Writer = .fixed(&line_buf);
                     _ = r.interface.streamDelimiterLimit(&aw, '\n', .limited(line_buf.len)) catch {
                         ok = false;
                         break;
@@ -2871,7 +2871,7 @@ test "web: /events with attach pipelines the client's attach, subscribe, and rep
     }
 
     const host = try arena.print("127.0.0.1:{d}", .{port});
-    const sse_addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const sse_addr: Io.net.IpAddress = try .parse("127.0.0.1", port);
     const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
     defer sse_stream.close(io);
     var sse_wbuf: [512]u8 = undefined;
@@ -2914,7 +2914,7 @@ fn serveStatus(io: Io, server: *Io.net.Server) void {
 }
 
 fn decompressPrefix(arena: Allocator, raw: []const u8) []const u8 {
-    var in = Io.Reader.fixed(raw);
+    var in: Io.Reader = .fixed(raw);
     const dec_buf = arena.alloc(u8, std.compress.flate.max_window_len) catch return "";
     var dec: std.compress.flate.Decompress = .init(&in, .gzip, dec_buf);
     var out: Io.Writer.Allocating = .init(arena);
@@ -3423,7 +3423,7 @@ fn rawHttpWithHeaders(
     extra_headers: []const u8,
     body: []const u8,
 ) !RawHttpResponse {
-    const addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const addr: Io.net.IpAddress = try .parse("127.0.0.1", port);
     const stream = try addr.connect(io, .{ .mode = .stream });
     defer stream.close(io);
 
@@ -3464,7 +3464,7 @@ test "web: App.run exits promptly when an HTTP keep-alive client stays connected
     const rt = try Io.Dir.path.join(arena, &.{ tmp.path(), "rt" });
     try Io.Dir.cwd().createDirPath(io, rt);
 
-    const bind_addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    const bind_addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
     const listener = try bind_addr.listen(io, .{ .reuse_address = true });
     const port = listener.socket.address.getPort();
     var env: std.process.Environ.Map = .init(arena);
@@ -3492,7 +3492,7 @@ test "web: App.run exits promptly when an HTTP keep-alive client stays connected
     var run_task = try io.concurrent(Runner.go, .{ &app, &stopped });
     defer run_task.cancel(io);
 
-    const addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const addr: Io.net.IpAddress = try .parse("127.0.0.1", port);
     const keepalive = try addr.connect(io, .{ .mode = .stream });
     defer keepalive.close(io);
 

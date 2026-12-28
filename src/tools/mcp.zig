@@ -5279,7 +5279,7 @@ const Notices = struct {
             }
             const now = Io.Clock.awake.now(self.io);
             if (now.nanoseconds >= deadline.nanoseconds) return error.Timeout;
-            const rem = Io.Duration.fromNanoseconds(deadline.nanoseconds - now.nanoseconds);
+            const rem: Io.Duration = .fromNanoseconds(deadline.nanoseconds - now.nanoseconds);
             guard.waitTimeout(
                 self.io,
                 .{ .duration = .{ .raw = rem, .clock = .awake } },
@@ -5803,7 +5803,7 @@ test "an MCP event tool passes each item to the callback until the callback ends
 }
 
 test "an MCP event wait can save a newer position after allocation fails" {
-    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
     var wait: EventWait = .{ .tool = undefined, .call = undefined, .gpa = failing.allocator() };
     defer wait.clearPosition();
     EventWait.keepPosition(&wait, .{ .cursor = "first" });
@@ -6584,7 +6584,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
         const auth_path = try Io.Dir.path.join(arena, &.{ root, "auth.json" });
 
@@ -6738,7 +6738,7 @@ test "a stop ends an MCP login that waits for the credentials file" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
     const auth_path = try Io.Dir.path.join(arena, &.{ root, "auth.json" });
 
@@ -6800,7 +6800,7 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
     const auth_path = try Io.Dir.path.join(arena, &.{ root, "auth.json" });
 
@@ -7427,7 +7427,7 @@ test "MCP stdio server filters inherited env under sandbox, passes explicit env,
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = try arena.dupe(u8, root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)]);
     const script =
         "while IFS= read -r line; do\n" ++

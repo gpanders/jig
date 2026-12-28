@@ -4582,7 +4582,7 @@ fn compressLockedFile(
     stat: Io.File.Stat,
     trimmed: bool,
 ) !void {
-    var gz_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var gz_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const gz_path = try std.mem.print(&gz_buffer, "{s}.gz", .{path});
     var atomic = try dir.createFileAtomic(io, gz_path, .{ .permissions = private_file, .replace = true });
     defer atomic.deinit(io);
@@ -4640,7 +4640,7 @@ fn inflateDir(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
 /// Replaces `path` and ".gz" with `path`. When both exist, `path` is newer
 /// and the compressed file goes.
 fn inflateFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
-    var gz_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var gz_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const gz_path = try std.mem.print(&gz_buffer, "{s}.gz", .{path});
     const gz = dir.openFile(io, gz_path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
         error.FileNotFound => return,
@@ -5014,9 +5014,9 @@ pub fn compressInPlace(self: *Journal, gpa: Allocator, dir: Io.Dir, path: []cons
         else => return false,
     };
     const stat = try open_file.stat(self.io);
-    var gz_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var gz_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const gz_path = try std.mem.print(&gz_buffer, "{s}.gz", .{path});
-    var tmp_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var tmp_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const staged = try createLockedStaging(self.io, dir, gz_path, &tmp_buffer);
     var committed = false;
     errdefer if (!committed) {
@@ -5068,9 +5068,9 @@ fn inflateCompressed(self: *Journal) Error!void {
         else => return,
     };
     const stat = comp.file.stat(self.io) catch return error.WriteFailed;
-    var gz_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var gz_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const gz_path = std.mem.print(&gz_buffer, "{s}.gz", .{comp.path}) catch return error.WriteFailed;
-    var tmp_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var tmp_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const staged = createLockedStaging(self.io, comp.dir, comp.path, &tmp_buffer) catch return error.WriteFailed;
     var committed = false;
     errdefer if (!committed) {
@@ -5216,7 +5216,7 @@ pub fn writeArtifact(
     data: []const u8,
 ) !void {
     if (!isSafeArtifactName(session_id) or !isSafeArtifactName(file_name)) return error.Invalid;
-    var sub_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var sub_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const sub_path = try std.mem.print(&sub_buf, "{s}/artifacts", .{session_id});
     try dir.createDirPath(io, sub_path);
     var sub = try dir.openDir(io, sub_path, .{});
@@ -5244,7 +5244,7 @@ pub fn readArtifact(
     max_bytes: usize,
 ) ![]u8 {
     if (!isSafeArtifactName(session_id) or !isSafeArtifactName(file_name)) return error.Invalid;
-    var sub_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var sub_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const sub_path = try std.mem.print(&sub_buf, "{s}/artifacts", .{session_id});
     var sub = try dir.openDir(io, sub_path, .{});
     defer sub.close(io);
@@ -6269,7 +6269,7 @@ pub fn createdMs(id: []const u8) ?i64 {
 /// the cwd as at most 6 bytes.
 pub const max_header_len = ("{\"type\":\"session\",\"version\":4294967295,\"id\":\"\",\"cwd\":\"\"," ++
     "\"time\":-9223372036854775808}\n").len +
-    id_len + 6 * std.fs.max_path_bytes;
+    id_len + 6 * Io.Dir.max_path_bytes;
 
 const testing = std.testing;
 
@@ -6581,9 +6581,9 @@ test "a new session is private and allows only one writer" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const cwd = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var root_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const session_root = try std.mem.print(&root_buffer, "{s}/sessions", .{cwd});
     const dir = try session_dirs.openDir(io, session_root, cwd);
     defer dir.close(io);
@@ -8180,7 +8180,7 @@ test "restart jobs own their arguments and states across session snapshots" {
         defer testing.allocator.free(bytes);
         var index: usize = 0;
         while (true) : (index += 1) {
-            var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = index });
+            var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = index });
             const allocator = failing.allocator();
             var restored = parse(allocator, bytes) catch |err| switch (err) {
                 error.OutOfMemory => continue,

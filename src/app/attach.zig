@@ -107,7 +107,7 @@ const SessionSlot = struct {
         if (claim_parent) |parent| {
             const sid = message.response.outcome.result.attach.snapshot.session.id;
             if (runtime.isSafeName(sid)) {
-                var buf: [std.fs.max_path_bytes]u8 = undefined;
+                var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
                 if (std.mem.print(&buf, "{s}/{s}", .{ parent, sid })) |dir| {
                     if (runtime.readPid(self.io, dir)) |pid| self.child.claim(pid);
                 } else |_| {}
@@ -373,7 +373,7 @@ pub fn runUi(
         &.{ ui_args, &.{ "--log-file", path } },
     ) else ui_args;
 
-    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var exe_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
     const initial_id = if (attach_session) |s| s.id else "";
     var core_args = try flags.coreArgs(arena, exe, args, initial_id, null);
@@ -835,7 +835,7 @@ test "sessionId returns empty until the session file exists on disk" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
     try tmp.dir.createDirPath(io, "work");
     try tmp.dir.createDirPath(io, "other");

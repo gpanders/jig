@@ -407,7 +407,7 @@ test "denial record deduplicates entries and partitions them by call id" {
 
 test "a watch whose log ends wakes at once and take does not wait" {
     const io = testing.io;
-    var reader = Io.Reader.fixed("");
+    var reader: Io.Reader = .fixed("");
     var watch: Watch = .{
         .gpa = testing.allocator,
         .io = io,

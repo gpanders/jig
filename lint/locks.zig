@@ -2,10 +2,10 @@
 //! discipline outside tests.
 
 const std = @import("std");
-const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
+const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
 
@@ -27,7 +27,9 @@ const Span = struct {
     }
 };
 
-pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(Finding)) !void {
+pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
+    const arena = ctx.arena;
+    const io = ctx.io;
     const sources = try Source.all(arena, io, config.root);
     for (sources) |source| {
         if (isSkipped(config, source.path)) continue;
