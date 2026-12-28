@@ -9,7 +9,8 @@ const sandbox = @import("../sandbox/sandbox.zig");
 const helpers = @import("../testing.zig");
 const CallOutput = @import("CallOutput.zig");
 const explain = @import("denied.zig").explain;
-const Jobs = @import("job.zig").Jobs;
+const job = @import("job.zig");
+const Jobs = job.Jobs;
 const OutputFile = @import("OutputFile.zig");
 const Registry = @import("registry.zig").Registry;
 const schema = @import("schema.zig");
@@ -1792,7 +1793,7 @@ test "background bash end events include short output inline and truncate long o
     _ = dir.call(
         "bash",
         .{
-            .command = "awk 'BEGIN { for (i = 1; i <= 200; i++) printf \"line-%03d-zzzzzzzzzzzz\\n\", i }'",
+            .command = "awk 'BEGIN { for (i = 1; i <= 1000; i++) printf \"line-%04d-zzzzzzzzzzzz\\n\", i }'",
             .cwd = dir.root,
             .background = true,
         },
@@ -1814,19 +1815,18 @@ test "background bash end events include short output inline and truncate long o
             const pos = std.mem.find(u8, line, marker) orelse return error.TestUnexpectedResult;
             const body = line[pos + marker.len ..];
             try testing.expectStringStartsWith(body, "line-");
-            try testing.expectStringEndsWith(body, "line-200-zzzzzzzzzzzz");
-            try testing.expect(std.mem.find(u8, body, "line-001-") == null);
-            try testing.expect(body.len <= 2048);
+            try testing.expectStringEndsWith(body, "line-1000-zzzzzzzzzzzz");
+            try testing.expect(std.mem.find(u8, body, "line-0001-") == null);
+            try testing.expect(body.len <= job.max_event_result);
         }
     }
     try testing.expect(saw_short);
     try testing.expect(saw_long);
 
-    // Full output of job 2 is still readable via `job__output`.
     const full = dir.call("job__output", .{ .id = 2 });
     try testing.expect(!full.is_error);
-    try testing.expect(std.mem.find(u8, full.text, "line-001-zzzzzzzzzzzz") != null);
-    try testing.expect(std.mem.find(u8, full.text, "line-200-zzzzzzzzzzzz") != null);
+    try testing.expect(std.mem.find(u8, full.text, "line-0001-zzzzzzzzzzzz") != null);
+    try testing.expect(std.mem.find(u8, full.text, "line-1000-zzzzzzzzzzzz") != null);
 }
 
 test "waitForStop without a timeout treats cancellation as aborted instead of timed_out" {

@@ -391,7 +391,7 @@ fn formatReport(
 const max_read = 50 * 1024;
 const max_kept = 2 * max_read;
 /// The most result text included directly in a job's end event.
-pub const max_event_result = 2048;
+pub const max_event_result = 16 * 1024;
 /// The most ended jobs that one agent keeps.
 pub const max_ended_jobs = 16;
 
