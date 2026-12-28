@@ -71,6 +71,9 @@
     .catches = .{
         .root = "src",
     },
+    .errdefers = .{
+        .root = "src",
+    },
     .paths = .{
         .files = .{"AGENTS.md"},
         .docs = .{ "docs", "examples", "site/content", "eval" },

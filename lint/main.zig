@@ -5,6 +5,7 @@ const catches = @import("catches.zig");
 const comments = @import("comments.zig");
 const cwd = @import("cwd.zig");
 const debug_prints = @import("debug_prints.zig");
+const errdefers = @import("errdefers.zig");
 const Finding = @import("Finding.zig");
 const ignores = @import("ignores.zig");
 const imports = @import("imports.zig");
@@ -32,6 +33,7 @@ const checkers = .{
     ignores,
     unwraps,
     locks,
+    errdefers,
 };
 
 const Config = config: {
