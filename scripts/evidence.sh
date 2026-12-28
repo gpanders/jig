@@ -67,11 +67,11 @@ bench() {
     fenced 40
     echo
   fi
-  if jj diff -r @ --git -- 'glob:**/*.zig' | grep -E '^[-+]' | grep -qE 'concurrent|Mutex|Event|Queue|Group'; then
+  if [ -n "$(jj diff -r @ --name-only -- 'glob:src/**/*.zig')" ]; then
     tsan_status=$(result mise run test-tsan)
     echo "## ThreadSanitizer: $tsan_status"
     echo
-    echo 'The diff changes code that uses concurrency.'
+    echo 'The diff changes Zig code in src.'
     if [ "$tsan_status" = failed ]; then
       echo
       fenced 40
@@ -79,7 +79,7 @@ bench() {
   else
     echo '## ThreadSanitizer: skipped'
     echo
-    echo 'The diff changes no code that uses concurrency.'
+    echo 'The diff changes no Zig code in src.'
   fi
   echo
   echo '## Benchmarks'
