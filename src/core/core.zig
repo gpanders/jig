@@ -106,36 +106,17 @@ pub const Core = struct {
     /// The root's jobs that the loop resumes when it starts.
     restart_jobs: []const Journal.Restart.Job = &.{},
     restart_id: ?u64 = null,
-    /// The loop changes it, `full_names` and the selections of `sessions`
-    /// together while it holds `status_lock`. Other tasks read them while
-    /// they hold it.
-    models: []const models.Entry,
-    /// `provider/name` of each model, which a UI and the session file get.
-    full_names: []const []const u8,
     /// The names of the models that the core started with, which it frees.
     own_names: []const []const u8,
-    /// Default transcription model selection. Written only by the loop, under `status_lock`.
-    transcription_model: models.DefaultModel = .auto,
-    /// Whether the session file lacks the current `transcription_model`.
-    transcription_model_dirty: bool = false,
-    /// The sessions that run or can run, the root first. Guarded by
-    /// `status_lock`.
-    sessions: std.ArrayList(*Session) = .empty,
     /// The root session.
     root: Session = undefined,
     id: []const u8,
     session_dir: ?std.Io.Dir,
-    socket_path: []u8 = &.{},
     spill: ?tools.Context.Spill,
     /// The id that the next child agent gets, unless a file holds it.
     next_agent: std.atomic.Value(u32) = .init(1),
     /// The id that the next saved display artifact gets.
     next_artifact: std.atomic.Value(u32) = .init(1),
-    /// Guards the `used` and `last` of each session.
-    usage_lock: Locked(void) = .init({}),
-    /// The directories, with those below them, that the user let agents cd to
-    /// for this session. Guarded by `status_lock`.
-    enterable: std.ArrayList([]const u8) = .empty,
     ends_alone: bool,
     /// The serial of the open connection to the client that started the core,
     /// or `no_owner`.
@@ -147,11 +128,7 @@ pub const Core = struct {
     ending: std.Io.Event = .unset,
     restart: ?Restart,
     reload: ?Reload,
-    compaction: compaction.Settings,
-    cache_warm: cache.Settings,
     idle_compress_s: u32,
-    limits: agents.Limits,
-    lua: tools.lua.Limits,
     store: Store,
     unload_quiescent: Unload,
     /// Where the workers send their messages for clients.
@@ -166,11 +143,8 @@ pub const Core = struct {
     retry: RetryPolicy = .{},
     outbox_bytes: u32,
     serials: std.atomic.Value(u32) = .init(0),
-    /// Guards the models and the fields that name it.
-    status_lock: Locked(void) = .init({}),
-    /// Snapshot of currently attached UIs and their declared actions.
-    /// Guarded by `status_lock`.
-    attached_uis: []const AttachedUi = &.{},
+    /// Guards the models, sessions, attached UIs, and per-session status and usage.
+    status: Locked(StatusState),
     /// The session variables store. Points to the active extension host's
     /// `Vars` or `owned_vars` when no host is attached.
     vars: Locked(?*Vars),
@@ -190,6 +164,37 @@ pub const Core = struct {
     stopping: Latch = .{},
     /// Whether requests no longer wait for servers that still connect.
     tools_wait_over: std.atomic.Value(bool) = .init(false),
+    pub const StatusState = struct {
+        /// Current model entries, updated together with `full_names` and session selections.
+        models: []const models.Entry,
+        /// `provider/name` of each model, which a UI and the session file get.
+        full_names: []const []const u8,
+        /// Default transcription model selection. Written only by the loop.
+        transcription_model: models.DefaultModel = .auto,
+        /// Whether the session file lacks the current `transcription_model`.
+        transcription_model_dirty: bool = false,
+        /// The sessions that run or can run, the root first.
+        sessions: std.ArrayList(*Session) = .empty,
+        /// The directories, with those below them, that the user let agents cd to for this session.
+        enterable: std.ArrayList([]const u8) = .empty,
+        /// Snapshot of currently attached UIs and their declared actions.
+        attached_uis: []const AttachedUi = &.{},
+        socket_path: []u8 = &.{},
+        compaction: compaction.Settings,
+        cache_warm: cache.Settings,
+        limits: agents.Limits,
+        lua: tools.lua.Limits,
+
+        pub fn sessionWith(self: *const StatusState, root: *Session, agent: []const u8) ?*Session {
+            if (agent.len == 0) return root;
+            const id = protocol.bareId(agent);
+            for (self.sessions.items) |session| {
+                if (std.mem.eql(u8, session.agentId(), id)) return session;
+            }
+            return null;
+        }
+    };
+
     pub const PlacesState = struct {
         /// Current place used for the root directory.
         current_first: *Place = undefined,
@@ -1106,32 +1111,32 @@ pub const Core = struct {
 
     /// Index of the active transcription model, or null when unavailable or disabled.
     pub fn defaultTranscriptionModel(self: *Core) ?usize {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        return self.defaultTranscriptionModelLocked();
+        return self.defaultTranscriptionModelLocked(status_guard.value);
     }
 
     /// Index of the model that automatic selection picks, or null when none can be used.
     pub fn automaticTranscriptionModel(self: *Core) ?usize {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        return self.automaticTranscriptionModelLocked();
+        return self.automaticTranscriptionModelLocked(status_guard.value);
     }
 
-    fn defaultTranscriptionModelLocked(self: *const Core) ?usize {
-        return switch (self.transcription_model) {
+    fn defaultTranscriptionModelLocked(self: *const Core, status: *const StatusState) ?usize {
+        return switch (status.transcription_model) {
             .disabled => null,
             .named => |name| blk: {
-                const found = models.indexOf(self.models, name) orelse break :blk null;
-                break :blk if (self.usableTranscription(&self.models[found])) found else null;
+                const found = models.indexOf(status.models, name) orelse break :blk null;
+                break :blk if (self.usableTranscription(&status.models[found])) found else null;
             },
-            .auto => self.automaticTranscriptionModelLocked(),
+            .auto => self.automaticTranscriptionModelLocked(status),
         };
     }
 
-    fn automaticTranscriptionModelLocked(self: *const Core) ?usize {
+    fn automaticTranscriptionModelLocked(self: *const Core, status: *const StatusState) ?usize {
         var fallback: ?usize = null;
-        for (self.models, 0..) |*entry, index| {
+        for (status.models, 0..) |*entry, index| {
             if (!self.usableTranscription(entry)) continue;
             if (std.mem.eql(u8, entry.name, "gpt-4o-transcribe")) return index;
             if (fallback == null) fallback = index;
@@ -1146,10 +1151,10 @@ pub const Core = struct {
 
     /// How many transcription models can be used.
     pub fn countTranscriptionModels(self: *Core) usize {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
         var count: usize = 0;
-        for (self.models) |*entry| count += @intFromBool(self.usableTranscription(entry));
+        for (status_guard.value.models) |*entry| count += @intFromBool(self.usableTranscription(entry));
         return count;
     }
 
@@ -1160,26 +1165,26 @@ pub const Core = struct {
             .auto => .auto,
             .named => |name| .{ .named = try self.gpa.dupe(u8, name) },
         };
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        std.debug.assert(self.transcription_model != .disabled);
-        const old = self.transcription_model;
-        self.transcription_model = next;
-        self.transcription_model_dirty = true;
+        std.debug.assert(status_guard.value.transcription_model != .disabled);
+        const old = status_guard.value.transcription_model;
+        status_guard.value.transcription_model = next;
+        status_guard.value.transcription_model_dirty = true;
         if (old == .named) self.gpa.free(old.named);
     }
 
     /// Copies the choice of `setTranscriptionModel` that is not saved yet,
     /// empty for automatic. Returns null when there is none.
     pub fn takeTranscriptionChoice(self: *Core, gpa: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        if (!self.transcription_model_dirty) return null;
-        const copy = try gpa.dupe(u8, switch (self.transcription_model) {
+        if (!status_guard.value.transcription_model_dirty) return null;
+        const copy = try gpa.dupe(u8, switch (status_guard.value.transcription_model) {
             .named => |name| name,
             .auto, .disabled => "",
         });
-        self.transcription_model_dirty = false;
+        status_guard.value.transcription_model_dirty = false;
         return copy;
     }
 
@@ -1285,10 +1290,17 @@ pub const Core = struct {
                 .rc = .init(1),
             },
             .place_builder = options.places,
-            .models = options.models,
-            .full_names = full_names,
+            .status = .init(.{
+                .models = options.models,
+                .full_names = full_names,
+                .transcription_model = owned_transcription,
+                .sessions = sessions,
+                .compaction = options.compaction,
+                .cache_warm = options.cache_warm,
+                .limits = options.limits,
+                .lua = options.lua,
+            }),
             .own_names = full_names,
-            .transcription_model = owned_transcription,
             .id = sid,
             .session_dir = options.session_dir,
             .spill = options.spill,
@@ -1297,12 +1309,7 @@ pub const Core = struct {
             .on_ending = options.on_ending,
             .restart = options.restart,
             .reload = options.reload,
-            .sessions = sessions,
-            .compaction = options.compaction,
-            .cache_warm = options.cache_warm,
             .idle_compress_s = options.idle_compress_s,
-            .limits = options.limits,
-            .lua = options.lua,
             .store = store,
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.doorbell, &self.inbox_buffer),
@@ -1366,8 +1373,8 @@ pub const Core = struct {
         }
         try self.root.posts.ensureTotalCapacity(gpa, options.posts.len);
         for (options.posts) |entry| self.root.posts.appendAssumeCapacity(try Journal.dupePost(gpa, entry));
-        self.sessions.appendAssumeCapacity(&self.root);
-        self.jobs.setMaxRunning(self.limits.jobs);
+        self.status.inner.sessions.appendAssumeCapacity(&self.root);
+        self.jobs.setMaxRunning(options.limits.jobs);
         if (self.caller) |caller| if (caller.set_changed) |set| {
             set(caller.ctx, .{ .ctx = self, .notify = actionsChanged });
         };
@@ -1419,9 +1426,9 @@ pub const Core = struct {
 
     /// Whether the user let agents cd to `cwd` for this session.
     pub fn mayEnter(self: *Core, cwd: []const u8) bool {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        for (self.enterable.items) |dir| if (Core.within(cwd, dir)) return true;
+        for (status_guard.value.enterable.items) |dir| if (Core.within(cwd, dir)) return true;
         return false;
     }
 
@@ -1429,9 +1436,9 @@ pub const Core = struct {
     pub fn allowEntering(self: *Core, cwd: []const u8) std.mem.Allocator.Error!void {
         const owned = try self.gpa.dupe(u8, cwd);
         errdefer self.gpa.free(owned);
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        try self.enterable.append(self.gpa, owned);
+        try status_guard.value.enterable.append(self.gpa, owned);
     }
 
     /// Whether `path` is `dir` or below it.
@@ -1466,12 +1473,10 @@ pub const Core = struct {
         status: *ui_status.Status,
         agent_only: bool,
     ) std.mem.Allocator.Error!bool {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return false;
-        const entries = self.models;
-        const usage_guard = self.usage_lock.lock(self.io);
-        defer usage_guard.unlock(self.io);
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return false;
+        const entries = status_guard.value.models;
         const used = if (agent_only) session.agent_used else session.used;
         status.usage = meter.totalOf(used);
         status.cost = models.spent(entries, used);
@@ -1495,13 +1500,10 @@ pub const Core = struct {
     /// there is no agent `agent`, when it made no request yet, or when
     /// memory runs out.
     pub fn usageReport(self: *Core, agent: []const u8) ?protocol.UsageReport {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return null;
-        const entries = self.models;
-        const usage_guard = self.usage_lock.lock(self.io);
-        defer usage_guard.unlock(self.io);
-        return self.usageReportLocked(session, entries);
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return null;
+        return self.usageReportLocked(session, status_guard.value.models);
     }
 
     fn usageReportLocked(
@@ -1546,19 +1548,21 @@ pub const Core = struct {
         usage: provider.Usage,
         context: ?ContextSize,
     ) ?protocol.UsageReport {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return null;
-        const entries = self.models;
-        const usage_guard = self.usage_lock.lock(self.io);
-        defer usage_guard.unlock(self.io);
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return null;
+        const entries = status_guard.value.models;
         meter.addUsed(self.gpa, &session.agent_used, name, usage) catch return null;
         if (session.lifetime != .session) {
             // ziglint-ignore: Z026 -- the usage still counts in memory
             meter.addUsed(self.gpa, &session.unsaved_used, name, usage) catch {};
         }
         var each: ?*Session = session;
-        while (each) |above| : (each = if (above.caller) |caller| self.sessionWith(caller) else null) {
+        while (each) |above| : (each = if (above.caller) |caller|
+            status_guard.value.sessionWith(&self.root, caller)
+        else
+            null)
+        {
             // ziglint-ignore: Z026
             meter.addUsed(self.gpa, &above.used, name, usage) catch {};
         }
@@ -1574,11 +1578,9 @@ pub const Core = struct {
         owner: []const u8,
     ) std.mem.Allocator.Error![]AuxiliaryUsage {
         const now = std.Io.Clock.real.now(self.io).toMilliseconds();
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return &.{};
-        const usage_guard = self.usage_lock.lock(self.io);
-        defer usage_guard.unlock(self.io);
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return &.{};
         const unsaved = &session.unsaved_used;
         const records = try self.gpa.alloc(AuxiliaryUsage, unsaved.map.count());
         var made: usize = 0;
@@ -1587,7 +1589,10 @@ pub const Core = struct {
             self.gpa.free(records);
         }
         for (records, unsaved.map.keys(), unsaved.map.values()) |*record, name, usage| {
-            const prices = if (models.indexOf(self.models, name)) |index| self.models[index].cost else null;
+            const prices = if (models.indexOf(status_guard.value.models, name)) |index|
+                status_guard.value.models[index].cost
+            else
+                null;
             const model = try self.gpa.dupe(u8, name);
             errdefer self.gpa.free(model);
             record.* = .{
@@ -1616,21 +1621,22 @@ pub const Core = struct {
     /// The model and the level of the next request of the agent `agent`,
     /// from any task. An empty model when it has none or does not run.
     pub fn current(self: *Core, agent: []const u8) Current {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return .{ .model = "", .level = .off, .reasons = false };
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse
+            return .{ .model = "", .level = .off, .reasons = false };
         const selected = session.selection;
         const index = selected.model orelse return .{ .model = "", .level = selected.level, .reasons = false };
         return .{
-            .model = self.full_names[index],
+            .model = status_guard.value.full_names[index],
             .level = selected.level,
-            .reasons = models.reasons(&self.models[index]),
+            .reasons = models.reasons(&status_guard.value.models[index]),
         };
     }
 
     /// A copy of the root agent's working directory, from any task.
     pub fn rootCwd(self: *Core, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
         return arena.dupe(u8, self.root.place.cwd);
     }
@@ -1651,15 +1657,15 @@ pub const Core = struct {
 
     /// The selection of `agent`, from any task. Null when it does not run.
     pub fn selectionWith(self: *Core, agent: []const u8) ?Selection {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return null;
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return null;
         return session.selection;
     }
 
     /// The selection of `session`, from any task.
     pub fn selectionOf(self: *Core, session: *const Session) Selection {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
         return session.selection;
     }
@@ -1667,14 +1673,14 @@ pub const Core = struct {
     /// The selection of `session` and its model, from any task. Null when
     /// no model is selected.
     pub fn chosen(self: *Core, session: *const Session) ?Chosen {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
         const selected = session.selection;
         const index = selected.model orelse return null;
-        const entry = &self.models[index];
+        const entry = &status_guard.value.models[index];
         return .{
             .entry = entry,
-            .name = self.full_names[index],
+            .name = status_guard.value.full_names[index],
             .selection = selected,
             .provider = self.providerOf(entry),
         };
@@ -1701,21 +1707,22 @@ pub const Core = struct {
         arena: std.mem.Allocator,
         agent: []const u8,
     ) std.mem.Allocator.Error!?tools.Context.Metadata {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return null;
-        return try self.snapshotMetadataLocked(arena, session);
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return null;
+        return try self.snapshotMetadataLocked(status_guard.value, arena, session);
     }
 
     fn snapshotMetadataLocked(
-        self: *Core,
+        _: *const Core,
+        status: *const StatusState,
         arena: std.mem.Allocator,
         session: *const Session,
     ) std.mem.Allocator.Error!tools.Context.Metadata {
         const selected = session.selection;
         const model: ?Writer = if (selected.model) |index| .{
-            .entry = &self.models[index],
-            .name = self.full_names[index],
+            .entry = &status.models[index],
+            .name = status.full_names[index],
             .level = selected.level,
         } else null;
         const raw = session.metadataWith(model);
@@ -1770,23 +1777,23 @@ pub const Core = struct {
     /// The session of `agent`, which stays loaded and allocated until
     /// `endHistoryRead`. Null when `agent` does not exist.
     fn beginHistoryRead(self: *Core, agent: []const u8) ?*Session {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return null;
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return null;
         session.history_readers += 1;
         return session;
     }
 
     /// Pins `session` against unload, close, and idle compression until `endHistoryRead`.
     pub fn pinHistoryRead(self: *Core, session: *Session) void {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
         session.history_readers += 1;
     }
 
     pub fn endHistoryRead(self: *Core, session: *Session) void {
         const deferred = deferred: {
-            const status_guard = self.status_lock.lock(self.io);
+            const status_guard = self.status.lock(self.io);
             defer status_guard.unlock(self.io);
             session.history_readers -= 1;
             if (session.history_readers > 0) return;
@@ -1807,9 +1814,9 @@ pub const Core = struct {
     /// empty `agent` names the root.
     pub fn setTitle(self: *Core, agent: []const u8, text: []const u8) SetTitleError!void {
         const id = blk: {
-            const status_guard = self.status_lock.lock(self.io);
+            const status_guard = self.status.lock(self.io);
             defer status_guard.unlock(self.io);
-            const found = self.sessionWith(agent);
+            const found = status_guard.value.sessionWith(&self.root, agent);
             const session = found orelse return error.UnknownAgent;
             const copy = try self.gpa.dupe(u8, text);
             errdefer self.gpa.free(copy);
@@ -1833,9 +1840,9 @@ pub const Core = struct {
         persist: bool,
     ) error{OutOfMemory}!void {
         const id = blk: {
-            const status_guard = self.status_lock.lock(self.io);
+            const status_guard = self.status.lock(self.io);
             defer status_guard.unlock(self.io);
-            const session = self.sessionWith(agent) orelse return;
+            const session = status_guard.value.sessionWith(&self.root, agent) orelse return;
             const id_copy = try self.gpa.dupe(u8, session.agentId());
             errdefer self.gpa.free(id_copy);
             try session.vars.set(name, json, persist);
@@ -1852,36 +1859,36 @@ pub const Core = struct {
         agent: []const u8,
         name: []const u8,
     ) error{OutOfMemory}!?[]u8 {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return null;
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return null;
         return session.vars.get(gpa, name);
     }
 
     /// Returns `agent`'s variables as a JSON object, or an empty string when
     /// it has none. Safe from any task.
     pub fn agentVars(self: *Core, gpa: std.mem.Allocator, agent: []const u8) error{OutOfMemory}![]u8 {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return gpa.alloc(u8, 0);
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return gpa.alloc(u8, 0);
         return session.vars.snapshot(gpa);
     }
 
     /// Returns the changes of `agent`'s variables since the last call, as
     /// `Vars.changes` does. Safe from any task.
     pub fn agentVarChanges(self: *Core, gpa: std.mem.Allocator, agent: []const u8) error{OutOfMemory}!?[]u8 {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return null;
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return null;
         return session.vars.changes(gpa);
     }
 
     /// Applies a pre-validated title and selection update to `agent` without posting a loop event.
     /// Takes ownership of `title_copy` when non-null.
     pub fn commitAgentUpdate(self: *Core, agent: []const u8, title_copy: ?[]u8, selection: ?Selection) void {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse {
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse {
             if (title_copy) |copy| self.gpa.free(copy);
             return;
         };
@@ -1895,18 +1902,18 @@ pub const Core = struct {
 
     /// The working directory of `agent`, from any task. Null when it does not run.
     pub fn cwdOf(self: *Core, agent: []const u8, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return null;
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return null;
         return try gpa.dupe(u8, session.place.cwd);
     }
 
     /// Returns a copy of `agent`'s current title (empty string when unset), or
     /// null if no agent has that id. An empty `agent` names the root.
     pub fn titleOf(self: *Core, agent: []const u8, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const found = self.sessionWith(agent);
+        const found = status_guard.value.sessionWith(&self.root, agent);
         const session = found orelse return null;
         return try gpa.dupe(u8, session.title);
     }
@@ -1921,11 +1928,12 @@ pub const Core = struct {
         req: provider.ChatRequest,
     ) provider.ChatOutcome {
         const resolved = blk: {
-            const status_guard = self.status_lock.lock(self.io);
+            const status_guard = self.status.lock(self.io);
             defer status_guard.unlock(self.io);
+            const status = status_guard.value;
             const index: usize = if (req.model) |name| idx: {
-                const found = models.indexOf(self.models, name) orelse {
-                    const msg = if (models.count(self.models, name) > 1)
+                const found = models.indexOf(status.models, name) orelse {
+                    const msg = if (models.count(status.models, name) > 1)
                         arena.print(
                             "the model {s} is in more than one provider; name it as provider/name",
                             .{name},
@@ -1934,33 +1942,37 @@ pub const Core = struct {
                         arena.print("unknown model {s}", .{name}) catch return .oom;
                     return .{ .err = msg };
                 };
-                if (self.models[found].pending) {
+                if (status.models[found].pending) {
                     return .{ .err = arena.print("unknown model {s}", .{name}) catch return .oom };
                 }
                 break :idx found;
             } else idx: {
                 const agent = req.agent orelse return .{ .err = "name a model when no agent asks" };
-                const session = self.sessionWith(agent) orelse return .{ .err = "the agent does not run" };
+                const session = status.sessionWith(&self.root, agent) orelse
+                    return .{ .err = "the agent does not run" };
                 const selected = session.selection;
                 break :idx selected.model orelse return .{ .err = "no model is available" };
             };
-            const entry = self.models[index];
+            const entry = status.models[index];
             if (entry.pending) {
-                const msg = arena.print("the model {s} is not ready yet", .{self.full_names[index]}) catch return .oom;
+                const msg = arena.print(
+                    "the model {s} is not ready yet",
+                    .{status.full_names[index]},
+                ) catch return .oom;
                 return .{ .err = msg };
             }
             if (entry.shape.kind() != .chat) {
                 const msg = arena.print(
                     "the model {s} is not a chat model",
-                    .{self.full_names[index]},
+                    .{status.full_names[index]},
                 ) catch return .oom;
                 return .{ .err = msg };
             }
             const prov = self.providerOf(&entry) orelse {
-                const name = req.model orelse self.full_names[index];
+                const name = req.model orelse status.full_names[index];
                 return .{ .err = arena.print("the provider of {s} is not available", .{name}) catch return .oom };
             };
-            const full_name = arena.dupe(u8, self.full_names[index]) catch return .oom;
+            const full_name = arena.dupe(u8, status.full_names[index]) catch return .oom;
             break :blk .{ .entry = entry, .prov = prov, .full_name = full_name };
         };
         if (self.ending.isSet()) return .{ .err = "request aborted" };
@@ -2154,11 +2166,12 @@ pub const Core = struct {
         kind: enum { transcription, classifier },
     ) std.mem.Allocator.Error!ResolvedModel {
         const noun = @tagName(kind);
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
+        const status = status_guard.value;
         const index: usize = if (explicit) |name| blk: {
-            const found = models.indexOf(self.models, name) orelse {
-                const msg = if (models.count(self.models, name) > 1)
+            const found = models.indexOf(status.models, name) orelse {
+                const msg = if (models.count(status.models, name) > 1)
                     try arena.print(
                         "the model {s} is in more than one provider; name it as provider/name",
                         .{name},
@@ -2167,36 +2180,36 @@ pub const Core = struct {
                     try arena.print("unknown model {s}", .{name});
                 return .{ .err = msg };
             };
-            if (self.models[found].pending) {
+            if (status.models[found].pending) {
                 return .{ .err = try arena.print("unknown model {s}", .{name}) };
             }
             break :blk found;
         } else blk: {
             std.debug.assert(kind == .transcription);
-            break :blk self.defaultTranscriptionModelLocked() orelse return .{
-                .err = switch (self.transcription_model) {
+            break :blk self.defaultTranscriptionModelLocked(status) orelse return .{
+                .err = switch (status.transcription_model) {
                     .disabled => "transcription is disabled",
                     .named => |name| try arena.print("the transcription model {s} is not available", .{name}),
                     .auto => "no transcription model is available",
                 },
             };
         };
-        const entry = self.models[index];
+        const entry = status.models[index];
         const wanted: models.Shape.Kind = switch (kind) {
             .transcription => .transcription,
             .classifier => .classifier,
         };
         if (entry.shape.kind() != wanted) return .{
-            .err = try arena.print("the model {s} is not a {s} model", .{ self.full_names[index], noun }),
+            .err = try arena.print("the model {s} is not a {s} model", .{ status.full_names[index], noun }),
         };
         const prov = self.providerOf(&entry) orelse {
-            const name = explicit orelse self.full_names[index];
+            const name = explicit orelse status.full_names[index];
             return .{ .err = try arena.print("the provider of {s} is not available", .{name}) };
         };
         return .{ .ok = .{
             .entry = entry,
             .prov = prov,
-            .full_name = try arena.dupe(u8, self.full_names[index]),
+            .full_name = try arena.dupe(u8, status.full_names[index]),
         } };
     }
 
@@ -2342,11 +2355,11 @@ pub const Core = struct {
 
     pub fn choose(self: *Core, agent: []const u8, model: ?[]const u8, level: ?protocol.Level) ChooseError!void {
         const id = id: {
-            const status_guard = self.status_lock.lock(self.io);
+            const status_guard = self.status.lock(self.io);
             defer status_guard.unlock(self.io);
-            const found = self.sessionWith(agent);
+            const found = status_guard.value.sessionWith(&self.root, agent);
             const session = found orelse return error.UnknownAgent;
-            _ = try self.pickFor(session, model, level);
+            _ = try self.pickFor(status_guard.value, session, model, level);
             break :id self.gpa.dupe(u8, session.agentId()) catch return;
         };
         self.events.putUncancelable(self.io, .{ .chosen = id }) catch unreachable;
@@ -2358,29 +2371,41 @@ pub const Core = struct {
         model: ?[]const u8,
         level: ?protocol.Level,
     ) ChooseError!Selection {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return error.UnknownAgent;
-        return self.resolvePick(session, model, level);
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return error.UnknownAgent;
+        return self.resolvePick(status_guard.value, session, model, level);
     }
 
-    fn resolvePick(self: *Core, session: *Session, model: ?[]const u8, level: ?protocol.Level) ChooseError!Selection {
+    fn resolvePick(
+        self: *Core,
+        status: *const StatusState,
+        session: *Session,
+        model: ?[]const u8,
+        level: ?protocol.Level,
+    ) ChooseError!Selection {
         var selected = session.selection;
         if (model) |name| {
-            const index = models.indexOf(self.models, name) orelse
-                return if (models.count(self.models, name) > 1) error.AmbiguousModel else error.UnknownModel;
-            if (self.models[index].pending or self.models[index].shape.kind() != .chat) return error.UnknownModel;
-            if (self.providerOf(&self.models[index]) == null) return error.ProviderUnavailable;
+            const index = models.indexOf(status.models, name) orelse
+                return if (models.count(status.models, name) > 1) error.AmbiguousModel else error.UnknownModel;
+            if (status.models[index].pending or status.models[index].shape.kind() != .chat) return error.UnknownModel;
+            if (self.providerOf(&status.models[index]) == null) return error.ProviderUnavailable;
             selected.model = @intCast(index);
         }
         const index = selected.model orelse return error.NoModel;
         if (level) |wanted| selected.wanted = wanted;
-        selected.level = models.clamp(&self.models[index], selected.wanted);
+        selected.level = models.clamp(&status.models[index], selected.wanted);
         return selected;
     }
 
-    fn pickFor(self: *Core, session: *Session, model: ?[]const u8, level: ?protocol.Level) ChooseError!Selection {
-        const selected = try self.resolvePick(session, model, level);
+    fn pickFor(
+        self: *Core,
+        status: *const StatusState,
+        session: *Session,
+        model: ?[]const u8,
+        level: ?protocol.Level,
+    ) ChooseError!Selection {
+        const selected = try self.resolvePick(status, session, model, level);
         session.selection = selected;
         return selected;
     }
@@ -2394,27 +2419,27 @@ pub const Core = struct {
     }
 
     pub fn currentCompaction(self: *Core) compaction.Settings {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        return self.compaction;
+        return status_guard.value.compaction;
     }
 
     pub fn currentCacheWarm(self: *Core) cache.Settings {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        return self.cache_warm;
+        return status_guard.value.cache_warm;
     }
 
     pub fn currentLimits(self: *Core) agents.Limits {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        return self.limits;
+        return status_guard.value.limits;
     }
 
     pub fn currentLua(self: *Core) tools.lua.Limits {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        return self.lua;
+        return status_guard.value.lua;
     }
 
     pub fn setSettings(
@@ -2424,11 +2449,11 @@ pub const Core = struct {
         next_lua: tools.lua.Limits,
     ) void {
         {
-            const guard = self.status_lock.lock(self.io);
+            const guard = self.status.lock(self.io);
             defer guard.unlock(self.io);
-            self.compaction = next_compaction;
-            self.limits = next_limits;
-            self.lua = next_lua;
+            guard.value.compaction = next_compaction;
+            guard.value.limits = next_limits;
+            guard.value.lua = next_lua;
         }
         self.jobs.setMaxRunning(next_limits.jobs);
     }
@@ -2503,9 +2528,9 @@ pub const Core = struct {
     };
 
     fn enterPlaceOf(self: *Core, agent: []const u8) ?*Place {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return null;
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return null;
         const place = session.place;
         self.enter(place);
         return place;
@@ -2518,10 +2543,10 @@ pub const Core = struct {
         arena: std.mem.Allocator,
         agent: []const u8,
     ) std.mem.Allocator.Error!?EnteredSnapshot {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return null;
-        const metadata = try self.snapshotMetadataLocked(arena, session);
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return null;
+        const metadata = try self.snapshotMetadataLocked(status_guard.value, arena, session);
         const place = session.place;
         self.enter(place);
         return .{
@@ -2535,11 +2560,9 @@ pub const Core = struct {
     /// name the root.
     pub fn sessionWith(self: *Core, agent: []const u8) ?*Session {
         if (agent.len == 0) return &self.root;
-        const id = protocol.bareId(agent);
-        for (self.sessions.items) |session| {
-            if (std.mem.eql(u8, session.agentId(), id)) return session;
-        }
-        return null;
+        const guard = self.status.lock(self.io);
+        defer guard.unlock(self.io);
+        return guard.value.sessionWith(&self.root, agent);
     }
 
     /// Makes `entries` the models that can be selected, from any task. The
@@ -2990,20 +3013,20 @@ pub const Core = struct {
     pub fn setSocketPath(self: *Core, path: []const u8) std.mem.Allocator.Error!void {
         const copy = if (path.len > 0) try self.gpa.dupe(u8, path) else &.{};
         const old = blk: {
-            const guard = self.status_lock.lock(self.io);
+            const guard = self.status.lock(self.io);
             defer guard.unlock(self.io);
-            const prev = self.socket_path;
-            self.socket_path = @constCast(copy);
+            const prev = guard.value.socket_path;
+            guard.value.socket_path = @constCast(copy);
             break :blk prev;
         };
         if (old.len > 0) self.gpa.free(old);
     }
 
     pub fn socketPath(self: *Core, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        if (self.socket_path.len == 0) return &.{};
-        return gpa.dupe(u8, self.socket_path);
+        if (status_guard.value.socket_path.len == 0) return &.{};
+        return gpa.dupe(u8, status_guard.value.socket_path);
     }
 
     pub fn journalInfo(self: *Core, agent: []const u8, gpa: std.mem.Allocator) struct { path: []u8, bytes: ?u64 } {
@@ -3050,7 +3073,7 @@ pub const Core = struct {
         if (self.currentVars()) |vars| vars.setChanged(null);
         self.surfaces.setChanged(null);
         self.owned_vars.deinit();
-        owned_mem.deinit(self.gpa, self.attached_uis);
+        owned_mem.deinit(self.gpa, self.status.inner.attached_uis);
         self.converter_pool.deinit();
         self.deferred.deinit();
         self.surfaces.deinit();
@@ -3058,16 +3081,16 @@ pub const Core = struct {
         self.root.deinit();
         self.store.deinit();
         self.gpa.free(self.id);
-        if (self.socket_path.len > 0) self.gpa.free(self.socket_path);
-        for (self.enterable.items) |dir| self.gpa.free(dir);
-        self.enterable.deinit(self.gpa);
+        if (self.status.inner.socket_path.len > 0) self.gpa.free(self.status.inner.socket_path);
+        for (self.status.inner.enterable.items) |dir| self.gpa.free(dir);
+        self.status.inner.enterable.deinit(self.gpa);
         std.debug.assert(self.places.inner.entries.items.len == 0);
         self.places.inner.entries.deinit(self.gpa);
         self.gpa.free(self.first_place.cwd);
-        self.sessions.deinit(self.gpa);
+        self.status.inner.sessions.deinit(self.gpa);
         self.gpa.free(self.providers);
         owned_mem.deinit(self.gpa, self.own_names);
-        owned_mem.deinit(self.gpa, self.transcription_model);
+        owned_mem.deinit(self.gpa, self.status.inner.transcription_model);
         if (self.owned_jobs) |owned| {
             owned.deinit();
             self.gpa.destroy(owned);
@@ -3470,9 +3493,9 @@ pub const Core = struct {
         agent: []const u8,
         include_custom: bool,
     ) std.mem.Allocator.Error![]const ui_status.Hint {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return &.{};
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return &.{};
         const slice = if (include_custom) session.available else session.available[0..session.core_actions];
         const hints = try arena.alloc(ui_status.Hint, slice.len);
         for (slice, hints) |action, *hint| {
@@ -3485,11 +3508,11 @@ pub const Core = struct {
         return hints;
     }
 
-    /// Whether `agent` can run the action `name` now. Takes `status_lock`.
+    /// Whether `agent` can run the action `name` now. Locks `status`.
     fn canRun(self: *Core, agent: []const u8, name: []const u8) bool {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return false;
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return false;
         for (session.available) |action| {
             if (std.mem.eql(u8, action.name, name)) return true;
         }
@@ -3519,9 +3542,9 @@ pub const Core = struct {
         arena: std.mem.Allocator,
         agent: []const u8,
     ) std.mem.Allocator.Error![]const RunningCall {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return &.{};
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return &.{};
         return owned_mem.dupe(arena, session.running_calls);
     }
 
@@ -3533,9 +3556,9 @@ pub const Core = struct {
     }
 
     fn callOffers(self: *Core, agent: []const u8, call_id: []const u8, name: []const u8) bool {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent) orelse return false;
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return false;
         for (session.running_calls) |call| {
             if (!std.mem.eql(u8, call.id, call_id)) continue;
             for (call.actions) |action| {
@@ -3551,10 +3574,10 @@ pub const Core = struct {
 
     /// Replaces the attached-UI snapshot used by `runUiAction`. Owned by the loop.
     pub fn setAttachedUis(self: *Core, snapshot: []const AttachedUi) void {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        owned_mem.deinit(self.gpa, self.attached_uis);
-        self.attached_uis = snapshot;
+        owned_mem.deinit(self.gpa, status_guard.value.attached_uis);
+        status_guard.value.attached_uis = snapshot;
     }
 
     /// Asks the attached UIs named `ui_name` that declare `action_name` to
@@ -3591,10 +3614,10 @@ pub const Core = struct {
     /// The serials of the attached UIs that `runUiAction` asks, or null
     /// when there are none.
     fn uiTargets(self: *Core, target_serial: ?u32, ui_name: []const u8, action_name: []const u8) ?[]const u32 {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
         var targets: std.ArrayList(u32) = .empty;
-        for (self.attached_uis) |ui| {
+        for (status_guard.value.attached_uis) |ui| {
             if (target_serial) |wanted| if (ui.serial != wanted) continue;
             if (!std.mem.eql(u8, ui.name, ui_name) or !ui.hasAction(action_name)) continue;
             targets.append(self.gpa, ui.serial) catch {
@@ -3617,9 +3640,9 @@ pub const Core = struct {
 
     /// Returns the attached UIs, allocated in `arena`. Thread-safe.
     pub fn uiList(self: *Core, arena: std.mem.Allocator) std.mem.Allocator.Error![]const AttachedUi {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        return owned_mem.dupe(arena, self.attached_uis);
+        return owned_mem.dupe(arena, status_guard.value.attached_uis);
     }
 
     /// Schedules a compaction of `agent` with optional `instructions`.
@@ -4865,10 +4888,10 @@ pub const Core = struct {
     /// Returns read-only metadata for all non-pending models configured on this core.
     /// Safe from any task.
     pub fn listModels(self: *Core, arena: std.mem.Allocator) std.mem.Allocator.Error![]const models.Info {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
         var list: std.ArrayList(models.Info) = .empty;
-        for (self.models, 0..) |entry, idx| {
+        for (status_guard.value.models, 0..) |entry, idx| {
             if (entry.pending) continue;
             var supported: std.EnumArray(protocol.Level, bool) = .initFill(false);
             for (std.meta.tags(protocol.Level)) |level| {
@@ -4877,7 +4900,7 @@ pub const Core = struct {
             try list.append(arena, .{
                 .name = try arena.dupe(u8, entry.name),
                 .provider = try arena.dupe(u8, entry.provider),
-                .full_name = try arena.dupe(u8, self.full_names[idx]),
+                .full_name = try arena.dupe(u8, status_guard.value.full_names[idx]),
                 .kind = entry.shape.kind(),
                 .context_window = entry.context_window,
                 .max_output = entry.max_output,
@@ -4902,11 +4925,11 @@ pub const Core = struct {
                 return snap.items;
             }
         }
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
         var items: std.ArrayList(tools.lua.AgentSummary) = .empty;
-        for (self.sessions.items) |session| {
-            const meta = try self.snapshotMetadataLocked(arena, session);
+        for (status_guard.value.sessions.items) |session| {
+            const meta = try self.snapshotMetadataLocked(status_guard.value, arena, session);
             try items.append(arena, .{
                 .id = try arena.dupe(u8, session.id),
                 .parent = meta.parent,
@@ -4928,9 +4951,9 @@ pub const Core = struct {
         arena: std.mem.Allocator,
         agent_id: []const u8,
     ) std.mem.Allocator.Error![]const tools.lua.AgentDefInfo {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = self.sessionWith(agent_id) orelse &self.root;
+        const session = status_guard.value.sessionWith(&self.root, agent_id) orelse &self.root;
         var items: std.ArrayList(tools.lua.AgentDefInfo) = .empty;
         const defs: []const agents.Definition = if (session.place.agents) |a| a.definitions else &.{};
         for (defs) |def| {
@@ -5136,9 +5159,10 @@ pub const Core = struct {
             return .{ .err = text };
         };
         const above_lifetime, const above_hidden = above: {
-            const status_guard = self.status_lock.lock(self.io);
+            const status_guard = self.status.lock(self.io);
             defer status_guard.unlock(self.io);
-            const parent = self.sessionWith(opts.caller_id) orelse return .{ .err = no_caller };
+            const parent = status_guard.value.sessionWith(&self.root, opts.caller_id) orelse
+                return .{ .err = no_caller };
             break :above .{ parent.lifetime, parent.hidden };
         };
         const lifetime: Session.Lifetime = if (opts.ephemeral)
@@ -5878,9 +5902,9 @@ pub const Core = struct {
 
         const caller = loaded.meta.parent orelse self.id;
         const parent = parent: {
-            const status_guard = self.status_lock.lock(self.io);
+            const status_guard = self.status.lock(self.io);
             defer status_guard.unlock(self.io);
-            break :parent self.sessionWith(caller) orelse return null;
+            break :parent status_guard.value.sessionWith(&self.root, caller) orelse return null;
         };
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
@@ -5937,13 +5961,14 @@ pub const Core = struct {
     ) Selection {
         var selection = self.selectionFor(inherited, caller) orelse fallback;
         if (saved) |entry| {
-            const status_guard = self.status_lock.lock(self.io);
+            const status_guard = self.status.lock(self.io);
             defer status_guard.unlock(self.io);
-            if (models.indexOf(self.models, entry.model)) |index| {
-                if (self.usable(&self.models[index])) {
+            const status = status_guard.value;
+            if (models.indexOf(status.models, entry.model)) |index| {
+                if (self.usable(&status.models[index])) {
                     selection.model = @intCast(index);
                     selection.wanted = entry.level;
-                    selection.level = models.clamp(&self.models[index], entry.level);
+                    selection.level = models.clamp(&status.models[index], entry.level);
                 }
             }
         }
@@ -5953,12 +5978,14 @@ pub const Core = struct {
     /// Adds the usage of the restored session `child` to the agents above it,
     /// since each file records only its own agent's requests.
     fn addRestoredUsage(self: *Core, child: *Session) void {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const usage_guard = self.usage_lock.lock(self.io);
-        defer usage_guard.unlock(self.io);
-        var each = if (child.caller) |caller| self.sessionWith(caller) else null;
-        while (each) |above| : (each = if (above.caller) |caller| self.sessionWith(caller) else null) {
+        var each = if (child.caller) |caller| status_guard.value.sessionWith(&self.root, caller) else null;
+        while (each) |above| : (each = if (above.caller) |caller|
+            status_guard.value.sessionWith(&self.root, caller)
+        else
+            null)
+        {
             for (child.used.map.keys(), child.used.map.values()) |model, usage| {
                 // ziglint-ignore: Z026
                 meter.addUsed(self.gpa, &above.used, model, usage) catch {};
@@ -5970,18 +5997,19 @@ pub const Core = struct {
     /// own model and level, or `parent`'s. Null when unavailable or `parent`
     /// is inactive.
     fn selectionFor(self: *Core, definition: *const agents.Definition, parent: []const u8) ?Selection {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        var selected = (self.sessionWith(parent) orelse return null).selection;
+        const status = status_guard.value;
+        var selected = (status.sessionWith(&self.root, parent) orelse return null).selection;
         if (selected.isNone()) return null;
         if (definition.model) |name| {
-            const index = models.indexOf(self.models, name) orelse return null;
-            if (!self.usable(&self.models[index])) return null;
+            const index = models.indexOf(status.models, name) orelse return null;
+            if (!self.usable(&status.models[index])) return null;
             selected.model = @intCast(index);
         }
         const index = selected.model orelse return null;
         if (definition.thinking) |level| selected.wanted = level;
-        selected.level = models.clamp(&self.models[index], selected.wanted);
+        selected.level = models.clamp(&status.models[index], selected.wanted);
         return selected;
     }
 
@@ -6028,22 +6056,23 @@ pub const Core = struct {
     /// Model, level, and provider used for compaction summaries, or the
     /// unavailable model name.
     pub fn summaryWriter(self: *Core, now: ReadyModel) SummaryTarget {
-        const status_guard = self.status_lock.lock(self.io);
+        const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const name = self.compaction.model orelse return .{ .ready = .{
+        const status = status_guard.value;
+        const name = status.compaction.model orelse return .{ .ready = .{
             .entry = now.entry,
             .name = now.name,
-            .level = if (self.compaction.thinking) |level| models.clamp(now.entry, level) else now.selection.level,
+            .level = if (status.compaction.thinking) |level| models.clamp(now.entry, level) else now.selection.level,
             .provider = now.provider,
         } };
-        const index = models.indexOf(self.models, name) orelse return .{ .unavailable = name };
-        const entry = &self.models[index];
+        const index = models.indexOf(status.models, name) orelse return .{ .unavailable = name };
+        const entry = &status.models[index];
         if (entry.pending) return .{ .unavailable = name };
         const prov = self.providerOf(entry) orelse return .{ .unavailable = name };
         return .{ .ready = .{
             .entry = entry,
-            .name = self.full_names[index],
-            .level = models.clamp(entry, self.compaction.thinking orelse now.selection.wanted),
+            .name = status.full_names[index],
+            .level = models.clamp(entry, status.compaction.thinking orelse now.selection.wanted),
             .provider = prov,
         } };
     }
@@ -6912,9 +6941,9 @@ const Harness = struct {
         const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromSeconds(10));
         while (true) {
             const unloaded = unloaded: {
-                const status_guard = self.core.status_lock.lock(self.io);
+                const status_guard = self.core.status.lock(self.io);
                 defer status_guard.unlock(self.io);
-                break :unloaded !self.core.sessionWith(id).?.isLoaded();
+                break :unloaded !status_guard.value.sessionWith(&self.core.root, id).?.isLoaded();
             };
             if (unloaded or !wanted) return unloaded;
             if (!std.Io.Clock.awake.now(self.io).compare(.lt, deadline)) return error.Timeout;
@@ -15638,10 +15667,10 @@ fn attachWithAction(harness: *Harness, log: *EventLog, name: []const u8, action:
 /// The serial of the `nth` attached UI named `name`.
 fn uiSerial(harness: *Harness, name: []const u8, nth: usize) u32 {
     const io = harness.core.io;
-    const status_guard = harness.core.status_lock.lock(io);
+    const status_guard = harness.core.status.lock(io);
     defer status_guard.unlock(io);
     var seen: usize = 0;
-    for (harness.core.attached_uis) |ui| {
+    for (status_guard.value.attached_uis) |ui| {
         if (!std.mem.eql(u8, ui.name, name)) continue;
         if (seen == nth) return ui.serial;
         seen += 1;
@@ -21945,9 +21974,9 @@ fn waitForAgents(harness: *Harness, count: usize) !void {
     const deadline = std.Io.Clock.awake.now(harness.io).addDuration(.fromSeconds(10));
     while (true) {
         const now = now: {
-            const status_guard = harness.core.status_lock.lock(harness.io);
+            const status_guard = harness.core.status.lock(harness.io);
             defer status_guard.unlock(harness.io);
-            break :now harness.core.sessions.items.len;
+            break :now status_guard.value.sessions.items.len;
         };
         if (now == count) return;
         if (!std.Io.Clock.awake.now(harness.io).compare(.lt, deadline)) return error.Timeout;
@@ -22051,7 +22080,7 @@ test "an ephemeral agent stays while a client views it or an agent below it work
         core.releaseAgent(top.agent);
         core.releaseAgent(below.agent);
         try harness.waitQuiescent(top.agent);
-        try testing.expectEqual(2, core.sessions.items.len - 1);
+        try testing.expectEqual(2, core.status.inner.sessions.items.len - 1);
         try testing.expect(core.sessionWith(below.agent).?.hidden);
         try testing.expectEqual(Session.Lifetime.parent, core.sessionWith(below.agent).?.lifetime);
         {
@@ -22067,7 +22096,7 @@ test "an ephemeral agent stays while a client views it or an agent below it work
         }));
         harness.script.release();
         try harness.waitQuiescent(below.agent);
-        try testing.expectEqual(3, core.sessions.items.len);
+        try testing.expectEqual(3, core.status.inner.sessions.items.len);
 
         try testing.expectEqual(.ok, try harness.roundTrip(.{
             .unsubscribe = try testing.allocator.dupe(u8, top.agent),
@@ -23237,7 +23266,7 @@ fn interruptReturns(io: std.Io, unload: Core.Unload) !void {
     try testing.expectStringEndsWith(posted[0], "first");
     try testing.expectEqualStrings("from the root", posted[1]);
 
-    const snaps = try harness.core.sessions.items[1].snapshotHistory(arena, null, false);
+    const snaps = try harness.core.status.inner.sessions.items[1].snapshotHistory(arena, null, false);
     var saw_interrupt = false;
     for (snaps) |snap| {
         if (snap.body == .post and std.mem.eql(u8, snap.body.post.name, "interrupt")) {
@@ -23273,9 +23302,9 @@ test "messaging a child agent with no model selected holds without opening a wai
     try harness.script.waitForCount(1);
     try harness.waitIdle(spawned.ok.agent);
     {
-        const guard = harness.core.status_lock.lock(io);
+        const guard = harness.core.status.lock(io);
         defer guard.unlock(io);
-        harness.core.sessions.items[1].selection.model = null;
+        guard.value.sessions.items[1].selection.model = null;
     }
 
     const held = harness.core.sendFrom(arena, harness.core.id, &.{spawned.ok.agent}, "follow-up", false);
@@ -23478,7 +23507,7 @@ test "other tasks can use the core while a history query runs" {
 
     const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(5));
     const available = while (std.Io.Clock.awake.now(io).compare(.lt, deadline)) {
-        if (core.status_lock.tryLock()) |status_guard| {
+        if (core.status.tryLock()) |status_guard| {
             defer status_guard.unlock(io);
             if (core.root.history_readers == 1) break true;
         }
@@ -36226,9 +36255,9 @@ test "child unload waits until an active replay worker finishes" {
     gate.reached.waitUncancelable(io);
 
     const child_session = blk: {
-        const guard = harness.core.status_lock.lock(io);
+        const guard = harness.core.status.lock(io);
         defer guard.unlock(io);
-        const child = harness.core.sessionWith(child_id).?;
+        const child = guard.value.sessionWith(&harness.core.root, child_id).?;
         try testing.expectEqual(@as(u32, 1), child.history_readers);
         break :blk child;
     };
@@ -36237,9 +36266,9 @@ test "child unload waits until an active replay worker finishes" {
     gate.release.set(io);
     try viewer.waitFor(.replay_ended, 1);
 
-    const guard = harness.core.status_lock.lock(io);
+    const guard = harness.core.status.lock(io);
     defer guard.unlock(io);
-    const child = harness.core.sessionWith(child_id).?;
+    const child = guard.value.sessionWith(&harness.core.root, child_id).?;
     try testing.expectEqual(@as(u32, 0), child.history_readers);
 }
 

@@ -106,9 +106,9 @@ core: *Core,
 /// Guards mutations and cross-task snapshots of `history` and `loaded`.
 history_state: Locked(HistoryState) = .init(.{}),
 /// Running history queries. While it is above zero, the history stays loaded
-/// and the session is not freed. Guarded by `Core.status_lock`.
+/// and the session is not freed. Guarded by `Core.status`.
 history_readers: u32 = 0,
-/// `unload` found running queries. Guarded by `Core.status_lock`.
+/// `unload` found running queries. Guarded by `Core.status`.
 unload_deferred: bool = false,
 /// Append-only line index of `journal` for incremental history queries.
 history_index: Locked(Journal.HistoryIndex) = .init(.{}),
@@ -134,22 +134,19 @@ last_prompt: LastPrompt = .{},
 used: meter.Used = .{},
 agent_used: meter.Used = .{},
 /// The agent's last request that reported usage. Null until one did.
-/// Guarded by the core's `usage_lock`.
+/// Guarded by `core.status`.
 last: ?Core.Last = null,
 /// The agent the session runs. Null for the core's root agent.
 agent: ?*const agents.Definition = null,
-/// The model and level of the next request. Guarded by the core's
-/// `status_lock`.
+/// The model and level of the next request. Guarded by `core.status`.
 selection: Core.Selection,
 /// The actions that the agent can run now: core actions first, then
-/// extension actions. Guarded by the core's `status_lock`, owned by
-/// `core.gpa`.
+/// extension actions. Guarded by `core.status`, owned by `core.gpa`.
 available: []actions.Available = &.{},
-/// How many of `available` are core actions. Guarded by the core's
-/// `status_lock`.
+/// How many of `available` are core actions. Guarded by `core.status`.
 core_actions: usize = 0,
 /// The running calls and their actions, in the order they started.
-/// Guarded by the core's `status_lock`, owned by `core.gpa`.
+/// Guarded by `core.status`, owned by `core.gpa`.
 running_calls: []const Core.RunningCall = &.{},
 /// Ends the session's run.
 abort: Latch = .{},
@@ -177,13 +174,13 @@ quiet: bool = false,
 hidden: bool = false,
 lifetime: Lifetime = .session,
 /// Usage that no journal on disk holds yet. Empty when `lifetime` is
-/// `.session`. Guarded by the core's `usage_lock`.
+/// `.session`. Guarded by `core.status`.
 unsaved_used: meter.Used = .{},
-/// The title of the agent, for the user. Guarded by `core.status_lock`,
+/// The title of the agent, for the user. Guarded by `core.status`,
 /// owned by `core.gpa`.
 title: []u8 = &.{},
 /// Whether `title` changed since it was last written to `journal`. Guarded by
-/// `core.status_lock`.
+/// `core.status`.
 title_dirty: bool = false,
 /// The agent's variables. They stay while its history is unloaded.
 vars: Vars,
@@ -289,15 +286,15 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     }
     self.lifetime = options.lifetime;
     try self.assignId();
-    const status_guard = core.status_lock.lock(core.io);
+    const status_guard = core.status.lock(core.io);
     defer status_guard.unlock(core.io);
     try create_tw.check(.append_session);
-    try core.sessions.append(gpa, self);
+    try status_guard.value.sessions.append(gpa, self);
     return self;
 }
 
 /// Makes the session of a child agent from its file, without its history,
-/// and adds it to `core.sessions`. It runs in the file's last working
+/// and adds it to `core.status`. It runs in the file's last working
 /// directory. Takes ownership of `options.file`. `load` reads the history.
 pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session {
     const gpa = core.gpa;
@@ -313,10 +310,10 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
     self.agent_used = try meter.cloneUsed(gpa, options.loaded.used);
     if (options.loaded.last_request) |last| {
         const window = window: {
-            const status_guard = core.status_lock.lock(core.io);
+            const status_guard = core.status.lock(core.io);
             defer status_guard.unlock(core.io);
-            const index = models.indexOf(core.models, last.model) orelse break :window 0;
-            break :window core.models[index].context_window;
+            const index = models.indexOf(status_guard.value.models, last.model) orelse break :window 0;
+            break :window status_guard.value.models[index].context_window;
         };
         self.keepLast(last.model, last.usage, .{ .tokens = last.usage.total(), .window = window });
     }
@@ -331,11 +328,11 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
         self.moveTo(cwd) catch {};
         self.setJournaledCwd(self.place.cwd);
     }
-    const status_guard = core.status_lock.lock(core.io);
+    const status_guard = core.status.lock(core.io);
     defer status_guard.unlock(core.io);
-    try core.sessions.ensureUnusedCapacity(gpa, 1);
+    try status_guard.value.sessions.ensureUnusedCapacity(gpa, 1);
     self.useFile(options.file);
-    core.sessions.appendAssumeCapacity(self);
+    status_guard.value.sessions.appendAssumeCapacity(self);
     return self;
 }
 
@@ -348,7 +345,7 @@ pub fn isLoaded(self: *Session) bool {
 
 /// Whether a history query runs. Callable from any task.
 pub fn readingHistory(self: *const Session) bool {
-    const status_guard = self.core.status_lock.lock(self.core.io);
+    const status_guard = self.core.status.lock(self.core.io);
     defer status_guard.unlock(self.core.io);
     return self.history_readers > 0;
 }
@@ -356,7 +353,7 @@ pub fn readingHistory(self: *const Session) bool {
 /// Returns true when a history query runs and marks the session so
 /// `endHistoryRead` posts `history_released` once the last query finishes.
 pub fn deferIfReadingHistory(self: *Session) bool {
-    const status_guard = self.core.status_lock.lock(self.core.io);
+    const status_guard = self.core.status.lock(self.core.io);
     defer status_guard.unlock(self.core.io);
     if (self.history_readers == 0) return false;
     self.unload_deferred = true;
@@ -368,14 +365,14 @@ pub fn deferIfReadingHistory(self: *Session) bool {
 /// `history_released` once it finishes and returns false.
 pub fn tryDetach(self: *Session) bool {
     const core = self.core;
-    const status_guard = core.status_lock.lock(core.io);
+    const status_guard = core.status.lock(core.io);
     defer status_guard.unlock(core.io);
     if (self.history_readers > 0) {
         self.unload_deferred = true;
         return false;
     }
-    if (std.mem.findScalar(*Session, core.sessions.items, self)) |index| {
-        _ = core.sessions.orderedRemove(index);
+    if (std.mem.findScalar(*Session, status_guard.value.sessions.items, self)) |index| {
+        _ = status_guard.value.sessions.orderedRemove(index);
     }
     return true;
 }
@@ -384,10 +381,10 @@ pub fn tryDetach(self: *Session) bool {
 pub fn destroyDetached(self: *Session) void {
     const core = self.core;
     {
-        const status_guard = core.status_lock.lock(core.io);
+        const status_guard = core.status.lock(core.io);
         defer status_guard.unlock(core.io);
         assert(self.history_readers == 0);
-        assert(std.mem.findScalar(*Session, core.sessions.items, self) == null);
+        assert(std.mem.findScalar(*Session, status_guard.value.sessions.items, self) == null);
     }
     self.deinit();
     core.gpa.destroy(self);
@@ -409,7 +406,7 @@ pub fn unload(self: *Session) void {
     assert(self.turn_context == null);
     assert(self.batch == null);
     const io = self.core.io;
-    const status_guard = self.core.status_lock.lock(io);
+    const status_guard = self.core.status.lock(io);
     defer status_guard.unlock(io);
     if (self.history_readers > 0) {
         self.unload_deferred = true;
@@ -436,7 +433,7 @@ pub fn load(self: *Session) !void {
     const core = self.core;
     const journal = self.journal.?;
     {
-        const status_guard = core.status_lock.lock(core.io);
+        const status_guard = core.status.lock(core.io);
         defer status_guard.unlock(core.io);
         var loaded = try journal.openAgent(core.gpa, core.io, core.session_dir.?, core.id, self.number, null);
         errdefer journal.close();
@@ -467,10 +464,10 @@ pub fn load(self: *Session) !void {
 pub fn destroy(self: *Session) void {
     const core = self.core;
     {
-        const status_guard = core.status_lock.lock(core.io);
+        const status_guard = core.status.lock(core.io);
         defer status_guard.unlock(core.io);
-        const index = std.mem.findScalar(*Session, core.sessions.items, self).?;
-        _ = core.sessions.orderedRemove(index);
+        const index = std.mem.findScalar(*Session, status_guard.value.sessions.items, self).?;
+        _ = status_guard.value.sessions.orderedRemove(index);
         while (self.history_readers > 0) status_guard.waitUncancelable(core.io);
     }
     self.deinit();
@@ -509,7 +506,7 @@ pub fn flushTitle(self: *Session) void {
     if (!self.history_state.inner.loaded) return;
     const gpa = self.core.gpa;
     const text = blk: {
-        const status_guard = self.core.status_lock.lock(self.core.io);
+        const status_guard = self.core.status.lock(self.core.io);
         defer status_guard.unlock(self.core.io);
         if (!self.title_dirty) return;
         self.title_dirty = false;
@@ -2086,7 +2083,7 @@ pub fn pruneStaleLeft(self: *Session) void {
     var dropped: [left_places_max]*Place = undefined;
     var count: usize = 0;
     {
-        const status_guard = core.status_lock.lock(core.io);
+        const status_guard = core.status.lock(core.io);
         defer status_guard.unlock(core.io);
         var i: usize = 0;
         while (i < self.left.items.len) {
@@ -2107,7 +2104,7 @@ fn swapPlace(self: *Session, cwd: []const u8) !void {
     const place = try core.placeFor(cwd);
     var to_leave: ?*Place = null;
     {
-        const status_guard = core.status_lock.lock(core.io);
+        const status_guard = core.status.lock(core.io);
         defer status_guard.unlock(core.io);
         if (place == self.place) {
             to_leave = place;
@@ -2566,7 +2563,7 @@ pub fn recordAuxiliaryUsage(self: *Session, used: Core.AuxiliaryUsage) void {
     if (self.recorder()) |journal| self.keep(journal.auxiliaryUsage(used.model, used.usage, used.cost_usd, used.time));
 }
 
-/// Keeps the last request. The caller holds the core's `usage_lock`.
+/// Keeps the last request. The caller holds `core.status` or owns an unpublished session.
 pub fn keepLast(self: *Session, model: []const u8, request: provider.Usage, context: ?Core.ContextSize) void {
     const gpa = self.core.gpa;
     const name = gpa.dupe(u8, model) catch return;

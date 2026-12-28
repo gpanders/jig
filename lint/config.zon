@@ -243,8 +243,5 @@
             "providers/testing.zig",
             "tui/view/testing.zig",
         },
-        .baseline = .{
-            .{ .path = "core/core.zig", .uses = 2 },
-        },
     },
 }

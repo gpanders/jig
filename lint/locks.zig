@@ -5,7 +5,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
-const Baseline = @import("Baseline.zig");
 const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
@@ -15,17 +14,9 @@ pub const name = "locks";
 pub const Config = struct {
     root: []const u8,
     skip: []const []const u8 = &.{},
-    baseline: []const Baseline.Count = &.{},
 };
 
 const code = "J012";
-
-const void_baseline: Baseline = .{
-    .code = code,
-    .subject = "Locked(void)",
-    .fix = "wrap protected state inside Locked(T), or justify external I/O serialization " ++
-        "with '// lint-ignore: J012 -- <reason>'",
-};
 
 const Span = struct {
     first: Ast.TokenIndex,
@@ -40,14 +31,10 @@ pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !v
     const arena = ctx.arena;
     const io = ctx.io;
     const sources = try Source.all(arena, io, config.root);
-    var table: Baseline.Table = .{ .ctx = ctx, .path = ctx.config_path, .section = name, .key = "uses" };
     for (sources) |source| {
         if (isSkipped(config, source.path)) continue;
-        if (try checkFile(arena, config, source.path, source.ast, findings)) |count| {
-            try table.lower(source.path, count, findings);
-        }
+        try checkFile(arena, config, source.path, source.ast, findings);
     }
-    try table.missing(code, config.root, config.baseline, sources, findings);
 }
 
 fn isSkipped(config: Config, path: []const u8) bool {
@@ -64,7 +51,7 @@ fn checkFile(
     path: []const u8,
     ast: Ast,
     findings: *std.ArrayList(Finding),
-) !?usize {
+) !void {
     const full_path = try arena.print("{s}/{s}", .{ config.root, path });
     var tests: std.ArrayList(Span) = .empty;
     var defers: std.ArrayList(Span) = .empty;
@@ -102,18 +89,17 @@ fn checkFile(
     const justified = try justifiedLines(arena, ast);
     try checkBareTypes(arena, full_path, ast, tests.items, justified, findings);
     try checkLockDiscipline(arena, full_path, ast, tests.items, defers.items, justified, findings);
-    var void_uses: std.ArrayList(Ast.TokenIndex) = .empty;
     try checkVoidLocks(
         arena,
+        full_path,
         ast,
         tests.items,
         justified,
         guard_calls.items,
         locked_modules.items,
         locked_aliases.items,
-        &void_uses,
+        findings,
     );
-    return try void_baseline.check(arena, config.baseline, config.root, path, ast, void_uses.items, findings);
 }
 
 fn collectLockedAlias(
@@ -151,13 +137,14 @@ fn isLockedImport(ast: Ast, node: Ast.Node.Index) bool {
 
 fn checkVoidLocks(
     arena: Allocator,
+    path: []const u8,
     ast: Ast,
     tests: []const Span,
     justified: []const usize,
     guard_calls: []const Ast.Node.Index,
     locked_modules: []const []const u8,
     locked_aliases: []const []const u8,
-    uses: *std.ArrayList(Ast.TokenIndex),
+    findings: *std.ArrayList(Finding),
 ) Allocator.Error!void {
     const token_tags = ast.tokens.items(.tag);
     for (ast.nodes.items(.tag), 0..) |_, index| {
@@ -175,7 +162,13 @@ fn checkVoidLocks(
         if (within(tests, first_tok)) continue;
         const line = ast.tokenLocation(0, first_tok).line + 1;
         if (isJustified(justified, line)) continue;
-        try uses.append(arena, first_tok);
+        try findings.append(arena, .{
+            .code = code,
+            .path = path,
+            .line = line,
+            .message = "wrap protected state inside Locked(T), or justify external I/O serialization " ++
+                "with '// lint-ignore: J012 -- <reason>'",
+        });
     }
 }
 
@@ -482,16 +475,12 @@ const testing = std.testing;
 
 const test_config: Config = .{ .root = "src" };
 
-fn findingsOfWith(arena: Allocator, config: Config, path: []const u8, source: [:0]const u8) ![]const Finding {
+fn findingsOf(arena: Allocator, path: []const u8, source: [:0]const u8) ![]const Finding {
     const ast: Ast = try .parse(arena, source, .{});
     var findings: std.ArrayList(Finding) = .empty;
-    _ = try checkFile(arena, config, path, ast, &findings);
+    try checkFile(arena, test_config, path, ast, &findings);
     std.mem.sort(Finding, findings.items, {}, Finding.lessThan);
     return findings.items;
-}
-
-fn findingsOf(arena: Allocator, path: []const u8, source: [:0]const u8) ![]const Finding {
-    return findingsOfWith(arena, test_config, path, source);
 }
 
 test "bare Io.Mutex and Io.Condition outside tests fail, while tests and justified uses pass" {
@@ -583,7 +572,7 @@ test "lock acquisitions require immediate defer guard.unlock and reject manual u
     try testing.expectEqual(33, found[4].line);
 }
 
-test "unjustified Locked(void) outside tests fails unless justified or within baseline" {
+test "unjustified Locked(void) outside tests fails unless justified" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -613,21 +602,9 @@ test "unjustified Locked(void) outside tests fails unless justified or within ba
         \\
     ;
     const found = try findingsOf(arena, "core/x.zig", source);
-    try testing.expectEqual(1, found.len);
+    try testing.expectEqual(4, found.len);
     try testing.expectEqual(8, found[0].line);
-    try testing.expect(std.mem.find(u8, found[0].message, "4 uses of Locked(void)") != null);
-
-    const exact_cfg: Config = .{
-        .root = "src",
-        .baseline = &.{.{ .path = "core/x.zig", .uses = 4 }},
-    };
-    try testing.expectEqual(0, (try findingsOfWith(arena, exact_cfg, "core/x.zig", source)).len);
-
-    const lower_cfg: Config = .{
-        .root = "src",
-        .baseline = &.{.{ .path = "core/x.zig", .uses = 5 }},
-    };
-    const lowered = try findingsOfWith(arena, lower_cfg, "core/x.zig", source);
-    try testing.expectEqual(1, lowered.len);
-    try testing.expect(std.mem.find(u8, lowered[0].message, "lower it in lint/config.zon") != null);
+    try testing.expectEqual(9, found[1].line);
+    try testing.expectEqual(10, found[2].line);
+    try testing.expectEqual(11, found[3].line);
 }

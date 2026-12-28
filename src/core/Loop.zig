@@ -1553,8 +1553,8 @@ pub const Node = struct {
         const core = self.loop.core;
         const selected = core.selectionWith(self.id) orelse return agent;
         const index = selected.model orelse return agent;
-        agent.model = core.full_names[index];
-        agent.level = if (models.reasons(&core.models[index])) selected.level else null;
+        agent.model = core.status.inner.full_names[index];
+        agent.level = if (models.reasons(&core.status.inner.models[index])) selected.level else null;
         return agent;
     }
 
@@ -2032,9 +2032,10 @@ pub fn main(core: *Core, root: *Session) void {
             .chosen => |agent| {
                 defer core.gpa.free(agent);
                 const selected: ?Core.Selection = selected: {
-                    const status_guard = core.status_lock.lock(core.io);
+                    const status_guard = core.status.lock(core.io);
                     defer status_guard.unlock(core.io);
-                    break :selected (core.sessionWith(agent) orelse break :selected null).selection;
+                    break :selected (status_guard.value.sessionWith(&core.root, agent) orelse break :selected null)
+                        .selection;
                 };
                 if (std.mem.eql(u8, agent, core.id)) self.disarmCacheWarm();
                 if (selected) |now| self.announce(agent, now);
@@ -3508,9 +3509,9 @@ fn publishFor(self: *Loop, agent: *Node, force: bool) void {
             deep.deinit(core.gpa, copy);
             return self.lose(agent, .actions);
         };
-        const status_guard = core.status_lock.lock(core.io);
+        const status_guard = core.status.lock(core.io);
         defer status_guard.unlock(core.io);
-        if (core.sessionWith(agent.id)) |session| {
+        if (status_guard.value.sessionWith(&core.root, agent.id)) |session| {
             deep.deinit(core.gpa, session.available);
             session.available = shared;
             session.core_actions = builtin.len;
@@ -3525,9 +3526,9 @@ fn publishFor(self: *Loop, agent: *Node, force: bool) void {
 /// when they changed.
 fn publishCalls(self: *Loop, agent: *const Node) void {
     const core = self.core;
-    const status_guard = core.status_lock.lock(core.io);
+    const status_guard = core.status.lock(core.io);
     defer status_guard.unlock(core.io);
-    const session = core.sessionWith(agent.id) orelse return;
+    const session = status_guard.value.sessionWith(&core.root, agent.id) orelse return;
     var count: usize = 0;
     const same = for (self.calls.running.items) |call| {
         if (call.agent != agent) continue;
@@ -3950,7 +3951,7 @@ const max_transcribe_workers: u32 = 4;
 /// Whether a transcription model other than the active one can be selected.
 fn canSwitchTranscriptionModel(self: *Loop) bool {
     const core = self.core;
-    if (core.transcription_model == .disabled) return false;
+    if (core.status.inner.transcription_model == .disabled) return false;
     return core.countTranscriptionModels() > @intFromBool(core.hasTranscriptionModel());
 }
 
@@ -3971,9 +3972,9 @@ fn setTranscriptionModel(self: *Loop, args_json: []const u8) ActionRun {
     if (std.mem.eql(u8, wanted, actions.SetTranscriptionModelArgs.automatic)) {
         core.setTranscriptionModel(.auto) catch return .busy;
     } else {
-        const index = models.indexOf(core.models, wanted) orelse return .invalid;
-        if (!core.usableTranscription(&core.models[index])) return .invalid;
-        core.setTranscriptionModel(.{ .named = core.full_names[index] }) catch return .busy;
+        const index = models.indexOf(core.status.inner.models, wanted) orelse return .invalid;
+        if (!core.usableTranscription(&core.status.inner.models[index])) return .invalid;
+        core.setTranscriptionModel(.{ .named = core.status.inner.full_names[index] }) catch return .busy;
     }
     self.flushVars(self.rootAgent());
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| self.lose(self.rootAgent(), .models);
@@ -3995,18 +3996,19 @@ fn answerTranscriptionModelOptions(self: *Loop, reply: Reply) ActionRun {
 fn transcriptionModelOptions(self: *Loop, arena: Allocator) Allocator.Error!actions.OptionsResult {
     const core = self.core;
     const automatic = core.automaticTranscriptionModel();
-    const current: ?usize = switch (core.transcription_model) {
-        .named => |name| models.indexOf(core.models, name),
+    const state = &core.status.inner;
+    const current: ?usize = switch (state.transcription_model) {
+        .named => |name| models.indexOf(state.models, name),
         .auto, .disabled => null,
     };
     var options: std.ArrayList(actions.ParamOption) = .empty;
     try options.append(arena, .{
         .label = "Automatic",
-        .detail = if (automatic) |index| core.full_names[index] else "",
+        .detail = if (automatic) |index| state.full_names[index] else "",
         .value = .{ .text = "\"" ++ actions.SetTranscriptionModelArgs.automatic ++ "\"" },
     });
     var selected: u32 = 0;
-    for (core.models, core.full_names, 0..) |*entry, name, index| {
+    for (state.models, state.full_names, 0..) |*entry, name, index| {
         if (!core.usableTranscription(entry)) continue;
         if (index == current) selected = @intCast(options.items.len);
         try options.append(arena, .{
@@ -4072,7 +4074,7 @@ fn startTranscribePrompt(
     }
     if (!core.hasTranscriptionModel()) {
         queued.deinit(core.gpa);
-        const msg = if (core.transcription_model == .disabled)
+        const msg = if (core.status.inner.transcription_model == .disabled)
             "transcription is disabled"
         else
             "no transcription model is available";
@@ -4791,9 +4793,9 @@ fn forceForRestart(self: *Loop) void {
     self.cancelDialogs();
     self.failUiActions(true);
     {
-        const status_guard = core.status_lock.lock(core.io);
+        const status_guard = core.status.lock(core.io);
         defer status_guard.unlock(core.io);
-        for (core.sessions.items) |session| {
+        for (status_guard.value.sessions.items) |session| {
             session.restart_interrupted.store(true, .release);
             session.abort.set(core.io);
         }
@@ -4983,7 +4985,7 @@ fn restart(self: *Loop) void {
         return self.sendNotice(.err, "cannot restart: busy");
     }
     const current = self.selection();
-    const model = if (current.model) |index| self.core.full_names[index] else null;
+    const model = if (current.model) |index| self.core.status.inner.full_names[index] else null;
     const has_file = if (self.core.root.journal) |journal| journal.hasFile() else false;
     const kept = if (self.core.recorded() and has_file) self.core.id else "";
     const restart_id = if (kept.len > 0) self.recordRestartJournals() catch |err| {
@@ -5067,9 +5069,9 @@ fn clearRestartState(self: *Loop, resume_paused: bool) void {
     self.core.jobs.setRestartYield(false);
     self.core.jobs.cancelPreparation();
     {
-        const status_guard = self.core.status_lock.lock(self.core.io);
+        const status_guard = self.core.status.lock(self.core.io);
         defer status_guard.unlock(self.core.io);
-        for (self.core.sessions.items) |session| session.restart_interrupted.store(false, .release);
+        for (status_guard.value.sessions.items) |session| session.restart_interrupted.store(false, .release);
     }
     self.wakeHeld();
     self.tree.lockPointers();
@@ -5100,11 +5102,11 @@ fn selectionOf(self: *Loop, agent: *const Node) Core.Selection {
 
 fn selectionUsable(self: *Loop, agent: *const Node) bool {
     const index = self.selectionOf(agent).model orelse return false;
-    return self.core.usable(&self.core.models[index]);
+    return self.core.usable(&self.core.status.inner.models[index]);
 }
 
 fn selectable(self: *Loop, index: usize) bool {
-    return self.core.usable(&self.core.models[index]);
+    return self.core.usable(&self.core.status.inner.models[index]);
 }
 
 fn replaceModels(
@@ -5116,40 +5118,41 @@ fn replaceModels(
     const core = self.core;
     if (entries.len > std.math.maxInt(u16)) return self.sendNotice(.err, "the new list has too many models");
     const old_name, const kept, const selected = swap: {
-        const status_guard = core.status_lock.lock(core.io);
+        const status_guard = core.status.lock(core.io);
         defer status_guard.unlock(core.io);
+        const state = status_guard.value;
         const given = if (models.indexOf(entries, fallback)) |at| if (core.usable(&entries[at])) at else null else null;
         const usable = given orelse for (entries, 0..) |*entry, at| {
             if (core.usable(entry)) break at;
         } else null;
-        const root_name = nameOf(core, core.root.selection);
+        const root_name = nameOf(state, core.root.selection);
         const kept = keptIndex(core, entries, full_names, root_name);
         const root_index = kept orelse usable;
         if (root_index == null) {
-            const had_usable = if (core.root.selection.model) |index| core.usable(&core.models[index]) else false;
+            const had_usable = if (core.root.selection.model) |index| core.usable(&state.models[index]) else false;
             if (had_usable) break :swap .{ root_name, kept, null };
-            for (core.sessions.items) |session| {
+            for (state.sessions.items) |session| {
                 session.selection = .{
                     .model = null,
                     .level = session.selection.wanted,
                     .wanted = session.selection.wanted,
                 };
             }
-            core.models = entries;
-            core.full_names = full_names;
+            state.models = entries;
+            state.full_names = full_names;
             break :swap .{ root_name, kept, core.root.selection };
         }
-        for (core.sessions.items) |session| {
+        for (state.sessions.items) |session| {
             const now = session.selection;
-            const at = keptIndex(core, entries, full_names, nameOf(core, now)) orelse usable orelse root_index.?;
+            const at = keptIndex(core, entries, full_names, nameOf(state, now)) orelse usable orelse root_index.?;
             session.selection = .{
                 .model = @intCast(at),
                 .level = models.clamp(&entries[at], now.wanted),
                 .wanted = now.wanted,
             };
         }
-        core.models = entries;
-        core.full_names = full_names;
+        state.models = entries;
+        state.full_names = full_names;
         break :swap .{ root_name, kept, core.root.selection };
     };
     const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
@@ -5183,8 +5186,8 @@ fn replaceModels(
 }
 
 /// The full name of the model of `selected`, or empty for none.
-fn nameOf(core: *const Core, selected: Core.Selection) []const u8 {
-    return if (selected.model) |index| core.full_names[index] else "";
+fn nameOf(state: *const Core.StatusState, selected: Core.Selection) []const u8 {
+    return if (selected.model) |index| state.full_names[index] else "";
 }
 
 /// The index in `entries` of the model named `name`. Null when it has none
@@ -5264,9 +5267,9 @@ fn flushVars(self: *Loop, agent: *Node) void {
 fn sendSelection(self: *Loop, agent: []const u8, selected: Core.Selection) void {
     const index = selected.model orelse return;
     const gpa = self.core.gpa;
-    const entry = &self.core.models[index];
+    const entry = &self.core.status.inner.models[index];
     const id = gpa.dupe(u8, agent) catch return self.clients.lose(agent, .selection);
-    const model = gpa.dupe(u8, self.core.full_names[index]) catch {
+    const model = gpa.dupe(u8, self.core.status.inner.full_names[index]) catch {
         gpa.free(id);
         return self.clients.lose(agent, .selection);
     };
@@ -5567,8 +5570,8 @@ fn sendUiNotes(self: *Loop, peer: Peer) void {
 fn describeSession(self: *Loop) protocol.Session {
     const gpa = self.core.gpa;
     const selected = self.selection();
-    const entry: ?*const models.Entry = if (selected.model) |index| &self.core.models[index] else null;
-    const name = if (selected.model) |index| self.core.full_names[index] else "";
+    const entry: ?*const models.Entry = if (selected.model) |index| &self.core.status.inner.models[index] else null;
+    const name = if (selected.model) |index| self.core.status.inner.full_names[index] else "";
     const model = gpa.dupe(u8, name) catch return .{ .model = "", .cwd = "" };
     const cwd = self.core.rootCwd(gpa) catch {
         gpa.free(model);
@@ -5597,10 +5600,11 @@ fn choices(self: *Loop) Allocator.Error![]const protocol.Session.Choice {
         }
         list.deinit(gpa);
     }
-    for (self.core.models, 0..) |*entry, index| {
+    const state = &self.core.status.inner;
+    for (state.models, 0..) |*entry, index| {
         const is_chat = self.selectable(index);
         const is_transcription = !is_chat and
-            self.core.transcription_model != .disabled and
+            state.transcription_model != .disabled and
             self.core.usableTranscription(entry);
         if (!is_chat and !is_transcription) continue;
         var levels: std.ArrayList(protocol.Level) = .empty;
@@ -5610,7 +5614,7 @@ fn choices(self: *Loop) Allocator.Error![]const protocol.Session.Choice {
                 if (entry.levels.get(level) != null) try levels.append(gpa, level);
             }
         }
-        const name = try gpa.dupe(u8, self.core.full_names[index]);
+        const name = try gpa.dupe(u8, state.full_names[index]);
         errdefer gpa.free(name);
         try list.append(gpa, .{
             .name = name,
@@ -7477,9 +7481,9 @@ fn workEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.M
 
 fn abortAll(self: *Loop) void {
     const core = self.core;
-    const status_guard = core.status_lock.lock(core.io);
+    const status_guard = core.status.lock(core.io);
     defer status_guard.unlock(core.io);
-    for (core.sessions.items) |session| session.abort.set(core.io);
+    for (status_guard.value.sessions.items) |session| session.abort.set(core.io);
 }
 
 fn startCalls(self: *Loop, agent: *Node, index: u32) ?Turn.Event {
