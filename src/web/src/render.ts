@@ -541,6 +541,19 @@ export function readRoleColors(): Record<string, string> {
   return colors;
 }
 
+/**
+ * The attributes of an iframe that shows the artifact document `doc`. The
+ * document cannot read the page or its address, which holds the token. Pass
+ * `src` to `URL.revokeObjectURL` when the iframe is removed.
+ */
+export function artifactFrame(doc: string) {
+  return {
+    sandbox: "allow-scripts",
+    referrerpolicy: "no-referrer",
+    src: URL.createObjectURL(new Blob([doc], { type: "text/html;charset=utf-8" })),
+  } as const;
+}
+
 /** Wraps an artifact in a static host page with a full-viewport sandboxed iframe for opening in a tab. */
 export function wrapStandaloneTabDocument(
   content: string,

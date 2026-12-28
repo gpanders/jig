@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { readThemeVars, wrapArtifactDocument, wrapStandaloneTabDocument } from "../render.ts";
+  import { artifactFrame, readThemeVars, wrapArtifactDocument, wrapStandaloneTabDocument } from "../render.ts";
 
   let {
     html,
@@ -36,7 +36,8 @@
   let frameLoaded = false;
   let loadGen = 0;
 
-  const srcdoc = $derived(wrapArtifactDocument(html, kind, nonce, readThemeVars()));
+  const doc = $derived(wrapArtifactDocument(html, kind, nonce, readThemeVars()));
+  const frame = $derived(artifactFrame(doc));
   const frameHeight = $derived(Math.max(80, Math.min(measured, expanded ? 4000 : 600)));
   const shownCaption = $derived(caption && caption !== heading ? caption : "");
 
@@ -56,9 +57,10 @@
   }
 
   $effect(() => {
-    void srcdoc;
+    const { src } = frame;
     frameLoaded = false;
     loadGen += 1;
+    return () => URL.revokeObjectURL(src);
   });
 
   $effect(() => {
@@ -137,15 +139,16 @@
     {/if}
     <button type="button" class="action" onclick={openInTab}>Open</button>
   </div>
-  <iframe
-    bind:this={iframe}
-    class="artifact-frame"
-    sandbox="allow-scripts"
-    {srcdoc}
-    onload={onLoad}
-    title={heading || caption || "Artifact"}
-    style:height={fill ? undefined : `${frameHeight}px`}
-  ></iframe>
+  {#key doc}
+    <iframe
+      bind:this={iframe}
+      class="artifact-frame"
+      {...frame}
+      onload={onLoad}
+      title={heading || caption || "Artifact"}
+      style:height={fill ? undefined : `${frameHeight}px`}
+    ></iframe>
+  {/key}
 </div>
 
 <style>

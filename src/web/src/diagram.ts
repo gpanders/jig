@@ -1,6 +1,6 @@
 import type { Colors, Conversions, Render } from "./conversions.svelte.ts";
 import { type Measure, Mermaid } from "./mermaid.ts";
-import { readThemeVars, renderMarkdownBlocks, wrapArtifactDocument } from "./render.ts";
+import { artifactFrame, readThemeVars, renderMarkdownBlocks, wrapArtifactDocument } from "./render.ts";
 
 let mermaid: Mermaid | null = null;
 let loading: Promise<Mermaid | null> | null = null;
@@ -105,6 +105,7 @@ function define() {
       this.#visible = false;
       this.#cancel();
       this.#asked = null;
+      if (this.#frame) this.#replace(null);
       window.removeEventListener("message", this.#resizeFrame);
     }
 
@@ -149,9 +150,9 @@ function define() {
       } else if (mime === "text/html") {
         const nonce = crypto.randomUUID?.() ?? String(Math.random());
         const iframe = document.createElement("iframe");
-        iframe.setAttribute("sandbox", "allow-scripts");
         iframe.title = "Diagram";
-        iframe.srcdoc = wrapArtifactDocument(data, "html", nonce, readThemeVars());
+        const frame = artifactFrame(wrapArtifactDocument(data, "html", nonce, readThemeVars()));
+        for (const [name, value] of Object.entries(frame)) iframe.setAttribute(name, value);
         this.#replace(iframe);
         this.#frame = { window: iframe.contentWindow, nonce, iframe };
       } else if (mime === "text/vnd.mermaid") {
@@ -174,6 +175,7 @@ function define() {
     }
 
     #replace(shown: HTMLElement | null) {
+      if (this.#frame) URL.revokeObjectURL(this.#frame.iframe.src);
       this.#frame = null;
       this.#converted.replaceChildren(...(shown ? [shown] : []));
     }

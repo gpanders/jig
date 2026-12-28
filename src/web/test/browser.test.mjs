@@ -1171,13 +1171,13 @@ test("display tool renders an isolated sandboxed iframe with synced theme vars a
   await until(`document.querySelector("details.display[open] iframe.artifact-frame")`);
   await until(`parseInt(document.querySelector("details.display iframe.artifact-frame").style.height, 10) >= 280`);
 
-  const info = await evaluate(`(() => {
+  const info = await evaluate(`(async () => {
     const frame = document.querySelector("details.display iframe.artifact-frame");
     return {
       title: document.querySelector("details.display .display-title")?.textContent?.trim(),
       sandbox: frame.getAttribute("sandbox"),
       height: parseInt(frame.style.height, 10),
-      hasBgVar: frame.srcdoc.includes("--bg:"),
+      hasBgVar: (await (await fetch(frame.src)).text()).includes("--bg:"),
       sameOriginBlocked: frame.contentDocument === null,
     };
   })()`);
@@ -3200,6 +3200,29 @@ test("a code block shows the form that its converter returns", { skip }, async (
   assert.ok(await evaluate(`[...document.querySelectorAll(".reply jig-diagram pre")].at(-1).checkVisibility()`));
 });
 
+test("an artifact cannot read the page's token or call the API", { skip }, async () => {
+  await load();
+  const { origin, search } = new URL(page);
+  assert.match(search, /^\?token=./);
+  const report = (value) => `<script>${value}.then((seen) => parent.postMessage({ seen }, "*"))</script>`;
+  const addresses = report("Promise.resolve([document.baseURI, document.referrer, location.href])");
+  const large = `<!--${"x".repeat(4 << 20)}-->${addresses}`;
+  const reload = report(`fetch(${JSON.stringify(`${origin}/reload${search}`)}, { method: "POST", mode: "no-cors" }).then(() => [], () => [])`);
+  await evaluate(`(() => {
+    window.sameLoad = true;
+    window.seen = [];
+    addEventListener("message", ({ data }) => data?.seen && seen.push(data.seen));
+    const [stream] = window.streams;
+    const agent = decodeURIComponent(location.hash.slice(1));
+    const parts = ${JSON.stringify([addresses, large, reload])}.map((html, id) => ({ id: String(id), bundle: { "text/html": html } }));
+    stream.onmessage({ data: JSON.stringify({ method: "display", agent, params: { parts, time: Date.now() } }) });
+  })()`);
+  await until(`seen.length === 3`);
+  for (const address of (await evaluate(`seen`)).flat()) assert.ok(!address.includes(search.slice("?token=".length)), address);
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  assert.equal(await evaluate(`window.sameLoad`), true);
+});
+
 test("visible parts request their deferred content and show it", { skip }, async () => {
   await load();
   await evaluate(`tapSend("ping")`);
@@ -3226,7 +3249,7 @@ test("visible parts request their deferred content and show it", { skip }, async
   assert.match(params.options.roles.normal, /^#[0-9a-f]{6}$/);
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><script>parent.hacked = true</script></svg>`;
   await evaluate(`answer(0, ${JSON.stringify({ mime: "image/svg+xml", value: svg, bytes: svg.length })})`);
-  await until(`document.querySelector(".pane iframe[srcdoc*='width=\\"80\\"']")?.getAttribute("sandbox") === "allow-scripts"`);
+  await until(`document.querySelector(".pane iframe[src^='blob:']")?.getAttribute("sandbox") === "allow-scripts"`);
   assert.equal(await evaluate(`paneText(0).includes("[text/csv]")`), false);
   assert.equal(await evaluate(`window.hacked`), undefined);
 
