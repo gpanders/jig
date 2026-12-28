@@ -221,7 +221,7 @@ pub const VTable = struct {
         env: tool_mod.Env,
         call: tool_mod.Call,
         arena: Allocator,
-        to: []const u32,
+        to: []const []const u8,
         text: []const u8,
         interrupt: bool,
     ) tool_mod.Result = null,
@@ -229,14 +229,14 @@ pub const VTable = struct {
         ptr: *anyopaque,
         agent_id: []const u8,
         arena: Allocator,
-        number: u32,
+        target: []const u8,
     ) tool_mod.Result = null,
     wait_agent: ?*const fn (
         ptr: *anyopaque,
         agent_id: []const u8,
         call: tool_mod.Call,
         arena: Allocator,
-        number: u32,
+        target: []const u8,
     ) agent.WaitResult = null,
     acquire_jobs: ?*const fn (ptr: *anyopaque) ?JobsLease = null,
 };
@@ -520,7 +520,7 @@ pub fn sendAgentMessage(
     env: tool_mod.Env,
     call: tool_mod.Call,
     arena: Allocator,
-    to: []const u32,
+    to: []const []const u8,
     text: []const u8,
     interrupt: bool,
 ) tool_mod.Result {
@@ -529,20 +529,20 @@ pub fn sendAgentMessage(
     return func(self.ptr, self.agent_id, env, call, arena, to, text, interrupt);
 }
 
-/// Ends the current run of the agent identified by `number`.
-pub fn interruptAgent(self: Runtime, arena: Allocator, number: u32) tool_mod.Result {
+/// Ends the current run of the agent identified by `target`.
+pub fn interruptAgent(self: Runtime, arena: Allocator, target: []const u8) tool_mod.Result {
     const func = self.vtable.interrupt_agent orelse
         return tool_mod.plainResult(arena, "agents cannot be interrupted here", true);
-    return func(self.ptr, self.agent_id, arena, number);
+    return func(self.ptr, self.agent_id, arena, target);
 }
 
-/// Waits until the agent identified by `number` is quiescent and returns its
+/// Waits until the agent identified by `target` is quiescent and returns its
 /// last reply. When `call.abort` is set, stops the agent and waits for it,
 /// unless jig is stopping.
-pub fn waitAgent(self: Runtime, call: tool_mod.Call, arena: Allocator, number: u32) agent.WaitResult {
+pub fn waitAgent(self: Runtime, call: tool_mod.Call, arena: Allocator, target: []const u8) agent.WaitResult {
     const func = self.vtable.wait_agent orelse
         return .{ .result = tool_mod.plainResult(arena, "agents cannot be waited on here", true) };
-    return func(self.ptr, self.agent_id, call, arena, number);
+    return func(self.ptr, self.agent_id, call, arena, target);
 }
 
 /// Adapts this runtime to a `tools.Notify` sink valid for the lifetime of `self`.

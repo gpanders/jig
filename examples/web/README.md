@@ -14,7 +14,7 @@ To launch the web UI from a running Jig session's command palette, copy `example
 
 ## Fake model
 
-The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent`, `message TO TEXT`, `wait JOB` and `$ COMMAND`. The `tools` script writes `fake.txt` in the working directory. The `agent` script starts a child agent that runs `slow`. The `message` script sends `TEXT` to the agents in `TO`, for example `message 1 check again`. The `wait` script waits on job `JOB` with `job__wait`.
+The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent`, `message TO TEXT`, `wait JOB` and `$ COMMAND`. The `tools` script writes `fake.txt` in the working directory. The `agent` script starts a child agent that runs `slow`. The `message` script sends `TEXT` to the comma-separated agent IDs (or `/N` shorthands) in `TO`, for example `message /1 check again` or `message <session id>/1 check again`. The `wait` script waits on job `JOB` with `job__wait`.
 
 ## Changing the web UI
 

@@ -514,12 +514,12 @@ pub const Host = struct {
             request: Core.SpawnRequest,
         ) Core.SpawnResult = null,
         /// Lets the agent that `spawn` started leave the tree once its work ends.
-        release: ?*const fn (ctx: *anyopaque, number: u32) void = null,
+        release: ?*const fn (ctx: *anyopaque, agent: []const u8) void = null,
         send: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
             caller: ?[]const u8,
-            to: []const u32,
+            to: []const []const u8,
             payload: *const Core.Sending.Payload,
             interrupt: bool,
         ) tools.Result = null,
@@ -527,7 +527,7 @@ pub const Host = struct {
             ctx: *anyopaque,
             arena: Allocator,
             from: ?[]const u8,
-            number: u32,
+            target: []const u8,
             abort: *const Latch,
             cancel: ?*const Latch,
         ) Core.WaitResult = null,
@@ -535,14 +535,14 @@ pub const Host = struct {
             ctx: *anyopaque,
             arena: Allocator,
             caller: ?[]const u8,
-            number: u32,
+            target: []const u8,
             reason: ?[]const u8,
         ) tools.Result = null,
         stop: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
             caller: ?[]const u8,
-            number: u32,
+            target: []const u8,
         ) tools.Result = null,
         open_dialog: ?*const fn (
             ctx: *anyopaque,
@@ -757,15 +757,15 @@ pub const Host = struct {
             return coreOf(ctx).spawnFrom(arena, agent, request);
         }
 
-        fn runRelease(ctx: *anyopaque, number: u32) void {
-            coreOf(ctx).releaseAgent(number);
+        fn runRelease(ctx: *anyopaque, agent: []const u8) void {
+            coreOf(ctx).releaseAgent(agent);
         }
 
         fn runSend(
             ctx: *anyopaque,
             arena: Allocator,
             agent: ?[]const u8,
-            to: []const u32,
+            to: []const []const u8,
             payload: *const Core.Sending.Payload,
             interrupt: bool,
         ) tools.Result {
@@ -776,30 +776,30 @@ pub const Host = struct {
             ctx: *anyopaque,
             arena: Allocator,
             agent: ?[]const u8,
-            number: u32,
+            target: []const u8,
             abort: *const Latch,
             cancel: ?*const Latch,
         ) Core.WaitResult {
-            return coreOf(ctx).waitOutcome(arena, agent, number, abort, cancel);
+            return coreOf(ctx).waitOutcome(arena, agent, target, abort, cancel);
         }
 
         fn runInterrupt(
             ctx: *anyopaque,
             arena: Allocator,
             agent: ?[]const u8,
-            number: u32,
+            target: []const u8,
             reason: ?[]const u8,
         ) tools.Result {
-            return coreOf(ctx).interruptFrom(arena, agent, number, reason);
+            return coreOf(ctx).interruptFrom(arena, agent, target, reason);
         }
 
         fn runStop(
             ctx: *anyopaque,
             arena: Allocator,
             agent: ?[]const u8,
-            number: u32,
+            target: []const u8,
         ) tools.Result {
-            return coreOf(ctx).stopFrom(arena, agent, number);
+            return coreOf(ctx).stopFrom(arena, agent, target);
         }
 
         fn runOpenDialog(ctx: *anyopaque, dialog: dialogs.Dialog, handler: dialogs.Handler) Allocator.Error!u32 {
@@ -4033,17 +4033,17 @@ fn parseCompactInstructions(state: State, arena: Allocator) []const u8 {
 const SpawnHold = struct {
     owned: Host.Job.Owned = .{ .end = end },
     host: *Host,
-    number: u32,
+    agent: []const u8,
 
     fn end(ptr: *Host.Job.Owned, _: Io) void {
         const self: *SpawnHold = @fieldParentPtr("owned", ptr);
         const release = self.host.core.release orelse return;
-        release(self.host.core.ctx, self.number);
+        release(self.host.core.ctx, self.agent);
     }
 };
 
 /// `ctx.spawn(options)`: spawns a child agent under this context's agent,
-/// returning `{ number, agent }`, or nil and the error.
+/// returning `{ agent }`, or nil and the error.
 fn ctxSpawn(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
@@ -4055,11 +4055,9 @@ fn ctxSpawn(state_or_null: ?State) callconv(.c) c_int {
     const hold = arena.create(SpawnHold) catch outOfMemory(state);
     return switch (spawn_fn(host.core.ctx, arena, caller, request)) {
         .ok => |started| {
-            hold.* = .{ .host = host, .number = started.number };
+            hold.* = .{ .host = host, .agent = started.agent };
             host.own(&hold.owned);
-            c.lua_createtable(state, 0, 2);
-            c.lua_pushinteger(state, @intCast(started.number));
-            c.lua_setfield(state, -2, "number");
+            c.lua_createtable(state, 0, 1);
             lua.pushString(state, started.agent);
             c.lua_setfield(state, -2, "agent");
             return 1;
@@ -4162,19 +4160,17 @@ fn spawnVars(state: State, arena: Allocator) []const Core.InitialVar {
     return vars.items;
 }
 
-/// `ctx.wait(number)`: waits until agent `number` becomes quiescent and
+/// `ctx.wait(agent)`: waits until `agent` becomes quiescent and
 /// returns how its work ended, or nil and the error. Yields the calling coroutine.
 fn ctxWait(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
-    const invalid = "ctx.wait: agent must be an agent number";
-    if (c.lua_type(state, 1) != c.LUA_TNUMBER) lua.raise(state, "{s}", .{invalid});
-    const number = agentNumberAt(state, 1, invalid);
+    const arena = host.jobArena();
+    const target = agentIdAt(state, 1, arena, "ctx.wait: agent must be an agent id");
     if (!host.lua_actor.canWait(state)) {
         lua.raise(state, "ctx.wait: cannot wait here", .{});
     }
     const wait_fn = host.core.wait orelse return pushFailure(state, "not waited: no agent runs");
-    const arena = host.jobArena();
     const caller: ?[]const u8 = if (lua.string(state, c.lua_upvalueindex(2))) |id|
         arena.dupe(u8, id) catch outOfMemory(state)
     else
@@ -4186,7 +4182,7 @@ fn ctxWait(state_or_null: ?State) callconv(.c) c_int {
         .wait_fn = wait_fn,
         .arena = arena,
         .caller = caller,
-        .number = number,
+        .target = target,
         .abort = undefined,
         .cancel = null,
         .wait = .{ .ctx = run, .run = AgentWaitRun.run },
@@ -4219,13 +4215,13 @@ const AgentWaitRun = struct {
         ctx: *anyopaque,
         arena: Allocator,
         from: ?[]const u8,
-        number: u32,
+        target: []const u8,
         abort: *const Latch,
         cancel: ?*const Latch,
     ) Core.WaitResult,
     arena: Allocator,
     caller: ?[]const u8,
-    number: u32,
+    target: []const u8,
     abort: *const Latch,
     cancel: ?*const Latch,
     fallback_abort: Latch = .{},
@@ -4234,7 +4230,7 @@ const AgentWaitRun = struct {
 
     fn run(raw: *anyopaque, _: Io) void {
         const self: *AgentWaitRun = @ptrCast(@alignCast(raw));
-        self.result = self.wait_fn(self.ctx, self.arena, self.caller, self.number, self.abort, self.cancel);
+        self.result = self.wait_fn(self.ctx, self.arena, self.caller, self.target, self.abort, self.cancel);
     }
 
     fn push(self: *const AgentWaitRun, state: State) c_int {
@@ -4273,7 +4269,7 @@ fn ctxInterrupt(state_or_null: ?State) callconv(.c) c_int {
         c.LUA_TTABLE => true,
         else => lua.raise(state, "ctx.interrupt: options must be a table or nil", .{}),
     };
-    const target = resolveTargetAgent(state, if (has_opts) 1 else null, caller, "ctx.interrupt") orelse
+    const target = resolveTargetAgent(state, arena, if (has_opts) 1 else null, caller, "ctx.interrupt") orelse
         return pushFailure(state, "not interrupted: no agent");
     const reason: ?[]const u8 = if (has_opts) parseInterruptReason(state, arena) else null;
     const interrupt = host.core.interrupt orelse return pushFailure(state, "not interrupted: no agent runs");
@@ -4295,7 +4291,7 @@ fn ctxStop(state_or_null: ?State) callconv(.c) c_int {
         c.LUA_TTABLE => true,
         else => lua.raise(state, "ctx.stop: options must be a table or nil", .{}),
     };
-    const target = resolveTargetAgent(state, if (has_opts) 1 else null, caller, "ctx.stop") orelse
+    const target = resolveTargetAgent(state, arena, if (has_opts) 1 else null, caller, "ctx.stop") orelse
         return pushFailure(state, "not stopped: no agent");
     const stop = host.core.stop orelse return pushFailure(state, "not stopped: no agent runs");
     const result = stop(host.core.ctx, arena, caller, target);
@@ -4304,20 +4300,24 @@ fn ctxStop(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
-fn resolveTargetAgent(state: State, opt_idx: ?c_int, caller: ?[]const u8, fn_name: []const u8) ?u32 {
+fn resolveTargetAgent(
+    state: State,
+    arena: Allocator,
+    opt_idx: ?c_int,
+    caller: ?[]const u8,
+    fn_name: []const u8,
+) ?[]const u8 {
     if (opt_idx) |idx| {
         const field_type = c.lua_getfield(state, idx, "agent");
         defer c.lua_pop(state, 1);
         if (field_type != c.LUA_TNIL) {
             var msg_buf: [64]u8 = undefined;
-            const msg = std.mem.print(&msg_buf, "{s}: agent must be an agent number", .{fn_name}) catch
-                "agent must be an agent number";
-            if (field_type != c.LUA_TNUMBER) lua.raise(state, "{s}", .{msg});
-            return agentNumberAt(state, -1, msg);
+            const msg = std.mem.print(&msg_buf, "{s}: agent must be an agent id", .{fn_name}) catch
+                "agent must be an agent id";
+            return agentIdAt(state, -1, arena, msg);
         }
     }
-    const id = caller orelse return null;
-    return std.fmt.parseInt(u32, protocol.agentNumber(id), 10) catch null;
+    return caller;
 }
 
 /// `ctx.post{ name?, text?, data?, to?, visibility?, delivery? }`:
@@ -4328,8 +4328,7 @@ fn ctxPost(state_or_null: ?State) callconv(.c) c_int {
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
     const arena = host.jobArena();
     const caller = lua.string(state, c.lua_upvalueindex(2));
-    const own: ?u32 = if (caller) |id| std.fmt.parseInt(u32, protocol.agentNumber(id), 10) catch null else 0;
-    const post = library.parsePost(state, "ctx.post", arena, own, .{});
+    const post = library.parsePost(state, "ctx.post", arena, caller, .{});
     const payload: Core.Sending.Payload = .{
         .name = post.name,
         .text = post.text,
@@ -4360,7 +4359,7 @@ fn pushFailure(state: State, text: []const u8) c_int {
     return 2;
 }
 
-const agentNumberAt = library.agentNumberAt;
+const agentIdAt = library.agentIdAt;
 
 fn parseInterruptReason(state: State, arena: Allocator) ?[]const u8 {
     defer c.lua_pop(state, 1);
@@ -18812,7 +18811,7 @@ test "ctx.history exposes posted entries with name, text and decoded data" {
             \\  assert(n == 3 and #all == 3)
             \\  assert(all[1].kind == "post" and all[1].name == "test.sample")
             \\  assert(all[1].data.n == 1 and all[1].text == nil and all[1].from == nil)
-            \\  assert(all[1].origin == "agent" and all[1].from_agent == 1)
+            \\  assert(all[1].origin == "agent" and all[1].from_agent == "s1/1")
             \\  assert(all[1].visibility == nil)
             \\  assert(all[2].kind == "post" and all[2].name == "watch.changed" and all[2].text == "changed")
             \\  assert(all[2].visibility == "agent")
@@ -19725,7 +19724,7 @@ test "ctx.interrupt parses agent and reason and rejects invalid options" {
         const Capture = struct {
             called: bool = false,
             caller: ?[]const u8 = null,
-            number: u32 = 99,
+            target: ?[]const u8 = null,
             reason: ?[]const u8 = null,
             arena: std.heap.ArenaAllocator,
 
@@ -19735,14 +19734,14 @@ test "ctx.interrupt parses agent and reason and rejects invalid options" {
                 raw: *anyopaque,
                 arena: Allocator,
                 caller: ?[]const u8,
-                number: u32,
+                target: []const u8,
                 reason: ?[]const u8,
             ) tools.Result {
                 const self: *Self = @ptrCast(@alignCast(raw));
                 const a = self.arena.allocator();
                 self.called = true;
                 self.caller = if (caller) |id| a.dupe(u8, id) catch null else null;
-                self.number = number;
+                self.target = a.dupe(u8, target) catch null;
                 self.reason = if (reason) |s| a.dupe(u8, s) catch null else null;
                 return tools.plainResult(arena, "interrupted", false);
             }
@@ -19766,13 +19765,13 @@ test "ctx.interrupt parses agent and reason and rejects invalid options" {
             \\    if mode == "stop" then
             \\      assert(ctx.interrupt() == "interrupted")
             \\    elseif mode == "target" then
-            \\      assert(ctx.interrupt({ agent = 5 }) == "interrupted")
+            \\      assert(ctx.interrupt({ agent = "s/5" }) == "interrupted")
             \\    elseif mode == "reason" then
             \\      assert(ctx.interrupt({ reason = "policy limit" }) == "interrupted")
             \\    elseif mode == "bad" then
             \\      assert(not pcall(ctx.interrupt, { reason = 123 }))
-            \\      assert(not pcall(ctx.interrupt, { agent = -1 }))
-            \\      assert(not pcall(ctx.interrupt, { agent = "1" }))
+            \\      assert(not pcall(ctx.interrupt, { agent = "" }))
+            \\      assert(not pcall(ctx.interrupt, { agent = 1 }))
             \\      assert(not pcall(ctx.interrupt, 42))
             \\    end
             \\    return "ok"
@@ -19786,11 +19785,11 @@ test "ctx.interrupt parses agent and reason and rejects invalid options" {
 
         try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"stop\"}").is_error);
         try testing.expectEqualStrings("s/2", cap.caller.?);
-        try testing.expectEqual(@as(u32, 2), cap.number);
+        try testing.expectEqualStrings("s/2", cap.target.?);
         try testing.expectEqual(@as(?[]const u8, null), cap.reason);
 
         try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"target\"}").is_error);
-        try testing.expectEqual(@as(u32, 5), cap.number);
+        try testing.expectEqualStrings("s/5", cap.target.?);
 
         try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"reason\"}").is_error);
         try testing.expectEqualStrings("policy limit", cap.reason.?);
@@ -20621,7 +20620,7 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
                 ptr: *anyopaque,
                 arena: Allocator,
                 _: ?[]const u8,
-                _: []const u32,
+                _: []const []const u8,
                 payload: *const Core.Sending.Payload,
                 _: bool,
             ) tools.Result {
@@ -20714,7 +20713,7 @@ test "ctx.post validates options and forwards recipients and payload" {
         const Capture = struct {
             calls: usize = 0,
             agent: []const u8 = "",
-            to: []const u32 = &.{},
+            to: [][]const u8 = &.{},
             name: []const u8 = "",
             text: []const u8 = "",
             data: []const u8 = "",
@@ -20722,7 +20721,7 @@ test "ctx.post validates options and forwards recipients and payload" {
             wake: bool = true,
             interrupt: bool = false,
             fail: bool = false,
-            fail_number: u32 = 99,
+            fail_id: []const u8 = "s1/99",
             def: agents.Definition = .{ .name = "default", .description = "root" },
 
             const Self = @This();
@@ -20731,14 +20730,16 @@ test "ctx.post validates options and forwards recipients and payload" {
                 ctx: *anyopaque,
                 arena: Allocator,
                 agent: ?[]const u8,
-                to: []const u32,
+                to: []const []const u8,
                 payload: *const Core.Sending.Payload,
                 interrupt: bool,
             ) tools.Result {
                 const self: *Self = @ptrCast(@alignCast(ctx));
                 self.calls += 1;
                 self.agent = if (agent) |id| testing.allocator.dupe(u8, id) catch unreachable else "";
-                self.to = testing.allocator.dupe(u32, to) catch unreachable;
+                const copy = testing.allocator.alloc([]const u8, to.len) catch unreachable;
+                for (to, copy) |id, *dst| dst.* = testing.allocator.dupe(u8, id) catch unreachable;
+                self.to = copy;
                 const post = payload.*;
                 self.name = testing.allocator.dupe(u8, post.name) catch unreachable;
                 self.text = testing.allocator.dupe(u8, post.text) catch unreachable;
@@ -20746,15 +20747,18 @@ test "ctx.post validates options and forwards recipients and payload" {
                 self.visibility = post.visibility;
                 self.wake = post.wake;
                 self.interrupt = interrupt;
-                if (self.fail) return tools.plainResult(arena, "not sent: no agent 9", true);
-                if (std.mem.findScalar(u32, to, self.fail_number) != null) {
-                    return tools.plainResult(arena, "not sent to agent 9: there is no agent 9", true);
+                if (self.fail) return tools.plainResult(arena, "not sent: no agent s1/9", true);
+                for (to) |id| {
+                    if (std.mem.eql(u8, id, self.fail_id)) {
+                        return tools.plainResult(arena, "not sent to agent s1/9: there is no agent s1/9", true);
+                    }
                 }
                 return tools.plainResult(arena, "sent", false);
             }
 
             fn reset(self: *Self) void {
                 testing.allocator.free(self.agent);
+                for (self.to) |id| testing.allocator.free(id);
                 testing.allocator.free(self.to);
                 testing.allocator.free(self.name);
                 testing.allocator.free(self.text);
@@ -20771,34 +20775,38 @@ test "ctx.post validates options and forwards recipients and payload" {
             \\jig.on("run_end", function(ctx)
             \\  step = step + 1
             \\  if step == 1 then
-            \\    assert(ctx.post({ to = 2, text = "one" }) == true)
+            \\    assert(ctx.post({ to = "s1/2", text = "one" }) == true)
             \\  elseif step == 2 then
-            \\    local ok = ctx.post({ to = { 1, 3 }, name = "watch.changed", text = "two", delivery = "interrupt" })
+            \\    local ok = ctx.post({
+            \\      to = { "s1/1", "s1/3" }, name = "watch.changed", text = "two", delivery = "interrupt",
+            \\    })
             \\    assert(ok == true)
             \\  elseif step == 3 then
-            \\    assert(ctx.post({ to = 9, name = "test.sample", data = { a = 1 }, text = "later",
+            \\    assert(ctx.post({ to = "s1/9", name = "test.sample", data = { a = 1 }, text = "later",
             \\      visibility = "agent", delivery = "defer" }) == true)
             \\  elseif step == 4 then
-            \\    assert(not pcall(ctx.post, { to = "parent", text = "x" }))
-            \\    assert(not pcall(ctx.post, { to = 1 }))
-            \\    assert(not pcall(ctx.post, { to = 1, text = "" }))
-            \\    assert(not pcall(ctx.post, { to = { "a" }, text = "x" }))
-            \\    assert(not pcall(ctx.post, { to = 1, text = "x", delivery = "yes" }))
-            \\    assert(not pcall(ctx.post, { to = 1, text = "x", visibility = "none" }))
-            \\    assert(not pcall(ctx.post, { to = 1, data = 1, delivery = "queue" }))
-            \\    assert(not pcall(ctx.post, { to = 1, data = 1, visibility = "agent" }))
-            \\    assert(not pcall(ctx.post, { to = 1, text = "x", visible = false }))
-            \\    assert(not pcall(ctx.post, { to = 1, text = "x", visibility = "user", delivery = "defer" }))
+            \\    assert(not pcall(ctx.post, { to = 1, text = "x" }))
+            \\    assert(not pcall(ctx.post, { to = "", text = "x" }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1" }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", text = "" }))
+            \\    assert(not pcall(ctx.post, { to = { 1 }, text = "x" }))
+            \\    assert(not pcall(ctx.post, { to = { "" }, text = "x" }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", text = "x", delivery = "yes" }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", text = "x", visibility = "none" }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", data = 1, delivery = "queue" }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", data = 1, visibility = "agent" }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", text = "x", visible = false }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", text = "x", visibility = "user", delivery = "defer" }))
             \\    assert(not pcall(ctx.post, { name = "bare", data = 1 }))
             \\    assert(not pcall(ctx.post, { name = "jig.x", data = 1 }))
             \\    assert(not pcall(ctx.post, "x"))
             \\    assert(not pcall(ctx.post, {}))
             \\  elseif step == 5 then
-            \\    local ok, err = ctx.post({ to = 1, text = "x" })
-            \\    assert(ok == nil and err == "not sent: no agent 9", tostring(err))
+            \\    local ok, err = ctx.post({ to = "s1/1", text = "x" })
+            \\    assert(ok == nil and err == "not sent: no agent s1/9", tostring(err))
             \\  elseif step == 6 then
-            \\    local ok, err = ctx.post({ to = { 1, 9 }, text = "x" })
-            \\    assert(ok == nil and tostring(err):find("not sent to agent 9", 1, true), tostring(err))
+            \\    local ok, err = ctx.post({ to = { "s1/1", "s1/9" }, text = "x" })
+            \\    assert(ok == nil and tostring(err):find("not sent to agent s1/9", 1, true), tostring(err))
             \\  end
             \\end)
         );
@@ -20807,7 +20815,8 @@ test "ctx.post validates options and forwards recipients and payload" {
 
         made.runEnd(meta, t.host.sink);
         try testing.expectEqualStrings("s1/4", cap.agent);
-        try testing.expectEqualSlices(u32, &.{2}, cap.to);
+        try testing.expectEqual(@as(usize, 1), cap.to.len);
+        try testing.expectEqualStrings("s1/2", cap.to[0]);
         try testing.expectEqualStrings("", cap.name);
         try testing.expectEqualStrings("one", cap.text);
         try testing.expectEqualStrings("", cap.data);
@@ -20817,7 +20826,9 @@ test "ctx.post validates options and forwards recipients and payload" {
         cap.reset();
 
         made.runEnd(meta, t.host.sink);
-        try testing.expectEqualSlices(u32, &.{ 1, 3 }, cap.to);
+        try testing.expectEqual(@as(usize, 2), cap.to.len);
+        try testing.expectEqualStrings("s1/1", cap.to[0]);
+        try testing.expectEqualStrings("s1/3", cap.to[1]);
         try testing.expectEqualStrings("watch.changed", cap.name);
         try testing.expectEqualStrings("two", cap.text);
         try testing.expectEqualStrings("", cap.data);
@@ -20826,7 +20837,8 @@ test "ctx.post validates options and forwards recipients and payload" {
         cap.reset();
 
         made.runEnd(meta, t.host.sink);
-        try testing.expectEqualSlices(u32, &.{9}, cap.to);
+        try testing.expectEqual(@as(usize, 1), cap.to.len);
+        try testing.expectEqualStrings("s1/9", cap.to[0]);
         try testing.expectEqualStrings("test.sample", cap.name);
         try testing.expectEqualStrings("later", cap.text);
         try testing.expectEqualStrings("{\"a\":1}", cap.data);
@@ -20838,7 +20850,7 @@ test "ctx.post validates options and forwards recipients and payload" {
         made.runEnd(meta, t.host.sink);
         try testing.expectEqual(@as(usize, 0), cap.calls);
         try testing.expectEqualStrings("", cap.agent);
-        try testing.expectEqualSlices(u32, &.{}, cap.to);
+        try testing.expectEqual(@as(usize, 0), cap.to.len);
         try testing.expectEqualStrings("", cap.name);
         try testing.expectEqualStrings("", cap.text);
         try testing.expectEqualStrings("", cap.data);
@@ -20847,7 +20859,7 @@ test "ctx.post validates options and forwards recipients and payload" {
         made.runEnd(meta, t.host.sink);
         try testing.expectEqual(@as(usize, 1), cap.calls);
         cap.reset();
-        cap.fail_number = 9;
+        cap.fail_id = "s1/9";
         made.runEnd(meta, t.host.sink);
         try testing.expectEqual(@as(usize, 1), cap.calls);
         try t.loadClean("assert(step == 6)");
@@ -21339,10 +21351,11 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             /// Spawned agents that were not released.
             held: std.atomic.Value(u32) = .init(0),
             stop_calls: usize = 0,
-            last_stop_target: u32 = 99,
+            last_stop_target: [32]u8 = undefined,
+            last_stop_target_len: usize = 0,
             last_send_agentless: bool = false,
             last_wake: ?bool = null,
-            last_to: u32 = 99,
+            last_to_empty: bool = false,
             def: agents.Definition = .{ .name = "default", .description = "root" },
 
             const Self = @This();
@@ -21373,10 +21386,10 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
                 _ = self.held.fetchAdd(1, .monotonic);
                 const num: u32 = @intCast(self.spawn_calls);
                 const id = arena.print("s/{d}", .{num}) catch "s/1";
-                return .{ .ok = .{ .agent = id, .number = num } };
+                return .{ .ok = .{ .agent = id } };
             }
 
-            fn release(raw: *anyopaque, _: u32) void {
+            fn release(raw: *anyopaque, _: []const u8) void {
                 const self: *Self = @ptrCast(@alignCast(raw));
                 _ = self.held.fetchSub(1, .monotonic);
             }
@@ -21385,13 +21398,13 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
                 raw: *anyopaque,
                 arena: Allocator,
                 from: ?[]const u8,
-                to: []const u32,
+                to: []const []const u8,
                 payload: *const Core.Sending.Payload,
                 _: bool,
             ) tools.Result {
                 const self: *Self = @ptrCast(@alignCast(raw));
                 self.last_send_agentless = (from == null);
-                self.last_to = to[0];
+                self.last_to_empty = (to.len == 0);
                 self.last_wake = payload.wake;
                 return tools.plainResult(arena, "sent as user", false);
             }
@@ -21400,21 +21413,23 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
                 raw: *anyopaque,
                 arena: Allocator,
                 _: ?[]const u8,
-                number: u32,
+                target: []const u8,
                 _: *const Latch,
                 _: ?*const Latch,
             ) Core.WaitResult {
                 const self: *Self = @ptrCast(@alignCast(raw));
                 self.waiting.set(self.io);
                 self.gate.waitUncancelable(self.io);
-                const text = arena.print("partial {d}", .{number}) catch "partial";
+                const text = arena.print("partial {s}", .{target}) catch "partial";
                 return .{ .ended = .{ .end = .{ .limit = .time }, .text = text, .problem = "too slow" } };
             }
 
-            fn stop(raw: *anyopaque, arena: Allocator, _: ?[]const u8, number: u32) tools.Result {
+            fn stop(raw: *anyopaque, arena: Allocator, _: ?[]const u8, target: []const u8) tools.Result {
                 const self: *Self = @ptrCast(@alignCast(raw));
                 self.stop_calls += 1;
-                self.last_stop_target = number;
+                const n = @min(target.len, self.last_stop_target.len);
+                @memcpy(self.last_stop_target[0..n], target[0..n]);
+                self.last_stop_target_len = n;
                 return tools.plainResult(arena, "stopped", false);
             }
         };
@@ -21436,14 +21451,14 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\  ctx.post({ name = "watch.changed", text = "changed", delivery = "defer" })
             \\  assert(not pcall(ctx.post, { data = 1, delivery = "queue" }))
             \\  assert(not pcall(ctx.post, { text = "hi", delivery = "bogus" }))
-            \\  assert(ctx.stop({ agent = 2 }) == "stopped")
+            \\  assert(ctx.stop({ agent = "s/2" }) == "stopped")
             \\  local n, err = ctx.spawn({ title = "task", prompt = "go" })
             \\  assert(n == nil and err == "not spawned: no agent")
             \\  local s, serr = ctx.stop()
             \\  assert(s == nil and serr == "not stopped: no agent")
             \\  local i, ierr = ctx.interrupt()
             \\  assert(i == nil and ierr == "not interrupted: no agent")
-            \\  local co = coroutine.create(function() return ctx.wait(0) end)
+            \\  local co = coroutine.create(function() return ctx.wait("s") end)
             \\  local ok, werr = coroutine.resume(co)
             \\  assert(not ok and werr:find("cannot wait here", 1, true), tostring(werr))
             \\end)
@@ -21451,11 +21466,11 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\  name = "waiter",
             \\  step = function(ctx)
             \\    local s1 = assert(ctx.spawn({ title = "task", prompt = "go" }))
-            \\    assert(s1.number == 1 and s1.agent == "s/1" and s1.job == nil)
+            \\    assert(s1.number == nil and s1.agent == "s/1" and s1.job == nil)
             \\    local s2 = assert(ctx.spawn({ title = "task", agent = "scout", prompt = "go", cwd = "../other",
             \\      vars = { triage = { event = 7 }, skip = jig.json.null }, model = "fake/small", thinking = "low",
             \\      limits = { turns = 8, time = 1.5 } }))
-            \\    assert(s2.number == 2 and s2.agent == "s/2" and s2.job == nil)
+            \\    assert(s2.number == nil and s2.agent == "s/2" and s2.job == nil)
             \\    ctx.post({ text = "self prompt", delivery = "interrupt" })
             \\    assert(not pcall(ctx.spawn, "bad"))
             \\    assert(not pcall(ctx.spawn, { title = "", prompt = "go" }))
@@ -21474,11 +21489,12 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\      assert(not pcall(ctx.spawn, { title = "task", prompt = "go", limits = limits }))
             \\    end
             \\    assert(not pcall(ctx.post, { name = "bad", text = "x" }))
-            \\    assert(not pcall(ctx.wait, "1"))
-            \\    assert(not pcall(ctx.wait, -1))
+            \\    assert(not pcall(ctx.wait, 1))
+            \\    assert(not pcall(ctx.wait, ""))
             \\    assert(not pcall(ctx.stop, 42))
-            \\    assert(not pcall(ctx.stop, { agent = "1" }))
-            \\    local ended = assert(ctx.wait(2))
+            \\    assert(not pcall(ctx.stop, { agent = 1 }))
+            \\    assert(not pcall(ctx.stop, { agent = "" }))
+            \\    local ended = assert(ctx.wait("s/2"))
             \\    return table.concat({ ended.reason, ended.limit, ended.text, ended.error }, "|")
             \\  end,
             \\})
@@ -21490,9 +21506,9 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
 
         _ = try t.uiOptions();
         try testing.expect(box.last_send_agentless);
-        try testing.expectEqual(@as(u32, 0), box.last_to);
+        try testing.expect(box.last_to_empty);
         try testing.expectEqual(false, box.last_wake.?);
-        try testing.expectEqual(@as(u32, 2), box.last_stop_target);
+        try testing.expectEqualStrings("s/2", box.last_stop_target[0..box.last_stop_target_len]);
 
         const made = t.builder.registry();
         const Run = struct {
@@ -21525,7 +21541,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
         task.await(io);
         joined = true;
         try testing.expectEqual(0, box.held.load(.monotonic));
-        try testing.expectEqualStrings("limit|time|partial 2|too slow", out);
+        try testing.expectEqualStrings("limit|time|partial s/2|too slow", out);
     }
 }
 
@@ -21550,8 +21566,8 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
                     \\  name = "compose_spawn",
                     \\  step = function(ctx)
                     \\    local child = assert(ctx.spawn({ title = "work", prompt = "do it" }))
-                    \\    assert(child.number == 1 and child.agent == "s/1" and child.job == nil)
-                    \\    return assert(ctx.wait(child.number)).text
+                    \\    assert(child.number == nil and child.agent == "s/1" and child.job == nil)
+                    \\    return assert(ctx.wait(child.agent)).text
                     \\  end,
                     \\})
                 );
@@ -21668,7 +21684,7 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
         const via_spawn = try Runner.run(.compose_spawn, arena, io);
         const via_agent = try Runner.run(.agent_start, arena, io);
         try testing.expectEqualStrings("child answer", via_spawn);
-        try testing.expectStringEndsWith(via_agent, "\n\n" ++ "agent 1 finished\n\nchild answer");
+        try testing.expectStringEndsWith(via_agent, "\n\n" ++ "agent s/1 finished\n\nchild answer");
     }
 }
 
@@ -21687,23 +21703,23 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\user_perms_ok = false
             \\jig.on("run_end", function(ctx)
             \\  if _G.fire_hook and ctx.agent and ctx.agent.id == "s" and hook_send_result == nil then
-            \\    assert(pcall(ctx.post, { to = 1, text = "from hook" }))
-            \\    hook_send_result = "sent to agent 1"
+            \\    assert(pcall(ctx.post, { to = "s/1", text = "from hook" }))
+            \\    hook_send_result = "sent to agent s/1"
             \\  end
             \\end)
             \\jig.on("ui_attach", function(ctx)
             \\  -- User ctx (no agent) may wait, interrupt, and stop any agent.
             \\  if _G.check_user_perms then
-            \\    local w0 = assert(ctx.wait(0))
-            \\    local w1 = assert(ctx.wait(1))
-            \\    local w3 = assert(ctx.wait(3))
+            \\    local w0 = assert(ctx.wait("s"))
+            \\    local w1 = assert(ctx.wait("s/1"))
+            \\    local w3 = assert(ctx.wait("s/3"))
             \\    assert(w0.reason and w1.reason and w3.reason)
-            \\    local ok, werr = pcall(table.sort, { 2, 1 }, function() ctx.wait(0) return false end)
+            \\    local ok, werr = pcall(table.sort, { 2, 1 }, function() ctx.wait("s") return false end)
             \\    assert(not ok and werr:find("cannot wait here", 1, true), tostring(werr))
-            \\    assert(ctx.interrupt({ agent = 0 }) == "agent 0 has no run")
-            \\    assert(ctx.interrupt({ agent = 1 }) == "agent 1 has no run")
-            \\    assert(ctx.interrupt({ agent = 3 }) == "agent 3 has no run")
-            \\    assert(ctx.stop({ agent = 3 }) ~= nil)
+            \\    assert(ctx.interrupt({ agent = "s" }) == "agent s has no run")
+            \\    assert(ctx.interrupt({ agent = "s/1" }) == "agent s/1 has no run")
+            \\    assert(ctx.interrupt({ agent = "s/3" }) == "agent s/3 has no run")
+            \\    assert(ctx.stop({ agent = "s/3" }) ~= nil)
             \\    user_perms_ok = true
             \\  end
             \\end)
@@ -21711,28 +21727,28 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\  name = "demo.stop_two",
             \\  label = "Stop two",
             \\  execute = function(ctx)
-            \\    action_stop_result = assert(ctx.stop({ agent = 2 }))
+            \\    action_stop_result = assert(ctx.stop({ agent = "s/2" }))
             \\  end,
             \\})
             \\jig.tool({
             \\  name = "check_perms",
             \\  step = function(ctx)
             \\    if ctx.agent.id == "s" then
-            \\      -- Root (0): self wait fails; child (1) & grandchild (3) allowed; self interrupt allowed.
-            \\      local wself, werr = ctx.wait(0)
+            \\      -- Root (s): self wait fails; child (s/1) & grandchild (s/3) allowed; self interrupt allowed.
+            \\      local wself, werr = ctx.wait("s")
             \\      assert(wself == nil and werr == "an agent cannot wait on itself")
-            \\      assert(ctx.wait(2) ~= nil)
-            \\      assert(ctx.wait(3) ~= nil)
-            \\      assert(ctx.interrupt({ agent = 2 }) == "agent 2 has no run")
-            \\      assert(ctx.stop({ agent = 2 }) ~= nil)
-            \\      assert(ctx.stop({ agent = 3 }) ~= nil)
+            \\      assert(ctx.wait("s/2") ~= nil)
+            \\      assert(ctx.wait("s/3") ~= nil)
+            \\      assert(ctx.interrupt({ agent = "s/2" }) == "agent s/2 has no run")
+            \\      assert(ctx.stop({ agent = "s/2" }) ~= nil)
+            \\      assert(ctx.stop({ agent = "s/3" }) ~= nil)
             \\      return "root-ok"
             \\    else
-            \\      -- Child 1 (depth 1): self wait fails; parent (0) & sibling (2) refused.
-            \\      local wself, werr = ctx.wait(1)
+            \\      -- Child s/1 (depth 1): self wait fails; parent (s) & sibling (s/2) refused.
+            \\      local wself, werr = ctx.wait("s/1")
             \\      assert(wself == nil and werr == "an agent cannot wait on itself")
-            \\      for _, bad in ipairs({ 0, 2 }) do
-            \\        local want = "not allowed: agent " .. bad .. " is not below agent 1"
+            \\      for _, bad in ipairs({ "s", "s/2" }) do
+            \\        local want = "not allowed: agent " .. bad .. " is not below agent s/1"
             \\        local a, ae = ctx.wait(bad)
             \\        assert(a == nil and ae == want, tostring(ae))
             \\        local b, be = ctx.interrupt({ agent = bad })
@@ -21742,14 +21758,14 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\        local ok, de = ctx.post({ to = bad, text = "hi", delivery = "interrupt" })
             \\        assert(ok == nil and de:find(want, 1, true), tostring(de))
             \\      end
-            \\      -- Grandchild 3 is below 1: wait/interrupt/stop allowed.
-            \\      assert(ctx.wait(3).text == "g3 ready")
-            \\      assert(ctx.interrupt({ agent = 3 }) == "agent 3 has no run")
-            \\      assert(ctx.stop({ agent = 3 }) ~= nil)
-            \\      -- Depth limit 2: spawning from depth 1 succeeds (agent 4 at depth 2).
+            \\      -- Grandchild s/3 is below s/1: wait/interrupt/stop allowed.
+            \\      assert(ctx.wait("s/3").text == "g3 ready")
+            \\      assert(ctx.interrupt({ agent = "s/3" }) == "agent s/3 has no run")
+            \\      assert(ctx.stop({ agent = "s/3" }) ~= nil)
+            \\      -- Depth limit 2: spawning from depth 1 succeeds (agent s/4 at depth 2).
             \\      local s4 = assert(ctx.spawn({ title = "leaf", prompt = "init-4" }))
-            \\      assert(s4.number == 4 and s4.agent == "s/4" and s4.job == nil)
-            \\      assert(ctx.wait(4).text == "leaf ready")
+            \\      assert(s4.number == nil and s4.agent == "s/4" and s4.job == nil)
+            \\      assert(ctx.wait("s/4").text == "leaf ready")
             \\      return "child-ok"
             \\    end
             \\  end,
@@ -21836,28 +21852,28 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var wait_abort: Latch = .{};
-        try testing.expectEqual(@as(u32, 1), core.spawnFrom(arena, "s", .{
+        try testing.expectEqualStrings("s/1", core.spawnFrom(arena, "s", .{
             .title = "c1",
             .prompt = "init-1",
-        }).ok.number);
+        }).ok.agent);
         try script.waitForCount(1);
-        _ = core.waitFrom(arena, null, 1, &wait_abort);
-        _ = core.waitFrom(arena, null, 0, &wait_abort);
-        try testing.expectEqual(@as(u32, 2), core.spawnFrom(arena, "s", .{
+        _ = core.waitFrom(arena, null, "s/1", &wait_abort);
+        _ = core.waitFrom(arena, null, "s", &wait_abort);
+        try testing.expectEqualStrings("s/2", core.spawnFrom(arena, "s", .{
             .title = "c2",
             .prompt = "init-2",
-        }).ok.number);
+        }).ok.agent);
         try script.waitForCount(2);
-        _ = core.waitFrom(arena, null, 2, &wait_abort);
-        _ = core.waitFrom(arena, null, 0, &wait_abort);
-        try testing.expectEqual(@as(u32, 3), core.spawnFrom(arena, "s/1", .{
+        _ = core.waitFrom(arena, null, "s/2", &wait_abort);
+        _ = core.waitFrom(arena, null, "s", &wait_abort);
+        try testing.expectEqualStrings("s/3", core.spawnFrom(arena, "s/1", .{
             .title = "g3",
             .prompt = "init-3",
-        }).ok.number);
+        }).ok.agent);
         try script.waitForCount(3);
-        _ = core.waitFrom(arena, null, 3, &wait_abort);
-        _ = core.waitFrom(arena, null, 1, &wait_abort);
-        _ = core.waitFrom(arena, null, 0, &wait_abort);
+        _ = core.waitFrom(arena, null, "s/3", &wait_abort);
+        _ = core.waitFrom(arena, null, "s/1", &wait_abort);
+        _ = core.waitFrom(arena, null, "s", &wait_abort);
 
         try t.loadClean("fire_hook = true");
         try testing.expect(link.requests().send(.{
@@ -21868,9 +21884,9 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             } },
         }));
         try script.waitForCount(6);
-        _ = core.waitFrom(arena, null, 0, &wait_abort);
-        _ = core.waitFrom(arena, null, 1, &wait_abort);
-        try t.loadClean("assert(hook_send_result == 'sent to agent 1', tostring(hook_send_result))");
+        _ = core.waitFrom(arena, null, "s", &wait_abort);
+        _ = core.waitFrom(arena, null, "s/1", &wait_abort);
+        try t.loadClean("assert(hook_send_result == 'sent to agent s/1', tostring(hook_send_result))");
 
         try testing.expect(link.requests().send(.{
             .id = 11,
@@ -21898,7 +21914,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             if (msg == .tool_result and std.mem.eql(u8, msg.tool_result.text, "child-ok")) saw_child_ok = true;
         }
         try testing.expect(saw_child_ok);
-        _ = core.waitFrom(arena, null, 1, &wait_abort);
+        _ = core.waitFrom(arena, null, "s/1", &wait_abort);
 
         try testing.expect(link.requests().send(.{
             .id = 15,
@@ -21931,7 +21947,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             } },
         }));
         try log.waitForState("s/2", .idle);
-        try t.loadClean("assert(action_stop_result == 'stopped agent 2')");
+        try t.loadClean("assert(action_stop_result == 'stopped agent s/2')");
     }
 }
 
@@ -22632,7 +22648,7 @@ test "extension ctx.async cancels in-flight ctx.tools, jig.models.text, ctx.wait
                 self: *Self,
                 _: Allocator,
                 _: ?[]const u8,
-                _: u32,
+                _: []const u8,
                 abort: *const Latch,
                 cancel: ?*const Latch,
             ) Core.WaitResult {
@@ -22685,12 +22701,12 @@ test "extension ctx.async cancels in-flight ctx.tools, jig.models.text, ctx.wait
                 raw: *anyopaque,
                 arena: Allocator,
                 from: ?[]const u8,
-                num: u32,
+                target: []const u8,
                 abort: *const Latch,
                 cancel: ?*const Latch,
             ) Core.WaitResult {
                 const self: *Self = @ptrCast(@alignCast(raw));
-                return self.wait_stub.wait(arena, from, num, abort, cancel);
+                return self.wait_stub.wait(arena, from, target, abort, cancel);
             }
 
             fn chatFn(raw: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
@@ -22742,7 +22758,7 @@ test "extension ctx.async cancels in-flight ctx.tools, jig.models.text, ctx.wait
             \\    assert(ok2 == false and err2 == "timeout")
             \\
             \\    local ok3, err3 = ctx.async.timeout(0.05, function()
-            \\      return ctx.wait(1)
+            \\      return ctx.wait("s/1")
             \\    end)
             \\    assert(ok3 == false and err3 == "timeout")
             \\

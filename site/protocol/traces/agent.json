@@ -475,7 +475,7 @@
     "body": [
      {
       "bundle": {
-       "text/plain": "started agent 1"
+       "text/plain": "started agent 20260101T120000-5e55a1d0/1"
       }
      }
     ],
@@ -760,7 +760,7 @@
     "result": [
      {
       "bundle": {
-       "text/plain": "agent 1 finished\n\n..\n\n[the child agent was stopped]"
+       "text/plain": "agent 20260101T120000-5e55a1d0/1 finished\n\n..\n\n[the child agent was stopped]"
       }
      }
     ],

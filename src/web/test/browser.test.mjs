@@ -577,7 +577,7 @@ test("incoming agent messages disclose their Markdown and open the sender separa
   await until(`document.querySelector(".finished-toggle")`);
   await evaluate(`altClick(document.querySelector(".tool .open-agent"))`);
   await until(`paneAt(1)?.querySelector("textarea")`);
-  const post = (text) => `jig.post({ to = 0, text = ${JSON.stringify(text)}, visibility = "user" })`;
+  const post = (text) => `jig.post({ to = jig.agent.parent, text = ${JSON.stringify(text)}, visibility = "user" })`;
   const body = "**First line**\n\nA complete second paragraph.";
   const script = `lua ${post(body)}; ${post("Another agent message")}`;
   await evaluate(`send(1, ${JSON.stringify(script)}); composer(0).focus()`);

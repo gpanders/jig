@@ -6258,20 +6258,13 @@ pub const Tui = struct {
         const trimmed = std.mem.trimStart(u8, summary, " ");
         if (!std.mem.startsWith(u8, trimmed, "to ")) return null;
         const rest = trimmed["to ".len..];
-        var end: usize = 0;
-        while (end < rest.len and std.ascii.isDigit(rest[end])) : (end += 1) {}
+        const end = std.mem.findAny(u8, rest, ", \t\r\n") orelse rest.len;
         if (end == 0) return null;
-        const number = rest[0..end];
+        const id = rest[0..end];
         const root = self.rootId();
-        if (std.mem.eql(u8, number, "0")) return if (root.len > 0) root else null;
+        if (root.len > 0 and protocol.matchesAgentId(root, id)) return root;
         for (self.agents.items) |agent| {
-            if (agent.id.len == root.len + 1 + number.len and
-                std.mem.startsWith(u8, agent.id, root) and
-                agent.id[root.len] == '/' and
-                std.mem.eql(u8, agent.id[root.len + 1 ..], number))
-            {
-                return agent.id;
-            }
+            if (protocol.matchesAgentId(agent.id, id)) return agent.id;
         }
         return null;
     }
@@ -18219,7 +18212,7 @@ test "transcript mode o opens an agent pane and exits transcript mode across age
     try harness.apply(.{ .tool_call = .{
         .call_id = try dupe("msg-1"),
         .name = try dupe("agent__message"),
-        .summary = try .init(gpa, &.{.{ .text = "to 2" }}),
+        .summary = try .init(gpa, &.{.{ .text = "to s/2" }}),
     } });
     try harness.apply(.{ .tool_result = .{
         .call_id = try dupe("msg-1"),
@@ -18235,6 +18228,8 @@ test "transcript mode o opens an agent pane and exits transcript mode across age
     } });
 
     const root = tui.pane;
+    try testing.expectEqualStrings("s/2", tui.messageRecipientAgentId("to /2").?);
+    try testing.expectEqualStrings("s", tui.messageRecipientAgentId("to /0").?);
     const cases = [_]struct { idx: usize, expected: []const u8 }{
         .{ .idx = 0, .expected = "s/1" },
         .{ .idx = 1, .expected = "s/2" },

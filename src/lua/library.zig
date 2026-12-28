@@ -2489,10 +2489,8 @@ pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.S
             lua.pushString(state, @tagName(post.origin));
             c.lua_setfield(state, -2, "origin");
             if (post.origin == .agent and post.from.len > 0) {
-                if (std.fmt.parseInt(u32, protocol.agentNumber(post.from), 10)) |number| {
-                    c.lua_pushinteger(state, number);
-                    c.lua_setfield(state, -2, "from_agent");
-                } else |_| {}
+                lua.pushString(state, post.from);
+                c.lua_setfield(state, -2, "from_agent");
             }
             if (post.visibility != .both) {
                 lua.pushString(state, @tagName(post.visibility));
@@ -2610,8 +2608,9 @@ pub const Post = struct {
     data: ?[]const u8 = null,
     visibility: Journal.Post.Visibility = .both,
     delivery: Delivery,
-    /// The numbers of the receiving agents.
-    to: []const u32,
+    /// The ids of the receiving agents, or empty when `to` was omitted without
+    /// an agent context (targets the root agent).
+    to: []const []const u8,
 
     pub const Delivery = protocol.PostDelivery;
 };
@@ -2621,14 +2620,15 @@ pub const PostLimits = struct {
     max_data_bytes: ?usize = null,
 };
 
-/// Reads the post options in the table at index 1. `own` is the number of
-/// the agent that receives the post when `to` is not set, or null when no
-/// agent does. Raises a Lua error that starts with `who` on invalid options.
+/// Reads the post options in the table at index 1. `own` is the id of
+/// the agent that receives the post when `to` is not set, or null when the
+/// context has no agent (then `to` is empty and the post targets the root
+/// agent). Raises a Lua error that starts with `who` on invalid options.
 pub fn parsePost(
     state: State,
     comptime who: []const u8,
     arena: std.mem.Allocator,
-    own: ?u32,
+    own: ?[]const u8,
     limits: PostLimits,
 ) Post {
     if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, who ++ ": options must be a table", .{});
@@ -2782,39 +2782,48 @@ fn postString(
     return arena.print("{f}", .{std.unicode.fmtUtf8(bytes)}) catch outOfMemory(state);
 }
 
-fn postRecipients(state: State, comptime who: []const u8, arena: std.mem.Allocator, own: ?u32) []const u32 {
-    const invalid = who ++ ": to must be an agent number or a list of them";
+fn postRecipients(
+    state: State,
+    comptime who: []const u8,
+    arena: std.mem.Allocator,
+    own: ?[]const u8,
+) []const []const u8 {
+    const invalid = who ++ ": to must be an agent id or a list of them";
     defer c.lua_pop(state, 1);
     switch (c.lua_getfield(state, 1, "to")) {
         c.LUA_TNIL => {
-            const number = own orelse lua.raise(state, who ++ ": cannot resolve this context's agent; set to", .{});
-            return arena.dupe(u32, &.{number}) catch outOfMemory(state);
+            const id = own orelse return &.{};
+            const copy = arena.dupe(u8, id) catch outOfMemory(state);
+            return arena.dupe([]const u8, &.{copy}) catch outOfMemory(state);
         },
-        c.LUA_TNUMBER => return arena.dupe(u32, &.{agentNumberAt(state, -1, invalid)}) catch outOfMemory(state),
+        c.LUA_TSTRING => {
+            const id = agentIdAt(state, -1, arena, invalid);
+            return arena.dupe([]const u8, &.{id}) catch outOfMemory(state);
+        },
         c.LUA_TTABLE => {
             const count: usize = @intCast(c.lua_rawlen(state, -1));
             if (count == 0) lua.raise(state, invalid, .{});
             if (count > tools.agent.max_recipients) {
                 lua.raise(state, who ++ ": at most {d} recipients per post", .{tools.agent.max_recipients});
             }
-            const numbers = arena.alloc(u32, count) catch outOfMemory(state);
-            for (numbers, 1..) |*number, index| {
-                if (c.lua_rawgeti(state, -1, @intCast(index)) != c.LUA_TNUMBER) lua.raise(state, invalid, .{});
-                number.* = agentNumberAt(state, -1, invalid);
+            const ids = arena.alloc([]const u8, count) catch outOfMemory(state);
+            for (ids, 1..) |*id, index| {
+                if (c.lua_rawgeti(state, -1, @intCast(index)) != c.LUA_TSTRING) lua.raise(state, invalid, .{});
+                id.* = agentIdAt(state, -1, arena, invalid);
                 c.lua_pop(state, 1);
             }
-            return numbers;
+            return ids;
         },
         else => lua.raise(state, invalid, .{}),
     }
 }
 
-/// The agent number at `index`. Raises `invalid` when it is not one.
-pub fn agentNumberAt(state: State, index: c_int, invalid: []const u8) u32 {
-    var is_integer: c_int = 0;
-    const value = c.lua_tointegerx(state, index, &is_integer);
-    if (is_integer == 0 or value < 0 or value > std.math.maxInt(u32)) lua.raise(state, "{s}", .{invalid});
-    return @intCast(value);
+/// The non-empty agent id at `index`. Raises `invalid` when it is not one.
+pub fn agentIdAt(state: State, index: c_int, arena: std.mem.Allocator, invalid: []const u8) []const u8 {
+    if (c.lua_type(state, index) != c.LUA_TSTRING) lua.raise(state, "{s}", .{invalid});
+    const raw = lua.string(state, index) orelse lua.raise(state, "{s}", .{invalid});
+    if (raw.len == 0) lua.raise(state, "{s}", .{invalid});
+    return arena.dupe(u8, raw) catch outOfMemory(state);
 }
 
 pub const isValidEventSegment = protocol.isNameSegment;

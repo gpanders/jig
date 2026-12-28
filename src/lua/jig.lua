@@ -32,21 +32,20 @@ jig = {}
 ---@field error? string Why the work did not complete.
 
 ---@class jig.Spawned Result returned by `ctx.spawn`.
----@field number integer Agent number of the spawned child agent.
 ---@field agent string Agent ID of the spawned child agent.
 
 ---@class jig.InterruptOptions Options passed to `ctx.interrupt`.
----@field agent? integer Target agent number (defaults to this context's agent).
+---@field agent? string Target agent ID or `/N` shorthand (`/0` for root; defaults to this context's agent).
 ---@field reason? string Stops the active run with this warning notice and history marker instead of `"interrupted"`.
 
 ---@class jig.StopOptions Options passed to `ctx.stop`.
----@field agent? integer Target agent number (defaults to this context's agent).
+---@field agent? string Target agent ID or `/N` shorthand (`/0` for root; defaults to this context's agent).
 
 ---@class jig.PostOptions Options passed to `ctx.post`.
 ---@field name? string Namespaced entry name (`namespace.name`, lowercase letters, digits, and underscores; `jig` is reserved). The model receives the name with the entry's text.
 ---@field text? string Non-empty presentation text. An entry without text is invisible to the model and the user.
 ---@field data? any Structured JSON data kept in the entry. It is never serialized into model context or shown to the user.
----@field to? integer|integer[] Recipients: agent numbers. The root is 0. Defaults to this context's agent, or the root agent when the context has no agent.
+---@field to? string|string[] Recipients: agent IDs or `/N` shorthand (`/0` for root). Defaults to this context's agent, or the root agent when the context has no agent.
 ---@field visibility? "both"|"user"|"agent" Who receives `text`. Defaults to `"both"`. Requires `text`. Data is always retained in history.
 ---@field delivery? "interrupt"|"queue"|"defer" How the model receives `text`. `"queue"` (default) delivers it before the recipient's next request and starts an idle recipient. `"defer"` waits for the recipient's next run. `"interrupt"` ends the recipient's current turn. Only an entry whose text the model receives may set it. An agent may interrupt only itself or agents below it.
 
@@ -68,8 +67,8 @@ jig = {}
 ---@field post fun(options: jig.PostOptions): boolean?, string? Posts a session entry to one or more agents. Raises on invalid options; returns `true` on delivery or `nil` and an error string when delivery is refused.
 ---@field usage fun(options?: jig.UsageOptions): jig.Usage? Returns token, cost, and context usage for this agent (including descendants by default; pass `{ include_children = false }` to exclude them), or nil outside an agent.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
----@field spawn fun(options: jig.SpawnOptions): jig.Spawned?, string? Spawns a child agent under this context's agent with its initial prompt and returns `{ number, agent }`, or nil and an error string. It opens no job. Use `ctx.wait` to wait for the agent.
----@field wait fun(agent: integer): jig.WorkResult?, string? Waits until `agent` becomes quiescent and returns how its work ended, or nil and an error string when it cannot wait. Raises an error outside a yieldable callback.
+---@field spawn fun(options: jig.SpawnOptions): jig.Spawned?, string? Spawns a child agent under this context's agent with its initial prompt and returns `{ agent }`, or nil and an error string. It opens no job. Use `ctx.wait` to wait for the agent.
+---@field wait fun(agent: string): jig.WorkResult?, string? Waits until `agent` (agent ID or `/N` shorthand) becomes quiescent and returns how its work ended, or nil and an error string when it cannot wait. Raises an error outside a yieldable callback.
 ---@field interrupt fun(options?: jig.InterruptOptions): string?, string? Ends the current run of `options.agent` (defaulting to this context's agent) and returns the result text (including any returned queued prompts), or nil and an error string.
 ---@field stop fun(options?: jig.StopOptions): string?, string? Stops `options.agent` (defaulting to this context's agent), every busy agent below it, and their jobs, returning the result text (including any returned queued prompts), or nil and an error string.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
@@ -127,7 +126,7 @@ jig = {}
 ---@field thinking? string Present on `assistant` entries when non-empty.
 ---@field calls? jig.HistoryCall[] Present on `assistant` entries.
 ---@field origin? "agent"|"extension"|"client"|"jig" Present on posted entries: the kind of sender.
----@field from_agent? integer Present on posted entries from an agent: the sender's agent number.
+---@field from_agent? string Present on posted entries from an agent: the sender's agent ID.
 ---@field call_id? string Present on `tool_result` entries.
 ---@field images? jig.HistoryImage[] Present on `tool_result` entries that carry images.
 ---@field name? string Present on posted entries with a name.

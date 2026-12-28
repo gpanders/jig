@@ -26,16 +26,16 @@ pub const usage =
     \\                    [--thinking L] [--no-init] [--no-session] [--log-file PATH]
     \\                    [--timeout SEC] [--json]
     \\  jig session status TARGET [--timeout SEC] [--json]
-    \\  jig session inspect TARGET [--agent N] [--full] [--timeout SEC] [--json]
-    \\  jig session send TARGET [TEXT] [--stdin] [--agent N] [--name NAME]
+    \\  jig session inspect TARGET [--agent AGENT] [--full] [--timeout SEC] [--json]
+    \\  jig session send TARGET [TEXT] [--stdin] [--agent AGENT] [--name NAME]
     \\                   [--no-run] [--interrupt] [--wait] [--until COND]
     \\                   [--timeout SEC] [--json]
-    \\  jig session tail TARGET [--agent N] [--turns N] [--limit N] [--tools]
+    \\  jig session tail TARGET [--agent AGENT] [--turns N] [--limit N] [--tools]
     \\                   [--timeout SEC] [--json]
-    \\  jig session wait TARGET [--agent N] [--until COND] [--timeout SEC] [--json]
-    \\  jig session events TARGET [--agent N] [--timeout SEC]
-    \\  jig session interrupt TARGET [--agent N] [--timeout SEC] [--json]
-    \\  jig session title TARGET TITLE [--agent N] [--timeout SEC] [--json]
+    \\  jig session wait TARGET [--agent AGENT] [--until COND] [--timeout SEC] [--json]
+    \\  jig session events TARGET [--agent AGENT] [--timeout SEC]
+    \\  jig session interrupt TARGET [--agent AGENT] [--timeout SEC] [--json]
+    \\  jig session title TARGET TITLE [--agent AGENT] [--timeout SEC] [--json]
     \\  jig session restart TARGET [--force|--cancel] [--timeout SEC] [--json]
     \\  jig session stop TARGET [--timeout SEC] [--json]
     \\  jig session rpc TARGET METHOD [PARAMS_JSON] [--attach] [--timeout SEC]
@@ -260,7 +260,14 @@ const AgentTarget = struct {
         exit: u8,
     };
 
-    fn open(ctx: *Context, raw: []const u8, agent_flag: ?u32, timeout_ms: u64) !OpenResult {
+    fn open(ctx: *Context, raw: []const u8, agent_flag: ?[]const u8, timeout_ms: u64) !OpenResult {
+        const agent_spec: ?client.AgentSpec = if (agent_flag) |flag|
+            client.parseAgentSpec(flag) catch {
+                try ctx.stderr.print("jig session: invalid --agent '{s}'\n", .{flag});
+                return .{ .exit = exit_usage };
+            }
+        else
+            null;
         const resolved = (try resolveTarget(ctx, raw)) orelse return .{ .exit = exit_err };
         const conn = (try connectTarget(ctx, resolved.socket)) orelse return .{ .exit = exit_err };
         errdefer conn.close();
@@ -273,10 +280,11 @@ const AgentTarget = struct {
         };
         errdefer status.deinit(ctx.gpa);
 
-        const agent_id = try client.agentIdFor(
+        const agent_id = try client.resolveAgentId(
             ctx.arena,
             status.session.id,
-            client.effectiveAgentNum(agent_flag, resolved.agent_num),
+            agent_spec,
+            resolved.agent_num,
         );
         return .{ .ok = .{
             .socket = resolved.socket,
@@ -626,7 +634,7 @@ fn cmdStatus(ctx: *Context, args: []const []const u8) !u8 {
 }
 
 const InspectOpts = struct {
-    agent: ?u32 = null,
+    agent: ?[]const u8 = null,
     full: bool = false,
     timeout: ?cli.Seconds = null,
     json: bool = false,
@@ -634,7 +642,7 @@ const InspectOpts = struct {
     pub const cli_spec = .{
         .positionals = &.{.{ .name = "TARGET" }},
         .flags = .{
-            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .agent = .{ .value = "AGENT", .help = "target agent: ID, /N, or N (default: root)" },
             .full = .{ .help = "include full model catalog and job result bodies in --json" },
             .timeout = .{ .value = "SEC", .help = "RPC timeout in seconds (default: 10)" },
             .json = .{ .help = "output JSON object" },
@@ -669,18 +677,30 @@ fn cmdInspect(ctx: *Context, args: []const []const u8) !u8 {
     const opts = parsed.options;
     const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
 
+    const agent_spec: ?client.AgentSpec = if (opts.agent) |flag|
+        client.parseAgentSpec(flag) catch {
+            try ctx.stderr.print("jig session inspect: invalid --agent '{s}'\n", .{flag});
+            return exit_usage;
+        }
+    else
+        null;
+
     const resolved = (try resolveTarget(ctx, parsed.positional(0).?)) orelse return exit_err;
     const conn = (try connectTarget(ctx, resolved.socket)) orelse return exit_err;
     defer conn.close();
 
-    const agent_num = client.effectiveAgentNum(opts.agent, resolved.agent_num);
-    const agent_id: ?[]const u8 = if (agent_num) |num| blk: {
+    const agent_id: ?[]const u8 = blk: {
+        const number: ?u32 = if (agent_spec) |spec| switch (spec) {
+            .id => |id| break :blk id,
+            .number => |num| num,
+        } else resolved.agent_num;
+        const num = number orelse break :blk null;
         if (num == 0) break :blk null;
         if (resolved.id.len > 0) break :blk try client.agentIdFor(ctx.arena, resolved.id, num);
         const info = conn.status(ctx.gpa, timeout_ms) catch |err| return reportCallError(ctx, conn, "status", err);
         defer info.deinit(ctx.gpa);
         break :blk try client.agentIdFor(ctx.arena, info.id, num);
-    } else null;
+    };
 
     const reported = conn.statusFull(ctx.gpa, .{
         .agent = agent_id,
@@ -790,7 +810,7 @@ fn writeInspectJson(
 
 const SendOpts = struct {
     stdin: bool = false,
-    agent: ?u32 = null,
+    agent: ?[]const u8 = null,
     name: ?[]const u8 = null,
     visibility: ?protocol.PostVisibility = null,
     data: ?[]const u8 = null,
@@ -808,7 +828,7 @@ const SendOpts = struct {
         },
         .flags = .{
             .stdin = .{ .help = "read text from standard input" },
-            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .agent = .{ .value = "AGENT", .help = "target agent: ID, /N, or N (default: root)" },
             .name = .{ .value = "NAME", .help = "send a post named NAMESPACE.NAME instead of a user prompt" },
             .visibility = .{ .value = "VIS", .help = "post visibility: both, user, or agent" },
             .data = .{ .value = "JSON", .help = "attach structured JSON data to a post" },
@@ -986,7 +1006,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
 }
 
 const TailOpts = struct {
-    agent: ?u32 = null,
+    agent: ?[]const u8 = null,
     turns: u32 = 4,
     limit: u32 = 60,
     tools: bool = false,
@@ -996,7 +1016,7 @@ const TailOpts = struct {
     pub const cli_spec = .{
         .positionals = &.{.{ .name = "TARGET" }},
         .flags = .{
-            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .agent = .{ .value = "AGENT", .help = "target agent: ID, /N, or N (default: root)" },
             .turns = .{ .value = "N", .help = "number of trailing turns to print (default: 4, 0 = all)" },
             .limit = .{ .value = "N", .help = "maximum journal records to replay (default: 60)" },
             .tools = .{ .help = "include tool calls and their output" },
@@ -1082,7 +1102,7 @@ fn cmdTail(ctx: *Context, args: []const []const u8) !u8 {
 }
 
 const WaitOpts = struct {
-    agent: ?u32 = null,
+    agent: ?[]const u8 = null,
     until: client.WaitCondition = .quiescent,
     timeout: ?cli.Seconds = null,
     json: bool = false,
@@ -1090,7 +1110,7 @@ const WaitOpts = struct {
     pub const cli_spec = .{
         .positionals = &.{.{ .name = "TARGET" }},
         .flags = .{
-            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .agent = .{ .value = "AGENT", .help = "target agent: ID, /N, or N (default: root)" },
             .until = .{ .value = "COND", .help = "quiescent (default), idle, dialog, failed, or any" },
             .timeout = .{ .value = "SEC", .help = "wait timeout in seconds (default: none)" },
             .json = .{ .help = "output JSON object" },
@@ -1154,13 +1174,13 @@ fn cmdWait(ctx: *Context, args: []const []const u8) !u8 {
 }
 
 const EventsOpts = struct {
-    agent: ?u32 = null,
+    agent: ?[]const u8 = null,
     timeout: ?cli.Seconds = null,
 
     pub const cli_spec = .{
         .positionals = &.{.{ .name = "TARGET" }},
         .flags = .{
-            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .agent = .{ .value = "AGENT", .help = "target agent: ID, /N, or N (default: root)" },
             .timeout = .{ .value = "SEC", .help = "stop streaming after SEC seconds (exit 124)" },
         },
     };
@@ -1213,14 +1233,14 @@ fn cmdEvents(ctx: *Context, args: []const []const u8) !u8 {
 }
 
 const InterruptOpts = struct {
-    agent: ?u32 = null,
+    agent: ?[]const u8 = null,
     timeout: ?cli.Seconds = null,
     json: bool = false,
 
     pub const cli_spec = .{
         .positionals = &.{.{ .name = "TARGET" }},
         .flags = .{
-            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .agent = .{ .value = "AGENT", .help = "target agent: ID, /N, or N (default: root)" },
             .timeout = .{ .value = "SEC", .help = "RPC timeout in seconds (default: 10)" },
             .json = .{ .help = "output JSON object" },
         },
@@ -1260,7 +1280,7 @@ fn cmdInterrupt(ctx: *Context, args: []const []const u8) !u8 {
 }
 
 const TitleOpts = struct {
-    agent: ?u32 = null,
+    agent: ?[]const u8 = null,
     timeout: ?cli.Seconds = null,
     json: bool = false,
 
@@ -1270,7 +1290,7 @@ const TitleOpts = struct {
             .{ .name = "TITLE" },
         },
         .flags = .{
-            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .agent = .{ .value = "AGENT", .help = "target agent: ID, /N, or N (default: root)" },
             .timeout = .{ .value = "SEC", .help = "RPC timeout in seconds (default: 10)" },
             .json = .{ .help = "output JSON object" },
         },

@@ -15,15 +15,17 @@ const tools = @import("tools.zig");
 pub const tool_name = "agent__spawn";
 
 const namespace_description =
-    \\Agents form a tree. Each agent has a number. The root is 0. An agent is
-    \\running (it has a run), idle (no run, but jobs) or quiescent (no run, no
-    \\jobs, no unread messages). A message from another agent comes in
-    \\`<message from-agent="N">` tags. To answer it, send a message to agent
-    \\N. A message to an agent below you continues in the background as a
-    \\job that ends with the agent's last reply when the agent becomes
-    \\quiescent. When one of your jobs already waits for that agent, the
-    \\message joins that job. A message to any other agent returns at once.
-    \\Stop a job with `job__stop`.
+    \\Agents form a tree. Each agent has an id: the session id for the root,
+    \\and `<session id>/<n>` for a child agent. Parameters that take an agent
+    \\id also accept `/<n>` as shorthand for `<session id>/<n>` (`/0` for the
+    \\root). An agent is running (it has a run), idle (no run, but jobs) or
+    \\quiescent (no run, no jobs, no unread messages). A message from another
+    \\agent comes in `<message from-agent="ID">` tags. To answer it, send a
+    \\message to that agent id. A message to an agent below you continues in
+    \\the background as a job that ends with the agent's last reply when the
+    \\agent becomes quiescent. When one of your jobs already waits for that
+    \\agent, the message joins that job. A message to any other agent returns
+    \\at once. Stop a job with `job__stop`.
 ;
 
 pub const preamble =
@@ -106,14 +108,12 @@ pub const interrupt_tool: tools.Tool = .{
 
 pub const SpawnResult = struct {
     agent: []const u8,
-    number: u32,
     reply: ?[]const u8 = null,
     @"error": ?[]const u8 = null,
 };
 
 pub const RecipientResult = struct {
-    number: u32,
-    agent: ?[]const u8 = null,
+    agent: []const u8,
     job: ?u32 = null,
     sent: bool,
     reply: ?[]const u8 = null,
@@ -126,31 +126,26 @@ pub const MessageResult = struct {
 
 /// The state of the continue step of `agent__spawn` and `agent__message`.
 const WaitState = struct {
-    agents: []const u32,
+    agents: []const []const u8,
     spawn: ?SpawnResult = null,
     recipients: ?[]RecipientResult = null,
 };
 
 /// `result` with a continue step that waits for `agents`. Without agents,
 /// the result is final.
-pub fn waitFor(arena: Allocator, result: tools.Result, agents_list: []const u32) tools.Result {
+pub fn waitFor(arena: Allocator, result: tools.Result, agents_list: []const []const u8) tools.Result {
     if (result.is_error or agents_list.len == 0) return result;
     var waiting = result;
     var state: WaitState = .{ .agents = agents_list };
     if (result.details_json.len != 0) {
         const identity = std.json.parseFromSliceLeaky(struct {
             agent: ?[]const u8 = null,
-            number: ?u32 = null,
             recipients: ?[]RecipientResult = null,
         }, arena, result.details_json, .{ .ignore_unknown_fields = true }) catch
             return tools.fail(arena, "invalid agent result", .{});
         state.recipients = identity.recipients;
         if (identity.agent) |agent| {
-            state.spawn = .{ .agent = agent, .number = identity.number orelse return tools.fail(
-                arena,
-                "missing agent number",
-                .{},
-            ) };
+            state.spawn = .{ .agent = agent };
         }
     }
     waiting.next = std.json.Stringify.valueAlloc(arena, state, .{ .emit_null_optional_fields = false }) catch
@@ -160,7 +155,7 @@ pub fn waitFor(arena: Allocator, result: tools.Result, agents_list: []const u32)
 
 /// The agents that a continue step of the tool `name` waits for, from its
 /// state. Empty for other tools.
-pub fn waitingFor(arena: Allocator, name: []const u8, state_json: []const u8) []const u32 {
+pub fn waitingFor(arena: Allocator, name: []const u8, state_json: []const u8) []const []const u8 {
     if (!std.mem.eql(u8, name, tool_name) and !std.mem.eql(u8, name, message_tool_name)) return &.{};
     const state = std.json.parseFromSliceLeaky(WaitState, arena, state_json, .{ .ignore_unknown_fields = true }) catch
         return &.{};
@@ -179,13 +174,13 @@ fn waitStep(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, state_js
     var out: std.Io.Writer.Allocating = .init(arena);
     var answer: tools.Result = .{ .text = "" };
     var any_error = false;
-    for (state.agents, 0..) |number, index| {
-        const waited = rt.waitAgent(ctx.call, arena, number);
+    for (state.agents, 0..) |agent_id, index| {
+        const waited = rt.waitAgent(ctx.call, arena, agent_id);
         const reply = waited.result;
         if (ctx.call.restart) |rp| if (rp.didYield()) return reply;
         if (state.recipients) |recipients_list| {
             for (recipients_list) |*recipient| {
-                if (recipient.number != number) continue;
+                if (!std.mem.eql(u8, recipient.agent, agent_id)) continue;
                 if (reply.is_error) recipient.@"error" = reply.failure() else recipient.reply = waited.reply;
             }
         }
@@ -200,7 +195,7 @@ fn waitStep(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, state_js
         }
         any_error = any_error or reply.is_error;
         if (index > 0) out.writer.writeAll("\n\n") catch return tools.fail(arena, "out of memory", .{});
-        out.writer.print("agent {d}:\n{s}", .{ number, reply.text }) catch
+        out.writer.print("agent {s}:\n{s}", .{ agent_id, reply.text }) catch
             return tools.fail(arena, "out of memory", .{});
     }
     if (state.agents.len != 1) answer = tools.plainResult(arena, out.written(), any_error);
@@ -224,7 +219,10 @@ const interrupt_description =
 ;
 
 const InterruptArgs = struct {
-    agent: schema.Integer(.{ .description = "The number of the agent.", .min = 0 }),
+    agent: schema.String(.{
+        .description = "The agent id, or `/<n>` shorthand (`/0` for the root).",
+        .min_length = 1,
+    }),
 };
 
 fn executeInterrupt(
@@ -233,16 +231,18 @@ fn executeInterrupt(
     arena: Allocator,
     args_json: []const u8,
 ) tools.Result {
-    const Parsed = struct { agent: u32 };
+    const Parsed = struct { agent: []const u8 };
     const args = std.json.parseFromSliceLeaky(Parsed, arena, args_json, .{ .ignore_unknown_fields = true }) catch
+        return tools.plainResult(arena, "invalid arguments for agent__interrupt: it needs `agent`", true);
+    if (args.agent.len == 0)
         return tools.plainResult(arena, "invalid arguments for agent__interrupt: it needs `agent`", true);
     const rt = ctx.runtime orelse return tools.plainResult(arena, "agents cannot be interrupted here", true);
     return rt.interruptAgent(arena, args.agent);
 }
 const description =
-    \\Start a child agent with a fresh conversation to do one task. It sees
+    \\Start a child agent with a fresh conversation to do one task. It receives
     \\none of this conversation, only the prompt. The call returns at once
-    \\with the agent's number and continues in the background as a job. The
+    \\with the agent's id and continues in the background as a job. The
     \\job ends with the agent's last reply. Child agents run at the same time.
 ;
 
@@ -257,8 +257,8 @@ pub const lua_guideline =
     "For multi-agent loops in Lua, pass `background = false` to `jig.tools.agent.spawn` and " ++
     "`jig.tools.agent.message` to wait. Read `result.reply` for spawn and " ++
     "`result.recipients[i].reply` for messages. " ++
-    "Address the child with `to = result.number` after waiting. Without a flag, spawn returns " ++
-    "`started.result.number` and `started.job`. Wait on `started.job` with " ++
+    "Address the child with `to = result.agent` after waiting. Without a flag, spawn returns " ++
+    "`started.result.agent` and `started.job`. Wait on `started.job` with " ++
     "`jig.tools.job.wait`.";
 
 pub const message_tool_name = "agent__message";
@@ -267,7 +267,7 @@ pub const message_tool_name = "agent__message";
 pub const max_recipients: usize = 64;
 
 const message_description =
-    \\Send a message to other agents by number. Every recipient gets the
+    \\Send a message to other agents by id. Every recipient gets the
     \\message, or none does. If one recipient cannot take it, the call fails
     \\and names that recipient and the reason. A message to an agent that runs
     \\waits for the end of its current turn. A message to a quiescent agent
@@ -285,18 +285,18 @@ const MessageSchema = struct {
     }) = null,
 };
 
-/// An agent number, or a list of agent numbers.
+/// An agent id, or a list of agent ids.
 const Recipients = struct {
     pub fn writeSchema(jw: *std.json.Stringify) std.Io.Writer.Error!void {
         try jw.beginObject();
         try jw.objectField("description");
-        try jw.write("An agent number, or a list of agent numbers. The root is 0.");
+        try jw.write("An agent id (or `/<n>` shorthand, `/0` for the root), or a list of them.");
         try jw.objectField("anyOf");
         try jw.beginArray();
-        try jw.write(.{ .type = "integer", .minimum = 0 });
+        try jw.write(.{ .type = "string", .minLength = 1 });
         try jw.write(.{
             .type = "array",
-            .items = .{ .type = "integer", .minimum = 0 },
+            .items = .{ .type = "string", .minLength = 1 },
             .minItems = 1,
             .maxItems = max_recipients,
         });
@@ -312,24 +312,24 @@ const MessageArgs = struct {
 };
 
 const invalid_message =
-    "invalid arguments for agent__message: it needs `to`, an agent number or a list of agent numbers, and `text`";
+    "invalid arguments for agent__message: it needs `to`, an agent id or a list of agent ids, and `text`";
 
-/// The agent numbers that `to` names, or null when it is not a number or a
-/// list of numbers.
-fn recipients(arena: Allocator, to: std.json.Value) Allocator.Error!?[]const u32 {
+/// The agent ids that `to` names, or null when it is not a non-empty string or
+/// a list of non-empty strings.
+fn recipients(arena: Allocator, to: std.json.Value) Allocator.Error!?[]const []const u8 {
     switch (to) {
-        .integer => |number| {
-            const one = std.math.cast(u32, number) orelse return null;
-            return try arena.dupe(u32, &.{one});
+        .string => |id| {
+            if (id.len == 0) return null;
+            return try arena.dupe([]const u8, &.{id});
         },
         .array => |items| {
             if (items.items.len == 0) return null;
-            const numbers = try arena.alloc(u32, items.items.len);
-            for (items.items, numbers) |item, *number| {
-                if (item != .integer) return null;
-                number.* = std.math.cast(u32, item.integer) orelse return null;
+            const ids = try arena.alloc([]const u8, items.items.len);
+            for (items.items, ids) |item, *id| {
+                if (item != .string or item.string.len == 0) return null;
+                id.* = item.string;
             }
-            return numbers;
+            return ids;
         },
         else => return null,
     }
@@ -374,9 +374,9 @@ fn renderMessage(
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
     writer.writeAll("to ") catch return error.OutOfMemory;
-    for (to, 0..) |number, index| {
+    for (to, 0..) |id, index| {
         if (index > 0) writer.writeAll(", ") catch return error.OutOfMemory;
-        writer.print("{d}", .{number}) catch return error.OutOfMemory;
+        writer.writeAll(id) catch return error.OutOfMemory;
     }
     return .{
         .summary = try tools.content.text(arena, out.written()),
@@ -538,7 +538,7 @@ test "agent render emits a markdown body for the task" {
 /// The recipients, text and interrupt flag of the last message.
 const Sent = struct {
     arena: Allocator,
-    to: ?[]const u32 = null,
+    to: ?[]const []const u8 = null,
     text: []const u8 = "",
     interrupt: bool = false,
 
@@ -548,12 +548,14 @@ const Sent = struct {
         _: tools.Env,
         _: tools.Call,
         _: Allocator,
-        to: []const u32,
+        to: []const []const u8,
         text: []const u8,
         interrupt: bool,
     ) tools.Result {
         const self: *Sent = @ptrCast(@alignCast(ctx));
-        self.to = self.arena.dupe(u32, to) catch &.{};
+        const copy = self.arena.alloc([]const u8, to.len) catch return .{ .text = "oom", .is_error = true };
+        for (to, copy) |id, *dst| dst.* = self.arena.dupe(u8, id) catch return .{ .text = "oom", .is_error = true };
+        self.to = copy;
         self.text = text;
         self.interrupt = interrupt;
         return .{ .text = "sent" };
@@ -569,18 +571,23 @@ fn sendMessage(io: std.Io, sent: *Sent, args_json: []const u8) tools.Result {
     }, sent.arena, args_json);
 }
 
-test "agent__message sends to a number or a list of numbers" {
+test "agent__message sends to an id or a list of ids" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var sent: Sent = .{ .arena = arena_state.allocator() };
 
-    try testing.expect(!sendMessage(testing.io, &sent, "{\"to\":2,\"text\":\"hi\"}").is_error);
-    try testing.expectEqualSlices(u32, &.{2}, sent.to.?);
+    try testing.expect(!sendMessage(testing.io, &sent, "{\"to\":\"s/2\",\"text\":\"hi\"}").is_error);
+    try testing.expectEqual(@as(usize, 1), sent.to.?.len);
+    try testing.expectEqualStrings("s/2", sent.to.?[0]);
     try testing.expectEqualStrings("hi", sent.text);
     try testing.expect(!sent.interrupt);
 
-    try testing.expect(!sendMessage(testing.io, &sent, "{\"to\":[1,3],\"text\":\"hi\",\"interrupt\":true}").is_error);
-    try testing.expectEqualSlices(u32, &.{ 1, 3 }, sent.to.?);
+    try testing.expect(
+        !sendMessage(testing.io, &sent, "{\"to\":[\"s/1\",\"s/3\"],\"text\":\"hi\",\"interrupt\":true}").is_error,
+    );
+    try testing.expectEqual(@as(usize, 2), sent.to.?.len);
+    try testing.expectEqualStrings("s/1", sent.to.?[0]);
+    try testing.expectEqualStrings("s/3", sent.to.?[1]);
     try testing.expect(sent.interrupt);
 }
 
@@ -591,13 +598,14 @@ test "agent__message refuses arguments without recipients or text" {
 
     for ([_][]const u8{
         "{}",
-        "{\"to\":\"2\",\"text\":\"hi\"}",
-        "{\"to\":\"parent\",\"text\":\"hi\"}",
+        "{\"to\":2,\"text\":\"hi\"}",
+        "{\"to\":\"\",\"text\":\"hi\"}",
         "{\"to\":-1,\"text\":\"hi\"}",
         "{\"to\":[],\"text\":\"hi\"}",
-        "{\"to\":[1,\"x\"],\"text\":\"hi\"}",
-        "{\"to\":2}",
-        "{\"to\":2,\"text\":\"\"}",
+        "{\"to\":[\"s/1\",2],\"text\":\"hi\"}",
+        "{\"to\":[\"s/1\",\"\"],\"text\":\"hi\"}",
+        "{\"to\":\"s/2\"}",
+        "{\"to\":\"s/2\",\"text\":\"\"}",
         "{\"text\":\"hi\"}",
     }) |args| {
         const result = sendMessage(testing.io, &sent, args);
@@ -614,7 +622,7 @@ test "agent__message refuses arguments without recipients or text" {
     try over.writer.writeAll("{\"to\":[");
     for (0..max_recipients + 1) |i| {
         if (i > 0) try over.writer.writeByte(',');
-        try over.writer.writeByte('1');
+        try over.writer.writeAll("\"s/1\"");
     }
     try over.writer.writeAll("],\"text\":\"hi\"}");
     const capped = sendMessage(testing.io, &sent, over.written());
@@ -632,27 +640,32 @@ test "agent__message render names the recipients and shows the text as markdown"
         &message_tool,
         .{ .cwd = "." },
         arena,
-        "{\"to\":[1,3],\"text\":\"- step 1\"}",
+        "{\"to\":[\"s/1\",\"s/3\"],\"text\":\"- step 1\"}",
     )).?;
-    try testing.expectEqualStrings("to 1, 3", sent.summary[0].text);
+    try testing.expectEqualStrings("to s/1, s/3", sent.summary[0].text);
     try testing.expectEqualStrings("- step 1", sent.body[0].bundle.markdown().?);
 
-    const one = (try message_tool.render_call.?(&message_tool, .{ .cwd = "." }, arena, "{\"to\":2,\"text\":\"hi\"}")).?;
-    try testing.expectEqualStrings("to 2", one.summary[0].text);
+    const one = (try message_tool.render_call.?(
+        &message_tool,
+        .{ .cwd = "." },
+        arena,
+        "{\"to\":\"s/2\",\"text\":\"hi\"}",
+    )).?;
+    try testing.expectEqualStrings("to s/2", one.summary[0].text);
 }
 
-test "agent__interrupt validates agent number, calls runtime.interruptAgent, and renders target" {
+test "agent__interrupt validates agent id, calls runtime.interruptAgent, and returns its result" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     const Tracker = struct {
         const Self = @This();
-        target: ?u32 = null,
-        fn interrupt(raw: *anyopaque, _: []const u8, _: Allocator, agent: u32) tools.Result {
+        target: ?[]const u8 = null,
+        fn interrupt(raw: *anyopaque, _: []const u8, _: Allocator, agent: []const u8) tools.Result {
             const self: *Self = @ptrCast(@alignCast(raw));
             self.target = agent;
-            return .{ .text = "interrupted agent 2" };
+            return .{ .text = "interrupted agent s/2" };
         }
     };
     var tracker: Tracker = .{};
@@ -663,12 +676,12 @@ test "agent__interrupt validates agent number, calls runtime.interruptAgent, and
         .runtime = .{ .ptr = &tracker, .vtable = &.{ .interrupt_agent = Tracker.interrupt } },
     };
 
-    const ok = interrupt_tool.execute(&interrupt_tool, ctx, arena, "{\"agent\":2}");
+    const ok = interrupt_tool.execute(&interrupt_tool, ctx, arena, "{\"agent\":\"s/2\"}");
     try testing.expect(!ok.is_error);
-    try testing.expectEqual(@as(?u32, 2), tracker.target);
-    try testing.expectEqualStrings("interrupted agent 2", ok.text);
+    try testing.expectEqualStrings("s/2", tracker.target.?);
+    try testing.expectEqualStrings("interrupted agent s/2", ok.text);
 
-    for ([_][]const u8{ "{}", "{\"agent\":\"x\"}", "{\"agent\":-1}" }) |bad| {
+    for ([_][]const u8{ "{}", "{\"agent\":2}", "{\"agent\":\"\"}" }) |bad| {
         const res = interrupt_tool.execute(&interrupt_tool, ctx, arena, bad);
         try testing.expect(res.is_error);
         try testing.expectStringStartsWith(res.text, "invalid arguments for agent__interrupt");
@@ -679,27 +692,29 @@ test "agent__interrupt validates agent number, calls runtime.interruptAgent, and
 
 test "agent__spawn and agent__message declare structured result schemas" {
     try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"agent\":{\"type\":\"string\"}") != null);
-    try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"number\":{\"type\":\"integer\"}") != null);
+    try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"number\"") == null);
     try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"job\":{\"type\":\"integer\"}") == null);
-    try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"required\":[\"agent\",\"number\"]") != null);
+    try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"required\":[\"agent\"]") != null);
 
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"recipients\":{\"type\":\"array\"") != null);
+    try testing.expect(std.mem.find(u8, message_tool.result_json, "\"number\"") == null);
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"sent\":{\"type\":\"boolean\"}") != null);
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"error\":{\"type\":\"string\"}") != null);
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"reply\":{\"type\":\"string\"}") != null);
+    try testing.expect(std.mem.find(u8, message_tool.result_json, "\"required\":[\"agent\",\"sent\"]") != null);
 }
 
 /// The agents that the last continue step waited for.
 const Waited = struct {
-    numbers: [4]u32 = undefined,
+    ids: [4][]const u8 = undefined,
     count: usize = 0,
 
-    fn wait(ctx: *anyopaque, _: []const u8, _: tools.Call, arena: Allocator, number: u32) WaitResult {
+    fn wait(ctx: *anyopaque, _: []const u8, _: tools.Call, arena: Allocator, agent_id: []const u8) WaitResult {
         const self: *Waited = @ptrCast(@alignCast(ctx));
-        self.numbers[self.count] = number;
+        self.ids[self.count] = agent_id;
         self.count += 1;
-        const text = arena.print("reply of {d}", .{number}) catch "";
-        return .{ .result = tools.plainResult(arena, text, number == 3), .reply = text };
+        const text = arena.print("reply of {s}", .{agent_id}) catch "";
+        return .{ .result = tools.plainResult(arena, text, std.mem.eql(u8, agent_id, "root/3")), .reply = text };
     }
 };
 
@@ -714,52 +729,60 @@ test "the continue step of the agent tools waits for each agent in its state" {
         .call = .{ .abort = &abort },
         .runtime = .{ .ptr = &waited, .vtable = &.{ .wait_agent = Waited.wait } },
     };
-    var launched = tools.plainResult(arena, "started agent 2", false);
-    launched.details_json = "{\"agent\":\"root/2\",\"number\":2}";
-    const waiting = waitFor(arena, launched, &.{2});
+    var launched = tools.plainResult(arena, "started agent root/2", false);
+    launched.details_json = "{\"agent\":\"root/2\"}";
+    const waiting = waitFor(arena, launched, &.{"root/2"});
     const spawned = spawn_tool.resumeFrom(ctx, arena, "{}", waiting.next.?);
-    try testing.expectEqualStrings("reply of 2", spawned.text);
+    try testing.expectEqualStrings("reply of root/2", spawned.text);
     try testing.expectEqualStrings(
-        "{\"agent\":\"root/2\",\"number\":2,\"reply\":\"reply of 2\"}",
+        "{\"agent\":\"root/2\",\"reply\":\"reply of root/2\"}",
         spawned.details_json,
     );
     waited.count = 0;
     var sent = tools.plainResult(arena, "sent", false);
     sent.details_json =
-        \\{"recipients":[{"agent":"root/1","number":1,"sent":true},{"agent":"root/3","number":3,"sent":true}]}
+        \\{"recipients":[{"agent":"root/1","sent":true},{"agent":"root/3","sent":true}]}
     ;
-    const pending = waitFor(arena, sent, &.{ 1, 3 });
+    const pending = waitFor(arena, sent, &.{ "root/1", "root/3" });
     const delivered = message_tool.resumeFrom(ctx, arena, "{}", pending.next.?);
     try testing.expect(delivered.is_error);
-    try testing.expectEqualStrings("agent 1:\nreply of 1\n\nagent 3:\nreply of 3", delivered.text);
+    try testing.expectEqualStrings("agent root/1:\nreply of root/1\n\nagent root/3:\nreply of root/3", delivered.text);
     const report = try std.json.parseFromSliceLeaky(std.json.Value, arena, delivered.details_json, .{});
     const receipts = report.object.get("recipients").?.array.items;
     try testing.expectEqual(2, receipts.len);
     try testing.expectEqualStrings("root/1", receipts[0].object.get("agent").?.string);
-    try testing.expectEqualStrings("reply of 1", receipts[0].object.get("reply").?.string);
+    try testing.expectEqualStrings("reply of root/1", receipts[0].object.get("reply").?.string);
     try testing.expectEqualStrings("root/3", receipts[1].object.get("agent").?.string);
-    try testing.expectEqualStrings("reply of 3", receipts[1].object.get("error").?.string);
+    try testing.expectEqualStrings("reply of root/3", receipts[1].object.get("error").?.string);
     try testing.expect(receipts[1].object.get("sent").?.bool);
     waited.count = 0;
 
-    const one = spawn_tool.evaluate(ctx, arena, "{}", "{\"agents\":[2]}");
-    try testing.expectEqualStrings("reply of 2", one.text);
+    const one = spawn_tool.evaluate(ctx, arena, "{}", "{\"agents\":[\"root/2\"]}");
+    try testing.expectEqualStrings("reply of root/2", one.text);
     try testing.expect(!one.is_error);
     try testing.expect(one.next == null);
 
-    const both = message_tool.evaluate(ctx, arena, "{}", "{\"agents\":[1,3]}");
-    try testing.expectEqualStrings("agent 1:\nreply of 1\n\nagent 3:\nreply of 3", both.text);
+    const both = message_tool.evaluate(ctx, arena, "{}", "{\"agents\":[\"root/1\",\"root/3\"]}");
+    try testing.expectEqualStrings("agent root/1:\nreply of root/1\n\nagent root/3:\nreply of root/3", both.text);
     try testing.expect(both.is_error);
-    try testing.expectEqualSlices(u32, &.{ 2, 1, 3 }, waited.numbers[0..waited.count]);
+    try testing.expectEqual(@as(usize, 3), waited.count);
+    try testing.expectEqualStrings("root/2", waited.ids[0]);
+    try testing.expectEqualStrings("root/1", waited.ids[1]);
+    try testing.expectEqualStrings("root/3", waited.ids[2]);
 }
 
 test "waitingFor lists the agents that a job of an agent tool waits for" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualSlices(u32, &.{ 1, 4 }, waitingFor(arena, message_tool_name, "{\"agents\":[1,4]}"));
-    try testing.expectEqualSlices(u32, &.{2}, waitingFor(arena, tool_name, "{\"agents\":[2]}"));
-    try testing.expectEqual(0, waitingFor(arena, "bash", "{\"agents\":[2]}").len);
+    const msg_waits = waitingFor(arena, message_tool_name, "{\"agents\":[\"s/1\",\"s/4\"]}");
+    try testing.expectEqual(@as(usize, 2), msg_waits.len);
+    try testing.expectEqualStrings("s/1", msg_waits[0]);
+    try testing.expectEqualStrings("s/4", msg_waits[1]);
+    const spawn_waits = waitingFor(arena, tool_name, "{\"agents\":[\"s/2\"]}");
+    try testing.expectEqual(@as(usize, 1), spawn_waits.len);
+    try testing.expectEqualStrings("s/2", spawn_waits[0]);
+    try testing.expectEqual(0, waitingFor(arena, "bash", "{\"agents\":[\"s/2\"]}").len);
     try testing.expectEqual(0, waitingFor(arena, tool_name, "not json").len);
 }
 
@@ -767,8 +790,8 @@ test "agent__spawn continues by waiting for the agent it started" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const result = waitFor(arena, tools.plainResult(arena, "started agent 5", false), &.{5});
-    try testing.expectEqualStrings("started agent 5", result.text);
-    try testing.expectEqualStrings("{\"agents\":[5]}", result.next.?);
+    const result = waitFor(arena, tools.plainResult(arena, "started agent s/5", false), &.{"s/5"});
+    try testing.expectEqualStrings("started agent s/5", result.text);
+    try testing.expectEqualStrings("{\"agents\":[\"s/5\"]}", result.next.?);
     try testing.expect(waitFor(arena, tools.plainResult(arena, "sent", false), &.{}).next == null);
 }

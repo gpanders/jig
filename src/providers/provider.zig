@@ -156,7 +156,7 @@ pub const Posted = struct {
             self.name,
             if (named) "\"" else "",
             if (sent) " from-agent=\"" else "",
-            if (sent) protocol.agentNumber(self.from) else "",
+            if (sent) self.from else "",
             if (sent) "\"" else "",
             ">",
             self.text,
@@ -649,10 +649,10 @@ test "Posted.parts frames a post with its name and sending agent when present" {
             .post = .{ .name = "watch.changed", .text = "changed" },
             .text = "<message name=\"watch.changed\">changed</message>",
         },
-        .{ .post = .{ .from = "s/2", .text = "hi" }, .text = "<message from-agent=\"2\">hi</message>" },
+        .{ .post = .{ .from = "s/2", .text = "hi" }, .text = "<message from-agent=\"s/2\">hi</message>" },
         .{
             .post = .{ .name = "test.note", .from = "s", .text = "both" },
-            .text = "<message name=\"test.note\" from-agent=\"0\">both</message>",
+            .text = "<message name=\"test.note\" from-agent=\"s\">both</message>",
         },
     };
     for (cases) |case| {

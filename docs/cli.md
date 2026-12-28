@@ -74,7 +74,7 @@ jig session stop "$id"
 
 `jig session start` returns when the core accepts connections. If the core cannot start, the command prints the core's error and exits with status 1.
 
-`TARGET` is a session ID, a unique part of one, `SESSION/N` for child agent `N`, or `unix://PATH`. Run `jig session <subcommand> --help` for all options.
+`TARGET` is a session ID, a unique part of one, `SESSION/N` for child agent `N`, or `unix://PATH`. Subcommands that accept `--agent` take a full agent ID, `/N`, or `N` (`0` or `/0` for the root). Run `jig session <subcommand> --help` for all options.
 
 ### Exit status
 

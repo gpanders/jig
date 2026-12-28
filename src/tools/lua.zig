@@ -39,9 +39,8 @@ const max_pattern_wildcards: usize = 4;
 
 /// Read-only snapshot of one live agent in the session tree.
 pub const AgentSummary = struct {
-    number: u32,
     id: []const u8,
-    parent: ?u32 = null,
+    parent: ?[]const u8 = null,
     name: []const u8 = "",
     title: []const u8 = "",
     state: []const u8 = "quiescent",
@@ -160,7 +159,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "background = true returns {{job=id}}. background = false waits. " ++
             "Omit the flag for {{job=id,result=initial}} when a step returns a result and state. " ++
             "Jobs outlive scripts. `jig.async` cancels tasks on exit (16 concurrent tools, sleeps or model calls). " ++
-            "`jig.post` defaults to self without interrupting.\n" ++
+            "`jig.post` defaults to self without interrupting; `/N` is shorthand for " ++
+            "`<session>/N` (`/0` for root).\n" ++
             "Built-ins: `jig.json` (encode, decode, array, null), `jig.time` (now, monotonic, " ++
             "sleep, date), `jig.crypto` (randomuuid, randombytes, sha256), `jig.platform` (os, arch), " ++
             "`jig.store` (get, set, delete, keys, clear; JSON values), " ++
@@ -171,7 +171,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "Limits: {s} mem, {d} tool calls, {d} model calls, {s} store, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
             "function jig.progress(text) end\n" ++
-            "---@param opts {{ to?: integer|integer[], name?: string, text?: string, data?: any, " ++
+            "---@param opts {{ to?: string|string[], name?: string, text?: string, data?: any, " ++
             "visibility?: 'both'|'user'|'agent', delivery?: 'interrupt'|'queue'|'defer' }}\n" ++
             "---@return boolean?, string?\n" ++
             "function jig.post(opts) end\n" ++
@@ -241,7 +241,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "execute?: fun(ctx: table, answer: any[]?): string? }}\n" ++
             "---@return jig.Dialog\n" ++
             "function jig.ui.dialog(spec) end\n" ++
-            "---@type {{ id?: string, session?: string, number?: integer, parent?: string, name?: string, " ++
+            "---@type {{ id?: string, session?: string, parent?: string, name?: string, " ++
             "model?: string, thinking?: string, cwd?: string }}\n" ++
             "jig.agent = {{}}\n" ++
             "---@alias jig.CatalogEntry " ++
@@ -2605,12 +2605,6 @@ const Runner = struct {
     }
 
     fn pushAgentMetadata(state: lua.State, meta: tools.Context.Metadata) void {
-        const number: ?u32 = if (meta.agent_id) |id| blk: {
-            if (std.mem.findScalarLast(u8, id, '/')) |slash| {
-                break :blk std.fmt.parseInt(u32, id[slash + 1 ..], 10) catch 0;
-            }
-            break :blk 0;
-        } else null;
         const name: ?[]const u8 = if (meta.agent) |def|
             def.name
         else if (meta.agent_id != null)
@@ -2620,7 +2614,6 @@ const Runner = struct {
         lua.push(state, .{
             .id = meta.agent_id,
             .session = meta.session,
-            .number = number,
             .parent = meta.parent,
             .name = name,
             .model = meta.model,
@@ -2641,7 +2634,6 @@ const Runner = struct {
         lua.createArray(state, items.len);
         for (items, 1..) |agent, idx| {
             lua.push(state, .{
-                .number = agent.number,
                 .id = agent.id,
                 .parent = agent.parent,
                 .name = agent.name,
@@ -2877,14 +2869,20 @@ const Runner = struct {
         const self = fromUpvalue(state);
         _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const call_arena = self.scratch.allocator();
-        const agent_id = self.ctx.env.metadata.agent_id orelse "";
-        const own = std.fmt.parseInt(u32, protocol.agentNumber(agent_id), 10) catch 0;
+        const own: ?[]const u8 = if (self.ctx.env.metadata.agent_id) |id|
+            if (id.len > 0) id else null
+        else
+            null;
         const post = library.parsePost(state, "jig.post", call_arena, own, .{
             .max_text_bytes = self.limits.output_bytes,
             .max_data_bytes = self.limits.output_bytes,
         });
-        if (post.delivery == .interrupt and std.mem.findScalar(u32, post.to, own) != null) {
-            lua.raise(state, "jig.post: a script may not interrupt its own agent", .{});
+        if (post.delivery == .interrupt) {
+            const self_targeted = if (own) |id| blk: {
+                for (post.to) |target| if (protocol.matchesAgentId(id, target)) break :blk true;
+                break :blk false;
+            } else post.to.len == 0;
+            if (self_targeted) lua.raise(state, "jig.post: a script may not interrupt its own agent", .{});
         }
         if (self.calls_made >= self.limits.calls) {
             const msg = call_arena.print(
@@ -7232,7 +7230,14 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
 
         fn send(raw: *anyopaque, agent: []const u8, call_arena: Allocator, post: *const Post) tools.Result {
             const self: *Self = @ptrCast(@alignCast(raw));
-            if (std.mem.findScalar(u32, post.to, 9) != null) return tools.plainResult(call_arena, "no agent 9", true);
+            for (post.to) |id| {
+                if (std.mem.eql(u8, id, "sess/9")) return tools.plainResult(call_arena, "no agent sess/9", true);
+            }
+            const to_copy = self.arena.alloc([]const u8, post.to.len) catch
+                return tools.plainResult(call_arena, "oom", true);
+            for (post.to, to_copy) |id, *dst| {
+                dst.* = self.arena.dupe(u8, id) catch return tools.plainResult(call_arena, "oom", true);
+            }
             self.sent.append(self.arena, .{
                 .agent = self.arena.dupe(u8, agent) catch return tools.plainResult(call_arena, "oom", true),
                 .post = .{
@@ -7244,7 +7249,7 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
                         null,
                     .visibility = post.visibility,
                     .delivery = post.delivery,
-                    .to = self.arena.dupe(u32, post.to) catch return tools.plainResult(call_arena, "oom", true),
+                    .to = to_copy,
                 },
             }) catch return tools.plainResult(call_arena, "oom", true);
             return tools.plainResult(call_arena, "sent", false);
@@ -7265,10 +7270,10 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
         .script =
         \\assert(jig.post({ text = "ping" }) == true)
         \\assert(jig.post({
-        \\  to = { 0, 1 }, name = "watch.done", text = "done",
+        \\  to = { "sess", "sess/1" }, name = "watch.done", text = "done",
         \\  delivery = "interrupt", visibility = "agent",
         \\}) == true)
-        \\assert(jig.post({ to = 1, data = { n = 1 } }) == true)
+        \\assert(jig.post({ to = "sess/1", data = { n = 1 } }) == true)
         \\local ok, err = jig.post({ text = "over budget" })
         \\assert(ok == nil and err:find("call limit", 1, true))
         \\return "ok"
@@ -7281,20 +7286,24 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
 
     const first = stub.sent.items[0];
     try testing.expectEqualStrings("sess/2", first.agent);
-    try testing.expectEqualSlices(u32, &.{2}, first.post.to);
+    try testing.expectEqual(@as(usize, 1), first.post.to.len);
+    try testing.expectEqualStrings("sess/2", first.post.to[0]);
     try testing.expectEqualStrings("", first.post.name);
     try testing.expectEqualStrings("ping", first.post.text);
     try testing.expectEqual(Post.Delivery.queue, first.post.delivery);
     try testing.expectEqual(Journal.Post.Visibility.both, first.post.visibility);
 
     const second = stub.sent.items[1];
-    try testing.expectEqualSlices(u32, &.{ 0, 1 }, second.post.to);
+    try testing.expectEqual(@as(usize, 2), second.post.to.len);
+    try testing.expectEqualStrings("sess", second.post.to[0]);
+    try testing.expectEqualStrings("sess/1", second.post.to[1]);
     try testing.expectEqualStrings("watch.done", second.post.name);
     try testing.expectEqual(Post.Delivery.interrupt, second.post.delivery);
     try testing.expectEqual(Journal.Post.Visibility.agent, second.post.visibility);
 
     const third = stub.sent.items[2];
-    try testing.expectEqualSlices(u32, &.{1}, third.post.to);
+    try testing.expectEqual(@as(usize, 1), third.post.to.len);
+    try testing.expectEqualStrings("sess/1", third.post.to[0]);
     try testing.expectEqualStrings("{\"n\":1}", third.post.data orelse return error.TestUnexpectedResult);
     try testing.expectEqual(Post.Delivery.@"defer", third.post.delivery);
 
@@ -7305,7 +7314,10 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
         "jig.post({ name = 'nodot', text = 'hi' })",
         "jig.post({ name = 'jig.notice', text = 'hi' })",
         "jig.post({ to = {}, text = 'hi' })",
-        "jig.post({ to = -1, text = 'hi' })",
+        "jig.post({ to = 1, text = 'hi' })",
+        "jig.post({ to = '', text = 'hi' })",
+        "jig.post({ to = { '' }, text = 'hi' })",
+        "jig.post({ to = { 1 }, text = 'hi' })",
         "jig.post({ text = string.rep('x', 100) })",
         "jig.post({ data = { blob = string.rep('x', 100) } })",
         "jig.post({ text = 'hi', visible = false })",
@@ -7315,7 +7327,9 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
         "jig.post({ data = 1, delivery = 'queue' })",
         "jig.post({ text = 'hi', visibility = 'user', delivery = 'queue' })",
         "jig.post({ text = 'hi', delivery = 'interrupt' })",
-        "jig.post({ to = { 1, 2 }, text = 'hi', delivery = 'interrupt' })",
+        "jig.post({ to = { 'sess/1', 'sess/2' }, text = 'hi', delivery = 'interrupt' })",
+        "jig.post({ to = '/2', text = 'hi', delivery = 'interrupt' })",
+        "jig.post({ to = { '/1', '/2' }, text = 'hi', delivery = 'interrupt' })",
     };
     for (invalid_cases) |script| {
         const bad = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
@@ -7323,10 +7337,22 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
         try testing.expect(bad_out.is_error);
         try testing.expect(std.mem.find(u8, bad_out.text, "jig.post") != null);
     }
+
+    ctx.env.metadata.agent_id = "sess";
+    for ([_][]const u8{
+        "jig.post({ to = '/0', text = 'hi', delivery = 'interrupt' })",
+        "jig.post({ to = 'sess/0', text = 'hi', delivery = 'interrupt' })",
+    }) |script| {
+        const bad = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+        const bad_out = reg.call(ctx, arena, "lua", bad);
+        try testing.expect(bad_out.is_error);
+        try testing.expect(std.mem.find(u8, bad_out.text, "may not interrupt its own agent") != null);
+    }
+    ctx.env.metadata.agent_id = "sess/2";
     const refused = try std.json.Stringify.valueAlloc(arena, .{
         .script =
-        \\local ok, err = jig.post({ to = 9, text = "hi" })
-        \\assert(ok == nil and err:find("no agent 9", 1, true), tostring(err))
+        \\local ok, err = jig.post({ to = "sess/9", text = "hi" })
+        \\assert(ok == nil and err:find("no agent sess/9", 1, true), tostring(err))
         \\return "ok"
         ,
     }, .{});
@@ -7895,7 +7921,6 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         fn agentsList(_: *anyopaque, a: Allocator) Allocator.Error![]const AgentSummary {
             const list = try a.alloc(AgentSummary, 2);
             list[0] = .{
-                .number = 0,
                 .id = "sess-1",
                 .name = "default",
                 .title = "Main",
@@ -7906,9 +7931,8 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
                 .running_jobs = 1,
             };
             list[1] = .{
-                .number = 1,
                 .id = "sess-1/1",
-                .parent = 0,
+                .parent = "sess-1",
                 .name = "reviewer",
                 .title = "Review",
                 .state = "quiescent",
@@ -8007,13 +8031,15 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         \\assert(jig.ui.action == nil and jig.ui.list == nil)
         \\-- jig.agent
         \\assert(jig.agent.id == "sess-1/2" and jig.agent.session == "sess-1")
-        \\assert(jig.agent.number == 2 and jig.agent.parent == "sess-1")
+        \\assert(jig.agent.number == nil and jig.agent.parent == "sess-1")
         \\assert(jig.agent.name == "reviewer" and jig.agent.model == "fake/m")
         \\assert(jig.agent.thinking == "high" and jig.agent.cwd == "/repo")
         \\-- jig.agents
         \\local list = jig.agents.list()
-        \\assert(#list == 2 and list[1].number == 0 and list[1].state == "running" and list[1].running_jobs == 1)
-        \\assert(list[2].number == 1 and list[2].parent == 0 and list[2].state == "quiescent")
+        \\assert(#list == 2 and list[1].id == "sess-1" and list[1].number == nil and list[1].parent == nil)
+        \\assert(list[1].state == "running" and list[1].running_jobs == 1)
+        \\assert(list[2].id == "sess-1/1" and list[2].number == nil and list[2].parent == "sess-1")
+        \\assert(list[2].state == "quiescent")
         \\local defs = jig.agents.definitions()
         \\assert(#defs == 1 and defs[1].name == "reviewer" and #defs[1].tools == 2)
         \\-- jig.jobs & empty-array JSON encoding

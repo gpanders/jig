@@ -1998,8 +1998,9 @@ pub fn main(core: *Core, root: *Session) void {
                 self.surface_view_busy = false;
                 self.pumpSurfaceViewHooks();
             },
-            .release_agent => |number| if (self.agentNumbered(number)) |agent| {
-                agent.held = false;
+            .release_agent => |id| {
+                defer core.gpa.free(id);
+                if (self.agentWith(id)) |agent| agent.held = false;
             },
             .quiescent_hooks_ran => |agent| {
                 agent.quiescent_hooks -= 1;
@@ -2347,12 +2348,14 @@ fn listAgents(self: *Loop, snap: *Core.AgentsSnapshot) void {
         else
             "idle";
         items.append(arena, .{
-            .number = node.number,
             .id = arena.dupe(u8, node.id) catch {
                 snap.oom = true;
                 return;
             },
-            .parent = if (node.parent()) |p| p.number else null,
+            .parent = if (node.parent()) |p| arena.dupe(u8, p.id) catch {
+                snap.oom = true;
+                return;
+            } else null,
             .name = arena.dupe(u8, if (node.name.len > 0) node.name else "default") catch {
                 snap.oom = true;
                 return;
@@ -2420,7 +2423,7 @@ fn showWaitProgress(self: *Loop, agent: *const Node, text: []const u8) void {
         for (open) |job| {
             if (job.steps_ended) continue;
             const waited = tools.agent.waitingFor(arena, job.tool, job.state);
-            if (std.mem.findScalar(u32, waited, agent.number) != null) self.showJobProgress(job.id, text);
+            if (containsId(waited, agent.id)) self.showJobProgress(job.id, text);
         }
     }
 }
@@ -5706,11 +5709,11 @@ fn sendPost(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "post"))
     var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const to = arena.alloc(u32, sent.agents.len) catch return self.fail(reply, .busy);
+    const to = arena.alloc([]const u8, sent.agents.len) catch return self.fail(reply, .busy);
     for (sent.agents, 0..) |id, index| {
         const target = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
-        if (std.mem.findScalar(u32, to[0..index], target.number) != null) return self.fail(reply, .invalid);
-        to[index] = target.number;
+        if (containsId(to[0..index], target.id)) return self.fail(reply, .invalid);
+        to[index] = target.id;
     }
     var sending: Core.Sending = .{
         .sender = null,
@@ -5780,13 +5783,30 @@ fn flushQuietEvents(self: *Loop, agent: *Node) void {
     self.syncIdleCompress(agent);
 }
 
-/// The number of `agent` in its tree. The root is 0.
-fn numberOf(_: *const Loop, agent: *const Node) u32 {
-    return agent.number;
+fn containsId(list: []const []const u8, id: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, item, id)) return true;
+    }
+    return false;
 }
 
-fn agentNumbered(self: *Loop, number: u32) ?*Node {
-    return self.tree.get(number);
+/// The agent matching `id`: a canonical id, `<session id>/0`, or `/N`
+/// shorthand for `<session id>/N` (`/0` for the root). Returns null when `id`
+/// is empty.
+fn resolveAgent(self: *Loop, id: []const u8) ?*Node {
+    if (id.len == 0) return null;
+    var all = self.tree.iterate();
+    while (all.next()) |agent| {
+        if (protocol.matchesAgentId(agent.id, id)) return agent;
+    }
+    return null;
+}
+
+fn containsNode(list: []const *Node, target: *const Node) bool {
+    for (list) |item| {
+        if (item == target) return true;
+    }
+    return false;
 }
 
 /// Whether `agent` is below `above` in the tree.
@@ -5801,6 +5821,43 @@ fn replyOf(self: *Loop, agent: *Node) Allocator.Error!*Core.Reply {
     const reply = try Core.Reply.create(self.core.gpa, self.core.io, agent.id);
     agent.reply = reply;
     return reply;
+}
+
+fn collectTargets(self: *Loop, sender: ?*Node, sending: *Core.Sending) ?[]*Node {
+    const arena = sending.arena;
+    const out_of_memory = "not sent: out of memory";
+    const targets = arena.alloc(*Node, sending.to.len) catch {
+        sending.failure = out_of_memory;
+        return null;
+    };
+    var count: usize = 0;
+    var waking: u32 = 0;
+    for (sending.to) |target_id| {
+        const target = switch (self.checkRecipient(sender, target_id, sending)) {
+            .target => |found| found,
+            .refused => |reason| {
+                sending.failure = arena.print(
+                    "not sent to agent {s}: {s}",
+                    .{ target_id, reason },
+                ) catch out_of_memory;
+                return null;
+            },
+        };
+        if (containsNode(targets[0..count], target)) continue;
+        const quiet = target.machine().quiescent() and
+            !target.machine().waitsForPrompt() and
+            !self.holdsInput(target);
+        if (sending.payload.wake and target.parent() != null and quiet) waking += 1;
+        targets[count] = target;
+        count += 1;
+    }
+    if (self.limits().agents) |limit| {
+        if (waking > 0 and self.tree.busyChildren() + waking > limit) {
+            sending.failure = "not sent: maximum active agents reached";
+            return null;
+        }
+    }
+    return targets[0..count];
 }
 
 fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
@@ -5818,54 +5875,29 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
         }
     else
         null;
-    const to = sending.to;
-
-    const targets = arena.alloc(*Node, to.len) catch {
+    const targets = self.collectTargets(sender, sending) orelse return;
+    const lines = arena.alloc(Core.Sending.Line, targets.len) catch {
         sending.failure = out_of_memory;
         return;
     };
-    var count: usize = 0;
-    var waking: u32 = 0;
-    for (to, 0..) |number, index| {
-        if (std.mem.findScalar(u32, to[0..index], number) != null) continue;
-        const target = switch (self.checkRecipient(sender, number, sending)) {
-            .target => |found| found,
-            .refused => |reason| {
-                sending.failure = arena.print("not sent to agent {d}: {s}", .{ number, reason }) catch out_of_memory;
-                return;
-            },
-        };
-        const quiet = target.machine().quiescent() and
-            !target.machine().waitsForPrompt() and
-            !self.holdsInput(target);
-        if (sending.payload.wake and target.parent() != null and quiet) waking += 1;
-        targets[count] = target;
-        count += 1;
-    }
-    if (self.limits().agents) |limit| {
-        if (waking > 0 and self.tree.busyChildren() + waking > limit) {
-            sending.failure = "not sent: maximum active agents reached";
+    const posts = arena.alloc(Core.Post, targets.len) catch {
+        sending.failure = out_of_memory;
+        return;
+    };
+    for (targets, posts, lines, 0..) |target, *post, *line, index| {
+        line.agent = arena.dupe(u8, target.id) catch {
+            for (posts[0..index]) |copy| copy.deinit(self.core.gpa);
+            sending.failure = out_of_memory;
             return;
-        }
-    }
-
-    const lines = arena.alloc(Core.Sending.Line, count) catch {
-        sending.failure = out_of_memory;
-        return;
-    };
-    const posts = arena.alloc(Core.Post, count) catch {
-        sending.failure = out_of_memory;
-        return;
-    };
-    for (targets[0..count], posts, 0..) |target, *post, index| {
+        };
         post.* = self.preparePost(sender, target, sending.payload) catch {
             for (posts[0..index]) |copy| copy.deinit(self.core.gpa);
             sending.failure = out_of_memory;
             return;
         };
     }
-    for (targets[0..count], posts, lines) |target, post, *line| {
-        line.* = .{ .number = target.number, .outcome = self.deliverTo(sender, target, post, sending) };
+    for (targets, posts, lines) |target, post, *line| {
+        line.outcome = self.deliverTo(sender, target, post, sending);
     }
     sending.lines = lines;
 }
@@ -5875,25 +5907,28 @@ const Recipient = union(enum) {
     refused: []const u8,
 };
 
-/// Checks that `sending` can reach agent `number` from `sender` (null for
+/// Checks that `sending` can reach agent `target_id` from `sender` (null for
 /// the user) without delivering it.
-fn checkRecipient(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sending) Recipient {
+fn checkRecipient(self: *Loop, sender: ?*Node, target_id: []const u8, sending: *const Core.Sending) Recipient {
     const arena = sending.arena;
-    const target = self.agentNumbered(number) orelse return notSent("there is no agent {d}", arena, .{number});
+    const target = self.resolveAgent(target_id) orelse return notSent("there is no agent {s}", arena, .{target_id});
     const sender_number: ?u32 = if (sender) |by| by.number else null;
     const how: agent_tree.Send = .{
         .wakes = sending.payload.wake,
         .interrupt = sending.interrupt,
         .allow_self = sending.allow_self,
     };
-    if (self.tree.refusal(sender_number, number, how, self.limits())) |why| return switch (why) {
-        .itself => notSent("agent {d} is this agent", arena, .{number}),
-        .not_below => notSent("not allowed: agent {d} is not below agent {d}", arena, .{ number, sender_number.? }),
-        .stopping => notSent("agent {d} is stopping", arena, .{number}),
+    if (self.tree.refusal(sender_number, target.number, how, self.limits())) |why| return switch (why) {
+        .itself => notSent("agent {s} is this agent", arena, .{target.id}),
+        .not_below => blk: {
+            const by = sender orelse unreachable;
+            break :blk notSent("not allowed: agent {s} is not below agent {s}", arena, .{ target.id, by.id });
+        },
+        .stopping => notSent("agent {s} is stopping", arena, .{target.id}),
         .agent_limit => .{ .refused = "maximum active agents reached" },
     };
     if (!target.machine().busy() and !self.load(target)) {
-        return notSent("could not load agent {d}", arena, .{number});
+        return notSent("could not load agent {s}", arena, .{target.id});
     }
     if (sentEvents(target) >= Core.max_events) return .{ .refused = "the event list is full" };
     return .{ .target = target };
@@ -5904,9 +5939,9 @@ fn notSent(comptime format: []const u8, arena: Allocator, args: anytype) Recipie
 }
 
 /// Sends the post of `sending` from `sender` (null for the user)
-/// to the agent `number`.
-fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sending) Core.Sending.Outcome {
-    const target = switch (self.checkRecipient(sender, number, sending)) {
+/// to the agent `target_id`.
+fn sendOne(self: *Loop, sender: ?*Node, target_id: []const u8, sending: *const Core.Sending) Core.Sending.Outcome {
+    const target = switch (self.checkRecipient(sender, target_id, sending)) {
         .target => |found| found,
         .refused => |reason| return .{ .failed = reason },
     };
@@ -6105,28 +6140,27 @@ fn refusal(
     };
     if (allowed) return null;
     const by = caller.?;
-    const numbers = .{ self.numberOf(target), self.numberOf(by) };
-    return arena.print("not allowed: agent {d} is not below agent {d}", numbers) catch "not allowed";
+    return arena.print("not allowed: agent {s} is not below agent {s}", .{ target.id, by.id }) catch "not allowed";
 }
 
 /// Runs a wait, interrupt or stop that another task asked for.
 fn operate(self: *Loop, operation: *Core.Operation) void {
     defer operation.answered.set(self.core.io);
     const arena = operation.arena;
-    const number = operation.number;
+    const target_id = operation.target;
     if (self.tree.stopping) return refuse(operation, "jig is stopping");
     const caller: ?*Node = if (operation.caller) |id|
         self.agentWith(id) orelse return refuse(operation, "the agent does not run any more")
     else
         null;
-    const target = self.agentNumbered(number) orelse
-        return refuse(operation, arena.print("there is no agent {d}", .{number}) catch "there is no such agent");
+    const target = self.resolveAgent(target_id) orelse
+        return refuse(operation, arena.print("there is no agent {s}", .{target_id}) catch "there is no such agent");
     if (self.refusal(arena, caller, target, operation.kind)) |reason| return refuse(operation, reason);
     switch (operation.kind) {
         .wait => self.startWait(operation, target),
         .interrupt => {
             if (!isBusy(target)) {
-                operation.text = arena.print("agent {d} has no run", .{number}) catch "the agent has no run";
+                operation.text = arena.print("agent {s} has no run", .{target.id}) catch "the agent has no run";
                 return;
             }
             if (operation.reason) |text| {
@@ -6134,12 +6168,12 @@ fn operate(self: *Loop, operation: *Core.Operation) void {
                 if (target.stop_reason) |old| self.core.gpa.free(old);
                 target.stop_reason = copy;
             }
-            operation.text = self.takePrompts(arena, target, "interrupted", number) catch
+            operation.text = self.takePrompts(arena, target, "interrupted", target.id) catch
                 return refuse(operation, "out of memory");
             _ = self.interrupt(target);
         },
         .stop => {
-            operation.text = self.takePrompts(arena, target, "stopped", number) catch
+            operation.text = self.takePrompts(arena, target, "stopped", target.id) catch
                 return refuse(operation, "out of memory");
             self.stopAgent(target);
         },
@@ -6177,10 +6211,10 @@ fn startWait(self: *Loop, operation: *Core.Operation, target: *Node) void {
 }
 
 /// Takes the queued prompts of `agent` for the caller of an operation.
-fn takePrompts(self: *Loop, arena: Allocator, agent: *Node, done: []const u8, number: u32) ![]const u8 {
+fn takePrompts(self: *Loop, arena: Allocator, agent: *Node, done: []const u8, agent_id: []const u8) ![]const u8 {
     const gpa = self.core.gpa;
     const taken = agent.queued.items;
-    const text = try promptsText(arena, taken, done, number);
+    const text = try promptsText(arena, taken, done, agent_id);
     if (taken.len == 0) return text;
     if (queueRefs(gpa, taken)) |refs| {
         self.sendTo(agent, .{ .prompts_returned = .{ .queue_refs = refs, .text = "" } });
@@ -6193,10 +6227,10 @@ fn takePrompts(self: *Loop, arena: Allocator, agent: *Node, done: []const u8, nu
     return text;
 }
 
-fn promptsText(arena: Allocator, prompts: []const Queued, done: []const u8, number: u32) ![]const u8 {
-    if (prompts.len == 0) return arena.print("{s} agent {d}", .{ done, number });
+fn promptsText(arena: Allocator, prompts: []const Queued, done: []const u8, agent_id: []const u8) ![]const u8 {
+    if (prompts.len == 0) return arena.print("{s} agent {s}", .{ done, agent_id });
     var out: std.Io.Writer.Allocating = .init(arena);
-    try out.writer.print("{s} agent {d}. These prompts were in its queue:", .{ done, number });
+    try out.writer.print("{s} agent {s}. These prompts were in its queue:", .{ done, agent_id });
     for (prompts) |queued| {
         try out.writer.writeAll("\n\n");
         for (queued.prompt.parts(null)) |part| try out.writer.writeAll(part);
@@ -6369,11 +6403,11 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     if (self.clients.hasTranscript(child.id)) self.sendState(child);
     const sending: Core.Sending = .{
         .sender = parent.id,
-        .to = &.{child.number},
+        .to = &.{child.id},
         .payload = .{ .text = spawn.task, .origin = .agent },
         .arena = spawn.arena,
     };
-    spawn.send_outcome = self.sendOne(parent, child.number, &sending);
+    spawn.send_outcome = self.sendOne(parent, child.id, &sending);
     answerSpawn(core, spawn, .started);
 }
 
@@ -6384,9 +6418,9 @@ fn saveNumber(self: *Loop, number: u32) void {
     const core = self.core;
     const dir = core.session_dir orelse return;
     Journal.saveAgentNumber(core.io, dir, core.id, number) catch |err| {
-        var buffer: [128]u8 = undefined;
-        const text = std.mem.print(&buffer, "cannot save the number of agent {d}: {t}", .{ number, err }) catch
-            "cannot save an agent number";
+        var buffer: [192]u8 = undefined;
+        const text = std.mem.print(&buffer, "cannot save agent {s}/{d}: {t}", .{ core.id, number, err }) catch
+            "cannot save an agent";
         return self.sendNotice(.err, text);
     };
     self.saved_number = number;
@@ -6510,8 +6544,9 @@ fn restoreChildren(self: *Loop, resuming: ?*Core.Resuming) void {
     defer core.gpa.free(numbers);
     for (numbers) |number| {
         const restored = (core.restoreAgent(number) catch |err| {
-            var buffer: [128]u8 = undefined;
-            const text = std.mem.print(&buffer, "cannot read the session file of agent {d}: {t}", .{
+            var buffer: [192]u8 = undefined;
+            const text = std.mem.print(&buffer, "cannot read the session file of agent {s}/{d}: {t}", .{
+                core.id,
                 number,
                 err,
             }) catch "cannot read the session file of an agent";
@@ -6659,7 +6694,8 @@ fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) voi
     spawn.answered.set(core.io);
 }
 
-/// The agent with the id `id`.
+/// The agent with the id `id`. An empty id or `<session id>/0` resolves to the
+/// root agent.
 fn agentWith(self: *Loop, id: []const u8) ?*Node {
     if (id.len == 0) return self.rootAgent();
     const bare = protocol.bareId(id);
@@ -6853,7 +6889,7 @@ fn load(self: *Loop, agent: *Node) bool {
     if (session.loaded) return true;
     session.load() catch |err| {
         var buffer: [128]u8 = undefined;
-        const text = std.mem.print(&buffer, "cannot read the history of agent {d}: {t}", .{ session.number, err }) catch
+        const text = std.mem.print(&buffer, "cannot read the history of agent {s}: {t}", .{ agent.id, err }) catch
             "cannot read the history of the agent";
         self.sendNoticeTo(agent, .err, text);
         return false;
@@ -6925,14 +6961,12 @@ fn workOutcome(gpa: Allocator, agent: *const Node) WorkOutcome {
     const ended = endOfWork(agent);
     const reply = ended.text;
     const ending = ended.problem;
-    const session = agent.session.require();
     const job_status: tools.Jobs.Status = switch (ended.end) {
         .completed => .completed,
         .failed => .failed,
         .stopped, .limit => .stopped,
     };
-    const number = session.number;
-    const header = gpa.print("agent {d} finished", .{number}) catch "";
+    const header = gpa.print("agent {s} finished", .{agent.id}) catch "";
     const body = if (reply.len > 0 and ending.len > 0)
         gpa.print("{s}\n\n[{s}]", .{ reply, ending }) catch ""
     else if (reply.len > 0)

@@ -126,6 +126,24 @@ pub fn listLiveCoresVerified(
     return runtime.liveCores(arena, io, runtime_parent);
 }
 
+/// Parsed value of a CLI `--agent` flag: a number (`N` or `/N`) or a full agent ID.
+pub const AgentSpec = union(enum) {
+    number: u32,
+    id: []const u8,
+};
+
+/// Parses a CLI `--agent` flag value into an agent number (`N` or `/N`) or a
+/// full agent ID. Rejects empty strings and malformed `/...` values.
+pub fn parseAgentSpec(raw: []const u8) error{InvalidAgent}!AgentSpec {
+    if (raw.len == 0) return error.InvalidAgent;
+    if (raw[0] == '/') {
+        const num = std.fmt.parseInt(u32, raw[1..], 10) catch return error.InvalidAgent;
+        return .{ .number = num };
+    }
+    if (std.fmt.parseInt(u32, raw, 10)) |num| return .{ .number = num } else |_| {}
+    return .{ .id = protocol.bareId(raw) };
+}
+
 /// Formats an agent ID from a session ID and optional agent number.
 /// Root agent (`null` or `0`) uses the bare session ID.
 pub fn agentIdFor(arena: Allocator, session_id: []const u8, agent_num: ?u32) Allocator.Error![]const u8 {
@@ -134,10 +152,19 @@ pub fn agentIdFor(arena: Allocator, session_id: []const u8, agent_num: ?u32) All
     return arena.print("{s}/{d}", .{ session_id, num });
 }
 
-/// Resolves the canonical agent ID for `target_agent_num`, preferring an explicit
-/// `--agent` flag over an inline `/N` suffix.
-pub fn effectiveAgentNum(flag_num: ?u32, target_num: ?u32) ?u32 {
-    return flag_num orelse target_num;
+/// Resolves the canonical agent ID for a CLI command, preferring an explicit
+/// `--agent` spec over an inline `/N` suffix on `TARGET`.
+pub fn resolveAgentId(
+    arena: Allocator,
+    session_id: []const u8,
+    flag_spec: ?AgentSpec,
+    target_num: ?u32,
+) Allocator.Error![]const u8 {
+    if (flag_spec) |spec| return switch (spec) {
+        .number => |num| agentIdFor(arena, session_id, num),
+        .id => |id| arena.dupe(u8, id),
+    };
+    return agentIdFor(arena, session_id, target_num);
 }
 
 pub const CallError = Allocator.Error || error{
@@ -1155,6 +1182,31 @@ test "agentIdFor maps root to bare session id and children to slash form" {
     try testing.expectEqualStrings("sess-1", try agentIdFor(arena, "sess-1", null));
     try testing.expectEqualStrings("sess-1", try agentIdFor(arena, "sess-1", 0));
     try testing.expectEqualStrings("sess-1/2", try agentIdFor(arena, "sess-1", 2));
+}
+
+test "parseAgentSpec and resolveAgentId accept N, /N, and full agent ids" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(AgentSpec{ .number = 0 }, try parseAgentSpec("0"));
+    try testing.expectEqual(AgentSpec{ .number = 2 }, try parseAgentSpec("2"));
+    try testing.expectEqual(AgentSpec{ .number = 0 }, try parseAgentSpec("/0"));
+    try testing.expectEqual(AgentSpec{ .number = 3 }, try parseAgentSpec("/3"));
+    try testing.expectEqualStrings("sess-1", (try parseAgentSpec("sess-1")).id);
+    try testing.expectEqualStrings("sess-1", (try parseAgentSpec("sess-1/0")).id);
+    try testing.expectEqualStrings("sess-1/4", (try parseAgentSpec("sess-1/4")).id);
+
+    try testing.expectError(error.InvalidAgent, parseAgentSpec(""));
+    try testing.expectError(error.InvalidAgent, parseAgentSpec("/"));
+    try testing.expectError(error.InvalidAgent, parseAgentSpec("/abc"));
+    try testing.expectError(error.InvalidAgent, parseAgentSpec("/-1"));
+
+    try testing.expectEqualStrings("sess-1", try resolveAgentId(arena, "sess-1", try parseAgentSpec("0"), 2));
+    try testing.expectEqualStrings("sess-1", try resolveAgentId(arena, "sess-1", try parseAgentSpec("/0"), 2));
+    try testing.expectEqualStrings("sess-1/3", try resolveAgentId(arena, "sess-1", try parseAgentSpec("/3"), null));
+    try testing.expectEqualStrings("sess-1/4", try resolveAgentId(arena, "sess-1", try parseAgentSpec("sess-1/4"), 1));
+    try testing.expectEqualStrings("sess-1/2", try resolveAgentId(arena, "sess-1", null, 2));
 }
 
 test "resolveLive matches exact id, unique substring, and reports ambiguous matches" {

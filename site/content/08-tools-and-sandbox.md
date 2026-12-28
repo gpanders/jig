@@ -25,7 +25,7 @@ A reply can contain several tool calls. jig runs up to 16 calls at the same time
 
 Any tool can declare a `background` parameter. A call with `background` set to true runs as a job: the call returns at once with a job id, and the work continues. Its completion arrives later as a post (section 4).
 
-The same rule applies to calls from the model and from a `lua` script. With `background` set to true, the job starts before the first step. With false, the caller waits for the final result. Without the argument, the call runs inline until a step returns both a result and the state of its next step. The caller receives that result and the job id. The job runs the remaining steps. `agent__spawn` returns the new agent's number this way, so a model's spawn never blocks its turn. A call through `ctx.tools.<name>.execute` always waits. Extensions can forward one step at a time with `ctx.tools.<name>.step(args, state)`.
+The same rule applies to calls from the model and from a `lua` script. With `background` set to true, the job starts before the first step. With false, the caller waits for the final result. Without the argument, the call runs inline until a step returns both a result and the state of its next step. The caller receives that result and the job id. The job runs the remaining steps. `agent__spawn` returns the new agent's id this way, so a model's spawn never blocks its turn. A call through `ctx.tools.<name>.execute` always waits. Extensions can forward one step at a time with `ctx.tools.<name>.step(args, state)`.
 
 ## Calls in steps
 

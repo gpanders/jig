@@ -610,9 +610,9 @@ test "the body holds the model, the system prompt, each message and the tools" {
     );
     try testing.expectEqualStrings("user", sent[6].object.get("role").?.string);
     const check_it = sent[6].object.get("content").?.string;
-    try testing.expectEqualStrings("<message from-agent=\"0\">check it</message>", check_it);
+    try testing.expectEqualStrings("<message from-agent=\"s\">check it</message>", check_it);
     const checked = sent[7].object.get("content").?.string;
-    try testing.expectEqualStrings("<message from-agent=\"2\">checked</message>", checked);
+    try testing.expectEqualStrings("<message from-agent=\"s/2\">checked</message>", checked);
     try testing.expectEqualStrings("user", sent[8].object.get("role").?.string);
     try testing.expectEqualStrings(
         "<message name=\"watch.changed\">changed</message>",

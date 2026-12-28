@@ -1699,6 +1699,22 @@ pub fn bareId(id: []const u8) []const u8 {
     return root;
 }
 
+/// Whether `query` matches `canonical_id`. Accepts a canonical id,
+/// `<session id>/0` for the root, or `/N` shorthand for `<session id>/N`
+/// (`/0` for the root). Returns false when `query` is empty.
+pub fn matchesAgentId(canonical_id: []const u8, query: []const u8) bool {
+    if (query.len == 0) return false;
+    if (query[0] == '/') {
+        if (std.mem.eql(u8, query, "/0")) {
+            return std.mem.findScalar(u8, canonical_id, '/') == null;
+        }
+        return canonical_id.len > query.len and
+            std.mem.endsWith(u8, canonical_id, query) and
+            std.mem.findScalar(u8, canonical_id[0 .. canonical_id.len - query.len], '/') == null;
+    }
+    return std.mem.eql(u8, canonical_id, bareId(query));
+}
+
 /// Where the last `max` bytes of `output` from `tool_output` start: at the
 /// start of a line when one begins there, or else at the first whole UTF-8
 /// character.
@@ -1815,4 +1831,24 @@ test "an agent snapshot pairs metadata with run state" {
     const parsed = try std.json.parseFromSlice(AgentSnapshot, testing.allocator, text, .{});
     defer parsed.deinit();
     try testing.expectEqualDeep(snapshot, parsed.value);
+}
+
+test "matchesAgentId matches canonical ids, /0, <session>/0, and /N shorthand" {
+    try testing.expect(matchesAgentId("sess", "sess"));
+    try testing.expect(matchesAgentId("sess", "sess/0"));
+    try testing.expect(matchesAgentId("sess", "/0"));
+    try testing.expect(!matchesAgentId("sess", ""));
+    try testing.expect(!matchesAgentId("sess", "0"));
+    try testing.expect(!matchesAgentId("sess", "/1"));
+    try testing.expect(!matchesAgentId("sess", "other"));
+
+    try testing.expect(matchesAgentId("sess/1", "sess/1"));
+    try testing.expect(matchesAgentId("sess/1", "/1"));
+    try testing.expect(!matchesAgentId("sess/1", "/0"));
+    try testing.expect(!matchesAgentId("sess/1", "sess/0"));
+    try testing.expect(!matchesAgentId("sess/1", "1"));
+    try testing.expect(!matchesAgentId("sess/1", "/"));
+    try testing.expect(!matchesAgentId("sess/1", "/01"));
+    try testing.expect(!matchesAgentId("sess/11", "/1"));
+    try testing.expect(!matchesAgentId("sess/1", "other/1"));
 }

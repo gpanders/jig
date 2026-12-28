@@ -285,7 +285,8 @@ fn sendFn(ptr: *anyopaque, agent_id: []const u8, arena: Allocator, post: *const 
         .wake = post.delivery != .@"defer",
         .origin = .agent,
     };
-    return core.sendPayloadFrom(arena, caller, post.to, payload, post.delivery == .interrupt, true);
+    const interrupt = post.delivery == .interrupt;
+    return core.sendPayloadFrom(arena, caller, post.to, payload, interrupt, !interrupt);
 }
 
 fn varsGetFn(ptr: *anyopaque, arena: Allocator, name: []const u8) Allocator.Error!?[]u8 {
@@ -436,7 +437,7 @@ fn sendAgentMessageFn(
     env: tools.Env,
     call: tools.Call,
     arena: Allocator,
-    to: []const u32,
+    to: []const []const u8,
     text: []const u8,
     interrupt: bool,
 ) tools.Result {
@@ -450,13 +451,13 @@ fn interruptAgentFn(
     ptr: *anyopaque,
     agent_id: []const u8,
     arena: Allocator,
-    number: u32,
+    target: []const u8,
 ) tools.Result {
     const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
     const core = self.enter() orelse return tools.plainResult(arena, "agents cannot be interrupted here", true);
     defer self.leave();
     const caller = if (agent_id.len > 0) agent_id else core.id;
-    return core.interruptFrom(arena, caller, number, null);
+    return core.interruptFrom(arena, caller, target, null);
 }
 
 fn waitAgentFn(
@@ -464,7 +465,7 @@ fn waitAgentFn(
     agent_id: []const u8,
     call: tools.Call,
     arena: Allocator,
-    number: u32,
+    target: []const u8,
 ) tools.agent.WaitResult {
     const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
     const core = self.enter() orelse
@@ -472,7 +473,7 @@ fn waitAgentFn(
     defer self.leave();
     const caller = if (agent_id.len > 0) agent_id else core.id;
     const job = call.job_id orelse 0;
-    return core.waitAgent(arena, caller, number, job, call.abort, call.restart);
+    return core.waitAgent(arena, caller, target, job, call.abort, call.restart);
 }
 
 fn acquireJobsFn(ptr: *anyopaque) ?tools.Runtime.JobsLease {

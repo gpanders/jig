@@ -229,12 +229,17 @@ pub const Fake = struct {
         const space = std.mem.findScalar(u8, script, ' ') orelse script.len;
         const text = if (space < script.len) script[space + 1 ..] else "";
         var buffer: [4096]u8 = undefined;
-        const args = std.mem.print(
-            &buffer,
-            "{{\"to\":[{s}],\"text\":{f}}}",
-            .{ script[0..space], std.json.fmt(text, .{}) },
-        ) catch return error.Provider;
-        out.toolCall(.{ .id = "call-message", .name = "agent__message", .args_json = args });
+        var writer: std.Io.Writer = .fixed(&buffer);
+        writer.writeAll("{\"to\":[") catch return error.Provider;
+        var parts = std.mem.splitScalar(u8, script[0..space], ',');
+        var first = true;
+        while (parts.next()) |recipient| {
+            if (!first) writer.writeByte(',') catch return error.Provider;
+            first = false;
+            writer.print("{f}", .{std.json.fmt(recipient, .{})}) catch return error.Provider;
+        }
+        writer.print("],\"text\":{f}}}", .{std.json.fmt(text, .{})}) catch return error.Provider;
+        out.toolCall(.{ .id = "call-message", .name = "agent__message", .args_json = writer.buffered() });
         return .tool_calls;
     }
 
@@ -369,7 +374,7 @@ test "a task with instructions before a blank line runs the script after it" {
 
 test "the message script sends its text to the agents it names" {
     const model: models.Entry = .{ .name = "fake", .id = "fake", .provider = "fake", .max_output = 1024 };
-    const messages = [_]provider.Message{.{ .user = .{ .text = "message 1 check again" } }};
+    const messages = [_]provider.Message{.{ .user = .{ .text = "message s/1 check again" } }};
     var fake: Fake = .{ .io = testing.io };
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
@@ -379,7 +384,7 @@ test "the message script sends its text to the agents it names" {
     const finish = try fake.asProvider().stream(request, recorder.sink(), &abort, &diagnostics);
     try testing.expectEqual(provider.Finish.tool_calls, finish);
     try testing.expectEqualStrings("agent__message", recorder.calls.items[0].name);
-    try testing.expectEqualStrings("{\"to\":[1],\"text\":\"check again\"}", recorder.calls.items[0].args_json);
+    try testing.expectEqualStrings("{\"to\":[\"s/1\"],\"text\":\"check again\"}", recorder.calls.items[0].args_json);
 }
 
 test "the wait script waits on the job it names" {
