@@ -551,6 +551,23 @@ fn formatNumericConstraint(arena: Allocator, obj: std.json.ObjectMap) Allocator.
     return buf.items;
 }
 
+fn isUsefulLength(value: std.json.Value, min_allowed: i64) bool {
+    return switch (value) {
+        .integer => |n| n >= min_allowed and n < js_max_safe_int,
+        else => false,
+    };
+}
+
+fn formatLengthConstraint(arena: Allocator, obj: std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    const min = if (obj.get("minLength")) |v| (if (isUsefulLength(v, 1)) v.integer else null) else null;
+    const max = if (obj.get("maxLength")) |v| (if (isUsefulLength(v, 0)) v.integer else null) else null;
+    if (min == null and max == null) return null;
+    if (min) |lo| if (max) |hi| return try arena.print("{d}..{d} chars", .{ lo, hi });
+    if (min) |lo| return try arena.print(">={d} chars", .{lo});
+    if (max) |hi| return try arena.print("<={d} chars", .{hi});
+    return null;
+}
+
 fn collectConstraints(
     arena: Allocator,
     obj: std.json.ObjectMap,
@@ -576,6 +593,13 @@ fn collectConstraints(
             if (out.items.len > 0) try out.appendSlice(arena, ", ");
             try out.print(arena, "{s}: {s}", .{ path, bound });
             count.* += 1;
+        }
+        if (count.* < max_constraints) {
+            if (try formatLengthConstraint(arena, field_val.object)) |bound| {
+                if (out.items.len > 0) try out.appendSlice(arena, ", ");
+                try out.print(arena, "{s}: {s}", .{ path, bound });
+                count.* += 1;
+            }
         }
         try collectConstraints(arena, field_val.object, path, depth + 1, out, count);
     }
@@ -6170,7 +6194,7 @@ test "nested tool validation errors include expected parameter signature" {
     try testing.expectEqualStrings("ok", res.text);
 }
 
-test "lua signatures format const literals and surface numeric constraints cleanly" {
+test "lua signatures format const literals and surface numeric and length constraints" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6179,7 +6203,7 @@ test "lua signatures format const literals and surface numeric constraints clean
         \\{"type":"object","required":["query"],"properties":{"query":{"type":"object",
         \\"required":["scope","term"],"properties":{
         \\"scope":{"type":"string","const":"blobs"},
-        \\"term":{"type":"string"},
+        \\"term":{"type":"string","minLength":1,"maxLength":200},
         \\"max_results":{"type":"integer","minimum":10,"maximum":200},
         \\"page":{"type":"integer","exclusiveMinimum":0,"maximum":9007199254740991}}}}}
     ;
@@ -6188,7 +6212,22 @@ test "lua signatures format const literals and surface numeric constraints clean
         "{ query: { scope: \"blobs\", term: string, max_results?: integer, page?: integer } }",
         info.type_text,
     );
-    try testing.expectEqualStrings("query.max_results: 10..200, query.page: >0", info.constraints.?);
+    try testing.expectEqualStrings(
+        "query.term: 1..200 chars, query.max_results: 10..200, query.page: >0",
+        info.constraints.?,
+    );
+
+    const length_cases = try rootParamType(arena,
+        \\{"type":"object","properties":{
+        \\"summary":{"type":"string","maxLength":2000},
+        \\"tag":{"type":"string","minLength":3},
+        \\"empty_ok":{"type":"string","minLength":0},
+        \\"bounded_zero":{"type":"string","minLength":0,"maxLength":80}}}
+    );
+    try testing.expectEqualStrings(
+        "summary: <=2000 chars, tag: >=3 chars, bounded_zero: <=80 chars",
+        length_cases.constraints.?,
+    );
 
     const plain = try rootParamType(arena,
         \\{"type":"object","properties":{"flag":{"const":true},"count":{"const":7}}}
@@ -6234,15 +6273,16 @@ test "lua signatures format const literals and surface numeric constraints clean
         \\local hits = jig.catalog.search("search")
         \\assert(#hits == 1)
         \\assert(hits[1].signature:find('scope: "blobs"', 1, true) ~= nil, hits[1].signature)
-        \\assert(hits[1].constraints == "query.max_results: 10..200, query.page: >0", tostring(hits[1].constraints))
+        \\local want = "query.term: 1..200 chars, query.max_results: 10..200, query.page: >0"
+        \\assert(hits[1].constraints == want, tostring(hits[1].constraints))
         \\local listed = jig.catalog.list("idx.")
         \\assert(#listed == 2)
         \\assert(listed[1].constraints == nil)
-        \\assert(listed[2].constraints == "query.max_results: 10..200, query.page: >0")
+        \\assert(listed[2].constraints == want)
         \\local _, err = jig.tools.idx.search({})
         \\assert(err:find("expected args:", 1, true) ~= nil, err)
         \\assert(err:find('scope: "blobs"', 1, true) ~= nil, err)
-        \\assert(err:find("constraints: query.max_results: 10..200, query.page: >0", 1, true) ~= nil, err)
+        \\assert(err:find("constraints: " .. want, 1, true) ~= nil, err)
         \\return "ok"
     ;
     const args = try std.json.Stringify.valueAlloc(dir_arena, .{ .script = script }, .{});
