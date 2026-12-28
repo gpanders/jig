@@ -74,6 +74,12 @@
     .errdefers = .{
         .root = "src",
     },
+    .policies = .{
+        .root = "src",
+        .path = "protocol/protocol.zig",
+        .@"union" = "Message",
+        .skip = .{"protocol/testing.zig"},
+    },
     .paths = .{
         .files = .{"AGENTS.md"},
         .docs = .{ "docs", "examples", "site/content", "eval" },
