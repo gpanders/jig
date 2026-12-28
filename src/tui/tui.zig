@@ -31,6 +31,7 @@ const layout = @import("layout.zig");
 const mermaid_canvas = @import("mermaid/canvas.zig");
 const tui_options = @import("options.zig");
 const Pane = @import("Pane.zig");
+const searching = @import("search.zig");
 const ui_spinner = @import("spinner.zig");
 const syntax = @import("text/syntax.zig");
 const transcripts = @import("transcript.zig");
@@ -265,6 +266,7 @@ pub const Tui = struct {
     tab_drag: ?TabDrag = null,
     /// Target split when the agent picker opens a new tab instead of replacing the current pane.
     agent_picker_split: ?Split = null,
+    search: searching.State,
     /// The last pressed split separator, for double-click equalize.
     split_press: ?SplitPress = null,
     /// The most bytes of history that each transcript keeps loaded.
@@ -414,6 +416,7 @@ pub const Tui = struct {
                 .look_arena = .init(gpa),
                 .options_arena = .init(gpa),
                 .chrome_arena = .init(gpa),
+                .search = .init(gpa),
                 .dialogs = .init(gpa),
                 .info = .init(gpa),
                 .icons = .init(gpa),
@@ -612,6 +615,7 @@ pub const Tui = struct {
         self.diagrams.deinit();
         self.conversions.deinit();
         self.retired_images.deinit(self.gpa);
+        self.search.deinit();
         self.clearPaletteEntries();
         self.palette_entries.deinit(self.gpa);
         self.clearSessionChoices();
@@ -836,6 +840,14 @@ pub const Tui = struct {
             for (hits) |hit| {
                 if (hit.widget.eql(split_widget)) break;
             } else try split_widget.handleEvent(&self.ctx, .mouse_leave);
+        }
+        if (self.search.open) {
+            const pane = &self.search.pane;
+            for ([_]vxfw.Widget{ pane.split.widget(), pane.bars.widget() }) |left| {
+                for (hits) |hit| {
+                    if (hit.widget.eql(left)) break;
+                } else try left.handleEvent(&self.ctx, .mouse_leave);
+            }
         }
         try self.runCommands();
         if (self.ctx.redraw) {
@@ -1314,6 +1326,13 @@ pub const Tui = struct {
 
     fn onKeyHintsTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
         const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        if (self.search.open and self.search.editor.isEmpty() and self.keymap.pending_keys_len == 0) {
+            const due = self.keymap.hints_due_ms orelse return;
+            if (now_ms < due or !self.dialogs.isEmpty()) return;
+            self.keymap.hints_due_ms = null;
+            self.keymap.hints_visible = true;
+            return self.showChrome();
+        }
         if (self.keymap.onHintsTick(now_ms, !self.dialogs.isEmpty() or self.info.isOpen())) try self.showChrome();
     }
 
@@ -1483,7 +1502,10 @@ pub const Tui = struct {
                         self.dirty = true;
                         self.urgent_frame = true;
                     }
-                } else if (self.info.isOpen()) {} else {
+                } else if (self.info.isOpen()) {} else if (self.search.open and mouse.col >= self.width) {
+                    try self.route(mouse);
+                    self.urgent_frame = true;
+                } else {
                     const now_ts = std.Io.Clock.awake.now(self.io);
                     const now = now_ts.toMilliseconds();
                     const pane = try self.paneAt(mouse) orelse self.pane;
@@ -1611,7 +1633,11 @@ pub const Tui = struct {
             .winsize => |size| try self.resize(size),
             .paste => |text| {
                 defer self.gpa.free(text);
-                try self.applyPaste(text);
+                if (self.search.open and self.dialogs.isEmpty() and !self.info.isOpen()) {
+                    var lines = std.mem.tokenizeAny(u8, text, "\r\n\t");
+                    while (lines.next()) |line| try self.search.editor.insert(line);
+                    try self.runSearch(false);
+                } else try self.applyPaste(text);
             },
             .clipboard => |contents| {
                 defer contents.deinit(self.gpa);
@@ -1984,6 +2010,12 @@ pub const Tui = struct {
         switch (response.outcome) {
             .err => |err| {
                 defer self.gpa.free(err.message);
+                if (self.search.request == response.id) {
+                    self.search.request = null;
+                    self.search.failed = true;
+                    if (self.search.stale) try self.runSearch(false);
+                    return false;
+                }
                 for (self.workspace.feeds.items) |feed| if (feed.finding_prompts == response.id) {
                     feed.finding_prompts = null;
                     return false;
@@ -2085,7 +2117,10 @@ pub const Tui = struct {
                 .content_read => |found| owned.deinit(self.gpa, found),
                 .search => |page| {
                     defer owned.deinit(self.gpa, page);
-                    try self.takePrompts(response.id, page);
+                    if (self.search.request == response.id)
+                        try self.takeSearch(page)
+                    else
+                        try self.takePrompts(response.id, page);
                 },
                 .action_options => |opts| {
                     defer opts.deinit(self.gpa);
@@ -2480,6 +2515,8 @@ pub const Tui = struct {
 
     fn resetConnection(self: *Tui) void {
         self.attached = false;
+        self.search.reset();
+        _ = self.keymap.popModeNamed("search");
         self.dialogs.clear();
         self.info.close();
         self.clearPaletteEntries();
@@ -4008,6 +4045,7 @@ pub const Tui = struct {
             else => {},
         };
         try self.runCommands();
+        try self.takeSearchClick();
         if (self.ctx.consume_event and self.ctx.phase == .capturing) return;
         var chrome_changed = false;
         var hit_part_input = false;
@@ -4959,6 +4997,7 @@ pub const Tui = struct {
                         self.keymap.hints_due_ms = null;
                     } else {
                         self.cancelPendingKeys();
+                        if (std.mem.eql(u8, name, "search") and self.search.editor.isEmpty()) try self.armKeyHints();
                     }
                     return .{ .done = result };
                 }
@@ -4996,6 +5035,9 @@ pub const Tui = struct {
                 self.showShape(.default);
             }
             return .handled;
+        }
+        if (self.dialogs.isEmpty()) {
+            if (self.search.open) return self.searchKey(key);
         }
         const outcome = try self.dialogs.handleKey(key);
         switch (outcome) {
@@ -7703,6 +7745,28 @@ pub const Tui = struct {
             .pick_model => try self.pickModel(args),
             .pick_thinking => try self.pickThinking(args),
             .command_palette => try self.openCommandPalette(),
+            .search => try self.openSearch(),
+            .search_older => try self.moveHit(false),
+            .search_newer => try self.moveHit(true),
+            .search_filter => try self.cycleFilter(args),
+            .search_open => if (self.search.wide) {
+                if (!self.search.chosen) try self.goToHit(self.search.selected);
+                self.search.accepted = true;
+                _ = self.keymap.popModeNamed("search");
+            } else try self.moveHit(false),
+            .search_scope => {
+                if (self.search.wide) try self.showOrigin();
+                self.search.wide = !self.search.wide;
+                self.screen.dropFrame();
+                try self.runSearch(false);
+            },
+            .search_group => if (self.search.wide) try self.search.setGrouped(!self.search.grouped),
+            .search_list => if (!self.search.wide) {
+                self.search.expanded = !self.search.expanded;
+                self.search.pane.reveal = true;
+                self.screen.dropFrame();
+                if (self.search.editor.isEmpty()) try self.runSearch(false);
+            },
             .new_session => return .new_session,
             .resume_session => try self.openSessions(false),
             .rename_session => try self.openRenameInput(args),
@@ -8058,7 +8122,7 @@ pub const Tui = struct {
         self.dirty = false;
         const border = self.modeBorder();
         for (self.workspace.panes.items) |pane| pane.view.border_style = if (pane == self.pane) border else null;
-        try self.render(win);
+        try self.drawSearched(win);
         try self.requestConversions();
         if (self.screen.nextRedraw()) |delay_ms| {
             try self.timers.arm(vxfw.Tick.in(self.io, delay_ms, self.screen.redrawTimer()).tick);
@@ -8077,6 +8141,388 @@ pub const Tui = struct {
     fn modeBorder(self: *const Tui) ?vaxis.Style {
         const style = self.options.theme.modes.get(self.keymap.topModeName()) orelse return null;
         return style.toVaxis();
+    }
+
+    fn openSearch(self: *Tui) !void {
+        if (self.pane.feed.surface != null or self.session == null) return;
+        if (!self.keymap.pushMode(.{ .name = "search", .exclusive = true, .once = false })) return;
+        self.search.open = true;
+        self.search.wide = false;
+        self.search.accepted = false;
+        try self.search.setOrigin(self.agentOf(self.pane.feed), self.pane.view.placeOf());
+        try self.runSearch(false);
+    }
+
+    fn closeSearch(self: *Tui) !void {
+        if (self.search.wide and !self.search.accepted) try self.showOrigin();
+        self.search.open = false;
+        self.search.target = null;
+        self.cancelPendingKeys();
+        self.screen.dropFrame();
+    }
+
+    /// Shows the agent and the place that the pane showed when the search opened.
+    fn showOrigin(self: *Tui) !void {
+        const origin = self.search.origin orelse return;
+        self.search.target = null;
+        if (!std.mem.eql(u8, origin.agent, self.agentOf(self.pane.feed))) {
+            try self.showAgent(self.pane, origin.agent);
+        }
+        self.search.returning = true;
+    }
+
+    /// Requests the hits of the search, or the next page of them with `more`.
+    fn runSearch(self: *Tui, more: bool) !void {
+        const state = &self.search;
+        if (state.request != null) {
+            if (!more) state.stale = true;
+            return;
+        }
+        if (more and state.cursor == null) return;
+        const text = state.editor.slice();
+        if (text.len == 0 and !state.listed()) return state.clearHits();
+        if (!self.attached or !self.canRequest()) return;
+        const recent = text.len == 0 and state.filter == 0;
+        const filter = searching.filters[if (recent) 1 else state.filter];
+        var kinds: [std.enums.values(protocol.SearchRequest.Kind).len]protocol.SearchRequest.Kind = undefined;
+        var count: usize = 0;
+        for (filter.kinds) |kind| {
+            if (kind == .thinking and self.pane.feed.transcript.thinking == .hidden) continue;
+            kinds[count] = kind;
+            count += 1;
+        }
+        const id = self.next_id;
+        const query = try owned.dupe(self.gpa, protocol.SearchRequest{
+            .agent = if (state.wide) null else self.agentOf(self.pane.feed),
+            .kinds = kinds[0..count],
+            .text = text[0..@min(text.len, protocol.SearchRequest.max_text_bytes)],
+            .limit = 200,
+            .before = if (more) state.cursor else null,
+        });
+        if (!self.request(.{ .search = query }, null)) return owned.deinit(self.gpa, query);
+        state.request = id;
+        state.paging = more;
+        state.stale = false;
+        state.failed = false;
+    }
+
+    fn takeSearch(self: *Tui, page: protocol.SearchResult) !void {
+        const state = &self.search;
+        state.request = null;
+        if (state.stale) return self.runSearch(false);
+        const first = !state.paging;
+        try state.take(page);
+        if (first) state.chosen = false;
+        if (first and state.open and !state.wide and !state.editor.isEmpty()) try self.goToHit(0);
+    }
+
+    fn selectHit(self: *Tui, index: usize) !void {
+        const state = &self.search;
+        if (state.hits.items.len == 0) return;
+        state.selected = @min(index, state.hits.items.len - 1);
+        state.pane.reveal = true;
+        if (state.nearOldest()) try self.runSearch(true);
+    }
+
+    /// Goes to the next match down the transcript, or up.
+    fn moveHit(self: *Tui, down: bool) !void {
+        try self.goToHit(self.search.neighbor(down) orelse self.search.selected);
+    }
+
+    /// Runs the click that the search pane got.
+    fn takeSearchClick(self: *Tui) !void {
+        const state = &self.search;
+        const clicked = state.pane.clicked orelse return;
+        state.pane.clicked = null;
+        switch (clicked) {
+            .hit => |index| try self.goToHit(index),
+            .agent => |index| if (index < state.hits.items.len) try state.toggleAgent(index),
+            .grouped => |grouped| try state.setGrouped(grouped),
+        }
+        self.dirty = true;
+        self.urgent_frame = true;
+    }
+
+    fn goToHit(self: *Tui, index: usize) !void {
+        const state = &self.search;
+        if (state.hits.items.len == 0) return;
+        try self.selectHit(index);
+        state.chosen = true;
+        const agent = state.hits.items[state.selected].agent;
+        if (std.mem.eql(u8, agent, self.agentOf(self.pane.feed))) {
+            self.pane.view.follow = false;
+        } else try self.showAgent(self.pane, agent);
+        state.target = state.selected;
+    }
+
+    /// Runs the binding of `key` in the search mode, or edits the text of the search.
+    fn searchKey(self: *Tui, key: vaxis.Key) !KeyResult {
+        const state = &self.search;
+        if (self.keymap.runsGlobally(key, "tui.show_keys")) {
+            self.keymap.toggleHints();
+            return .handled;
+        }
+        var result: KeyResult = .handled;
+        const helped = self.keymap.hints_visible;
+        if (key.matches(vaxis.Key.backspace, .{}) and state.editor.isEmpty()) {
+            state.filter = 0;
+            try self.runSearch(false);
+        } else switch (try self.matchInScope(key, "search", false)) {
+            .prefix => |step| {
+                self.keymap.pushPending(step);
+                try self.armKeyHints();
+                return .handled;
+            },
+            .blocked => {},
+            .done => |done| result = done,
+            .none => {
+                self.cancelPendingKeys();
+                const before = try self.gpa.dupe(u8, state.editor.slice());
+                defer self.gpa.free(before);
+                _ = try state.editor.handleKey(key, std.math.maxInt(u16));
+                if (!std.mem.eql(u8, before, state.editor.slice())) try self.runSearch(false);
+            },
+        }
+        if (!self.hasActiveMode("search")) {
+            try self.closeSearch();
+        } else if (state.editor.isEmpty()) {
+            if (helped) self.keymap.hints_visible = true else try self.armKeyHints();
+        }
+        return result;
+    }
+
+    fn cycleFilter(self: *Tui, args: []const u8) !void {
+        const Args = struct { to: enum { next, previous } = .next };
+        const parsed = std.json.parseFromSlice(Args, self.gpa, if (args.len == 0) "{}" else args, .{
+            .ignore_unknown_fields = true,
+        }) catch return self.note(self.pane.feed, .err, "search_filter takes { to = \"next\" | \"previous\" }");
+        defer parsed.deinit();
+        const count = searching.filters.len;
+        const step = switch (parsed.value.to) {
+            .next => 1,
+            .previous => count - 1,
+        };
+        self.search.filter = (self.search.filter + step) % count;
+        try self.runSearch(false);
+    }
+
+    /// Scrolls to the place that the pane showed when the search opened, once it loads.
+    fn returnToOrigin(self: *Tui) !void {
+        const state = &self.search;
+        const origin = state.origin orelse return;
+        const feed = self.pane.feed;
+        if (!std.mem.eql(u8, origin.agent, self.agentOf(feed))) {
+            state.returning = false;
+            return;
+        }
+        if (feed.replaying) return;
+        const view = &self.pane.view;
+        const id = origin.place.id orelse {
+            state.returning = false;
+            view.follow = true;
+            return;
+        };
+        for (feed.transcript.items.items, 0..) |item, index| {
+            if (item == .gap and !item.gap.failed and item.gap.from <= id and id <= item.gap.to) {
+                view.scrollToItem(index);
+                return self.loadEntries(feed, .{ .from = id, .to = item.gap.to });
+            }
+            if ((item.entryId() orelse continue) < id) continue;
+            state.returning = false;
+            view.scrollToItem(index);
+            view.bars.scroll_view.scroll.vertical_offset = origin.place.offset;
+            return;
+        }
+        if (feed.transcript.items.items.len > 0) state.returning = false;
+    }
+
+    /// Scrolls to the entry of the target hit. Returns its item, or null while it loads.
+    fn revealTarget(self: *Tui) !?usize {
+        const state = &self.search;
+        const target = state.target orelse return null;
+        if (target >= state.hits.items.len) {
+            state.target = null;
+            return null;
+        }
+        const hit = state.hits.items[target];
+        const feed = self.pane.feed;
+        const view = &self.pane.view;
+        const transcript = &feed.transcript;
+        if (feed.replaying or !std.mem.eql(u8, hit.agent, self.agentOf(feed))) return null;
+        const loaded = for (transcript.items.items) |item| {
+            if (item == .gap or item.entryId() != null) break true;
+        } else false;
+        if (!loaded) return null;
+        if (transcript.openCall(hit.call_id)) |index| {
+            var parent = transcript.items.items[index].tool.parent;
+            while (parent) |id| {
+                const above = transcript.openCall(id) orelse break;
+                parent = transcript.items.items[above].tool.parent;
+            }
+            if (transcript.openCall(hit.call_id)) |found| {
+                const full = transcript.items.items[found].tool.full;
+                if (!state.editor.isEmpty() and !full) _ = transcript.toggleFull(found);
+                return self.revealed(found);
+            }
+        }
+        for (transcript.items.items, 0..) |*item, index| {
+            if (item.entryId() != hit.id or item.* == .tool) continue;
+            const same = switch (hit.kind) {
+                .user_message => item.* == .user,
+                .reply => item.* == .assistant,
+                .thinking => item.* == .thinking,
+                .compaction => item.* == .compaction,
+                else => true,
+            };
+            if (!same) continue;
+            const closed = switch (item.*) {
+                .thinking => |thinking| !thinking.open,
+                .user => |user| user.from.len > 0 and !user.open,
+                .aside => |aside| !aside.open and aside.expandable(),
+                else => false,
+            };
+            if (closed) transcript.toggleItem(index);
+            return self.revealed(index);
+        }
+        for (transcript.items.items, 0..) |item, index| {
+            if (item != .gap or item.gap.failed or item.gap.from > hit.id or item.gap.to < hit.id) continue;
+            view.scrollToItem(index);
+            view.bars.scroll_view.scroll.pending_lines = @intCast(@min(item.gap.rowOf(hit.id), std.math.maxInt(i16)));
+            try self.loadEntries(feed, .{ .from = hit.id, .to = item.gap.to });
+            return null;
+        }
+        state.target = null;
+        return null;
+    }
+
+    fn revealed(self: *Tui, index: usize) usize {
+        self.search.target = null;
+        self.pane.view.clearFocus();
+        self.pane.view.unselect();
+        return index;
+    }
+
+    /// The part of the screen that shows the focused pane's transcript.
+    fn transcriptArea(self: *Tui) !layout.Rect {
+        const placed = try self.placement(self.gpa);
+        defer self.gpa.free(placed);
+        for (placed) |entry| {
+            if (entry.leaf != self.pane) continue;
+            const bar = if (placed.len > 1 or self.currentTab().zoomed) self.screen.barRows() else 0;
+            return .{
+                .x = entry.rect.x,
+                .y = entry.rect.y + bar,
+                .width = entry.rect.width -| 1,
+                .height = @min(self.pane.view.viewport, entry.rect.height -| bar),
+            };
+        }
+        return .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+    }
+
+    /// Draws a frame with the search over it, after it scrolls to the target hit.
+    fn drawSearched(self: *Tui, win: vaxis.Window) !void {
+        const state = &self.search;
+        const view = &self.pane.view;
+        self.width = state.pane.place(state, win.width);
+        self.screen.side = null;
+        self.screen.main_width = null;
+        if (state.returning) try self.returnToOrigin();
+        if (!state.open) return self.render(win);
+        _ = state.frame_arena.reset(.retain_capacity);
+        const arena = state.frame_arena.allocator();
+        const drawn_borders = view.borders;
+        view.borders = try state.borders(arena, drawn_borders[1]);
+        defer view.borders = drawn_borders;
+
+        const pane = &state.pane;
+        if (self.width < win.width) {
+            pane.theme = &self.screen.theme;
+            pane.palette = self.screen.palette;
+            pane.icons = self.screen.icons;
+            pane.agents = self.agents.items;
+            try pane.prepare(arena, state);
+            self.screen.side = pane.split.widget();
+            self.screen.main_width = self.width;
+        }
+        const target = try self.revealTarget();
+        try self.render(win);
+        const area = try self.transcriptArea();
+        if (target) |index| if (!try self.showsMatch(win, area, index)) {
+            view.scrollToItem(index);
+            try self.render(win);
+            if (try self.matchRow(win, index)) |row| {
+                view.scrollToItem(index);
+                view.bars.scroll_view.scroll.pending_lines = @intCast(@as(i32, row) - area.height / 3);
+                try self.render(win);
+            }
+        };
+        try self.paintMatches(win, arena, area);
+        if (pane.needsMore() and !state.failed) try self.runSearch(true);
+    }
+
+    /// Marks each match on the screen, and the selected one in another style.
+    fn paintMatches(self: *Tui, win: vaxis.Window, arena: std.mem.Allocator, area: layout.Rect) !void {
+        const state = &self.search;
+        const items = self.pane.feed.transcript.items.items;
+        const theme = &self.screen.theme;
+        const text = state.matched.items;
+        for (self.pane.view.item_rows) |shown| {
+            if (shown.index >= items.len or !state.covers(items[shown.index])) continue;
+            const rows = searching.rowsOf(area, shown.row, shown.height);
+            try searching.paintAll(win, arena, rows, text, theme.search_match);
+        }
+        if (!state.chosen or state.selected >= state.hits.items.len) return;
+        const hit = state.hits.items[state.selected];
+        if (!std.mem.eql(u8, hit.agent, self.agentOf(self.pane.feed))) return;
+        for (self.pane.view.item_rows) |shown| {
+            if (shown.index >= items.len or !searching.shows(items[shown.index], hit)) continue;
+            for (try self.matchSpots(win, shown)) |spot| {
+                const row = @as(i32, shown.row) + spot.row;
+                const col = @as(i32, shown.col) + spot.col;
+                if (row < 0 or row >= area.height or col < 0 or col >= area.width) continue;
+                searching.paint(win, .{
+                    .row = area.y + @as(u16, @intCast(row)),
+                    .col = area.x + @as(u16, @intCast(col)),
+                    .width = 1,
+                }, theme.search_current);
+            }
+            return;
+        }
+    }
+
+    /// The first row of the selected match within the item at `index`, which the last frame shows.
+    fn matchRow(self: *Tui, win: vaxis.Window, index: usize) !?u16 {
+        for (self.pane.view.item_rows) |shown| if (shown.index == index) {
+            const spots = try self.matchSpots(win, shown);
+            return if (spots.len > 0) spots[0].row else null;
+        };
+        return null;
+    }
+
+    /// Whether the last frame shows the selected match, which is in the item at `index`.
+    fn showsMatch(self: *Tui, win: vaxis.Window, area: layout.Rect, index: usize) !bool {
+        const row = try self.matchRow(win, index) orelse return false;
+        for (self.pane.view.item_rows) |shown| if (shown.index == index) {
+            const at = @as(i32, shown.row) + row;
+            return at >= 1 and at + 3 < area.height;
+        };
+        return false;
+    }
+
+    /// The cells of the selected match in the item that `shown` places.
+    fn matchSpots(self: *Tui, win: vaxis.Window, shown: View.ItemRows) ![]const searching.Spot {
+        const state = &self.search;
+        if (state.matched.items.len == 0) return &.{};
+        if (state.found) |found| {
+            const same = found.size.width == shown.width and found.size.height == shown.height;
+            if (found.hit == state.selected and same) return found.cells;
+        }
+        const screen = win.screen;
+        const surface = try self.pane.view.drawItem(state.frame_arena.allocator(), shown.index, shown.width, .{
+            .width = if (screen.width == 0) 0 else screen.width_pix / screen.width,
+            .height = if (screen.height == 0) 0 else screen.height_pix / screen.height,
+        }) orelse return &.{};
+        return state.locate(surface);
     }
 
     fn render(self: *Tui, win: vaxis.Window) !void {
@@ -8100,7 +8546,7 @@ pub const Tui = struct {
         var arena_state: std.heap.ArenaAllocator = .init(fba.allocator());
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const placed = try self.placementIn(arena, win.width, win.height);
+        const placed = try self.placementIn(arena, self.width, win.height);
         const panes = try arena.alloc(Screen.Pane, placed.len);
         for (placed, panes) |entry, *out| {
             const pane = entry.leaf;
@@ -8108,7 +8554,7 @@ pub const Tui = struct {
             out.* = .{
                 .view = &pane.view,
                 .transcript = &pane.feed.transcript,
-                .editor = &pane.editor,
+                .editor = if (pane == self.pane and self.search.open) &self.search.editor else &pane.editor,
                 .rect = entry.rect,
                 .bar = if (placed.len > 1 or pane.feed.surface != null or self.currentTab().zoomed)
                     pane.bar
@@ -8133,14 +8579,14 @@ pub const Tui = struct {
         }
         self.screen.splits = if (tab.layout.count() > 1) .{
             .widget = tab.layout.widget(),
-            .rect = self.workspace.paneArea(self.screen.area(win.width, win.height)),
+            .rect = self.workspace.paneArea(self.screen.area(self.width, win.height)),
         } else null;
         defer self.screen.splits = null;
         const icon_gen_before = self.icons.generation;
         self.screen.tabs = if (self.workspace.tabs.items.len > 1) try self.tabBar(arena) else &.{};
         defer self.screen.tabs = &.{};
         try self.screen.render(win, panes);
-        try self.syncSurfaceViews(arena, placed, win.width, win.height);
+        try self.syncSurfaceViews(arena, placed, self.width, win.height);
         if (self.icons.generation != icon_gen_before) {
             self.dirty = true;
             self.urgent_frame = true;
@@ -13134,6 +13580,308 @@ fn applyPage(harness: *Harness, page: protocol.ReplayPage) !void {
         } });
     }
     try harness.apply(.{ .replay_ended = page });
+}
+
+const SearchHarness = struct {
+    harness: Harness,
+    screen: Fixture,
+
+    fn init(self: *SearchHarness, io: std.Io) !void {
+        try self.harness.init(io);
+        errdefer self.harness.deinit();
+        try self.harness.setSession("s1", "/tmp");
+        try self.screen.init(24, 120);
+        errdefer self.screen.deinit();
+        self.harness.tui.width = 120;
+        self.harness.tui.height = 24;
+        try applyPage(&self.harness, .{ .from = 1, .to = 40, .last = 40 });
+        try self.draw();
+    }
+
+    fn deinit(self: *SearchHarness) void {
+        self.screen.deinit();
+        self.harness.deinit();
+        self.* = undefined;
+    }
+
+    fn draw(self: *SearchHarness) !void {
+        try self.harness.tui.draw(self.screen.win);
+    }
+
+    fn openKey(self: *SearchHarness) !void {
+        const key: vaxis.Key = .{ .codepoint = 'f', .mods = .{ .ctrl = true, .shift = true } };
+        try testing.expect(try self.harness.tui.handle(.{ .key_press = key }));
+    }
+
+    fn enter(self: *SearchHarness, text: []const u8) !void {
+        try testing.expect(try self.harness.tui.handle(.{ .paste = try testing.allocator.dupe(u8, text) }));
+    }
+
+    fn sent(self: *SearchHarness) protocol.SearchRequest {
+        return self.harness.sent.requests.getLast().method.search;
+    }
+
+    fn answer(self: *SearchHarness, hits: []const protocol.SearchResult.Hit) !void {
+        const id = self.harness.sent.requests.getLast().id;
+        const page = try owned.dupe(testing.allocator, protocol.SearchResult{ .hits = hits });
+        try self.harness.apply(.{ .response = .{ .id = id, .outcome = .{ .result = .{ .search = page } } } });
+        try self.draw();
+    }
+
+    fn hit(agent: []const u8, id: u32, after: []const u8) protocol.SearchResult.Hit {
+        const snippet: protocol.SearchResult.Snippet = .{ .match = "entry", .after = after };
+        return .{ .agent = agent, .kind = .user_message, .time = 1, .id = id, .snippet = snippet };
+    }
+
+    /// The text of the row that has the current match, before the side pane.
+    fn current(self: *SearchHarness, arena: std.mem.Allocator) ![]const u8 {
+        for (0..self.screen.win.height) |row| for (0..self.harness.tui.width) |col| {
+            const cell = self.screen.win.readCell(@intCast(col), @intCast(row)) orelse continue;
+            if (!std.meta.eql(cell.style, self.harness.tui.screen.theme.search_current)) continue;
+            const text = try self.screen.row(@intCast(row), arena);
+            const start = std.mem.find(u8, text, "entry") orelse continue;
+            return std.mem.trim(u8, text[start..][0..9], " ");
+        };
+        return "";
+    }
+
+    /// The text of the cells that have `style`, before the side pane.
+    fn styled(self: *SearchHarness, arena: std.mem.Allocator, style: vaxis.Style) ![]const u8 {
+        var text: std.ArrayList(u8) = .empty;
+        for (0..self.screen.win.height) |row| for (0..self.harness.tui.width) |col| {
+            const cell = self.screen.win.readCell(@intCast(col), @intCast(row)) orelse continue;
+            if (std.meta.eql(cell.style, style)) try text.appendSlice(arena, cell.char.grapheme);
+        };
+        return text.items;
+    }
+
+    fn rowWith(self: *SearchHarness, arena: std.mem.Allocator, text: []const u8) !i16 {
+        for (0..self.screen.win.height) |row| {
+            if (std.mem.find(u8, try self.screen.row(@intCast(row), arena), text) != null) return @intCast(row);
+        }
+        return error.NoRow;
+    }
+};
+
+test "a search goes to the latest match, and down goes to the next match below" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var search: SearchHarness = undefined;
+    try search.init(testing.io);
+    defer search.deinit();
+    const tui = search.harness.tui;
+
+    try search.openKey();
+    try search.enter("entry");
+    try testing.expectEqualStrings("s1", search.sent().agent.?);
+    try testing.expectEqualStrings("entry", search.sent().text);
+    try search.answer(&.{
+        SearchHarness.hit("s1", 40, " 40."),
+        SearchHarness.hit("s1", 22, " 22."),
+        SearchHarness.hit("s1", 3, " 3."),
+    });
+    try testing.expectEqualStrings("entry 40.", try search.current(arena));
+
+    for ([_]struct { u21, []const u8 }{
+        .{ vaxis.Key.up, "entry 22." },
+        .{ vaxis.Key.up, "entry 3." },
+        .{ vaxis.Key.up, "entry 3." },
+        .{ vaxis.Key.down, "entry 22." },
+        .{ vaxis.Key.enter, "entry 3." },
+    }) |case| {
+        try search.harness.key(case[0]);
+        try search.draw();
+        try testing.expectEqualStrings(case[1], try search.current(arena));
+    }
+
+    try search.harness.key(vaxis.Key.tab);
+    try testing.expectEqualSlices(protocol.SearchRequest.Kind, &.{.user_message}, search.sent().kinds.?);
+    try search.answer(&.{});
+    try search.harness.key(vaxis.Key.escape);
+    try testing.expect(!tui.search.open);
+    try testing.expectEqual(0, tui.keymap.mode_depth);
+}
+
+test "the selected match is highlighted with the spaces at its ends" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var search: SearchHarness = undefined;
+    try search.init(testing.io);
+    defer search.deinit();
+
+    try search.openKey();
+    try search.enter("entry ");
+    var hit = SearchHarness.hit("s1", 40, "40.");
+    hit.snippet.match = "entry ";
+    try search.answer(&.{hit});
+    try testing.expectEqualStrings("entry ", try search.styled(arena, search.harness.tui.screen.theme.search_current));
+}
+
+test "the highlights stay until the core answers a changed search" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var search: SearchHarness = undefined;
+    try search.init(testing.io);
+    defer search.deinit();
+    const theme = &search.harness.tui.screen.theme;
+
+    try search.openKey();
+    try search.enter("entry");
+    try search.answer(&.{SearchHarness.hit("s1", 40, " 40.")});
+    const others = try search.styled(arena, theme.search_match);
+    try testing.expect(others.len > 0);
+
+    try search.enter(" 40");
+    try search.draw();
+    try testing.expectEqualStrings("entry", try search.styled(arena, theme.search_current));
+    try testing.expectEqualStrings(others, try search.styled(arena, theme.search_match));
+
+    var hit = SearchHarness.hit("s1", 40, ".");
+    hit.snippet.match = "entry 40";
+    try search.answer(&.{hit});
+    try testing.expectEqualStrings("entry 40", try search.styled(arena, theme.search_current));
+    try testing.expectEqualStrings("", try search.styled(arena, theme.search_match));
+}
+
+test "a search of every agent lists the matches, and esc returns to the place it started from" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var search: SearchHarness = undefined;
+    try search.init(testing.io);
+    defer search.deinit();
+    const tui = search.harness.tui;
+    tui.pane.view.scrollToItem(9);
+    try search.draw();
+    const start = tui.pane.view.placeOf();
+    try testing.expectEqual(9, start.id);
+
+    try search.openKey();
+    try search.openKey();
+    try testing.expectEqual(null, search.sent().agent);
+    try search.answer(&.{});
+    try search.enter("entry");
+    try search.answer(&.{
+        SearchHarness.hit("s1", 40, " 40."),
+        SearchHarness.hit("s1/2", 7, " 7 of the child"),
+        SearchHarness.hit("s1", 30, " 30."),
+    });
+    try testing.expectEqual(start, tui.pane.view.placeOf());
+    try testing.expect(tui.width < 120);
+
+    const child = try search.rowWith(arena, "/2 ");
+    const listed = tui.search.pane.rows.len;
+    const over: vaxis.Mouse = .{ .col = 110, .row = child, .button = .none, .mods = .{}, .type = .motion };
+    try testing.expect(try tui.handle(.{ .mouse = over }));
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
+    try click(tui, child, 110);
+    try search.draw();
+    try testing.expectEqual(listed - 1, tui.search.pane.rows.len);
+
+    try search.harness.key(vaxis.Key.up);
+    try search.draw();
+    try testing.expectEqualStrings("entry 30.", try search.current(arena));
+    try search.harness.key(vaxis.Key.escape);
+    try search.draw();
+    try testing.expectEqual(120, tui.width);
+    try testing.expectEqual(start, tui.pane.view.placeOf());
+}
+
+test "text typed during a failed search is searched" {
+    var search: SearchHarness = undefined;
+    try search.init(testing.io);
+    defer search.deinit();
+    try search.openKey();
+    try search.enter("ent");
+    try search.enter("ry");
+    try testing.expectEqualStrings("ent", search.sent().text);
+    try search.harness.apply(.{ .response = .{
+        .id = search.harness.sent.requests.getLast().id,
+        .outcome = .{ .err = .{ .code = .busy } },
+    } });
+    try testing.expectEqualStrings("entry", search.sent().text);
+    try testing.expect(!search.harness.tui.search.failed);
+}
+
+test "a lost connection closes the search, and the next one sends a request" {
+    var search: SearchHarness = undefined;
+    try search.init(testing.io);
+    defer search.deinit();
+    const tui = search.harness.tui;
+    try search.openKey();
+    try search.enter("entry");
+    tui.resetConnection();
+    try testing.expect(!tui.search.open);
+    try testing.expectEqual(0, tui.keymap.mode_depth);
+    try search.draw();
+
+    tui.attached = true;
+    const sent = search.harness.sent.count(.search);
+    try search.openKey();
+    try testing.expectEqual(sent + 1, search.harness.sent.count(.search));
+    try testing.expectEqualStrings("entry", search.sent().text);
+}
+
+test "a paste goes to the dialog that is open over a search" {
+    var search: SearchHarness = undefined;
+    try search.init(testing.io);
+    defer search.deinit();
+    const tui = search.harness.tui;
+    try search.openKey();
+    try search.harness.apply(try dialogOpen(.{ .id = 5, .questions = textQuestion("") }));
+    try search.enter("answer");
+    try testing.expectEqualStrings("answer", tui.dialogs.open.items[0].asked[0].texts[0].slice());
+    try testing.expect(tui.search.editor.isEmpty());
+}
+
+test "a search runs the keys that show the key hints, and that quit" {
+    var search: SearchHarness = undefined;
+    try search.init(testing.io);
+    defer search.deinit();
+    const tui = search.harness.tui;
+    try tui.useOptions(
+        \\{"keys": [
+        \\  {"key": "ctrl+shift+f", "action": "tui.search"},
+        \\  {"key": "ctrl+/", "action": "tui.show_keys"},
+        \\  {"key": "search/ctrl+q", "action": "tui.quit"}
+        \\]}
+    );
+    try search.openKey();
+    try testing.expect(tui.search.open);
+    try search.enter("entry");
+    for ([_]bool{ true, false }) |visible| {
+        try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '/', .mods = .{ .ctrl = true } } }));
+        try testing.expectEqual(visible, tui.keymap.hints_visible);
+    }
+    try testing.expect(!try tui.handle(.{ .key_press = .{ .codepoint = 'q', .mods = .{ .ctrl = true } } }));
+}
+
+test "the wheel over the list of matches scrolls it and keeps the selected match" {
+    var search: SearchHarness = undefined;
+    try search.init(testing.io);
+    defer search.deinit();
+    const tui = search.harness.tui;
+    var hits: [40]protocol.SearchResult.Hit = undefined;
+    for (&hits, 0..) |*hit, index| hit.* = SearchHarness.hit("s1", @intCast(40 - index), "");
+    try search.openKey();
+    try search.openKey();
+    try search.answer(&.{});
+    try search.enter("entry");
+    try search.answer(&hits);
+
+    const list = &tui.search.pane.bars.scroll_view.scroll;
+    const top = list.top;
+    try testing.expect(top > 10);
+    for (0..5) |_| {
+        const wheel: vaxis.Mouse = .{ .col = 110, .row = 12, .button = .wheel_up, .mods = .{}, .type = .press };
+        try testing.expect(try tui.handle(.{ .mouse = wheel }));
+        try search.draw();
+    }
+    try testing.expect(list.top < top);
+    try testing.expectEqual(0, tui.search.selected);
 }
 
 test "a page that arrives after a refresh fills its gap" {

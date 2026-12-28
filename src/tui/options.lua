@@ -126,6 +126,8 @@
 ---@field selection jig.ui.TuiStyle?
 ---@field selected jig.ui.TuiStyle?
 ---@field match jig.ui.TuiStyle?
+---@field search_match jig.ui.TuiStyle? Matches of a transcript search.
+---@field search_current jig.ui.TuiStyle? The current match of a transcript search.
 
 ---@alias jig.ui.TuiColor integer|string Palette index `0` to `255`, `#rrggbb` hex string, or `"default"`.
 

@@ -158,6 +158,7 @@ pub const UiAction = enum {
     cycle_model,
     cycle_level,
     command_palette,
+    search,
     restart,
     cancel_restart,
     @"suspend",
@@ -181,6 +182,13 @@ pub const UiAction = enum {
     job_prev,
     job_open,
     job_stop,
+    search_open,
+    search_older,
+    search_newer,
+    search_filter,
+    search_scope,
+    search_list,
+    search_group,
 };
 
 pub const TuiActionSpec = struct {
@@ -337,6 +345,12 @@ pub const tui_actions = [_]TuiActionSpec{
         .when = .multi_levels,
     },
     .{ .action = .command_palette, .hint = "Command palette" },
+    .{
+        .action = .search,
+        .label = "Search transcript",
+        .hint = "Search transcript",
+        .description = "Find text in the transcript",
+    },
     .{ .action = .restart, .label = "Restart", .description = "Restart the core process" },
     .{
         .action = .cancel_restart,
@@ -382,6 +396,13 @@ pub const tui_actions = [_]TuiActionSpec{
     .{ .action = .job_prev, .hint = "Previous job" },
     .{ .action = .job_open, .hint = "Open job" },
     .{ .action = .job_stop, .hint = "Stop job" },
+    .{ .action = .search_open, .hint = "Older match / go to match" },
+    .{ .action = .search_older, .hint = "Older match" },
+    .{ .action = .search_newer, .hint = "Newer match" },
+    .{ .action = .search_filter, .hint = "Next filter" },
+    .{ .action = .search_scope, .hint = "This agent / all agents" },
+    .{ .action = .search_list, .hint = "Show / hide list" },
+    .{ .action = .search_group, .hint = "Group by agent / time" },
 };
 
 pub const own_actions = blk: {
@@ -812,6 +833,9 @@ fn hintLabel(
             if (spec.action == action and !ctx.applies(spec.when)) return null;
         }
         switch (action) {
+            .search_filter => if (parsed.to) |to| if (to == .string) return try arena.print("{s} filter", .{
+                if (std.mem.eql(u8, to.string, "previous")) "Previous" else "Next",
+            }),
             .enter_mode => if (parsed.name) |mode_name| return try arena.print("{s} mode", .{mode_name}),
             .focus_pane => if (parsed.to) |to| if (to == .string) return try arena.print("Focus {s}", .{to.string}),
             .focus_tab => if (parsed.to) |to| switch (to) {

@@ -118,6 +118,9 @@ pub const Theme = struct {
     selected: vaxis.Style,
     /// Style merged onto filter matches in a dialog list.
     match: vaxis.Style,
+    /// A match of a transcript search, and the match that the search is on.
+    search_match: vaxis.Style,
+    search_current: vaxis.Style,
 
     pub fn role(self: *const Theme, which: Role) vaxis.Style {
         return self.roles.get(which);
@@ -245,4 +248,6 @@ pub const default: Theme = .{
     .selection = .{ .reverse = true },
     .selected = .{ .reverse = true },
     .match = .{ .bold = true },
+    .search_match = .{ .fg = color(0), .bg = color(3) },
+    .search_current = .{ .fg = color(0), .bg = color(6), .bold = true },
 };

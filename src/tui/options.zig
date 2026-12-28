@@ -139,6 +139,7 @@ pub const Modes = struct {
 pub const default_modes = [_]Mode{
     .{ .name = "transcript", .exclusive = true },
     .{ .name = "jobs", .exclusive = true },
+    .{ .name = "search", .exclusive = true },
 };
 
 /// Default TUI key bindings, oldest first (newer bindings take precedence).
@@ -170,6 +171,7 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "ctrl+t", .action = "tui.cycle_level" },
     .{ .key = "ctrl+shift+p", .action = "tui.command_palette" },
     .{ .key = "ctrl+/", .action = "tui.show_keys" },
+    .{ .key = "ctrl+shift+f", .action = "tui.search" },
     .{ .key = "ctrl+shift+r", .action = "tui.restart" },
     .{ .key = "ctrl+z", .action = "tui.suspend" },
     .{ .key = "ctrl+s>d", .action = "tui.detach" },
@@ -247,6 +249,17 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "jobs/enter", .action = "tui.job_open" },
     .{ .key = "jobs/x", .action = "tui.job_stop" },
     .{ .key = "jobs/esc", .action = "tui.exit_mode" },
+    .{ .key = "search/ctrl+c", .action = "tui.exit_mode" },
+    .{ .key = "search/esc", .action = "tui.exit_mode" },
+    .{ .key = "search/ctrl+l", .action = "tui.search_list" },
+    .{ .key = "search/ctrl+g", .action = "tui.search_group" },
+    .{ .key = "search/ctrl+shift+f", .action = "tui.search_scope" },
+    .{ .key = "search/shift+tab", .action = "tui.search_filter", .args = "{\"to\":\"previous\"}" },
+    .{ .key = "search/tab", .action = "tui.search_filter", .args = "{\"to\":\"next\"}" },
+    .{ .key = "search/up", .action = "tui.search_older" },
+    .{ .key = "search/down", .action = "tui.search_newer" },
+    .{ .key = "search/shift+enter", .action = "tui.search_newer" },
+    .{ .key = "search/enter", .action = "tui.search_open" },
     .{ .key = "ctrl+c", .action = "interrupt" },
     .{ .key = "esc", .action = "interrupt" },
     .{ .key = "esc", .action = "tui.cancel_restart" },
@@ -408,6 +421,8 @@ pub const ThemeUi = struct {
     selection: ?Style = null,
     selected: ?Style = null,
     match: ?Style = null,
+    search_match: ?Style = null,
+    search_current: ?Style = null,
 };
 
 /// Map of mode names to styles, serialized as a JSON object.
@@ -537,6 +552,11 @@ pub const Theme = struct {
             .selection = optStyle(ui.selection, base.selection),
             .selected = optStyle(ui.selected, base.selected),
             .match = optStyle(ui.match, base.match),
+            .search_match = optStyle(ui.search_match, base.search_match),
+            .search_current = optStyle(ui.search_current, if (custom_accent)
+                .{ .fg = base.search_current.fg, .bg = accent.fg, .bold = true }
+            else
+                base.search_current),
         };
     }
 

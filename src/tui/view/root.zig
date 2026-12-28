@@ -355,6 +355,8 @@ pub const View = struct {
     borders: [2][]const row_view.Segment = .{ &.{}, &.{} },
     /// The style of the prompt's borders. Null for the theme's own.
     border_style: ?vaxis.Style = null,
+    /// The place of each visible item in the last frame.
+    item_rows: []const ItemRows = &.{},
 
     pub const JobAction = enum { open, stop };
 
@@ -710,6 +712,37 @@ pub const View = struct {
         }, how);
     }
 
+    /// The rows of one item in the viewport.
+    pub const ItemRows = struct { index: usize, row: i17, col: i17, width: u16, height: u16 };
+
+    /// Draws all of the item at `index` as the last frame did, `width` columns wide.
+    pub fn drawItem(
+        self: *const View,
+        arena: std.mem.Allocator,
+        index: usize,
+        width: u16,
+        cell_size: vxfw.Size,
+    ) !?vxfw.Surface {
+        var builder = self.builder;
+        builder.arena = arena;
+        builder.memo = null;
+        builder.decorations = false;
+        const paused = if (builder.conversions) |conversions| conversions.paused else false;
+        if (builder.conversions) |conversions| conversions.paused = true;
+        defer if (builder.conversions) |conversions| {
+            conversions.paused = paused;
+        };
+        const source = builder.source().builder;
+        const item = source.buildFn(source.userdata, index, 0) orelse return null;
+        return try item.draw(.{
+            .arena = arena,
+            .min = .{ .width = width },
+            .max = .{ .width = width, .height = null },
+            .now = .zero,
+            .cell_size = cell_size,
+        });
+    }
+
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *View = @ptrCast(@alignCast(ptr));
         return self.draw(ctx);
@@ -809,6 +842,20 @@ pub const View = struct {
         };
         self.drawn_place = self.scrollPlace();
         const list = bars.children[0].surface;
+        var above: usize = 0;
+        for (list.children, 0..) |child, index| {
+            if (child.origin.row <= 0 and child.origin.row + child.surface.size.height > 0) above = index;
+        }
+        const item_rows = try ctx.arena.alloc(ItemRows, list.children.len);
+        const first_item = @as(usize, @intCast(self.bars.scroll_view.scroll.top)) - above;
+        for (list.children, item_rows, first_item..) |child, *item, index| item.* = .{
+            .index = index,
+            .row = child.origin.row,
+            .col = child.origin.col,
+            .width = child.surface.size.width,
+            .height = child.surface.size.height,
+        };
+        self.item_rows = item_rows;
         // New output does not move text that a selection or focus cursor holds.
         const at_bottom = self.atBottom(list, list_rows);
         self.follow = self.selection == null and self.focus == null and at_bottom and
@@ -1440,6 +1487,24 @@ pub const View = struct {
     fn scrollPlace(self: *const View) Place {
         const scroll = &self.bars.scroll_view.scroll;
         return .{ .top = scroll.top, .offset = scroll.vertical_offset };
+    }
+
+    /// A place in the transcript that holds when its items load or unload.
+    pub const EntryPlace = struct {
+        /// The entry at the top of the view. Null when the view follows new output.
+        id: ?u32 = null,
+        offset: i17 = 0,
+    };
+
+    pub fn placeOf(self: *const View) EntryPlace {
+        if (self.follow) return .{};
+        const scroll = &self.bars.scroll_view.scroll;
+        const items = self.builder.transcript.items.items;
+        for (items[@min(scroll.top, items.len)..], 0..) |item, past| {
+            const id = item.entryId() orelse continue;
+            return .{ .id = id, .offset = if (past == 0) scroll.vertical_offset else 0 };
+        }
+        return .{};
     }
 
     /// Keeps the place that a scrollbar thumb drag, mark click, or upward track click chose.
@@ -2287,7 +2352,7 @@ pub const View = struct {
         self.scrollToItem(index);
     }
 
-    fn scrollToItem(self: *View, index: usize) void {
+    pub fn scrollToItem(self: *View, index: usize) void {
         const scroll = &self.bars.scroll_view.scroll;
         self.follow = false;
         self.held = null;

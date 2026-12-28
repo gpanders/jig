@@ -57,6 +57,10 @@ last_panes: []const PlacedPane = &.{},
 panes: []const Pane = &.{},
 /// The splits between the panes. Null for one pane.
 splits: ?Splits = null,
+/// A split of the whole window whose second side shows beside the panes. Null for none.
+side: ?vxfw.Widget = null,
+/// The columns of the panes and the footer. Null for the whole window.
+main_width: ?u16 = null,
 /// The tabs in the top bar. None shows for fewer than two.
 tabs: []const Tab = &.{},
 /// Tab bar geometry from the last drawn frame.
@@ -239,7 +243,7 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
     const covered = self.overlaid();
     var focused = &panes[0];
     for (panes) |*pane| {
-        const rect = clip(pane.rect, self.area(win.width, win.height));
+        const rect = clip(pane.rect, self.area(self.main_width orelse win.width, win.height));
         pane.view.builder.palette = self.palette;
         pane.view.builder.icons = self.icons;
         pane.view.builder.diagrams = self.diagrams;
@@ -815,8 +819,9 @@ fn drawPaneControl(
 }
 
 fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-    const size = ctx.max.size();
-    var surface: vxfw.Surface = .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
+    const window = ctx.max.size();
+    const size: vxfw.Size = .{ .width = self.main_width orelse window.width, .height = window.height };
+    var surface: vxfw.Surface = .{ .size = window, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
     if (size.height < 5 or size.width < 2) {
         return surface;
     }
@@ -847,6 +852,10 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         }
     }
     var children: std.ArrayList(vxfw.SubSurface) = .empty;
+    if (self.side) |side| try children.append(ctx.arena, .{
+        .origin = .{ .row = 0, .col = 0 },
+        .surface = try side.draw(ctx.withConstraints(window, .fromSize(window))),
+    });
     if (self.tabs.len > 1) {
         const bar = try self.drawTabBar(ctx, size.width, now_ms);
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = bar });

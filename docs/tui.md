@@ -139,7 +139,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `theme` | 16-color defaults | Grouped color and style overrides (`roles`, `syntax`, `markdown`, `ui`, `modes`). See [Themes](#themes). |
 | `icons` | Built-in icons | Map of icon names to `<svg>` markup, bare SVG path `d` strings, or `false` to disable one icon. Set `icons = false` to disable all vector icons. |
 | `keys` | Default TUI and core bindings | Ordered list (oldest first) of `{ key, action?, args? }` entries. Omit `action` or set it to `nil` to block a key. |
-| `modes` | `{ transcript = { exclusive = true }, jobs = { exclusive = true } }` | Map from mode name to `{ exclusive? }`. |
+| `modes` | `{ transcript = { exclusive = true }, jobs = { exclusive = true }, search = { exclusive = true } }` | Map from mode name to `{ exclusive? }`. |
 | `jobs.max_rows` | `1` | Running background job rows shown directly above a pane's editor before they collapse into one expandable summary row. Each job row shows clickable open (`↗`) and stop (`■`) buttons, and `jobs` mode shows the bound open and stop keys on the selected row. Set to `0` to hide the automatic strip. |
 | `key_hints` | `500` | Milliseconds before a pending key sequence opens a popup listing the next keys. `0` turns the popup off. |
 
@@ -255,12 +255,27 @@ A theme table has five optional groups:
 - `roles`: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`, `hint`. Setting `fg` or `bg` on `normal` sets the TUI canvas foreground and background (RGB colors use OSC 10/11 and restore the terminal defaults on exit or suspend; palette indexes paint cells directly); leaving them unset uses the terminal default.
 - `syntax`: `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, `punctuation`.
 - `markdown`: `heading`, `code`, `code_block`, `link`, `emphasis`, `strong`, `strike`.
-- `ui`: `user`, `user_mark`, `agent_marks`, `assistant_mark`, `thinking`, `caption`, `queued`, `decoration`, `running`, `done`, `failed`, `tool_running`, `tool_running_name`, `tool_running_icon`, `tool_done`, `tool_done_name`, `tool_done_icon`, `tool_failed`, `tool_failed_name`, `tool_failed_icon`, `tool_group`, `tool_group_running`, `tool_group_failed`, `aside`, `notice_error`, `notice_warning`, `notice_info`, `border`, `editor_border`, `editor_border_unfocused`, `spinner`, `footer`, `tab_bar`, `tab_active`, `tab_inactive`, `tab_accent`, `scrollbar`, `scrollbar_drag`, `focus`, `selection`, `selected`, `match`.
+- `ui`: `user`, `user_mark`, `agent_marks`, `assistant_mark`, `thinking`, `caption`, `queued`, `decoration`, `running`, `done`, `failed`, `tool_running`, `tool_running_name`, `tool_running_icon`, `tool_done`, `tool_done_name`, `tool_done_icon`, `tool_failed`, `tool_failed_name`, `tool_failed_icon`, `tool_group`, `tool_group_running`, `tool_group_failed`, `aside`, `notice_error`, `notice_warning`, `notice_info`, `border`, `editor_border`, `editor_border_unfocused`, `spinner`, `footer`, `tab_bar`, `tab_active`, `tab_inactive`, `tab_accent`, `scrollbar`, `scrollbar_drag`, `focus`, `selection`, `selected`, `match`, `search_match`, `search_current`.
 - `modes`: the style of the prompt's border while a [key mode](keys.md) is active, keyed by mode name, such as `transcript`. The border keeps its color in a mode without an entry.
 
 Each slot accepts either a color shorthand (setting `fg`) or a style table `{ fg?, bg?, bold?, italic?, dim?, underline?, strikethrough?, reverse? }`. Colors accept a `0` to `255` palette index, a `#rrggbb` hex string, or `"default"`. `ui.agent_marks` accepts a list of up to 16 styles rotated by sender agent number for agent-sent message gutters and sender headers, and defaults to 9 distinct colors (or distinct colors derived from custom `roles` and `syntax` slots). Set `ui.agent_marks = {}` to use `user_mark` for all senders.
 
 Omitted `markdown` and `ui` slots derive from `roles` (for example, `done` uses `added`, `failed` and `notice_error` use `error`, `decoration`, `border`, `scrollbar`, `tool_done`, `tool_done_name`, `tool_done_icon`, and `tool_group` use `muted`, `tool_running_name` and `tool_failed_name` inherit `tool_running` and `tool_failed` when set, `tool_<state>_icon` inherits `tool_<state>_name`, `tool_group` inherits `tool_done`, and `heading`, `link`, `focus`, and `footer` use `accent`). A minimal theme only needs `roles` and `syntax`.
+
+## Searching the transcript
+
+`ctrl+shift+f` searches the focused agent's transcript, including history that is not loaded. The prompt becomes the search field and keeps its draft. The view moves to the latest match, and the prompt's border shows the position of the current match.
+
+- `down` and `up` go to the next match below and above. `enter` and `shift+enter` go to the older and the newer match.
+- `tab` and `shift+tab` limit the search to prompts, replies, or tool calls. `backspace` in an empty search removes the limit.
+- `ctrl+l` shows or hides the list of matches beside the transcript. Drag the separator to resize it.
+- `ctrl+shift+f` again searches every agent in the session, and always shows the list. Typing does not move the transcript. `up` and `down` show each match in its agent's transcript.
+- `ctrl+g`, or the buttons above the list, groups the matches by agent or sorts them by time. Click an agent's name to collapse or expand its matches.
+- `esc` closes the search. In a search of one agent, the view stays at the match. In a search of every agent, `enter` stays at the match, and `esc` returns to the agent and the place where the search started.
+
+Matches are listed in transcript order, with the latest last. An empty search with no limit lists your recent prompts. A search skips thinking while it is hidden.
+
+The keys belong to the `search` [mode](keys.md). The theme slots are `ui.search_match`, `ui.search_current`, and `modes.search`.
 
 ## Dialogs
 
