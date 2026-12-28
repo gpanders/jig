@@ -111,6 +111,7 @@ nested_errors: u64 = 0,
 usage_turns: u64 = 0,
 turn_tokens: Histogram = .{},
 tool_ms: Histogram = .{},
+watch_ms: Histogram = .{},
 requests: u64 = 0,
 recorded_tokens: u64 = 0,
 jobs: u64 = 0,
@@ -147,6 +148,11 @@ pub const Filter = struct {
         return self.acceptsAt(session, turn.time, turn.model);
     }
 
+    pub fn acceptsCall(self: Filter, session: Session, call: Session.Call) bool {
+        const turn = session.turns[call.turn];
+        return self.acceptsAt(session, call.time orelse turn.time, turn.model);
+    }
+
     fn acceptsAt(self: Filter, session: Session, time: i64, model: Str) bool {
         const slash = std.mem.findScalar(u8, model, '/') orelse 0;
         return time >= self.from and time < self.until and matches(self.model, model) and
@@ -168,9 +174,11 @@ pub fn include(self: *Report, arena: Allocator, session: Session, episodes: []co
     @memset(affected, false);
     const restrict = filter.tool != null or filter.origin != null or filter.namespace != null;
     for (session.turns, included) |turn, *keep| keep.* = !restrict and filter.accepts(session, turn);
+    var any_call = false;
     for (session.calls) |call| {
-        if (!filter.includes(call) or !filter.accepts(session, session.turns[call.turn])) continue;
-        included[call.turn] = true;
+        if (!filter.includes(call) or !filter.acceptsCall(session, call)) continue;
+        any_call = true;
+        if (filter.accepts(session, session.turns[call.turn])) included[call.turn] = true;
         if (call.parent == null) {
             self.calls += 1;
             if (call.parsed) self.parsed_calls += 1;
@@ -182,7 +190,13 @@ pub fn include(self: *Report, arena: Allocator, session: Session, episodes: []co
             if (call.failed == true) self.nested_errors += 1;
         }
         if (call.facts.recorded) self.projections += 1;
-        if (call.elapsed_ms) |ms| self.tool_ms.add(ms);
+        if (call.elapsed_ms) |ms| {
+            if (std.mem.find(u8, call.name, "__watch_") != null) {
+                self.watch_ms.add(ms);
+            } else {
+                self.tool_ms.add(ms);
+            }
+        }
         if (call.facts.job != null and !std.mem.startsWith(u8, call.name, "job__")) {
             self.jobs += 1;
             if (call.completion != null) self.completed_jobs += 1;
@@ -193,7 +207,7 @@ pub fn include(self: *Report, arena: Allocator, session: Session, episodes: []co
             if (call.failed == true) self.edit_errors[index] += 1;
         }
     }
-    if (std.mem.findScalar(bool, included, true) == null) return;
+    if (!any_call and std.mem.findScalar(bool, included, true) == null) return;
     self.sessions += 1;
     if (session.partial) self.partial += 1;
     if (!restrict) for (session.usage) |usage| {
@@ -202,8 +216,8 @@ pub fn include(self: *Report, arena: Allocator, session: Session, episodes: []co
         self.recorded_tokens += Journal.tokens(usage).total();
     };
     for (episodes) |item| {
-        if (!included[item.call.turn] or !filter.includes(item.call)) continue;
-        if (item.kind.affected()) affected[item.call.turn] = true;
+        if (!filter.includes(item.call) or !filter.acceptsCall(session, item.call)) continue;
+        if (included[item.call.turn] and item.kind.affected()) affected[item.call.turn] = true;
         self.observe(item);
     }
     for (session.turns, included, affected) |turn, keep, hit| {
@@ -249,9 +263,13 @@ pub fn print(self: *const Report, writer: *std.Io.Writer) !void {
     try writer.print("{d} tokens on {d}/{d} turns   {d} recorded tokens over {d} requests\n", .{
         self.turn_tokens.sum, self.usage_turns, self.turns, self.recorded_tokens, self.requests,
     });
-    try writer.print("tool time {d} ms on {d}/{d} calls\n", .{
-        self.tool_ms.sum, self.tool_ms.samples, self.calls + self.nested_calls,
+    try writer.print("tool time {d} ms on {d}/{d} calls", .{
+        self.tool_ms.sum, self.tool_ms.samples, self.calls + self.nested_calls - self.watch_ms.samples,
     });
+    if (self.watch_ms.samples > 0) {
+        try writer.print("   watch time {d} ms on {d} calls", .{ self.watch_ms.sum, self.watch_ms.samples });
+    }
+    try writer.writeByte('\n');
     if (self.cost_usd) |usd| try writer.print("USD {d:.6} on {d}/{d} turns\n", .{
         usd, self.priced_turns, self.turns,
     });
@@ -348,4 +366,31 @@ test "human report shows recorded tokens, recovery outcomes and edit batches" {
     try std.testing.expect(std.mem.find(u8, text, "edit batches 2 1/1") != null);
     try std.testing.expect(std.mem.find(u8, text, "after_read 1") != null);
     try std.testing.expect(std.mem.find(u8, text, " v1 ") != null);
+}
+
+test "report splits watch_ms from tool_ms and filters nested calls by call time" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const session: Session = .{
+        .turns = &.{.{ .id = 0, .time = 100, .model = "m", .count = 1 }},
+        .calls = &.{
+            .{ .turn = 0, .id = "p", .name = "lua", .time = 100, .failed = false, .elapsed_ms = 50 },
+            .{
+                .turn = 0,
+                .id = "p/1",
+                .parent = "p",
+                .name = "svc__watch_ev",
+                .time = 500,
+                .failed = false,
+                .elapsed_ms = 600_000,
+            },
+        },
+    };
+    var report: Report = .{};
+    try report.include(a, session, &.{}, .{ .from = 200 });
+    try std.testing.expectEqual(0, report.calls);
+    try std.testing.expectEqual(1, report.nested_calls);
+    try std.testing.expectEqual(0, report.tool_ms.sum);
+    try std.testing.expectEqual(600_000, report.watch_ms.sum);
 }

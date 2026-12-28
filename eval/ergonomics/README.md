@@ -47,10 +47,13 @@ compaction do not count as turn requests. Check coverage before comparing.
 
 Each assistant record counts as one turn. A batch contains multiple non-UI
 model calls (`status` and `notify` are excluded) in one turn. Work counts
-tool-using turns outside pure catalog discovery or status and output polling
-(text-only turns are excluded). The affected count includes each matching turn
-once. Episodes can overlap. A nonzero shell exit, an abort or an unclassified
-error alone does not mark a turn as affected.
+tool-using turns outside pure catalog discovery or polling of running jobs
+(text-only turns are excluded; reading a completed job with `job__output`
+does not count as polling). The affected count includes each matching turn
+once. Episodes can overlap. A nonzero shell exit, an abort, an auth
+expiration, a compaction reread, or an unclassified error alone does not
+mark a turn as affected. Active `tool_ms` excludes long-poll `__watch_`
+calls, which are reported separately under `watch_ms`.
 
 Use `--group=day` for UTC days since 1970-01-01. Other group keys are
 `model`, `provider`, `role`, `tool`, `namespace`, `origin`, `project`,
@@ -58,15 +61,23 @@ Use `--group=day` for UTC days since 1970-01-01. Other group keys are
 `--origin=script`, `--tool=job__output` or `--role=child`. Tool filters
 restrict turn counts to turns with matching calls. Use Unix milliseconds
 for `--from` (inclusive), `--until` (exclusive) and `--split` (first turn
-time in the second group). A split and a grouping are mutually exclusive.
+time in the second group). Nested calls use their own call timestamp when
+recorded. A split and a grouping are mutually exclusive.
 
 `--episodes` prints local references. Inspect the referenced journal records
 locally. Script and result text matches are heuristics. A literal describe
-call in the parent script does not prove execution order. Recovery estimates
-scan up to six turns ahead for the next call to the same tool (and the same
-path when the failed call has one), allowing batched turns and intervening
-calls. Missing retries or non-path tools without a retry leave the outcome
-unknown. A background launch alone does not prove
+call in the parent script does not prove execution order; described tool
+tracking resets at compactions, and `described_error` counts only
+`invalid_args` failures on described tools. Recovery estimates scan up to
+six turns ahead for the next call to the same tool (and the same path when
+the failed model call has one), allowing batched turns and intervening calls,
+and skip domain, aborted, and auth failures. Repeated failures track the
+same tool (or tool and path) failing again within three turns. Repeated
+ranges detect overlapping reads of at least 20 lines and 50% of the new
+range within ten turns (cleared on edit, write, or compaction; reads of
+previously read files within five turns after compaction count as
+`compaction_reread`). Missing retries or non-path tools without a retry
+leave the outcome unknown. A background launch alone does not prove
 completion. Compare similar cohorts. Historical differences do not establish
 causation.
 

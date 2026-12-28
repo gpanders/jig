@@ -2,6 +2,7 @@ const std = @import("std");
 
 const Session = @import("../Session.zig");
 const Episode = @import("Episode.zig");
+const failures = @import("failures.zig");
 
 test "catalog and work in one script are not pure discovery" {
     try std.testing.expect(catalog("print(jig.catalog.list())"));
@@ -20,32 +21,46 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
     @memset(work_counts, 0);
     @memset(discovery, 0);
     @memset(polls, 0);
+    var job_completion: std.AutoHashMapUnmanaged(u64, u32) = .empty;
     for (session.calls) |call| {
         if (call.parent == null and !call.isUi()) work_counts[call.turn] += 1;
+        if (call.facts.job) |job| {
+            if (call.completion) |done_id| {
+                if (!std.mem.startsWith(u8, call.name, "job__")) try job_completion.put(arena, job, done_id);
+            }
+        }
     }
 
     var described_tools: std.StringHashMapUnmanaged(void) = .empty;
+    var compaction_idx: usize = 0;
     for (session.calls) |call| {
+        while (compaction_idx < session.compactions.len and call.turn >= session.compactions[compaction_idx]) {
+            described_tools.clearRetainingCapacity();
+            compaction_idx += 1;
+        }
         const args = call.input;
         if (call.parent != null) {
             try Episode.add(arena, out, .nested, call, 1);
             if (isTruncated(call)) try Episode.add(arena, out, .truncated, call, 1);
             if (isDescribed(described_tools, call.name)) {
                 try Episode.add(arena, out, .described, call, 1);
-                if (call.failed == true) try Episode.add(arena, out, .described_error, call, 1);
+                if (call.failed == true and failures.classify(call) == .invalid_args)
+                    try Episode.add(arena, out, .described_error, call, 1);
             }
             continue;
         }
         if (call.isUi()) continue;
         if (isTruncated(call)) try Episode.add(arena, out, .truncated, call, 1);
         if (call.is("job__wait") and call.failed == false and
-            std.mem.find(u8, call.text, "is still running after waiting ") != null)
+            std.mem.find(u8, call.text, "is still running after waiting ") != null and
+            (args.timeout orelse 30) >= 15 and (call.elapsed_ms orelse 15_000) >= 15_000)
             try Episode.add(arena, out, .wait_timeout, call, 1);
         if (call.is("lua")) {
             try recordDescribed(arena, &described_tools, args.script);
             if (catalog(args.script)) discovery[call.turn] += 1;
         }
-        if (call.is("job__status") or call.is("job__output")) polls[call.turn] += 1;
+        if ((call.is("job__status") or call.is("job__output")) and isPollingJob(call, job_completion))
+            polls[call.turn] += 1;
         if (!call.parsed) continue;
         if (call.is("read")) {
             if (args.limit) |limit| {
@@ -90,6 +105,110 @@ test "describe association requires a matching tool in the argument" {
     var other: std.StringHashMapUnmanaged(void) = .empty;
     try recordDescribed(memory.allocator(), &other, "jig.catalog.describe('x'); f('sample__lookup')");
     try std.testing.expect(!isDescribed(other, "sample__lookup"));
+}
+
+test "poll skips completed job__output, described_error resets at compaction, short wait_timeout ignored" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const session: Session = .{
+        .compactions = &.{2},
+        .turns = &.{
+            .{ .id = 0, .model = "m", .time = 1, .count = 2 },
+            .{ .id = 1, .model = "m", .time = 2, .count = 2 },
+            .{ .id = 2, .model = "m", .time = 3, .count = 1 },
+            .{ .id = 3, .model = "m", .time = 4, .count = 1 },
+        },
+        .calls = &.{
+            .{
+                .turn = 0,
+                .id = "sp0",
+                .name = "agent__spawn",
+                .facts = .{ .recorded = true, .job = 1 },
+                .result = 10,
+                .completion = 20,
+                .failed = false,
+            },
+            .{
+                .turn = 0,
+                .id = "l0",
+                .name = "lua",
+                .input = .{ .script = "print(jig.catalog.describe('svc.get'))" },
+                .parsed = true,
+                .failed = false,
+            },
+            .{
+                .turn = 1,
+                .id = "o1",
+                .name = "job__output",
+                .input = .{ .id = 1 },
+                .parsed = true,
+                .result = 25,
+                .text = "agent 1 finished\n\nreport body",
+                .failed = false,
+            },
+            .{
+                .turn = 1,
+                .id = "w1",
+                .name = "job__wait",
+                .input = .{ .id = 2, .timeout = 5 },
+                .parsed = true,
+                .elapsed_ms = 5_000,
+                .text = "job 2 is still running after waiting 5s",
+                .failed = false,
+            },
+            .{
+                .turn = 1,
+                .id = "n1",
+                .name = "svc__get",
+                .parent = "l0",
+                .failed = true,
+                .text = "token has expired",
+            },
+            .{
+                .turn = 2,
+                .id = "l2",
+                .name = "lua",
+                .input = .{ .script = "jig.tools.svc.get({})" },
+                .parsed = true,
+                .failed = false,
+            },
+            .{
+                .turn = 2,
+                .id = "n2",
+                .name = "svc__get",
+                .parent = "l2",
+                .failed = true,
+                .text = "Input validation error: Invalid arguments for tool get: id missing",
+            },
+            .{
+                .turn = 3,
+                .id = "o3",
+                .name = "job__output",
+                .input = .{ .id = 1 },
+                .parsed = true,
+                .result = 15,
+                .text = "job 1 is still running",
+                .failed = false,
+            },
+        },
+    };
+    var list: Episode.List = .empty;
+    try detect(a, session, &list);
+    var polls_n: usize = 0;
+    var described_errs: usize = 0;
+    var wait_timeouts: usize = 0;
+    for (list.items) |item| {
+        if (item.kind == .poll) {
+            try std.testing.expectEqual(3, item.call.turn);
+            polls_n += 1;
+        }
+        if (item.kind == .described_error) described_errs += 1;
+        if (item.kind == .wait_timeout) wait_timeouts += 1;
+    }
+    try std.testing.expectEqual(1, polls_n);
+    try std.testing.expectEqual(0, described_errs);
+    try std.testing.expectEqual(0, wait_timeouts);
 }
 
 fn recordDescribed(
@@ -149,6 +268,26 @@ fn hasBashSleep(command: []const u8) bool {
         if (rest.len > 0 and std.ascii.isDigit(rest[0])) return true;
     }
     return false;
+}
+
+fn isPollingJob(call: Session.Call, job_completion: std.AutoHashMapUnmanaged(u64, u32)) bool {
+    if (call.input.id orelse call.input.job) |job_id| {
+        if (job_completion.get(job_id)) |done_id| {
+            if (call.result) |res_id| {
+                if (res_id > done_id) return false;
+            }
+        }
+    }
+    if (call.is("job__output") and call.text.len > 0) {
+        const running = std.mem.find(u8, call.text, "still running") != null or
+            std.mem.find(u8, call.text, "is running") != null or
+            std.mem.find(u8, call.text, "no new output") != null;
+        if (!running and (std.mem.find(u8, call.text, " finished\n") != null or
+            std.mem.find(u8, call.text, "completed after ") != null or
+            std.mem.find(u8, call.text, "[exit code ") != null))
+            return false;
+    }
+    return true;
 }
 
 fn isDescribed(seen: std.StringHashMapUnmanaged(void), name: []const u8) bool {

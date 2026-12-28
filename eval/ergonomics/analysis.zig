@@ -103,7 +103,7 @@ const Analysis = struct {
         var filter = self.opts.filter;
         if (self.opts.episodes) for (items) |item| {
             const turn = session.turns[item.call.turn];
-            if (!filter.accepts(session, turn) or !filter.includes(item.call)) continue;
+            if (!filter.acceptsCall(session, item.call) or !filter.includes(item.call)) continue;
             try self.writer.print("{s} turn={d} call={s} result={?d} {t} {d} {s} {s}\n", .{
                 path,
                 turn.id,
@@ -132,7 +132,7 @@ const Analysis = struct {
         const base = self.opts.filter;
         switch (group) {
             .tool, .namespace, .origin => for (session.calls) |call| {
-                if (!base.includes(call) or !base.accepts(session, session.turns[call.turn])) continue;
+                if (!base.includes(call) or !base.acceptsCall(session, call)) continue;
                 const key = switch (group) {
                     .tool => call.name,
                     .namespace => call.name[0 .. std.mem.find(u8, call.name, "__") orelse continue],

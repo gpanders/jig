@@ -16,11 +16,16 @@ pub const Kind = enum {
     past_eof,
     lua_nil,
     lua_syntax,
+    lua_runtime,
+    auth_error,
+    payload_too_large,
+    soft_error,
     nested_error,
     described_error,
     repeated_failure,
     continuation,
     repeated_range,
+    compaction_reread,
     poll,
     catalog,
     cd_prefix,
@@ -38,8 +43,9 @@ pub const Kind = enum {
     recovery,
     pub fn affected(self: Kind) bool {
         return switch (self) {
-            .domain, .aborted, .unknown_failure, .cwd, .cd_prefix, .read_limit, .read_default, .edit_size => false,
-            .truncated, .wait_timeout, .bash_sleep => false,
+            .domain, .aborted, .unknown_failure, .auth_error => false,
+            .cwd, .cd_prefix, .read_limit, .read_default, .edit_size => false,
+            .truncated, .wait_timeout, .bash_sleep, .compaction_reread => false,
             .recovery, .work, .batch, .nested, .described => false,
             else => true,
         };

@@ -97,6 +97,7 @@ revision: Str = "",
 config: Str = "",
 turns: []const Turn = &.{},
 calls: []const Call = &.{},
+compactions: []const u32 = &.{},
 partial: bool = false,
 usage: []const Journal.Usage = &.{},
 posts: []const Journal.Post = &.{},
@@ -127,6 +128,7 @@ pub const Call = struct {
     id: Str,
     name: Str,
     turn: u32,
+    time: ?i64 = null,
     parent: ?Str = null,
     result: ?u32 = null,
     args: Str = "",
@@ -187,7 +189,11 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
     var out: Session = .{ .id = file.id, .project = file.header_cwd, .meta = file.meta };
     var turns: std.ArrayList(Turn) = .empty;
     var calls: std.ArrayList(Call) = .empty;
+    var compactions: std.ArrayList(u32) = .empty;
     var ids: std.StringHashMapUnmanaged(u32) = .empty;
+    const IdQueue = struct { head: u32, tail: u32 };
+    var pending: std.StringHashMapUnmanaged(IdQueue) = .empty;
+    var next_pending: std.ArrayList(?u32) = .empty;
     var usages: std.ArrayList(Journal.Usage) = .empty;
     var posts: std.ArrayList(Journal.Post) = .empty;
     var request: ?Journal.Usage = null;
@@ -195,10 +201,14 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
         .usage => |usage| {
             try usages.append(arena, usage);
             if (usage.source == .turn) {
-                if (request) |*pending| addUsage(pending, usage) else request = usage;
+                if (request) |*pending_req| addUsage(pending_req, usage) else request = usage;
             }
         },
-        .user, .compaction, .restart => request = null,
+        .compaction => {
+            request = null;
+            try compactions.append(arena, @intCast(turns.items.len));
+        },
+        .user, .restart => request = null,
         .post => |entry_post| try posts.append(arena, entry_post),
         .assistant => |reply| {
             const index: u32 = @intCast(turns.items.len);
@@ -214,8 +224,23 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
             });
             request = null;
             for (reply.calls) |call| {
-                try ids.put(arena, call.id, @intCast(calls.items.len));
-                try calls.append(arena, .{ .turn = index, .id = call.id, .name = call.name, .args = call.args });
+                const idx: u32 = @intCast(calls.items.len);
+                try ids.put(arena, call.id, idx);
+                try next_pending.append(arena, null);
+                const q = try pending.getOrPut(arena, call.id);
+                if (q.found_existing) {
+                    next_pending.items[q.value_ptr.tail] = idx;
+                    q.value_ptr.tail = idx;
+                } else {
+                    q.value_ptr.* = .{ .head = idx, .tail = idx };
+                }
+                try calls.append(arena, .{
+                    .turn = index,
+                    .time = reply.time,
+                    .id = call.id,
+                    .name = call.name,
+                    .args = call.args,
+                });
             }
         },
         .tool_call => |c| {
@@ -225,9 +250,19 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
                 @as(u32, @intCast(turns.items.len - 1))
             else
                 continue;
-            try ids.put(arena, c.call_id, @intCast(calls.items.len));
+            const idx: u32 = @intCast(calls.items.len);
+            try ids.put(arena, c.call_id, idx);
+            try next_pending.append(arena, null);
+            const q = try pending.getOrPut(arena, c.call_id);
+            if (q.found_existing) {
+                next_pending.items[q.value_ptr.tail] = idx;
+                q.value_ptr.tail = idx;
+            } else {
+                q.value_ptr.* = .{ .head = idx, .tail = idx };
+            }
             try calls.append(arena, .{
                 .turn = turn,
+                .time = c.time,
                 .id = c.call_id,
                 .name = c.name,
                 .args = c.args,
@@ -235,7 +270,19 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
             });
         },
         .tool_result => |r| {
-            const call = &calls.items[ids.get(r.call_id) orelse continue];
+            const idx = blk: {
+                if (pending.getPtr(r.call_id)) |q| {
+                    const head = q.head;
+                    if (next_pending.items[head]) |nxt| {
+                        q.head = nxt;
+                    } else {
+                        _ = pending.remove(r.call_id);
+                    }
+                    break :blk head;
+                }
+                break :blk ids.get(r.call_id) orelse continue;
+            };
+            const call = &calls.items[idx];
             call.failed = r.is_error;
             call.result = r.id;
             call.elapsed_ms = r.elapsed_ms;
@@ -253,6 +300,7 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
     }
     out.turns = turns.items;
     out.calls = calls.items;
+    out.compactions = compactions.items;
     out.usage = usages.items;
     out.posts = posts.items;
     try supplement(arena, &out, file.path, calls.items, ids);
@@ -391,6 +439,8 @@ pub const Args = struct {
     script: Str = "",
     edits: []const std.json.Value = &.{},
     job: ?u64 = null,
+    id: ?u64 = null,
+    timeout: ?u64 = null,
 };
 
 test "normalize matches child script projections with scoped IDs" {
@@ -409,6 +459,40 @@ test "normalize matches child script projections with scoped IDs" {
         .data = "{\"id\":\"s/1/c/1\",\"last\":5}",
     } }}, &calls, ids);
     try testing.expectEqual(5, calls[0].facts.last);
+}
+
+test "normalize matches reused nested call_ids FIFO and tracks compactions and call times" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const text =
+        "{\"type\":\"session\",\"version\":1,\"id\":\"s\",\"cwd\":\"/tmp\",\"time\":0}\n" ++
+        "{\"type\":\"assistant\",\"id\":0,\"parent\":null,\"time\":100,\"model\":\"m\"," ++
+        "\"text\":\"\",\"calls\":[{\"id\":\"p1\",\"name\":\"lua\",\"args\":\"{}\"}]}\n" ++
+        "{\"type\":\"tool_call\",\"id\":1,\"parent\":0,\"time\":110,\"call_id\":\"p1/1\"," ++
+        "\"parent_call_id\":\"p1\",\"name\":\"svc__fetch\",\"args\":\"{}\"}\n" ++
+        "{\"type\":\"tool_call\",\"id\":2,\"parent\":1,\"time\":120,\"call_id\":\"p1/1\"," ++
+        "\"parent_call_id\":\"p1\",\"name\":\"svc__fetch\",\"args\":\"{}\"}\n" ++
+        "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":130,\"call_id\":\"p1/1\"," ++
+        "\"parent_call_id\":\"p1\",\"is_error\":true,\"parts\":[{\"bundle\":{\"text/plain\":\"first err\"}}]}\n" ++
+        "{\"type\":\"tool_result\",\"id\":4,\"parent\":3,\"time\":140,\"call_id\":\"p1/1\"," ++
+        "\"parent_call_id\":\"p1\",\"is_error\":false,\"parts\":[{\"bundle\":{\"text/plain\":\"second ok\"}}]}\n" ++
+        "{\"type\":\"compaction\",\"id\":5,\"parent\":4,\"time\":150,\"summary\":\"compacted\"," ++
+        "\"kept\":1,\"tokens_before\":100,\"tokens_after\":20,\"model\":\"m\"}\n" ++
+        "{\"type\":\"assistant\",\"id\":6,\"parent\":5,\"time\":200,\"model\":\"m\",\"text\":\"\"," ++
+        "\"calls\":[{\"id\":\"j1\",\"name\":\"job__output\",\"args\":\"{\\\"id\\\":7,\\\"timeout\\\":5}\"}]}\n";
+    const session = try normalize(a, try Journal.read(a, text));
+    try testing.expectEqual(4, session.calls.len);
+    try testing.expectEqual(true, session.calls[1].failed.?);
+    try testing.expectEqualStrings("first err", session.calls[1].text);
+    try testing.expectEqual(110, session.calls[1].time.?);
+    try testing.expectEqual(false, session.calls[2].failed.?);
+    try testing.expectEqualStrings("second ok", session.calls[2].text);
+    try testing.expectEqual(120, session.calls[2].time.?);
+    try testing.expectEqual(1, session.compactions.len);
+    try testing.expectEqual(1, session.compactions[0]);
+    try testing.expectEqual(7, session.calls[3].input.id.?);
+    try testing.expectEqual(5, session.calls[3].input.timeout.?);
 }
 
 test "normalize matches scoped projections in a child journal with a numeric header id" {
