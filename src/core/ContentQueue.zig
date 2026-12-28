@@ -31,7 +31,8 @@ pub const max_data_bytes: usize = 256 * 1024;
 pub const max_options_bytes: usize = 16 * 1024;
 
 /// Equal requests that wait for one result. While it runs, the worker
-/// owns it and the loop changes only `waiters`.
+/// changes only `arena`, `request`, and `result`. The loop changes the other
+/// fields and does not read these three.
 pub const Job = struct {
     arena: ArenaAllocator,
     request: registry.Converter.Request,
@@ -43,14 +44,21 @@ pub const Job = struct {
     waiters: std.ArrayList(Loop.Reply) = .empty,
     lane: Lane = .convert,
     task: Task,
+    result: Result = .none,
 
     pub const Task = union(enum) {
-        /// JSON `ConvertResult` once the worker ended, or null without a render.
-        block: ?[]const u8,
+        block,
+        content: DeferredContent.Source.Body,
+    };
+
+    pub const Result = union(enum) {
+        /// The worker has not ended, or it produced nothing.
+        none,
+        /// JSON `ConvertResult`.
+        block: []const u8,
         content: struct {
-            source: DeferredContent.Source.Body,
-            result: ?content.ContentResult = null,
-            /// Cached output when a converter produced `result`.
+            value: content.ContentResult,
+            /// Cached output when a converter produced `value`.
             cached: ?ConverterPool.Cached = null,
         },
     };
@@ -255,10 +263,9 @@ pub fn finish(self: *ContentQueue, core: *Core, job: *Job) void {
     self.running.getPtr(job.lane).* -= 1;
     self.remove(job);
     if (job.generation != self.generation) return;
-    switch (job.task) {
-        .block => |json| if (json) |result| {
-            core.converter_pool.store(cache_source, job.digest, .{ .mime = "", .value = result });
-        },
+    switch (job.result) {
+        .none => {},
+        .block => |json| core.converter_pool.store(cache_source, job.digest, .{ .mime = "", .value = json }),
         .content => |done| if (done.cached) |cached| {
             core.converter_pool.store(cache_content, job.digest, cached);
         },
@@ -327,7 +334,7 @@ fn create(gpa: Allocator, asked: Asked, digest: ConverterPool.Digest) Allocator.
         .accept = if (accept.len > 0) accept else &.{content.mime_plain},
         .agent_id = agent_id,
         .digest = digest,
-        .task = .{ .block = null },
+        .task = .block,
     };
     return job;
 }
@@ -356,7 +363,7 @@ fn createRead(
         .agent_id = source.agent,
         .digest = digest,
         .lane = lane,
-        .task = .{ .content = .{ .source = source.body } },
+        .task = .{ .content = source.body },
     };
     arena_state.* = .init(gpa);
     return job;
@@ -400,4 +407,33 @@ fn addLength(hasher: *std.crypto.hash.sha2.Sha256, len: usize) void {
     var bytes: [8]u8 = undefined;
     std.mem.writeInt(u64, &bytes, len, .little);
     hasher.update(&bytes);
+}
+
+const testing = std.testing;
+
+test "a request can be removed while its worker stores the result" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var queue: ContentQueue = .{};
+    defer queue.deinit(gpa);
+    var arena_state: ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const asked: Read = .{ .id = "id", .ui = "", .accept = &.{}, .options = "" };
+    const source: DeferredContent.Source = .{ .agent = "s", .mime = content.mime_plain, .body = .{ .bytes = "text" } };
+    const job = try createRead(gpa, &arena_state, asked, source, .read, digestOfRead(asked, source));
+    try queue.add(gpa, .{ .id = 1, .to = .{ .serial = 1, .outbox = undefined } }, job);
+    job.running = true;
+
+    var worker = try io.concurrent(storeResult, .{job});
+    const waiter = queue.takeWaiter(gpa, null);
+    worker.await(io);
+    try testing.expectEqual(.content, waiter.?.task);
+    try testing.expectEqualStrings("done", job.result.content.value.value.text);
+    job.running = false;
+}
+
+fn storeResult(job: *Job) void {
+    job.result = .{ .content = .{
+        .value = .{ .mime = content.mime_plain, .value = .{ .text = "done" }, .bytes = 4 },
+    } };
 }

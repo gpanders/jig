@@ -3893,11 +3893,14 @@ fn answerContent(self: *Loop, job: *ContentQueue.Job) void {
     const gpa = self.core.gpa;
     defer job.destroy(gpa);
     for (job.waiters.items) |reply| switch (job.task) {
-        .block => |json| if (gpa.dupe(u8, json orelse "")) |copy|
+        .block => if (gpa.dupe(u8, if (job.result == .block) job.result.block else "")) |copy|
             self.answer(reply, .{ .action_run = .{ .text = copy } })
         else |_|
             self.fail(reply, .busy),
-        .content => |done| if (deep.dupe(gpa, done.result)) |copy|
+        .content => if (deep.dupe(
+            gpa,
+            if (job.result == .content) @as(?content.ContentResult, job.result.content.value) else null,
+        )) |copy|
             self.answer(reply, .{ .content_read = copy })
         else |_|
             self.fail(reply, .busy),

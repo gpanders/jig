@@ -16,6 +16,7 @@ const Registry = registry.Registry;
 const tools = @import("../tools/tools.zig");
 const ContentQueue = @import("ContentQueue.zig");
 const Core = @import("core.zig").Core;
+const DeferredContent = @import("DeferredContent.zig");
 
 const ConverterPool = @This();
 
@@ -235,8 +236,8 @@ fn runQueued(self: *ConverterPool, core: *Core, job: *ContentQueue.Job) void {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const failed = switch (job.task) {
-            .block => |*result| self.runBlock(arena, core, job, result),
-            .content => |*task| self.runContent(arena, core, job, task),
+            .block => self.runBlock(arena, core, job),
+            .content => |source| self.runContent(arena, core, job, source),
         };
         failed catch |err| log.warn("cannot read or convert content: {t}", .{err});
     }
@@ -254,12 +255,11 @@ fn runBlock(
     arena: Allocator,
     core: *Core,
     job: *ContentQueue.Job,
-    result: *?[]const u8,
 ) Allocator.Error!void {
     switch (self.chooseFor(arena, core, job)) {
         .converted => |converted| {
             const made: actions.ConvertResult = .{ .mime = converted.mime, .data = converted.value };
-            result.* = try std.json.Stringify.valueAlloc(job.arena.allocator(), made, .{});
+            job.result = .{ .block = try std.json.Stringify.valueAlloc(job.arena.allocator(), made, .{}) };
         },
         .source, .none => {},
     }
@@ -270,9 +270,9 @@ fn runContent(
     arena: Allocator,
     core: *Core,
     job: *ContentQueue.Job,
-    task: *@FieldType(ContentQueue.Job.Task, "content"),
+    source: DeferredContent.Source.Body,
 ) !void {
-    job.request.data = switch (task.source) {
+    job.request.data = switch (source) {
         .bytes, .json => |data| data,
         .artifact => |name| artifact: {
             const dir = core.session_dir orelse return error.FileNotFound;
@@ -287,28 +287,30 @@ fn runContent(
         .converted => |converted| {
             const mime = try out.dupe(u8, converted.mime);
             const value = try out.dupe(u8, converted.value);
-            task.cached = .{ .mime = mime, .value = value };
-            task.result = .{
-                .mime = mime,
-                .value = if (std.mem.eql(u8, mime, content.mime_segments))
-                    .{ .segments = (try parseSegments(out, value)) orelse unreachable }
-                else
-                    .{ .text = value },
-                .bytes = sizeOf(mime, value),
-            };
+            job.result = .{ .content = .{
+                .value = .{
+                    .mime = mime,
+                    .value = if (std.mem.eql(u8, mime, content.mime_segments))
+                        .{ .segments = (try parseSegments(out, value)) orelse unreachable }
+                    else
+                        .{ .text = value },
+                    .bytes = sizeOf(mime, value),
+                },
+                .cached = .{ .mime = mime, .value = value },
+            } };
         },
         .source => {
             const data = job.request.data;
             const mime = job.request.source.mime;
             const binary = Journal.isBinaryArtifactMime(mime);
-            task.result = .{
+            job.result = .{ .content = .{ .value = .{
                 .mime = if (job.accept.len > 0) mime else content.mime_plain,
-                .value = if (task.source == .json and job.accept.len > 0)
+                .value = if (source == .json and job.accept.len > 0)
                     .{ .json = try out.dupe(u8, data) }
                 else
                     .{ .text = if (binary) try encodeBase64(out, data) else try out.dupe(u8, data) },
                 .bytes = data.len,
-            };
+            } } };
         },
     }
 }
