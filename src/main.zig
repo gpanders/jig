@@ -842,6 +842,41 @@ test {
     _ = @import("tui/view/Memo.zig");
     _ = @import("session/Store.zig");
     _ = @import("protocol/wire.zig");
+    _ = @import("base/CountingAllocator.zig");
+    _ = @import("core/RuntimeGate.zig");
+    _ = @import("core/Session.zig");
+    _ = @import("net/sse.zig");
+    _ = @import("protocol/codegen/markdown.zig");
+    _ = @import("protocol/codegen/typescript.zig");
+    _ = @import("protocol/meter.zig");
+    _ = @import("providers/anthropic_messages.zig");
+    _ = @import("providers/chain.zig");
+    _ = @import("providers/chat_completions.zig");
+    _ = @import("providers/decisions.zig");
+    _ = @import("providers/gemini.zig");
+    _ = @import("providers/openai_responses.zig");
+    _ = @import("providers/openai_transcriptions.zig");
+    _ = @import("tools/CallOutput.zig");
+    _ = @import("tools/OutputFile.zig");
+    _ = @import("tools/agent.zig");
+    _ = @import("tools/bash.zig");
+    _ = @import("tools/diff.zig");
+    _ = @import("tools/display.zig");
+    _ = @import("tools/edit.zig");
+    _ = @import("tools/job.zig");
+    _ = @import("tools/lua.zig");
+    _ = @import("tools/read.zig");
+    _ = @import("tools/schema.zig");
+    _ = @import("tools/skill.zig");
+    _ = @import("tools/write.zig");
+    _ = @import("tui/Keymap.zig");
+    _ = @import("tui/Workspace.zig");
+    _ = @import("tui/png.zig");
+    _ = @import("tui/search.zig");
+    _ = @import("tui/view/copy_button.zig");
+    _ = @import("tui/view/keycaps.zig");
+    _ = @import("tui/view/mouse.zig");
+    _ = @import("web/Cores.zig");
 }
 
 test "every test declared in src is in the test build" {

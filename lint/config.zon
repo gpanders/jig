@@ -80,6 +80,11 @@
         .@"union" = "Message",
         .skip = .{"protocol/testing.zig"},
     },
+    .test_files = .{
+        .root = "src",
+        .main = "main.zig",
+        .skip = .{"test_timing.zig"},
+    },
     .variables = .{
         .root = "src",
         .prefix = "JIG_",

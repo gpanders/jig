@@ -19,6 +19,7 @@ const paths = @import("paths.zig");
 const platform = @import("platform.zig");
 const policies = @import("policies.zig");
 const temp_dirs = @import("temp_dirs.zig");
+const test_files = @import("test_files.zig");
 const test_io = @import("test_io.zig");
 const tripwires = @import("tripwires.zig");
 const unwraps = @import("unwraps.zig");
@@ -43,6 +44,7 @@ const checkers = .{
     locks,
     errdefers,
     policies,
+    test_files,
     variables,
     ziglint,
 };
