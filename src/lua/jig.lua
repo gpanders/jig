@@ -260,7 +260,7 @@ jig.tool.namespaces = {}
 ---@field messages (string|jig.event.StepMessage)[] Messages appended at the tail of this step only. Never stored in history or shown in UIs. A string is a message without a name.
 
 ---@class jig.event.StepEnd
----@field usage? jig.ModelUsage Tokens from the final model request in this step.
+---@field usage? jig.ReplyUsage Tokens from the final model request in this step.
 
 ---@class jig.Call
 ---@field id? string
@@ -505,7 +505,7 @@ function jig.every(seconds, fn) end
 ---@field cost? jig.ModelCost Pricing per million tokens, when known.
 ---@field images boolean Whether the model accepts images.
 ---@field reasoning boolean Whether the model supports reasoning.
----@field levels? jig.ModelLevels Reasoning effort mapping, when known.
+---@field levels? jig.Levels Reasoning effort mapping, when known.
 ---@field cache_ttl? integer Prompt cache TTL in seconds, when known.
 
 ---Read-only view of the global model catalog (`jig.models.catalog`), indexed by provider name.
@@ -1243,7 +1243,7 @@ function jig.fs.path.temp() end
 ---@field timeout? number Request timeout in seconds. Defaults to `60`.
 ---@field schema? table JSON Schema that the reply must match. Its `type` must be `"object"`. The call returns nil and an error string when the provider cannot enforce the schema or the reply is incomplete.
 
----@class jig.ModelUsage Token counts for one `jig.models.text` reply.
+---@class jig.ReplyUsage Token counts for one `jig.models.text` reply.
 ---@field input integer Uncached prompt tokens.
 ---@field output integer Output tokens, including thinking tokens.
 ---@field cache_read integer Prompt tokens read from cache.
@@ -1255,7 +1255,7 @@ function jig.fs.path.temp() end
 ---@field thinking string Reasoning trace, or `""` when absent.
 ---@field finish "stop"|"length"|"tool_calls"|"filtered"|"other" Why the reply ended.
 ---@field model string Resolved `"provider/name"` used for the request.
----@field usage jig.ModelUsage Token usage of the request.
+---@field usage jig.ReplyUsage Token usage of the request.
 
 ---@class jig.ModelCost Prices in USD per million tokens.
 ---@field input number
@@ -1298,7 +1298,7 @@ function jig.fs.path.temp() end
 ---@class jig.ModelClassifyReply Result of a `jig.models.classify` call.
 ---@field answers table<string, jig.ModelAnswer> Answers by question name.
 ---@field model string Resolved `"provider/name"` used for the request.
----@field usage jig.ModelUsage
+---@field usage jig.ReplyUsage
 
 ---@class jig.ModelInfo Read-only metadata for one available model.
 ---@field name string Short model name.

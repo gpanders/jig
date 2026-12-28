@@ -716,6 +716,7 @@ test {
     _ = @import("runtime/runtime.zig");
     _ = @import("base/log.zig");
     _ = @import("lua/library.zig");
+    _ = @import("lua/types_test.zig");
     _ = @import("tui/spinner.zig");
     _ = @import("protocol/status.zig");
     _ = @import("tui/keys.zig");
