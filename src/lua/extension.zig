@@ -1492,385 +1492,276 @@ pub const Host = struct {
                 const kind = c.lua_getfield(state, -1, name ++ "");
                 const index = c.lua_gettop(state);
                 const field = &@field(self.into, name);
-                switch (@TypeOf(field.*)) {
-                    ?sandbox.Spec => field.* = if (kind == c.LUA_TNIL)
-                        null
+                const arena = self.arena;
+                field.* = switch (@TypeOf(field.*)) {
+                    ?sandbox.Spec => if (self.given(state, ?SandboxFields, index)) |fields|
+                        fields.spec(state, arena)
                     else
-                        readSandbox(state, self.arena, index),
-                    []const config.ProviderEntry => field.* = if (kind == c.LUA_TNIL)
-                        &.{}
-                    else
-                        readProviders(state, self.arena, index),
-                    []const auth.Source => field.* = if (kind == c.LUA_TNIL)
-                        &.{}
-                    else
-                        readSources(state, self.arena, index),
-                    ModelsSettings => field.* = switch (kind) {
+                        null,
+                    []const config.ProviderEntry => providersOf(
+                        state,
+                        arena,
+                        self.given(state, ?lua.Named(ProviderFields), index) orelse .{},
+                    ),
+                    []const auth.Source => sourcesOf(
+                        state,
+                        arena,
+                        self.given(state, ?lua.Named(SourceFields), index) orelse .{},
+                    ),
+                    []const agents.Named => agentsOf(
+                        state,
+                        arena,
+                        self.given(state, ?lua.Named(agents.Settings), index) orelse .{},
+                    ),
+                    []const mcp.Server => serversOf(
+                        state,
+                        arena,
+                        self.given(state, ?lua.Named(ServerFields), index) orelse .{},
+                    ),
+                    agents.Limits => limits: {
+                        const fields = self.given(state, ?LimitFields, index) orelse LimitFields{};
+                        break :limits .{ .depth = fields.depth, .agents = fields.agents, .jobs = fields.jobs };
+                    },
+                    ModelsSettings => switch (kind) {
                         c.LUA_TNIL => .{ .catalog = null },
-                        c.LUA_TTABLE => blk: {
-                            const transcription = readDefaultModel(state, self.arena, index, who, "transcription");
-                            const catalog = readCatalog(state, self.arena, index, who);
-                            break :blk .{
-                                .catalog = catalog,
-                                .transcription = transcription,
-                            };
-                        },
+                        c.LUA_TTABLE => readModelsSettings(state, arena, index),
                         else => lua.raise(state, who ++ " must be a table", .{}),
                     },
-                    Resources => field.* = switch (kind) {
-                        c.LUA_TNIL => .{},
-                        c.LUA_TTABLE => readResources(state, self.arena, index),
-                        else => lua.raise(state, who ++ " must be a table", .{}),
-                    },
-                    []const agents.Named => field.* = switch (kind) {
-                        c.LUA_TNIL => &.{},
-                        c.LUA_TTABLE => readAgents(state, self.arena, index),
-                        else => lua.raise(state, who ++ " must be a table of agents by name", .{}),
-                    },
-                    []const mcp.Server => field.* = if (kind == c.LUA_TNIL)
-                        &.{}
-                    else
-                        readServers(state, self.arena, index),
-                    agents.Limits => field.* = switch (kind) {
-                        c.LUA_TNIL => .{ .depth = null, .agents = null, .jobs = null },
-                        c.LUA_TTABLE => readLimits(state, self.arena, index, who),
-                        else => lua.raise(state, who ++ " must be a table", .{}),
-                    },
-                    compaction.Settings, tools.lua.Limits => field.* = switch (kind) {
-                        c.LUA_TNIL => .{},
-                        c.LUA_TTABLE => readAt(state, @TypeOf(field.*), self.arena, index, who),
-                        else => lua.raise(state, who ++ " must be a table", .{}),
-                    },
+                    Resources, compaction.Settings, tools.lua.Limits => |Table| self.given(
+                        state,
+                        ?Table,
+                        index,
+                    ) orelse Table{},
                     else => comptime unreachable,
+                };
+            }
+
+            fn given(self: *Self, state: State, comptime T: type, index: c_int) T {
+                return lua.read(state, T, self.arena, index, .{ .setting = who });
+            }
+        };
+    }
+
+    /// An omitted limit is unlimited.
+    const LimitFields = struct { depth: ?u32 = null, agents: ?u32 = null, jobs: ?u32 = null };
+
+    /// The rules of a sandbox or of one command in it.
+    const RuleFields = struct {
+        read: sandbox.Spec.Lists = .{},
+        write: sandbox.Spec.Lists = .{},
+        network: ?sandbox.Network = null,
+        env: sandbox.Spec.Env = .{},
+
+        fn spec(self: RuleFields) sandbox.Spec {
+            return .{ .read = self.read, .write = self.write, .network = self.network, .env = self.env };
+        }
+    };
+
+    const SandboxFields = struct {
+        read: sandbox.Spec.Lists = .{},
+        write: sandbox.Spec.Lists = .{},
+        network: ?sandbox.Network = null,
+        env: sandbox.Spec.Env = .{},
+        commands: lua.Named(CommandDecision) = .{},
+
+        fn spec(self: SandboxFields, state: State, arena: Allocator) sandbox.Spec {
+            const commands = arena.alloc(sandbox.Command, self.commands.items.len) catch outOfMemory(state);
+            for (commands, self.commands.items) |*command, item| {
+                command.* = .{ .name = item.name, .decision = item.value.decision };
+            }
+            return .{
+                .read = self.read,
+                .write = self.write,
+                .network = self.network,
+                .env = self.env,
+                .commands = commands,
+            };
+        }
+    };
+
+    const CommandDecision = struct {
+        decision: sandbox.Decision,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) CommandDecision {
+            const name = path.field.name;
+            if (std.mem.findScalar(u8, name, '/') != null) {
+                reader.fail("{f}: {s} is not the name of a command", .{ path.field.of.*, name });
+            }
+            return .{ .decision = readDecision(reader, path, index, name, true) };
+        }
+    };
+
+    fn agentsOf(state: State, arena: Allocator, given: lua.Named(agents.Settings)) []const agents.Named {
+        const named = arena.alloc(agents.Named, given.items.len) catch outOfMemory(state);
+        for (named, given.items) |*agent, item| {
+            agent.* = .{ .name = item.name, .settings = item.value };
+            if (item.value.tools) |names| {
+                const keys = arena.alloc([]const u8, names.len) catch outOfMemory(state);
+                for (names, keys) |tool_name, *key| {
+                    key.* = protocol.internalToolName(arena, tool_name) catch outOfMemory(state);
                 }
+                agent.settings.tools = keys;
             }
-        };
-    }
-
-    fn readLimits(state: State, arena: Allocator, index: c_int, who: []const u8) agents.Limits {
-        const Raw = struct {
-            depth: ?u32 = null,
-            agents: ?u32 = null,
-            jobs: ?u32 = null,
-        };
-        const raw = readAt(state, Raw, arena, index, who);
-        return .{ .depth = raw.depth, .agents = raw.agents, .jobs = raw.jobs };
-    }
-
-    /// Parses the sandbox table at stack `index` (base rules plus per-command rules).
-    fn readSandbox(state: State, arena: Allocator, index: c_int) sandbox.Spec {
-        if (c.lua_type(state, index) != c.LUA_TTABLE) lua.raise(state, "jig.sandbox must be a table", .{});
-        // The rules without `commands`, which is a table by name.
-        const rules = copyWithout(state, index, "commands");
-        var spec = readAt(state, sandbox.Spec, arena, rules, "jig.sandbox");
-        c.lua_settop(state, -2);
-        switch (c.lua_getfield(state, index, "commands")) {
-            c.LUA_TNIL => {},
-            c.LUA_TTABLE => spec.commands = readCommands(state, arena, c.lua_gettop(state)),
-            else => lua.raise(state, "jig.sandbox.commands must be a table of commands by name", .{}),
         }
-        c.lua_settop(state, -2);
-        return spec;
-    }
-
-    fn readResources(state: State, arena: Allocator, index: c_int) Resources {
-        checkFields(state, index, Resources, "jig.resources");
-        var resources: Resources = .{};
-        inline for (comptime @typeInfo(Resources).@"struct".field_names) |name| {
-            const kind = c.lua_getfield(state, index, name ++ "");
-            @field(resources, name) = readList(state, arena, c.lua_gettop(state), kind) orelse
-                lua.raise(state, "jig.resources." ++ name ++ " must be a list of strings", .{});
-            c.lua_settop(state, index);
-        }
-        return resources;
-    }
-
-    /// The table of agents at `index`, sorted by name.
-    fn readAgents(state: State, arena: Allocator, index: c_int) []const agents.Named {
-        var named: std.ArrayList(agents.Named) = .empty;
-        c.lua_pushnil(state);
-        while (c.lua_next(state, index) != 0) : (c.lua_settop(state, -2)) {
-            const name = keyAt(state, arena, -2, "jig.agents");
-            const who = arena.print("jig.agents.{s}", .{name}) catch outOfMemory(state);
-            if (c.lua_type(state, -1) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
-            const agent = c.lua_gettop(state);
-            // An empty table encodes as a JSON object, not as an empty list.
-            var settings = readAt(state, agents.Settings, arena, copyWithout(state, agent, "tools"), who);
-            switch (c.lua_getfield(state, agent, "limits")) {
-                c.LUA_TNIL => {},
-                else => {
-                    const inner = arena.print("{s}.limits", .{who}) catch outOfMemory(state);
-                    settings.limits = readWorkLimits(state, arena, c.lua_gettop(state), inner);
-                },
-            }
-            c.lua_pop(state, 1);
-            const kind = c.lua_getfield(state, agent, "tools");
-            if (kind != c.LUA_TNIL) settings.tools = readList(state, arena, c.lua_gettop(state), kind) orelse
-                lua.raise(state, "{s}.tools must be a list of strings", .{who});
-            if (settings.tools) |items| {
-                const keys = arena.alloc([]const u8, items.len) catch outOfMemory(state);
-                for (items, keys) |item, *key| key.* = protocol.internalToolName(arena, item) catch outOfMemory(state);
-                settings.tools = keys;
-            }
-            c.lua_settop(state, agent);
-            named.append(arena, .{ .name = name, .settings = settings }) catch outOfMemory(state);
-        }
-        std.sort.heap(agents.Named, named.items, {}, struct {
-            fn lessThan(_: void, a: agents.Named, b: agents.Named) bool {
-                return std.mem.order(u8, a.name, b.name) == .lt;
-            }
-        }.lessThan);
-        return named.items;
-    }
-
-    /// The table of commands at `index`, sorted by name.
-    fn readCommands(state: State, arena: Allocator, index: c_int) []const sandbox.Command {
-        var commands: std.ArrayList(sandbox.Command) = .empty;
-        c.lua_pushnil(state);
-        while (c.lua_next(state, index) != 0) : (c.lua_settop(state, -2)) {
-            const name = keyAt(state, arena, -2, "jig.sandbox.commands");
-            if (name.len == 0 or std.mem.findScalar(u8, name, '/') != null) {
-                lua.raise(state, "jig.sandbox.commands: {s} is not the name of a command", .{name});
-            }
-            const who = arena.print("jig.sandbox.commands.{s}", .{name}) catch outOfMemory(state);
-            const decision = readDecision(state, arena, c.lua_gettop(state), name, who, true);
-            commands.append(arena, .{ .name = name, .decision = decision }) catch outOfMemory(state);
-        }
-        std.sort.heap(sandbox.Command, commands.items, {}, struct {
-            fn lessThan(_: void, a: sandbox.Command, b: sandbox.Command) bool {
-                return std.mem.order(u8, a.name, b.name) == .lt;
-            }
-        }.lessThan);
-        return commands.items;
+        return named;
     }
 
     /// The decision for the command `name` at `index`, which a function of
     /// the sandbox returned when `entry` is false.
     fn readDecision(
-        state: State,
-        arena: Allocator,
+        reader: *lua.Reader,
+        path: *const lua.Path,
         index: c_int,
         name: []const u8,
-        who: []const u8,
         entry: bool,
     ) sandbox.Decision {
+        const state = reader.state;
+        const arena = reader.arena;
         switch (c.lua_type(state, index)) {
             c.LUA_TNIL => if (!entry) return .{ .rules = .{} },
             c.LUA_TSTRING => {
-                const word = lua.string(state, index).?;
+                const word = lua.string(state, index) orelse "";
                 if (std.mem.eql(u8, word, "deny")) return .{ .deny = plainDeny(state, arena, name) };
                 if (std.mem.eql(u8, word, "ask")) return .{ .ask = .{} };
             },
             c.LUA_TFUNCTION => if (entry) {
-                c.lua_pushvalue(state, index);
-                return .{ .function = @intCast(c.luaL_ref(state, c.LUA_REGISTRYINDEX)) };
+                return .{ .function = @intCast(reader.value(lua.Function, path, index).ref) };
             },
             c.LUA_TTABLE => {
-                const first = if (c.lua_rawgeti(state, index, 1) == c.LUA_TSTRING) lua.string(state, -1).? else "";
+                const first = if (c.lua_rawgeti(state, index, 1) == c.LUA_TSTRING)
+                    lua.string(state, -1) orelse ""
+                else
+                    "";
                 c.lua_settop(state, -2);
-                if (std.mem.eql(u8, first, "deny")) {
-                    defer c.lua_settop(state, -2);
+                const denied = std.mem.eql(u8, first, "deny");
+                if (!denied and !std.mem.eql(u8, first, "ask")) {
+                    return .{ .rules = reader.value(RuleFields, path, index).spec() };
+                }
+                const kind = c.lua_rawgeti(state, index, 2);
+                defer c.lua_settop(state, -2);
+                const second = c.lua_gettop(state);
+                if (denied) {
+                    if (kind != c.LUA_TNIL and kind != c.LUA_TTABLE) reader.fail(
+                        "{f}: a deny takes a table such as {{ reason = \"...\" }} after it",
+                        .{path.*},
+                    );
                     const Deny = struct { reason: ?[]const u8 = null };
-                    const given: Deny = switch (c.lua_rawgeti(state, index, 2)) {
-                        c.LUA_TNIL => .{},
-                        c.LUA_TTABLE => readAt(state, Deny, arena, c.lua_gettop(state), who),
-                        else => lua.raise(
-                            state,
-                            "{s}: a deny takes a table such as {{ reason = \"...\" }} after it",
-                            .{who},
-                        ),
-                    };
+                    const given = reader.value(?Deny, path, second) orelse Deny{};
                     return .{ .deny = given.reason orelse plainDeny(state, arena, name) };
                 }
-                if (std.mem.eql(u8, first, "ask")) {
-                    defer c.lua_settop(state, -2);
-                    return switch (c.lua_rawgeti(state, index, 2)) {
-                        c.LUA_TNIL => .{ .ask = .{} },
-                        c.LUA_TTABLE => .{ .ask = readRules(state, arena, c.lua_gettop(state), who) },
-                        else => lua.raise(state, "{s}: an ask takes a table of rules after it", .{who}),
-                    };
+                if (kind != c.LUA_TNIL and kind != c.LUA_TTABLE) {
+                    reader.fail("{f}: an ask takes a table of rules after it", .{path.*});
                 }
-                return .{ .rules = readRules(state, arena, index, who) };
+                const rules = reader.value(?RuleFields, path, second) orelse RuleFields{};
+                return .{ .ask = rules.spec() };
             },
             else => {},
         }
-        if (entry) {
-            lua.raise(
-                state,
-                "{s} must be a table of rules, \"deny\", {{ \"deny\", {{ reason = ... }} }}, " ++
-                    "\"ask\", {{ \"ask\", rules }} or a function",
-                .{who},
-            );
-        }
-        lua.raise(
-            state,
-            "{s} must be nil, a table of rules, \"deny\", {{ \"deny\", {{ reason = ... }} }}, " ++
-                "\"ask\", {{ \"ask\", rules }}, a dialog, or {{ dialog, rules }}",
-            .{who},
-        );
+        reader.mustBe(path, if (entry)
+            "a table of rules, \"deny\", { \"deny\", { reason = ... } }, \"ask\", { \"ask\", rules } or a function"
+        else
+            "nil, a table of rules, \"deny\", { \"deny\", { reason = ... } }, \"ask\", { \"ask\", rules }, " ++
+                "a dialog, or { dialog, rules }");
     }
 
     fn plainDeny(state: State, arena: Allocator, name: []const u8) []const u8 {
         return arena.print("the sandbox does not run {s}", .{name}) catch outOfMemory(state);
     }
 
-    fn readRules(state: State, arena: Allocator, index: c_int, who: []const u8) sandbox.Spec {
-        if (c.lua_getfield(state, index, "commands") != c.LUA_TNIL) {
-            lua.raise(state, "{s}: a command cannot have nested commands", .{who});
-        }
-        c.lua_settop(state, -2);
-        return readAt(state, sandbox.Spec, arena, index, who);
-    }
+    const ServerFields = struct {
+        url: ?[]const u8 = null,
+        headers: ?lua.Named([]const u8) = null,
+        oauth: ?mcp.OAuthConfig = null,
+        command: ?[]const []const u8 = null,
+        env: ?lua.Named([]const u8) = null,
+        cwd: ?[]const u8 = null,
+        sandbox: ?ServerSandbox = null,
+        tools: ?[]const []const u8 = null,
+        events: ?[]const []const u8 = null,
+        visibility: tools.Visibility = .lua,
+        collapse: bool = true,
+        description: ?[]const u8 = null,
+        icon: ?[]const u8 = null,
 
-    /// The table of MCP servers at `index`, sorted by name.
-    fn readServers(state: State, arena: Allocator, index: c_int) []const mcp.Server {
-        if (c.lua_type(state, index) != c.LUA_TTABLE) {
-            lua.raise(state, "jig.mcp must be a table of servers by name", .{});
-        }
-
-        const OAuthFields = struct {
-            client_id: ?[]const u8 = null,
-            client_secret: ?[]const u8 = null,
-            scopes: ?[]const []const u8 = null,
-        };
-        const Fields = struct {
-            url: ?[]const u8 = null,
-            headers: ?std.json.ArrayHashMap([]const u8) = null,
-            oauth: ?OAuthFields = null,
-            command: ?[]const []const u8 = null,
-            env: ?std.json.ArrayHashMap([]const u8) = null,
-            cwd: ?[]const u8 = null,
-            sandbox: ?std.json.Value = null,
-            tools: ?[]const []const u8 = null,
-            events: ?[]const []const u8 = null,
-            visibility: ?[]const u8 = null,
-            collapse: bool = true,
-            description: ?[]const u8 = null,
-            icon: ?[]const u8 = null,
-        };
-
-        var servers: std.ArrayList(mcp.Server) = .empty;
-        c.lua_pushnil(state);
-        while (c.lua_next(state, index) != 0) : (c.lua_settop(state, -2)) {
-            const at = c.lua_gettop(state);
-            const name = keyAt(state, arena, at - 1, "jig.mcp");
-            const who = arena.print("jig.mcp.{s}", .{name}) catch outOfMemory(state);
-            if (name.len == 0) lua.raise(state, "jig.mcp: a server needs a name", .{});
-            if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
-            const fields = readAt(state, Fields, arena, at, who);
-            const visibility: tools.Visibility = if (fields.visibility) |raw|
-                std.meta.stringToEnum(tools.Visibility, raw) orelse lua.raise(
-                    state,
-                    "{s}: visibility must be one of both, direct, lua, deferred",
-                    .{who},
-                )
-            else
-                .lua;
-            if (fields.url != null and fields.command != null) {
-                lua.raise(state, "{s}: give either url or command, not both", .{who});
-            }
-            if (fields.command) |cmd| {
-                if (cmd.len == 0) lua.raise(state, "{s}.command must not be empty", .{who});
-                if (fields.headers != null or fields.oauth != null) {
-                    lua.raise(state, "{s}: headers and oauth apply only to HTTP MCP servers", .{who});
+        pub fn check(self: ServerFields) ?[]const u8 {
+            if (self.url != null and self.command != null) return "give either url or command, not both";
+            if (self.command) |command| {
+                if (command.len == 0) return "command must not be empty";
+                if (self.headers != null or self.oauth != null) {
+                    return "headers and oauth apply only to HTTP MCP servers";
                 }
-                const sb_mode = readMcpSandbox(state, arena, at, who);
-                servers.append(arena, .{
-                    .name = name,
-                    .transport = .{ .stdio = .{
-                        .command = cmd,
-                        .env = headersOf(state, arena, fields.env),
-                        .cwd = fields.cwd,
-                        .sandbox = sb_mode,
-                    } },
-                    .tools = fields.tools,
-                    .events = fields.events,
-                    .visibility = visibility,
-                    .collapse = fields.collapse,
-                    .description = fields.description,
-                    .icon = fields.icon,
-                }) catch outOfMemory(state);
-            } else if (fields.url) |url| {
-                if (fields.env != null or fields.cwd != null or fields.sandbox != null) {
-                    lua.raise(state, "{s}: env, cwd, and sandbox apply only to stdio MCP servers", .{who});
-                }
-                const oauth_cfg: mcp.OAuthConfig = if (fields.oauth) |cfg| .{
-                    .client_id = cfg.client_id,
-                    .client_secret = cfg.client_secret,
-                    .scopes = cfg.scopes orelse &.{},
-                } else .{};
-                servers.append(arena, .{
-                    .name = name,
-                    .transport = .{ .http = .{
-                        .url = url,
-                        .headers = headersOf(state, arena, fields.headers),
-                        .oauth = oauth_cfg,
-                    } },
-                    .tools = fields.tools,
-                    .events = fields.events,
-                    .visibility = visibility,
-                    .collapse = fields.collapse,
-                    .description = fields.description,
-                    .icon = fields.icon,
-                }) catch outOfMemory(state);
-            } else {
-                lua.raise(state, "{s} needs a url or command", .{who});
+            } else if (self.url == null) {
+                return "a url or command is required";
+            } else if (self.env != null or self.cwd != null or self.sandbox != null) {
+                return "env, cwd, and sandbox apply only to stdio MCP servers";
             }
+            return null;
         }
-        std.sort.heap(mcp.Server, servers.items, {}, struct {
-            fn lessThan(_: void, a: mcp.Server, b: mcp.Server) bool {
-                return std.mem.order(u8, a.name, b.name) == .lt;
-            }
-        }.lessThan);
-        return servers.items;
+    };
+
+    const ServerSandbox = struct {
+        mode: mcp.SandboxMode,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) ServerSandbox {
+            return .{ .mode = switch (c.lua_type(reader.state, index)) {
+                c.LUA_TBOOLEAN => if (reader.value(bool, path, index)) .inherit else .disabled,
+                c.LUA_TTABLE => .{ .rules = reader.value(RuleFields, path, index).spec() },
+                else => reader.mustBe(path, "a boolean or a table of sandbox rules"),
+            } };
+        }
+    };
+
+    fn serversOf(state: State, arena: Allocator, given: lua.Named(ServerFields)) []const mcp.Server {
+        const servers = arena.alloc(mcp.Server, given.items.len) catch outOfMemory(state);
+        for (servers, given.items) |*server, item| {
+            const fields = item.value;
+            server.* = .{
+                .name = item.name,
+                .transport = if (fields.command) |command| .{ .stdio = .{
+                    .command = command,
+                    .env = headersOf(state, arena, fields.env orelse .{}),
+                    .cwd = fields.cwd,
+                    .sandbox = if (fields.sandbox) |given_sandbox| given_sandbox.mode else .inherit,
+                } } else .{ .http = .{
+                    .url = fields.url orelse "",
+                    .headers = headersOf(state, arena, fields.headers orelse .{}),
+                    .oauth = fields.oauth orelse .{},
+                } },
+                .tools = fields.tools,
+                .events = fields.events,
+                .visibility = fields.visibility,
+                .collapse = fields.collapse,
+                .description = fields.description,
+                .icon = fields.icon,
+            };
+        }
+        return servers;
     }
 
-    fn readMcpSandbox(state: State, arena: Allocator, index: c_int, who: []const u8) mcp.SandboxMode {
-        const kind = c.lua_getfield(state, index, "sandbox");
-        defer c.lua_settop(state, -2);
-        return switch (kind) {
-            c.LUA_TNIL => .inherit,
-            c.LUA_TBOOLEAN => if (c.lua_toboolean(state, -1) != 0) .inherit else .disabled,
-            c.LUA_TTABLE => .{ .rules = readRules(
-                state,
-                arena,
-                c.lua_gettop(state),
-                arena.print("{s}.sandbox", .{who}) catch outOfMemory(state),
-            ) },
-            else => lua.raise(state, "{s}.sandbox must be a boolean or a table of sandbox rules", .{who}),
-        };
-    }
+    const ProviderFields = struct {
+        shape: models.Shape = .chat_completions,
+        url: []const u8,
+        session_header: ?[]const u8 = null,
+        headers: lua.Named([]const u8) = .{},
+        credential_header: ?models.CredentialHeader = null,
+        chat_completions: models.ChatCompletionsOptions = .{},
+        responses: models.ResponsesOptions = .{},
+        anthropic: models.AnthropicOptions = .{},
+        cache_ttl: ?u32 = null,
+        models: lua.Named(ModelFields) = .{},
+        catalog: ?CatalogFields = null,
+    };
 
-    /// The table of providers at `index`, in no order.
-    fn readProviders(state: State, arena: Allocator, index: c_int) []const config.ProviderEntry {
-        if (c.lua_type(state, index) != c.LUA_TTABLE) {
-            lua.raise(state, "jig.providers must be a table of providers by name", .{});
-        }
-
-        const Fields = struct {
-            shape: models.Shape = .chat_completions,
-            url: []const u8,
-            session_header: ?[]const u8 = null,
-            headers: ?std.json.ArrayHashMap([]const u8) = null,
-            credential_header: ?models.CredentialHeader = null,
-            chat_completions: models.ChatCompletionsOptions = .{},
-            responses: models.ResponsesOptions = .{},
-            anthropic: models.AnthropicOptions = .{},
-            cache_ttl: ?u32 = null,
-            models: ?std.json.Value = null,
-        };
-
-        var providers: std.ArrayList(config.ProviderEntry) = .empty;
-        c.lua_pushnil(state);
-        while (c.lua_next(state, index) != 0) {
-            const at = c.lua_gettop(state);
-            const name = keyAt(state, arena, at - 1, "jig.providers");
-            const who = arena.print("jig.providers.{s}", .{name}) catch outOfMemory(state);
-            if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
-            const catalog = readCatalog(state, arena, at, who);
-            const fields = readAt(state, Fields, arena, copyWithout(state, at, "catalog"), who);
-            providers.append(arena, .{
-                .name = name,
+    fn providersOf(
+        state: State,
+        arena: Allocator,
+        given: lua.Named(ProviderFields),
+    ) []const config.ProviderEntry {
+        const providers = arena.alloc(config.ProviderEntry, given.items.len) catch outOfMemory(state);
+        for (providers, given.items) |*entry, item| {
+            const fields = item.value;
+            entry.* = .{
+                .name = item.name,
                 .shape = fields.shape,
                 .url = fields.url,
                 .session_header = fields.session_header,
@@ -1880,51 +1771,36 @@ pub const Host = struct {
                 .responses = fields.responses,
                 .anthropic = fields.anthropic,
                 .cache_ttl = fields.cache_ttl,
-                .models = readModels(state, arena, at, who),
-                .catalog = catalog,
-            }) catch outOfMemory(state);
-            c.lua_settop(state, at - 1);
+                .models = modelsOf(state, arena, fields.models),
+                .catalog = if (fields.catalog) |source| source.catalog(state, arena) else null,
+            };
         }
-        return providers.items;
+        return providers;
     }
 
-    fn readModels(state: State, arena: Allocator, owner: c_int, provider_who: []const u8) []const config.Model {
-        const table_who = arena.print("{s}.models", .{provider_who}) catch outOfMemory(state);
-        if (c.lua_getfield(state, owner, "models") == c.LUA_TNIL) return &.{};
-        return readModelTable(state, arena, c.lua_gettop(state), table_who);
-    }
+    const ModelFields = struct {
+        id: ?[]const u8 = null,
+        url: ?[]const u8 = null,
+        shape: ?models.Shape = null,
+        chat_completions: models.ChatCompletionsOptions = .{},
+        responses: models.ResponsesOptions = .{},
+        anthropic: models.AnthropicOptions = .{},
+        levels: config.Levels = .{},
+        context_window: u32 = 0,
+        max_output: ?u32 = null,
+        compaction: models.CompactionLimits = .{},
+        cost: ?meter.Cost = null,
+        cache_ttl: ?u32 = null,
+        images: bool = false,
+    };
 
-    /// The table of models by name at `table`.
-    fn readModelTable(state: State, arena: Allocator, table: c_int, table_who: []const u8) []const config.Model {
-        const Fields = struct {
-            id: ?[]const u8 = null,
-            url: ?[]const u8 = null,
-            shape: ?models.Shape = null,
-            chat_completions: models.ChatCompletionsOptions = .{},
-            responses: models.ResponsesOptions = .{},
-            anthropic: models.AnthropicOptions = .{},
-            levels: config.Levels = .{},
-            context_window: u32 = 0,
-            max_output: ?u32 = null,
-            compaction: models.CompactionLimits = .{},
-            cost: ?meter.Cost = null,
-            cache_ttl: ?u32 = null,
-            images: bool = false,
-        };
-        if (c.lua_type(state, table) != c.LUA_TTABLE) {
-            lua.raise(state, "{s} must be a table of models by name", .{table_who});
-        }
-        var list: std.ArrayList(config.Model) = .empty;
-        c.lua_pushnil(state);
-        while (c.lua_next(state, table) != 0) {
-            const at = c.lua_gettop(state);
-            const name = keyAt(state, arena, at - 1, table_who);
-            const who = arena.print("{s}.{s}", .{ table_who, name }) catch outOfMemory(state);
-            if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
-            const fields = readAt(state, Fields, arena, at, who);
-            list.append(arena, .{
-                .name = name,
-                .id = fields.id orelse name,
+    fn modelsOf(state: State, arena: Allocator, given: lua.Named(ModelFields)) []const config.Model {
+        const list = arena.alloc(config.Model, given.items.len) catch outOfMemory(state);
+        for (list, given.items) |*model, item| {
+            const fields = item.value;
+            model.* = .{
+                .name = item.name,
+                .id = fields.id orelse item.name,
                 .url = fields.url,
                 .shape = fields.shape,
                 .chat_completions = fields.chat_completions,
@@ -1937,55 +1813,52 @@ pub const Host = struct {
                 .cost = fields.cost,
                 .cache_ttl = fields.cache_ttl,
                 .images = fields.images,
-            }) catch outOfMemory(state);
-            c.lua_settop(state, at - 1);
+            };
         }
-        return list.items;
+        return list;
     }
 
-    fn readCatalog(state: State, arena: Allocator, provider_at: c_int, provider_who: []const u8) ?config.Catalog {
-        const who = arena.print("{s}.catalog", .{provider_who}) catch outOfMemory(state);
-        const kind = c.lua_getfield(state, provider_at, "catalog");
-        const at = c.lua_gettop(state);
-        defer c.lua_settop(state, at - 1);
-        if (kind == c.LUA_TNIL) return null;
-        if (kind != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
-        const Fields = struct {
-            url: []const u8,
-            headers: ?std.json.ArrayHashMap([]const u8) = null,
-            credential: bool = false,
-        };
-        const fields = readAt(state, Fields, arena, copyWithout(state, at, "parse"), who);
-        const parse: ?i32 = switch (c.lua_getfield(state, at, "parse")) {
-            c.LUA_TNIL => null,
-            c.LUA_TFUNCTION => c.luaL_ref(state, c.LUA_REGISTRYINDEX),
-            else => lua.raise(state, "{s}: parse must be a function", .{who}),
-        };
+    const CatalogFields = struct {
+        url: []const u8,
+        headers: lua.Named([]const u8) = .{},
+        credential: bool = false,
+        parse: ?lua.Function = null,
+
+        fn catalog(self: CatalogFields, state: State, arena: Allocator) config.Catalog {
+            return .{
+                .url = self.url,
+                .headers = headersOf(state, arena, self.headers),
+                .credential = self.credential,
+                .parse = if (self.parse) |function| function.ref else null,
+            };
+        }
+    };
+
+    /// Reads the settings of `jig.models` at `index`. The table also holds
+    /// functions, so an unknown field is not an error.
+    fn readModelsSettings(state: State, arena: Allocator, index: c_int) ModelsSettings {
+        _ = c.lua_getfield(state, index, "transcription");
+        const transcription = lua.read(state, ?ModelChoice, arena, -1, .{ .setting = "jig.models.transcription" });
+        _ = c.lua_getfield(state, index, "catalog");
+        const source = lua.read(state, ?CatalogFields, arena, -1, .{ .setting = "jig.models.catalog" });
+        c.lua_settop(state, index);
         return .{
-            .url = fields.url,
-            .headers = headersOf(state, arena, fields.headers),
-            .credential = fields.credential,
-            .parse = parse,
+            .catalog = if (source) |fields| fields.catalog(state, arena) else null,
+            .transcription = if (transcription) |choice| choice.model else .auto,
         };
     }
 
-    fn readDefaultModel(
-        state: State,
-        arena: Allocator,
-        owner: c_int,
-        owner_who: []const u8,
-        name: [:0]const u8,
-    ) models.DefaultModel {
-        const kind = c.lua_getfield(state, owner, name);
-        defer c.lua_settop(state, -2);
-        if (kind == c.LUA_TNIL) return .auto;
-        if (kind == c.LUA_TBOOLEAN and c.lua_toboolean(state, -1) == 0) return .disabled;
-        const text = if (kind == c.LUA_TSTRING) lua.string(state, -1) orelse "" else "";
-        if (text.len == 0) {
-            lua.raise(state, "{s}.{s} must be a non-empty string, false, or nil", .{ owner_who, name });
+    const ModelChoice = struct {
+        model: models.DefaultModel,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) ModelChoice {
+            const kind = c.lua_type(reader.state, index);
+            if (kind == c.LUA_TBOOLEAN and !reader.value(bool, path, index)) return .{ .model = .disabled };
+            const name = if (kind == c.LUA_TSTRING) reader.value([]const u8, path, index) else "";
+            if (name.len == 0) reader.mustBe(path, "a non-empty string, false, or nil");
+            return .{ .model = .{ .named = name } };
         }
-        return .{ .named = arena.dupe(u8, text) catch outOfMemory(state) };
-    }
+    };
 
     fn pushDefaultModel(state: State, name: [:0]const u8, value: models.DefaultModel) void {
         switch (value) {
@@ -1996,29 +1869,10 @@ pub const Host = struct {
         c.lua_setfield(state, -2, name);
     }
 
-    fn headersOf(state: State, arena: Allocator, given: ?std.json.ArrayHashMap([]const u8)) []const config.Header {
-        const map = (given orelse return &.{}).map;
-        const headers = arena.alloc(config.Header, map.count()) catch outOfMemory(state);
-        for (headers, map.keys(), map.values()) |*header, key, value| header.* = .{ .name = key, .value = value };
+    fn headersOf(state: State, arena: Allocator, given: lua.Named([]const u8)) []const config.Header {
+        const headers = arena.alloc(config.Header, given.items.len) catch outOfMemory(state);
+        for (headers, given.items) |*header, item| header.* = .{ .name = item.name, .value = item.value };
         return headers;
-    }
-
-    /// A shallow copy of the table at `index` without the field `key`, on
-    /// top of the stack. Returns its index.
-    fn copyWithout(state: State, index: c_int, key: []const u8) c_int {
-        c.lua_createtable(state, 0, 4);
-        const copy = c.lua_gettop(state);
-        c.lua_pushnil(state);
-        while (c.lua_next(state, index) != 0) {
-            if (c.lua_type(state, -2) == c.LUA_TSTRING and std.mem.eql(u8, lua.string(state, -2).?, key)) {
-                c.lua_settop(state, -2);
-                continue;
-            }
-            c.lua_pushvalue(state, -2);
-            c.lua_rotate(state, -2, 1);
-            c.lua_rawset(state, copy);
-        }
-        return copy;
     }
 
     pub fn parseCatalog(
@@ -2129,7 +1983,9 @@ pub const Host = struct {
             if (c.lua_pcallk(state, nargs, 1, 0, 0, null) != c.LUA_OK) {
                 lua.raise(state, "catalog.parse: {s}", .{lua.string(state, -1) orelse "an error that is no text"});
             }
-            self.models = readModelTable(state, self.arena, c.lua_gettop(state), "catalog.parse()");
+            const Models = lua.Named(ModelFields);
+            const path: lua.Path = .{ .setting = "catalog.parse()" };
+            self.models = modelsOf(state, self.arena, lua.read(state, Models, self.arena, -1, path));
         }
     };
 
@@ -2232,30 +2088,22 @@ pub const Host = struct {
         return false;
     }
 
-    /// The table of auth sources at `index`, in no order.
-    fn readSources(state: State, arena: Allocator, index: c_int) []const auth.Source {
-        if (c.lua_type(state, index) != c.LUA_TTABLE) {
-            lua.raise(state, "jig.auth must be a table of providers by name", .{});
+    const SourceFields = struct {
+        command: ?[]const []const u8 = null,
+        env: ?[]const u8 = null,
+
+        pub fn check(self: SourceFields) ?[]const u8 {
+            const command = self.command orelse return null;
+            return if (command.len == 0) "command must not be empty" else null;
         }
-        const Fields = struct { command: ?[]const []const u8 = null, env: ?[]const u8 = null };
-        var sources: std.ArrayList(auth.Source) = .empty;
-        c.lua_pushnil(state);
-        while (c.lua_next(state, index) != 0) {
-            const at = c.lua_gettop(state);
-            const name = keyAt(state, arena, at - 1, "jig.auth");
-            const who = arena.print("jig.auth.{s}", .{name}) catch outOfMemory(state);
-            if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
-            const fields = readAt(state, Fields, arena, at, who);
-            if (fields.command) |argv| {
-                if (argv.len == 0) lua.raise(state, "{s}.command must not be empty", .{who});
-            }
-            sources.append(
-                arena,
-                .{ .provider = name, .command = fields.command, .env = fields.env },
-            ) catch outOfMemory(state);
-            c.lua_settop(state, at - 1);
+    };
+
+    fn sourcesOf(state: State, arena: Allocator, given: lua.Named(SourceFields)) []const auth.Source {
+        const sources = arena.alloc(auth.Source, given.items.len) catch outOfMemory(state);
+        for (sources, given.items) |*source, item| {
+            source.* = .{ .provider = item.name, .command = item.value.command, .env = item.value.env };
         }
-        return sources.items;
+        return sources;
     }
 
     fn keyAt(state: State, arena: Allocator, index: c_int, who: []const u8) []const u8 {
@@ -4135,16 +3983,9 @@ fn spawnLimits(state: State, arena: Allocator) agents.WorkLimits {
     defer c.lua_pop(state, 1);
     return switch (c.lua_getfield(state, 1, "limits")) {
         c.LUA_TNIL => .{},
-        c.LUA_TTABLE => readWorkLimits(state, arena, c.lua_absindex(state, -1), "ctx.spawn: limits"),
+        c.LUA_TTABLE => lua.read(state, agents.WorkLimits, arena, -1, .{ .setting = "ctx.spawn: limits" }),
         else => lua.raise(state, "ctx.spawn: limits must be a table", .{}),
     };
-}
-
-fn readWorkLimits(state: State, arena: Allocator, index: c_int, who: []const u8) agents.WorkLimits {
-    const limits = readAt(state, agents.WorkLimits, arena, index, who);
-    if (limits.steps) |steps| if (steps == 0) lua.raise(state, "{s}.steps must be at least 1", .{who});
-    if (limits.time) |time| if (!(time > 0)) lua.raise(state, "{s}.time must be more than 0", .{who});
-    return limits;
 }
 
 fn spawnText(state: State, arena: Allocator, name: [:0]const u8) ?[]const u8 {
@@ -5530,7 +5371,7 @@ const SandboxRun = struct {
                 defer c.lua_settop(state, -2);
                 const rules: sandbox.Spec = switch (second) {
                     c.LUA_TNIL => .{},
-                    c.LUA_TTABLE => Host.readRules(state, self.arena, c.lua_gettop(state), who),
+                    c.LUA_TTABLE => lua.read(state, Host.RuleFields, self.arena, -1, .{ .setting = who }).spec(),
                     else => lua.raise(state, "{s}: a dialog takes a table of rules after it", .{who}),
                 };
                 self.pending_dialog = null;
@@ -5538,7 +5379,8 @@ const SandboxRun = struct {
                 return;
             }
         }
-        self.decision = Host.readDecision(state, self.arena, top, self.check.command, who, false);
+        var reader: lua.Reader = .{ .state = state, .arena = self.arena };
+        self.decision = Host.readDecision(&reader, &.{ .setting = who }, top, self.check.command, false);
     }
 
     fn awaitDialogHandle(self: *SandboxRun, state: State, id: u32, rules: sandbox.Spec) void {
@@ -12754,11 +12596,11 @@ test "unreadable provider or model emits notice and keeps defaults" {
         try t.host.setSettings(defaults);
         const cases = [_][2][]const u8{
             .{ "jig.providers.mine = { ulr = 'x' }", "jig.providers.mine: unknown field ulr" },
-            .{ "jig.providers.mine = { models = {} }", "jig.providers.mine: url is required" },
+            .{ "jig.providers.mine = { models = {} }", "jig.providers.mine.url is required" },
             .{ "jig.providers.mine = { url = 'x', token = 't' }", "jig.providers.mine: unknown field token" },
             .{
                 "jig.providers.mine = { url = 'x', models = { m = { context_window = 'big' } } }",
-                "jig.providers.mine.models.m: a field has a value of the wrong type",
+                "jig.providers.mine.models.m.context_window must be a whole number",
             },
             .{
                 "jig.providers.mine = { url = 'x', models = { 'm' } }",
@@ -12766,15 +12608,15 @@ test "unreadable provider or model emits notice and keeps defaults" {
             },
             .{
                 "jig.providers.mine = { url = 'x', chat_completions = { include_usgae = true } }",
-                "jig.providers.mine: a table in it has a field that jig does not know",
+                "jig.providers.mine.chat_completions: unknown field include_usgae",
             },
             .{
                 "jig.providers.mine = { url = 'x', models = { m = { chat_completions = { include_usage = 1 } } } }",
-                "jig.providers.mine.models.m: a field has a value of the wrong type",
+                "jig.providers.mine.models.m.chat_completions.include_usage must be a boolean",
             },
             .{
                 "jig.providers.mine = { url = 'x', responses = { stroe = false } }",
-                "jig.providers.mine: a table in it has a field that jig does not know",
+                "jig.providers.mine.responses: unknown field stroe",
             },
         };
         for (cases) |case| {
@@ -12935,7 +12777,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try testing.expectEqual(tools.Visibility.both, read.mcp[2].visibility);
 
         for ([_][2][]const u8{
-            .{ "jig.mcp.x = { headers = {} }", "jig.mcp.x needs a url or command" },
+            .{ "jig.mcp.x = { headers = {} }", "jig.mcp.x: a url or command is required" },
             .{
                 "jig.mcp.x = { url = \"https://a.example\", command = { \"srv\" } }",
                 "give either url or command, not both",
@@ -13345,7 +13187,7 @@ test "unreadable sandbox command emits notice and clears rules" {
             },
             .{
                 "jig.sandbox = { commands = { jj = { \"ask\", { commands = {} } } } }",
-                "jig.sandbox.commands.jj: a command cannot have nested commands",
+                "jig.sandbox.commands.jj: unknown field commands",
             },
             .{
                 "jig.sandbox = { commands = { jj = { \"deny\", \"why\" } } }",
@@ -13359,10 +13201,10 @@ test "unreadable sandbox command emits notice and clears rules" {
                 "jig.sandbox = { commands = { [\"/bin/jj\"] = \"deny\" } }",
                 "jig.sandbox.commands: /bin/jj is not the name of a command",
             },
-            .{ "jig.sandbox = { commands = \"jj\" }", "jig.sandbox.commands must be a table of commands by name" },
+            .{ "jig.sandbox = { commands = \"jj\" }", "jig.sandbox.commands must be a table" },
             .{
                 "jig.sandbox = { commands = { jj = { commands = { git = \"deny\" } } } }",
-                "jig.sandbox.commands.jj: a command cannot have nested commands",
+                "jig.sandbox.commands.jj: unknown field commands",
             },
         };
         for (wrong) |case| {
@@ -13407,6 +13249,24 @@ test "invalid settings fall back to defaults with notices and nil clears lists" 
         const cleared = try t.host.readSettings(arena, defaults);
         try testing.expectEqual(0, cleared.resources.context.len);
         try testing.expectEqualStrings("/b", cleared.resources.skills[0]);
+    }
+}
+
+test "an empty list in jig.sandbox keeps the other rules" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean("jig.sandbox = { read = { allow = {}, deny = { '~/.ssh' } } }");
+        const read = try t.host.readSettings(t.dir.arena(), .{});
+        try testing.expectEqualStrings("", t.lastNotice());
+        const spec = read.sandbox orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(0, spec.read.allow.len);
+        try testing.expectEqual(1, spec.read.deny.len);
+        try testing.expectEqualStrings("~/.ssh", spec.read.deny[0]);
     }
 }
 

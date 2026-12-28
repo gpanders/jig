@@ -8,10 +8,20 @@ const Latch = @import("../base/Latch.zig");
 const trace = @import("../base/trace.zig");
 const protocol = @import("../protocol/protocol.zig");
 const helpers = @import("../testing.zig");
+const reading = @import("read.zig");
 
 pub const c = @import("lua_c");
 
 pub const State = *c.lua_State;
+
+pub const read = reading.read;
+pub const Bytes = reading.Bytes;
+pub const Function = reading.Function;
+pub const Json = reading.Json;
+pub const Named = reading.Named;
+pub const Path = reading.Path;
+pub const Reader = reading.Reader;
+pub const Text = reading.Text;
 
 pub fn dottedToolNames(arena: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
     const result = try arena.alloc([]const u8, names.len);

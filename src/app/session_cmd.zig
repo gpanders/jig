@@ -1659,7 +1659,7 @@ test "jig session controls a fake-model core end to end and attaches no UI" {
     const broken = [_]struct { source: []const u8, reason: []const u8 }{
         .{ .source = "jig.agents.default = {", .reason = "session.lua:1: " },
         .{ .source = "\nerror('stop here')", .reason = "session.lua:2: stop here" },
-        .{ .source = "jig.agents.default.limits = { step = 5 }", .reason = "jig.agents.default: " },
+        .{ .source = "jig.agents.default.limits = { step = 5 }", .reason = "unknown field step" },
     };
     for (broken) |case| {
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = script_path, .data = case.source });

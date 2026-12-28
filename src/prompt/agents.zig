@@ -29,6 +29,13 @@ pub const WorkLimits = struct {
 
     pub const Kind = enum { steps, time };
 
+    /// A problem with the values, or null.
+    pub fn check(self: WorkLimits) ?[]const u8 {
+        if (self.steps) |steps| if (steps == 0) return "steps must be at least 1";
+        if (self.time) |time| if (!(time > 0)) return "time must be more than 0";
+        return null;
+    }
+
     /// These limits with each field that `over` sets.
     pub fn with(self: WorkLimits, over: WorkLimits) WorkLimits {
         return .{ .steps = over.steps orelse self.steps, .time = over.time orelse self.time };

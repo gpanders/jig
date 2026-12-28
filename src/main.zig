@@ -769,6 +769,7 @@ test {
     _ = @import("tui/clipboard.zig");
     _ = @import("lua/extension.zig");
     _ = @import("lua/lua.zig");
+    _ = @import("lua/read.zig");
     _ = @import("lua/LuaActor.zig");
     _ = @import("providers/models.zig");
     _ = @import("protocol/codegen.zig");
