@@ -1817,6 +1817,7 @@ test "background bash end events include short output inline and truncate long o
             try testing.expectStringStartsWith(body, "line-");
             try testing.expectStringEndsWith(body, "line-1000-zzzzzzzzzzzz");
             try testing.expect(std.mem.find(u8, body, "line-0001-") == null);
+            try testing.expect(body.len > 2048);
             try testing.expect(body.len <= job.max_event_result);
         }
     }

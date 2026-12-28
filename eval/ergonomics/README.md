@@ -48,12 +48,13 @@ compaction do not count as turn requests. Check coverage before comparing.
 Each assistant record counts as one turn. A batch contains multiple non-UI
 model calls (`status` and `notify` are excluded) in one turn. Work counts
 tool-using turns outside pure catalog discovery or polling of running jobs
-(text-only turns are excluded; reading a completed job with `job__output`
-does not count as polling). The affected count includes each matching turn
-once. Episodes can overlap. A nonzero shell exit, an abort, an auth
-expiration, a compaction reread, or an unclassified error alone does not
-mark a turn as affected. Active `tool_ms` excludes long-poll `__watch_`
-calls, which are reported separately under `watch_ms`.
+(text-only turns are excluded; checking a completed job with `job__status`
+or `job__output` does not count as polling). The affected count includes
+each matching turn once. Episodes can overlap. A nonzero shell exit, an
+abort, an auth expiration, a compaction reread, or an unclassified error
+alone does not mark a turn as affected (`payload_too_large` and
+`soft_error` do). Active `tool_ms` excludes long-poll `__watch_` calls,
+which are reported separately under `watch_ms`.
 
 Use `--group=day` for UTC days since 1970-01-01. Other group keys are
 `model`, `provider`, `role`, `tool`, `namespace`, `origin`, `project`,

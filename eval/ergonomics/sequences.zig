@@ -332,6 +332,14 @@ fn failureKey(arena: std.mem.Allocator, call: Session.Call) ![]const u8 {
     return call.name;
 }
 
+fn failureKeyBuf(buf: []u8, arena: std.mem.Allocator, call: Session.Call) ![]const u8 {
+    if (call.parent == null and call.input.path.len > 0) {
+        return std.mem.print(buf, "{s}\x00{s}", .{ call.name, call.input.path }) catch
+            failureKey(arena, call);
+    }
+    return call.name;
+}
+
 pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !void {
     const ReadState = struct { call: Session.Call, chain: u32 };
     var reads: std.StringHashMapUnmanaged(ReadState) = .empty;
@@ -358,8 +366,9 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
                     try Episode.add(arena, out, .repeated_failure, call, 2);
             }
             try last_fail.put(arena, key, call.turn);
-        } else if (call.failed == false) {
-            const key = try failureKey(arena, call);
+        } else if (call.failed == false and last_fail.count() > 0) {
+            var key_buf: [512]u8 = undefined;
+            const key = try failureKeyBuf(&key_buf, arena, call);
             _ = last_fail.remove(key);
         }
         if (call.parent != null) continue;

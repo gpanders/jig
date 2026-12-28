@@ -704,6 +704,9 @@ pub const Nested = struct {
     ) void,
 };
 
+/// Structured details JSON recorded when a tool call is aborted.
+pub const killed_aborted_details = "{\"killed\":\"aborted\"}";
+
 pub const Result = struct {
     text: []const u8,
     has_result: bool = true,

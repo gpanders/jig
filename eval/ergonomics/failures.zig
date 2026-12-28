@@ -149,36 +149,6 @@ test "classify detects Pydantic validation errors, read FileNotFound as domain, 
         .facts = .{ .recorded = true, .killed = .aborted },
     };
     try std.testing.expectEqual(.aborted, classify(nested_aborted).?);
-
-    const legacy_hidden_watch: Session.Call = .{
-        .name = "svc__watch_event",
-        .turn = 0,
-        .id = "g",
-        .parent = "p",
-        .failed = true,
-        .elapsed_ms = 600_000,
-    };
-    try std.testing.expectEqual(.aborted, classify(legacy_hidden_watch).?);
-
-    const short_hidden_watch: Session.Call = .{
-        .name = "svc__watch_event",
-        .turn = 0,
-        .id = "h",
-        .parent = "p",
-        .failed = true,
-        .elapsed_ms = 2_000,
-    };
-    try std.testing.expectEqual(.nested_error, classify(short_hidden_watch).?);
-
-    const hidden_non_watch: Session.Call = .{
-        .name = "svc__fetch",
-        .turn = 0,
-        .id = "i",
-        .parent = "p",
-        .failed = true,
-        .elapsed_ms = 600_000,
-    };
-    try std.testing.expectEqual(.nested_error, classify(hidden_non_watch).?);
 }
 
 test "classify distinguishes lua timeout, runtime, syntax checks, auth, oversize, missing cwd, soft errors" {
@@ -258,6 +228,16 @@ test "classify distinguishes lua timeout, runtime, syntax checks, auth, oversize
         .text = "{\"error\":\"syntax error in query\"}",
     };
     try std.testing.expectEqual(.soft_error, classify(json_soft_err).?);
+
+    const empty_json_err: Session.Call = .{
+        .name = "svc__query",
+        .turn = 0,
+        .id = "i",
+        .parent = "p",
+        .failed = false,
+        .text = "{\"error\":  \"\"}",
+    };
+    try std.testing.expectEqual(null, classify(empty_json_err));
 }
 
 const has = std.mem.find;
@@ -286,14 +266,24 @@ fn isMaskedBashError(call: Session.Call) bool {
         (has(u8, call.text, "Error: Revision ") != null and has(u8, call.text, " doesn't exist") != null);
 }
 
+fn hasNonEmptyJsonField(text: []const u8, key: []const u8, open: u8, close: u8) bool {
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, text, pos, key)) |idx| {
+        pos = idx + key.len;
+        const rest = std.mem.trimStart(u8, text[pos..], " \t\r\n");
+        if (rest.len < 2 or rest[0] != open) continue;
+        const inner = std.mem.trimStart(u8, rest[1..], " \t\r\n");
+        if (inner.len > 0 and inner[0] != close) return true;
+    }
+    return false;
+}
+
 fn isJsonSoftError(call: Session.Call) bool {
     if (has(u8, call.name, "__") == null) return false;
     const trimmed = std.mem.trimStart(u8, call.text, " \t\r\n");
     if (trimmed.len < 2 or trimmed[0] != '{') return false;
-    if (has(u8, trimmed, "\"error\":\"") != null and has(u8, trimmed, "\"error\":\"\"") == null) return true;
-    if (has(u8, trimmed, "\"error\": \"") != null and has(u8, trimmed, "\"error\": \"\"") == null) return true;
-    if (has(u8, trimmed, "\"source_errors\":{\"") != null or
-        has(u8, trimmed, "\"source_errors\": {\"") != null) return true;
+    if (hasNonEmptyJsonField(trimmed, "\"error\":", '"', '"')) return true;
+    if (hasNonEmptyJsonField(trimmed, "\"source_errors\":", '{', '}')) return true;
     return false;
 }
 
@@ -355,8 +345,6 @@ pub fn classify(call: Session.Call) ?Episode.Kind {
     if (!call.facts.recorded) {
         if (has(u8, text, "aborted by user") != null or has(u8, text, "stopped by user") != null) return .aborted;
         if (has(u8, text, "timed out") != null) return .timeout;
-        if (call.parent != null and trimmed.len == 0 and
-            has(u8, call.name, "__watch_") != null and (call.elapsed_ms orelse 0) >= 60_000) return .aborted;
     }
     if (has(u8, text, "unknown tool") != null or has(u8, text, "did not offer") != null) return .unknown_tool;
     if (isInvalidArgs(text)) return .invalid_args;

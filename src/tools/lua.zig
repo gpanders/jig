@@ -1555,17 +1555,31 @@ const Runner = struct {
     missing_tool_len: usize = 0,
     missing_key_offset: usize = 0,
 
+    fn clearMissingToolLookup(self: *Runner) void {
+        self.missing_tool_len = 0;
+        self.missing_key_offset = 0;
+    }
+
     fn recordMissingToolLookup(self: *Runner, prefix: []const u8, key: []const u8) void {
-        if (key.len == 0) return;
+        if (key.len == 0) {
+            self.clearMissingToolLookup();
+            return;
+        }
         if (prefix.len == 0) {
-            if (key.len > self.missing_tool_buf.len) return;
+            if (key.len > self.missing_tool_buf.len) {
+                self.clearMissingToolLookup();
+                return;
+            }
             @memcpy(self.missing_tool_buf[0..key.len], key);
             self.missing_tool_len = key.len;
             self.missing_key_offset = 0;
             return;
         }
         const total = prefix.len + 1 + key.len;
-        if (total > self.missing_tool_buf.len) return;
+        if (total > self.missing_tool_buf.len) {
+            self.clearMissingToolLookup();
+            return;
+        }
         @memcpy(self.missing_tool_buf[0..prefix.len], prefix);
         self.missing_tool_buf[prefix.len] = '.';
         @memcpy(self.missing_tool_buf[prefix.len + 1 .. total], key);
@@ -3037,7 +3051,7 @@ const Runner = struct {
             return lua.raise(state, "tool calls cannot run inside a C callback such as table.sort", .{});
         }
         const self = fromUpvalue(state);
-        self.missing_tool_len = 0;
+        self.clearMissingToolLookup();
         if (!self.isManagedThread(state)) {
             return lua.raise(state, "tool calls: cannot wait here", .{});
         }
@@ -3792,7 +3806,7 @@ fn executeNestedCall(
     const journal_details = blk: {
         const details = result.journalDetails();
         if (details.len > 0) break :blk details;
-        if (result.is_error and child_ctx.call.abort.isSet()) break :blk "{\"killed\":\"aborted\"}";
+        if (result.is_error and child_ctx.call.abort.isSet()) break :blk tools.killed_aborted_details;
         break :blk "";
     };
     if (ctx.call.nested) |nested| {
@@ -4450,6 +4464,37 @@ fn offeredNamespace(offered: []const Offered, prefix: []const u8) []const u8 {
     return "";
 }
 
+fn nilVarName(message: []const u8) ?[]const u8 {
+    for ([_][]const u8{ " (local '", " (upvalue '", " (global '" }) |marker| {
+        if (std.mem.find(u8, message, marker)) |start_idx| {
+            const rest = message[start_idx + marker.len ..];
+            const end_idx = std.mem.findScalar(u8, rest, '\'') orelse return null;
+            return rest[0..end_idx];
+        }
+    }
+    return null;
+}
+
+fn isIdentByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn varAssignedFromMissingKey(script: []const u8, var_name: []const u8, missing_key: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, script, '\n');
+    while (lines.next()) |line| {
+        const eq = std.mem.findScalar(u8, line, '=') orelse continue;
+        if (eq + 1 < line.len and line[eq + 1] == '=') continue;
+        const lhs = std.mem.trim(u8, line[0..eq], " \t\r");
+        const rhs = line[eq + 1 ..];
+        if (std.mem.find(u8, rhs, missing_key) == null) continue;
+        if (std.mem.endsWith(u8, lhs, var_name)) {
+            const before = lhs.len - var_name.len;
+            if (before == 0 or !isIdentByte(lhs[before - 1])) return true;
+        }
+    }
+    return false;
+}
+
 fn suggestUnknownTool(
     arena: Allocator,
     offered: []const Offered,
@@ -4480,7 +4525,12 @@ fn suggestUnknownTool(
             if (missing_tool.len > 0 and std.mem.eql(u8, missing_key, name)) break :blk missing_tool;
             return message;
         }
-        if (missing_tool.len > 0) break :blk missing_tool;
+        if (missing_tool.len > 0) {
+            if (nilVarName(message)) |var_name| {
+                if (!varAssignedFromMissingKey(script, var_name, missing_key)) return message;
+            }
+            break :blk missing_tool;
+        }
         return message;
     };
     if (missing.len == 0 or offered.len == 0) return message;
@@ -6066,6 +6116,10 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         },
         .{
             .script = "local _ = jig.tools.tracker.get_issue\nlocal t = {}\nt.search()",
+            .hint = null,
+        },
+        .{
+            .script = "local _ = jig.tools.tracker.get_issue\nlocal f = nil\nf()",
             .hint = null,
         },
         .{ .script = "local t = {}\nt.search()", .hint = null },

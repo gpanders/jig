@@ -264,7 +264,7 @@ pub fn print(self: *const Report, writer: *std.Io.Writer) !void {
         self.turn_tokens.sum, self.usage_turns, self.turns, self.recorded_tokens, self.requests,
     });
     try writer.print("tool time {d} ms on {d}/{d} calls", .{
-        self.tool_ms.sum, self.tool_ms.samples, self.calls + self.nested_calls - self.watch_ms.samples,
+        self.tool_ms.sum, self.tool_ms.samples, self.calls + self.nested_calls -| self.watch_ms.samples,
     });
     if (self.watch_ms.samples > 0) {
         try writer.print("   watch time {d} ms on {d} calls", .{ self.watch_ms.sum, self.watch_ms.samples });
@@ -389,6 +389,7 @@ test "report splits watch_ms from tool_ms and filters nested calls by call time"
     };
     var report: Report = .{};
     try report.include(a, session, &.{}, .{ .from = 200 });
+    try std.testing.expectEqual(1, report.sessions);
     try std.testing.expectEqual(0, report.calls);
     try std.testing.expectEqual(1, report.nested_calls);
     try std.testing.expectEqual(0, report.tool_ms.sum);

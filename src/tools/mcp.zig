@@ -4336,7 +4336,7 @@ const EventWait = struct {
 
     fn abortedResult(arena: Allocator) tools.Result {
         var result = tools.plainResult(arena, "aborted by user", true);
-        result.details_json = "{\"killed\":\"aborted\"}";
+        result.details_json = tools.killed_aborted_details;
         return result;
     }
 
