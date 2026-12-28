@@ -2493,7 +2493,6 @@ pub const Tui = struct {
 
     /// Requests the entries that `pane` shows or is about to show.
     fn loadShown(self: *Tui, pane: *Pane) !void {
-        if (pane.view.follow) return;
         const range = pane.view.wantedEntries() orelse return;
         try self.loadEntries(pane.feed, range);
     }
@@ -8176,7 +8175,7 @@ pub const Tui = struct {
         for (self.workspace.panes.items) |pane| {
             const feed = pane.feed;
             if (!feed.transcript.document) try feed.transcript.noteSeen(pane.view.nearItems());
-            try self.loadShown(pane);
+            if (self.shows(pane)) try self.loadShown(pane);
         }
     }
 
@@ -14139,6 +14138,80 @@ test "unloading history keeps the rows on screen, and scrolling back loads it ag
     try testing.expectEqual(requests + 1, harness.sent.count(.replay));
     const wanted = harness.sent.requests.getLast().method.replay;
     try testing.expect(wanted.to.? < 500);
+}
+
+test "a visible gap loads while following the bottom, without prefetching off-screen gaps" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+
+    var tall: Fixture = undefined;
+    try tall.init(30, 60);
+    defer tall.deinit();
+
+    const before_tall = harness.sent.count(.replay);
+    try harness.apply(.{ .replay_started = .{ .from = 2000, .to = 2024, .last = 2024 } });
+    for (0..24) |i| {
+        const call_id = try testing.allocator.print("c{d}", .{i});
+        defer testing.allocator.free(call_id);
+        try harness.apply(.{ .tool_call = .{
+            .id = @intCast(2000 + i),
+            .call_id = try dupe(call_id),
+            .name = try dupe("read"),
+            .summary = try .init(testing.allocator, &.{.{ .text = "f.zig" }}),
+        } });
+        try harness.apply(.{ .tool_result = .{
+            .call_id = try dupe(call_id),
+            .is_error = false,
+            .summary = try .init(testing.allocator, &.{}),
+            .time = 10,
+        } });
+    }
+    try harness.apply(.{ .reply_started = .{ .time = 20 } });
+    try harness.apply(.{ .text_delta = try dupe("tail reply") });
+    try harness.apply(.{ .reply_finished = .{ .id = 2024 } });
+    try harness.apply(.{ .replay_ended = .{ .from = 2000, .to = 2024, .last = 2024 } });
+    try testing.expectEqual(before_tall, harness.sent.count(.replay));
+
+    try tui.draw(tall.win);
+    try testing.expect(tui.pane.view.follow);
+    try testing.expect(tui.pane.feed.transcript.items.items[0] == .gap);
+    try testing.expect(tui.pane.feed.transcript.items.items[1] == .gap);
+    try testing.expectEqual(before_tall + 1, harness.sent.count(.replay));
+    const first = harness.sent.requests.getLast().method.replay;
+    try testing.expectEqual(@as(?u32, null), first.from);
+    try testing.expectEqual(@as(?u32, 1999), first.to);
+
+    try harness.apply(.{ .replay_started = .{ .from = 1995, .to = 1999, .last = 2024 } });
+    try harness.apply(.{ .user_message = .{ .id = 1999, .text = try dupe("earlier prompt"), .time = 5 } });
+    try harness.apply(.{ .replay_ended = .{ .from = 1995, .to = 1999, .last = 2024 } });
+    try tui.draw(tall.win);
+    try testing.expect(tui.pane.view.follow);
+    try testing.expectEqual(before_tall + 2, harness.sent.count(.replay));
+    const second = harness.sent.requests.getLast().method.replay;
+    try testing.expectEqual(@as(?u32, null), second.from);
+    try testing.expectEqual(@as(?u32, 1994), second.to);
+
+    var short: Fixture = undefined;
+    try short.init(10, 60);
+    defer short.deinit();
+    try harness.apply(.{ .replay_started = .{ .from = 100, .to = 104, .last = 104 } });
+    for (100..105) |id| {
+        const text = try testing.allocator.print("line {d}", .{id});
+        defer testing.allocator.free(text);
+        try harness.apply(.{ .user_message = .{ .id = @intCast(id), .text = try dupe(text), .time = @intCast(id) } });
+    }
+    try harness.apply(.{ .replay_ended = .{ .from = 100, .to = 104, .last = 104 } });
+    tui.pane.feed.loading = null;
+    const before_short = harness.sent.count(.replay);
+    try tui.draw(short.win);
+    try testing.expect(tui.pane.view.follow);
+    try testing.expectEqual(before_short, harness.sent.count(.replay));
+    try testing.expectEqual(@as(?transcripts.Transcript.EntryRange, null), tui.pane.view.wantedEntries());
+    tui.pane.view.follow = false;
+    try testing.expect(tui.pane.view.wantedEntries() != null);
 }
 
 test "a gap that the core cannot send shows that it did not load and is not requested again" {

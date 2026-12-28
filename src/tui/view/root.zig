@@ -1974,8 +1974,9 @@ pub const View = struct {
     /// A gap, with its item index as of the last `prepare`.
     const GapSpot = struct { index: u32, gap: transcripts.Transcript.Gap };
 
-    /// The entries to load for the gap in view or nearest to it, at most one
-    /// view height away. Null when the view needs none.
+    /// The entries to load for a gap in view or, when not following the bottom,
+    /// nearest to it within one view height. While following, only visible gaps
+    /// qualify and the bottommost visible gap is chosen. Null when none qualify.
     pub fn wantedEntries(self: *const View) ?transcripts.Transcript.EntryRange {
         if (self.gaps.len == 0 or self.viewport == 0) return null;
         const scroll = &self.bars.scroll_view.scroll;
@@ -1983,12 +1984,12 @@ pub const View = struct {
         const top = @as(i64, cache.rowsBefore(scroll.top)) + scroll.vertical_offset + scroll.pending_lines;
         const height: i64 = self.viewport;
         var nearest: ?transcripts.Transcript.EntryRange = null;
-        var distance: i64 = height;
+        var distance: i64 = if (self.follow) 0 else height;
         for (self.gaps) |gap| {
             const start: i64 = cache.rowsBefore(gap.index);
             const end: i64 = cache.rowsBefore(gap.index + 1);
             const away = @max(start - (top + height) + 1, top - end + 1, 0);
-            if (away > distance or (away == distance and nearest != null)) continue;
+            if (away > distance or (away == distance and nearest != null and !self.follow)) continue;
             distance = away;
             nearest = if (end <= top + height)
                 .{ .to = gap.gap.to }
