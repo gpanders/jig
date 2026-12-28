@@ -8814,7 +8814,10 @@ test "background lua streams nested calls with structured details to the journal
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{ .calls = &.{toolCall("call-bg", "lua", lua_args)}, .finish = .tool_calls },
-            .{ .calls = &.{toolCall("call-wait", "job__wait", "{\"id\":1}")}, .finish = .tool_calls },
+            .{
+                .calls = &.{toolCall("call-wait", "lua", "{\"script\":\"return assert(jig.tools.job.wait({id=1}))\"}")},
+                .finish = .tool_calls,
+            },
             .{ .text = &.{"finished"} },
         }, options);
         defer harness.deinit();
@@ -9163,13 +9166,13 @@ test "jig.catalog.refresh exposes new dynamic tools in turn, background job, and
             .script = bg_script,
             .background = true,
         }, .{});
-        const wait_args = "{\"id\":1,\"timeout\":30}";
+        const wait_args = "{\"script\":\"return assert(jig.tools.job.wait({id=1,timeout=30}))\"}";
 
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{ .calls = &.{.{ .id = "c1", .name = "lua", .args_json = fg_args }} },
             .{ .calls = &.{.{ .id = "c2", .name = "lua", .args_json = bg_args }} },
-            .{ .calls = &.{.{ .id = "c3", .name = "job__wait", .args_json = wait_args }} },
+            .{ .calls = &.{.{ .id = "c3", .name = "lua", .args_json = wait_args }} },
             .{ .text = &.{"done"} },
         }, options);
         defer harness.deinit();
@@ -14764,8 +14767,13 @@ test "the first request holds the system prompt, the prompt and every tool" {
         );
         try testing.expect(std.mem.find(u8, request.system, "\n## bash\n\n- Use bash") != null);
         try expectMessages(&.{.{ .user = .{ .text = "ping" } }}, request.messages);
-        try testing.expectEqual(tools.builtin.len, request.tools.len);
-        for (tools.builtin, request.tools) |tool, name| try testing.expectEqualStrings(tool.name, name);
+        try testing.expectEqual(tools.builtin_model_count, request.tools.len);
+        var model_idx: usize = 0;
+        for (tools.builtin) |tool| {
+            if (!tool.visibility.inDirect()) continue;
+            try testing.expectEqualStrings(tool.name, request.tools[model_idx]);
+            model_idx += 1;
+        }
     }
 }
 
@@ -14858,8 +14866,8 @@ test "registered tool runs and sends its result to UI and model" {
     try harness.run("go");
 
     const listed = harness.request(0).tools;
-    try testing.expectEqual(tools.builtin.len + 1, listed.len);
-    try testing.expectEqualStrings("echo", listed[tools.builtin.len]);
+    try testing.expectEqual(tools.builtin_model_count + 1, listed.len);
+    try testing.expectEqualStrings("echo", listed[tools.builtin_model_count]);
     try testing.expectEqualSlices(
         Tag,
         &.{
@@ -14978,7 +14986,7 @@ test "a namespaced tool reaches UIs with a dot and the model with its own name" 
         try testing.expectEqual(2, shown_calls);
         try testing.expectEqual(1, shown_jobs);
 
-        try testing.expectEqualStrings("ns__echo", harness.request(0).tools[tools.builtin.len]);
+        try testing.expectEqualStrings("ns__echo", harness.request(0).tools[tools.builtin_model_count]);
         try expectMessages(&.{
             .{ .user = .{ .text = "go" } },
             .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "ns__echo", "{}")} } },
@@ -17866,7 +17874,7 @@ test "tool removed by turn_start hook is hidden from prompt and blocked if calle
 
         const first = harness.request(0);
         for (first.tools) |name| try testing.expect(!std.mem.eql(u8, name, "bash"));
-        try testing.expectEqual(tools.builtin.len - 1, first.tools.len);
+        try testing.expectEqual(tools.builtin_model_count - 1, first.tools.len);
         try testing.expect(std.mem.find(u8, first.system, "\n## bash\n") == null);
         try testing.expect(std.mem.find(u8, first.system, "\n## read\n") != null);
         try expectMessages(&.{

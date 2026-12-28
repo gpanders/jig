@@ -241,9 +241,13 @@ pub const Fake = struct {
     /// Waits on the job whose number is `script`.
     fn waitJob(out: provider.StreamSink, script: []const u8) provider.StreamError!provider.Finish {
         const id = std.fmt.parseInt(u32, script, 10) catch return replyText(out, "wait needs a job number");
-        var buffer: [64]u8 = undefined;
-        const args = std.mem.print(&buffer, "{{\"id\":{d},\"timeout\":120}}", .{id}) catch return error.Provider;
-        out.toolCall(.{ .id = "call-wait", .name = "job__wait", .args_json = args });
+        var buffer: [96]u8 = undefined;
+        const args = std.mem.print(
+            &buffer,
+            "{{\"script\":\"return assert(jig.tools.job.wait({{id={d},timeout=120}}))\"}}",
+            .{id},
+        ) catch return error.Provider;
+        out.toolCall(.{ .id = "call-wait", .name = "lua", .args_json = args });
         return .tool_calls;
     }
 
@@ -389,8 +393,11 @@ test "the wait script waits on the job it names" {
     const request: provider.Request = .{ .system = "", .messages = &messages, .tools = .empty, .model = &model };
     const finish = try fake.asProvider().stream(request, recorder.sink(), &abort, &diagnostics);
     try testing.expectEqual(provider.Finish.tool_calls, finish);
-    try testing.expectEqualStrings("job__wait", recorder.calls.items[0].name);
-    try testing.expectEqualStrings("{\"id\":2,\"timeout\":120}", recorder.calls.items[0].args_json);
+    try testing.expectEqualStrings("lua", recorder.calls.items[0].name);
+    try testing.expectEqualStrings(
+        "{\"script\":\"return assert(jig.tools.job.wait({id=2,timeout=120}))\"}",
+        recorder.calls.items[0].args_json,
+    );
 }
 
 test "the image script writes a PNG and reads it" {

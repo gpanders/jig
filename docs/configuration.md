@@ -440,7 +440,7 @@ Every agent primitive is exposed across the model tools, Lua `ctx`, and attached
 | --- | --- | --- | --- |
 | Spawn a child agent | `agent__spawn` | `ctx.spawn(options)` | — |
 | Send a prompt or message | `agent__message` | `ctx.post(options)` | Type a prompt in the agent's pane |
-| Wait until quiescent | `job__wait` on the job of the call | `ctx.wait(agent)` | View the agent's pane |
+| Wait until quiescent | End the turn for `job_end`, or `jig.tools.job.wait` in Lua | `ctx.wait(agent)` | View the agent's pane |
 | Interrupt a run | `agent__interrupt` or `agent__message` with `interrupt = true` | `ctx.interrupt(options?)` or `ctx.post` with `delivery = "interrupt"` | `interrupt` (`esc`, `ctrl+c`) or `send_now` (`alt+enter`) |
 | Stop an agent and its jobs | `job__stop` on the job of the call | `ctx.stop(options?)` | `stop` action in the command palette |
 

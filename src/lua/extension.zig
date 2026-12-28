@@ -18343,8 +18343,8 @@ test "Lua tool and hook participate in an agent run" {
         const first = script.requests.items[0];
         try testing.expectStringStartsWith(first.system, "<section name=\"jig\">\n# tools\n\n");
         try testing.expectStringEndsWith(first.system, "\n\n<section name=\"jig\">\nsystem\n(lua)\n</section>");
-        try testing.expectEqual(tools.builtin.len + 1, first.tools.len);
-        try testing.expectEqualStrings("add", first.tools[tools.builtin.len]);
+        try testing.expectEqual(tools.builtin_model_count + 1, first.tools.len);
+        try testing.expectEqualStrings("add", first.tools[tools.builtin_model_count]);
         const second = script.requests.items[1];
         try testing.expectEqualStrings("5", second.messages[2].tool_result.text);
 

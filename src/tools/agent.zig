@@ -23,7 +23,7 @@ const namespace_description =
     \\job that ends with the agent's last reply when the agent becomes
     \\quiescent. When one of your jobs already waits for that agent, the
     \\message joins that job. A message to any other agent returns at once.
-    \\Block on a job with `job__wait`. Stop a job with `job__stop`.
+    \\Stop a job with `job__stop`.
 ;
 
 pub const preamble =

@@ -1285,6 +1285,15 @@ pub const builtin = blk: {
     break :blk list;
 };
 
+/// The number of built-in tools offered directly to the model.
+pub const builtin_model_count: usize = blk: {
+    var count: usize = 0;
+    for (builtin) |tool| {
+        if (tool.visibility.inDirect()) count += 1;
+    }
+    break :blk count;
+};
+
 /// The definitions of `list` in order, in `arena`. A later tool replaces an
 /// earlier one with its name.
 pub fn definitionsOf(arena: Allocator, list: []const *const Tool) Allocator.Error!Set {

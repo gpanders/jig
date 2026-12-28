@@ -208,6 +208,7 @@ pub const wait_tool = struct {
         .icon = "clock",
         .description = "Wait until a job ends or the timeout passes, then read it as job__output does.",
         .background = false,
+        .visibility = tools.Visibility.lua,
         .namespace_description = namespace_description,
         .Args = Args,
         .execute = execute,
@@ -2909,6 +2910,11 @@ test "only an explicit background flag launches a single-step call" {
     const reg = builder.registry();
 
     const defs = try reg.definitions(arena);
+    try testing.expectEqual(tools.Visibility.lua, defs.get("job__wait").?.visibility);
+    try testing.expectEqual(tools.Visibility.both, defs.get("job__status").?.visibility);
+    try testing.expectEqual(tools.Visibility.both, defs.get("job__output").?.visibility);
+    try testing.expectEqual(tools.Visibility.both, defs.get("job__stop").?.visibility);
+
     const without = [_][]const u8{
         "write",
         "edit",
