@@ -6,6 +6,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
+const CountingAllocator = @import("../base/CountingAllocator.zig");
+
 /// The length of the first input for each pattern. The second input is
 /// `growth` times as long.
 const len = 1 << 10;
@@ -102,8 +104,9 @@ fn measure(
     input: []const u8,
 ) !Cost {
     var fixed: std.heap.FixedBufferAllocator = .init(memory_buffer);
+    var counting: CountingAllocator = .init(fixed.allocator());
     const start = Io.Clock.cpu_thread.now(io);
-    const bytes = if (parse(fixed.allocator(), input)) fixed.end_index else |err| switch (err) {
+    const bytes = if (parse(counting.allocator(), input)) counting.counts().peak else |err| switch (err) {
         error.OutOfMemory => memory_buffer.len,
         else => return err,
     };
