@@ -95,6 +95,10 @@ pub fn bootstrapHost(
             error.OutOfMemory => return error.OutOfMemory,
             error.NoHome => null,
         },
+        .state = paths.stateDir(arena, env) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoHome => null,
+        },
     });
     try lua_host.setSettings(defaults);
     if (source) |text| try lua_host.loadSource(text, "@init.lua");

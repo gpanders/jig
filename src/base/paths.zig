@@ -28,6 +28,10 @@ pub fn dataDir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, No
     return xdgDir(arena, env, "XDG_DATA_HOME", &.{ ".local", "share" });
 }
 
+pub fn stateDir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
+    return xdgDir(arena, env, "XDG_STATE_HOME", &.{ ".local", "state" });
+}
+
 pub fn extensionsDir(
     arena: Allocator,
     env: *const Environ.Map,
@@ -71,4 +75,21 @@ test "the data is in the XDG data directory, or below the home directory" {
     _ = env.swapRemove("XDG_DATA_HOME");
     try testing.expectError(error.NoHome, dataDir(arena, &env));
     try testing.expectError(error.NoHome, extensionsDir(arena, &env));
+}
+
+test "the state is in the XDG state directory, or below the home directory" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", "/home/u");
+    try testing.expectEqualStrings("/home/u/.local/state/jig", try stateDir(arena, &env));
+    try env.put("XDG_STATE_HOME", "");
+    try testing.expectEqualStrings("/home/u/.local/state/jig", try stateDir(arena, &env));
+    try env.put("XDG_STATE_HOME", "/state");
+    try testing.expectEqualStrings("/state/jig", try stateDir(arena, &env));
+    _ = env.swapRemove("HOME");
+    _ = env.swapRemove("XDG_STATE_HOME");
+    try testing.expectError(error.NoHome, stateDir(arena, &env));
 }

@@ -1203,6 +1203,8 @@ pub const Host = struct {
         docs: ?[]const u8 = null,
         /// The directory of the data of jig and its extensions.
         data: ?[]const u8 = null,
+        /// The directory of the runtime state of jig and its extensions.
+        state: ?[]const u8 = null,
         /// The listening Unix socket of this core.
         socket: ?[]const u8 = null,
     };
@@ -13443,11 +13445,13 @@ test "jig.paths holds the places of jig, for rules that keep the agent out of th
                 .sessions = "/home/me/.local/state/jig/sessions",
                 .program = "/usr/bin/jig",
                 .data = "/home/me/.local/share/jig",
+                .state = "/home/me/.local/state/jig",
             },
         );
         try t.loadClean(
             \\jig.sandbox = { write = { deny = { jig.paths.config, jig.paths.sessions, jig.paths.program } } }
             \\assert(jig.paths.data == "/home/me/.local/share/jig")
+            \\assert(jig.paths.state == "/home/me/.local/state/jig")
             \\assert(jig.paths.socket == nil)
             \\assert(jig.paths.missing == nil)
             \\saved_paths = jig.paths
