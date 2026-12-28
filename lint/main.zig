@@ -22,6 +22,7 @@ const temp_dirs = @import("temp_dirs.zig");
 const test_io = @import("test_io.zig");
 const tripwires = @import("tripwires.zig");
 const unwraps = @import("unwraps.zig");
+const variables = @import("variables.zig");
 const words = @import("words.zig");
 const ziglint = @import("ziglint.zig");
 
@@ -42,6 +43,7 @@ const checkers = .{
     locks,
     errdefers,
     policies,
+    variables,
     ziglint,
 };
 

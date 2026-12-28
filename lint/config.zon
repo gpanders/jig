@@ -80,6 +80,21 @@
         .@"union" = "Message",
         .skip = .{"protocol/testing.zig"},
     },
+    .variables = .{
+        .root = "src",
+        .prefix = "JIG_",
+        .allowed = .{
+            "JIG_CALL",
+            "JIG_HANDOVER",
+            "JIG_LOG",
+            "JIG_MODEL",
+            "JIG_SESSION_ID",
+            "JIG_TEST_BUDGET_S",
+            "JIG_TEST_SHARD",
+            "JIG_TEST_SLOW_S",
+            "JIG_THINKING",
+        },
+    },
     .paths = .{
         .files = .{"AGENTS.md"},
         .docs = .{ "docs", "examples", "site/content", "eval" },
