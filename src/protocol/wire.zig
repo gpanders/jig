@@ -62,7 +62,6 @@ pub fn readRequest(
     const arena = arena_state.allocator();
 
     const envelope = try parse(Envelope, arena, line);
-    if (!nestsWithin(envelope.params, value_depth_max)) return error.Invalid;
     const id = envelope.id orelse return error.Invalid;
     const tag = std.meta.stringToEnum(
         std.meta.Tag(Request.Method),
@@ -169,7 +168,6 @@ pub fn readDelivery(gpa: Allocator, line: []const u8, methods: Methods) ReadErro
 
     if (try readMethodFirst(gpa, arena, line)) |delivery| return delivery;
     const value = try parse(std.json.Value, arena, line);
-    if (!nestsWithin(value, value_depth_max)) return error.Invalid;
     if (value != .object) return error.Invalid;
     const envelope = try fromValue(Envelope, arena, value);
     const method = envelope.method orelse {
@@ -283,10 +281,6 @@ const Envelope = struct {
     params: std.json.Value = .null,
 };
 
-/// The most nested arrays and objects in a line. `std.json.Stringify` cannot
-/// write a value that nests more than 256 levels.
-const value_depth_max = 128;
-
 const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
 fn parse(comptime T: type, arena: Allocator, text: []const u8) ReadError!T {
@@ -294,18 +288,6 @@ fn parse(comptime T: type, arena: Allocator, text: []const u8) ReadError!T {
         error.OutOfMemory => error.OutOfMemory,
         else => error.Invalid,
     };
-}
-
-/// Whether at most `levels` arrays and objects of `value` contain each other.
-fn nestsWithin(value: std.json.Value, levels: usize) bool {
-    const items = switch (value) {
-        .array => |array| array.items,
-        .object => |object| object.values(),
-        else => return true,
-    };
-    if (levels == 0) return false;
-    for (items) |item| if (!nestsWithin(item, levels - 1)) return false;
-    return true;
 }
 
 fn fromValue(comptime T: type, arena: Allocator, value: std.json.Value) ReadError!T {
@@ -1126,7 +1108,7 @@ test "a line that nests too deeply is refused and gets an error response" {
         try line.appendNTimes(testing.allocator, '[', depth);
         try line.appendNTimes(testing.allocator, ']', depth);
         try line.appendSlice(testing.allocator, "}}}");
-        if (depth <= value_depth_max) {
+        if (depth <= protocol.Json.depth_max) {
             const request = try readRequest(testing.allocator, line.items);
             request.deinit(testing.allocator);
             continue;
@@ -1138,10 +1120,27 @@ test "a line that nests too deeply is refused and gets an error response" {
     }
 }
 
+test "a message with a value that nests too deeply is refused" {
+    const nested = @as([300]u8, @splat('[')) ++ @as([300]u8, @splat(']'));
+    const lines = [_][]const u8{
+        "{\"method\":\"vars\",\"params\":" ++ nested ++ "}",
+        "{\"params\":" ++ nested ++ ",\"method\":\"vars\"}",
+        "{\"method\":\"notice\",\"params\":{\"kind\":\"info\",\"content\":{\"application/json\":" ++ nested ++ "}}}",
+    };
+    for (lines) |line| {
+        try testing.expectError(error.Invalid, readMessage(testing.allocator, line, test_methods));
+    }
+}
+
 fn readNested(arena: Allocator, text: []const u8) anyerror!void {
-    const params = "{\"id\":14,\"method\":\"action_reply\",\"params\":{\"id\":3,\"outcome\":{\"result\":";
-    const line = try std.mem.concat(arena, u8, &.{ params, text, "}}}" });
-    try readAnyRequest(line);
+    const start = "{\"id\":14,\"method\":\"action_reply\",\"params\":{\"id\":3,\"outcome\":{\"result\":";
+    const line = try std.mem.concat(arena, u8, &.{ start, text, "}}}" });
+    const request = readRequest(arena, line) catch |err| switch (err) {
+        error.Invalid => return,
+        error.OutOfMemory => return err,
+    };
+    var encoded: std.Io.Writer.Allocating = .init(arena);
+    try writeRequest(&encoded.writer, request);
 }
 
 test "the cost of reading a request grows with the length of the line" {

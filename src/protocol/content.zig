@@ -509,7 +509,7 @@ pub const Bundle = struct {
                     break :blk .{ .text = s };
                 }
                 const raw = try std.json.innerParse(std.json.Value, arena, source, options);
-                break :blk .{ .json = try std.json.Stringify.valueAlloc(arena, raw, .{}) };
+                break :blk .{ .json = try Json.textOf(arena, raw) };
             };
             const entry: Entry = .{ .mime = mime, .value = parsed };
             if (overflow.items.len == 0 and small_len < small.len) {
@@ -541,7 +541,7 @@ pub const Bundle = struct {
                 .{ .segments = try std.json.innerParseFromValue(Block, arena, kv.value_ptr.*, options) }
             else switch (kv.value_ptr.*) {
                 .string => |s| .{ .text = try arena.dupe(u8, s) },
-                else => .{ .json = try std.json.Stringify.valueAlloc(arena, kv.value_ptr.*, .{}) },
+                else => .{ .json = try Json.textOf(arena, kv.value_ptr.*) },
             };
             entries[i] = .{ .mime = mime, .value = parsed };
         }

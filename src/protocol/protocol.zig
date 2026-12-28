@@ -34,7 +34,10 @@ pub const Json = struct {
         options: std.json.ParseOptions,
     ) std.json.ParseError(@TypeOf(source.*))!Json {
         const value = try std.json.innerParse(std.json.Value, arena, source, options);
-        return jsonParseFromValue(arena, value, options) catch error.OutOfMemory;
+        return jsonParseFromValue(arena, value, options) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.UnexpectedToken,
+        };
     }
 
     pub fn jsonParseFromValue(
@@ -43,7 +46,31 @@ pub const Json = struct {
         _: std.json.ParseOptions,
     ) std.json.ParseFromValueError!Json {
         if (value == .null) return .{};
-        return .{ .text = try std.json.Stringify.valueAlloc(arena, value, .{}) };
+        return .{ .text = try textOf(arena, value) };
+    }
+
+    /// The most arrays and objects of a value that contain each other.
+    /// `std.json.Stringify` cannot write a value that nests more than 256 levels.
+    pub const depth_max = 128;
+
+    /// The JSON text of `value`. Refuses a value that nests more than `depth_max` levels.
+    pub fn textOf(
+        arena: std.mem.Allocator,
+        value: std.json.Value,
+    ) error{ OutOfMemory, UnexpectedToken }![]const u8 {
+        if (!nestsWithin(value, depth_max)) return error.UnexpectedToken;
+        return std.json.Stringify.valueAlloc(arena, value, .{});
+    }
+
+    fn nestsWithin(value: std.json.Value, levels: usize) bool {
+        const items = switch (value) {
+            .array => |array| array.items,
+            .object => |object| object.values(),
+            else => return true,
+        };
+        if (levels == 0) return false;
+        for (items) |item| if (!nestsWithin(item, levels - 1)) return false;
+        return true;
     }
 };
 
