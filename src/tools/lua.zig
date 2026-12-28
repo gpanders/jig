@@ -3217,11 +3217,16 @@ const Runner = struct {
     }
 
     fn nextChildId(self: *Runner, alloc: Allocator) Allocator.Error![]const u8 {
-        self.call_seq += 1;
+        const seq: u32 = if (self.ctx.call.nested_seq) |counter|
+            counter.fetchAdd(1, .acq_rel) + 1
+        else blk: {
+            self.call_seq += 1;
+            break :blk self.call_seq;
+        };
         return if (self.ctx.call.call_id.len > 0)
-            alloc.print("{s}/{d}", .{ self.ctx.call.call_id, self.call_seq })
+            alloc.print("{s}/{d}", .{ self.ctx.call.call_id, seq })
         else
-            alloc.print("{d}", .{self.call_seq});
+            alloc.print("{d}", .{seq});
     }
 
     fn runToolCall(

@@ -268,6 +268,7 @@ pub const Host = struct {
         blocks_agent: bool = true,
         arg: *anyopaque = undefined,
         owned: ?*Owned = null,
+        nested_seq: std.atomic.Value(u32) = .init(0),
 
         /// Background work that the job started. `end` stops the work and
         /// waits for it before the job's memory is freed.
@@ -5052,6 +5053,7 @@ fn invokeTool(state_or_null: ?State, manual: bool) c_int {
         ctx.call.hidden = true;
         ctx.call.call_summary = "";
         ctx.call.output = null;
+        ctx.call.nested_seq = &work.nested_seq;
     }
     if (!manual) switch (c.lua_type(state, 2)) {
         c.LUA_TNONE, c.LUA_TNIL => {},
@@ -10263,6 +10265,65 @@ test "replacement Lua tool for lua preserves nested call reporting and journal r
         try testing.expect(rec.last_parent_matched);
         try testing.expect(rec.last_name_matched);
         try testing.expect(rec.last_details_matched);
+    }
+}
+
+test "repeated ctx.tools.lua calls emit distinct monotonic nested call ids" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        const path = try t.dir.write("note.txt", "hi\n");
+        const src = try arena.print(
+            \\jig.tool {{
+            \\  name = "looper",
+            \\  step = function(ctx)
+            \\    local s = 'return jig.tools.read{{ path = "{s}" }}'
+            \\    local a = ctx.tools.lua.execute({{ script = s }})
+            \\    local b = ctx.tools.lua.execute({{ script = s }})
+            \\    return a .. "|" .. b
+            \\  end,
+            \\}}
+        , .{path});
+        try t.loadClean(src);
+        const made = t.builder.registry();
+        const Recorder = struct {
+            const Self = @This();
+            arena: Allocator,
+            ids: std.ArrayList([]const u8) = .empty,
+            parents: std.ArrayList([]const u8) = .empty,
+
+            fn onCall(raw: *anyopaque, call: tools.CallEvent) void {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                const id = self.arena.dupe(u8, call.call_id) catch return;
+                const parent = self.arena.dupe(u8, call.parent_call_id orelse "") catch return;
+                self.ids.append(self.arena, id) catch return;
+                self.parents.append(self.arena, parent) catch return;
+            }
+            fn onStart(_: *anyopaque, _: []const u8, _: i64, _: []const tools.Action) void {}
+            fn onResult(_: *anyopaque, _: tools.ResultEvent) void {}
+        };
+        var rec: Recorder = .{ .arena = arena };
+        var ctx = t.dir.context();
+        ctx.call.call_id = "call-loop";
+        ctx.runtime.?.tools = .{ .registry = &made };
+        ctx.call.nested = .{
+            .ctx = &rec,
+            .on_call = Recorder.onCall,
+            .on_start = Recorder.onStart,
+            .on_result = Recorder.onResult,
+        };
+        const result = made.call(ctx, arena, "looper", "{}");
+        try testing.expect(!result.is_error);
+        try testing.expectEqual(@as(usize, 2), rec.ids.items.len);
+        try testing.expectEqualStrings("call-loop/1", rec.ids.items[0]);
+        try testing.expectEqualStrings("call-loop/2", rec.ids.items[1]);
+        try testing.expectEqualStrings("call-loop", rec.parents.items[0]);
+        try testing.expectEqualStrings("call-loop", rec.parents.items[1]);
     }
 }
 

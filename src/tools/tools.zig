@@ -239,6 +239,8 @@ pub const Call = struct {
     /// Reports nested tool calls made inside a tool. Null when nested calls
     /// are not streamed to UIs.
     nested: ?Nested = null,
+    /// Shared monotonic sequence for nested call IDs minted under this call.
+    nested_seq: ?*std.atomic.Value(u32) = null,
     /// Receives values while the call runs. Null when the caller passed none.
     callback: ?Callback = null,
     /// The output that this call shares with the tool that extends it. Null
@@ -371,7 +373,7 @@ pub const Call = struct {
                 .call_id => try arena.dupe(u8, self.call_id),
                 .call_summary => try arena.dupe(u8, self.call_summary),
                 .stopped, .detached, .restart, .job_id => null,
-                .detail, .output, .progress, .nested, .callback, .written, .saved_output => null,
+                .detail, .output, .progress, .nested, .nested_seq, .callback, .written, .saved_output => null,
             };
         }
         return out;
