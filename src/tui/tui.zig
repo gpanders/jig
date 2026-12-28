@@ -3680,15 +3680,24 @@ pub const Tui = struct {
                 }, .{}),
                 .content => try std.json.Stringify.valueAlloc(self.gpa, colors, .{}),
             };
-            defer self.gpa.free(args);
-            const method = try owned.dupe(self.gpa, @as(protocol.Request.Method, switch (entry.source) {
-                .block => .{ .action_run = .{
-                    .agent = self.rootId(),
-                    .name = actions.convert.name,
-                    .args = .{ .text = args },
+            errdefer self.gpa.free(args);
+            const method: protocol.Request.Method = switch (entry.source) {
+                .block => blk: {
+                    const agent = try self.gpa.dupe(u8, self.rootId());
+                    errdefer self.gpa.free(agent);
+                    const name = try self.gpa.dupe(u8, actions.convert.name);
+                    errdefer self.gpa.free(name);
+                    break :blk .{ .action_run = .{
+                        .agent = agent,
+                        .name = name,
+                        .args = .{ .text = args },
+                    } };
+                },
+                .content => |wanted| .{ .content_read = .{
+                    .id = try self.gpa.dupe(u8, wanted.id),
+                    .options = .{ .text = args },
                 } },
-                .content => |wanted| .{ .content_read = .{ .id = wanted.id, .options = .{ .text = args } } },
-            }));
+            };
             const id = self.next_id;
             if (!self.request(method, null)) {
                 (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);

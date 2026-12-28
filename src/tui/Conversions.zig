@@ -100,6 +100,8 @@ pub const Entry = struct {
     source: Source,
     form: ?Form = null,
     answered: bool = false,
+    /// Whether a completed `content_read` returned without a renderable picture.
+    refused_picture: bool = false,
     /// Whether the form is the source itself, which no converter or color
     /// changes.
     fixed: bool = false,
@@ -217,12 +219,15 @@ pub fn setColors(self: *Conversions, colors: Colors) bool {
 /// deferred content. The current form shows until then. Results of open
 /// requests are discarded.
 pub fn renew(self: *Conversions) void {
-    for (self.entries.items) |entry| switch (entry.state) {
-        .open => |*open| open.renewed = .yes,
-        else => if (!entry.fixed) {
-            entry.state = .idle;
-        },
-    };
+    for (self.entries.items) |entry| {
+        if (!entry.fixed) entry.refused_picture = false;
+        switch (entry.state) {
+            .open => |*open| open.renewed = .yes,
+            else => if (!entry.fixed) {
+                entry.state = .idle;
+            },
+        }
+    }
 }
 
 /// Like `renew`, after the connection of the open requests closed.
@@ -244,16 +249,18 @@ pub fn findContent(self: *const Conversions, id: []const u8) Drawn {
     return .{ .form = entry.form, .answered = entry.answered };
 }
 
-/// Whether a request for deferred content with the type `mime` ended without a
-/// picture.
+/// Whether a completed `content_read` for `mime` ended without a picture, and
+/// no completed entry for `mime` produced a picture.
 pub fn refused(self: *const Conversions, mime: []const u8) bool {
+    if (std.mem.eql(u8, mime, images.mime_png)) return false;
+    var saw_refusal = false;
     for (self.entries.items) |entry| {
-        if (entry.source != .content or !entry.answered) continue;
+        if (entry.source != .content or entry.state != .done) continue;
         if (!std.mem.eql(u8, entry.source.content.mime, mime)) continue;
-        const form = entry.form orelse return true;
-        if (form != .picture) return true;
+        if (entry.form) |form| if (form == .picture) return false;
+        if (entry.refused_picture) saw_refusal = true;
     }
-    return false;
+    return saw_refusal;
 }
 
 /// The current form of a block that is being drawn. Requests a form if needed.
@@ -268,7 +275,9 @@ pub fn draw(self: *Conversions, language: []const u8, text: []const u8) Allocato
 /// the form can be the one of `previous`.
 pub fn drawContent(self: *Conversions, id: []const u8, mime: []const u8, previous: []const u8) Allocator.Error!Drawn {
     if (self.paused) return self.shownContent(id, previous);
-    if (self.entryOf(.{ .content = .{ .id = previous, .mime = "" } })) |entry| entry.stamp = self.clock + 1;
+    if (previous.len > 0) {
+        if (self.entryOf(.{ .content = .{ .id = previous, .mime = "" } })) |entry| entry.stamp = self.clock + 1;
+    }
     _ = try self.drawEntry(.{ .content = .{ .id = id, .mime = mime } });
     return self.shownContent(id, previous);
 }
@@ -276,7 +285,7 @@ pub fn drawContent(self: *Conversions, id: []const u8, mime: []const u8, previou
 /// Like `drawContent`, without a request.
 pub fn shownContent(self: *const Conversions, id: []const u8, previous: []const u8) Drawn {
     const drawn = self.findContent(id);
-    if (drawn.form != null or drawn.answered) return drawn;
+    if (drawn.form != null or drawn.answered or previous.len == 0) return drawn;
     return .{ .form = self.findContent(previous).form };
 }
 
@@ -342,6 +351,7 @@ pub fn settle(self: *Conversions, id: u32, result: Result) Allocator.Error!?bool
         .content => |found| if (found) |read_content| try self.keep(read_content) else null,
     };
     errdefer comptime unreachable;
+    entry.refused_picture = entry.source == .content and if (form) |found| found != .picture else true;
     entry.fixed = switch (entry.source) {
         .block => false,
         .content => |wanted| if (result.content) |found| std.mem.eql(u8, found.mime, wanted.mime) else false,
@@ -578,4 +588,27 @@ test "a result that the TUI cannot draw leaves the block as code" {
         self.next().?.state = .{ .open = .{ .id = @intCast(id) } };
         try testing.expectEqual(false, try self.settle(@intCast(id), .{ .block = json }));
     }
+}
+
+test "refused ignores PNG, RPC failures, and stale entries after renew" {
+    var self = try testConversions();
+    defer self.deinit();
+
+    _ = try self.drawContent("png-missing", images.mime_png, "");
+    self.next().?.state = .{ .open = .{ .id = 1 } };
+    try testing.expectEqual(true, try self.settle(1, .{ .content = null }));
+    try testing.expect(!self.refused(images.mime_png));
+
+    _ = try self.drawContent("jpg-busy", "image/jpeg", "");
+    self.next().?.state = .{ .open = .{ .id = 2 } };
+    try testing.expectEqual(true, try self.settle(2, .failed));
+    try testing.expect(!self.refused("image/jpeg"));
+
+    _ = try self.drawContent("jpg-none", "image/jpeg", "");
+    self.next().?.state = .{ .open = .{ .id = 3 } };
+    try testing.expectEqual(true, try self.settle(3, .{ .content = null }));
+    try testing.expect(self.refused("image/jpeg"));
+
+    self.renew();
+    try testing.expect(!self.refused("image/jpeg"));
 }
