@@ -5061,7 +5061,7 @@ pub const Tui = struct {
                 if (was_help_open) self.keymap.hints_visible = false;
                 return .handled;
             }
-            if (key.matches('?', .{})) {
+            if (key.matches('?', .{}) or self.keymap.runsGlobally(key, "tui.show_keys")) {
                 self.keymap.toggleHints();
                 return .handled;
             }
@@ -16004,6 +16004,23 @@ test "pressing ? shows active bindings in exclusive modes and pending prefixes, 
     // Second esc leaves transcript mode.
     try harness.key(vaxis.Key.escape);
     try testing.expectEqual(@as(u8, 0), tui.keymap.mode_depth);
+
+    try harness.setOptions(
+        \\{ "keys": [
+        \\  { "key": "ctrl+/", "action": "tui.show_keys" },
+        \\  { "key": "f2", "action": "tui.enter_mode", "args": { "name": "transcript" } },
+        \\  { "key": "transcript/j", "action": "tui.focus_next" }
+        \\] }
+    );
+    for ([_][]const u8{ "keys", "transcript" }) |prefix| {
+        try testing.expect(try tui.handle(ctrl('/')));
+        try testing.expect(tui.keymap.hints_visible);
+        try testing.expectEqualStrings(prefix, tui.screen.key_hints_prefix);
+        try testing.expect(try tui.handle(ctrl('/')));
+        try testing.expect(!tui.keymap.hints_visible);
+        try harness.key(vaxis.Key.f2);
+    }
+    try harness.key(vaxis.Key.escape);
 
     // 3. Non-exclusive mode still types ? into the editor, while global tui.show_keys shows "keys".
     try harness.setOptions(

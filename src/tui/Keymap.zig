@@ -611,6 +611,15 @@ pub fn onHintsTick(self: *Keymap, now_ms: i64, dialog_open: bool) bool {
     return true;
 }
 
+/// Whether `key` runs `action` when no mode is active.
+pub fn runsGlobally(self: *const Keymap, key: vaxis.Key, action: []const u8) bool {
+    var iter = self.matchScope(key, null, false);
+    return switch (iter.next() orelse return false) {
+        .action => |bound| std.mem.eql(u8, bound.name, action),
+        .prefix, .blocked => false,
+    };
+}
+
 pub fn formatPending(self: *const Keymap, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
     if (self.pending_keys_len == 0) return "";
     var out: std.Io.Writer.Allocating = .init(arena);

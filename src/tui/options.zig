@@ -169,6 +169,7 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "ctrl+p", .action = "tui.cycle_model" },
     .{ .key = "ctrl+t", .action = "tui.cycle_level" },
     .{ .key = "ctrl+shift+p", .action = "tui.command_palette" },
+    .{ .key = "ctrl+/", .action = "tui.show_keys" },
     .{ .key = "ctrl+shift+r", .action = "tui.restart" },
     .{ .key = "ctrl+z", .action = "tui.suspend" },
     .{ .key = "ctrl+s>d", .action = "tui.detach" },
