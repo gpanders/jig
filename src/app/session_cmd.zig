@@ -23,8 +23,8 @@ pub const usage =
     \\Usage:
     \\  jig session ls [--all] [--cwd DIR] [--limit N] [--json]
     \\  jig session start [--cwd DIR] [--session ID] [--title T] [--model M]
-    \\                    [--thinking L] [--no-init] [--no-session] [--log-file PATH]
-    \\                    [--timeout SEC] [--json]
+    \\                    [--thinking L] [--no-init] [--lua FILE] [--no-session]
+    \\                    [--log-file PATH] [--timeout SEC] [--json]
     \\  jig session status TARGET [--timeout SEC] [--json]
     \\  jig session inspect TARGET [--agent AGENT] [--full] [--timeout SEC] [--json]
     \\  jig session send TARGET [TEXT] [--stdin] [--agent AGENT] [--name NAME]
@@ -489,6 +489,7 @@ const StartOpts = struct {
     model: ?[]const u8 = null,
     thinking: ?protocol.Level = null,
     no_init: bool = false,
+    lua: ?[]const u8 = null,
     no_session: bool = false,
     log_file: ?[]const u8 = null,
     timeout: ?cli.Seconds = null,
@@ -502,6 +503,7 @@ const StartOpts = struct {
             .model = .{ .value = "NAME", .help = "starting model" },
             .thinking = .{ .value = "LEVEL", .help = "off, low, medium, high, or max" },
             .no_init = .{ .help = "skip init.lua" },
+            .lua = .{ .short = 'l', .value = "FILE", .help = "run the Lua FILE after init.lua" },
             .no_session = .{ .help = "do not write a session journal to disk" },
             .log_file = .{ .value = "PATH", .help = "write core stderr to PATH" },
             .timeout = .{ .value = "SEC", .help = "startup timeout in seconds (default: 15)" },
@@ -532,6 +534,7 @@ fn cmdStart(ctx: *Context, args: []const []const u8) !u8 {
         .model = opts.model,
         .thinking = opts.thinking,
         .no_init = opts.no_init,
+        .lua = if (opts.lua) |path| try Io.Dir.path.resolve(ctx.arena, &.{ ctx.cwd, path }) else null,
         .no_session = opts.no_session,
         .log_file = opts.log_file,
         .timeout_ms = if (opts.timeout) |t| t.ms else client.default_start_timeout_ms,
@@ -1645,14 +1648,37 @@ test "jig session controls a fake-model core end to end and attaches no UI" {
     try Io.Dir.cwd().writeFile(io, .{
         .sub_path = try Io.Dir.path.join(arena, &.{ config_dir, "init.lua" }),
         .data = try arena.print(
+            \\from_init = true
             \\jig.on("turn_start", function()
             \\  assert(jig.fs.write("{s}", tostring(#jig.ui.list())))
             \\end)
         , .{uis_path}),
     });
 
+    const script_path = try Io.Dir.path.join(arena, &.{ work, "session.lua" });
+    const broken = [_]struct { source: []const u8, reason: []const u8 }{
+        .{ .source = "jig.agents.default = {", .reason = "session.lua:1: " },
+        .{ .source = "\nerror('stop here')", .reason = "session.lua:2: stop here" },
+        .{ .source = "jig.agents.default.limits = { step = 5 }", .reason = "jig.agents.default: " },
+    };
+    for (broken) |case| {
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = script_path, .data = case.source });
+        const failed = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "start", "--lua", "session.lua" });
+        try testing.expectEqual(exit_err, failed.code);
+        try testing.expectStringStartsWith(failed.stderr, "jig session start: the core did not start: ");
+        try testing.expect(std.mem.find(u8, failed.stderr, case.reason) != null);
+    }
+    const missing = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "start", "--lua", "missing.lua" });
+    try testing.expectEqual(exit_err, missing.code);
+    try testing.expect(std.mem.find(u8, missing.stderr, "missing.lua") != null);
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = script_path, .data =
+        \\assert(from_init)
+        \\jig.agents.default.model = "fake"
+        \\jig.notify("careful", "error")
+    });
     const started = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
-        "start", "--cwd", work, "--model=fake", "--title", "demo-session", "--json",
+        "start", "--cwd", work, "-l", "session.lua", "--title", "demo-session", "--json",
     });
     try testing.expectEqual(exit_ok, started.code);
     const StartOut = struct { id: []const u8, title: []const u8, socket: []const u8, pid: u32 };

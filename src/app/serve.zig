@@ -71,7 +71,8 @@ pub fn bootstrapHost(
     docs_dir: ?[]const u8,
     builder: *Registry.Builder,
     defaults: extension.Host.Settings,
-    source: []const u8,
+    source: ?[]const u8,
+    lua_path: ?[]const u8,
 ) !*extension.Host {
     const lua_host = try extension.Host.create(gpa, io, builder, .{});
     errdefer lua_host.destroy();
@@ -96,7 +97,8 @@ pub fn bootstrapHost(
         },
     });
     try lua_host.setSettings(defaults);
-    try lua_host.loadSource(source, "@init.lua");
+    if (source) |text| try lua_host.loadSource(text, "@init.lua");
+    if (lua_path) |path| try lua_host.loadFile(arena, path);
     return lua_host;
 }
 
@@ -150,6 +152,7 @@ pub fn loadSettings(
         &builder,
         defaults,
         source,
+        null,
     );
     defer lua_host.destroy();
 
@@ -766,6 +769,7 @@ pub const Reloader = struct {
     cwd: []const u8,
     config_dir: ?[]const u8,
     init_path: ?[]const u8,
+    lua_path: ?[]const u8 = null,
     exe: []const u8,
     docs_dir: ?[]const u8,
     docs_section: []const u8,
@@ -910,7 +914,7 @@ pub const Reloader = struct {
         try builder.register(tools.agent.interrupt_tool);
 
         var settings = self.defaults;
-        if (init_source) |source| {
+        if (init_source != null or self.lua_path != null) {
             const lua_host = try bootstrapHost(
                 self.gpa,
                 arena,
@@ -922,7 +926,8 @@ pub const Reloader = struct {
                 self.docs_dir,
                 &builder,
                 self.defaults,
-                source,
+                init_source,
+                self.lua_path,
             );
             gen.host = lua_host;
             settings = try lua_host.finishInit(arena, self.defaults);

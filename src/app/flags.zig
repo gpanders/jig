@@ -13,6 +13,7 @@ pub const FlagError = error{
     UnknownLevel,
     MissingSession,
     MissingLogFile,
+    MissingLua,
     UnknownArgument,
 };
 
@@ -22,6 +23,7 @@ pub const Flags = struct {
     level: ?protocol.Level = null,
     session: Session = .new,
     no_init: bool = false,
+    lua: ?[]const u8 = null,
     log_file: ?[]const u8 = null,
     help: bool = false,
 
@@ -53,6 +55,7 @@ pub const usage =
     \\  --model NAME       start with the model NAME
     \\  --thinking LEVEL   off, low, medium, high or max
     \\  --no-init          do not run init.lua
+    \\  -l, --lua FILE     run the Lua FILE after init.lua (jig serve only)
     \\  --log-file PATH    write the standard error of the core to PATH
     \\  -h, --help         print this help
     \\
@@ -88,11 +91,13 @@ const ServeRaw = struct {
     no_session: bool = false,
     stdio: bool = false,
     no_init: bool = false,
+    lua: ?[]const u8 = null,
     log_file: ?[]const u8 = null,
 
     pub const cli_spec = .{
         .flags = .{
             .@"continue" = .{ .short = 'c' },
+            .lua = .{ .short = 'l' },
         },
     };
 };
@@ -131,6 +136,7 @@ pub fn parseFlagsNaming(args: []const []const u8, command: Command, unknown: *[]
                 .level = raw.thinking,
                 .session = sess,
                 .no_init = raw.no_init,
+                .lua = raw.lua,
                 .log_file = raw.log_file,
             };
         },
@@ -144,6 +150,7 @@ fn mapFlagError(diag: cli.Diagnostic, unknown: *[]const u8) FlagError {
             if (std.mem.eql(u8, diag.field, "thinking")) return error.MissingLevel;
             if (std.mem.eql(u8, diag.field, "session")) return error.MissingSession;
             if (std.mem.eql(u8, diag.field, "log_file")) return error.MissingLogFile;
+            if (std.mem.eql(u8, diag.field, "lua")) return error.MissingLua;
         },
         .invalid_value => {
             if (std.mem.eql(u8, diag.field, "thinking")) return error.UnknownLevel;
@@ -169,6 +176,7 @@ pub fn explain(err: FlagError) []const u8 {
         error.UnknownLevel => "unknown thinking level; known levels: off, low, medium, high, max",
         error.MissingSession => "--session needs an ID",
         error.MissingLogFile => "--log-file needs a PATH",
+        error.MissingLua => "--lua needs a FILE",
         error.UnknownArgument => "unknown argument",
     };
 }

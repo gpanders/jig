@@ -36,6 +36,20 @@ Jig embeds Lua 5.5. It omits:
 
 To read or write files or run commands from an extension, use the [library](library.md). Library functions run outside the sandbox. Tools acting for the model can call built-in tools through [`ctx.tools`](tools-and-hooks.md#call-other-tools) so the sandbox applies.
 
+### Configure one session
+
+`jig session start --lua <file>` (short form: `-l`) runs a Lua file after `init.lua`. `jig serve` accepts the same option. The file can use everything that `init.lua` can, including settings, tools, and hooks. With `--no-init`, Jig runs only the file.
+
+```lua
+jig.agents.default.tools = { "-write", "-edit" }
+jig.agents.default.limits = { steps = 60 }
+```
+
+- The session does not start if the file cannot be read, or if the file or `init.lua` causes an error. The command prints each error and exits with status 1.
+- A reload or restart runs the file again. Jig then reports errors as notices and keeps the session running.
+- Jig does not save the option with the session. Pass it again when you resume the session with `jig session start --session <id>`.
+- A relative path starts at the directory where you run the command, also with `--cwd`.
+
 ## Model and thinking
 
 ```lua

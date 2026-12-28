@@ -78,6 +78,15 @@ fn fail(comptime format: []const u8, args: anytype) noreturn {
     std.process.exit(1);
 }
 
+/// Exits with the errors of the configuration when there are any.
+fn failOnErrors(arena: std.mem.Allocator, host: *const extension.Host) !void {
+    var errors: std.ArrayList([]const u8) = .empty;
+    for (host.notices.items) |notice| if (notice.level == .err and !notice.sent) {
+        try errors.append(arena, notice.text);
+    };
+    if (errors.items.len > 0) fail("{s}", .{try std.mem.join(arena, "\n", errors.items)});
+}
+
 pub fn main(start: std.process.Init) !void {
     var init = start;
     const gpa = init.gpa;
@@ -263,6 +272,12 @@ pub fn main(start: std.process.Init) !void {
         else => fail("cannot read {s}: {t}", .{ path, err }),
     } else null;
 
+    const lua_path: ?[]const u8 = if (parsed.lua) |path|
+        try std.Io.Dir.path.resolve(arena, &.{ cwd, path })
+    else
+        null;
+    if (lua_path != null and config_dir == null) fail("--lua needs a home directory", .{});
+
     var exe_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
     const fingerprint = serve.BinaryFingerprint.capture(io, exe) catch null;
@@ -290,7 +305,7 @@ pub fn main(start: std.process.Init) !void {
     try builder.register(tools.agent.interrupt_tool);
     var host: ?*extension.Host = null;
     defer if (host) |lua_host| lua_host.destroy();
-    if (init_source) |source| {
+    if (init_source != null or lua_path != null) {
         const lua_host = try serve.bootstrapHost(
             gpa,
             arena,
@@ -302,10 +317,12 @@ pub fn main(start: std.process.Init) !void {
             docs_dir,
             &builder,
             defaults,
-            source,
+            init_source,
+            lua_path,
         );
         host = lua_host;
         settings = try lua_host.finishInit(arena, defaults);
+        if (lua_path != null and taken.state.len == 0) try failOnErrors(arena, lua_host);
     }
     var registry = builder.registry();
     if (host) |lua_host| lua_host.tool_registry = &registry;
@@ -632,6 +649,7 @@ pub fn main(start: std.process.Init) !void {
         .cwd = cwd,
         .config_dir = config_dir,
         .init_path = init_path,
+        .lua_path = lua_path,
         .exe = exe,
         .docs_dir = docs_dir,
         .docs_section = docs_section,

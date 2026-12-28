@@ -1965,6 +1965,72 @@ test "built jig reloads UI options in place" {
     try testing.expect(saw_removed_var);
 }
 
+test "a reload and a restart run the file of --lua again and report its errors" {
+    var tc: TestCore = undefined;
+    try tc.init(testing.io);
+    defer tc.deinit();
+    const path = try Io.Dir.path.join(tc.arena(), &.{ tc.tmp.path(), "session.lua" });
+    try tc.tmp.dir.writeFile(testing.io, .{ .sub_path = "session.lua", .data = "jig.vars.set('phase', 'v1')" });
+    try tc.start(&.{ "serve", "--stdio", "--no-session", "--no-init", "--model", "fake", "--lua", path });
+    const core = tc.child.?.sink();
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
+    try subscribeRoot(core, &tc.messages);
+
+    try tc.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "session.lua",
+        .data = "jig.vars.set('phase', 'v2')\nerror('late')",
+    });
+    const vars_count = tc.messages.count(.vars);
+    const responses = tc.messages.count(.response);
+    try testing.expect(core.send(.{ .id = 9, .method = .{ .restart = .{} } }));
+    try tc.messages.waitFor(.vars, vars_count + 1);
+    try tc.messages.waitFor(.response, responses + 1);
+    tc.messages.collect();
+
+    var reported = false;
+    var changed = false;
+    for (tc.messages.events.items) |msg| switch (msg) {
+        .notice => |notice| if (std.mem.eql(u8, notice.text(), "session.lua:2: late")) {
+            reported = true;
+        },
+        .vars => |vars| if (std.mem.find(u8, vars.text, "\"phase\":\"v2\"") != null) {
+            changed = true;
+        },
+        else => {},
+    };
+    try testing.expect(reported);
+    try testing.expect(changed);
+
+    try tc.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "session.lua",
+        .data = "jig.auth.other = { env = 'OTHER_KEY' }\nerror('later')",
+    });
+    var notices = tc.messages.count(.notice);
+    try testing.expect(core.send(.{ .id = 10, .method = .{ .restart = .{} } }));
+    try tc.messages.waitFor(.response, responses + 2);
+    tc.messages.collect();
+    const events = tc.messages.events.items;
+    const restarted = for (events) |msg| {
+        if (msg == .response and msg.response.id == 10) break msg.response;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualDeep(
+        protocol.Response{ .id = 10, .outcome = .{ .result = .{ .restart = .restarting } } },
+        restarted,
+    );
+    const seen = events.len;
+    try testing.expect(core.send(.{ .id = 11, .method = .{ .attach = .{ .version = protocol.version } } }));
+    try tc.messages.waitFor(.response, responses + 3);
+    try subscribeRoot(core, &tc.messages);
+    while (true) {
+        notices += 1;
+        try tc.messages.waitFor(.notice, notices);
+        tc.messages.collect();
+        for (tc.messages.events.items[seen..]) |msg| {
+            if (msg == .notice and std.mem.eql(u8, msg.notice.text(), "session.lua:2: later")) return;
+        }
+    }
+}
+
 test "built jig reloads in place without disrupting a running background job" {
     var tc: TestCore = undefined;
     try tc.init(testing.io);

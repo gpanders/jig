@@ -994,6 +994,8 @@ pub const StartOptions = struct {
     model: ?[]const u8 = null,
     thinking: ?protocol.Level = null,
     no_init: bool = false,
+    /// An absolute path.
+    lua: ?[]const u8 = null,
     no_session: bool = false,
     log_file: ?[]const u8 = null,
     timeout_ms: u64 = default_start_timeout_ms,
@@ -1032,6 +1034,7 @@ pub fn startDetached(
     if (opts.model) |model| try argv.appendSlice(arena, &.{ "--model", model });
     if (opts.thinking) |level| try argv.appendSlice(arena, &.{ "--thinking", @tagName(level) });
     if (opts.no_init) try argv.append(arena, "--no-init");
+    if (opts.lua) |path| try argv.appendSlice(arena, &.{ "--lua", path });
     if (opts.no_session) try argv.append(arena, "--no-session");
     if (opts.log_file) |path| try argv.appendSlice(arena, &.{ "--log-file", path });
 

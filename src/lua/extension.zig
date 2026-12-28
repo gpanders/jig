@@ -111,7 +111,12 @@ pub const models_functions = .{
     .{ "list", modelsList },
 };
 
-pub const Notice = struct { level: tools.Notify.Level, text: []const u8 };
+pub const Notice = struct {
+    level: tools.Notify.Level,
+    text: []const u8,
+    /// Whether a script sent it with `jig.notify`.
+    sent: bool = false,
+};
 
 pub const Options = struct {
     /// The most bytes that Lua code may hold.
@@ -2306,6 +2311,23 @@ pub const Host = struct {
         self.lua_actor.call(&work.request);
         if (work.request.failure != null) try self.note(.err, "{s}", .{work.message()});
     }
+
+    /// Runs the Lua file at the absolute `path`. An error in the file, or a file that
+    /// cannot be read, becomes a notice.
+    pub fn loadFile(self: *Host, arena: Allocator, path: []const u8) error{OutOfMemory}!void {
+        const source = Io.Dir.cwd().readFileAlloc(
+            self.io,
+            path,
+            arena,
+            .limited(max_source_bytes),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.note(.err, "cannot read {s}: {t}", .{ path, err }),
+        };
+        try self.loadSource(source, try arena.printSentinel("@{s}", .{Io.Dir.path.basename(path)}, 0));
+    }
+
+    const max_source_bytes = 16 * 1024 * 1024;
 
     const SourceRun = struct {
         source: []const u8,
@@ -8913,6 +8935,7 @@ fn notify(state_or_null: ?State) callconv(.c) c_int {
         else
             return 0;
         host.note(level, "{s}", .{text}) catch outOfMemory(state);
+        host.notices.items[host.notices.items.len - 1].sent = true;
     }
     return 0;
 }

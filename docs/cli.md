@@ -14,6 +14,7 @@ This page lists the `jig` commands and their options. It also explains how to me
 | `jig --no-init` | Start without loading `init.lua`. |
 | `jig -h`, `jig --help` | Print the commands and options, then exit. An unknown option prints an error and exits with status 1. |
 | `jig serve [options]` | Run only the core. UIs attach through its socket. Accepts `--session <id>` to resume a saved session. The core runs until a client sends `stop`. |
+| `jig serve --lua <file>`, `jig serve -l <file>` | Run the Lua `<file>` after `init.lua`. See [Configure one session](configuration.md#configure-one-session). |
 | `jig serve --stdio [options]` | Run only the core, with a client on standard input and output. The core ends once that client and every UI on its socket disconnected. |
 | `jig --log-file <path>` | Write the core's standard error (including structured logs and panics) to `<path>`. Structured logs also append to `$XDG_STATE_HOME/jig/jig.log` (or `~/.local/state/jig/jig.log`, rotated at 10 MiB to `.1`). Set `JIG_LOG` to `off`, `err`, `warn`, `info`, or `debug` to override the log level (defaults to `info`). |
 | `jig attach <session> [options]` | Attach the TUI to a running core with session ID `<session>`, or resume that saved session from disk in its original directory. |
@@ -72,7 +73,7 @@ jig session tail "$id" --tools
 jig session stop "$id"
 ```
 
-`jig session start` returns when the core accepts connections. If the core cannot start, the command prints the core's error and exits with status 1.
+`jig session start` returns when the core accepts connections. If the core cannot start, the command prints the core's error and exits with status 1. Pass `--lua <file>` to [configure the session](configuration.md#configure-one-session).
 
 `TARGET` is a session ID, a unique part of one, `SESSION/N` for child agent `N`, or `unix://PATH`. Subcommands that accept `--agent` take a full agent ID, `/N`, or `N` (`0` or `/0` for the root). Run `jig session <subcommand> --help` for all options.
 
