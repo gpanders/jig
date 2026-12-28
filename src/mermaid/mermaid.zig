@@ -71,6 +71,30 @@ test "other diagram types, empty diagrams, and large input have no result" {
     }
 }
 
+fn parseOnly(comptime header: []const u8) fn (Allocator, []const u8) anyerror!void {
+    return struct {
+        fn call(arena: Allocator, text: []const u8) anyerror!void {
+            _ = try parse(arena, try std.mem.concat(arena, u8, &.{ header, "\n", text }));
+        }
+    }.call;
+}
+
+test "the cost of parsing a diagram grows with the length of the source" {
+    const growth = @import("../testing.zig").growth;
+    const flowchart_tokens = [_][]const u8{
+        "A --> B\n", "A", "[", "]", "\"", "&", " --> ", "|", "subgraph g\n", "end\n", "%%", "\n", ";", "(",
+    };
+    const state_tokens = [_][]const u8{
+        "A --> B\n", "state A {\n", "}\n", "--\n", "[*]", " : ", "a", "\n", "note right of A\n",
+    };
+    const sequence_tokens = [_][]const u8{
+        "A->>B: a\n", "alt x\n", "else\n", "end\n", "activate A\n", "a", ":", "\n", "->>",
+    };
+    try growth.expectLinear(parseOnly("flowchart TD"), testing.io, &flowchart_tokens);
+    try growth.expectLinear(parseOnly("stateDiagram-v2"), testing.io, &state_tokens);
+    try growth.expectLinear(parseOnly("sequenceDiagram"), testing.io, &sequence_tokens);
+}
+
 test "fuzz: any text parses, lays out, and draws" {
     const Context = struct {
         const Self = @This();

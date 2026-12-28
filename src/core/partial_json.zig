@@ -6,6 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const content = @import("../protocol/content.zig");
+const helpers = @import("../testing.zig");
 
 const max_fields: usize = 32;
 const max_key_bytes: usize = 256;
@@ -403,12 +404,25 @@ test "PartialObject caps long strings on valid UTF-8 boundaries and survives mal
 }
 
 test "fuzz partial JSON snapshots across chunk boundaries" {
-    const helpers = @import("../testing.zig");
     try helpers.fuzzBytes(8192, checkSnapshots, &.{
         "\x00{\"name\":\"€\\n\\u00e9\",\"x\":[{}],\"n\":-3.5e2}",
         "\x02{\"path\":\"old\",\"path\":\"new",
         "\x7f{\"text\":\"" ++ @as([4095]u8, @splat('a')) ++ "€\"}",
     });
+}
+
+fn feedWhole(arena: Allocator, text: []const u8) anyerror!void {
+    var partial: PartialObject = .init(arena);
+    partial.feed("{\"a\":");
+    partial.feed(text);
+    _ = try partial.snapshot(arena);
+}
+
+test "the cost of partial JSON grows with the length of the input" {
+    const tokens = [_][]const u8{
+        "[", "]", "{\"a\":", "}", "1,", ",", "\"a\",", "\"", "\\n", "\\u0061", "\"b\":1,", " ",
+    };
+    try helpers.growth.expectLinear(feedWhole, testing.io, &tokens);
 }
 
 fn checkSnapshots(input: []const u8) !void {
