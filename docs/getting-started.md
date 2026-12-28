@@ -63,7 +63,7 @@ Clients interact with a core through `attach`, `subscribe`, `replay`, and `searc
 
 - `attach` registers an interactive UI. Its response holds the session snapshot. An attached UI can answer dialogs and run actions. Any client can restart or stop the core or stop a background job.
 - `subscribe` streams an agent's live events (status, actions, and future transcript messages). A client can subscribe to several agents, or omit `agent` to subscribe to all of them. Pass `events` to receive only the listed messages, such as `["notice", "dialog_opened"]`. Pass `stream: false` to receive finished `reply` messages instead of streaming deltas and tool output. A client also receives the session's events that a subscription selects, such as notices, dialogs, and agent changes, once each.
-- `replay` sends an agent's past transcript framed by `replay_started` and `replay_ended`, plus any active run state when the page reaches the end of the transcript. Each finished reply is one `reply` message. Passing `stream: false` leaves out the reply in progress and tool output. Passing `limit` replays the latest entries. `replay_ended` reports the first and last ID of the page in `from` and `to`. Passing `from` or `to` limits the replay to the entries from or up to a given ID, inclusive.
+- `replay` sends an agent's past transcript framed by `replay_started` and `replay_ended`, plus any active turn state when the page reaches the end of the transcript. Each finished reply is one `reply` message. Passing `stream: false` leaves out the reply in progress and tool output. Passing `limit` replays the latest entries. `replay_ended` reports the first and last ID of the page in `from` and `to`. Passing `from` or `to` limits the replay to the entries from or up to a given ID, inclusive.
 - `search` finds entries in the transcripts of one agent or of every agent in the session. See [Search the transcripts](protocol.md#search-the-transcripts).
 
 A UI can pipeline `attach`, `subscribe`, and `replay` in that order. Send `subscribe` before `replay` so the client misses no live events between the snapshot and the subscription. A replayed page replaces the entries that the client has for the same IDs. A watch-only client subscribes (and optionally replays) without attaching.
@@ -77,6 +77,6 @@ When a core that ran a saved session stops and starts again, any unfinished tool
 
 ## Queued prompts
 
-Prompts submitted while a run is active wait in a queue. Jig sends queued prompts with the next tool results. If the reply has no tool calls, Jig sends the queued prompts next, in the same run.
+Prompts submitted while a turn is active wait in a queue. Jig sends queued prompts with the next tool results. If the reply has no tool calls, Jig sends the queued prompts next, in the same turn.
 
-A UI can send the queued prompts now with the `send_now` action, or return them to the editor with `recall` while the run continues. The `interrupt` action stops the run and also returns them to the editor. [Core actions](keys.md#core-actions) lists these actions.
+A UI can send the queued prompts now with the `send_now` action, or return them to the editor with `recall` while the turn continues. The `interrupt` action stops the turn and also returns them to the editor. [Core actions](keys.md#core-actions) lists these actions.

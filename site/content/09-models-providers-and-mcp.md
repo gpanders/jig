@@ -1,6 +1,6 @@
 # 9. Models, providers, and MCP
 
-jig talks to the outside world in two ways: it sends requests to model providers, and it connects to MCP servers for more tools. This section explains how jig keeps both behind simple interfaces, and how it keeps a slow or failing service from blocking a run.
+jig talks to the outside world in two ways: it sends requests to model providers, and it connects to MCP servers for more tools. This section explains how jig keeps both behind simple interfaces, and how it keeps a slow or failing service from blocking a turn.
 
 ## One interface for every provider
 

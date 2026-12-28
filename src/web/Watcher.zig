@@ -18,7 +18,7 @@ const State = protocol.SessionInfo.State;
 /// How often to look for new cores and changed states. A state that ends
 /// sooner can be missed.
 const interval: Io.Duration = .fromSeconds(2);
-/// A shorter run ends without a notification.
+/// A shorter turn ends without a notification.
 const long_run_ms = 30 * std.time.ms_per_s;
 const max_line_bytes = 64 << 20;
 /// The most alerts of a session that wait to be sent.
@@ -57,7 +57,7 @@ pub const Change = enum {
 const Progress = struct {
     /// Null before the first observation.
     state: ?State = null,
-    /// When the current run was first seen.
+    /// When the current turn was first seen.
     run_ms: ?i64 = null,
     /// Whether the session started while the watcher was watching.
     fresh: bool,
@@ -86,7 +86,7 @@ const Live = struct {
     ended: bool = false,
     dialogs: std.ArrayList(Dialog) = .empty,
     running: std.ArrayList([]const u8) = .empty,
-    /// The error of the root's last run. Null unless that run failed.
+    /// The error of the root's last turn. Null unless that turn failed.
     failure: ?[]const u8 = null,
     alerts: std.ArrayList(protocol.Notice.Alert) = .empty,
     /// The time of the newest notice received.

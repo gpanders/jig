@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type AgentRun, idleRun } from "../src/live.ts";
+import { type AgentTurn, idleTurn } from "../src/live.ts";
 import type { Agent } from "$protocol";
 import {
   MAX_FINISHED_AGENTS,
@@ -9,7 +9,7 @@ import {
   visibleFinishedAgents,
 } from "../src/sidebar/agents.ts";
 
-const running: AgentRun = { ...idleRun, started_ms: 1 };
+const running: AgentTurn = { ...idleTurn, started_ms: 1 };
 
 function makeAgent(num: number, parent = "s1"): Agent {
   return {
@@ -25,8 +25,8 @@ function makeAgent(num: number, parent = "s1"): Agent {
   };
 }
 
-function runsOf(runs: Record<string, AgentRun>): (id: string) => AgentRun {
-  return (id) => runs[id] ?? idleRun;
+function runsOf(runs: Record<string, AgentTurn>): (id: string) => AgentTurn {
+  return (id) => runs[id] ?? idleTurn;
 }
 
 test("separates active children from quiescent finished children", () => {
@@ -67,9 +67,9 @@ test("treats busy, blocked, retrying, failed, and currently viewed children as a
     makeAgent(6, "s1"),
   ];
   const runs = runsOf({
-    "s1/2": { ...idleRun, waiting: "Waiting for input" },
-    "s1/3": { ...idleRun, retry: { attempt: 1, max_attempts: 3, next_attempt_ms: 500, reason: "429", compaction: false } },
-    "s1/4": { ...idleRun, failure: "boom" },
+    "s1/2": { ...idleTurn, waiting: "Waiting for input" },
+    "s1/3": { ...idleTurn, retry: { attempt: 1, max_attempts: 3, next_attempt_ms: 500, reason: "429", compaction: false } },
+    "s1/4": { ...idleTurn, failure: "boom" },
   });
   const { active, finished } = partitionAgents(agents, "s1", "s1/5", new Set(["s1/1"]), runs);
   assert.deepEqual(active.map((r) => r.agent.id), ["s1/1", "s1/2", "s1/3", "s1/4", "s1/5"]);
@@ -138,8 +138,8 @@ test("partitionPickerAgents orders urgent active agents and root ahead of newest
     { ...makeAgent(5), hidden: true },
   ];
   const runs = runsOf({
-    "s1/2": { ...idleRun, started_ms: 200 },
-    "s1/3": { ...idleRun, waiting: "Allow?" },
+    "s1/2": { ...idleTurn, started_ms: 200 },
+    "s1/3": { ...idleTurn, waiting: "Allow?" },
   });
   const { active, finished, hidden } = partitionPickerAgents(agents, "s1", "s1", new Set(), runs);
   assert.deepEqual(active.map((a) => a.id), ["s1/3", "s1/2", "s1"]);

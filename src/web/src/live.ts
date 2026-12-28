@@ -6,7 +6,7 @@ export const liveTitles: Record<LiveState, string> = {
   working: "Working",
   idle: "Idle",
   blocked: "Waiting for you",
-  error: "The last run failed",
+  error: "The last turn failed",
 };
 
 /** Unified session/tab indicator state, mirroring the TUI's program status. */
@@ -20,7 +20,7 @@ export interface ProgramStatus {
 export const programTitles: Record<ProgramState, string> = {
   blocked: "Waiting for you",
   working: "Working",
-  error: "The last run failed",
+  error: "The last turn failed",
   done: "Unread reply",
   jobs: "Idle with jobs running",
   idle: "Idle",
@@ -63,20 +63,20 @@ export function highestProgramState(states: Iterable<ProgramState>): ProgramStat
 }
 
 /** An agent's run as its lifecycle messages and open dialogs describe it. */
-export interface AgentRun {
-  /** When the current run started, or null while the agent is idle. */
+export interface AgentTurn {
+  /** When the current turn started, or null while the agent is idle. */
   started_ms: number | null;
   activity: { text: string; progress: number | null } | null;
   retry: Retry | null;
-  /** The error of the last run when it failed. */
+  /** The error of the last turn when it failed. */
   failure: string | null;
   /** The activity of the agent's oldest open dialog, or null when none is open. */
   waiting: string | null;
 }
 
-export const idleRun: AgentRun = { started_ms: null, activity: null, retry: null, failure: null, waiting: null };
+export const idleTurn: AgentTurn = { started_ms: null, activity: null, retry: null, failure: null, waiting: null };
 
-export function liveOf(run: AgentRun, jobs = 0): LiveStatus {
+export function liveOf(run: AgentTurn, jobs = 0): LiveStatus {
   if (run.waiting) return { state: "blocked", activity: run.waiting, jobs };
   if (run.started_ms != null) return { state: "working", activity: run.activity?.text ?? null, jobs };
   if (run.failure) return { state: "error", activity: run.failure, jobs };
@@ -85,8 +85,8 @@ export function liveOf(run: AgentRun, jobs = 0): LiveStatus {
 
 export type AgentStatus = "waiting" | "running" | "failed" | "jobs" | "idle";
 
-/** "waiting" while a dialog waits for the user, else "running" during a run, else "failed" after a failed run, else "jobs" when idle with running jobs, else "idle". */
-export function agentState(run: AgentRun, hasJobs = false): AgentStatus {
+/** "waiting" while a dialog waits for the user, else "running" during a turn, else "failed" after a failed turn, else "jobs" when idle with running jobs, else "idle". */
+export function agentState(run: AgentTurn, hasJobs = false): AgentStatus {
   if (run.waiting) return "waiting";
   if (run.started_ms != null) return "running";
   if (run.failure) return "failed";
@@ -100,17 +100,17 @@ export function stateLabel(state: string): string {
 }
 
 /** The agent's id, or "main" for the root, then its state and activity. */
-export function agentHint(agent: Agent, run: AgentRun, hasJobs = false): string {
+export function agentHint(agent: Agent, run: AgentTurn, hasJobs = false): string {
   const live = liveOf(run);
   const parts = [agent.parent ? agent.id : "main", stateLabel(agentState(run, hasJobs))];
   if (live.activity) parts.push(live.activity);
   return parts.join(" · ");
 }
 
-/** The footer status line for one pane, including elapsed time while a run is active. */
+/** The footer status line for one pane, including elapsed time while a turn is active. */
 export function statusLine(
   connectionLine: { text: string; kind: string } | null,
-  run: AgentRun,
+  run: AgentTurn,
   running: boolean,
   now: number,
 ): { text: string; kind: string } {

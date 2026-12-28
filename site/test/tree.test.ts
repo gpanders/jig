@@ -24,7 +24,7 @@ test("a parent with a busy child is idle but not quiescent", () => {
   assert.equal(root.jobs, 1);
 });
 
-test("a child that becomes quiescent ends its job and starts a run of its parent", () => {
+test("a child that becomes quiescent ends its job and starts a turn of its parent", () => {
   const tree = new Tree(module);
   tree.reset(2, 64);
   tree.prompt(0);

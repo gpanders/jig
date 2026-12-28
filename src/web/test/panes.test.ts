@@ -45,7 +45,7 @@ function setup() {
   return { connection, sent, dones, panes, open, attach };
 }
 
-test("a pane follows the run state that the attach result holds for its agent", () => {
+test("a pane follows the turn state that the attach result holds for its agent", () => {
   const { connection, open, attach } = setup();
   const main = open("s");
   const child = open("s/1");
@@ -60,10 +60,10 @@ test("a pane follows the run state that the attach result holds for its agent", 
     },
   ]);
   assert.equal(main.feed.running, false);
-  assert.equal(connection.run("s").failure, "boom");
+  assert.equal(connection.turn("s").failure, "boom");
   assert.equal(child.feed.running, true);
-  assert.equal(connection.run("s/1").started_ms, 5);
-  assert.equal(connection.run("s/1").activity?.text, "Reading");
+  assert.equal(connection.turn("s/1").started_ms, 5);
+  assert.equal(connection.turn("s/1").activity?.text, "Reading");
 });
 
 function texts(pane: Pane) {
@@ -196,26 +196,26 @@ test("an agent update sets the agent's run, its activity and how it ended", () =
     method: "agent_updated",
     params: { agent, state: { calls: 1, active_ms: 5, started_ms: 5, ended: null, activity: { text: "Reading", progress: null }, retry: null } },
   });
-  assert.equal(connection.run("s").started_ms, 5);
-  assert.equal(connection.run("s").activity?.text, "Reading");
+  assert.equal(connection.turn("s").started_ms, 5);
+  assert.equal(connection.turn("s").activity?.text, "Reading");
   assert.equal(main.feed.running, true);
   connection.handle({
     method: "agent_updated",
     params: { agent, state: { calls: 1, active_ms: 5, started_ms: null, ended: { reason: "failed", time: 6, error: "boom\nmore" }, activity: null, retry: null } },
   });
-  assert.equal(connection.run("s").activity, null);
-  assert.equal(connection.run("s").failure, "boom");
+  assert.equal(connection.turn("s").activity, null);
+  assert.equal(connection.turn("s").failure, "boom");
   assert.equal(main.feed.running, false);
 });
 
-test("a removed agent takes its run and jobs with it", () => {
+test("a removed agent takes its turn and jobs with it", () => {
   const { connection, attach } = setup();
   attach();
   const job = { id: "s/7", agent: "s/1", tool: "bash", label: "sleep", started_ms: 1, status: null };
   connection.handle({ method: "job_started", params: job });
   connection.handle({ method: "agent_removed", params: "s/1" });
   assert.equal(connection.known("s/1"), false);
-  assert.equal(connection.runs.has("s/1"), false);
+  assert.equal(connection.turns.has("s/1"), false);
   assert.equal(connection.jobs.size, 0);
 });
 
@@ -229,12 +229,12 @@ test("a dialog marks only the agent that owns it as waiting", () => {
   const { connection, attach } = setup();
   attach();
   connection.handle({ method: "dialog_opened", params: { id: 1, agent: "", activity: "Pick one", questions: [] } });
-  assert.equal(connection.run("s").waiting, null);
-  assert.equal(connection.run("s/1").waiting, null);
+  assert.equal(connection.turn("s").waiting, null);
+  assert.equal(connection.turn("s/1").waiting, null);
 
   connection.handle({ method: "dialog_opened", params: { id: 2, agent: "s/1", activity: "Approve plan", questions: [] } });
-  assert.equal(connection.run("s").waiting, null);
-  assert.equal(connection.run("s/1").waiting, "Approve plan");
+  assert.equal(connection.turn("s").waiting, null);
+  assert.equal(connection.turn("s/1").waiting, "Approve plan");
 });
 
 test("the root's messages reach a pane on it under either of its ids", () => {
@@ -354,7 +354,7 @@ test("agentless prompts_returned restores text to the focused pane and disconnec
   connection.handle({ method: "dialog_opened", params: { id: 1, agent: "s", activity: "Waiting for review", questions: [] } });
   connection.handle({ method: "dialog_opened", params: { id: 2, agent: "s", activity: "Waiting for input", questions: [] } });
   assert.equal(connection.dialogs.length, 2);
-  assert.equal(connection.run("s").waiting, "Waiting for review");
+  assert.equal(connection.turn("s").waiting, "Waiting for review");
   connection.disconnect();
   assert.equal(connection.dialogs.length, 0);
   const before = sent.length;
@@ -626,7 +626,7 @@ test("groupProgramState and reconcileStatusUnread track unread replies without s
   assert.deepEqual([...unread], []);
 });
 
-test("a run that finishes in view stays read when its status arrives later", (t) => {
+test("a turn that finishes in view stays read when its status arrives later", (t) => {
   Object.assign(globalThis, { document: { hidden: false } });
   t.after(() => Reflect.deleteProperty(globalThis, "document"));
   const working = { s9: { state: "working" as const, activity: "Run" } };

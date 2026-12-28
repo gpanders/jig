@@ -83,21 +83,21 @@ pub const Event = union(enum) {
 };
 
 /// The action `name` of `tool` when the call runs and offers it.
-/// An agent's run state, as `running`, `idle`, `activity` and `retry`
+/// An agent's turn state, as `running`, `idle`, `activity` and `retry`
 /// report it.
-const AgentRun = struct {
-    /// When its run started, in Unix milliseconds. Null while idle.
+const AgentTurn = struct {
+    /// When its turn started, in Unix milliseconds. Null while idle.
     started_ms: ?i64 = null,
     activity: ?protocol.Activity = null,
     retry: ?protocol.Retry = null,
-    /// The first line of the first error of its last run.
+    /// The first line of the first error of its last turn.
     failure: ?[]const u8 = null,
-    /// The number of tool calls in its current or last run.
+    /// The number of tool calls in its current or last turn.
     calls: u32 = 0,
     /// Unix milliseconds when it was last active. 0 when unknown.
     active_ms: i64 = 0,
 
-    fn deinit(self: AgentRun, gpa: std.mem.Allocator) void {
+    fn deinit(self: AgentTurn, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
     }
 };
@@ -247,7 +247,7 @@ pub const Tui = struct {
     /// Whether the terminal has the focus. One that does not report focus
     /// counts as having it.
     focused: bool = true,
-    /// True after a run finishes cleanly until user input or the next run.
+    /// True after a turn finishes cleanly until user input or the next turn.
     done: bool = false,
     /// Last reported terminal status and its message buffer.
     reported: ?ProgramStatus = null,
@@ -340,8 +340,8 @@ pub const Tui = struct {
     switch_target: ?SwitchTarget = null,
     /// The child agents that run, each after the agent that started it.
     agents: std.ArrayList(protocol.Agent) = .empty,
-    /// The run state of each agent that reported one, by agent id. Owned.
-    runs: std.array_hash_map.String(AgentRun) = .empty,
+    /// The turn state of each agent that reported one, by agent id. Owned.
+    turns: std.array_hash_map.String(AgentTurn) = .empty,
     /// Background jobs in the session (running and ended), oldest first.
     jobs: std.ArrayList(protocol.Job) = .empty,
     /// Selected index in the ordered jobs list while `jobs` mode is active.
@@ -631,7 +631,7 @@ pub const Tui = struct {
         if (self.window_title) |title| self.gpa.free(title);
         self.clearAgents();
         self.agents.deinit(self.gpa);
-        self.runs.deinit(self.gpa);
+        self.turns.deinit(self.gpa);
         self.keymap.deinit(self.gpa);
         self.gpa.destroy(self);
     }
@@ -1158,7 +1158,7 @@ pub const Tui = struct {
     pub fn programStatus(self: *const Tui) ProgramStatus {
         const agent = self.agentOf(self.pane.feed);
         if (self.waitingOn(agent)) |text| return .{ .state = .blocked, .msg = text, .app = app_name };
-        if (self.runOf(agent).started_ms != null) return self.working();
+        if (self.turnOf(agent).started_ms != null) return self.working();
         if (self.pane.feed.failure) |text| return .{ .state = .@"error", .msg = text, .app = app_name };
         if (self.done) return .{ .state = .done, .app = app_name };
         if (self.pane.feed.activity.current() != null) return self.working();
@@ -1170,13 +1170,13 @@ pub const Tui = struct {
         return .{ .state = .working, .msg = activity.text, .progress = activity.progress, .app = app_name };
     }
 
-    /// Takes ownership of `status`. The spinner follows the run, not the
+    /// Takes ownership of `status`. The spinner follows the turn, not the
     /// submit.
     /// Shows the core's activity when its timing allows. Returns whether the
     /// activity that shows changed.
     fn showActivity(self: *Tui, feed: *Feed) !bool {
         const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        const wanted: ?ui_status.Activity = if (self.feedRun(feed).activity) |activity|
+        const wanted: ?ui_status.Activity = if (self.feedTurn(feed).activity) |activity|
             .{ .text = activity.text, .progress = activity.progress }
         else
             null;
@@ -1744,7 +1744,7 @@ pub const Tui = struct {
                         } else {
                             self.resetTranscript(feed, .keep_notices);
                             feed.loading = null;
-                            feed.transcript.running = self.feedRun(feed).started_ms != null;
+                            feed.transcript.running = self.feedTurn(feed).started_ms != null;
                             if (feed == self.pane.feed) self.cancelPendingKeys();
                         }
                         feed.replaying = true;
@@ -2080,7 +2080,7 @@ pub const Tui = struct {
                     const prompt = sent.prompt.?;
                     defer prompt.deinit(self.gpa);
                     if (prompt.feed) |feed| {
-                        if (self.feedRun(feed).started_ms == null) self.toBottom(feed);
+                        if (self.feedTurn(feed).started_ms == null) self.toBottom(feed);
                     }
                 },
                 .sandbox_run => |checked| checked.deinit(self.gpa),
@@ -2351,10 +2351,10 @@ pub const Tui = struct {
     }
 
     fn syncFeedRun(self: *Tui, feed: *Feed) !void {
-        const agent_run = self.feedRun(feed);
-        feed.transcript.setRunning(agent_run.started_ms != null);
+        const agent_turn = self.feedTurn(feed);
+        feed.transcript.setRunning(agent_turn.started_ms != null);
         if (feed.failure) |text| self.gpa.free(text);
-        feed.failure = if (agent_run.failure) |text| try self.gpa.dupe(u8, text) else null;
+        feed.failure = if (agent_turn.failure) |text| try self.gpa.dupe(u8, text) else null;
         _ = try self.showActivity(feed);
     }
 
@@ -2401,7 +2401,7 @@ pub const Tui = struct {
     fn finishPage(self: *Tui, feed: *Feed, page: protocol.ReplayPage) !void {
         const settled = if (feed.loading) |loading| loading.settled(page) else page;
         feed.loading = null;
-        const splice = try feed.transcript.finishPage(settled, self.feedRun(feed).started_ms != null);
+        const splice = try feed.transcript.finishPage(settled, self.feedTurn(feed).started_ms != null);
         self.applySplice(feed, splice);
     }
 
@@ -3162,7 +3162,7 @@ pub const Tui = struct {
     const SubmitMode = enum { normal, interrupt };
 
     /// Sends the prompt in the editor to the core, or keeps it in the editor
-    /// and reports why not. With `.interrupt`, interrupts an active run
+    /// and reports why not. With `.interrupt`, interrupts an active turn
     /// without a notice so the prompt sends immediately.
     fn submit(self: *Tui, mode: SubmitMode) !void {
         if (self.pane.feed.surface != null) return;
@@ -3268,7 +3268,7 @@ pub const Tui = struct {
             pane.bar = try self.paneBar(arena, pane.feed, now_ms, &changes_at);
             pane.view.retry_text = if (self.restart_state != .none)
                 try formatRestartPending(arena, self.restart_state, self.restart_reason orelse "")
-            else if (self.feedRun(pane.feed).retry) |retry|
+            else if (self.feedTurn(pane.feed).retry) |retry|
                 try formatRetry(arena, retry, now_ms, &changes_at)
             else
                 null;
@@ -3349,7 +3349,7 @@ pub const Tui = struct {
             const agent = self.agentOf(feed);
             if (self.waitingOn(agent) != null) {
                 states.blocked = true;
-            } else if (self.feedRun(feed).started_ms != null or feed.activity.current() != null) {
+            } else if (self.feedTurn(feed).started_ms != null or feed.activity.current() != null) {
                 states.working = true;
             } else {
                 if (feed.failure != null) states.@"error" = true;
@@ -3377,7 +3377,7 @@ pub const Tui = struct {
         if (feed.surface != null) return .surface;
         const agent = self.agentOf(feed);
         if (self.waitingOn(agent) != null) return .waiting;
-        if (self.feedRun(feed).started_ms != null) return .running;
+        if (self.feedTurn(feed).started_ms != null) return .running;
         if (feed.failure != null) return .failed;
         if (feed.unseen) return .done;
         if (self.hasRunningJobs(agent)) return .jobs;
@@ -3411,7 +3411,7 @@ pub const Tui = struct {
         }
         const agent = self.agentInfo(feed);
         const title = self.agentLabel(feed);
-        const agent_run = self.feedRun(feed);
+        const agent_turn = self.feedTurn(feed);
         var spans: std.ArrayList(row_view.Span) = .empty;
         if (agent) |found| {
             try spans.append(arena, .{
@@ -3419,7 +3419,7 @@ pub const Tui = struct {
                 .style = .{ .role = .muted },
             });
         }
-        if (agent_run.started_ms) |started| {
+        if (agent_turn.started_ms) |started| {
             const elapsed = try ui_status.formatElapsed(arena, now_ms - started);
             try spans.append(arena, .{
                 .text = if (spans.items.len > 0) try arena.print(" \u{b7} {s}", .{elapsed}) else elapsed,
@@ -4338,7 +4338,7 @@ pub const Tui = struct {
             self.agents.orderedRemove(index).deinit(self.gpa);
             break;
         }
-        if (self.runs.fetchOrderedRemove(id)) |removed| {
+        if (self.turns.fetchOrderedRemove(id)) |removed| {
             self.gpa.free(removed.key);
             removed.value.deinit(self.gpa);
         }
@@ -4387,19 +4387,19 @@ pub const Tui = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const agent_run = self.runOf(agent.id);
+        const agent_turn = self.turnOf(agent.id);
         const state = if (self.waitingOn(agent.id)) |text|
             text
-        else if (agent_run.started_ms != null)
-            if (agent_run.activity) |activity| activity.text else "running"
-        else if (agent_run.failure != null)
+        else if (agent_turn.started_ms != null)
+            if (agent_turn.activity) |activity| activity.text else "running"
+        else if (agent_turn.failure != null)
             "failed"
         else
             stateLabel(self.hasRunningJobs(agent.id));
-        const calls = switch (agent_run.calls) {
+        const calls = switch (agent_turn.calls) {
             0 => "",
             1 => " \u{b7} 1 call",
-            else => try arena.print(" \u{b7} {d} calls", .{agent_run.calls}),
+            else => try arena.print(" \u{b7} {d} calls", .{agent_turn.calls}),
         };
         const generation = feed.transcript.generation;
         try feed.transcript.setAgentLine(agent.call_id, try arena.print("{s}{s}", .{ state, calls }));
@@ -5269,22 +5269,22 @@ pub const Tui = struct {
     }
 
     fn clearRuns(self: *Tui) void {
-        for (self.runs.keys(), self.runs.values()) |id, agent_run| {
+        for (self.turns.keys(), self.turns.values()) |id, agent_turn| {
             self.gpa.free(id);
-            agent_run.deinit(self.gpa);
+            agent_turn.deinit(self.gpa);
         }
-        self.runs.clearRetainingCapacity();
+        self.turns.clearRetainingCapacity();
     }
 
-    /// The run state of the agent `id`.
-    fn runOf(self: *const Tui, id: []const u8) AgentRun {
-        return self.runs.get(id) orelse .{};
+    /// The turn state of the agent `id`.
+    fn turnOf(self: *const Tui, id: []const u8) AgentTurn {
+        return self.turns.get(id) orelse .{};
     }
 
-    /// The run state of the agent that `feed` follows.
-    fn feedRun(self: *const Tui, feed: *const Feed) AgentRun {
+    /// The turn state of the agent that `feed` follows.
+    fn feedTurn(self: *const Tui, feed: *const Feed) AgentTurn {
         if (feed.surface != null) return .{};
-        return self.runOf(self.agentOf(feed));
+        return self.turnOf(self.agentOf(feed));
     }
 
     fn clearSurfaces(self: *Tui) void {
@@ -5627,12 +5627,12 @@ pub const Tui = struct {
         return null;
     }
 
-    /// The run state of the agent `id`, which it adds when missing.
-    fn runFor(self: *Tui, id: []const u8) !*AgentRun {
-        const entry = try self.runs.getOrPut(self.gpa, id);
+    /// The turn state of the agent `id`, which it adds when missing.
+    fn turnFor(self: *Tui, id: []const u8) !*AgentTurn {
+        const entry = try self.turns.getOrPut(self.gpa, id);
         if (!entry.found_existing) {
             entry.key_ptr.* = self.gpa.dupe(u8, id) catch |err| {
-                self.runs.swapRemoveAt(entry.index);
+                self.turns.swapRemoveAt(entry.index);
                 return err;
             };
             entry.value_ptr.* = .{};
@@ -5685,8 +5685,8 @@ pub const Tui = struct {
         }
     }
 
-    fn copyRun(self: *Tui, state: protocol.AgentState) !AgentRun {
-        var copy: AgentRun = .{
+    fn copyTurn(self: *Tui, state: protocol.AgentState) !AgentTurn {
+        var copy: AgentTurn = .{
             .started_ms = state.started_ms,
             .calls = state.calls,
             .active_ms = state.active_ms,
@@ -5702,14 +5702,14 @@ pub const Tui = struct {
         return copy;
     }
 
-    /// Applies the run state of the agent `id`. Copies what it keeps.
+    /// Applies the turn state of the agent `id`. Copies what it keeps.
     fn useState(self: *Tui, id: []const u8, state: protocol.AgentState) !void {
-        const known = self.runs.contains(id);
-        const agent_run = try self.runFor(id);
-        const was_running = agent_run.started_ms != null;
-        const next = try self.copyRun(state);
-        agent_run.deinit(self.gpa);
-        agent_run.* = next;
+        const known = self.turns.contains(id);
+        const agent_turn = try self.turnFor(id);
+        const was_running = agent_turn.started_ms != null;
+        const next = try self.copyTurn(state);
+        agent_turn.deinit(self.gpa);
+        agent_turn.* = next;
         if (state.started_ms != null) {
             if (!was_running) try self.onRunning(id);
         } else if (state.ended) |ended| if (was_running or !known) {
@@ -6137,7 +6137,7 @@ pub const Tui = struct {
         for (self.dialogs.open.items) |shown| {
             if (shown.source == .core) return .blocked;
         }
-        var it = self.runs.iterator();
+        var it = self.turns.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.started_ms == null) continue;
             if (self.isHiddenAgent(entry.key_ptr.*)) continue;
@@ -6481,7 +6481,7 @@ pub const Tui = struct {
         var finished_total: usize = 0;
         var hidden_total: usize = 0;
         for (self.agents.items, 0..) |agent, order| {
-            const agent_run = self.runOf(agent.id);
+            const agent_turn = self.turnOf(agent.id);
             const is_current = std.mem.eql(u8, agent.id, current_agent);
             const is_hidden = agent.hidden and !is_current;
             if (is_hidden) hidden_total += 1;
@@ -6489,19 +6489,19 @@ pub const Tui = struct {
             const is_root = agent.parent.len == 0 or std.mem.eql(u8, agent.id, session_id);
             const tier: u8 = if (self.waitingOn(agent.id) != null)
                 0
-            else if (agent_run.started_ms != null)
+            else if (agent_turn.started_ms != null)
                 1
             else if (self.hasRunningJobs(agent.id))
                 2
-            else if (agent_run.failure != null or is_current or is_root)
+            else if (agent_turn.failure != null or is_current or is_root)
                 3
             else
                 4;
             if (tier == 4) finished_total += 1;
-            const active_ms: i64 = if (agent_run.active_ms > 0)
-                agent_run.active_ms
+            const active_ms: i64 = if (agent_turn.active_ms > 0)
+                agent_turn.active_ms
             else
-                agent_run.started_ms orelse 0;
+                agent_turn.started_ms orelse 0;
             entries.appendAssumeCapacity(.{ .agent = agent, .tier = tier, .active_ms = active_ms, .order = order });
         }
         std.sort.heap(Entry, entries.items, {}, lessThan);
@@ -6519,14 +6519,14 @@ pub const Tui = struct {
             try choices.append(arena, .{ .agent = agent.id });
             const short_id = try shortAgentId(arena, session_id, agent.id);
             const is_current = std.mem.eql(u8, agent.id, current_agent);
-            const agent_run = self.runOf(agent.id);
+            const agent_turn = self.turnOf(agent.id);
             const state_badge = if (entry.tier == 0)
                 "waiting"
             else if (entry.tier == 1)
                 "running"
             else if (entry.tier == 2)
                 "jobs"
-            else if (agent_run.failure != null)
+            else if (agent_turn.failure != null)
                 "failed"
             else
                 "idle";
@@ -6541,9 +6541,9 @@ pub const Tui = struct {
             var detail: std.Io.Writer.Allocating = .init(arena);
             try detail.writer.writeAll(short_id);
             if (agent.name.len > 0) try detail.writer.print(" \u{00b7} {s}", .{agent.name});
-            if (agent_run.activity) |activity| {
+            if (agent_turn.activity) |activity| {
                 try detail.writer.print(" \u{00b7} {s}", .{activity.text});
-            } else if (agent_run.failure) |failure| {
+            } else if (agent_turn.failure) |failure| {
                 try detail.writer.print(" \u{00b7} failed: {s}", .{failure});
             }
             if (entry.tier >= 3 and entry.active_ms > 0) {
@@ -9299,36 +9299,36 @@ const Harness = struct {
         try self.runAgent(self.tui.rootId(), test_started_ms, "");
     }
 
-    fn endRun(self: *Harness) !void {
+    fn endTurn(self: *Harness) !void {
         try self.idleAgent(self.tui.rootId());
     }
 
     /// Reports that the agent `agent` runs since `started_ms`, with the
     /// activity `activity` when it is not empty.
     fn runAgent(self: *Harness, agent: []const u8, started_ms: i64, activity: []const u8) !void {
-        var state: protocol.AgentState = .{ .started_ms = started_ms, .calls = self.tui.runOf(agent).calls };
+        var state: protocol.AgentState = .{ .started_ms = started_ms, .calls = self.tui.turnOf(agent).calls };
         if (activity.len > 0) state.activity = .{ .text = activity };
         try self.updateAgent(agent, state);
     }
 
     fn setActivity(self: *Harness, agent: []const u8, text: []const u8) !void {
-        const agent_run = self.tui.runOf(agent);
+        const agent_turn = self.tui.turnOf(agent);
         try self.updateAgent(agent, .{
-            .started_ms = agent_run.started_ms,
+            .started_ms = agent_turn.started_ms,
             .activity = if (text.len > 0) .{ .text = text } else null,
-            .calls = agent_run.calls,
+            .calls = agent_turn.calls,
         });
     }
 
     fn idleAgent(self: *Harness, agent: []const u8) !void {
         try self.updateAgent(agent, .{
             .ended = .{ .reason = .completed, .time = test_started_ms + 1 },
-            .calls = self.tui.runOf(agent).calls,
+            .calls = self.tui.turnOf(agent).calls,
         });
     }
 
     /// Applies an `agent_updated` with the agent's current metadata and
-    /// the run state `state`.
+    /// the turn state `state`.
     fn updateAgent(self: *Harness, id: []const u8, state: protocol.AgentState) !void {
         var agent: protocol.Agent = .{
             .id = id,
@@ -9491,7 +9491,7 @@ fn ctrl(codepoint: u21) Event {
     return .{ .key_press = .{ .codepoint = codepoint, .mods = .{ .ctrl = true } } };
 }
 
-test "ctrl c interrupts a run, else clears the prompt, else quits" {
+test "ctrl c interrupts a turn, else clears the prompt, else quits" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
@@ -9514,7 +9514,7 @@ test "ctrl c interrupts a run, else clears the prompt, else quits" {
     try testing.expectEqual(Tui.Outcome.quit, tui.outcome);
 }
 
-test "detach closes the TUI during a run without a request to the core" {
+test "detach closes the TUI during a turn without a request to the core" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -9530,7 +9530,7 @@ test "detach closes the TUI during a run without a request to the core" {
     try testing.expectEqual(sent, harness.sent.requests.items.len);
 }
 
-test "esc interrupts active run and otherwise goes to editor" {
+test "esc interrupts active turn and otherwise goes to editor" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
@@ -11424,7 +11424,7 @@ test "draining a full event queue wakes all blocked producers" {
     try testing.expectEqual(@as(usize, 2), drained_keys);
 }
 
-test "the TUI takes each agent's run state from the attach response" {
+test "the TUI takes each agent's turn state from the attach response" {
     var harness: Harness = undefined;
     harness.sent = .{};
     harness.answered = 0;
@@ -11451,10 +11451,10 @@ test "the TUI takes each agent's run state from the attach response" {
         },
     } });
 
-    const root = harness.tui.runOf("s");
+    const root = harness.tui.turnOf("s");
     try testing.expectEqual(null, root.started_ms);
     try testing.expectEqualStrings("boom", root.failure.?);
-    const child = harness.tui.runOf("s/1");
+    const child = harness.tui.turnOf("s/1");
     try testing.expectEqual(5, child.started_ms.?);
     try testing.expectEqualStrings("Reading", child.activity.?.text);
     try testing.expectEqual(40, child.activity.?.progress.?);
@@ -11752,7 +11752,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     while (call.held == .running) try harness.applyUntilTick();
     try testing.expectEqual(null, try harness.redrawDelay());
 
-    try harness.endRun();
+    try harness.endTurn();
     try harness.apply(.{ .job_started = try makeJob(gpa, "s1/1", "call", "bash", "ls", 0) });
     harness.tui.pane.view.job_rows = &.{};
     try testing.expectEqual(harness.untilStep(350), try harness.redrawDelay());
@@ -11949,7 +11949,7 @@ test "native kitty animations suppress fast redraw ticks for border spinners, to
     } });
     const call = harness.tui.pane.feed.transcript.items.items[0].tool;
     while (call.held == .running) try harness.applyUntilTick();
-    try harness.endRun();
+    try harness.endTurn();
 
     const job = try makeJob(gpa, "s1/1", "c1", "bash", "sleep 5", now);
     try harness.apply(.{ .job_started = job });
@@ -12751,7 +12751,7 @@ test "set_view sets the thinking and tools display, also while a dialog is open"
     try testing.expectEqualStrings("Unknown tools display \"open\"", items[items.len - 1].notice.text());
 }
 
-test "a prompt submitted during a run waits below the transcript and then runs" {
+test "a prompt submitted during a turn waits below the transcript and then runs" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
@@ -12799,7 +12799,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
 
     try harness.apply(.{ .user_message = .{ .id = 4, .queue_ref = 4, .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("two") });
-    try harness.endRun();
+    try harness.endTurn();
     try testing.expectEqual(@as(usize, 0), tui.pane.feed.queued.items.len);
     try testing.expectEqualStrings("second", tui.pane.feed.transcript.items.items[2].user.text);
 }
@@ -13056,7 +13056,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
 
     try testing.expectEqual(Tui.Outcome.core_ended, tui.outcome);
     try testing.expectEqualStrings("one\n\ntwo\n\ndraft", tui.pane.editor.slice());
-    try testing.expectEqual(null, tui.feedRun(tui.pane.feed).started_ms);
+    try testing.expectEqual(null, tui.feedTurn(tui.pane.feed).started_ms);
     const notice = tui.pane.feed.transcript.items.items[tui.pane.feed.transcript.items.items.len - 1].notice;
     try testing.expectEqual(.err, notice.kind);
     try testing.expectEqualStrings("the core stopped: warning: low\nerror: boom", notice.text());
@@ -14282,7 +14282,7 @@ test "messages_dropped clears stale usage from the footer while later usage rest
     try testing.expect(tui.screen.footer_rows[0][0].len > 0);
 }
 
-test "a replay brings back the prompts that wait and the run that goes on" {
+test "a replay brings back the prompts that wait and the turn that goes on" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -14302,7 +14302,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
 
     try testing.expectEqual(1, tui.pane.feed.queued.items.len);
     try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0].message.prompt.text);
-    try testing.expect(tui.feedRun(tui.pane.feed).started_ms != null);
+    try testing.expect(tui.feedTurn(tui.pane.feed).started_ms != null);
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
     try harness.apply(.{ .user_message = .{ .id = 8, .queue_ref = 8, .time = 0 } });
     const items = tui.pane.feed.transcript.items.items;
@@ -14432,10 +14432,10 @@ test "a detach stops the spinner of every pane" {
     try harness.runAgent("s/1", test_started_ms, "");
     try tui.focusPane(root);
     const child = tui.workspace.panes.items[1];
-    try testing.expect(harness.tui.feedRun(child.feed).started_ms != null);
+    try testing.expect(harness.tui.feedTurn(child.feed).started_ms != null);
 
     try reattach(&harness, "s");
-    try testing.expectEqual(null, harness.tui.feedRun(child.feed).started_ms);
+    try testing.expectEqual(null, harness.tui.feedTurn(child.feed).started_ms);
 }
 
 test "detach frees the core messages that arrive before its response" {
@@ -14578,13 +14578,13 @@ test "the TUI reports program status for working, blocked, error, done, and inte
     try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .@"error", .msg = "rate limited" }));
 
     try harness.startRun();
-    try harness.endRun();
+    try harness.endTurn();
     try testing.expectEqual(ProgramStatus.State.done, tui.programStatus().state);
     try harness.key('a');
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
 
     try harness.startRun();
-    try harness.endRun();
+    try harness.endTurn();
     try testing.expectEqual(ProgramStatus.State.done, tui.programStatus().state);
     try testing.expect(try tui.handle(.{ .paste = try dupe("hello") }));
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
@@ -14607,7 +14607,7 @@ test "the TUI reports program status for working, blocked, error, done, and inte
     try testing.expect(!tui.pane.feed.unseen);
 
     try harness.startRun();
-    try harness.endRun();
+    try harness.endTurn();
     try testing.expectEqual(ProgramStatus.State.done, tui.programStatus().state);
     try testing.expect(try tui.handle(.focus_in));
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
@@ -14650,7 +14650,7 @@ test "a status with a long message goes to the terminal once" {
     defer testing.allocator.free(long);
     @memset(long, 'x');
     try harness.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .err, long) });
-    try harness.endRun();
+    try harness.endTurn();
 
     try testing.expect(tui.nextStatus() != null);
     try testing.expect(tui.nextStatus() == null);
@@ -17897,7 +17897,7 @@ test "openAgentPicker lists hidden agents on demand and leaves out removed agent
     }
     try harness.apply(.{ .agent_removed = try dupe("s/3") });
     try testing.expectEqual(3, tui.agents.items.len);
-    try testing.expect(!tui.runs.contains("s/3"));
+    try testing.expect(!tui.turns.contains("s/3"));
     try tui.openAgentPicker();
     const first = tui.dialogs.top().?.dialog.questions[0].options;
     try testing.expectEqual(3, first.len);
@@ -18280,7 +18280,7 @@ test "openJob loads earlier replay pages until the job's tool call is found and 
     try harness.expectToast(.err, "Job call is not in this transcript");
 }
 
-test "an earlier page during an active run preserves running state and active tool grouping" {
+test "an earlier page during an active turn preserves running state and active tool grouping" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();

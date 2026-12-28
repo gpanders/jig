@@ -12,9 +12,9 @@ One code path for all agents keeps the core small. A feature built for the root 
 
 ## Nothing waits
 
-Spawning a child returns at once. The parent continues while the child runs. When the child finishes, its result arrives at the parent as a post from jig. If the parent is idle, the post starts a new run.
+Spawning a child returns at once. The parent continues while the child runs. When the child finishes, its result arrives at the parent as a post from jig. If the parent is idle, the post starts a new turn.
 
-Jig does this work with jobs. A job is a tool call that runs in the background, such as a long build. A call to `agent__spawn` is a job too. Its first step starts the child in the foreground. Its next step waits for the child in the background. An agent can check a job, read its output, wait for it, or stop it. Usually an agent does none of these. It ends its turn. The `job_end` post that reports the job's end starts its next run. A restart does not end the wait. The new core runs the job's wait step again (section 7).
+Jig does this work with jobs. A job is a tool call that runs in the background, such as a long build. A call to `agent__spawn` is a job too. Its first step starts the child in the foreground. Its next step waits for the child in the background. An agent can check a job, read its output, wait for it, or stop it. Usually an agent does none of these. It ends its turn. The `job_end` post that reports the job's end starts its next turn. A restart does not end the wait. The new core runs the job's wait step again (section 7).
 
 A model that blocks on a child loses its turn and cannot react to anything else. With background jobs, one agent can run several children at the same time and still answer the user.
 
@@ -32,7 +32,7 @@ Stopping a job that waits for a recipient stops the recipient.
 
 ## Children stay in the tree
 
-A child agent does not end when it finishes. It becomes idle and keeps its place and its ID. A later message starts a new run of the same conversation. A parent can send the same child more work later, such as one more test.
+A child agent does not end when it finishes. It becomes idle and keeps its place and its ID. A later message starts a new turn of the same conversation. A parent can send the same child more work later, such as one more test.
 
 A quiescent child can release its conversation from memory once no history query reads it. Jig reloads it from the journal (section 7) when the next message arrives. A large tree of quiescent children uses little memory.
 
@@ -46,15 +46,15 @@ Three operations end work early. They differ in what continues afterwards.
 
 | Operation | Ends | Continues |
 | --- | --- | --- |
-| Interrupt | The agent's current run. Queued prompts return to the UI. | The agent's jobs and child agents. |
-| Send now | The current step. The new message goes into the same run. | The run. |
+| Interrupt | The agent's current turn. Queued prompts return to the UI. | The agent's jobs and child agents. |
+| Send now | The current step. The new message goes into the same turn. | The turn. |
 | Stop | The run of the agent and of every busy agent below it, and their jobs. | Nothing below the agent. |
 
 Interrupt is the safe default. It is what `esc` does in the TUI. Use stop when work must not continue. Stopping the session stops every agent in it.
 
 After an interrupt or a stop, the agent is held until the user prompts it again. Messages, posts, and job results that arrive in the meantime wait for that prompt. Without the hold, a child's reply or a finished build would start the agent again a moment after the user stopped it. A message to a held agent opens no job. A run that runs out of memory or a compaction that fails also holds the agent, so a failure does not repeat in a loop.
 
-Each run has one abort signal. Model requests, tool calls, hooks, and network lookups in the run all check it, so an interrupt ends all of them promptly.
+Each turn has one abort signal. Model requests, tool calls, hooks, and network lookups in the turn all check it, so an interrupt ends all of them promptly.
 
 The figure below runs the real tree and agent state machines, compiled to WebAssembly. It steps through spawns, a limit, a refused interrupt, an interrupt, and a stop.
 

@@ -19,7 +19,7 @@ Copy any module to the configuration directory (`$XDG_CONFIG_HOME/jig`, default 
 | [tools/described_bash.lua](tools/described_bash.lua) | Extending a built-in tool's schema, prompt, and `rendercall`. |
 | [hooks/guard.lua](hooks/guard.lua) | Blocking commands in a `tool_call` hook. |
 | [hooks/redact.lua](hooks/redact.lua) | Redacting secrets in a `tool_result` hook. |
-| [hooks/timing.lua](hooks/timing.lua) | Sharing state between `run_start` and `run_end`, and calling `jig.notify`. |
+| [hooks/timing.lua](hooks/timing.lua) | Sharing state between `turn_start` and `turn_end`, and calling `jig.notify`. |
 | [hooks/project.lua](hooks/project.lua) | Finding a jj or git project root using custom extension events (`project.resolve`). |
 | [hooks/progress.lua](hooks/progress.lua) | Nudging an agent for a progress note using `ctx.history()` and `event.messages`. |
 | [hooks/changed-files.lua](hooks/changed-files.lua) | Noting the files that changed since the model read them, using `tool_result`, `jig.fs.stat()`, and `event.messages`. |

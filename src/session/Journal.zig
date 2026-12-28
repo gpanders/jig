@@ -408,7 +408,7 @@ pub const Var = struct {
 };
 
 /// The core restarted here. When `resume` is true, loading this journal
-/// continues the interrupted or paused run automatically.
+/// continues the interrupted or paused turn automatically.
 pub const Restart = struct {
     type: []const u8 = "restart",
     id: u32,
@@ -737,8 +737,8 @@ pub const Loaded = struct {
     leaf: ?u32,
     /// The newest record timestamp in Unix milliseconds, or 0 when unknown.
     last_time_ms: i64 = 0,
-    /// Whether the latest restart record asked the next core to resume the run.
-    resume_run: bool = false,
+    /// Whether the latest restart record asked the next core to resume the turn.
+    resume_turn: bool = false,
     restart_id: ?u64 = null,
     /// The jobs that the latest restart record asks the next core to resume.
     restart_jobs: []const Restart.Job = &.{},
@@ -3087,7 +3087,7 @@ fn parseLinearReader(
     errdefer if (last_request_model) |m| gpa.free(m);
     var last_request_usage: provider.Usage = .{};
     var last_time_ms: i64 = 0;
-    var resume_run = false;
+    var resume_turn = false;
     var restart_id: ?u64 = null;
     var restart_jobs: []const Restart.Job = &.{};
     errdefer deep.deinit(gpa, restart_jobs);
@@ -3169,7 +3169,7 @@ fn parseLinearReader(
                 };
                 try appendOwned(gpa, &history, record.id, try userMessage(arena, source, record));
                 last_time_ms = @max(last_time_ms, record.time);
-                resume_run = false;
+                resume_turn = false;
                 restart_id = null;
                 deep.deinit(gpa, restart_jobs);
                 restart_jobs = &.{};
@@ -3190,7 +3190,7 @@ fn parseLinearReader(
                 const placeholder: Message = .{ .assistant = .{ .text = "", .tool_calls = &.{} } };
                 try unparsed.append(gpa, &history, head.id, span, placeholder);
                 last_time_ms = @max(last_time_ms, head.time);
-                resume_run = false;
+                resume_turn = false;
                 restart_id = null;
                 deep.deinit(gpa, restart_jobs);
                 restart_jobs = &.{};
@@ -3212,7 +3212,7 @@ fn parseLinearReader(
                     const placeholder: Message = .{ .tool_result = .{ .call_id = "", .text = "" } };
                     try unparsed.append(gpa, &history, head.id, span, placeholder);
                     last_time_ms = @max(last_time_ms, head.time);
-                    resume_run = false;
+                    resume_turn = false;
                     restart_id = null;
                     deep.deinit(gpa, restart_jobs);
                     restart_jobs = &.{};
@@ -3270,7 +3270,7 @@ fn parseLinearReader(
                     return err;
                 };
                 try compact(gpa, &history, record);
-                resume_run = false;
+                resume_turn = false;
                 restart_id = null;
                 deep.deinit(gpa, restart_jobs);
                 restart_jobs = &.{};
@@ -3380,7 +3380,7 @@ fn parseLinearReader(
                         .text = record.text,
                     } };
                     try appendOwned(gpa, &history, record.id, message);
-                    resume_run = false;
+                    resume_turn = false;
                     restart_id = null;
                     deep.deinit(gpa, restart_jobs);
                     restart_jobs = &.{};
@@ -3399,7 +3399,7 @@ fn parseLinearReader(
                     };
                     return err;
                 };
-                resume_run = record.@"resume";
+                resume_turn = record.@"resume";
                 restart_id = record.restart_id;
                 const jobs = try deep.dupe(gpa, record.jobs);
                 deep.deinit(gpa, restart_jobs);
@@ -3464,7 +3464,7 @@ fn parseLinearReader(
             .used = used,
             .leaf = leaf,
             .last_time_ms = last_time_ms,
-            .resume_run = resume_run,
+            .resume_turn = resume_turn,
             .restart_id = restart_id,
             .restart_jobs = restart_jobs,
             .valid_len = valid_len,
@@ -3501,7 +3501,7 @@ fn parseBranched(
         for (posts.items) |post| freePost(gpa, post);
         posts.deinit(gpa);
     }
-    var resume_run = false;
+    var resume_turn = false;
     var restart_id: ?u64 = null;
     var jobs_view: []const Restart.Job = &.{};
     var last_time_ms: i64 = 0;
@@ -3538,13 +3538,13 @@ fn parseBranched(
         }
         if (try recordToMessage(arena, entry, source)) |item| {
             try appendOwned(gpa, &history, item.id, item.message);
-            resume_run = false;
+            resume_turn = false;
             restart_id = null;
             jobs_view = &.{};
         } else switch (entry) {
             .compaction => |record| {
                 try compact(gpa, &history, record);
-                resume_run = false;
+                resume_turn = false;
                 restart_id = null;
                 jobs_view = &.{};
             },
@@ -3558,7 +3558,7 @@ fn parseBranched(
             .surface => |record| try upsertLoadedSurface(gpa, &loaded_surfaces, record),
             .surface_remove => |record| removeLoadedSurface(gpa, &loaded_surfaces, record.surface),
             .restart => |record| {
-                resume_run = record.@"resume";
+                resume_turn = record.@"resume";
                 restart_id = record.restart_id;
                 jobs_view = record.jobs;
             },
@@ -3623,7 +3623,7 @@ fn parseBranched(
         .used = used,
         .leaf = file.leaf,
         .last_time_ms = last_time_ms,
-        .resume_run = resume_run,
+        .resume_turn = resume_turn,
         .restart_id = restart_id,
         .restart_jobs = restart_jobs,
         .valid_len = file.valid_len,
@@ -3802,7 +3802,7 @@ pub fn createDeferred(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: [
     };
 }
 
-/// Makes the file of a child agent's run in `dir`, the directory of the
+/// Makes the file of a child agent's turn in `dir`, the directory of the
 /// session `session_id`: `<session id>/agents/<agent id>.jsonl`. Fails
 /// with `error.PathAlreadyExists` when the file exists. Do not move the
 /// journal after this.
@@ -6047,7 +6047,7 @@ fn appendUsage(
 
 pub fn restart(
     self: *Journal,
-    resume_run: bool,
+    resume_turn: bool,
     restart_id: ?u64,
     jobs: []const Restart.Job,
 ) Error!void {
@@ -6055,7 +6055,7 @@ pub fn restart(
         .id = self.next_id,
         .parent = self.leaf,
         .time = self.now(),
-        .@"resume" = resume_run,
+        .@"resume" = resume_turn,
         .restart_id = restart_id,
         .jobs = jobs,
     });
@@ -8240,7 +8240,7 @@ test "a legacy restart without job arguments preserves session history" {
     try testing.expect(loaded.restart_jobs[0].args_json == null);
 }
 
-test "restart record carries resume_run and jobs until a new message or idle restart clears them" {
+test "restart record carries resume_turn and jobs until a new message or idle restart clears them" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8263,7 +8263,7 @@ test "restart record carries resume_run and jobs until a new message or idle res
         const bytes = try journal.snapshot(arena);
         var loaded = try parse(testing.allocator, bytes);
         defer loaded.deinit(testing.allocator);
-        try testing.expect(loaded.resume_run);
+        try testing.expect(loaded.resume_turn);
         try testing.expectEqual(3, loaded.history.len);
         try testing.expectEqual(1, loaded.restart_jobs.len);
         try testing.expectEqual(4, loaded.restart_jobs[0].id);
@@ -8278,7 +8278,7 @@ test "restart record carries resume_run and jobs until a new message or idle res
         const bytes = try journal.snapshot(arena);
         var loaded = try parse(testing.allocator, bytes);
         defer loaded.deinit(testing.allocator);
-        try testing.expect(!loaded.resume_run);
+        try testing.expect(!loaded.resume_turn);
         try testing.expectEqual(0, loaded.restart_jobs.len);
     }
 
@@ -8288,7 +8288,7 @@ test "restart record carries resume_run and jobs until a new message or idle res
         const bytes = try journal.snapshot(arena);
         var loaded = try parse(testing.allocator, bytes);
         defer loaded.deinit(testing.allocator);
-        try testing.expect(!loaded.resume_run);
+        try testing.expect(!loaded.resume_turn);
     }
 }
 
@@ -8384,7 +8384,7 @@ fn parseAnySession(text: []const u8) anyerror!void {
     try testing.expectEqual(loaded.valid_len, prefix.valid_len);
     try testing.expectEqual(loaded.leaf, prefix.leaf);
     try testing.expectEqual(loaded.added, prefix.added);
-    try testing.expectEqual(loaded.resume_run, prefix.resume_run);
+    try testing.expectEqual(loaded.resume_turn, prefix.resume_turn);
     try testing.expectEqualStrings(loaded.id, prefix.id);
     try testing.expectEqualDeep(loaded.cwd, prefix.cwd);
     try testing.expectEqualDeep(loaded.title, prefix.title);

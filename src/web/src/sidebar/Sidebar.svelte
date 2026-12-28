@@ -253,7 +253,7 @@
 
 {#snippet agentButton(row: AgentRow, info: SessionAgentInfo)}
   {@const key = rootId(row.agent.id)}
-  {@const live = liveOf(info.runOf(row.agent.id), info.busyAgents.get(key))}
+  {@const live = liveOf(info.turnOf(row.agent.id), info.busyAgents.get(key))}
   {@const program = programStatusOf(live, sidebar.unread.has(key))}
   <button
     type="button"
@@ -417,10 +417,10 @@
             {@const info = sidebar.sessionAgents[entry.id]}
             {@const hasChildren = Boolean(info && info.agents.some((agent) => agent.parent))}
             {@const agentsOpen = hasChildren && !sidebar.agentsClosed.has(entry.id)}
-            {@const shownStatus = agentsOpen && info ? liveOf(info.runOf(entry.id), info.busyAgents.get(entry.id)) : status}
+            {@const shownStatus = agentsOpen && info ? liveOf(info.turnOf(entry.id), info.busyAgents.get(entry.id)) : status}
             {@const program = programStatusOf(shownStatus, sidebar.unread.has(entry.id))}
             {@const agentGroups = agentsOpen && info
-              ? partitionAgents(info.agents, entry.id, current ? sidebar.viewing : null, info.busyAgents, info.runOf, sidebar.unread)
+              ? partitionAgents(info.agents, entry.id, current ? sidebar.viewing : null, info.busyAgents, info.turnOf, sidebar.unread)
               : null}
             {@const ws = workspaceLabel(entry.cwd, group.project)}
             {@const snippet = filterWords.length > 0 ? transcriptHits[entry.id] ?? "" : ""}

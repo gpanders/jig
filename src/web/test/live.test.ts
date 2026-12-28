@@ -1,23 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agentHint, agentState, highestProgramState, idleRun, liveOf, programStatusOf, stateLabel, statusLine } from "../src/live.ts";
+import { agentHint, agentState, highestProgramState, idleTurn, liveOf, programStatusOf, stateLabel, statusLine } from "../src/live.ts";
 
-const running = { ...idleRun, started_ms: 1 };
+const running = { ...idleTurn, started_ms: 1 };
 const reading = { ...running, activity: { text: "Reading", progress: null } };
 
 test("an agent's run gives its sidebar state and activity", () => {
-  assert.deepEqual(liveOf(idleRun), { state: "idle", activity: null, jobs: 0 });
+  assert.deepEqual(liveOf(idleTurn), { state: "idle", activity: null, jobs: 0 });
   assert.deepEqual(liveOf(reading, 2), { state: "working", activity: "Reading", jobs: 2 });
   assert.deepEqual(liveOf({ ...reading, waiting: "Waiting for review" }), { state: "blocked", activity: "Waiting for review", jobs: 0 });
-  assert.deepEqual(liveOf({ ...idleRun, failure: "overloaded" }), { state: "error", activity: "overloaded", jobs: 0 });
+  assert.deepEqual(liveOf({ ...idleTurn, failure: "overloaded" }), { state: "error", activity: "overloaded", jobs: 0 });
 });
 
 test("an agent's state is waiting, running, failed, jobs, or idle", () => {
-  assert.equal(agentState(idleRun), "idle");
-  assert.equal(agentState(idleRun, true), "jobs");
+  assert.equal(agentState(idleTurn), "idle");
+  assert.equal(agentState(idleTurn, true), "jobs");
   assert.equal(agentState(running), "running");
   assert.equal(agentState({ ...running, waiting: "Waiting for review" }), "waiting");
-  assert.equal(agentState({ ...idleRun, failure: "overloaded" }), "failed");
+  assert.equal(agentState({ ...idleTurn, failure: "overloaded" }), "failed");
 });
 
 test("an idle agent with running jobs shows as idle with jobs running", () => {
@@ -28,8 +28,8 @@ test("an idle agent with running jobs shows as idle with jobs running", () => {
 
 test("an agent's hint names it and shows its state and activity", () => {
   const agent = { id: "s/1", parent: "s/0", call_id: "c", name: "child", title: "", cwd: "/", model: "m", level: null };
-  assert.equal(agentHint(agent, idleRun), "s/1 · idle");
-  assert.equal(agentHint({ ...agent, parent: "" }, idleRun, true), "main · idle with jobs running");
+  assert.equal(agentHint(agent, idleTurn), "s/1 · idle");
+  assert.equal(agentHint({ ...agent, parent: "" }, idleTurn, true), "main · idle with jobs running");
   assert.equal(agentHint(agent, reading), "s/1 · running · Reading");
 });
 
@@ -58,7 +58,7 @@ test("statusLine appends elapsed run time to activity, waiting, and fallback wor
     text: "reconnecting",
     kind: "",
   });
-  assert.deepEqual(statusLine(null, idleRun, false, now), { text: "Ready", kind: "" });
+  assert.deepEqual(statusLine(null, idleTurn, false, now), { text: "Ready", kind: "" });
   assert.deepEqual(statusLine(null, { ...running, started_ms: started }, true, now), {
     text: "Working · 1m 05s",
     kind: "working",
@@ -76,11 +76,11 @@ test("statusLine appends elapsed run time to activity, waiting, and fallback wor
     { text: "Waiting for review · 1m 05s", kind: "blocked" },
   );
   assert.deepEqual(
-    statusLine(null, { ...idleRun, waiting: "Waiting for review" }, false, now),
+    statusLine(null, { ...idleTurn, waiting: "Waiting for review" }, false, now),
     { text: "Waiting for review", kind: "blocked" },
   );
   assert.deepEqual(
-    statusLine(null, { ...idleRun, activity: { text: "Loading", progress: null } }, false, now),
+    statusLine(null, { ...idleTurn, activity: { text: "Loading", progress: null } }, false, now),
     { text: "Loading", kind: "working" },
   );
 });

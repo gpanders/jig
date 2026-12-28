@@ -1683,7 +1683,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
     const policies: ?*shims.Policies = if (options.shim_set) |set| @ptrCast(@alignCast(set.decider.ctx)) else null;
     var jobs: tools.Jobs = .init(init.gpa, io);
     defer jobs.deinit();
-    const resume_run = if (options.earlier.*) |loaded_session| loaded_session.resume_run else false;
+    const resume_turn = if (options.earlier.*) |loaded_session| loaded_session.resume_turn else false;
     const core = try Core.init(init.gpa, io, .{
         .environ = options.environ,
         .sandbox = options.sandbox,
@@ -1819,11 +1819,11 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
 
     const link = stdio orelse {
         if (socket == null) return error.NoSocket;
-        core.resumeRun(resume_run);
+        core.resumeTurn(resume_turn);
         core.ending.waitUncancelable(io);
         return;
     };
-    core.resumeRun(resume_run);
+    core.resumeTurn(resume_turn);
     try end.serveUntilHangup(&in.interface, link.requests());
     options.replacer.stdio.store(false, .release);
     link.close();
@@ -3136,7 +3136,7 @@ fn shownRows(arena: std.mem.Allocator, io: std.Io, core: *Core, prompt: ?[]const
             if (prompt == null) {
                 ended = event == .core and event.core.message == .replay_ended;
             } else if (event == .core) {
-                if (protocol_testing.runStateOf(event.core.message)) |now| switch (now.state) {
+                if (protocol_testing.turnStateOf(event.core.message)) |now| switch (now.state) {
                     .running => running = true,
                     .idle => ended = running,
                 };

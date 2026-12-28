@@ -60,7 +60,7 @@ export class Tree {
     return this.#view(this.#exports.spawn(parent));
   }
 
-  /** The model replies to `agent` without tool calls, so its run ends. */
+  /** The model replies to `agent` without tool calls, so its turn ends. */
   finish(agent: number): View {
     return this.#view(this.#exports.finish(agent));
   }

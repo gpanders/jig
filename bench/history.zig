@@ -59,7 +59,7 @@ fn run(h: *Harness, compact_every: ?u32, comptime query: []const u8) !Result {
     defer host.destroy();
     try host.loadSource(
         \\local id
-        \\jig.on("run_start", function(ctx)
+        \\jig.on("turn_start", function(ctx)
         \\  id = id or ctx.history({ kind = "assistant", from = -1 })[1].id
         \\  assert(#
     ++ query ++
@@ -104,5 +104,5 @@ fn openCore(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, reg: *const reg
 }
 
 fn runHook(ctx: *Context) !void {
-    ctx.reg.runStart(.{ .session = ctx.agent_id, .agent_id = ctx.agent_id }, null, null);
+    ctx.reg.turnStart(.{ .session = ctx.agent_id, .agent_id = ctx.agent_id }, null, null);
 }

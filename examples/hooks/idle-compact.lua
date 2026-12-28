@@ -32,12 +32,12 @@ local function over_threshold(ctx)
   return context.tokens >= context.window * M.threshold
 end
 
-jig.on("run_start", function(ctx)
+jig.on("turn_start", function(ctx)
   if not ctx.agent then return end
   cancel(ctx.agent.id)
 end)
 
-jig.on("run_end", function(ctx)
+jig.on("turn_end", function(ctx)
   if not ctx.agent then return end
   local id = ctx.agent.id
   cancel(id)

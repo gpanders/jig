@@ -400,7 +400,7 @@ pub const Turn = struct {
     /// Changes the working directory of the agent that made the call. Null
     /// when the call cannot.
     cd: ?Cd = null,
-    /// Sets the text of the activity that a UI shows while the run goes on.
+    /// Sets the text of the activity that a UI shows while the turn goes on.
     /// Null when the call cannot.
     activity: ?Activity = null,
     /// Set when the user requests moving this running foreground call to a background job.
@@ -624,7 +624,7 @@ pub const Display = struct {
     };
 };
 
-/// Sets the run's activity text from any task.
+/// Sets the turn's activity text from any task.
 pub const Activity = struct {
     ctx: *anyopaque,
     set: *const fn (ctx: *anyopaque, text: []const u8) void,

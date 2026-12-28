@@ -6,13 +6,13 @@ Run `jig` to start a new session in the terminal UI. `jig -c` resumes the most r
 
 ## Sessions
 
-Open the command palette (`ctrl+shift+p`) to start a new session or switch to another session without leaving Jig. To switch, the TUI opens or attaches to another core process, so an active run never stops when you switch away. When you switch back to one of the last eight sessions, the TUI shows its tabs and panes again. The TUI keeps connections to opened cores alive until you quit.
+Open the command palette (`ctrl+shift+p`) to start a new session or switch to another session without leaving Jig. To switch, the TUI opens or attaches to another core process, so an active turn never stops when you switch away. When you switch back to one of the last eight sessions, the TUI shows its tabs and panes again. The TUI keeps connections to opened cores alive until you quit.
 
 The session picker lists saved sessions and live cores with their state (`running`, `idle`, or `waiting on a dialog`). A saved session locked by an older core without a socket is marked `held by an older core`. The picker defaults to the current working directory. Press `alt+a` inside the picker to toggle between the current directory and all directories.
 
-To close the TUI while another UI, such as the web UI, continues with the session, press `ctrl+s>d` to detach. An active run continues. `ctrl+c` interrupts the run instead.
+To close the TUI while another UI, such as the web UI, continues with the session, press `ctrl+s>d` to detach. An active turn continues. `ctrl+c` interrupts the turn instead.
 
-Quitting and detaching both close the TUI's core connections without sending `stop`. Any core with another connected UI stays running. Any core started with `--stdio` and no remaining UIs exits, which ends its run. Its session file stays on disk. When the TUI closes a saved session, it prints the `jig attach <id>` command to resume it.
+Quitting and detaching both close the TUI's core connections without sending `stop`. Any core with another connected UI stays running. Any core started with `--stdio` and no remaining UIs exits, which ends its turn. Its session file stays on disk. When the TUI closes a saved session, it prints the `jig attach <id>` command to resume it.
 
 If the core stops unexpectedly during a saved session, the TUI starts a new core and resumes from the session file. If the core stops twice in quick succession, or stops under `--no-session`, Jig exits.
 
@@ -20,18 +20,18 @@ If the core stops unexpectedly during a saved session, the TUI starts a new core
 
 Press `ctrl+shift+r` to reload or restart Jig. A restart replaces the TUI as well as the core. [Sessions and restarts](getting-started.md#sessions-and-restarts) describes when Jig reloads in place and when it restarts.
 
-When a run is active, Jig waits for the agents to pause before it restarts. Press `esc` while the restart is pending to cancel it and run any queued prompts. Press `ctrl+shift+r` a second time to interrupt live work (`interrupted by restart`) and restart immediately. Other sessions keep running across the restart. Under `--no-session`, a restart loses the session and any unsent text in the editor.
+When a turn is active, Jig waits for the agents to pause before it restarts. Press `esc` while the restart is pending to cancel it and run any queued prompts. Press `ctrl+shift+r` a second time to interrupt live work (`interrupted by restart`) and restart immediately. Other sessions keep running across the restart. Under `--no-session`, a restart loses the session and any unsent text in the editor.
 
 ## Default keys
 
 | Key | Action |
 | --- | --- |
-| `enter` | Send the prompt (queues if a run is active). |
+| `enter` | Send the prompt (queues if a turn is active). |
 | `alt+enter` | Interrupt the active step and send the prompt now (or send queued prompts if the editor is empty). |
 | `shift+enter`, `ctrl+j` | Insert a new line. |
-| `esc` | Stop the active run or any running extension action. |
-| `alt+up` | Return your queued prompts to the editor without stopping the run. |
-| `ctrl+c` | Stop the run, or clear the editor if idle, or quit if the editor is empty. |
+| `esc` | Stop the active turn or any running extension action. |
+| `alt+up` | Return your queued prompts to the editor without stopping the turn. |
+| `ctrl+c` | Stop the turn, or clear the editor if idle, or quit if the editor is empty. |
 | `ctrl+shift+p` | Open the command palette. |
 | `ctrl+l` | Open the model picker. |
 | `ctrl+p` | Switch to the next model. |
@@ -52,7 +52,7 @@ When a run is active, Jig waits for the agents to pause before it restarts. Pres
 | `ctrl+s>c` | Open a new tab on the focused pane's agent. |
 | `alt+tab`, `alt+1` to `alt+9`, `ctrl+s>n/p/1-9` | Switch to the next tab, previous tab, or numbered tab. |
 | `ctrl+s>x` | Close the current tab. |
-| `ctrl+s>d` | Close the TUI and leave the session to other connected UIs, even during a run. |
+| `ctrl+s>d` | Close the TUI and leave the session to other connected UIs, even during a turn. |
 | `pageup`, `pagedown` | Scroll the transcript. |
 | `shift+up`, `shift+down` | Jump to your previous or next prompt. |
 | `ctrl+y` | Quote the selected transcript text in the prompt. |
@@ -61,7 +61,7 @@ See [Keys and actions](keys.md) to change bindings or add custom actions.
 
 ## Queued prompts
 
-Press `alt+enter` with a prompt in the editor to interrupt the current step and send it immediately without an interrupted notice. With prompts already queued, press `alt+enter` (with an empty editor) to send them now, press `alt+up` to move them back into the editor while the run continues, or press `esc` to stop the run and return them to the editor.
+Press `alt+enter` with a prompt in the editor to interrupt the current step and send it immediately without an interrupted notice. With prompts already queued, press `alt+enter` (with an empty editor) to send them now, press `alt+up` to move them back into the editor while the turn continues, or press `esc` to stop the turn and return them to the editor.
 
 ## Transcript
 
@@ -69,14 +69,14 @@ Press `alt+enter` with a prompt in the editor to interrupt the current step and 
 - Click the first row of a tool call or thinking block to expand or collapse it. The pointer changes to a hand over that row.
 - Each completed tool call shows its recorded duration. Group headers show only the call count and any failures.
 - Jig waits 200 ms before showing a running call. In the default mode, results appear as soon as calls finish.
-- The default `tools` mode groups consecutive calls when at least `tool_group_min` (default `4`) completed calls accumulate. During a run, the three most recent visible calls stay separate. Once `3 + tool_group_min` visible calls appear, older completed calls form a group. Running calls and calls you open stay separate. Failed calls join the group once they move past the three most recent visible calls, and the group header shows the failure count. A call whose background job still runs can join a group. Visible transcript items split groups.
-- When the assistant resumes writing or the run ends, the UI groups any run of at least `tool_group_min` consecutive results. Shorter runs stay separate. The group shows the total and any failure count. Click to inspect calls in order. Calls and groups you open stay open.
+- The default `tools` mode groups consecutive calls when at least `tool_group_min` (default `4`) completed calls accumulate. During a turn, the three most recent visible calls stay separate. Once `3 + tool_group_min` visible calls appear, older completed calls form a group. Running calls and calls you open stay separate. Failed calls join the group once they move past the three most recent visible calls, and the group header shows the failure count. A call whose background job still runs can join a group. Visible transcript items split groups.
+- When the assistant resumes writing or the turn ends, the UI groups any run of at least `tool_group_min` consecutive results. Shorter runs stay separate. The group shows the total and any failure count. Click to inspect calls in order. Calls and groups you open stay open.
 - An expanded tool call renders in a box showing at most 20 rows (configurable via the `open_call_rows` TUI option). Short call headers, such as a `bash` command, stay pinned in a top section while only the result scrolls. When the body exceeds the limit, a thicker part of the right border marks the visible slice, and the bottom border shows the output's line count (except for diffs) and `show all ↕`. Use the mouse wheel over the box to scroll the body; scrolling up at the top or down at the end scrolls the transcript instead. Click `show all ↕` to show the full body. Click `show less ↕` on the bottom border, or `↕` on the call's header row, to return to the row limit.
 - Each section of an expanded call has a copy icon (`⧉`) at its top right. Click it to copy that section. A copied command leaves out the `$` prompt and notes such as the working directory. Finished output of type `text/markdown` copies like selected Markdown in the transcript, with HTML for rich text editors. Other output, and the output of a running call, copies as plain text.
 - An expanded running call shows its output as it comes, such as the output of `bash`. The body follows the end of the output until you scroll it up. Scroll it down to the end to follow the end again.
 - An expanded `read` shows the lines read with line numbers. An expanded `write` shows the written content with line numbers. An expanded `edit` shows changes as hunks with three lines of context, like `git diff`.
 - Hold `ctrl` or `alt` and click anywhere on a tool call or thinking block to expand or collapse it. Agent messages use their header controls even when you hold `ctrl` or `alt`.
-- Drag across the transcript to select text and copy it on release. Copied text omits gutter marks and joins wrapped lines. Scroll with the mouse wheel while dragging to select across screens. The selection stays after the copy, so `ctrl+y` can quote it in the prompt, even after it scrolls off screen. While a selection exists, new output does not scroll the transcript. `esc` clears the selection before it interrupts a run.
+- Drag across the transcript to select text and copy it on release. Copied text omits gutter marks and joins wrapped lines. Scroll with the mouse wheel while dragging to select across screens. The selection stays after the copy, so `ctrl+y` can quote it in the prompt, even after it scrolls off screen. While a selection exists, new output does not scroll the transcript. `esc` clears the selection before it interrupts a turn.
 - Rendered Markdown, such as a reply or tool output of type `text/markdown`, copies as Markdown source. If the selection covers an entire element (bold text, a link, a list item, or a code block), the copy includes its markup. Other tool output copies as displayed.
 - In terminals that support the Kitty clipboard protocol (OSC 5522), such as Kitty and Ghostty, a transcript copy that includes rendered Markdown puts three formats on the clipboard: the copied text as `text/markdown` and `text/plain`, and HTML as `text/html`. The HTML shows the Markdown as formatted text and the rest of the copy as code blocks. Rich text editors paste the formatted text. Plain text fields paste the copied text. A copy of only other tool output, and a copy in other terminals, puts only the copied text on the clipboard.
 - Each copy to the clipboard shows a short message, such as "Copied to clipboard", for 1.5 s. In terminals that support the Kitty clipboard protocol, a copy of transcript text or tool output shows the message only after the terminal reports that the copy succeeded. The message is a pill at the bottom of the focused transcript, above the "Jump to bottom" pill when that shows.
@@ -93,9 +93,9 @@ Press `alt+enter` with a prompt in the editor to interrupt the current step and 
 In terminals that support the [program status protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501), Jig reports its state:
 
 - Working, with the current activity and progress when known
-- Blocked, when a dialog waits for input during a run
-- Error, when a run fails
-- Done, when a run finishes cleanly, until user input or the next run
+- Blocked, when a dialog waits for input during a turn
+- Error, when a turn fails
+- Done, when a turn finishes cleanly, until user input or the next turn
 
 ## Options
 
@@ -209,7 +209,7 @@ end)
 More examples:
 
 - [examples/tui/footer.lua](../examples/tui/footer.lua) sets a two-row footer with directory, usage, cache hit rate, and model.
-- [examples/tui/editor.lua](../examples/tui/editor.lua) adds the run time to the editor's top border with an agent variable.
+- [examples/tui/editor.lua](../examples/tui/editor.lua) adds the turn time to the editor's top border with an agent variable.
 
 ## Panes
 
@@ -218,14 +218,14 @@ Each pane shows one agent's transcript and prompt box, or one persistent surface
 While more than one pane is open, a bar row sits above each pane. The left side shows the agent's title (falling back to its name or ID). The right side shows the agent's name, state, and run elapsed time. The state is one of these:
 
 - `waiting`: a dialog waits for you.
-- `running`: the agent has a run.
-- `failed`: the last run failed.
-- `idle with jobs running`: the agent has no run, but a job that it started still runs, or input waits for it.
+- `running`: the agent has a turn.
+- `failed`: the last turn failed.
+- `idle with jobs running`: the agent has no turn, but a job that it started still runs, or input waits for it.
 - `idle`: the agent has nothing left to do. The bar shows this state in a muted color.
 
 `tui.pick_agent` shows the same states for each agent. The bar uses the `footer` theme slot. The focused pane's bar draws in reverse.
 
-The row of a call that started a child agent shows that agent's state and the number of calls that its model made in its current or last run, such as `idle · 3 calls`. While the agent runs, its current activity shows in place of `running`. In `transcript` mode, `o` opens a pane on the agent of the focused call.
+The row of a call that started a child agent shows that agent's state and the number of calls that its model made in its current or last turn, such as `idle · 3 calls`. While the agent runs, its current activity shows in place of `running`. In `transcript` mode, `o` opens a pane on the agent of the focused call.
 
 Panes can also live in tabs, each with its own panes, focus, and zoom. While more than one tab is open, a tab bar fills the top row with each tab's number and its focused pane's agent title. A `•` mark appears while an agent in the tab is running. The current tab draws in reverse. The footer and dialogs are shared across tabs.
 

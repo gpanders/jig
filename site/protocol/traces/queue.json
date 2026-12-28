@@ -165,7 +165,7 @@
     {
      "name": "interrupt",
      "label": "Interrupt",
-     "description": "Stop the active run",
+     "description": "Stop the active turn",
      "source": "core",
      "params": [],
      "hidden": false
@@ -220,7 +220,7 @@
     {
      "name": "interrupt",
      "label": "Interrupt",
-     "description": "Stop the active run",
+     "description": "Stop the active turn",
      "source": "core",
      "params": [],
      "hidden": false
@@ -397,7 +397,7 @@
     {
      "name": "interrupt",
      "label": "Interrupt",
-     "description": "Stop the active run",
+     "description": "Stop the active turn",
      "source": "core",
      "params": [],
      "hidden": false
@@ -463,7 +463,7 @@
     {
      "name": "interrupt",
      "label": "Interrupt",
-     "description": "Stop the active run",
+     "description": "Stop the active turn",
      "source": "core",
      "params": [],
      "hidden": false

@@ -318,12 +318,12 @@
       connection.root,
       pane.agent,
       busy,
-      (id) => connection.run(id),
+      (id) => connection.turn(id),
     );
     const toCommand = (agent: Agent): Command => {
       const num = agentNumber(agent.id);
       const idTag = num === 0 ? "root" : `#${num}`;
-      const baseHint = agentHint(agent, connection.run(agent.id), connection.hasRunningJobs(agent.id));
+      const baseHint = agentHint(agent, connection.turn(agent.id), connection.hasRunningJobs(agent.id));
       return {
         label: agent.title || agent.name,
         hint: `${idTag} · ${baseHint}`,

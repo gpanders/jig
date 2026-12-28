@@ -14,7 +14,7 @@ function run(machine: Machine, steps: [string, string[]][]) {
   }
 }
 
-test("an interrupt while the run_start hooks run ends the run and gives the prompts back", () => {
+test("an interrupt while the turn_start hooks run ends the turn and gives the prompts back", () => {
   const machine = new Machine(module);
   run(machine, [
     ["prompted 1", ["take_input", "run_hooks start"]],
@@ -32,7 +32,7 @@ test("an event that the agent does not accept leaves the agent unchanged", () =>
   const before = machine.agent();
   assert.equal(machine.step(machine.events.indexOf("hooks_ran.end")), null);
   assert.deepEqual(machine.agent(), before);
-  run(machine, [["hooks_ran.start", ["run.add_events", "run.check_model"]]]);
+  run(machine, [["hooks_ran.start", ["turn.add_events", "turn.check_model"]]]);
 });
 
 test("the search reaches every agent state and places every state it reaches", () => {
@@ -58,7 +58,7 @@ test("the descriptions name exactly the states, events and commands that the sea
   assert.deepEqual(names(notes.commands), graph.commands.toSorted());
 });
 
-function playRun(machine: Machine, fault?: { at: string; label: string }) {
+function playTurn(machine: Machine, fault?: { at: string; label: string }) {
   const play: Play = { prompted: false, replies: 0 };
   const visited: string[] = [];
   for (let i = 0; i < 100; i++) {
@@ -75,20 +75,20 @@ function playRun(machine: Machine, fault?: { at: string; label: string }) {
     record(play, machine.events[index]);
   }
 
-  assert.fail("the run did not end");
+  assert.fail("the turn did not end");
 }
 
-test("a normal run makes one tool call, then replies and ends idle", () => {
-  const visited = playRun(new Machine(module));
+test("a normal turn makes one tool call, then replies and ends idle", () => {
+  const visited = playTurn(new Machine(module));
   assert.equal(visited.filter((s) => s === "running.streaming").length, 2);
   assert.ok(visited.includes("running.calling.running"));
   assert.equal(visited.at(-1), "idle");
 });
 
-test("a temporary stream error is retried and the run still ends with a reply", () => {
-  const visited = playRun(new Machine(module), {
+test("a temporary stream error is retried and the turn still ends with a reply", () => {
+  const visited = playTurn(new Machine(module), {
     at: "running.streaming",
-    label: "run.streamed.failed {overflow: false, retryable: true}",
+    label: "turn.streamed.failed {overflow: false, retryable: true}",
   });
   assert.ok(visited.includes("running.retrying"));
   assert.ok(visited.includes("running.calling.running"));
@@ -96,9 +96,9 @@ test("a temporary stream error is retried and the run still ends with a reply", 
 });
 
 test("a request that is too long is compacted and sent again", () => {
-  const visited = playRun(new Machine(module), {
+  const visited = playTurn(new Machine(module), {
     at: "running.streaming",
-    label: "run.streamed.failed {overflow: true, retryable: false}",
+    label: "turn.streamed.failed {overflow: true, retryable: false}",
   });
   assert.ok(visited.some((s) => s.startsWith("running.compacting")));
   assert.equal(visited.at(-1), "idle");

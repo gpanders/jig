@@ -19,7 +19,7 @@ local function active_for(ctx)
   return true
 end
 
-jig.on("run_start", function(ctx)
+jig.on("turn_start", function(ctx)
   if not active_for(ctx) then return end
   local last = ctx.history({ from = -1 })
   runs[ctx.agent.id] = {
@@ -60,7 +60,7 @@ jig.on("step_start", function(ctx, event)
   end
 end)
 
-jig.on("run_end", function(ctx)
+jig.on("turn_end", function(ctx)
   if ctx.agent then runs[ctx.agent.id] = nil end
 end)
 

@@ -1,5 +1,5 @@
 local count = {}
-jig.on("run_start", function(ctx) count[ctx.agent.id] = 0 end)
+jig.on("turn_start", function(ctx) count[ctx.agent.id] = 0 end)
 jig.on("tool_call", function(ctx, event)
   if event.name ~= "bash" then return end
   local n = (count[ctx.agent.id] or 0) + 1

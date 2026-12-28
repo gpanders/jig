@@ -33,10 +33,10 @@ const Core = @import("core.zig").Core;
 const DeferredContent = @import("DeferredContent.zig");
 const Outbox = @import("Outbox.zig");
 const replay_records = @import("replay.zig");
-const Run = @import("Run.zig");
 const Session = @import("Session.zig");
 const Surfaces = @import("Surfaces.zig");
 const agent_tree = @import("tree.zig");
+const Turn = @import("Turn.zig");
 const Vars = @import("Vars.zig");
 
 const ClientSink = protocol.Sink(protocol.Message, .blocking);
@@ -74,7 +74,7 @@ tree: Tree = undefined,
 ending: bool = false,
 /// A child agent became quiescent since the loop last unloaded agents.
 unload_pending: bool = false,
-/// The worker tasks that the loop started (runs, jobs and UI attach).
+/// The worker tasks that the loop started (turns, jobs and UI attach).
 workers: Workers = .{},
 /// Tasks running `agent_quiescent` hooks, kept separate from `workers` so
 /// yielding hooks do not block `agent_update` (`cwd`) or restarts.
@@ -88,7 +88,7 @@ warm_workers: Workers = .{},
 idle_group: std.Io.Group = .init,
 /// The agent whose `change_directory` hooks for an `agent_update` (`cwd`) run.
 moving: ?*Node = null,
-/// Separate latch for `agent_update` (`cwd`) hooks so interrupting a run does not cut them.
+/// Separate latch for `agent_update` (`cwd`) hooks so interrupting a turn does not cut them.
 change_dir_abort: Latch = .{},
 /// Separate latch for in-flight transcription requests, set on shutdown.
 transcribe_abort: Latch = .{},
@@ -164,7 +164,7 @@ const CacheWarmer = struct {
     total_cost_usd: f64 = 0,
 };
 
-/// How many times in a row `before_run_end` hooks can continue a run.
+/// How many times in a row `before_turn_end` hooks can continue a turn.
 pub const max_continues = Agent.max_continues;
 
 pub const Reply = struct { id: protocol.RequestId, to: Peer };
@@ -1167,7 +1167,7 @@ const Calls = struct {
 
     const DropScope = enum { foreground, all };
 
-    fn endRun(self: *Calls, gpa: Allocator, agent: *const Node) void {
+    fn endTurn(self: *Calls, gpa: Allocator, agent: *const Node) void {
         self.dropFor(gpa, agent, .foreground);
     }
 
@@ -1325,7 +1325,7 @@ const PendingEvent = struct {
     post: Core.Post,
     /// Whether a job's completion raised it.
     job: bool = false,
-    /// Whether this input may start a run on an idle agent.
+    /// Whether this input may start a turn on an idle agent.
     run_if_idle: bool = true,
     /// When the post arrived, in Unix milliseconds.
     time: i64 = 0,
@@ -1383,7 +1383,7 @@ pub const Node = struct {
     title: []u8 = &.{},
     /// Its working directory. Owned by `core.gpa`.
     cwd: []u8 = &.{},
-    /// Ends its run.
+    /// Ends its turn.
     abort: *Latch,
     /// Per-call stop and detach controls for its running batch.
     call_controls: *Session.CallControls,
@@ -1393,11 +1393,11 @@ pub const Node = struct {
     queued: std.ArrayList(Queued) = .empty,
     return_to: ?u32 = null,
     hook_prompts: Core.Prompts = .{},
-    run_started_ms: ?i64 = null,
+    turn_started_ms: ?i64 = null,
     active_ms: i64 = 0,
     calls: u32 = 0,
     compacting: bool = false,
-    /// Whether it started a run in this core.
+    /// Whether it started a turn in this core.
     started: bool = false,
     /// Whether this agent should resume after a restart exec.
     resume_on_restart: bool = false,
@@ -1409,11 +1409,11 @@ pub const Node = struct {
     reported: ?Reported = null,
     /// Whether it was last seen busy.
     state: State = .idle,
-    /// How and when its last run in this core ended. Null before then.
+    /// How and when its last turn in this core ended. Null before then.
     ended: ?Ended = null,
     /// Whether the agent was quiescent when the actions were last published.
     quiescent: bool = true,
-    /// The first error of its current or last run.
+    /// The first error of its current or last turn.
     failure: ?[]const u8 = null,
     /// The actions that its subscribers last got.
     published: []actions.Available = &.{},
@@ -1429,7 +1429,7 @@ pub const Node = struct {
     /// Display and usage records emitted while a worker holds `session`, flushed on `restore`.
     pending_records: std.ArrayList(PendingRecord) = .empty,
     /// Pending interrupt kind set while a worker holds `session`, or null.
-    pending_interrupt: ?Run.Interrupt = null,
+    pending_interrupt: ?Turn.Interrupt = null,
     /// Optional custom reason for a stop interrupt, owned by `core.gpa`.
     stop_reason: ?[]const u8 = null,
     /// The reply of the agent's current work while a caller waits for it.
@@ -1466,7 +1466,7 @@ pub const Node = struct {
         return self.loop.tree.agent(self.number);
     }
 
-    /// Whether its run, hooks, or manual compaction is active.
+    /// Whether its turn, hooks, or manual compaction is active.
     fn isActive(self: *const Node) bool {
         return self.machine().busy() or self.machine().compacting;
     }
@@ -1502,7 +1502,7 @@ pub const Node = struct {
         self.pending_records.deinit(gpa);
     }
 
-    fn currentRunConst(self: *const Node) ?*const Run {
+    fn currentTurnConst(self: *const Node) ?*const Turn {
         return switch (self.machine().state) {
             .running => |*run| run,
             else => null,
@@ -1676,7 +1676,7 @@ pub const Returned = struct { agent: *Node, session: Borrowed(*Session).Ref };
 pub const AgentMessage = struct { agent: *Node, message: protocol.Message };
 
 /// A worker's answer to one of the returned session's jobs.
-pub const Answer = struct { returned: Returned, event: Run.Event };
+pub const Answer = struct { returned: Returned, event: Turn.Event };
 
 /// The worker tasks that the loop started. Counts those that have not told
 /// the loop that they ended.
@@ -2077,11 +2077,11 @@ pub fn main(core: *Core, root: *Session) void {
                 self.answerContent(job);
                 self.startContent();
             },
-            .resume_run => |resume_root| {
+            .resume_turn => |resume_root| {
                 if (!self.tree.stopping) {
                     const head = self.rootAgent();
                     if (resume_root and !self.selectionOf(head).isNone() and shouldResumeAgent(head)) {
-                        self.advanceAgent(head, .{ .resume_run = true });
+                        self.advanceAgent(head, .{ .resume_turn = true });
                     }
                     self.tree.lockPointers();
                     defer self.tree.unlockPointers();
@@ -2089,7 +2089,7 @@ pub fn main(core: *Core, root: *Session) void {
                     while (all.next()) |agent| {
                         if (!agent.machine().resume_pending) continue;
                         const run = !self.selectionOf(agent).isNone() and self.load(agent) and shouldResumeAgent(agent);
-                        self.advanceAgent(agent, .{ .resume_run = run });
+                        self.advanceAgent(agent, .{ .resume_turn = run });
                     }
                     all = self.tree.iterateChildren();
                     while (all.next()) |agent| {
@@ -2302,7 +2302,7 @@ fn recoverSubscriber(self: *Loop, serial: u32) void {
     self.catchUpAll(peer);
 }
 
-/// A copy of the run state of the agent `agent`, for tests.
+/// A copy of the turn state of the agent `agent`, for tests.
 pub const Inspect = struct {
     agent: []const u8,
     running: bool = false,
@@ -2323,9 +2323,9 @@ fn inspect(self: *Loop, seen: *Inspect) void {
     defer seen.done.set(self.core.io);
     const agent = self.agentWith(seen.agent) orelse return;
     seen.running = agent.isActive();
-    seen.started = agent.run_started_ms != null;
+    seen.started = agent.turn_started_ms != null;
     seen.quiescent = agent.machine().quiescent();
-    seen.waiting_model = if (agent.currentRunConst()) |run| run.state == .waiting_model else false;
+    seen.waiting_model = if (agent.currentTurnConst()) |run| run.state == .waiting_model else false;
     const text = agent.streaming.text.items;
     seen.text_len = @min(text.len, seen.text.len);
     @memcpy(seen.text[0..seen.text_len], text[0..seen.text_len]);
@@ -2496,7 +2496,7 @@ fn showActivity(self: *Loop, agent: *Node) void {
 fn runningAgent(self: *Loop) *Node {
     var all = self.tree.iterate();
     while (all.next()) |agent| {
-        if (!agent.hidden and agent.run_started_ms != null) return agent;
+        if (!agent.hidden and agent.turn_started_ms != null) return agent;
     }
     return self.rootAgent();
 }
@@ -2523,7 +2523,7 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
     const shown = self.runningAgent();
     const state: protocol.SessionInfo.State = if (self.open_dialogs.open.items.len > 0)
         .waiting
-    else if (shown.run_started_ms != null)
+    else if (shown.turn_started_ms != null)
         .running
     else if (shown.failure != null)
         .failed
@@ -2588,7 +2588,7 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
     var active_agents: u32 = 0;
     var all = self.tree.iterate();
     while (all.next()) |node| {
-        if (self.open_dialogs.holds(node.id) or (!node.hidden and node.run_started_ms != null)) active_agents += 1;
+        if (self.open_dialogs.holds(node.id) or (!node.hidden and node.turn_started_ms != null)) active_agents += 1;
     }
 
     var running_jobs: u32 = 0;
@@ -2914,24 +2914,24 @@ fn describeAgents(self: *Loop) Allocator.Error![]const protocol.AgentSnapshot {
     return list;
 }
 
-/// The metadata and run state of `agent`. The result shares memory with
+/// The metadata and turn state of `agent`. The result shares memory with
 /// `agent`.
 fn snapshotOf(agent: *const Node) protocol.AgentSnapshot {
     return snapshotBelow(agent, agent.parent());
 }
 
 fn snapshotBelow(agent: *const Node, above: ?*const Node) protocol.AgentSnapshot {
-    return .{ .agent = agent.describeBelow(above), .state = runStateOf(agent) };
+    return .{ .agent = agent.describeBelow(above), .state = turnStateOf(agent) };
 }
 
-/// The run state of `agent`. The result shares memory with `agent`.
-fn runStateOf(agent: *const Node) protocol.AgentState {
+/// The turn state of `agent`. The result shares memory with `agent`.
+fn turnStateOf(agent: *const Node) protocol.AgentState {
     var state: protocol.AgentState = .{
-        .started_ms = agent.run_started_ms,
+        .started_ms = agent.turn_started_ms,
         .calls = agent.calls,
         .active_ms = agent.active_ms,
     };
-    if (agent.run_started_ms != null) {
+    if (agent.turn_started_ms != null) {
         state.retry = agent.retry;
     } else if (agent.ended) |ended| {
         state.ended = .{ .reason = ended.reason, .time = ended.time, .@"error" = agent.failure };
@@ -3119,7 +3119,7 @@ fn recordToolResult(self: *Loop, result: Core.ToolResultEvent) void {
     } });
 }
 
-/// Keeps the first error of the run of `agent` for its `idle`.
+/// Keeps the first error of the turn of `agent` for its `idle`.
 fn noteFailure(self: *Loop, agent: *Node, notice: Notice) void {
     if (notice.kind != .err or !agent.isActive() or agent.failure != null) return;
     agent.failure = self.core.gpa.dupe(u8, notice.text()) catch return;
@@ -3562,7 +3562,7 @@ fn showStates(self: *Loop) void {
 }
 
 /// Ends `agent`'s run. The agents and jobs that it started keep running.
-/// False when it has no run.
+/// False when it has no turn.
 fn interrupt(self: *Loop, agent: *Node) bool {
     if (!isBusy(agent)) return false;
     agent.abort.set(self.core.io);
@@ -3575,14 +3575,14 @@ fn interrupt(self: *Loop, agent: *Node) bool {
     return true;
 }
 
-/// Stops `agent` and every busy agent below it. Each ends its run and stops
+/// Stops `agent` and every busy agent below it. Each ends its turn and stops
 /// its jobs, then becomes quiescent and runs again only for a new prompt.
 fn stopAgent(self: *Loop, agent: *Node) void {
     self.interruptStopped(self.tree.stop(agent.number));
 }
 
-/// Ends the run of each agent in `stopped`. An agent whose session a worker
-/// holds ends its run when the worker returns.
+/// Ends the turn of each agent in `stopped`. An agent whose session a worker
+/// holds ends its turn when the worker returns.
 fn interruptStopped(self: *Loop, stopped: Tree.Stopped) void {
     self.tree.lockPointers();
     defer self.tree.unlockPointers();
@@ -3598,7 +3598,7 @@ fn interruptStopped(self: *Loop, stopped: Tree.Stopped) void {
 }
 
 /// Interrupts `agent`'s active step without a notice so newly queued input runs
-/// immediately in the same run. False when `agent` is idle or already stopping.
+/// immediately in the same turn. False when `agent` is idle or already stopping.
 fn steer(self: *Loop, agent: *Node) bool {
     const machine = agent.machine();
     if (!isBusy(agent) or self.tree.stopping or machine.interrupted or agent.pending_interrupt == .stop) return false;
@@ -4830,8 +4830,8 @@ fn flushPendingForRestart(self: *Loop) !void {
 fn formatRestartReason(self: *const Loop, buf: *[128]u8) []const u8 {
     if (self.restart_forced) return "";
     const blocking_jobs = self.core.jobs.runningUnresumable();
-    const busy_run = self.anyRuns() or self.anyCompacting();
-    if (busy_run and blocking_jobs == 0) return "end of step";
+    const busy_turn = self.anyRuns() or self.anyCompacting();
+    if (busy_turn and blocking_jobs == 0) return "end of step";
     if (blocking_jobs > 0) {
         return std.mem.print(buf, "{d} background {s}", .{
             blocking_jobs,
@@ -4981,7 +4981,7 @@ fn clearRestartState(self: *Loop, resume_paused: bool) void {
         const was_flushed = agent.machine().resume_pending;
         agent.resume_on_restart = false;
         self.advanceAgent(agent, .{ .unpause = resume_paused });
-        if (was_flushed) self.advanceAgent(agent, .{ .resume_run = resume_paused });
+        if (was_flushed) self.advanceAgent(agent, .{ .resume_turn = resume_paused });
     }
     self.syncAllIdleCompress();
 }
@@ -4991,7 +4991,7 @@ fn selection(self: *Loop) Core.Selection {
 }
 
 /// The selection of `agent`. An agent that does not run has that of its
-/// nearest ancestor that runs, as its next run would.
+/// nearest ancestor that runs, as its next turn would.
 fn selectionOf(self: *Loop, agent: *const Node) Core.Selection {
     var at: ?*const Node = agent;
     while (at) |node| : (at = node.parent()) {
@@ -5182,7 +5182,7 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
     self.sendAgent(node);
 }
 
-/// Replays the entries of `agent` that `request` selects. Its active run
+/// Replays the entries of `agent` that `request` selects. Its active turn
 /// follows when the page reaches the end.
 /// Streams the reply in progress when `stream` is true.
 fn replay(self: *Loop, agent: *Node, request: *const protocol.ReplayRequest, stream: bool) void {
@@ -5743,7 +5743,7 @@ fn sentEvents(agent: *const Node) usize {
     return count;
 }
 
-/// The waiting events for `agent` that may start a run.
+/// The waiting events for `agent` that may start a turn.
 fn wakingEvents(agent: *const Node) u32 {
     var count: u32 = 0;
     for (agent.events.items) |pending| {
@@ -5753,7 +5753,7 @@ fn wakingEvents(agent: *const Node) u32 {
 }
 
 /// Delivers `pending` to `agent`. Without `run_if_idle`, an idle agent
-/// records the event in its history without starting a run once holds clear.
+/// records the event in its history without starting a turn once holds clear.
 fn deliverEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
     const gpa = self.core.gpa;
     if (self.tree.stopping) return pending.deinit(gpa);
@@ -6160,7 +6160,7 @@ fn operate(self: *Loop, operation: *Core.Operation) void {
         .wait => self.startWait(operation, target),
         .interrupt => {
             if (!isBusy(target)) {
-                operation.text = arena.print("agent {s} has no run", .{target.id}) catch "the agent has no run";
+                operation.text = arena.print("agent {s} has no turn", .{target.id}) catch "the agent has no turn";
                 return;
             }
             if (operation.reason) |text| {
@@ -6255,13 +6255,13 @@ fn lastText(session: *const Session) []const u8 {
     return "";
 }
 
-/// Whether input for `agent` waits without starting a run.
+/// Whether input for `agent` waits without starting a turn.
 fn holdsInput(self: *Loop, agent: *const Node) bool {
     if (self.tree.stopping or self.isRestarting() or self.selectionOf(agent).isNone()) return true;
     return self.moving == agent or (self.restart_pending and agent.lifetime == .session);
 }
 
-/// Starts a run for each agent whose input waits, when it is free. Input
+/// Starts a turn for each agent whose input waits, when it is free. Input
 /// waits while the answer to a restart is on its way, so the restart finds
 /// the core idle.
 fn wakeHeld(self: *Loop) void {
@@ -6299,7 +6299,7 @@ fn takeInput(self: *Loop, agent: *Node, hook_prompts: Core.Prompts, queued: *con
     try self.addQueued(agent, queued);
 }
 
-/// Records the prompts of `before_run_end` hooks and sends each one. Takes
+/// Records the prompts of `before_turn_end` hooks and sends each one. Takes
 /// ownership of them.
 fn addHookPrompts(self: *Loop, agent: *Node, prompts: Core.Prompts) !void {
     const time = self.clock();
@@ -6559,7 +6559,7 @@ fn restoreChildren(self: *Loop, resuming: ?*Core.Resuming) void {
             self.sendNotice(.err, "out of memory; a child agent of the session is missing");
             continue;
         };
-        if (restored.resume_run) setFact(child, .restored);
+        if (restored.resume_turn) setFact(child, .restored);
         if (resuming) |into| self.addResuming(into, child, restored.jobs);
     }
 }
@@ -6756,7 +6756,7 @@ fn setFact(agent: *Node, event: Agent.Event) void {
     assert(out.items.len == 0);
 }
 
-/// Whether `agent`'s run repeats its current step's request after a
+/// Whether `agent`'s turn repeats its current step's request after a
 /// compaction made it shorter.
 fn repeatsStep(agent: *const Node) bool {
     return switch (agent.machine().state) {
@@ -6956,7 +6956,7 @@ fn endOfWork(agent: *const Node) Core.WorkOutcome {
 }
 
 /// The result of the work on `agent`: a header, then its last reply or why
-/// its run ended.
+/// its turn ended.
 fn workOutcome(gpa: Allocator, agent: *const Node) WorkOutcome {
     const ended = endOfWork(agent);
     const reply = ended.text;
@@ -6979,13 +6979,13 @@ fn workOutcome(gpa: Allocator, agent: *const Node) WorkOutcome {
 }
 
 /// Advances `agent` through `initial`. Jobs that started are applied before
-/// each event, so a run that started a job does not end quiescent. Jobs that
+/// each event, so a turn that started a job does not end quiescent. Jobs that
 /// ended are applied after the events, so the event that carries a job's
 /// result is counted first.
 fn advanceAgent(self: *Loop, agent: *Node, initial: Agent.Event) void {
     const loads = switch (initial) {
         .prompted, .event_added => true,
-        .resume_run => |run| run,
+        .resume_turn => |run| run,
         else => false,
     };
     var first = initial;
@@ -7054,9 +7054,9 @@ fn startActivity(self: *Loop, agent: *Node) void {
     agent.failure = null;
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = null;
-    if (agent.run_started_ms == null) {
+    if (agent.turn_started_ms == null) {
         const now_ms = std.Io.Clock.real.now(self.core.io).toMilliseconds();
-        agent.run_started_ms = now_ms;
+        agent.turn_started_ms = now_ms;
         agent.active_ms = now_ms;
         agent.calls = 0;
     }
@@ -7067,9 +7067,9 @@ fn startActivity(self: *Loop, agent: *Node) void {
 }
 
 fn stopActivity(self: *Loop, agent: *Node) void {
-    self.calls.endRun(self.core.gpa, agent);
+    self.calls.endTurn(self.core.gpa, agent);
     switch (agent.session.state) {
-        .owned => |session| if (session.run_context != null) session.release(),
+        .owned => |session| if (session.turn_context != null) session.release(),
         .borrowed => {},
     }
     if (agent.activity_text) |old| self.core.gpa.free(old);
@@ -7077,7 +7077,7 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     self.showWaitProgress(agent, "");
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = null;
-    agent.run_started_ms = null;
+    agent.turn_started_ms = null;
     agent.active_ms = std.Io.Clock.real.now(self.core.io).toMilliseconds();
     agent.return_to = null;
     const reason: protocol.AgentState.Ended.Reason = if (agent.machine().paused_for_restart)
@@ -7107,8 +7107,8 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             agent.hook_prompts.len = 0;
             const session = agent.session.require();
             agent.abort.reset();
-            if (session.run_context == null) {
-                session.run_context = .{ .waited = null, .prompt_arena = .init(core.gpa) };
+            if (session.turn_context == null) {
+                session.turn_context = .{ .waited = null, .prompt_arena = .init(core.gpa) };
             }
             if (agent.machine().out_of_memory) {
                 for (hook_prompts.items()) |prompt| prompt.deinit(core.gpa);
@@ -7131,8 +7131,8 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             if (agent.parent() != null) self.unload_pending = true;
             self.runQuiescentHooks(agent);
         },
-        .run => |run_cmd| {
-            if (self.executeRun(agent, run_cmd, commands[index + 1 ..])) |event| return event;
+        .turn => |turn_cmd| {
+            if (self.executeRun(agent, turn_cmd, commands[index + 1 ..])) |event| return event;
         },
     };
     return null;
@@ -7166,14 +7166,14 @@ fn runHooks(self: *Loop, agent: *Node, hooks: Agent.Hooks) ?Agent.Event {
             agent.started = true;
             const registry = core.currentRegistry();
             const spawned = is_new and registry.hasAgentSpawn();
-            if (!spawned and !registry.hasRunStart()) return .{ .hooks_ran = .start };
+            if (!spawned and !registry.hasTurnStart()) return .{ .hooks_ran = .start };
             _ = ensureFreshPlace(agent);
             const args = .{ core, agent, session.notifier(), session.metadata(), spawned };
             self.workers.start(core.io, workStart, args) catch return .{ .hooks_ran = .start };
             return null;
         },
         .before_end => {
-            if (agent.machine().out_of_memory or !core.currentRegistry().hasBeforeRunEnd()) {
+            if (agent.machine().out_of_memory or !core.currentRegistry().hasBeforeTurnEnd()) {
                 return .{ .hooks_ran = .{ .before_end = 0 } };
             }
             _ = ensureFreshPlace(agent);
@@ -7185,7 +7185,7 @@ fn runHooks(self: *Loop, agent: *Node, hooks: Agent.Hooks) ?Agent.Event {
             return null;
         },
         .end => {
-            if (!core.currentRegistry().hasRunEnd()) return .{ .hooks_ran = .end };
+            if (!core.currentRegistry().hasTurnEnd()) return .{ .hooks_ran = .end };
             _ = ensureFreshPlace(agent);
             const session = agent.session.require();
             const args = .{ core, agent, session.notifier(), session.metadata() };
@@ -7199,7 +7199,7 @@ fn executeNotice(self: *Loop, agent: *Node, problem: Agent.Problem) void {
     switch (problem) {
         .continue_limit => {
             const msg = std.fmt.comptimePrint(
-                "before_run_end hooks continued a run {d} times in a row, so it ends",
+                "before_turn_end hooks continued a turn {d} times in a row, so it ends",
                 .{max_continues},
             );
             self.sendNoticeTo(agent, .info, msg);
@@ -7219,7 +7219,7 @@ fn executeNotice(self: *Loop, agent: *Node, problem: Agent.Problem) void {
 fn executeRun(
     self: *Loop,
     agent: *Node,
-    command: Run.Command,
+    command: Turn.Command,
     remaining: []const Agent.Command,
 ) ?Agent.Event {
     switch (command) {
@@ -7229,24 +7229,24 @@ fn executeRun(
                 if (!repeatsStep(agent)) agent.work.step += 1;
                 agent.session.require().step = agent.work.step;
             }
-            if (self.runCommand(agent, command)) |event| return .{ .run = event };
+            if (self.runCommand(agent, command)) |event| return .{ .turn = event };
             return null;
         },
         .end_step => {
-            if (!self.core.currentRegistry().hasStepEnd()) return .{ .run = .step_ended };
-            if (self.runCommand(agent, command)) |event| return .{ .run = event };
+            if (!self.core.currentRegistry().hasStepEnd()) return .{ .turn = .step_ended };
+            if (self.runCommand(agent, command)) |event| return .{ .turn = event };
             return null;
         },
         .check => |index| {
-            if (self.startCalls(agent, index)) |event| return .{ .run = event };
+            if (self.startCalls(agent, index)) |event| return .{ .turn = event };
             return null;
         },
         .call => {
-            if (self.continueCalls(agent, .run)) |event| return .{ .run = event };
+            if (self.continueCalls(agent, .run)) |event| return .{ .turn = event };
             return null;
         },
         .change => {
-            if (self.continueCalls(agent, .change)) |event| return .{ .run = event };
+            if (self.continueCalls(agent, .change)) |event| return .{ .turn = event };
             return null;
         },
         .reset_abort => {
@@ -7272,7 +7272,7 @@ fn executeRun(
                 }
             };
             const event = session.execute(command) catch return self.runOutOfMemory(agent, remaining);
-            if (event) |answered| return .{ .run = answered };
+            if (event) |answered| return .{ .turn = answered };
         },
         .drop_shown => {
             self.clients.dropping = true;
@@ -7298,7 +7298,7 @@ fn executeRun(
                 return null;
             };
             const event = agent.session.require().execute(command) catch return self.runOutOfMemory(agent, remaining);
-            if (event) |answered| return .{ .run = answered };
+            if (event) |answered| return .{ .turn = answered };
         },
         .end => {
             if (agent.stop_reason) |reason| {
@@ -7310,7 +7310,7 @@ fn executeRun(
         },
         else => {
             const event = agent.session.require().execute(command) catch return self.runOutOfMemory(agent, remaining);
-            if (event) |answered| return .{ .run = answered };
+            if (event) |answered| return .{ .turn = answered };
         },
     }
     return null;
@@ -7352,7 +7352,7 @@ fn sendReply(self: *Loop, agent: *Node, whole: bool) void {
 }
 
 fn keepsText(remaining: []const Agent.Command) bool {
-    for (remaining) |later| if (later == .run and later.run == .keep_text) return true;
+    for (remaining) |later| if (later == .turn and later.turn == .keep_text) return true;
     return false;
 }
 
@@ -7368,21 +7368,21 @@ fn clearReply(self: *Loop, agent: *Node) void {
     agent.streaming.clear(self.core.gpa);
 }
 
-/// Handles `OutOfMemory` from a `Run.Command`. When the current run already
+/// Handles `OutOfMemory` from a `Turn.Command`. When the current turn already
 /// emitted `.end` later in `remaining`, marks `out_of_memory` so `.end` still
 /// releases the session and hooks wind down without panicking on state.
 fn runOutOfMemory(self: *Loop, agent: *Node, remaining: []const Agent.Command) ?Agent.Event {
     for (remaining) |later| {
-        if (later == .run and later.run == .end) {
-            setFact(agent, .run_ended_out_of_memory);
+        if (later == .turn and later.turn == .end) {
+            setFact(agent, .turn_ended_out_of_memory);
             if (agent.parent() == null) self.sendNotice(.err, "out of memory");
             return null;
         }
     }
-    return .{ .run = .out_of_memory };
+    return .{ .turn = .out_of_memory };
 }
 
-fn runCommand(self: *Loop, agent: *Node, command: Run.Command) ?Run.Event {
+fn runCommand(self: *Loop, agent: *Node, command: Turn.Command) ?Turn.Event {
     const io = self.core.io;
     const ref = handOff(agent);
     self.workers.start(io, worker, .{ agent, ref, command }) catch {
@@ -7410,10 +7410,10 @@ fn restore(returned: Returned) void {
     _ = ensureFreshPlace(returned.agent);
 }
 
-fn worker(agent: *Node, ref: Borrowed(*Session).Ref, command: Run.Command) void {
+fn worker(agent: *Node, ref: Borrowed(*Session).Ref, command: Turn.Command) void {
     const session = ref.value;
     const core = session.core;
-    const event: Run.Event = if (session.execute(command)) |answered|
+    const event: Turn.Event = if (session.execute(command)) |answered|
         answered.?
     else |err| switch (err) {
         error.OutOfMemory => .out_of_memory,
@@ -7434,9 +7434,9 @@ fn workStart(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context
     const registry = core.currentRegistry();
     if (spawned) registry.agentSpawn(run, agent.abort, notify);
     if (!agent.abort.isSet()) {
-        const hooks = trace.begin("agent.run_start");
+        const hooks = trace.begin("agent.turn_start");
         defer hooks.end();
-        registry.runStart(run, agent.abort, notify);
+        registry.turnStart(run, agent.abort, notify);
     }
     core.events.putUncancelable(core.io, .{ .started = agent }) catch unreachable;
 }
@@ -7463,7 +7463,7 @@ fn workBeforeEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Con
     defer arena_state.deinit();
     var returned: std.ArrayList([]const u8) = .empty;
     const arena = arena_state.allocator();
-    core.currentRegistry().beforeRunEnd(
+    core.currentRegistry().beforeTurnEnd(
         arena,
         run,
         agent.abort,
@@ -7481,9 +7481,9 @@ fn workBeforeEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Con
 
 fn workEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata) void {
     {
-        const hooks = trace.begin("agent.run_end");
+        const hooks = trace.begin("agent.turn_end");
         defer hooks.end();
-        core.currentRegistry().runEnd(run, notify);
+        core.currentRegistry().turnEnd(run, notify);
     }
     core.events.putUncancelable(core.io, .{ .done = agent }) catch unreachable;
 }
@@ -7495,15 +7495,15 @@ fn abortAll(self: *Loop) void {
     for (core.sessions.items) |session| session.abort.set(core.io);
 }
 
-fn startCalls(self: *Loop, agent: *Node, index: u32) ?Run.Event {
+fn startCalls(self: *Loop, agent: *Node, index: u32) ?Turn.Event {
     const session = agent.session.require();
     assert(session.batch == null);
-    assert(index < session.run_context.?.stream.?.kept_calls.len);
+    assert(index < session.turn_context.?.stream.?.kept_calls.len);
     session.batch = Session.Batch.init(session, index) catch return .out_of_memory;
     return self.startStep(agent);
 }
 
-fn continueCalls(self: *Loop, agent: *Node, step: Session.Batch.Step) ?Run.Event {
+fn continueCalls(self: *Loop, agent: *Node, step: Session.Batch.Step) ?Turn.Event {
     const session = agent.session.require();
     const batch = &session.batch.?;
     batch.step = step;
@@ -7522,7 +7522,7 @@ fn continueCalls(self: *Loop, agent: *Node, step: Session.Batch.Step) ?Run.Event
 
 /// Hands the batch's current step to a worker. Answers at once when the
 /// step has no work.
-fn startStep(self: *Loop, agent: *Node) ?Run.Event {
+fn startStep(self: *Loop, agent: *Node) ?Turn.Event {
     const core = self.core;
     const session = agent.session.require();
     const batch = &session.batch.?;
@@ -7542,7 +7542,7 @@ fn startStep(self: *Loop, agent: *Node) ?Run.Event {
     return null;
 }
 
-fn stepEnded(agent: *Node) Run.Event {
+fn stepEnded(agent: *Node) Turn.Event {
     const session = agent.session.require();
     var batch = session.batch.?;
     switch (batch.step) {
@@ -7559,7 +7559,7 @@ fn stepEnded(agent: *Node) Run.Event {
     return .{ .called = @intCast(batch.calls.len) };
 }
 
-fn workerAnswered(self: *Loop, agent: *Node, event: Run.Event) void {
+fn workerAnswered(self: *Loop, agent: *Node, event: Turn.Event) void {
     defer if (event == .streamed) self.clearReply(agent);
     if (agent.machine().compacting) return self.compacted(agent, event);
     if (self.tree.stopping and !agent.machine().stopping) {
@@ -7577,7 +7577,7 @@ fn workerAnswered(self: *Loop, agent: *Node, event: Run.Event) void {
         }
     } else if (agent.session.require().abort.isSet() and
         !agent.machine().interrupted and
-        !(if (agent.currentRunConst()) |run| run.interrupted != null else false) and
+        !(if (agent.currentTurnConst()) |run| run.interrupted != null else false) and
         event != .out_of_memory)
     {
         self.advanceAgent(agent, .{ .interrupt = .stop });
@@ -7587,11 +7587,11 @@ fn workerAnswered(self: *Loop, agent: *Node, event: Run.Event) void {
     if (next == .streamed and next.streamed == .finished) {
         next.streamed.finished.events_pending = agent.events.items.len > 0;
     }
-    self.advanceAgent(agent, .{ .run = next });
+    self.advanceAgent(agent, .{ .turn = next });
 }
 
 /// Ends a manual compaction.
-fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
+fn compacted(self: *Loop, agent: *Node, event: Turn.Event) void {
     var oom = event == .out_of_memory;
     if (!oom) {
         _ = agent.session.require().execute(.record_summary) catch {
@@ -7625,9 +7625,9 @@ fn checkModelAgain(self: *Loop) void {
         var all = self.tree.iterate();
         while (all.next()) |agent| {
             if (agent.work.out_of_steps) continue;
-            const run = agent.currentRunConst() orelse continue;
+            const run = agent.currentTurnConst() orelse continue;
             if (run.state != .waiting_model) continue;
-            self.advanceAgent(agent, .{ .run = .{ .model = agent.session.require().checkModel() } });
+            self.advanceAgent(agent, .{ .turn = .{ .model = agent.session.require().checkModel() } });
         }
     }
 }
@@ -7656,12 +7656,12 @@ fn startCompactWith(self: *Loop, agent: *Node, instructions_in: []const u8) bool
     if (agent.parent() == null) self.disarmCacheWarm();
     if (!self.load(agent)) return false;
     const session = agent.session.require();
-    assert(session.run_context == null);
+    assert(session.turn_context == null);
     const core = self.core;
     const now = core.readyModel(session) orelse return false;
     const instructions = core.gpa.dupe(u8, instructions_in) catch return false;
     agent.abort.reset();
-    session.run_context = .{
+    session.turn_context = .{
         .waited = null,
         .now = now,
         .prompt_arena = .init(core.gpa),
@@ -7698,7 +7698,7 @@ fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: provider.Prompt, inte
     if (interrupt_now and agent.queued.items.len > 0) _ = self.steer(agent);
 }
 
-/// Starts a run for a prompt that joined the queue of `agent` when the agent
+/// Starts a turn for a prompt that joined the queue of `agent` when the agent
 /// is free.
 fn prompted(self: *Loop, agent: *Node) void {
     self.advanceAgent(agent, .{ .prompted = 1 });
@@ -7734,7 +7734,7 @@ fn takeQueued(self: *Loop, agent: *Node) Taken {
     return taken;
 }
 
-/// Ends the run and stops running action functions. The loop keeps running
+/// Ends the turn and stops running action functions. The loop keeps running
 /// until its workers are done, because they can still send to it.
 fn stop(self: *Loop) void {
     const core = self.core;
@@ -8161,7 +8161,7 @@ fn subscribe(self: *Loop, reply: Reply, sub: protocol.Subscription) void {
 }
 
 /// Sends `peer` the current state of `agent`, or of every agent when null.
-/// Unless `peer` is attached or attaching, also sends the run state and
+/// Unless `peer` is attached or attaching, also sends the turn state and
 /// selection of each such agent, and the start of it and each agent below it.
 fn catchUp(self: *Loop, peer: Peer, agent: ?*Node) void {
     self.tree.lockPointers();

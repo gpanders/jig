@@ -765,8 +765,8 @@ export class Transcript {
     this.#main.aside(new Notice(level, { "text/plain": text }));
   }
 
-  /** Ends the text in progress, since the run that streamed it ended. */
-  endRun() {
+  /** Ends the text in progress, since the turn that streamed it ended. */
+  endTurn() {
     this.#main.open = null;
     this.#main.settle();
     this.#main.release();
@@ -779,7 +779,7 @@ export class Transcript {
   /** Shows that a message with the id `id` is missing. An id leaves a gap, which can load. */
   missing(id: number | null) {
     if (id === null) return this.#main.aside(new Post("jig", "A message is missing here"));
-    this.endRun();
+    this.endTurn();
     this.items.push(...gapsFor(id, id));
     this.#last = Math.max(this.#last ?? 0, id);
     this.placed += 1;

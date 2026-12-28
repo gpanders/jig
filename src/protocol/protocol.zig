@@ -209,7 +209,7 @@ pub const UsageReport = struct {
     context_window: u32,
 };
 
-/// Current core activity, such as "Working" during a run.
+/// Current core activity, such as "Working" during a turn.
 pub const Activity = struct {
     /// Current activity label.
     text: []const u8,
@@ -277,7 +277,7 @@ pub const PostDelivery = enum {
     interrupt,
     /// Arrives before the agent's next request and starts an idle agent.
     queue,
-    /// Waits for the agent's next run.
+    /// Waits for the agent's next turn.
     @"defer",
 };
 
@@ -405,13 +405,13 @@ pub const Agent = struct {
     }
 };
 
-/// An agent's run state.
+/// An agent's turn state.
 pub const AgentState = struct {
-    /// When the current run started, in Unix milliseconds. Null while the
+    /// When the current turn started, in Unix milliseconds. Null while the
     /// agent is idle.
     started_ms: ?i64 = null,
-    /// How the last run ended. Null while the agent runs, and before its
-    /// first run in this core.
+    /// How the last turn ended. Null while the agent runs, and before its
+    /// first turn in this core.
     ended: ?Ended = null,
     /// What the agent does now, such as "Working". Null when it shows
     /// none.
@@ -419,22 +419,22 @@ pub const AgentState = struct {
     /// The retry of a failed model request. Null when the agent does not
     /// retry.
     retry: ?Retry = null,
-    /// The number of tool calls in its current run, or in its last run when
+    /// The number of tool calls in its current turn, or in its last turn when
     /// it is idle. Calls made inside other calls are not counted.
     calls: u32 = 0,
     /// Unix milliseconds when the agent was last active. 0 when unknown.
     active_ms: i64 = 0,
 
-    /// Outcome of the last run.
+    /// Outcome of the last turn.
     pub const Ended = struct {
-        /// Final run state.
+        /// Final turn state.
         reason: Reason,
-        /// When the run ended, in Unix milliseconds.
+        /// When the turn ended, in Unix milliseconds.
         time: i64,
-        /// The first error of the run. Null when the run had none.
+        /// The first error of the turn. Null when the turn had none.
         @"error": ?[]const u8 = null,
 
-        /// Reason the run ended.
+        /// Reason the turn ended.
         pub const Reason = enum {
             completed,
             interrupted,
@@ -448,11 +448,11 @@ pub const AgentState = struct {
     }
 };
 
-/// An agent and its current run state.
+/// An agent and its current turn state.
 pub const AgentSnapshot = struct {
     /// Agent metadata.
     agent: Agent,
-    /// Current run state.
+    /// Current turn state.
     state: AgentState = .{},
 
     pub fn deinit(self: AgentSnapshot, gpa: std.mem.Allocator) void {
@@ -539,7 +539,7 @@ pub const StatusRequest = struct {
     agent: ?[]const u8 = null,
     /// Whether the result holds `AgentDetails` for `agent`.
     details: bool = false,
-    /// Whether the result holds every agent in the tree with its run state.
+    /// Whether the result holds every agent in the tree with its turn state.
     agents: bool = false,
     /// Whether the result holds the background jobs in the job table.
     jobs: bool = false,
@@ -723,7 +723,7 @@ pub const ReplayRequest = struct {
     /// Id of the first entry, inclusive. Null counts `limit` back from `to`.
     from: ?u32 = null,
     /// Id of the last entry, inclusive. Null replays through the last entry
-    /// and any active run.
+    /// and any active turn.
     to: ?u32 = null,
     /// Target number of entries, counted forward when `from` is set. Null
     /// replays the whole range. A page is extended to whole steps so that tool
@@ -901,7 +901,7 @@ pub const ReplayPage = struct {
     /// The first id, or 0 when nothing comes before the page. Null when the
     /// page is empty.
     from: ?u32 = null,
-    /// The last id. Null when the page is empty. The agent's active run
+    /// The last id. Null when the page is empty. The agent's active turn
     /// follows the page when `to` equals `last`.
     to: ?u32 = null,
     /// The agent's last id. Null when the agent has no history. Entries that
@@ -960,7 +960,7 @@ pub const SessionInfo = struct {
     /// Overall session state.
     state: State = .idle,
     /// The activity of a running agent, the activity of the oldest open
-    /// dialog, or the error of a failed run. Empty when there is none.
+    /// dialog, or the error of a failed turn. Empty when there is none.
     activity: []const u8 = "",
     /// Number of running background jobs in the session.
     jobs: u32 = 0,
@@ -973,7 +973,7 @@ pub const SessionInfo = struct {
         running,
         /// A dialog waits for the user.
         waiting,
-        /// No agent runs and the root agent's last run failed.
+        /// No agent runs and the root agent's last turn failed.
         failed,
     };
 
@@ -1337,8 +1337,8 @@ pub const Message = union(enum) {
     /// An agent joined the tree. Agents stay in the tree for the life of
     /// the core. Sent to each subscriber.
     agent_started: AgentSnapshot,
-    /// An agent's metadata or run state changed. Sent to each subscriber.
-    /// The update that starts a run comes before the run's `user_message`.
+    /// An agent's metadata or turn state changed. Sent to each subscriber.
+    /// The update that starts a turn comes before the turn's `user_message`.
     agent_updated: AgentSnapshot,
     /// The agent with this id left the session, and its jobs with it. Sent to
     /// each subscriber. Its id is never used again. Kept across
@@ -1489,7 +1489,7 @@ pub const Request = struct {
         /// replay past history (use `replay` for that). A client with a
         /// subscription is a subscriber and receives session-wide messages
         /// once. A client that is not attached first receives the agent's start
-        /// and run state, and the start of each agent below it. A connection
+        /// and turn state, and the start of each agent below it. A connection
         /// has one subscription for each agent and one for every agent.
         /// Subscribing again replaces `events` and `stream`. An agent's id is
         /// `<session id>/<n>`, or `<session id>` alone for the root.
@@ -1499,7 +1499,7 @@ pub const Request = struct {
         unsubscribe: ?[]const u8,
         /// Replays an agent's past transcript messages, framed by
         /// `replay_started` and `replay_ended`. When `before` is null, replays the
-        /// latest history (all of it if `limit` is null) and any active run. Send
+        /// latest history (all of it if `limit` is null) and any active turn. Send
         /// `subscribe` before `replay` so the client misses no live events
         /// between the snapshot and the subscription.
         replay: ReplayRequest,
@@ -1507,9 +1507,9 @@ pub const Request = struct {
         /// only entries that UIs show.
         search: SearchRequest,
         /// The user submitted a prompt to the agent with this id. An agent
-        /// without a run starts one with its history. When `interrupt` is
+        /// without a turn starts one with its history. When `interrupt` is
         /// true and the agent is busy, interrupts the current step without a
-        /// notice and sends the prompt immediately in the same run.
+        /// notice and sends the prompt immediately in the same turn.
         /// `images` go to the model with the text when the model reads
         /// images. Otherwise the model gets a note in their place.
         prompt_send: struct {
@@ -1549,7 +1549,7 @@ pub const Request = struct {
             /// may set it.
             delivery: ?PostDelivery = null,
         },
-        /// Ends the run of the agent with this id. The root agent's id is
+        /// Ends the turn of the agent with this id. The root agent's id is
         /// the session's id. The agents and the jobs that it started keep
         /// running. Its queued prompts come back. Idempotent when not running.
         interrupt: []const u8,
@@ -1808,7 +1808,7 @@ test "the tail of output starts at a line, or inside a line longer than the tail
     try testing.expectEqualStrings("xxé\n", long[outputTail(long, 5)..]);
 }
 
-test "an agent snapshot pairs metadata with run state" {
+test "an agent snapshot pairs metadata with turn state" {
     const snapshot: AgentSnapshot = .{
         .agent = .{ .id = "s/1", .parent = "s", .call_id = "c", .name = "n", .title = "t", .cwd = "/w" },
         .state = .{

@@ -29,13 +29,13 @@
     const states: ProgramState[] = panes.map((pane) => {
       if (pane.surface != null) return "idle";
       const key = rootId(pane.agent);
-      const run = pane.connection.run(pane.agent);
-      if (run.waiting) {
-        if (!blocked) blocked = run.waiting;
+      const turn = pane.connection.turn(pane.agent);
+      if (turn.waiting) {
+        if (!blocked) blocked = turn.waiting;
         return "blocked";
       }
       if (pane.feed?.running) return "working";
-      return programStatusOf(liveOf(run, pane.connection.runningJobs(key).length), Boolean(key && sidebar.unread.has(key))).state;
+      return programStatusOf(liveOf(turn, pane.connection.runningJobs(key).length), Boolean(key && sidebar.unread.has(key))).state;
     });
     const state = highestProgramState(states);
     const title = state === "blocked" ? (blocked || programTitles.blocked) : programTitles[state];

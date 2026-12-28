@@ -1,5 +1,5 @@
 import { agentNumber, rootId } from "../ids.ts";
-import type { AgentRun } from "../live.ts";
+import type { AgentTurn } from "../live.ts";
 import type { Agent } from "$protocol";
 
 export const MAX_FINISHED_AGENTS = 5;
@@ -13,7 +13,7 @@ const EMPTY_SET: ReadonlySet<string> = new Set();
 
 function isSelfActive(
   agent: Agent,
-  run: AgentRun,
+  run: AgentTurn,
   viewing: string | null,
   busyAgents: Pick<ReadonlySet<string>, "has">,
   unread: ReadonlySet<string>,
@@ -41,7 +41,7 @@ export function partitionAgents(
   currentSession: string,
   viewing: string | null,
   busyAgents: Pick<ReadonlySet<string>, "has">,
-  runOf: (agent: string) => AgentRun,
+  turnOf: (agent: string) => AgentTurn,
   unread: ReadonlySet<string> = EMPTY_SET,
 ): { active: AgentRow[]; finished: AgentRow[]; hidden: AgentRow[] } {
   const children = new Map<string, Agent[]>();
@@ -57,7 +57,7 @@ export function partitionAgents(
   const markActive = (agent: Agent): boolean => {
     let anyActive = agent.hidden
       ? agent.id === viewing
-      : isSelfActive(agent, runOf(agent.id), viewing, busyAgents, unread);
+      : isSelfActive(agent, turnOf(agent.id), viewing, busyAgents, unread);
     for (const child of children.get(rootId(agent.id)) ?? []) {
       if (markActive(child)) anyActive = true;
     }
@@ -105,7 +105,7 @@ export function visibleFinishedAgents(
 
 function pickerTier(
   agent: Agent,
-  run: AgentRun,
+  run: AgentTurn,
   viewing: string | null,
   busyAgents: Pick<ReadonlySet<string>, "has">,
   rootSession: string,
@@ -127,7 +127,7 @@ export function partitionPickerAgents(
   currentSession: string,
   viewing: string | null,
   busyAgents: Pick<ReadonlySet<string>, "has">,
-  runOf: (agent: string) => AgentRun,
+  turnOf: (agent: string) => AgentTurn,
 ): { active: Agent[]; finished: Agent[]; hidden: Agent[] } {
   const root = agents.find((agent) => rootId(agent.id) === currentSession) ?? null;
   const { active: activeRows, finished: finishedRows, hidden: hiddenRows } = partitionAgents(
@@ -135,17 +135,17 @@ export function partitionPickerAgents(
     currentSession,
     viewing,
     busyAgents,
-    runOf,
+    turnOf,
   );
   const active: Agent[] = [];
   if (root) active.push(root);
   for (const row of activeRows) active.push(row.agent);
   active.sort((a, b) => {
-    const tierA = pickerTier(a, runOf(a.id), viewing, busyAgents, currentSession);
-    const tierB = pickerTier(b, runOf(b.id), viewing, busyAgents, currentSession);
+    const tierA = pickerTier(a, turnOf(a.id), viewing, busyAgents, currentSession);
+    const tierB = pickerTier(b, turnOf(b.id), viewing, busyAgents, currentSession);
     if (tierA !== tierB) return tierA - tierB;
-    const activeA = runOf(a.id).started_ms ?? 0;
-    const activeB = runOf(b.id).started_ms ?? 0;
+    const activeA = turnOf(a.id).started_ms ?? 0;
+    const activeB = turnOf(b.id).started_ms ?? 0;
     if (activeA !== activeB) return activeB - activeA;
     return agentNumber(a.id) - agentNumber(b.id);
   });

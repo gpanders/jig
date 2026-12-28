@@ -42,7 +42,7 @@ rm -rf /tmp/check
   connection and prints every line of that connection, in order, as
   `{"from":"ui"|"core","line":LINE}`. Each script line is a request
   without an `id`, `{"until":"METHOD"}`, which waits for a message with
-  that method, or `{"idle":"AGENT"}`, which waits until a run of the agent
+  that method, or `{"idle":"AGENT"}`, which waits until a turn of the agent
   AGENT ends. `SESSION` in the script stands for the session id.
   The script attaches itself when it needs to:
   `{"method":"attach","params":{"version":1,"name":"recorder"}}`.

@@ -567,7 +567,7 @@ test("Transcript refresh replay matches live-streamed items against replayed jou
   transcript.handle({ method: "reply_started", params: { time: 1051 } });
   transcript.handle({ method: "text_delta", params: "done" });
   transcript.handle({ method: "reply_finished", params: { id: 3 } });
-  transcript.endRun();
+  transcript.endTurn();
 
   const before = [...transcript.items];
   const resetsBefore = transcript.resets;

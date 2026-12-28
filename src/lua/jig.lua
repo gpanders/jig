@@ -14,7 +14,7 @@ jig = {}
 ---@field prompt string Non-empty initial message sent from this context's agent.
 ---@field agent? string Optional agent definition name (defaults to `"default"`).
 ---@field cwd? string Optional working directory for the child agent, absolute or relative to the caller's working directory.
----@field vars? table<string, any> Agent variables that the child agent has before its first run, by name. Values must be JSON-encodable. The agent's journal saves them.
+---@field vars? table<string, any> Agent variables that the child agent has before its first turn, by name. Values must be JSON-encodable. The agent's journal saves them.
 ---@field model? string Model as `provider/name`. Omit to use the model of the agent definition, or of this context's agent.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level. Omit to use the level of the agent definition, or of this context's agent.
 ---@field ephemeral? boolean Whether the child agent leaves the session once its work ends. It stays until this callback ends, and while a UI shows it. Neither it nor the agents below it have a journal, so they do not resume with the session. Defaults to `false`.
@@ -36,7 +36,7 @@ jig = {}
 
 ---@class jig.InterruptOptions Options passed to `ctx.interrupt`.
 ---@field agent? string Target agent ID or `/N` shorthand (`/0` for root; defaults to this context's agent).
----@field reason? string Stops the active run with this warning notice and history marker instead of `"interrupted"`.
+---@field reason? string Stops the active turn with this warning notice and history marker instead of `"interrupted"`.
 
 ---@class jig.StopOptions Options passed to `ctx.stop`.
 ---@field agent? string Target agent ID or `/N` shorthand (`/0` for root; defaults to this context's agent).
@@ -47,7 +47,7 @@ jig = {}
 ---@field data? any Structured JSON data kept in the entry. It is never serialized into model context or shown to the user.
 ---@field to? string|string[] Recipients: agent IDs or `/N` shorthand (`/0` for root). Defaults to this context's agent, or the root agent when the context has no agent.
 ---@field visibility? "both"|"user"|"agent" Who receives `text`. Defaults to `"both"`. Requires `text`. Data is always retained in history.
----@field delivery? "interrupt"|"queue"|"defer" How the model receives `text`. `"queue"` (default) delivers it before the recipient's next request and starts an idle recipient. `"defer"` waits for the recipient's next run. `"interrupt"` ends the recipient's current step. Only an entry whose text the model receives may set it. An agent may interrupt only itself or agents below it.
+---@field delivery? "interrupt"|"queue"|"defer" How the model receives `text`. `"queue"` (default) delivers it before the recipient's next request and starts an idle recipient. `"defer"` waits for the recipient's next turn. `"interrupt"` ends the recipient's current step. Only an entry whose text the model receives may set it. An agent may interrupt only itself or agents below it.
 
 ---@class jig.UsageOptions Options passed to `ctx.usage`.
 ---@field include_children? boolean Whether to include descendant agents in token and cost totals. Defaults to `true`.
@@ -69,13 +69,13 @@ jig = {}
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
 ---@field spawn fun(options: jig.SpawnOptions): jig.Spawned?, string? Spawns a child agent under this context's agent with its initial prompt and returns `{ agent }`, or nil and an error string. It opens no job. Use `ctx.wait` to wait for the agent.
 ---@field wait fun(agent: string): jig.WorkResult?, string? Waits until `agent` (agent ID or `/N` shorthand) becomes quiescent and returns how its work ended, or nil and an error string when it cannot wait. Raises an error outside a yieldable callback.
----@field interrupt fun(options?: jig.InterruptOptions): string?, string? Ends the current run of `options.agent` (defaulting to this context's agent) and returns the result text (including any returned queued prompts), or nil and an error string.
+---@field interrupt fun(options?: jig.InterruptOptions): string?, string? Ends the current turn of `options.agent` (defaulting to this context's agent) and returns the result text (including any returned queued prompts), or nil and an error string.
 ---@field stop fun(options?: jig.StopOptions): string?, string? Stops `options.agent` (defaulting to this context's agent), every busy agent below it, and their jobs, returning the result text (including any returned queued prompts), or nil and an error string.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set.
 ---@field async jig.Async Runs functions concurrently and starts tasks that continue after the callback returns.
 ---@field vars? jig.AgentVars This context's agent variables. Nil when the context has no agent.
----@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core and extension actions available to this agent: `interrupt` while a run is active, `stop` while the agent or an agent below it runs or has running jobs, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, `mcp_refresh` while MCP servers are configured, `set_transcription_model` while another transcription model can be selected, `convert` (only UIs can run it) while a converter for a code block language is registered, and actions registered with `jig.action`. Nil when the context has no agent.
+---@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core and extension actions available to this agent: `interrupt` while a turn is active, `stop` while the agent or an agent below it runs or has running jobs, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active turn, `compact` while idle with a usable model, `mcp_refresh` while MCP servers are configured, `set_transcription_model` while another transcription model can be selected, `convert` (only UIs can run it) while a converter for a code block language is registered, and actions registered with `jig.action`. Nil when the context has no agent.
 ---@field calls? jig.RunningCall[] Read-only list of this agent's running calls, in the order they started. Nil when the context has no agent.
 ---@field emit fun(namespace: string, name: string, event?: table): table Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`.
 
@@ -281,11 +281,11 @@ jig.tool.namespaces = {}
 ---@field reason "completed"|"failed"|"stopped"|"limit" How the agent's work ended.
 ---@field limit? "steps"|"time" The limit that ended the work. Set when `reason` is `"limit"`.
 
----@class jig.event.RunStart
+---@class jig.event.TurnStart
 
----@class jig.event.BeforeRunEnd
+---@class jig.event.BeforeTurnEnd
 
----@class jig.event.RunEnd
+---@class jig.event.TurnEnd
 
 ---@class jig.event.UiAttach Attaching UI metadata and options.
 ---@field name string UI name.
@@ -349,17 +349,17 @@ function jig.converter(converter) end
 ---withholds the result. Both omit the error message from their notice.
 ---After an interrupt, Jig stops long `tool_result` hooks and withholds the
 ---result. Errors in other hooks make no change.
----`agent_spawn` runs once for each new agent, before its first run's
----`run_start` hooks. It skips resumed agents that already have a reply.
----`agent_quiescent` runs each time an agent becomes quiescent: its run and
----background jobs ended and no input would start a run. The agent does not
+---`agent_spawn` runs once for each new agent, before its first turn's
+---`turn_start` hooks. It skips resumed agents that already have a reply.
+---`agent_quiescent` runs each time an agent becomes quiescent: its turn and
+---background jobs ended and no input would start a turn. The agent does not
 ---wait for it, an interrupt does not stop it within the hook time limit, and
 ---dialogs opened from it do not mark the agent as waiting.
----`run_start` runs when a run of any agent or a manual compaction starts,
----before its first request. `run_end` runs when the run ends and the agent is
+---`turn_start` runs when a turn of any agent or a manual compaction starts,
+---before its first request. `turn_end` runs when the turn ends and the agent is
 ---idle, including after an interrupt. A prompt or event that waits when the
----model replies continues the run. `before_run_end` runs when the model replies
----and nothing waits. It can return a prompt to continue the run. It does not
+---model replies continues the turn. `before_turn_end` runs when the model replies
+---and nothing waits. It can return a prompt to continue the turn. It does not
 ---run after an interrupt or after 8 continuations in a row.
 ---`ui_attach` runs when a UI attaches and can change `event.options`.
 ---`change_directory` runs after an agent moves to another directory with the
@@ -370,14 +370,14 @@ function jig.converter(converter) end
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, event: jig.event.ToolResult))
 ---@overload fun(event: "agent_spawn", hook: fun(ctx: jig.Context, event: jig.event.AgentSpawn))
 ---@overload fun(event: "agent_quiescent", hook: fun(ctx: jig.Context, event: jig.event.AgentQuiescent))
----@overload fun(event: "run_start", hook: fun(ctx: jig.Context, event: jig.event.RunStart))
----@overload fun(event: "before_run_end", hook: fun(ctx: jig.Context, event: jig.event.BeforeRunEnd): string?)
----@overload fun(event: "run_end", hook: fun(ctx: jig.Context, event: jig.event.RunEnd))
+---@overload fun(event: "turn_start", hook: fun(ctx: jig.Context, event: jig.event.TurnStart))
+---@overload fun(event: "before_turn_end", hook: fun(ctx: jig.Context, event: jig.event.BeforeTurnEnd): string?)
+---@overload fun(event: "turn_end", hook: fun(ctx: jig.Context, event: jig.event.TurnEnd))
 ---@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, event: jig.event.UiAttach))
 ---@overload fun(event: "change_directory", hook: fun(ctx: jig.Context, event: jig.event.ChangeDirectory))
 ---@overload fun(event: "surface_view", hook: fun(ctx: jig.Context, event: jig.event.SurfaceView))
 ---@overload fun(event: string, hook: fun(ctx: jig.Context, event: table))
----@param event "step_start"|"step_end"|"tool_call"|"tool_result"|"agent_spawn"|"agent_quiescent"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|"surface_view"|string
+---@param event "step_start"|"step_end"|"tool_call"|"tool_result"|"agent_spawn"|"agent_quiescent"|"turn_start"|"before_turn_end"|"turn_end"|"ui_attach"|"change_directory"|"surface_view"|string
 ---@param hook function
 function jig.on(event, hook) end
 

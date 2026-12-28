@@ -832,9 +832,9 @@ const SendOpts = struct {
             .name = .{ .value = "NAME", .help = "send a post named NAMESPACE.NAME instead of a user prompt" },
             .visibility = .{ .value = "VIS", .help = "post visibility: both, user, or agent" },
             .data = .{ .value = "JSON", .help = "attach structured JSON data to a post" },
-            .no_run = .{ .help = "deliver a post at the agent's next run without starting one" },
-            .interrupt = .{ .help = "steer an active run immediately instead of queueing" },
-            .wait = .{ .help = "block until the run finishes (default --until: any)" },
+            .no_run = .{ .help = "deliver a post at the agent's next turn without starting one" },
+            .interrupt = .{ .help = "steer an active turn immediately instead of queueing" },
+            .wait = .{ .help = "block until the turn finishes (default --until: any)" },
             .until = .{ .value = "COND", .help = "quiescent, idle, dialog, failed, or any" },
             .timeout = .{ .value = "SEC", .help = "timeout in seconds (default: 10 without --wait; none with --wait)" },
             .json = .{ .help = "output JSON object" },
@@ -1253,7 +1253,7 @@ fn cmdInterrupt(ctx: *Context, args: []const []const u8) !u8 {
         ctx,
         args,
         "jig session interrupt",
-        "Interrupts the active run of TARGET (idempotent when idle).",
+        "Interrupts the active turn of TARGET (idempotent when idle).",
     )) {
         .ok => |v| v,
         .exit => |code| return code,
@@ -1645,7 +1645,7 @@ test "jig session controls a fake-model core end to end and attaches no UI" {
     try Io.Dir.cwd().writeFile(io, .{
         .sub_path = try Io.Dir.path.join(arena, &.{ config_dir, "init.lua" }),
         .data = try arena.print(
-            \\jig.on("run_start", function()
+            \\jig.on("turn_start", function()
             \\  assert(jig.fs.write("{s}", tostring(#jig.ui.list())))
             \\end)
         , .{uis_path}),

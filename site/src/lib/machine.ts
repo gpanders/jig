@@ -109,16 +109,16 @@ export class Machine {
   }
 }
 
-/** Names the state of `agent`: the agent state, and inside a run the run state and its kind or step. */
+/** Names the state of `agent`: the agent state, and inside a turn the turn state and its kind or step. */
 export function node(agent: Agent): string {
   const [tag] = Object.keys(agent.state);
   if (tag !== "running") return tag;
-  const run = (agent.state.running as { state: Record<string, unknown> }).state;
-  const [runTag] = Object.keys(run);
-  const value = run[runTag];
-  if (typeof value === "string") return `running.${runTag}.${value}`;
-  if (runTag === "calling") return `running.calling.${(value as { phase: string }).phase}`;
-  return `running.${runTag}`;
+  const turn = (agent.state.running as { state: Record<string, unknown> }).state;
+  const [turnTag] = Object.keys(turn);
+  const value = turn[turnTag];
+  if (typeof value === "string") return `running.${turnTag}.${value}`;
+  if (turnTag === "calling") return `running.calling.${(value as { phase: string }).phase}`;
+  return `running.${turnTag}`;
 }
 
 /** The event group of a label: its tag path without the payload. */
@@ -272,21 +272,21 @@ function layered(nodes: string[], edges: Edge[]): string[][] {
   return layers;
 }
 
-/** Progress through a normal run: whether the prompt was sent, and how many replies streamed. */
+/** Progress through a normal turn: whether the prompt was sent, and how many replies streamed. */
 export type Play = { prompted: boolean; replies: number };
 
 /** Updates `play` after event `label` was handled. */
 export function record(play: Play, label: string) {
   if (group(label) === "prompted") play.prompted = true;
-  if (group(label) === "run.streamed.finished") play.replies++;
+  if (group(label) === "turn.streamed.finished") play.replies++;
 }
 
 const reply = (calls: number) =>
-  `run.streamed.finished {reason: ${calls ? "tool_calls" : "stop"}, calls: ${calls}, events_pending: false}`;
+  `turn.streamed.finished {reason: ${calls ? "tool_calls" : "stop"}, calls: ${calls}, events_pending: false}`;
 
 /**
- * Returns the event that continues a normal run: one prompt, a reply with
- * one tool call, then a reply without calls. Returns null when the run is
+ * Returns the event that continues a normal turn: one prompt, a reply with
+ * one tool call, then a reply without calls. Returns null when the turn is
  * over or the agent does not accept the next event.
  */
 export function normal(machine: Machine, play: Play): number | null {
@@ -296,17 +296,17 @@ export function normal(machine: Machine, play: Play): number | null {
     if (state === "starting") return "hooks_ran.start";
     if (state === "before_end") return "hooks_ran.before_end 0";
     if (state === "ending") return "hooks_ran.end";
-    if (state.startsWith("running.compacting")) return "run.compacted ok";
-    if (state.startsWith("running.ending_step")) return "run.step_ended";
+    if (state.startsWith("running.compacting")) return "turn.compacted ok";
+    if (state.startsWith("running.ending_step")) return "turn.step_ended";
     const labels: Record<string, string> = {
-      "running.waiting_model": "run.model.ready {over_limit: false}",
-      "running.waiting_tools": "run.tools_ready",
-      "running.preparing": "run.prepared",
+      "running.waiting_model": "turn.model.ready {over_limit: false}",
+      "running.waiting_tools": "turn.tools_ready",
+      "running.preparing": "turn.prepared",
       "running.streaming": reply(play.replies === 0 ? 1 : 0),
-      "running.retrying": "run.retried",
-      "running.calling.checking": "run.checked",
-      "running.calling.running": "run.ran",
-      "running.calling.changing": "run.called 1",
+      "running.retrying": "turn.retried",
+      "running.calling.checking": "turn.checked",
+      "running.calling.running": "turn.ran",
+      "running.calling.changing": "turn.called 1",
     };
     return labels[state] ?? null;
   })();

@@ -2263,7 +2263,7 @@ test("SSE reconnect preserves the visible transcript, scroll position, and open 
   assert.equal(after.openTools, 1);
 });
 
-test("footer status line shows a ticking elapsed counter while a run has an activity", { skip }, async () => {
+test("footer status line shows a ticking elapsed counter while a turn has an activity", { skip }, async () => {
   await load();
   await evaluate(`send(0, "$ sleep 30")`);
   await until(`document.querySelector('footer .status.working') && document.querySelector('.tool .actions button[aria-label="Stop"]')`);
@@ -2681,7 +2681,7 @@ test("the commands stay in the part of the page that the keyboard leaves visible
   });
 });
 
-test("on a phone a run shows its activity, a stop button and a dictation button", { skip }, async () => {
+test("on a phone a turn shows its activity, a stop button and a dictation button", { skip }, async () => {
   await onPhone(async () => {
     await load();
     const button = (label) => `document.querySelector('footer button[aria-label="${label}"]')`;
@@ -3324,15 +3324,15 @@ test("the settings choose the notifications, and the page keeps the choice", { s
   if (await evaluate(`${toggle("Notifications on this device")}.ariaChecked === "false"`)) {
     await evaluate(`${toggle("Notifications on this device")}.click()`);
   }
-  await until(toggle("Finished runs"));
+  await until(toggle("Finished turns"));
   assert.deepEqual(
     await evaluate(`[...${settings}.querySelectorAll('[role="switch"]')].slice(1, 5).map((item) => [item.ariaLabel, item.ariaChecked])`),
-    [["Questions", "true"], ["Failed runs", "true"], ["Finished runs", "false"], ["Alerts from scripts", "true"]],
+    [["Questions", "true"], ["Failed turns", "true"], ["Finished turns", "false"], ["Alerts from scripts", "true"]],
   );
-  await evaluate(`${toggle("Finished runs")}.click()`);
-  await until(`${toggle("Finished runs")}.ariaChecked === "true"`);
+  await evaluate(`${toggle("Finished turns")}.click()`);
+  await until(`${toggle("Finished turns")}.ariaChecked === "true"`);
   await evaluate(`${toggle("Notifications on this device")}.click()`);
-  await until(`!${toggle("Finished runs")}`);
+  await until(`!${toggle("Finished turns")}`);
   await evaluate(`${toggle("Notifications on this device")}.click()`);
   await evaluate(`${settingsButton("Close settings")}.click()`);
   await until(`!${settings}`);

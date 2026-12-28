@@ -52,7 +52,7 @@ Send these requests in order. Wait for each response before sending the next req
    Each finished reply comes as one `reply` message with its complete `text` and `thinking`. With `stream:true`, a reply in progress comes as `reply_started`, `text_delta` and `thinking_delta`, as in live streaming. `replay_started` and `replay_ended` have the same `params`:
 
    - `from` and `to` are the first and last ID that the page covers. The page replaces the entries that you have for those IDs.
-   - `last` is the agent's last ID. When `to` equals `last`, the active run follows the entries. Replace everything after the page too.
+   - `last` is the agent's last ID. When `to` equals `last`, the active turn follows the entries. Replace everything after the page too.
 
    To load a page at a time, set `limit` on the first request. For the page before it, send `replay` with `to` set to one less than `from`. When `from` is 0, you have reached the beginning. For a page that starts at a given ID, set `from` and `limit`. The core extends each page to whole steps and can end a large page early.
 
@@ -79,7 +79,7 @@ For messages with `agent` equal to the root ID, start a new reply at `reply_star
 {"method":"text_delta","agent":"SESSION","params":"pong"}
 ```
 
-On `stream_discarded`, remove the last `params.text` bytes from the UTF-8 reply buffer and the last `params.thinking` bytes from the reasoning buffer. Discard the calls whose IDs are in `params.calls`. A tool call can follow the text. Match tool updates and results by call ID. A single run can include several replies. Each new `reply_started` begins a separate reply. One `reply_finished` ends it. With `stream:false`, use the complete `reply` messages instead.
+On `stream_discarded`, remove the last `params.text` bytes from the UTF-8 reply buffer and the last `params.thinking` bytes from the reasoning buffer. Discard the calls whose IDs are in `params.calls`. A tool call can follow the text. Match tool updates and results by call ID. A single turn can include several replies. Each new `reply_started` begins a separate reply. One `reply_finished` ends it. With `stream:false`, use the complete `reply` messages instead.
 
 Transcript entries carry an `id`. IDs increase through an agent's transcript. The ID of a streamed reply arrives in `reply_finished`. The reply's tool calls share it. A null ID means that the core cannot send the entry again, so keep the entry in memory.
 
@@ -87,7 +87,7 @@ Show `user_message` as a prompt from the user. Show `post` as text from another 
 
 Namespaced tools use a dot in protocol messages. For example, `agent.spawn` appears in `tool_call.name`. Jobs and tool updates use the same spelling. The model and journal use `agent__spawn`.
 
-**Use run state to detect completion.** For `agent_updated`, match `params.agent.id` to the root ID. This session-wide message can omit the top-level `agent`. Wait for a non-null `params.state.started_ms`, then for it to become null. Check `params.state.ended.reason` for `completed`, `interrupted`, `failed` or `paused`. There is no separate end marker for a streamed reply. A dialog or a retry can pause output during a run.
+**Use turn state to detect completion.** For `agent_updated`, match `params.agent.id` to the root ID. This session-wide message can omit the top-level `agent`. Wait for a non-null `params.state.started_ms`, then for it to become null. Check `params.state.ended.reason` for `completed`, `interrupted`, `failed` or `paused`. There is no separate end marker for a streamed reply. A dialog or a retry can pause output during a turn.
 
 ## Handle dialogs and UI actions
 

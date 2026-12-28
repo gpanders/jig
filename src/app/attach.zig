@@ -1190,7 +1190,7 @@ test "examples/tui set the footer with cache hit rate and add run time to the ed
     );
 }
 
-test "examples/tui/editor.lua formats elapsed time on ticks and clears on run_end and agent_quiescent" {
+test "examples/tui/editor.lua formats elapsed time on ticks and clears on turn_end and agent_quiescent" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -1243,7 +1243,7 @@ test "examples/tui/editor.lua formats elapsed time on ticks and clears on run_en
         const made = t.builder.registry();
         const def: agents.Definition = .{ .name = "default", .description = "" };
         const run: tools.Context.Metadata = .{ .agent_id = "s1", .agent = &def };
-        made.runStart(run, null, null);
+        made.turnStart(run, null, null);
         {
             const got = (try state.vars.get(testing.allocator, "elapsed")).?;
             defer testing.allocator.free(got);
@@ -1271,11 +1271,11 @@ test "examples/tui/editor.lua formats elapsed time on ticks and clears on run_en
             try testing.expectEqualStrings(case.want, got);
         }
 
-        made.runEnd(run, null);
+        made.turnEnd(run, null);
         try testing.expectEqual(null, try state.vars.get(testing.allocator, "elapsed"));
 
         clock.store(20_000, .release);
-        made.runStart(run, null, null);
+        made.turnStart(run, null, null);
         const again = (try state.vars.get(testing.allocator, "elapsed")).?;
         testing.allocator.free(again);
         made.agentQuiescent(run, .completed, null, null);

@@ -1,4 +1,4 @@
-//! A session's state and its run's commands. A child agent's session nests its
+//! A session's state and its turn's commands. A child agent's session nests its
 //! tool calls under its parent call. It returns errors as tool results instead
 //! of notices.
 
@@ -29,7 +29,7 @@ const Core = @import("core.zig").Core;
 const DeferredContent = @import("DeferredContent.zig");
 const PartialObject = @import("partial_json.zig").PartialObject;
 const Place = @import("Place.zig");
-const Run = @import("Run.zig");
+const Turn = @import("Turn.zig");
 const Vars = @import("Vars.zig");
 
 const log = logging.Scoped(.session);
@@ -187,8 +187,8 @@ vars: Vars,
 restart_interrupted: std.atomic.Value(bool) = .init(false),
 /// Takes the session's messages for clients. Null uses the core's sink.
 out: ?ClientSink = null,
-/// The data of the run in progress. Null between runs.
-run_context: ?RunContext = null,
+/// The data of the turn in progress. Null between turns.
+turn_context: ?TurnContext = null,
 /// The calls that run now.
 batch: ?Batch = null,
 /// Memory that lasts as long as the session, such as its agent and `id`.
@@ -408,7 +408,7 @@ pub fn canUnload(self: *const Session) bool {
 /// `history_released` when the last query ends.
 pub fn unload(self: *Session) void {
     assert(self.canUnload());
-    assert(self.run_context == null);
+    assert(self.turn_context == null);
     assert(self.batch == null);
     const io = self.core.io;
     const status_guard = self.core.status_lock.lock(io);
@@ -587,7 +587,7 @@ fn record(self: *Session) u32 {
     const core = self.core;
     var id = core.next_agent.fetchAdd(1, .monotonic);
     const dir = core.session_dir orelse return id;
-    const failed = "cannot write the session file of a child agent; its run is not recorded";
+    const failed = "cannot write the session file of a child agent; its turn is not recorded";
     const file = core.gpa.create(Journal) catch {
         core.sendNotice(.err, failed);
         return id;
@@ -1219,7 +1219,7 @@ fn toolPolicy(
     };
 }
 
-/// The set of tools that the run can use now, in `arena`.
+/// The set of tools that the turn can use now, in `arena`.
 fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
     const all = try self.core.currentRegistry().definitions(arena);
     const agent = self.agentDefinition();
@@ -1309,7 +1309,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
 
 /// One run's model check, prompt, reply and compaction. `execute` reads and
 /// changes them for each command.
-pub const RunContext = struct {
+pub const TurnContext = struct {
     /// The prompt's model while its catalog is pending. Only the first
     /// request checks it.
     waited: ?[]const u8,
@@ -1359,10 +1359,10 @@ pub fn clearLastPrompt(self: *Session) void {
     self.last_prefix_tokens = 0;
 }
 
-/// Frees the data of the run in progress.
+/// Frees the data of the turn in progress.
 pub fn release(self: *Session) void {
     const gpa = self.core.gpa;
-    const ctx = &self.run_context.?;
+    const ctx = &self.turn_context.?;
     endStream(ctx);
     if (self.isRoot() and ctx.prompt.system.len > 0) {
         self.last_prompt.save(gpa, ctx.prompt.system, ctx.prompt.system_static_len, ctx.prompt.tools);
@@ -1370,19 +1370,19 @@ pub fn release(self: *Session) void {
     ctx.prompt_arena.deinit();
     gpa.free(ctx.instructions);
     if (ctx.summary) |summary| if (summary.text) |text| gpa.free(text);
-    self.run_context = null;
+    self.turn_context = null;
 }
 
-fn endStream(ctx: *RunContext) void {
+fn endStream(ctx: *TurnContext) void {
     if (ctx.stream) |*stream| stream.deinit();
     ctx.stream = null;
 }
 
-/// Runs one `Run.Command`. Returns the run's next event when the command
+/// Runs one `Turn.Command`. Returns the turn's next event when the command
 /// has an answer. The loop runs `check`, `call`, `change`, `add_prompts`,
 /// `add_events` and `end` itself.
-pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
-    const ctx = &self.run_context.?;
+pub fn execute(self: *Session, command: Turn.Command) !?Turn.Event {
+    const ctx = &self.turn_context.?;
     switch (command) {
         .check_model => return .{ .model = self.checkModel() },
         .record_selection => {
@@ -1437,8 +1437,8 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
 }
 
 /// The selected model, or `pending` while its catalog has not come.
-pub fn checkModel(self: *Session) Run.Model {
-    const ctx = &self.run_context.?;
+pub fn checkModel(self: *Session) Turn.Model {
+    const ctx = &self.turn_context.?;
     const core = self.core;
     const now = core.chosen(self) orelse {
         ctx.unavailable = ctx.waited orelse "";
@@ -1512,7 +1512,7 @@ fn waitTools(self: *Session) void {
     if (settled == .pending and !self.abort.isSet()) core.tools_wait_over.store(true, .release);
 }
 
-fn prepare(self: *Session, ctx: *RunContext) !void {
+fn prepare(self: *Session, ctx: *TurnContext) !void {
     const now = ctx.now;
     ctx.request_usage = null;
     ctx.prompt = .{};
@@ -1521,7 +1521,7 @@ fn prepare(self: *Session, ctx: *RunContext) !void {
     ctx.prompt = try self.buildPrompt(ctx.prompt_arena.allocator(), run, true);
 }
 
-fn endStep(self: *Session, ctx: *RunContext) void {
+fn endStep(self: *Session, ctx: *TurnContext) void {
     const core = self.core;
     const hooks = trace.begin("agent.step_end");
     defer hooks.end();
@@ -1532,7 +1532,7 @@ fn endStep(self: *Session, ctx: *RunContext) void {
     core.currentRegistry().stepEnd(about, self.notifier());
 }
 
-fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
+fn streamReply(self: *Session, ctx: *TurnContext) !Turn.Streamed {
     const core = self.core;
     const now = ctx.now;
     endStream(ctx);
@@ -1598,7 +1598,7 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
     return .{ .finished = .{ .reason = finish, .calls = @intCast(stream.calls.items.len), .events_pending = false } };
 }
 
-fn keepReply(self: *Session, ctx: *RunContext) !void {
+fn keepReply(self: *Session, ctx: *TurnContext) !void {
     const gpa = self.core.gpa;
     const stream = &ctx.stream.?;
     {
@@ -1636,13 +1636,13 @@ fn keepReply(self: *Session, ctx: *RunContext) !void {
 /// The kept reply's id for clients. Null when the reply was not kept or
 /// recorded.
 pub fn keptReply(self: *const Session) ?u32 {
-    const ctx = if (self.run_context) |*context| context else return null;
+    const ctx = if (self.turn_context) |*context| context else return null;
     return if (ctx.stream) |*stream| stream.id else null;
 }
 
 /// The thinking of an interrupted reply has no signature, and its calls did
 /// not run, so only its text goes back to the model.
-fn keepText(self: *Session, ctx: *RunContext) !void {
+fn keepText(self: *Session, ctx: *TurnContext) !void {
     const gpa = self.core.gpa;
     const stream = &ctx.stream.?;
     // Providers reject a text block that holds only whitespace.
@@ -1669,7 +1669,7 @@ pub fn recordInterrupted(self: *Session, reason: ?[]const u8) !void {
     _ = try self.addPost(post, self.clock(), null);
 }
 
-fn clearRetry(self: *Session, ctx: *RunContext) void {
+fn clearRetry(self: *Session, ctx: *TurnContext) void {
     const needs_clear = if (ctx.stream) |*stream| blk: {
         const active = stream.clear_retry;
         stream.clear_retry = false;
@@ -1699,7 +1699,7 @@ fn cleanRetryReason(buffer: []u8, raw: []const u8, strip_retry_after: bool) []co
     return writer.buffered();
 }
 
-fn waitRetry(self: *Session, ctx: *RunContext, attempt: u8) void {
+fn waitRetry(self: *Session, ctx: *TurnContext, attempt: u8) void {
     const diag = if (ctx.stream) |*stream| &stream.diagnostics else null;
     _ = self.waitRetryAttempt(ctx.now.name, attempt, diag, false, &ctx.retrying, false);
 }
@@ -1791,7 +1791,7 @@ fn firstLine(raw: []const u8, max_bytes: usize) []const u8 {
     return line[0..tools.content.cut(line, max_bytes)];
 }
 
-fn showProblem(self: *Session, ctx: *RunContext, problem: Run.Problem) void {
+fn showProblem(self: *Session, ctx: *TurnContext, problem: Turn.Problem) void {
     self.clearRetry(ctx);
     const detail = if (ctx.stream) |*stream| stream.diagnostics.message() else "";
     switch (problem) {
@@ -2214,7 +2214,7 @@ pub const Batch = struct {
     /// up to `max_concurrent_calls`.
     pub fn init(session: *Session, index: u32) !Batch {
         const gpa = session.core.gpa;
-        const ctx = &session.run_context.?;
+        const ctx = &session.turn_context.?;
         const stream = &ctx.stream.?;
         const rest = stream.kept_calls[index..];
         const calls = rest[0..@min(rest.len, max_concurrent_calls)];
@@ -2608,7 +2608,7 @@ fn reportUsage(
 
 /// Summarizes the older history and keeps the summary in `context` for
 /// `keepSummary`. Returns whether a summary came.
-fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
+fn summarize(self: *Session, ctx: *TurnContext, why: Turn.Compaction) !bool {
     const core = self.core;
     const gpa = core.gpa;
     assert(ctx.summary == null);
@@ -2722,7 +2722,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
 
 /// Records the kept summary's usage. Replaces the older history with the
 /// summary when one came.
-fn keepSummary(self: *Session, ctx: *RunContext) void {
+fn keepSummary(self: *Session, ctx: *TurnContext) void {
     const gpa = self.core.gpa;
     const summarized = ctx.summary orelse return;
     ctx.summary = null;

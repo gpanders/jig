@@ -34,12 +34,12 @@ pub fn isQueued(message: protocol.Message) bool {
 /// Whether an agent runs, as its `agent_started` and `agent_updated` report it.
 pub const State = enum { idle, running };
 
-/// An agent's id and its run state.
-pub const AgentRunState = struct { agent: []const u8, state: State };
+/// An agent's id and its turn state.
+pub const AgentTurnState = struct { agent: []const u8, state: State };
 
-/// The agent and the run state that `message` reports. Null for a message
+/// The agent and the turn state that `message` reports. Null for a message
 /// that is not an agent message, and for an agent that has not run.
-pub fn runStateOf(message: protocol.Message) ?AgentRunState {
+pub fn turnStateOf(message: protocol.Message) ?AgentTurnState {
     const snapshot = switch (message) {
         .agent_started, .agent_updated => |snapshot| snapshot,
         else => return null,
@@ -53,9 +53,9 @@ pub fn runStateOf(message: protocol.Message) ?AgentRunState {
     return .{ .agent = snapshot.agent.id, .state = state };
 }
 
-/// The last run state of each agent, to find the messages that change it.
+/// The last turn state of each agent, to find the messages that change it.
 const Transitions = struct {
-    seen: std.ArrayList(AgentRunState) = .empty,
+    seen: std.ArrayList(AgentTurnState) = .empty,
 
     fn deinit(self: *Transitions, gpa: std.mem.Allocator) void {
         for (self.seen.items) |entry| gpa.free(entry.agent);
@@ -63,10 +63,14 @@ const Transitions = struct {
         self.* = undefined;
     }
 
-    /// The new run state of the agent in `message`, or null when `message`
+    /// The new turn state of the agent in `message`, or null when `message`
     /// does not change it.
-    fn change(self: *Transitions, gpa: std.mem.Allocator, message: protocol.Message) error{OutOfMemory}!?AgentRunState {
-        const now = runStateOf(message) orelse return null;
+    fn change(
+        self: *Transitions,
+        gpa: std.mem.Allocator,
+        message: protocol.Message,
+    ) error{OutOfMemory}!?AgentTurnState {
+        const now = turnStateOf(message) orelse return null;
         for (self.seen.items) |*entry| if (std.mem.eql(u8, entry.agent, now.agent)) {
             if (entry.state == now.state) return null;
             entry.state = now.state;
@@ -100,7 +104,7 @@ pub fn EventLog(comptime T: type) type {
         agents: std.ArrayList(?[]const u8) = .empty,
         arrived: std.Io.Event = .unset,
         /// Drops the events it matches, except an agent message that
-        /// changes its agent's run state.
+        /// changes its agent's turn state.
         skip: ?*const fn (event: T) bool = null,
         transitions: Transitions = .{},
         /// Whether the other end closed the log's connection.
@@ -162,12 +166,12 @@ pub fn EventLog(comptime T: type) type {
             return self.waitUntil(null, wanted);
         }
 
-        /// Waits until `wanted` runs of root agents have ended in total.
+        /// Waits until `wanted` turns of root agents have ended in total.
         pub fn waitForRunEnds(self: *Self, wanted: usize) WaitError!void {
             return self.waitUntil(RunEndsQuery{ .id = null }, wanted);
         }
 
-        /// Waits until `wanted` runs of agent `id` have ended in total.
+        /// Waits until `wanted` turns of agent `id` have ended in total.
         pub fn waitForRunEndsOf(self: *Self, id: []const u8, wanted: usize) WaitError!void {
             return self.waitUntil(RunEndsQuery{ .id = id }, wanted);
         }
@@ -205,7 +209,7 @@ pub fn EventLog(comptime T: type) type {
             return self.waitUntil(StateQuery{ .id = id, .state = state }, 1);
         }
 
-        /// The run state that the last agent message of agent `id`
+        /// The turn state that the last agent message of agent `id`
         /// reported, or null before one came.
         pub fn lastState(self: *const Self, id: []const u8) ?State {
             var index = self.events.items.len;
@@ -228,11 +232,11 @@ pub fn EventLog(comptime T: type) type {
 
         fn stateOf(event: T, id: []const u8) ?State {
             if (T != protocol.Message) return null;
-            const now = runStateOf(event) orelse return null;
+            const now = turnStateOf(event) orelse return null;
             return if (std.mem.eql(u8, now.agent, id)) now.state else null;
         }
 
-        /// Counts events with a tag, all events for null, or run ends for
+        /// Counts events with a tag, all events for null, or turn ends for
         /// a `RunEndsQuery`.
         fn waitUntil(self: *Self, query: anytype, wanted: usize) WaitError!void {
             const deadline = event_timeout.toDeadline(self.io);
@@ -245,7 +249,7 @@ pub fn EventLog(comptime T: type) type {
                 else if (Query == StateQuery)
                     @intFromBool(self.lastState(query.id) == query.state)
                 else if (Query == RunEndsQuery)
-                    self.runEndsOf(query.id)
+                    self.turnEndsOf(query.id)
                 else if (Query == QueuedQuery)
                     self.countQueued()
                 else if (Query == DeliveredQuery)
@@ -279,14 +283,14 @@ pub fn EventLog(comptime T: type) type {
             return total;
         }
 
-        /// How many runs of root agents have ended so far.
-        pub fn runEnds(self: *const Self) usize {
-            return self.runEndsOf(null);
+        /// How many turns of root agents have ended so far.
+        pub fn turnEnds(self: *const Self) usize {
+            return self.turnEndsOf(null);
         }
 
-        /// How many runs of agent `id`, or of root agents when null, have
+        /// How many turns of agent `id`, or of root agents when null, have
         /// ended so far.
-        pub fn runEndsOf(self: *const Self, id: ?[]const u8) usize {
+        pub fn turnEndsOf(self: *const Self, id: ?[]const u8) usize {
             if (T != protocol.Message) return 0;
             var transitions: Transitions = .{};
             defer transitions.deinit(std.testing.allocator);

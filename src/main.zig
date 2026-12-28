@@ -730,7 +730,7 @@ test {
     _ = @import("core/Loop.zig");
     _ = @import("core/Agent.zig");
     _ = @import("core/tree.zig");
-    _ = @import("core/Run.zig");
+    _ = @import("core/Turn.zig");
     _ = @import("core/replay.zig");
     _ = @import("app/attach.zig");
     _ = @import("app/child.zig");

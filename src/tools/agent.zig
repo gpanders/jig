@@ -1,6 +1,6 @@
 //! The `agent` tools: `agent__spawn` starts an agent in the background that
 //! does one task with a fresh context, `agent__message` sends messages
-//! between agents, and `agent__interrupt` ends the run of an agent.
+//! between agents, and `agent__interrupt` ends the turn of an agent.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -18,8 +18,8 @@ const namespace_description =
     \\Agents form a tree. Each agent has an id: the session id for the root,
     \\and `<session id>/<n>` for a child agent. Parameters that take an agent
     \\id also accept `/<n>` as shorthand for `<session id>/<n>` (`/0` for the
-    \\root). An agent is running (it has a run), idle (no run, but jobs) or
-    \\quiescent (no run, no jobs, no unread messages). A message from another
+    \\root). An agent is running (it has a turn), idle (no turn, but jobs) or
+    \\quiescent (no turn, no jobs, no unread messages). A message from another
     \\agent comes in `<message from-agent="ID">` tags. To answer it, send a
     \\message to that agent id. A message to an agent below you continues in
     \\the background as a job that ends with the agent's last reply when the
@@ -95,7 +95,7 @@ pub const message_tool: tools.Tool = .{
     .render_call = renderMessage,
 };
 
-/// The `agent__interrupt` tool, which ends the run of an agent through `ctx.runtime`.
+/// The `agent__interrupt` tool, which ends the turn of an agent through `ctx.runtime`.
 pub const interrupt_tool: tools.Tool = .{
     .name = interrupt_tool_name,
     .icon = "bot",
@@ -213,7 +213,7 @@ fn withDetails(arena: Allocator, result: tools.Result, data: anytype) tools.Resu
 pub const interrupt_tool_name = "agent__interrupt";
 
 const interrupt_description =
-    \\End the current run of an agent: yourself or an agent below you. Its
+    \\End the current turn of an agent: yourself or an agent below you. Its
     \\jobs and the agents it started keep running. The result holds the
     \\prompts that were in its queue, which it will not see.
 ;
@@ -271,7 +271,7 @@ const message_description =
     \\message, or none does. If one recipient cannot take it, the call fails
     \\and names that recipient and the reason. A message to an agent that runs
     \\waits for the end of its current step. A message to a quiescent agent
-    \\starts a run. An agent that the user stopped reads the message when the
+    \\starts a turn. An agent that the user stopped reads the message when the
     \\user prompts it again. On success, the result has one line for each
     \\recipient.
 ;
@@ -468,7 +468,7 @@ fn render(
 }
 const testing = std.testing;
 
-/// The agent and the task of the last run that `agent__spawn` started.
+/// The agent and the task of the last turn that `agent__spawn` started.
 const Started = struct {
     name: []const u8 = "",
     task: []const u8 = "",

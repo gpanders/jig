@@ -1465,7 +1465,7 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
         var ended = false;
         while (!ended) {
             const event = try tui.loop.nextEvent();
-            if (event == .core) if (protocol_testing.runStateOf(event.core.message)) |now| switch (now.state) {
+            if (event == .core) if (protocol_testing.turnStateOf(event.core.message)) |now| switch (now.state) {
                 .running => running = true,
                 .idle => ended = running,
             };

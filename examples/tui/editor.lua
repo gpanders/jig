@@ -9,7 +9,7 @@ local function format(seconds)
   return ("%dh %02dm"):format(seconds // 3600, seconds // 60 % 60)
 end
 
-jig.on("run_start", function(ctx)
+jig.on("turn_start", function(ctx)
   local id = ctx.agent.id
   local started = ctx.now
   local function tick(c)
@@ -27,7 +27,7 @@ local function clear(ctx)
   ctx.vars.set("elapsed", nil)
 end
 
-jig.on("run_end", clear)
+jig.on("turn_end", clear)
 jig.on("agent_quiescent", clear)
 
 jig.on("ui_attach", function(_, ui)

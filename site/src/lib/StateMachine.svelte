@@ -290,7 +290,7 @@
 
   <aside>
     <section>
-      <h2>Play a run</h2>
+      <h2>Play a turn</h2>
       <p class="hint">
         Play steps through a normal run: a prompt, a reply with one tool call, then a reply without calls. Inject a fault
         at any point to see how the machine responds. Each fault is a real event to the real machine.

@@ -4,19 +4,19 @@ jig's core does only what every user needs. Everything else is an extension writ
 
 ## Hooks run at fixed points
 
-A hook is a Lua function that runs at a fixed lifecycle point. The agent and run points follow the turn from section 2:
+A hook is a Lua function that runs at a fixed lifecycle point. The agent and turn points follow the turn from section 2:
 
 | Point | A hook can |
 | --- | --- |
-| `agent_spawn` | Observe a new agent before its first run. |
-| `run_start` | Observe the start of a run. |
+| `agent_spawn` | Observe a new agent before its first turn. |
+| `turn_start` | Observe the start of a turn. |
 | `step_start` | Change the system prompt sections, the tools, and the messages that go into one request. |
 | `tool_call` | Block a call, or ask the user about it first. |
 | `tool_result` | Change a result before the model receives it. |
 | `step_end` | Observe a finished step. |
-| `before_run_end` | Continue the run with a new prompt. |
-| `run_end` | Observe the end of a run. |
-| `agent_quiescent` | Observe that an agent has no run, no running jobs, and no waiting input. The agent does not wait for this hook. |
+| `before_turn_end` | Continue the turn with a new prompt. |
+| `turn_end` | Observe the end of a turn. |
+| `agent_quiescent` | Observe that an agent has no turn, no running jobs, and no waiting input. The agent does not wait for this hook. |
 
 Other hooks run when a UI attaches and when an agent changes directory. Extensions can also define and emit their own events. [Tools and hooks](/docs/tools-and-hooks#hooks) documents each hook.
 
@@ -26,7 +26,7 @@ Hooks run for every agent, with a context that identifies the agent. One extensi
 
 ## A failed check blocks
 
-An extension that checks tool calls must not let a call through because of a bug. A `tool_call` hook that fails blocks the call. A `tool_result` hook that fails withholds the result. A failure in any other hook changes nothing, and the run continues. Every failure is reported to the user as a notice.
+An extension that checks tool calls must not let a call through because of a bug. A `tool_call` hook that fails blocks the call. A `tool_result` hook that fails withholds the result. A failure in any other hook changes nothing, and the turn continues. Every failure is reported to the user as a notice.
 
 ## One VM, many requests
 

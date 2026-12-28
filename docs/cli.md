@@ -51,7 +51,7 @@ An agent can use `jig session` to send a message to an agent in another session.
 
 With `--name`, the recipient's model receives the text in `<message name="session.message">` tags. Without `--name`, the text arrives as a prompt from the user.
 
-An idle recipient starts a run. A running recipient reads the message before its next request. Use `--interrupt` to end its current step so that it reads the message at once, or `--no-run` to leave the message for its next run.
+An idle recipient starts a turn. A running recipient reads the message before its next request. Use `--interrupt` to end its current step so that it reads the message at once, or `--no-run` to leave the message for its next turn.
 
 `send` works only with a running session. To message a saved session, first resume it with `jig session start --session ID`.
 
@@ -80,7 +80,7 @@ jig session stop "$id"
 
 | Status | Meaning |
 | --- | --- |
-| `0` | The command succeeded. This includes a run that failed: read `reason` and `error`. |
+| `0` | The command succeeded. This includes a turn that failed: read `reason` and `error`. |
 | `1` | The command or its request failed. Standard error has the reason. |
 | `2` | The arguments are not valid. |
 | `124` | The `--timeout` expired. |
@@ -110,7 +110,7 @@ These fields have the same meaning in each command:
 - `activity` is the current activity, the open dialog's activity, or the error of a failed run.
 - `jobs` is the number of running background jobs. In `inspect`, it is the list of jobs.
 - `reply` is the agent's last reply during the wait.
-- `error` is the error of the agent's last run, or `null`.
+- `error` is the error of the agent's last turn, or `null`.
 
 `events` and `rpc` do not have `--json`, because they always print protocol messages. `protocol-reference.md` in the installed documentation describes these messages and the objects in `inspect`.
 
@@ -128,7 +128,7 @@ Each item of `turns` has these fields:
 
 Each item of `tools` has `id`, `name`, `summary`, `result_summary`, `output`, and `is_error`. `summary` is the one-line label of the call. `output` is the text that the tool returned.
 
-A run that calls tools has several `assistant` turns: one for each reply. `tail` prints the last 4 turns by default. Use `--turns` to change that.
+A turn that calls tools has several `assistant` turns: one for each reply. `tail` prints the last 4 turns by default. Use `--turns` to change that.
 
 ### Wait for a condition
 
@@ -139,7 +139,7 @@ A run that calls tools has several `assistant` turns: one for each reply. `tail`
 | `quiescent` | The agent and every agent below it are quiescent: they are idle and have no background jobs. Default for `wait`. |
 | `idle` | The agent is idle. Its child agents and jobs can still run. |
 | `dialog` | A dialog belonging to the agent or an agent below it is open. Unowned dialogs (from actions, timers, or `agent_quiescent`) do not match. |
-| `failed` | The agent's last run failed. |
-| `any` | A dialog belonging to the agent or an agent below it is open, the agent's last run failed, or the agent and every agent below it are quiescent. Default for `send --wait`. |
+| `failed` | The agent's last turn failed. |
+| `any` | A dialog belonging to the agent or an agent below it is open, the agent's last turn failed, or the agent and every agent below it are quiescent. Default for `send --wait`. |
 
 `send --wait` ignores the state from before the prompt. `wait` returns at once if the condition is already true. Set `--timeout` in a script, because both commands wait without a limit by default.

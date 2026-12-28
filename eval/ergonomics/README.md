@@ -32,7 +32,7 @@ To label a local experiment, register a hook with fixed revision and
 configuration identifiers. Use a fresh session for each configuration.
 
 ```lua
-jig.on("run_start", function(ctx)
+jig.on("turn_start", function(ctx)
   pcall(ctx.post, { name = "eval.context", data = { revision = "A", config = "small" } })
 end)
 ```

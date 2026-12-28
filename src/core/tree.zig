@@ -41,7 +41,7 @@ pub const Refusal = enum {
 
 /// How a message affects its recipient.
 pub const Send = struct {
-    /// The message starts a run when the recipient is idle.
+    /// The message starts a turn when the recipient is idle.
     wakes: bool = false,
     /// The message ends the recipient's current step.
     interrupt: bool = false,

@@ -23,9 +23,9 @@ A key specification joins modifiers and one base key with `+`, such as `ctrl+shi
 - Sequences join keys with `>`, such as `ctrl+s>t` or `ctrl+s>a>b`. While a prefix is pending, `esc` cancels it and any unmatched key cancels and is dropped.
 - Mode bindings prefix a key or sequence with `<mode>/`, such as `transcript/j` or `resize/ctrl+s>l`. Mode names use lowercase ASCII letters, digits, `_`, and `-`.
 
-A key can have multiple bindings. When a key is pressed, the TUI checks entries from newest to oldest and runs the first binding whose action is currently available. A sequence prefix always counts as available, while a plain binding runs when available and falls through to older bindings otherwise. For example, `ctrl+c` stops an active run, clears a non-empty editor when idle, or quits when the editor is empty. Unbound keys go to the editor.
+A key can have multiple bindings. When a key is pressed, the TUI checks entries from newest to oldest and runs the first binding whose action is currently available. A sequence prefix always counts as available, while a plain binding runs when available and falls through to older bindings otherwise. For example, `ctrl+c` stops an active turn, clears a non-empty editor when idle, or quits when the editor is empty. Unbound keys go to the editor.
 
-Adding a binding does not remove older bindings of the same key. The older binding still runs when the new action is not available. For example, adding `{ key = "ctrl+l", action = "compact" }` compacts when idle, while during a run `compact` is unavailable so `ctrl+l` opens the model picker from the default binding.
+Adding a binding does not remove older bindings of the same key. The older binding still runs when the new action is not available. For example, adding `{ key = "ctrl+l", action = "compact" }` compacts when idle, while during a turn `compact` is unavailable so `ctrl+l` opens the model picker from the default binding.
 
 To remove a default binding, filter it out of `event.options.keys`, or add `{ key = "..." }` with `action = nil` to block it:
 
@@ -54,7 +54,7 @@ The TUI has these actions, with their default keys:
 - `tui.cursor_home` (`ctrl+a`), `tui.cursor_end` (`ctrl+e`), `tui.cursor_left` (`ctrl+b`), `tui.cursor_right` (`ctrl+f`), `tui.word_left` (`alt+b`), `tui.word_right` (`alt+f`)
 - `tui.delete_word_back` (`ctrl+w`), `tui.delete_word_forward` (`alt+d`), `tui.delete_to_start` (`ctrl+u`), `tui.delete_to_end` (`ctrl+k`), `tui.delete_forward` (`ctrl+d`)
 - `tui.clear_prompt`, `tui.quit` (`ctrl+c`)
-- `tui.detach` (`ctrl+s>d`, also in the command palette): closes the TUI, even during a run. The run continues if another UI is connected to the core. See [Sessions](tui.md#sessions).
+- `tui.detach` (`ctrl+s>d`, also in the command palette): closes the TUI, even during a turn. The turn continues if another UI is connected to the core. See [Sessions](tui.md#sessions).
 - `tui.page_up`, `tui.page_down` (`pageup`, `pagedown`, `transcript/pageup`, `transcript/pagedown`)
 - `tui.scroll_bottom` (unbound, also in the command palette): jumps to the bottom of the transcript and resumes following new output.
 - `tui.prev_prompt` (`shift+up`, `transcript/[`, `transcript/shift+up`), `tui.next_prompt` (`shift+down`, `transcript/]`, `transcript/shift+down`), also in the command palette: available in panes that show an agent. They scroll to your previous or next prompt. After the last prompt, `tui.next_prompt` jumps to the bottom and leaves `transcript` mode. `tui.next_prompt` is available while the transcript does not follow new output. In `transcript` mode, both move the focus cursor to the prompt.
@@ -72,7 +72,7 @@ table.insert(event.options.keys, {
 
 - `tui.cycle_model` (`ctrl+p`), `tui.cycle_level` (`ctrl+t`), `tui.pick_model` (`ctrl+l`), `tui.pick_thinking` (unbound)
 - `tui.command_palette` (`ctrl+shift+p`)
-- `tui.new_session`, `tui.resume_session`, `tui.rename_session`, `tui.session_info` (unbound, also in the command palette): start a new session in a fresh core, open the session picker to switch to another saved or live session without stopping the current run, set and clear the focused pane's agent title (the root agent's title is the session title), or show the current session's ID, paths, counts, and usage.
+- `tui.new_session`, `tui.resume_session`, `tui.rename_session`, `tui.session_info` (unbound, also in the command palette): start a new session in a fresh core, open the session picker to switch to another saved or live session without stopping the current turn, set and clear the focused pane's agent title (the root agent's title is the session title), or show the current session's ID, paths, counts, and usage.
 - `tui.open_pane` (`ctrl+s>v`, `ctrl+s>s`, and `ctrl+s>c`, also in the command palette): opens a new pane and focuses it. Accepts `{ split = "vertical", id? }`. `id` defaults to the focused pane's agent. `split = "vertical"` (default) puts the new pane to the right of the focused pane. `split = "horizontal"` puts it below. `split = "tab"` opens a new tab after the current tab. Side-by-side panes share width equally; stacked panes share height equally. The TUI refuses a split that leaves a pane too small and shows a short message. Multiple panes can show the same agent while keeping separate scroll positions and drafts. Prompts, actions, `esc`, and model/level pickers target the focused pane's agent.
 - `tui.pick_agent` (`ctrl+s>a`, also in the command palette): available while the session has a child agent. Switches the focused pane to another agent. Accepts `{ id? }`. Without `id`, opens a picker listing the root agent and every child agent with each agent's state and current activity. When no pane remains on the previous agent, the TUI unsubscribes from it. See [Child agents](configuration.md#child-agents).
 - `tui.pick_surface` (`ctrl+s>S`, also in the command palette): available while the session has a persistent surface. Accepts `{ id?, split? }`, where `split` is `"vertical"`, `"horizontal"`, or `"tab"`. Without `id`, opens a picker listing the session's surfaces ordered by most recent update. Without `split`, focuses a pane already showing the surface, reuses the focused or current-tab surface pane in place, or opens a vertical split. With `split`, opens a new pane in that layout.
@@ -121,10 +121,10 @@ table.insert(event.options.keys, {
 
 Core actions are available only in specific states:
 
-- `interrupt` (`ctrl+c`, `esc`): available during an active run or while an extension action's function runs. Stops the active run and returns queued prompts to the editor, while background jobs and child agents keep running.
+- `interrupt` (`ctrl+c`, `esc`): available during an active turn or while an extension action's function runs. Stops the active turn and returns queued prompts to the editor, while background jobs and child agents keep running.
 - `stop` (unbound): available while the agent or an agent below it runs or has running jobs. Ends their runs and stops their jobs. The agent's queued prompts return to the editor.
-- `recall` (`alt+up`): available while the user's prompts are queued. Returns them to the editor while the run continues. Messages from other agents stay in the queue.
-- `send_now` (`alt+enter` when editor is empty): available while prompts are queued during an active run. Interrupts the current step without a notice and sends queued prompts immediately in the same run.
+- `recall` (`alt+up`): available while the user's prompts are queued. Returns them to the editor while the turn continues. Messages from other agents stay in the queue.
+- `send_now` (`alt+enter` when editor is empty): available while prompts are queued during an active turn. Interrupts the current step without a notice and sends queued prompts immediately in the same turn.
 - `compact` (unbound): available while idle with a usable model. Accepts `{ instructions = "..." }` to guide the summary:
 
 ```lua

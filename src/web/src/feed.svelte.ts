@@ -22,7 +22,7 @@ export class Feed {
   }
 
   setRunning(running: boolean) {
-    if (!running) this.transcript.endRun();
+    if (!running) this.transcript.endTurn();
     this.running = running;
   }
 

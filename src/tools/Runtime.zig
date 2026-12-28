@@ -529,7 +529,7 @@ pub fn sendAgentMessage(
     return func(self.ptr, self.agent_id, env, call, arena, to, text, interrupt);
 }
 
-/// Ends the current run of the agent identified by `target`.
+/// Ends the current turn of the agent identified by `target`.
 pub fn interruptAgent(self: Runtime, arena: Allocator, target: []const u8) tool_mod.Result {
     const func = self.vtable.interrupt_agent orelse
         return tool_mod.plainResult(arena, "agents cannot be interrupted here", true);

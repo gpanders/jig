@@ -14,7 +14,7 @@
   const depthLimit = 2;
   const steps: Step[] = [
     {
-      text: "The user sends a prompt. The root starts a run.",
+      text: "The user sends a prompt. The root starts a turn.",
       call: "prompt(0)",
       run: (t) => t.prompt(0),
       arrow: { from: "user", to: 0 },
@@ -53,7 +53,7 @@
       run: (t) => t.message(1, 2, true),
     },
     {
-      text: "Agent 1 finishes its run and becomes quiescent. Its job ends, and the result starts a run of the root.",
+      text: "Agent 1 finishes its turn and becomes quiescent. Its job ends, and the result starts a turn of the root.",
       call: "finish(1)",
       run: (t) => t.finish(1),
     },
@@ -64,13 +64,13 @@
       arrow: { from: 0, to: 1 },
     },
     {
-      text: "The user interrupts agent 2. Only its run ends. Agent 2 is idle, but not quiescent, because its job still waits for agent 3.",
+      text: "The user interrupts agent 2. Only its turn ends. Agent 2 is idle, but not quiescent, because its job still waits for agent 3.",
       call: "interrupt(2)",
       run: (t) => t.interrupt(2),
       arrow: { from: "user", to: 2 },
     },
     {
-      text: "The user stops the root. The stop ends the run of the root and of every busy agent below it, and stops their jobs. The whole tree becomes quiescent.",
+      text: "The user stops the root. The stop ends the turn of the root and of every busy agent below it, and stops their jobs. The whole tree becomes quiescent.",
       call: "stop(0)",
       run: (t) => t.stop(0),
       arrow: { from: "user", to: 0 },

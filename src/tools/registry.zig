@@ -214,7 +214,7 @@ pub const Hook = struct {
         call: Call,
         result: *tools.Result,
     ) anyerror!void = null,
-    /// Runs once for each new agent, before its first run's `run_start` hooks.
+    /// Runs once for each new agent, before its first turn's `turn_start` hooks.
     /// `abort` stops the hook when the agent stops.
     agent_spawn: ?*const fn (
         ctx: ?*anyopaque,
@@ -234,26 +234,26 @@ pub const Hook = struct {
     ) anyerror!void = null,
     /// Runs on the thread that stops an agent, so it must not block.
     agent_stop: ?*const fn (ctx: ?*anyopaque, agent_id: []const u8) void = null,
-    /// `abort` stops the hook when the agent of the run stops. Null leaves
+    /// `abort` stops the hook when the agent of the turn stops. Null leaves
     /// it to the host's latch.
-    run_start: ?*const fn (
+    turn_start: ?*const fn (
         ctx: ?*anyopaque,
         run: tools.Context.Metadata,
         abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
-    /// Returns a prompt that continues the run, or null to let it end. The
+    /// Returns a prompt that continues the turn, or null to let it end. The
     /// prompt must live at least as long as `arena`.
-    before_run_end: ?*const fn (
+    before_turn_end: ?*const fn (
         ctx: ?*anyopaque,
         arena: Allocator,
         run: tools.Context.Metadata,
         abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!?[]const u8 = null,
-    /// Runs when a run ends, including after an interrupt. Bounded by the hook
+    /// Runs when a turn ends, including after an interrupt. Bounded by the hook
     /// time limit.
-    run_end: ?*const fn (
+    turn_end: ?*const fn (
         ctx: ?*anyopaque,
         run: tools.Context.Metadata,
         diagnostics: *Diagnostics,
@@ -874,26 +874,26 @@ pub const Registry = struct {
         self.dispatchVoid("agent_quiescent", .{ about, end, abort }, notify);
     }
 
-    pub fn hasRunStart(self: *const Registry) bool {
-        return self.has("run_start");
+    pub fn hasTurnStart(self: *const Registry) bool {
+        return self.has("turn_start");
     }
 
-    pub fn runStart(
+    pub fn turnStart(
         self: *const Registry,
         about: tools.Context.Metadata,
         abort: ?*const Latch,
         notify: ?tools.Notify,
     ) void {
-        self.dispatchVoid("run_start", .{ about, abort }, notify);
+        self.dispatchVoid("turn_start", .{ about, abort }, notify);
     }
 
-    pub fn hasBeforeRunEnd(self: *const Registry) bool {
-        return self.has("before_run_end");
+    pub fn hasBeforeTurnEnd(self: *const Registry) bool {
+        return self.has("before_turn_end");
     }
 
-    /// Runs every `before_run_end` hook and appends the prompts they return
+    /// Runs every `before_turn_end` hook and appends the prompts they return
     /// to `prompts`, which lives in `arena`.
-    pub fn beforeRunEnd(
+    pub fn beforeTurnEnd(
         self: *const Registry,
         arena: Allocator,
         about: tools.Context.Metadata,
@@ -902,20 +902,20 @@ pub const Registry = struct {
         prompts: *std.ArrayList([]const u8),
     ) Allocator.Error!void {
         for (self.hooks) |hook| {
-            const before_end = hook.before_run_end orelse continue;
-            const span = beginHook("before_run_end", hook);
+            const before_end = hook.before_turn_end orelse continue;
+            const span = beginHook("before_turn_end", hook);
             defer span.end();
             var diagnostics: Diagnostics = .{};
             const prompt = before_end(hook.ctx, arena, about, abort, &diagnostics) catch |err| {
-                failed(notify, hook, "before_run_end", err, &diagnostics);
+                failed(notify, hook, "before_turn_end", err, &diagnostics);
                 continue;
             } orelse continue;
             try prompts.append(arena, prompt);
         }
     }
 
-    pub fn hasRunEnd(self: *const Registry) bool {
-        return self.has("run_end");
+    pub fn hasTurnEnd(self: *const Registry) bool {
+        return self.has("turn_end");
     }
 
     pub fn hasConverter(self: *const Registry, source: Converter.Source, accept: []const []const u8) bool {
@@ -947,12 +947,12 @@ pub const Registry = struct {
         };
     }
 
-    pub fn runEnd(
+    pub fn turnEnd(
         self: *const Registry,
         about: tools.Context.Metadata,
         notify: ?tools.Notify,
     ) void {
-        self.dispatchVoid("run_end", .{about}, notify);
+        self.dispatchVoid("turn_end", .{about}, notify);
     }
 
     /// Runs the `agent_stop` hooks for the agent `agent_id`.
@@ -1411,7 +1411,7 @@ const TestHook = struct {
             .step_end = stepEnd,
             .tool_call = check,
             .tool_result = change,
-            .run_end = end,
+            .turn_end = end,
         };
     }
 
@@ -1478,11 +1478,11 @@ const BrokenHook = struct {
     }
 
     fn end(_: ?*anyopaque, _: tools.Context.Metadata, diagnostics: *Diagnostics) anyerror!void {
-        diagnostics.set("the run is gone");
+        diagnostics.set("the turn is gone");
         return error.Broken;
     }
 
-    const hook: Hook = .{ .name = "broken", .step_start = before, .step_end = stepEnd, .run_end = end };
+    const hook: Hook = .{ .name = "broken", .step_start = before, .step_end = stepEnd, .turn_end = end };
     const guard: Hook = .{ .name = "guard", .tool_call = check };
     const redact: Hook = .{ .name = "redact", .tool_result = change };
 
@@ -1566,7 +1566,7 @@ test "aborted call skips tool_call hooks and interrupted hook emits no notice" {
     try testing.expectEqualStrings("the hook slow failed in tool_call: TimedOut", notices.texts.items[0]);
 }
 
-test "a hook changes the prompt of a request, blocks a call, changes a result and runs when a run ends" {
+test "a hook changes the prompt of a request, blocks a call, changes a result and runs when a turn ends" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     var state: TestHook = .{};
@@ -1603,7 +1603,7 @@ test "a hook changes the prompt of a request, blocks a call, changes a result an
     );
     try testing.expectEqualStrings("shout!{}", registry.call(dir.context(), dir.arena(), "shout", "{}").text);
 
-    registry.runEnd(.{}, null);
+    registry.turnEnd(.{}, null);
     try testing.expectEqual(1, state.ended);
 }
 
@@ -1645,14 +1645,14 @@ test "hooks run in registration order while failing request/end hooks emit notic
     try testing.expectEqual(1, first.step_ended);
     try testing.expectEqual(1, last.step_ended);
 
-    registry.runEnd(.{}, notices.notify());
+    registry.turnEnd(.{}, notices.notify());
     try testing.expectEqual(1, first.ended);
     try testing.expectEqual(1, last.ended);
 
     const want = [_][]const u8{
         "the hook broken failed in step_start: Broken",
         "the hook broken failed in step_end: the step is gone",
-        "the hook broken failed in run_end: the run is gone",
+        "the hook broken failed in turn_end: the turn is gone",
     };
     try testing.expectEqual(want.len, notices.texts.items.len);
     for (want, notices.texts.items) |expected, text| try testing.expectEqualStrings(expected, text);

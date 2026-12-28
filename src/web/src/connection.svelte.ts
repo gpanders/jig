@@ -2,7 +2,7 @@ import { SvelteMap } from "svelte/reactivity";
 import { Conversions } from "./conversions.svelte.ts";
 import { Feed, type Queued } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
-import { type AgentRun, idleRun } from "./live.ts";
+import { type AgentTurn, idleTurn } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
 import { Folds, Tabs } from "./parts.svelte.ts";
 import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice, Surface, SurfaceView } from "$protocol";
@@ -44,8 +44,8 @@ export class Connection {
   readonly #surfaceViews = new Map<string, Map<number, SurfaceView>>();
   readonly #reportedViews = new Map<string, SurfaceView[]>();
   dialogs = $state<Dialog[]>([]);
-  /** The run state of each agent that is running or that ended a run, by agent ID. */
-  runs = $state(new SvelteMap<string, AgentRun>());
+  /** The turn state of each agent that is running or that ended a turn, by agent ID. */
+  turns = $state(new SvelteMap<string, AgentTurn>());
   /** Replaces the status line, for states of the connection. */
   line = $state<{ text: string; kind: string } | null>({ text: "connecting", kind: "" });
   restartPending = $state<RestartPending>({ none: {} });
@@ -121,7 +121,7 @@ export class Connection {
     feed = new Feed(key, (range, failed) =>
       this.request("replay", { agent: key, ...range, limit: REPLAY_PAGE }, (_, error) => error && failed()));
     feed.selection = this.#selectionOf(key);
-    feed.running = this.runs.get(key)?.started_ms != null;
+    feed.running = this.turns.get(key)?.started_ms != null;
     this.feeds.set(key, feed);
     if (this.#live) this.#subscribe(feed);
     return feed;
@@ -156,16 +156,16 @@ export class Connection {
     this.request("replay", { agent: feed.agent, limit: REPLAY_PAGE });
   }
 
-  /** The agent's run, and the activity of its oldest open dialog. */
-  run(agent: string): AgentRun {
+  /** The agent's turn, and the activity of its oldest open dialog. */
+  turn(agent: string): AgentTurn {
     const key = rootId(agent);
     const waiting =
       this.dialogs.find((dialog) => dialog.agent && rootId(dialog.agent) === key)?.activity ?? null;
-    const run = this.runs.get(key) ?? idleRun;
-    return waiting === run.waiting ? run : { ...run, waiting };
+    const turn = this.turns.get(key) ?? idleTurn;
+    return waiting === turn.waiting ? turn : { ...turn, waiting };
   }
 
-  /** Applies an agent's metadata and run state. */
+  /** Applies an agent's metadata and turn state. */
   #useAgent({ agent, state: { started_ms, ended, activity, retry } }: AgentSnapshot) {
     this.agents.set(rootId(agent.id), agent);
     this.#updateRun(agent.id, {
@@ -176,12 +176,12 @@ export class Connection {
     });
   }
 
-  #updateRun(agent: string, change: Partial<AgentRun>) {
+  #updateRun(agent: string, change: Partial<AgentTurn>) {
     const key = rootId(agent);
-    const run = { ...(this.runs.get(key) ?? idleRun), ...change };
-    this.runs.set(key, run);
+    const turn = { ...(this.turns.get(key) ?? idleTurn), ...change };
+    this.turns.set(key, turn);
     const feed = this.feeds.get(key);
-    if (feed && feed.running !== (run.started_ms != null)) feed.setRunning(run.started_ms != null);
+    if (feed && feed.running !== (turn.started_ms != null)) feed.setRunning(turn.started_ms != null);
   }
 
   /** The running jobs of the agents in the tree of `root`. Empty for a child agent. */
@@ -198,7 +198,7 @@ export class Connection {
     this.#live = false;
     this.#subscribed.clear();
     this.dialogs = [];
-    this.runs.clear();
+    this.turns.clear();
     for (const feed of this.feeds.values()) feed.setRunning(false);
   }
 
@@ -271,12 +271,12 @@ export class Connection {
     this.#selection = { model: snapshot.session.model, level: snapshot.session.level };
     this.jobs = new SvelteMap(snapshot.jobs.map((job) => [job.id, { ...job }]));
     this.surfaces = new SvelteMap((snapshot.surfaces ?? []).map((surface) => [surface.id, surface]));
-    this.runs.clear();
+    this.turns.clear();
     for (const agent of snapshot.agents) this.#useAgent(agent);
     for (const feed of this.feeds.values()) {
       feed.selection = this.#selectionOf(feed.agent);
       feed.vars = null;
-      const running = this.runs.get(feed.agent)?.started_ms != null;
+      const running = this.turns.get(feed.agent)?.started_ms != null;
       if (feed.running !== running) feed.setRunning(running);
     }
     const main = this.feeds.get(snapshot.session.id);
@@ -356,7 +356,7 @@ export class Connection {
     switch (message.method) {
       case "messages_dropped":
         this.jobs.clear();
-        this.runs.clear();
+        this.turns.clear();
         if (this.session) this.session = { ...this.session, vars: null };
         for (const feed of this.feeds.values()) {
           feed.vars = null;
@@ -411,7 +411,7 @@ export class Connection {
         const { agent, state } = message.params;
         const key = rootId(agent.id);
         const known = this.agents.get(key);
-        const wasRunning = this.runs.get(key)?.started_ms != null;
+        const wasRunning = this.turns.get(key)?.started_ms != null;
         this.#useAgent(message.params);
         const running = state.started_ms != null;
         if (running && !wasRunning) {
@@ -426,15 +426,15 @@ export class Connection {
               sendBrowserNotification(
                 "failed",
                 this.#titleFor(key),
-                firstLine(ended.error || "Run failed"),
-                { tag: `run:${this.root}`, onClick: () => this.#focusAgent(key) },
+                firstLine(ended.error || "Turn failed"),
+                { tag: `turn:${this.root}`, onClick: () => this.#focusAgent(key) },
               );
             } else if (ended?.reason === "completed") {
               sendBrowserNotification(
                 "finished",
                 this.#titleFor(key),
                 "Finished",
-                { tag: `run:${this.root}`, onClick: () => this.#focusAgent(key) },
+                { tag: `turn:${this.root}`, onClick: () => this.#focusAgent(key) },
               );
             }
           }
@@ -448,7 +448,7 @@ export class Connection {
       case "agent_removed": {
         const key = rootId(message.params);
         this.agents.delete(key);
-        this.runs.delete(key);
+        this.turns.delete(key);
         for (const job of [...this.jobs.values()]) if (rootId(job.agent) === key) this.jobs.delete(job.id);
         this.host.onAgentRemoved?.(key);
         break;

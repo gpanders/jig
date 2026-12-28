@@ -2,7 +2,7 @@
 //! real `Tree` and `Agent` state machines: spawns and their limits,
 //! messages, interrupts and stops.
 //!
-//! The module stands in for the loop. It drives each run the way the loop
+//! The module stands in for the loop. It drives each turn the way the loop
 //! does when every model reply ends without tool calls. A spawn, or a
 //! message to a descendant, opens a job of the sender that waits for the
 //! recipient. The job ends when the recipient becomes quiescent. Its result
@@ -17,7 +17,7 @@ const agent_tree = @import("../core/tree.zig");
 const Tree = agent_tree.Tree(u32);
 const gpa = std.heap.wasm_allocator;
 
-/// The most events that one run takes from its start to its end.
+/// The most events that one turn takes from its start to its end.
 const max_steps = 64;
 /// The most agents that the module keeps.
 const max_agents = 32;
@@ -68,7 +68,7 @@ export fn message(from: u32, to: u32, now: bool) usize {
     return deliver(from, to, .{ .wakes = true, .interrupt = now });
 }
 
-/// Agent `parent` spawns a child, which starts a run for its task.
+/// Agent `parent` spawns a child, which starts a turn for its task.
 export fn spawn(parent: u32) usize {
     if (tree.count() + 1 >= max_agents) @trap();
     tree.reserve(gpa) catch @trap();
@@ -82,13 +82,13 @@ export fn spawn(parent: u32) usize {
     return show(.{ .spawned = spawned });
 }
 
-/// The model replies to agent `number` without tool calls, so its run ends.
+/// The model replies to agent `number` without tool calls, so its turn ends.
 export fn finish(number: u32) usize {
     advance(number, .idle);
     return show(.none);
 }
 
-/// The user interrupts agent `number`. Only its run ends.
+/// The user interrupts agent `number`. Only its turn ends.
 export fn interrupt(number: u32) usize {
     handle(number, .{ .interrupt = .stop });
     advance(number, .idle);
@@ -126,7 +126,7 @@ fn open(owner: u32, target: u32) void {
     if (!tree.agent(owner).has_jobs) handle(owner, .{ .jobs_running = true });
 }
 
-/// Stops the jobs of `owner`. Their ends start no run.
+/// Stops the jobs of `owner`. Their ends start no turn.
 fn close(owner: u32) void {
     var kept: usize = 0;
     var closed = false;
@@ -174,7 +174,7 @@ fn jobsOf(owner: u32) usize {
 }
 
 /// Queues one prompt for agent `number` and advances it until the model
-/// replies, or until it waits for its current run to end.
+/// replies, or until it waits for its current turn to end.
 fn start(number: u32) void {
     handle(number, .{ .prompted = 1 });
     advance(number, .streaming);
@@ -197,18 +197,18 @@ fn nextEvent(machine: *const Agent, goal: Goal) ?Agent.Event {
         .starting => .{ .hooks_ran = .start },
         .before_end => .{ .hooks_ran = .{ .before_end = 0 } },
         .ending => .{ .hooks_ran = .end },
-        .running => |run| switch (run.state) {
-            .waiting_model => .{ .run = .{ .model = .{ .ready = .{ .over_limit = false } } } },
-            .compacting => .{ .run = .{ .compacted = .ok } },
-            .waiting_tools => .{ .run = .tools_ready },
-            .preparing => .{ .run = .prepared },
-            .streaming => if (goal == .streaming) null else .{ .run = .{ .streamed = .{ .finished = .{
+        .running => |turn| switch (turn.state) {
+            .waiting_model => .{ .turn = .{ .model = .{ .ready = .{ .over_limit = false } } } },
+            .compacting => .{ .turn = .{ .compacted = .ok } },
+            .waiting_tools => .{ .turn = .tools_ready },
+            .preparing => .{ .turn = .prepared },
+            .streaming => if (goal == .streaming) null else .{ .turn = .{ .streamed = .{ .finished = .{
                 .reason = .stop,
                 .calls = 0,
                 .events_pending = false,
             } } } },
-            .retrying => .{ .run = .retried },
-            .ending_step => .{ .run = .step_ended },
+            .retrying => .{ .turn = .retried },
+            .ending_step => .{ .turn = .step_ended },
             .calling, .done => @trap(),
         },
     };

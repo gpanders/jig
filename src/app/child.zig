@@ -1752,7 +1752,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
         \\jig.agents.default = { model = "fake" }
         \\jig.providers["local"] = { url = "http://127.0.0.1:9/v1", models = { small = {} } }
         \\jig.notify("loaded")
-        \\jig.on("run_end", function(ctx) jig.notify(words.ended); ctx.set("model", "local/small") end)
+        \\jig.on("turn_end", function(ctx) jig.notify(words.ended); ctx.set("model", "local/small") end)
         \\jig.on("tool_call", function(_, call) return "no " .. call.name end)
         \\error("the rest is skipped")
     );
@@ -1814,7 +1814,7 @@ test "the built jig freezes Lua tool and hook registration after init" {
         \\local runs = 0
         \\jig.tool { name = "bash", step = function() return "original " .. runs end }
         \\jig.on("step_start", function()
-        \\  local added, hook_err = pcall(jig.on, "run_end", function() end)
+        \\  local added, hook_err = pcall(jig.on, "turn_end", function() end)
         \\  local replaced, tool_err = pcall(jig.tool, { name = "bash", step = function() return "late replacement"
         \\    end })
         \\  assert(not added and hook_err:find("jig.on", 1, true))

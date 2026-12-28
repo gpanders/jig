@@ -11,10 +11,10 @@
   const feed = $derived(pane.feed);
   const connection = $derived(pane.connection);
 
-  const run = $derived(connection.run(pane.agent));
-  const retry = $derived(run.retry);
+  const turn = $derived(connection.turn(pane.agent));
+  const retry = $derived(turn.retry);
   const waiting = $derived(retry?.next_attempt_ms != null);
-  const started = $derived(run.started_ms);
+  const started = $derived(turn.started_ms);
   const retryClock = ticker(() => waiting, 250);
   const runClock = ticker(() => !connection.line && started != null);
 
@@ -28,7 +28,7 @@
     return retry.reason ? `${head}: ${retry.reason}` : head;
   });
 
-  const line = $derived(statusLine(connection.line, run, feed.running, runClock.now));
+  const line = $derived(statusLine(connection.line, turn, feed.running, runClock.now));
 </script>
 
 <footer>

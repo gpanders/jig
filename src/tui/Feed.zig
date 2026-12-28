@@ -25,7 +25,7 @@ queued: std.ArrayList(transcripts.Queued) = .empty,
 /// The activity that shows. A short activity never shows, and one that
 /// shows stays long enough to read.
 activity: ui_status.ActivityDisplay = .{},
-/// The first line of the error that ended the agent's last run.
+/// The first line of the error that ended the agent's last turn.
 failure: ?[]u8 = null,
 /// The agent's usage, as the core sent it last.
 usage: ?protocol.Message = null,
@@ -47,7 +47,7 @@ loading: ?Loading = null,
 finding_compactions: ?protocol.RequestId = null,
 /// Tool call id waiting to open once earlier replay pages load it. Owned.
 pending_open_call: ?[]u8 = null,
-/// True when a run ended while this feed was not shown in the active tab or the terminal was unfocused.
+/// True when a turn ended while this feed was not shown in the active tab or the terminal was unfocused.
 unseen: bool = false,
 
 /// Allocates a feed with `gpa`. `destroy` frees it.

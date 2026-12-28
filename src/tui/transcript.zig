@@ -294,7 +294,7 @@ pub const Transcript = struct {
     /// Whether the agent runs, so the text at the end may still grow.
     running: bool = false,
     /// Events and notices that came while the text at the end grew. They
-    /// show when the next item starts or the run ends, so a reply is not cut.
+    /// show when the next item starts or the turn ends, so a reply is not cut.
     held: std.ArrayList(Item) = .empty,
     /// Memory pool storing the `ToolResult` entries referenced by `items`.
     tool_pool: std.heap.MemoryPool(ToolResult) = .empty,
@@ -1422,7 +1422,7 @@ pub const Transcript = struct {
         }
     }
 
-    /// Holds asides while a run is active, and shows them when it ends.
+    /// Holds asides while a turn is active, and shows them when it ends.
     pub fn setRunning(self: *Transcript, running: bool) void {
         if (self.running != running and self.items.items.len > 0) self.markChanged(self.items.items.len - 1);
         self.running = running;

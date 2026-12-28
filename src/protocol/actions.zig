@@ -1,9 +1,9 @@
 //! Actions available to UIs and extensions.
 //!
 //! UIs register their own action names on attach. Core actions activate by
-//! state: `interrupt` during a run, `compact` while idle, `stop` while an
+//! state: `interrupt` during a turn, `compact` while idle, `stop` while an
 //! agent or a descendant runs or has jobs, `recall` while the user's prompts
-//! are queued, and `send_now` while prompts are queued during a run. A running
+//! are queued, and `send_now` while prompts are queued during a turn. A running
 //! call offers `tool_stop` and, when supported, `tool_background`.
 
 const std = @import("std");
@@ -247,10 +247,10 @@ pub fn freeList(gpa: Allocator, list: []const Available) void {
     owned.deinit(gpa, list);
 }
 
-pub const interrupt: Available = .{ .name = "interrupt", .label = "Interrupt", .description = "Stop the active run" };
-/// Ends the run and stops jobs for the agent and any busy agents below it.
+pub const interrupt: Available = .{ .name = "interrupt", .label = "Interrupt", .description = "Stop the active turn" };
+/// Ends the turn and stops jobs for the agent and any busy agents below it.
 pub const stop: Available = .{ .name = "stop", .label = "Stop", .description = "Stop the agent and its jobs" };
-/// Returns the user's queued prompts to the editor while the current run
+/// Returns the user's queued prompts to the editor while the current turn
 /// continues.
 pub const recall: Available = .{
     .name = "recall",

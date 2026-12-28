@@ -44,7 +44,7 @@ test "searches of the documentation directory count, and searches of other outpu
         bash("grep -Rni \"fake\" /i/share/jig/doc | head -50", 0),
         bash("cd /i/share/jig/doc; grep -rn \"fake\" . | head -30; jig session --help", 0),
         bash("cat /i/share/jig/doc/index.md; env | grep HOME", 0),
-        bash("ls /i/share/jig/types && grep -n run_end /i/share/jig/types/jig.lua", 0),
+        bash("ls /i/share/jig/types && grep -n turn_end /i/share/jig/types/jig.lua", 0),
     };
     try std.testing.expectEqual(3, count(&.{ .calls = &calls }).searches);
 }

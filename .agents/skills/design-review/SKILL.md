@@ -81,7 +81,7 @@ correct and finds design problems in new code.
   something.
 - Say "agent". Never say "subagent". Where behavior depends on the
   relation, say "child agent" and "parent agent".
-- Name enum and union variants with their type: `Run.Command.check`,
+- Name enum and union variants with their type: `Turn.Command.check`,
   not `.check`.
 
 ## Writing rules

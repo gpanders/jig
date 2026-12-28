@@ -81,7 +81,7 @@
       }
       bySession[id] = {
         agents: [...connection.agents.values()],
-        runOf: (agent) => connection.run(agent),
+        turnOf: (agent) => connection.turn(agent),
         busyAgents,
       };
     }

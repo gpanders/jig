@@ -32,8 +32,8 @@ export const rows: Row[] = [
   { page: "Footer", kind: "footer", id: "footer", label: "Footer", words: "cost context model directory spacer drag" },
   { page: "Notifications", kind: "notifications", id: "notifications", label: "Notifications on this device" },
   { page: "Notifications", kind: "event", id: "notify.waiting", event: "waiting", label: "Questions", hint: "A session needs your answer" },
-  { page: "Notifications", kind: "event", id: "notify.failed", event: "failed", label: "Failed runs", hint: "A run ends with an error" },
-  { page: "Notifications", kind: "event", id: "notify.finished", event: "finished", label: "Finished runs", hint: "A run completes" },
+  { page: "Notifications", kind: "event", id: "notify.failed", event: "failed", label: "Failed turns", hint: "A turn ends with an error" },
+  { page: "Notifications", kind: "event", id: "notify.finished", event: "finished", label: "Finished turns", hint: "A turn completes" },
   { page: "Notifications", kind: "event", id: "notify.alert", event: "alert", label: "Alerts from scripts", hint: "A script calls jig.notify with an alert" },
   { page: "Notifications", kind: "details", id: "details", label: "Show session details", hint: "The title and the message" },
 ];

@@ -55,9 +55,9 @@ const ConverterPool = @import("ConverterPool.zig");
 const DeferredContent = @import("DeferredContent.zig");
 const Loop = @import("Loop.zig");
 const Place = @import("Place.zig");
-const Run = @import("Run.zig");
 const RuntimeGate = @import("RuntimeGate.zig");
 const Session = @import("Session.zig");
+const Turn = @import("Turn.zig");
 const Vars = @import("Vars.zig");
 
 pub const cache = @import("cache.zig");
@@ -350,7 +350,7 @@ pub const Core = struct {
         progress_rendered: ?JobOutput,
         /// A `resumeJobsWorker` task started the jobs that it was given.
         jobs_resumed,
-        /// The `run_end` hooks of this agent's run ran.
+        /// The `turn_end` hooks of this agent's turn ran.
         done: *Loop.Node,
         /// A running background job entered a restart-safe wait primitive.
         job_safe_wait,
@@ -390,10 +390,10 @@ pub const Core = struct {
         history_released,
         /// Resumes interrupted or paused runs after startup finishes. Payload
         /// indicates whether the root agent's journal asked to resume.
-        resume_run: bool,
-        /// The `run_start` hooks of this agent's run ran.
+        resume_turn: bool,
+        /// The `turn_start` hooks of this agent's turn ran.
         started: *Loop.Node,
-        /// The `before_run_end` hooks of the agent's run ran and gave these
+        /// The `before_turn_end` hooks of the agent's turn ran and gave these
         /// prompts. The loop owns them.
         ending: struct { agent: *Loop.Node, prompts: Prompts },
         /// A tool set the text of the activity of an agent's run. The loop
@@ -460,7 +460,7 @@ pub const Core = struct {
         surface_view_done,
         /// A handler of a dialog handled its reply.
         delivered,
-        /// Tests read the run state of an agent.
+        /// Tests read the turn state of an agent.
         inspect: *Loop.Inspect,
         /// Snapshots all agents in the tree for `jig.agents.list()`.
         list_agents: *AgentsSnapshot,
@@ -2536,7 +2536,7 @@ pub const Core = struct {
 
     /// Posts a notice from jig to the agent `agent` from any task. An empty
     /// id names the root. Delivers it immediately if idle, before the next
-    /// request during a run, or with the next prompt after an interrupt or
+    /// request during a turn, or with the next prompt after an interrupt or
     /// when no model is usable. Copies `name` and `text`, replacing invalid
     /// UTF-8 with U+FFFD.
     pub fn raise(self: *Core, agent: []const u8, name: []const u8, text: []const u8) void {
@@ -2954,7 +2954,7 @@ pub const Core = struct {
             .surfaces_changed,
             .history_released,
             .surface_view_done,
-            .resume_run,
+            .resume_turn,
             .started,
             .jobs_changed,
             => {},
@@ -4277,9 +4277,9 @@ pub const Core = struct {
     }
 
     /// Resumes interrupted or paused runs after startup completes.
-    pub fn resumeRun(self: *Core, resume_root: bool) void {
+    pub fn resumeTurn(self: *Core, resume_root: bool) void {
         // ziglint-ignore: Z026
-        self.events.put(self.io, .{ .resume_run = resume_root }) catch {};
+        self.events.put(self.io, .{ .resume_turn = resume_root }) catch {};
     }
 
     pub fn warmWaitWorker(self: *Core, generation: u64, wait_s: u32, cancel: *WarmCancel) void {
@@ -4746,7 +4746,7 @@ pub const Core = struct {
         return .{ .title = title, .body = body };
     }
 
-    /// Sets the text of the activity of the run of the agent `agent`, on
+    /// Sets the text of the activity of the turn of the agent `agent`, on
     /// any task.
     pub fn setActivity(self: *Core, agent: []const u8, text: []const u8) void {
         const id = self.gpa.dupe(u8, agent) catch return;
@@ -5038,7 +5038,7 @@ pub const Core = struct {
         /// Absolute, or relative to the caller's working directory. Null for
         /// the caller's working directory.
         cwd: ?[]const u8 = null,
-        /// Variables that the agent has before its first run. Its journal
+        /// Variables that the agent has before its first turn. Its journal
         /// saves them.
         vars: []const InitialVar = &.{},
         /// `provider/name`. Null for the model of its definition, or of the
@@ -5630,7 +5630,7 @@ pub const Core = struct {
         return .{ .result = result, .reply = body };
     }
 
-    /// Ends the run of the agent `target` as `caller` (an agent id, or null
+    /// Ends the turn of the agent `target` as `caller` (an agent id, or null
     /// for the user), optionally with a custom warning `reason`, and returns
     /// the prompts in its queue. Its jobs keep running. Callable from any task
     /// but the loop's.
@@ -5652,7 +5652,7 @@ pub const Core = struct {
         return tools.plainResult(arena, operation.text, operation.is_error);
     }
 
-    /// Ends the run of the agent `target` and stops its jobs, as `caller`
+    /// Ends the turn of the agent `target` and stops its jobs, as `caller`
     /// (an agent id, or null for the user). Stopping a job that waits for
     /// another agent stops that agent too. Returns the prompts in its queue.
     /// Callable from any task but the loop's.
@@ -5757,7 +5757,7 @@ pub const Core = struct {
             text: []const u8 = "",
             data: ?[]const u8 = null,
             visibility: Journal.Post.Visibility = .both,
-            /// Whether an idle recipient starts a run. Only a post with text
+            /// Whether an idle recipient starts a turn. Only a post with text
             /// that the model receives may wake its recipient.
             wake: bool = true,
             /// An agent post records its sender as `from`.
@@ -5828,7 +5828,7 @@ pub const Core = struct {
 
     pub const RestoredAgent = struct {
         session: *Session,
-        resume_run: bool,
+        resume_turn: bool,
         /// The agent's jobs to resume, owned by the core's allocator.
         jobs: []const Journal.Restart.Job,
     };
@@ -5866,7 +5866,7 @@ pub const Core = struct {
         const selection = self.restoredSelection(&inherited, caller, parent.selection, loaded.selection);
         const jobs = try owned_mem.dupe(gpa, loaded.jobsForRestart(self.restart_id));
         errdefer owned_mem.deinit(gpa, jobs);
-        const resume_run = loaded.resume_run;
+        const resume_turn = loaded.resume_turn;
         const session = try Session.restore(self, .{
             .number = number,
             .caller = caller,
@@ -5883,7 +5883,7 @@ pub const Core = struct {
         });
         keep_file = true;
         self.addRestoredUsage(session);
-        return .{ .session = session, .resume_run = resume_run, .jobs = jobs };
+        return .{ .session = session, .resume_turn = resume_turn, .jobs = jobs };
     }
 
     fn resolveRestoredAgent(
@@ -6458,7 +6458,7 @@ fn isRootId(id: []const u8) bool {
     return std.mem.findScalar(u8, id, '/') == null;
 }
 
-/// The run state of the agent `id` in the last agent message that `log`
+/// The turn state of the agent `id` in the last agent message that `log`
 /// got, or of the root agent when `id` is null.
 fn lastAgentState(log: *const EventLog, id: ?[]const u8) ?protocol.AgentState {
     var last: ?protocol.AgentState = null;
@@ -6497,7 +6497,7 @@ fn expectActivityOf(log: *EventLog, wanted: ?protocol.Activity, check_progress: 
     }
 }
 
-/// The run state of agent `id` in the attach response that `log` got first.
+/// The turn state of agent `id` in the attach response that `log` got first.
 fn attachedRun(log: *EventLog, id: []const u8) ?protocol.AgentState {
     log.collect();
     const attached = log.events.items[0].response.outcome.result.attach;
@@ -6514,7 +6514,7 @@ fn attachedAgents(arena: std.mem.Allocator, log: *EventLog) ![]protocol.Agent {
     return listed;
 }
 
-/// How the root agent's last run ended, as `log` got it.
+/// How the root agent's last turn ended, as `log` got it.
 fn lastEnded(log: *EventLog) ?protocol.AgentState.Ended {
     log.collect();
     var last: ?protocol.AgentState.Ended = null;
@@ -6527,7 +6527,7 @@ fn lastEnded(log: *EventLog) ?protocol.AgentState.Ended {
     return last;
 }
 
-test "a run's idle holds the first error of the run" {
+test "a turn's idle holds the first error of the turn" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -6551,7 +6551,7 @@ test "a run's idle holds the first error of the run" {
     }
 }
 
-test "an agent counts the calls of its current or last run" {
+test "an agent counts the calls of its current or last turn" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -6591,7 +6591,7 @@ fn expectRetry(log: *EventLog, attempt: ?u8) !?protocol.Retry {
     }
 }
 
-test "a UI receives a run's activity, and a UI that subscribes later receives its end" {
+test "a UI receives a turn's activity, and a UI that subscribes later receives its end" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -6849,22 +6849,22 @@ const Harness = struct {
     /// Submits a prompt and waits until the core is idle again.
     fn run(self: *Harness, prompt: []const u8) !void {
         self.log.collect();
-        const ends = self.log.runEnds();
+        const ends = self.log.turnEnds();
         try self.submit(prompt);
         try self.log.waitForRunEnds(ends + 1);
     }
 
-    /// Runs `prompt`, then the run that a child agent's reply starts. The
+    /// Runs `prompt`, then the turn that a child agent's reply starts. The
     /// child agent's last step holds, so that its reply comes after the first
-    /// run ends. Steps hold again after it returns.
+    /// turn ends. Steps hold again after it returns.
     fn runAndWake(self: *Harness, prompt: []const u8) !void {
         try self.run(prompt);
         self.script.release();
-        try self.log.waitForRunEnds(self.log.runEnds() + 1);
+        try self.log.waitForRunEnds(self.log.turnEnds() + 1);
         self.script.released.reset();
     }
 
-    /// The run state of the agent `id`, as the loop holds it now.
+    /// The turn state of the agent `id`, as the loop holds it now.
     fn inspect(self: *Harness, id: []const u8) Loop.Inspect {
         var seen: Loop.Inspect = .{ .agent = id };
         self.core.events.putUncancelable(self.io, .{ .inspect = &seen }) catch unreachable;
@@ -6888,7 +6888,7 @@ const Harness = struct {
         }
     }
 
-    /// Waits until the agent `id` has no run.
+    /// Waits until the agent `id` has no turn.
     fn waitIdle(self: *Harness, id: []const u8) !void {
         const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromSeconds(10));
         while (self.inspect(id).running) {
@@ -7131,7 +7131,7 @@ fn withoutRunState(arena: std.mem.Allocator, tags: []const Tag) ![]const Tag {
 fn countRunning(log: *const EventLog) usize {
     var total: usize = 0;
     for (log.events.items) |event| {
-        const now = protocol_testing.runStateOf(event) orelse continue;
+        const now = protocol_testing.turnStateOf(event) orelse continue;
         total += @intFromBool(now.state == .running);
     }
     return total;
@@ -7189,7 +7189,7 @@ test "a prompt to an idle agent enters the transcript without waiting in the que
     }
 }
 
-test "a failed allocation during a prompt ends the run or closes the connection and leaks nothing" {
+test "a failed allocation during a prompt ends the turn or closes the connection and leaks nothing" {
     const steps: []const Scripted.Step = &.{.{ .text = &.{ "po", "ng" } }};
     var index: usize = 0;
     while (true) : (index += 1) {
@@ -7236,7 +7236,7 @@ test "a submitted prompt keeps its images for the model, the queue, and the repl
         var method = try harness.rootPrompt("look");
         method.prompt_send.images = images;
         harness.log.collect();
-        const ends = harness.log.runEnds();
+        const ends = harness.log.turnEnds();
         try harness.send(method);
         try harness.log.waitForRunEnds(ends + 1);
 
@@ -7258,7 +7258,7 @@ test "a submitted prompt keeps its images for the model, the queue, and the repl
     }
 }
 
-test "attach holds each agent's run state, and a subscription starts with the actions and the queue" {
+test "attach holds each agent's turn state, and a subscription starts with the actions and the queue" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -7476,7 +7476,7 @@ test "a query of history in memory returns the same entries as a query of the wh
     }
     try expectQueriesMatchBranch(core, arena);
 
-    const ends = harness.log.runEnds();
+    const ends = harness.log.turnEnds();
     try testing.expectEqual(.ok, try harness.roundTrip(try runAction("compact", "{}")));
     try harness.log.waitForRunEnds(ends + 1);
     try harness.run("next");
@@ -7562,7 +7562,7 @@ test "journal-less compaction keeps data-only posts and hides them from model co
             true,
         ).is_error);
 
-        const ends = harness.log.runEnds();
+        const ends = harness.log.turnEnds();
         try testing.expectEqual(.ok, try harness.roundTrip(try runAction("compact", "{}")));
         try harness.log.waitForRunEnds(ends + 1);
         try harness.run("next");
@@ -7689,7 +7689,7 @@ test "a chat request with a schema returns the decoded object or an error" {
     }
 }
 
-test "chat requests are recorded in the agent's journal with or without a run" {
+test "chat requests are recorded in the agent's journal with or without a turn" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -7717,7 +7717,7 @@ test "chat requests are recorded in the agent's journal with or without a run" {
         _ = harness.core.chat(arena, .{ .agent = root, .messages = &idle }).ok;
         try harness.log.waitFor(.usage, 1);
 
-        const ends = harness.log.runEnds();
+        const ends = harness.log.turnEnds();
         try harness.submit("go");
         try harness.script.waitForCount(2);
         const busy = [_]Message{.{ .user = .{ .text = "busy" } }};
@@ -7988,7 +7988,7 @@ const RunEnded = struct {
     ended: std.Io.Event = .unset,
 
     fn hook(self: *RunEnded) Hook {
-        return .{ .name = "ended", .ctx = self, .run_end = end };
+        return .{ .name = "ended", .ctx = self, .turn_end = end };
     }
 
     fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
@@ -8003,7 +8003,7 @@ const RunEnded = struct {
 
 const many_deltas: [200][]const u8 = @splat("a");
 
-test "a UI that stops reading does not slow a run, and gets the reply in fewer deltas" {
+test "a UI that stops reading does not slow a turn, and gets the reply in fewer deltas" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -10164,7 +10164,7 @@ test "a background lua job posts to its own agent, which runs on a queued post a
         try harness.sendFrom(probe.deliveries(), .{ .status = .{} });
         try probe.waitFor(.response, 1);
         try testing.expectEqual(.idle, probe.events.items[0].response.outcome.result.status.session.state);
-        try testing.expectEqual(3, harness.log.runEnds());
+        try testing.expectEqual(3, harness.log.turnEnds());
         try testing.expectEqual(4, harness.script.requests.items.len);
 
         gate.finish.set(io);
@@ -10271,9 +10271,9 @@ const late_steps: []const Scripted.Step = &.{
     .{ .text = &.{ "do", "ne" }, .hold = true },
 };
 
-/// Attaches a second UI to a run of `late_steps` once the first UI got
+/// Attaches a second UI to a turn of `late_steps` once the first UI got
 /// `count` messages of kind `tag`. Checks that both UIs show the same
-/// transcript when the run ends.
+/// transcript when the turn ends.
 fn expectSameWhenAttached(io: std.Io, tag: std.meta.Tag(protocol.Message), count: usize) !void {
     const journal = try testing.allocator.create(Journal);
     try journal.createMemory(testing.allocator, io, "/work");
@@ -10303,7 +10303,7 @@ fn expectSameWhenAttached(io: std.Io, tag: std.meta.Tag(protocol.Message), count
     try Shown.expectEqual(early, shown);
 }
 
-test "a UI that attaches during a run shows what a UI attached all along shows" {
+test "a UI that attaches during a turn shows what a UI attached all along shows" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -10753,7 +10753,7 @@ test "history holds each result once, in call order, when recording stops during
     defer harness.deinit();
     defer held.open.set(io);
     try harness.run("first");
-    const ends = harness.log.runEnds();
+    const ends = harness.log.turnEnds();
     try testing.expectEqual(.ok, try harness.roundTrip(try runAction("compact", "{}")));
     try harness.log.waitForRunEnds(ends + 1);
 
@@ -11846,11 +11846,11 @@ fn journalResumeRun(journal: *Journal) !bool {
     defer testing.allocator.free(bytes);
     var loaded = try Journal.parse(testing.allocator, bytes);
     defer loaded.deinit(testing.allocator);
-    return loaded.resume_run;
+    return loaded.resume_turn;
 }
 
 /// Whether the latest restart record keeps the work of the root going: it
-/// resumes the run, or it resumes the job that waits for its child agent.
+/// resumes the turn, or it resumes the job that waits for its child agent.
 /// Which of the two the core records depends on whether the child's result
 /// reached the root before the restart.
 fn journalResumesWork(journal: *Journal) !bool {
@@ -11858,7 +11858,7 @@ fn journalResumesWork(journal: *Journal) !bool {
     defer testing.allocator.free(bytes);
     var loaded = try Journal.parse(testing.allocator, bytes);
     defer loaded.deinit(testing.allocator);
-    if (loaded.resume_run) return true;
+    if (loaded.resume_turn) return true;
     for (loaded.restart_jobs) |job| {
         if (std.mem.eql(u8, job.tool, "agent__spawn")) return true;
     }
@@ -12125,12 +12125,12 @@ test "restart pauses a multi-step child agent at step boundary and resumes it wi
             child_at_exec = try tmp.dir.readFileAlloc(io, child_file, arena, .limited(256 * 1024));
             var child_loaded = try Journal.parse(testing.allocator, child_at_exec);
             defer child_loaded.deinit(testing.allocator);
-            try testing.expect(child_loaded.resume_run);
+            try testing.expect(child_loaded.resume_turn);
 
             root_at_exec = try tmp.dir.readFileAlloc(io, root_file, arena, .limited(256 * 1024));
             var root_loaded = try Journal.parse(testing.allocator, root_at_exec);
             defer root_loaded.deinit(testing.allocator);
-            try testing.expect(!root_loaded.resume_run);
+            try testing.expect(!root_loaded.resume_turn);
             try testing.expect(root_loaded.restart_id != null);
             try testing.expectEqual(root_loaded.restart_id, child_loaded.restart_id);
             try testing.expectEqual(1, root_loaded.restart_jobs.len);
@@ -12161,7 +12161,7 @@ test "restart pauses a multi-step child agent at step boundary and resumes it wi
             const child = try arena.print("{s}/1", .{sid});
             try waitStopAction(&idle, child, true);
             try tmp.dir.deleteFile(io, child_file);
-            idle.core.resumeRun(false);
+            idle.core.resumeTurn(false);
             try waitStopAction(&idle, child, false);
         }
         try tmp.dir.writeFile(io, .{ .sub_path = root_file, .data = root_at_exec });
@@ -12189,7 +12189,7 @@ test "restart pauses a multi-step child agent at step boundary and resumes it wi
         }, options2);
         defer resumed.deinit();
 
-        resumed.core.resumeRun(false);
+        resumed.core.resumeTurn(false);
         try resumed.log.waitFor(.text_delta, 1);
         try resumed.waitIdle("");
         var saw_parent_reply = false;
@@ -12363,7 +12363,7 @@ test "a restart resumes a job with its id and original arguments once its tool i
         }, options2);
         defer resumed.deinit();
 
-        try testing.expect(!opened.resume_run);
+        try testing.expect(!opened.resume_turn);
         try resumed.log.waitFor(.job_ended, 1);
         try resumed.log.waitFor(.text_delta, 1);
         try resumed.waitIdle("");
@@ -12712,7 +12712,7 @@ test "restart preserves idle child's resuming continuing job before parent agent
             child_at_exec = try tmp.dir.readFileAlloc(io, child_file, arena, .limited(256 * 1024));
             var child_loaded = try Journal.parse(testing.allocator, child_at_exec);
             defer child_loaded.deinit(testing.allocator);
-            try testing.expect(!child_loaded.resume_run);
+            try testing.expect(!child_loaded.resume_turn);
             try testing.expectEqual(restart.id, child_loaded.restart_id);
             try testing.expect(child_loaded.restart_id != stale);
             try testing.expectEqual(0, child_loaded.jobsForRestart(stale).len);
@@ -13000,7 +13000,7 @@ test "background lua job waiting in agent__spawn background=false yields on rest
         const child_raw = try tmp.dir.readFileAlloc(io, child_path, arena, .limited(256 * 1024));
         var child_loaded = try Journal.parse(testing.allocator, child_raw);
         defer child_loaded.deinit(testing.allocator);
-        try testing.expect(child_loaded.resume_run);
+        try testing.expect(child_loaded.resume_turn);
     }
 }
 
@@ -13336,7 +13336,7 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
                 self.* = undefined;
             }
 
-            fn runStart(
+            fn turnStart(
                 ctx: ?*anyopaque,
                 run: tools.Context.Metadata,
                 _: ?*const Latch,
@@ -13410,7 +13410,7 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
         var spy: HookSpy = .{ .gpa = testing.allocator };
         defer spy.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
-        try builder.hook(.{ .name = "spy", .ctx = &spy, .run_start = HookSpy.runStart });
+        try builder.hook(.{ .name = "spy", .ctx = &spy, .turn_start = HookSpy.turnStart });
         const reg = builder.registry();
         var tracker: TrackingReload = .{ .gpa = guard_alloc.allocator(), .registry = &reg };
         defer tracker.deinit();
@@ -13740,7 +13740,7 @@ fn fuzzReloadSchedule(_: void, smith: *testing.Smith) !void {
             self.* = undefined;
         }
 
-        fn runStart(
+        fn turnStart(
             ctx: ?*anyopaque,
             run: tools.Context.Metadata,
             _: ?*const Latch,
@@ -13822,7 +13822,7 @@ fn fuzzReloadSchedule(_: void, smith: *testing.Smith) !void {
     var spy: HookSpy = .{ .gpa = testing.allocator };
     defer spy.deinit();
     var builder: Registry.Builder = try .init(arena_state.allocator());
-    try builder.hook(.{ .name = "fuzz-spy", .ctx = &spy, .run_start = HookSpy.runStart });
+    try builder.hook(.{ .name = "fuzz-spy", .ctx = &spy, .turn_start = HookSpy.turnStart });
     const reg = builder.registry();
 
     var reloader: FuzzReload = .{ .gpa = guard_alloc.allocator(), .io = io, .registry = &reg };
@@ -14108,7 +14108,7 @@ test "forced restart interrupts an active reply with interrupted by restart and 
     }
 }
 
-test "resume_run sends the next request on startup when history ends in a tool result" {
+test "resume_turn sends the next request on startup when history ends in a tool result" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -14147,7 +14147,7 @@ test "resume_run sends the next request on startup when history ends in a tool r
         history = .empty;
         defer harness.deinit();
 
-        harness.core.resumeRun(true);
+        harness.core.resumeTurn(true);
         gate.set(io);
         try harness.log.waitFor(.text_delta, 1);
         try harness.log.waitForRunEnds(1);
@@ -14155,7 +14155,7 @@ test "resume_run sends the next request on startup when history ends in a tool r
     }
 }
 
-test "resume_run stays idle when no model is selected" {
+test "resume_turn stays idle when no model is selected" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -14178,10 +14178,10 @@ test "resume_run stays idle when no model is selected" {
         history = .empty;
         defer harness.deinit();
 
-        harness.core.resumeRun(true);
+        harness.core.resumeTurn(true);
         _ = try harness.roundTrip(.{ .status = .{} });
         harness.log.collect();
-        try testing.expectEqual(0, harness.log.runEnds());
+        try testing.expectEqual(0, harness.log.turnEnds());
         try testing.expectEqual(0, harness.script.requests.items.len);
     }
 }
@@ -14405,7 +14405,7 @@ test "unattached restart is cancelled when the requester disconnects before rece
 
 const ending_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
-test "a core that ends alone ends once its only client disconnects, and its run is interrupted" {
+test "a core that ends alone ends once its only client disconnects, and its turn is interrupted" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -14647,7 +14647,7 @@ test "a second UI attaches while the first stays attached, and both get the sess
     }
 }
 
-test "detach is the last message on a sink while the run continues for the next UI" {
+test "detach is the last message on a sink while the turn continues for the next UI" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -15282,7 +15282,7 @@ test "compact action summarizes with its instructions for subsequent prompts" {
 
         try harness.run("first");
         try expectActions(&harness, &.{"compact"});
-        const ends = harness.log.runEnds();
+        const ends = harness.log.turnEnds();
         try testing.expectEqual(
             .ok,
             try harness.roundTrip(try runAction("compact", "{\"instructions\":\"keep the names\"}")),
@@ -15329,7 +15329,7 @@ test "history entries keep journal record ids across compaction and resume" {
         const first_assistant_id = root.history.items(.id)[1];
         try testing.expect(first_assistant_id > first_user_id);
 
-        const ends = harness.log.runEnds();
+        const ends = harness.log.turnEnds();
         try testing.expectEqual(.ok, try harness.roundTrip(try runAction("compact", "{}")));
         try harness.log.waitForRunEnds(ends + 1);
         try harness.run("next");
@@ -15513,7 +15513,7 @@ test "tool-call compaction summary fails once without altering history" {
     }
 }
 
-test "interrupt and stop run only during a run while compact runs only while idle" {
+test "interrupt and stop run only during a turn while compact runs only while idle" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -16376,7 +16376,7 @@ test "a cd runs the change_directory hooks with the old and new directory and th
     }
 }
 
-test "a UI cd finishes its change_directory hooks before the next run starts" {
+test "a UI cd finishes its change_directory hooks before the next turn starts" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -16418,7 +16418,7 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
                 self.cd_done.store(true, .release);
             }
 
-            fn runStart(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+            fn turnStart(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
                 const self: *Self = @ptrCast(@alignCast(ctx.?));
                 self.saw_cd_done.store(self.cd_done.load(.acquire), .release);
             }
@@ -16430,7 +16430,7 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
             .name = "test",
             .ctx = &order,
             .change_directory = Order.moved,
-            .run_start = Order.runStart,
+            .turn_start = Order.turnStart,
         }};
         var options = testOptions(&.{});
         options.cwd = work;
@@ -17642,7 +17642,7 @@ const RunHook = struct {
     ended: usize = 0,
 
     fn hook(self: *RunHook) Hook {
-        return .{ .name = "run", .ctx = self, .step_start = before, .tool_call = check, .run_end = end };
+        return .{ .name = "run", .ctx = self, .step_start = before, .tool_call = check, .turn_end = end };
     }
 
     fn before(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
@@ -17717,7 +17717,7 @@ test "run hooks mutate requests without changing session prompt, block calls and
             try harness.log.tags(arena),
         );
         try testing.expect(events[6].tool_result.is_error);
-        try testing.expectEqualStrings("the hook run failed in run_end: Tired", events[10].notice.text());
+        try testing.expectEqualStrings("the hook run failed in turn_end: Tired", events[10].notice.text());
         try testing.expectEqual(1, state.ended);
 
         harness.script.steps = &.{
@@ -17826,7 +17826,7 @@ const StartGate = struct {
     }
 };
 
-test "an interrupt during run_start hooks ends the run after they finish" {
+test "an interrupt during turn_start hooks ends the turn after they finish" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -17835,7 +17835,7 @@ test "an interrupt during run_start hooks ends the run after they finish" {
         defer arena_state.deinit();
         var gate: StartGate = .{ .io = io };
         var builder: Registry.Builder = try .init(arena_state.allocator());
-        try builder.hook(.{ .name = "gate", .ctx = &gate, .run_start = StartGate.start, .run_end = StartGate.end });
+        try builder.hook(.{ .name = "gate", .ctx = &gate, .turn_start = StartGate.start, .turn_end = StartGate.end });
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
@@ -17923,12 +17923,12 @@ test "step_start and step_end pair around each step across tool calls, interrupt
                 return .{
                     .name = "trace",
                     .ctx = self,
-                    .run_start = onRunStart,
+                    .turn_start = onRunStart,
                     .step_start = onStepStart,
                     .tool_call = onToolCall,
                     .tool_result = onToolResult,
                     .step_end = onStepEnd,
-                    .run_end = onRunEnd,
+                    .turn_end = onRunEnd,
                 };
             }
 
@@ -17939,7 +17939,7 @@ test "step_start and step_end pair around each step across tool calls, interrupt
                 _: *Diagnostics,
             ) anyerror!void {
                 const self: *Self = @ptrCast(@alignCast(ctx.?));
-                self.record("run_start");
+                self.record("turn_start");
             }
 
             fn onStepStart(ctx: ?*anyopaque, _: std.mem.Allocator, _: *Prompt, _: *Diagnostics) anyerror!void {
@@ -17973,7 +17973,7 @@ test "step_start and step_end pair around each step across tool calls, interrupt
 
             fn onRunEnd(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
                 const self: *Self = @ptrCast(@alignCast(ctx.?));
-                self.record("run_end");
+                self.record("turn_end");
             }
         };
 
@@ -17999,14 +17999,14 @@ test "step_start and step_end pair around each step across tool calls, interrupt
         try harness.run("go");
         try testing.expectEqualDeep(
             @as([]const []const u8, &.{
-                "run_start",
+                "turn_start",
                 "step_start",
                 "tool_call",
                 "tool_result",
                 "step_end",
                 "step_start",
                 "step_end",
-                "run_end",
+                "turn_end",
             }),
             trace_state.events.items,
         );
@@ -18024,7 +18024,7 @@ test "step_start and step_end pair around each step across tool calls, interrupt
         try harness.log.waitForRunEnds(2);
 
         try testing.expectEqualDeep(
-            @as([]const []const u8, &.{ "run_start", "step_start", "step_end", "run_end" }),
+            @as([]const []const u8, &.{ "turn_start", "step_start", "step_end", "turn_end" }),
             trace_state.events.items,
         );
         try expectNotice(&harness, "the hook trace failed in step_end: step cleanup failed");
@@ -18379,7 +18379,7 @@ test "an agent with no model of its own runs on its parent's model and level" {
         try testing.expectEqualStrings("fake/narrow", harness.core.current("s/2").model);
         try testing.expect(!std.mem.eql(u8, "fake/narrow", harness.core.current("").model));
         harness.script.release();
-        try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+        try harness.log.waitForRunEnds(harness.log.turnEnds() + 1);
         harness.script.released.reset();
         try testing.expectEqualStrings("narrow", harness.script.answered(2).?.model);
         try testing.expectEqualStrings("narrow", harness.script.answered(4).?.model);
@@ -18487,7 +18487,7 @@ test "a prompt to a running child agent waits in its queue and runs after its tu
         try sub.waitForQueued(1);
         try testing.expectEqual(0, sub.countDelivered(.user_message));
         harness.script.release();
-        try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+        try harness.log.waitForRunEnds(harness.log.turnEnds() + 1);
 
         const messages = harness.script.answered(3).?.messages;
         try testing.expectEqualStrings("more", messages[messages.len - 1].user.text);
@@ -18912,7 +18912,7 @@ test "a subscription with events gets only those messages, live and in the curre
     }
 }
 
-test "a subscriber to every agent that does not read delays no run and gets messages_dropped" {
+test "a subscriber to every agent that does not read delays no turn and gets messages_dropped" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -18974,7 +18974,7 @@ test "a UI that does not select notices leaves them for the next one, and select
     }
 }
 
-test "a subscriber to a child agent gets the child agent's start, run state and selection, and no other agent's" {
+test "a subscriber to a child agent gets the child agent's start, turn state and selection, and no other agent's" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -19025,7 +19025,7 @@ test "a subscriber to a child agent gets the child agent's start, run state and 
         try testing.expectEqualStrings(id, selected.agent);
 
         harness.script.release();
-        try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+        try harness.log.waitForRunEnds(harness.log.turnEnds() + 1);
         try sub.waitForRunEnds(1);
     }
 }
@@ -19074,7 +19074,7 @@ test "an agent's notice reaches each connection subscribed to that agent once" {
         try sub.waitFor(.notice, 1);
         try harness.log.waitFor(.notice, before + 1);
         harness.script.release();
-        try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+        try harness.log.waitForRunEnds(harness.log.turnEnds() + 1);
         try sub.waitForRunEnds(1);
         try testing.expectEqual(before + 1, harness.log.count(.notice));
         try testing.expectEqual(0, root_only.count(.notice));
@@ -19139,7 +19139,7 @@ test "every UI gets each agent's model and level in agent_started and agent_upda
     }
 }
 
-test "a UI that is not subscribed to a child agent gets its run state" {
+test "a UI that is not subscribed to a child agent gets its turn state" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -19186,7 +19186,7 @@ test "a UI that is not subscribed to a child agent gets its run state" {
         try testing.expectEqualStrings("Working", working.text);
 
         harness.script.release();
-        try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+        try harness.log.waitForRunEnds(harness.log.turnEnds() + 1);
     }
 }
 
@@ -19218,7 +19218,7 @@ test "a subscriber to a child agent gets its actions, and its interrupt ends the
         defer harness.deinit();
 
         try harness.run("go");
-        const ends = harness.log.runEnds();
+        const ends = harness.log.turnEnds();
         const id = try arena.print("{s}/1", .{harness.core.id});
         try harness.sendFrom(sub.deliveries(), .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, id) } });
         try sub.waitFor(.actions, 1);
@@ -19276,7 +19276,7 @@ test "a child agent's retry discards its streamed text for its subscribers only"
         try harness.sendFrom(sub.deliveries(), .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, id) } });
         try sub.waitFor(.actions, 1);
         gate.set(io);
-        try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+        try harness.log.waitForRunEnds(harness.log.turnEnds() + 1);
         try sub.waitFor(.stream_discarded, 1);
         try testing.expectEqualStrings("halfwhole", try sub.text(arena));
         try testing.expectEqual(0, harness.log.count(.stream_discarded));
@@ -20619,7 +20619,7 @@ test "a child agent waits for its background job and gets its end event" {
     }
 }
 
-test "an event for a child agent waits while it compacts and starts a run after" {
+test "an event for a child agent waits while it compacts and starts a turn after" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -21400,12 +21400,48 @@ fn operationPermissions(io: std.Io, unload: Core.Unload) !void {
         .{ .op = .wait, .caller = s3, .target = s1, .text = notBelow(s1, s3), .is_error = true },
         .{ .op = .wait, .caller = s3, .target = s0, .text = notBelow(s0, s3), .is_error = true },
         .{ .op = .wait, .caller = null, .target = s9, .text = "there is no agent " ++ s9, .is_error = true },
-        .{ .op = .interrupt, .caller = null, .target = s2, .text = "agent " ++ s2 ++ " has no run", .is_error = false },
-        .{ .op = .interrupt, .caller = s0, .target = s0, .text = "agent " ++ s0 ++ " has no run", .is_error = false },
-        .{ .op = .interrupt, .caller = s0, .target = s1, .text = "agent " ++ s1 ++ " has no run", .is_error = false },
-        .{ .op = .interrupt, .caller = s0, .target = s3, .text = "agent " ++ s3 ++ " has no run", .is_error = false },
-        .{ .op = .interrupt, .caller = s1, .target = s1, .text = "agent " ++ s1 ++ " has no run", .is_error = false },
-        .{ .op = .interrupt, .caller = s1, .target = s3, .text = "agent " ++ s3 ++ " has no run", .is_error = false },
+        .{
+            .op = .interrupt,
+            .caller = null,
+            .target = s2,
+            .text = "agent " ++ s2 ++ " has no turn",
+            .is_error = false,
+        },
+        .{
+            .op = .interrupt,
+            .caller = s0,
+            .target = s0,
+            .text = "agent " ++ s0 ++ " has no turn",
+            .is_error = false,
+        },
+        .{
+            .op = .interrupt,
+            .caller = s0,
+            .target = s1,
+            .text = "agent " ++ s1 ++ " has no turn",
+            .is_error = false,
+        },
+        .{
+            .op = .interrupt,
+            .caller = s0,
+            .target = s3,
+            .text = "agent " ++ s3 ++ " has no turn",
+            .is_error = false,
+        },
+        .{
+            .op = .interrupt,
+            .caller = s1,
+            .target = s1,
+            .text = "agent " ++ s1 ++ " has no turn",
+            .is_error = false,
+        },
+        .{
+            .op = .interrupt,
+            .caller = s1,
+            .target = s3,
+            .text = "agent " ++ s3 ++ " has no turn",
+            .is_error = false,
+        },
         .{ .op = .interrupt, .caller = s1, .target = s0, .text = notBelow(s0, s1), .is_error = true },
         .{ .op = .interrupt, .caller = s1, .target = s2, .text = notBelow(s2, s1), .is_error = true },
         .{ .op = .stop, .caller = s0, .target = s0, .text = "stopped agent " ++ s0, .is_error = false },
@@ -21676,8 +21712,8 @@ const LifecycleHooks = struct {
             .name = "lifecycle",
             .ctx = self,
             .agent_spawn = spawned,
-            .run_start = started,
-            .run_end = ended,
+            .turn_start = started,
+            .turn_end = ended,
             .agent_quiescent = quiesced,
         };
     }
@@ -22192,7 +22228,7 @@ test "an agent that ends within its limits completes" {
     }
 }
 
-test "a spawned agent has its variables before its first run and keeps them and its limits when resumed" {
+test "a spawned agent has its variables before its first turn and keeps them and its limits when resumed" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -22279,7 +22315,7 @@ test "a spawned agent has its variables before its first run and keeps them and 
     }
 }
 
-test "agent_spawn runs before an agent's first run and agent_quiescent runs once runs and jobs end" {
+test "agent_spawn runs before an agent's first turn and agent_quiescent runs once turns and jobs end" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -22595,7 +22631,7 @@ test "core shutdown skips new agent_quiescent hooks while single-agent stop stil
     }
 }
 
-test "aborting during agent_spawn skips run_start hooks" {
+test "aborting during agent_spawn skips turn_start hooks" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23127,7 +23163,7 @@ test "messaging a child agent with no model selected holds without opening a wai
     try testing.expectEqual(@as(usize, 0), jobs.runningFor(harness.core.id));
 }
 
-test "a prompt queued on a child agent at run end keeps its owner job active until the next run finishes" {
+test "a prompt queued on a child agent at turn end keeps its owner job active until the next turn finishes" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23644,11 +23680,11 @@ test "agent operations accept /N shorthand, <session>/0, and deduplicate aliased
 
         const idle_interrupt = core.interruptFrom(arena, sid, "/1", null);
         try testing.expect(!idle_interrupt.is_error);
-        try testing.expectEqualStrings("agent " ++ sid ++ "/1 has no run", idle_interrupt.text);
+        try testing.expectEqualStrings("agent " ++ sid ++ "/1 has no turn", idle_interrupt.text);
 
         const root_interrupt = core.interruptFrom(arena, null, sid ++ "/0", null);
         try testing.expect(!root_interrupt.is_error);
-        try testing.expectEqualStrings("agent " ++ sid ++ " has no run", root_interrupt.text);
+        try testing.expectEqualStrings("agent " ++ sid ++ " has no turn", root_interrupt.text);
 
         const stopped = core.stopFrom(arena, sid, "/1");
         try testing.expect(!stopped.is_error);
@@ -24096,7 +24132,7 @@ test "the root and a child agent are idle while their jobs run and quiescent aft
     try testing.expectEqual(7, harness.script.count());
 }
 
-test "a prompt queued when a run ends starts the next run without an idle state between" {
+test "a prompt queued when a turn ends starts the next turn without an idle state between" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -24129,7 +24165,7 @@ test "a prompt queued when a run ends starts the next run without an idle state 
     }
 }
 
-test "an interrupt of an agent without a run is a no-op and leaves its jobs running" {
+test "an interrupt of an agent without a turn is a no-op and leaves its jobs running" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -24616,7 +24652,7 @@ test "each agent holds the state of its own run" {
     }
 }
 
-test "an interrupt ends the run of any agent and leaves the agents below it running" {
+test "an interrupt ends the turn of any agent and leaves the agents below it running" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -25181,7 +25217,7 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
     }
 }
 
-test "a failed tool call is a result for the model, not the end of the run" {
+test "a failed tool call is a result for the model, not the end of the turn" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -25260,17 +25296,17 @@ const OneFailure = struct {
     }
 };
 
-/// Drives `session`'s run on the test's task until it ends.
+/// Drives `session`'s turn on the test's task until it ends.
 fn driveRun(session: *Session) !void {
-    session.run_context = .{ .waited = null, .prompt_arena = .init(session.core.gpa) };
+    session.turn_context = .{ .waited = null, .prompt_arena = .init(session.core.gpa) };
     defer session.release();
-    var run: Run = .{};
-    var buffer: [Run.max_commands]Run.Command = undefined;
-    var out: Run.Commands = .initBuffer(&buffer);
-    run.begin(&out);
+    var turn: Turn = .{};
+    var buffer: [Turn.max_commands]Turn.Command = undefined;
+    var out: Turn.Commands = .initBuffer(&buffer);
+    turn.begin(&out);
     while (true) {
-        const event: Run.Event = for (out.items) |command| {
-            const answer: ?Run.Event = switch (command) {
+        const event: Turn.Event = for (out.items) |command| {
+            const answer: ?Turn.Event = switch (command) {
                 .end => |outcome| return switch (outcome) {
                     .done, .paused => {},
                     .out_of_memory => error.OutOfMemory,
@@ -25284,12 +25320,12 @@ fn driveRun(session: *Session) !void {
             if (answer) |found| break found;
         } else unreachable;
         out.clearRetainingCapacity();
-        run.handle(event, &out);
+        turn.handle(event, &out);
     }
 }
 
 /// Runs one step of the session's batch, which starts at `index`.
-fn callStep(session: *Session, index: ?u32, step: Session.Batch.Step) Run.Event {
+fn callStep(session: *Session, index: ?u32, step: Session.Batch.Step) Turn.Event {
     if (index) |first| session.batch = Session.Batch.init(session, first) catch return .out_of_memory;
     const batch = &session.batch.?;
     batch.step = step;
@@ -25311,7 +25347,7 @@ fn callStep(session: *Session, index: ?u32, step: Session.Batch.Step) Run.Event 
     return .{ .called = @intCast(batch.calls.len) };
 }
 
-test "allocation failure during a run leaks nothing" {
+test "allocation failure during a turn leaks nothing" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -25425,7 +25461,7 @@ test "truncated and filtered replies answer tool calls without running them" {
     }
 }
 
-test "abnormal reply endings and provider errors end the run with an error notice" {
+test "abnormal reply endings and provider errors end the turn with an error notice" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -25470,7 +25506,7 @@ test "abnormal reply endings and provider errors end the run with an error notic
     }
 }
 
-test "a run goes on until the model answers without a call" {
+test "a turn goes on until the model answers without a call" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -25938,7 +25974,7 @@ test "prompt waits for a pending model and runs once it arrives" {
         _ = try lastModels(&harness, arena);
         _ = try harness.roundTrip(.{ .status = .{} });
         harness.log.collect();
-        try testing.expectEqual(0, harness.log.runEnds());
+        try testing.expectEqual(0, harness.log.turnEnds());
         try testing.expectEqualStrings("fake/late", harness.core.current("").model);
 
         const came = [_]models.Entry{ catalog_models[0], catalog_models[1], late_came };
@@ -26064,7 +26100,7 @@ test "degraded model states handle prompt, resume, compact, and text without pan
             history = .empty;
             defer harness.deinit();
 
-            harness.core.resumeRun(true);
+            harness.core.resumeTurn(true);
             try testing.expect(try harness.roundTrip(try runAction("compact", "{}")) != .ok);
             try testing.expect(!harness.core.compactAgent(harness.core.id, ""));
             _ = try harness.roundTrip(.{ .status = .{} });
@@ -26118,7 +26154,7 @@ test "interrupt ends a prompt waiting on a pending model" {
     }
 }
 
-/// A `run_start` hook that holds the run of the agent `id` until `open` is set.
+/// A `turn_start` hook that holds the turn of the agent `id` until `open` is set.
 const RunGate = struct {
     io: std.Io,
     id: []const u8,
@@ -26144,7 +26180,7 @@ test "stop ends a child agent that waits for a pending model along with its idle
         var gate: RunGate = .{ .io = io, .id = "s/2" };
         var builder: Registry.Builder = try .init(arena);
         try builder.register(tools.agent.spawn_tool);
-        try builder.hook(.{ .name = "gate", .ctx = &gate, .run_start = RunGate.start });
+        try builder.hook(.{ .name = "gate", .ctx = &gate, .turn_start = RunGate.start });
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
@@ -26894,7 +26930,7 @@ const RunCounts = struct {
     ends: std.atomic.Value(u32) = .init(0),
 
     fn hook(self: *RunCounts) Hook {
-        return .{ .name = "counts", .ctx = self, .run_start = start, .run_end = end };
+        return .{ .name = "counts", .ctx = self, .turn_start = start, .turn_end = end };
     }
 
     fn start(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
@@ -26908,8 +26944,8 @@ const RunCounts = struct {
     }
 };
 
-/// Hooks that log the agent of each `run_start` and `run_end`, and continue
-/// the run of the agent `again` once.
+/// Hooks that log the agent of each `turn_start` and `turn_end`, and continue
+/// the turn of the agent `again` once.
 const AgentRuns = struct {
     io: std.Io,
     again: ?[]const u8 = null,
@@ -26920,7 +26956,7 @@ const AgentRuns = struct {
 
     fn hook(self: *AgentRuns) Hook {
         self.log = .initBuffer(&self.buffer);
-        return .{ .name = "agents", .ctx = self, .run_start = start, .before_run_end = beforeEnd, .run_end = end };
+        return .{ .name = "agents", .ctx = self, .turn_start = start, .before_turn_end = beforeEnd, .turn_end = end };
     }
 
     fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
@@ -26969,7 +27005,7 @@ fn agentRunsRegistry(arena: std.mem.Allocator, runs: *AgentRuns) !Registry {
     return builder.registry();
 }
 
-test "the run hooks fire for each agent's run and name its agent" {
+test "the turn hooks fire for each agent's turn and name its agent" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27004,7 +27040,7 @@ test "the run hooks fire for each agent's run and name its agent" {
     }
 }
 
-test "a before_run_end hook continues a child agent's run" {
+test "a before_turn_end hook continues a child agent's run" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27041,7 +27077,7 @@ test "a before_run_end hook continues a child agent's run" {
     }
 }
 
-/// A `run_start` hook that holds each child agent's run until `open` is set.
+/// A `turn_start` hook that holds each child agent's run until `open` is set.
 const ChildGate = struct {
     io: std.Io,
     entered: std.Io.Event = .unset,
@@ -27055,7 +27091,7 @@ const ChildGate = struct {
     }
 };
 
-test "a child agent interrupted during its run_start hooks ends its run" {
+test "a child agent interrupted during its turn_start hooks ends its turn" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27065,7 +27101,7 @@ test "a child agent interrupted during its run_start hooks ends its run" {
         var gate: ChildGate = .{ .io = io };
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.register(tools.agent.spawn_tool);
-        try builder.hook(.{ .name = "gate", .ctx = &gate, .run_start = ChildGate.start });
+        try builder.hook(.{ .name = "gate", .ctx = &gate, .turn_start = ChildGate.start });
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
@@ -27097,7 +27133,7 @@ test "a child agent interrupted during its run_start hooks ends its run" {
     }
 }
 
-/// A `run_start` hook that selects a thinking level for the agent of the run.
+/// A `turn_start` hook that selects a thinking level for the agent of the turn.
 const StartSelect = struct {
     core: *Core = undefined,
 
@@ -27107,7 +27143,7 @@ const StartSelect = struct {
     }
 };
 
-test "a run_start hook can select the model of its agent" {
+test "a turn_start hook can select the model of its agent" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27117,7 +27153,7 @@ test "a run_start hook can select the model of its agent" {
         var select: StartSelect = .{};
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.register(tools.agent.spawn_tool);
-        try builder.hook(.{ .name = "select", .ctx = &select, .run_start = StartSelect.start });
+        try builder.hook(.{ .name = "select", .ctx = &select, .turn_start = StartSelect.start });
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
@@ -27140,7 +27176,7 @@ test "a run_start hook can select the model of its agent" {
     }
 }
 
-test "prompts queued during the last reply of a run continue the run" {
+test "prompts queued during the last reply of a turn continue the turn" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27204,7 +27240,7 @@ test "prompts queued during the last reply of a run continue the run" {
     }
 }
 
-/// Continues a run with the prompt "again" while `left` is above zero.
+/// Continues a turn with the prompt "again" while `left` is above zero.
 const Continuer = struct {
     left: std.atomic.Value(u32),
     calls: std.atomic.Value(u32) = .init(0),
@@ -27213,7 +27249,7 @@ const Continuer = struct {
     agent: ?[]const u8 = null,
 
     fn hook(self: *Continuer) Hook {
-        return .{ .name = "continuer", .ctx = self, .before_run_end = beforeEnd };
+        return .{ .name = "continuer", .ctx = self, .before_turn_end = beforeEnd };
     }
 
     fn beforeEnd(
@@ -27239,7 +27275,7 @@ fn continuingRegistry(arena: std.mem.Allocator, counts: *RunCounts, continuer: *
     return builder.registry();
 }
 
-test "a before_run_end hook continues the run with its prompt" {
+test "a before_turn_end hook continues the turn with its prompt" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27271,7 +27307,7 @@ test "a before_run_end hook continues the run with its prompt" {
         try testing.expectEqual(1, counts.starts.load(.monotonic));
         try testing.expectEqual(1, counts.ends.load(.monotonic));
         try testing.expectEqual(2, continuer.calls.load(.monotonic));
-        try testing.expectEqual(1, harness.log.runEnds());
+        try testing.expectEqual(1, harness.log.turnEnds());
         var shown = false;
         for (harness.log.events.items) |event| switch (event) {
             .user_message => |prompt| shown = shown or std.mem.eql(u8, prompt.text.?, "again"),
@@ -27287,7 +27323,7 @@ test "a before_run_end hook continues the run with its prompt" {
     }
 }
 
-test "before_run_end hooks continue any agent's run a limited number of times in a row" {
+test "before_turn_end hooks continue any agent's run a limited number of times in a row" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27345,14 +27381,14 @@ test "before_run_end hooks continue any agent's run a limited number of times in
             try testing.expectEqual(1, target.count(.notice));
             if (case.agent != null) try testing.expectEqual(0, harness.log.count(.notice));
             try testing.expectEqualStrings(
-                "before_run_end hooks continued a run 8 times in a row, so it ends",
+                "before_turn_end hooks continued a turn 8 times in a row, so it ends",
                 firstNotice(target).?,
             );
         }
     }
 }
 
-test "a new run of any agent resets how often before_run_end hooks continued it" {
+test "a new turn of any agent resets how often before_turn_end hooks continued it" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27426,7 +27462,7 @@ fn firstNotice(log: *EventLog) ?[]const u8 {
     return null;
 }
 
-test "an interrupted run ends without the before_run_end hooks" {
+test "an interrupted turn ends without the before_turn_end hooks" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27453,7 +27489,7 @@ test "an interrupted run ends without the before_run_end hooks" {
     }
 }
 
-/// Holds its first `before_run_end` call until `go` is set. Returns no prompt.
+/// Holds its first `before_turn_end` call until `go` is set. Returns no prompt.
 const HeldEnd = struct {
     io: std.Io,
     entered: std.Io.Event = .unset,
@@ -27461,7 +27497,7 @@ const HeldEnd = struct {
     calls: std.atomic.Value(u32) = .init(0),
 
     fn hook(self: *HeldEnd) Hook {
-        return .{ .name = "held", .ctx = self, .before_run_end = beforeEnd };
+        return .{ .name = "held", .ctx = self, .before_turn_end = beforeEnd };
     }
 
     fn beforeEnd(
@@ -27480,7 +27516,7 @@ const HeldEnd = struct {
     }
 };
 
-test "a prompt queued during before_run_end hooks continues the run" {
+test "a prompt queued during before_turn_end hooks continues the turn" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27514,7 +27550,7 @@ test "a prompt queued during before_run_end hooks continues the run" {
         }, harness.request(1).messages);
         try testing.expectEqual(1, counts.starts.load(.monotonic));
         try testing.expectEqual(1, counts.ends.load(.monotonic));
-        try testing.expectEqual(1, harness.log.runEnds());
+        try testing.expectEqual(1, harness.log.turnEnds());
     }
 }
 
@@ -27615,7 +27651,7 @@ test "tool activity text reaches current and attaching UIs without persisting ac
     }
 }
 
-test "a UI that attaches during a run gets the activity, and a repeated activity is sent once" {
+test "a UI that attaches during a turn gets the activity, and a repeated activity is sent once" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27687,7 +27723,7 @@ test "a UI that attaches during a run gets the activity, and a repeated activity
     }
 }
 
-test "prompts submitted during a call join the next request of the same run, in order" {
+test "prompts submitted during a call join the next request of the same turn, in order" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27867,7 +27903,7 @@ test "submit with interrupt redirects a stream mid-step without an interrupted n
         try harness.log.waitForRunEnds(1);
 
         try testing.expectEqual(0, harness.log.count(.notice));
-        try testing.expectEqual(1, harness.log.runEnds());
+        try testing.expectEqual(1, harness.log.turnEnds());
         try testing.expectEqual(2, harness.script.requests.items.len);
         try expectMessages(&.{
             .{ .user = .{ .text = "first" } },
@@ -27877,7 +27913,7 @@ test "submit with interrupt redirects a stream mid-step without an interrupted n
     }
 }
 
-test "send_now interrupts a running tool call and sends queued prompts in the same run" {
+test "send_now interrupts a running tool call and sends queued prompts in the same turn" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27940,7 +27976,7 @@ test "send_now interrupts a running tool call and sends queued prompts in the sa
         try harness.log.waitForRunEnds(1);
 
         try testing.expectEqual(0, harness.log.count(.notice));
-        try testing.expectEqual(1, harness.log.runEnds());
+        try testing.expectEqual(1, harness.log.turnEnds());
         try testing.expectEqual(2, harness.script.requests.items.len);
         const msgs = harness.request(1).messages;
         try testing.expectEqualStrings("aborted by user", msgs[2].tool_result.text);
@@ -28044,7 +28080,7 @@ test "post shows a post in live UI and replay unless only the agent receives it"
     }
 }
 
-test "post to an idle agent starts a run" {
+test "post to an idle agent starts a turn" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -28061,7 +28097,7 @@ test "post to an idle agent starts a run" {
     }
 }
 
-test "post with defer delivery waits for the next run" {
+test "post with defer delivery waits for the next turn" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -28226,7 +28262,7 @@ test "post with interrupt delivery steers a running agent" {
         try harness.log.waitFor(.text_delta, 1);
         try testing.expectEqual(.ok, try harness.roundTrip(try sendPost(&.{harness.core.id}, .interrupt)));
         try harness.log.waitForRunEnds(1);
-        try testing.expectEqual(1, harness.log.runEnds());
+        try testing.expectEqual(1, harness.log.turnEnds());
         try expectMessages(&.{
             .{ .user = .{ .text = "go" } },
             .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } },
@@ -28340,7 +28376,7 @@ test "a deferred post to a quiescent child ignores the agent limit and creates n
     }
 }
 
-test "post with defer delivery during manual compaction does not start a run" {
+test "post with defer delivery during manual compaction does not start a turn" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -28514,7 +28550,7 @@ test "interruptFrom takes a custom reason, and an interrupting post steers a run
             try harness.log.waitForRunEnds(1);
 
             try testing.expectEqual(0, harness.log.count(.notice));
-            try testing.expectEqual(1, harness.log.runEnds());
+            try testing.expectEqual(1, harness.log.turnEnds());
             try expectMessages(&.{
                 .{ .user = .{ .text = "go" } },
                 .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } },
@@ -28616,7 +28652,7 @@ test "an interrupt returns the queued prompts in order and runs none of them" {
     }
 }
 
-test "stopping the agent during a run ends the run and drops queued prompts" {
+test "stopping the agent during a turn ends the turn and drops queued prompts" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -28685,7 +28721,7 @@ fn eventTag(message: Message) ?[]const u8 {
     };
 }
 
-test "an event starts a run on an idle agent and goes into the history as an event, not as a prompt" {
+test "an event starts a turn on an idle agent and goes into the history as an event, not as a prompt" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -28719,7 +28755,7 @@ test "an event starts a run on an idle agent and goes into the history as an eve
 
 const Raiser = struct {
     core: *Core = undefined,
-    /// Raises an event when a run ends, once.
+    /// Raises an event when a turn ends, once.
     at_end: bool = false,
 
     fn execute(tool: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
@@ -28729,7 +28765,7 @@ const Raiser = struct {
     }
 
     fn hook(self: *Raiser) Hook {
-        return .{ .name = "raiser", .ctx = self, .run_end = end };
+        return .{ .name = "raiser", .ctx = self, .turn_end = end };
     }
 
     fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
@@ -28740,7 +28776,7 @@ const Raiser = struct {
     }
 };
 
-test "an event during a run reaches the model in the same run, after the result of the call that raised it" {
+test "an event during a turn reaches the model in the same turn, after the result of the call that raised it" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -28777,11 +28813,11 @@ test "an event during a run reaches the model in the same run, after the result 
         const sent = harness.request(requests - 1).messages;
         try testing.expectEqualStrings("raised", sent[2].tool_result.text);
         try testing.expectEqualStrings("it happened", eventTag(sent[sent.len - 1]).?);
-        try testing.expectEqual(1, harness.log.runEnds());
+        try testing.expectEqual(1, harness.log.turnEnds());
     }
 }
 
-test "an event that comes as a run ends starts another request" {
+test "an event that comes as a turn ends starts another request" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -31279,13 +31315,13 @@ test "unsubscribe with the /0 root form stops root events" {
         defer harness.deinit();
 
         try harness.run("one");
-        try testing.expectEqual(1, harness.log.runEnds());
+        try testing.expectEqual(1, harness.log.turnEnds());
         const root_zero = try testing.allocator.print("{s}/0", .{harness.core.id});
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .unsubscribe = root_zero }));
         try harness.submit("two");
         try harness.script.waitForCount(2);
         try harness.waitIdle(harness.core.id);
-        try testing.expectEqual(1, harness.log.runEnds());
+        try testing.expectEqual(1, harness.log.turnEnds());
     }
 }
 
@@ -31458,7 +31494,7 @@ test "message with duplicate recipient ids sends once" {
     }
 }
 
-test "a run's first agent update reports it running with its activity before its prompt" {
+test "a turn's first agent update reports it running with its activity before its prompt" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -31499,7 +31535,7 @@ test "a run's first agent update reports it running with its activity before its
     }
 }
 
-test "a run end reports interrupted, failed, and paused reasons" {
+test "a turn end reports interrupted, failed, and paused reasons" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -32110,7 +32146,7 @@ fn answerRandomRequests(seed: u64, smith: *testing.Smith) anyerror!void {
     if (!closed) try harness.waitQuiescent(harness.core.id);
 }
 
-test "random requests and model replies get one response each and leave no run running" {
+test "random requests and model replies get one response each and leave no turn running" {
     try testing.fuzz(helpers.Sim.first_seed, answerRandomRequests, .{ .corpus = &.{
         "\x00\x01",
         "\x05\x00\x00\x00\x01\x02",
@@ -33395,7 +33431,7 @@ test "a resumed session keeps posted entries in history" {
     }
 }
 
-test "fuzz concurrent UI connections during a run" {
+test "fuzz concurrent UI connections during a turn" {
     try testing.fuzz({}, fuzzConnections, .{ .corpus = &.{
         helpers.fuzzChoices(&.{ 1, 0 }),
         helpers.fuzzChoices(&.{ 1, 1 }),
@@ -34684,7 +34720,7 @@ pub fn checkWrappedRestart(
         options.restart_id = token;
         if (token == null) {
             try testing.expect(options.history.len > 0);
-            try testing.expect(!loaded.resume_run);
+            try testing.expect(!loaded.resume_turn);
             try testing.expectEqual(0, options.restart_jobs.len);
             var reopened: Harness = undefined;
             try reopened.initWithReplay(testing.allocator, io, &.{}, options);

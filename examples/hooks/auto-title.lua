@@ -43,7 +43,7 @@ local function clean(raw)
   return line
 end
 
-jig.on("run_start", function(ctx)
+jig.on("turn_start", function(ctx)
   if not M.enabled or not ctx.agent or ctx.agent.parent or ctx.title ~= "" then return end
   local entries, total = ctx.history({ kind = "user", from = 1, to = 1 })
   if not entries or total ~= 1 or not entries[1] then return end

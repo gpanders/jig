@@ -252,7 +252,7 @@ tick:cancel()
 Extensions use `ctx.async`, which every callback context has. Scripts of the `lua` tool use `jig.async`. Both have the functions `start`, `waitany`, `all`, `race`, and `timeout`.
 
 ```lua
-jig.on("run_start", function(ctx)
+jig.on("turn_start", function(ctx)
   local results, errors = ctx.async.all(
     function() return jig.time.sleep(0.1) end,
     function() return jig.models.text({ prompt = "summarize" }) end
@@ -288,11 +288,11 @@ end)
 
 ### Tasks in extensions
 
-A task from `ctx.async.start(fn)` continues after the callback returns. Use it for work that must not delay the callback, such as a model request in a `run_start` hook.
+A task from `ctx.async.start(fn)` continues after the callback returns. Use it for work that must not delay the callback, such as a model request in a `turn_start` hook.
 
 - `fn(ctx)` runs once the callback yields or returns. It receives a new context for the same agent.
 - The task belongs to `ctx`'s agent, or to the loaded configuration when `ctx` has no agent. A task that another task starts has the same owner and continues when the other task is canceled.
-- The task continues when the agent is interrupted or its run ends. Stopping the agent, reloading the configuration, and stopping the core cancel it.
+- The task continues when the agent is interrupted or its turn ends. Stopping the agent, reloading the configuration, and stopping the core cancel it.
 - The task does not delay requests or keep the agent busy.
 - An error in the task shows a notice, unless a callback is waiting for the task.
 - Any callback can wait for the task. Interrupting that callback ends the wait but not the task.

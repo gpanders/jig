@@ -22,7 +22,7 @@ export type Kind = "request" | "response" | "error" | "message";
  * response or an error. `request` is the index of the request that a
  * response belongs to. `repeats` is true for a message that repeats state
  * the UI already shows: `actions`, and an `agent_updated` that neither starts
- * nor ends a run.
+ * nor ends a turn.
  */
 export type Step = Entry & { index: number; kind: Kind; method: string; request?: number; repeats: boolean };
 
@@ -38,7 +38,7 @@ export const scenarios: Scenario[] = [
   {
     name: "prompt",
     title: "Prompt",
-    text: "The user sends the prompt ping. The model replies pong without tool calls, so the run ends after one step.",
+    text: "The user sends the prompt ping. The model replies pong without tool calls, so the turn ends after one step.",
   },
   {
     name: "tools",
@@ -48,17 +48,17 @@ export const scenarios: Scenario[] = [
   {
     name: "queue",
     title: "Queued prompt",
-    text: "While a tool runs, the user sends a second prompt. It waits in the queue until the run ends, and then starts a new run.",
+    text: "While a tool runs, the user sends a second prompt. It waits in the queue until the turn ends, and then starts a new turn.",
   },
   {
     name: "interrupt",
     title: "Interrupt",
-    text: "While a slow tool runs, the user sends a second prompt, which waits in the queue, and then interrupts. The run ends, and the queued prompt goes back to the user's editor.",
+    text: "While a slow tool runs, the user sends a second prompt, which waits in the queue, and then interrupts. The turn ends, and the queued prompt goes back to the user's editor.",
   },
   {
     name: "agent",
     title: "Child agent",
-    text: "The model starts a child agent as a background job. The UI subscribes to the child to see its run, and stops the child's job.",
+    text: "The model starts a child agent as a background job. The UI subscribes to the child to see its turn, and stops the child's job.",
   },
   {
     name: "reconnect",

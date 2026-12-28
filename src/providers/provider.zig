@@ -72,7 +72,7 @@ pub const ToolCall = struct {
 
 pub const Assistant = struct {
     text: []const u8,
-    /// Reasoning trace emitted before this reply, sent back on the run's later
+    /// Reasoning trace emitted before this reply, sent back on the turn's later
     /// requests for models that require it.
     thinking: []const u8 = "",
     tool_calls: []const ToolCall,

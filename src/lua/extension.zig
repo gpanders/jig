@@ -4256,7 +4256,7 @@ fn setWorkEnd(state: State, end: agents.WorkEnd) void {
     }
 }
 
-/// `ctx.interrupt(options?)`: ends the current run of `options.agent`
+/// `ctx.interrupt(options?)`: ends the current turn of `options.agent`
 /// (defaulting to this context's agent), optionally with `options.reason`, and
 /// returns the result text, or nil and the error.
 fn ctxInterrupt(state_or_null: ?State) callconv(.c) c_int {
@@ -7087,9 +7087,9 @@ const HookEvent = enum(c_int) {
     step_end,
     tool_call,
     tool_result,
-    run_start,
-    before_run_end,
-    run_end,
+    turn_start,
+    before_turn_end,
+    turn_end,
     ui_attach,
     change_directory,
     surface_view,
@@ -7176,13 +7176,13 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         .step_end => hook.step_end = stepEnd,
         .tool_call => hook.tool_call = checkCall,
         .tool_result => hook.tool_result = changeResult,
-        .run_start => hook.run_start = runStart,
-        .before_run_end => hook.before_run_end = beforeRunEnd,
-        .run_end => hook.run_end = runEnd,
+        .turn_start => hook.turn_start = turnStart,
+        .before_turn_end => hook.before_turn_end = beforeTurnEnd,
+        .turn_end => hook.turn_end = turnEnd,
         .ui_attach => hook.ui_attach = attachUi,
         .change_directory => hook.change_directory = changedDirectory,
         .surface_view => hook.surface_view = surfaceViewed,
-        .agent_spawn => hook.agent_spawn = runStart,
+        .agent_spawn => hook.agent_spawn = turnStart,
         .agent_quiescent => hook.agent_quiescent = agentQuiescent,
     }
     builder.hook(hook) catch outOfMemory(state);
@@ -7859,7 +7859,7 @@ const HookRun = struct {
     about: tools.Context.Metadata = .{},
     prompt: ?*registry.Prompt = null,
     call: ?registry.Call = null,
-    /// Stops a run hook when the agent of the run stops.
+    /// Stops a turn hook when the agent of the turn stops.
     run_abort: ?*const Latch = null,
     /// Teardown hooks bypass abort latches so cleanup finishes
     /// within the hook time budget after an interrupt.
@@ -8352,13 +8352,13 @@ const HookRun = struct {
         self.converter_output = .{ .mime = out_mime, .path = self.dupe(state, out_path) };
     }
 
-    /// Keeps a returned string as the prompt that continues the run.
+    /// Keeps a returned string as the prompt that continues the turn.
     fn promptFinish(self: *HookRun, state: State, results: c_int) void {
         keepFirst(state, results);
         if (c.lua_type(state, -1) == c.LUA_TSTRING) self.reason = self.dupe(state, lua.string(state, -1).?);
     }
 
-    /// The latch that stops the hook: the call's, or else the run's.
+    /// The latch that stops the hook: the call's, or else the turn's.
     fn abort(self: *const HookRun) ?*const Latch {
         if (!self.interruptible) return null;
         if (self.call) |call| if (call.abort) |latch| return latch;
@@ -8632,7 +8632,7 @@ fn attachUi(
     try run.run(HookRun.attachStart, HookRun.attachFinish);
 }
 
-fn runStart(
+fn turnStart(
     ctx: ?*anyopaque,
     about: tools.Context.Metadata,
     abort: ?*const Latch,
@@ -8647,7 +8647,7 @@ fn runStart(
     try run.run(HookRun.emptyStart, HookRun.emptyFinish);
 }
 
-fn beforeRunEnd(
+fn beforeTurnEnd(
     ctx: ?*anyopaque,
     arena: Allocator,
     about: tools.Context.Metadata,
@@ -8665,7 +8665,7 @@ fn beforeRunEnd(
     return run.reason;
 }
 
-fn runEnd(
+fn turnEnd(
     ctx: ?*anyopaque,
     about: tools.Context.Metadata,
     diagnostics: *registry.Diagnostics,
@@ -10414,7 +10414,7 @@ test "ctx.set activity updates agent activity in tools and hooks and clears with
             \\    return "ok"
             \\  end,
             \\}
-            \\jig.on("run_start", function(ctx)
+            \\jig.on("turn_start", function(ctx)
             \\  ctx.set("activity", "Starting run")
             \\end)
         );
@@ -10435,7 +10435,7 @@ test "ctx.set activity updates agent activity in tools and hooks and clears with
         defer core_rec.deinit();
         t.host.core.ctx = &core_rec;
         t.host.core.set_activity = Recorder.setCore;
-        made.runStart(.{ .agent_id = "s1/2" }, null, null);
+        made.turnStart(.{ .agent_id = "s1/2" }, null, null);
         try testing.expectEqualStrings("s1/2", core_rec.agent);
         try testing.expectEqualStrings("Starting run", core_rec.text);
     }
@@ -11284,7 +11284,7 @@ test "Lua agent_spawn and agent_quiescent hooks receive ctx.agent" {
     }
 }
 
-test "Lua hooks handle step_start, step_end, tool_call, tool_result, run_start, before_run_end and run_end events" {
+test "Lua hooks handle step_start, step_end, tool_call, tool_result, turn_start, before_turn_end and turn_end events" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11310,9 +11310,9 @@ test "Lua hooks handle step_start, step_end, tool_call, tool_result, run_start, 
             \\  if event.call.name == "nope" then event.output, event.is_error = "handled", false end
             \\  return "a return value changes nothing"
             \\end)
-            \\jig.on("run_start", function(_, event) assert(next(event) == nil) started = started + 1 end)
-            \\jig.on("run_end", function(_, event) assert(next(event) == nil) ended = ended + 1 end)
-            \\jig.on("before_run_end", function(_, event)
+            \\jig.on("turn_start", function(_, event) assert(next(event) == nil) started = started + 1 end)
+            \\jig.on("turn_end", function(_, event) assert(next(event) == nil) ended = ended + 1 end)
+            \\jig.on("before_turn_end", function(_, event)
             \\  assert(next(event) == nil)
             \\  if ended == 0 then return "Check the tests." end
             \\end)
@@ -11340,13 +11340,13 @@ test "Lua hooks handle step_start, step_end, tool_call, tool_result, run_start, 
         try testing.expectEqualStrings("handled", handled.text);
 
         var prompts: std.ArrayList([]const u8) = .empty;
-        made.runStart(.{}, null, null);
+        made.turnStart(.{}, null, null);
         made.stepEnd(.{ .request_usage = .{} }, null);
-        try made.beforeRunEnd(arena, .{}, null, null, &prompts);
-        made.runEnd(.{}, null);
+        try made.beforeTurnEnd(arena, .{}, null, null, &prompts);
+        made.turnEnd(.{}, null);
         made.stepEnd(.{}, null);
-        try made.beforeRunEnd(arena, .{}, null, null, &prompts);
-        made.runEnd(.{}, null);
+        try made.beforeTurnEnd(arena, .{}, null, null, &prompts);
+        made.turnEnd(.{}, null);
         try testing.expectEqualStrings("1 2 2", t.call("ended", "{}").text);
         try testing.expectEqual(1, prompts.items.len);
         try testing.expectEqualStrings("Check the tests.", prompts.items[0]);
@@ -12683,7 +12683,7 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
             \\  ctx.set("title", nil)
             \\  return ctx.title
             \\end }
-            \\jig.on("run_end", function(ctx) ctx.set("thinking", "max") end)
+            \\jig.on("turn_end", function(ctx) ctx.set("thinking", "max") end)
         );
         t.dir.metadata = .{ .agent_id = "call-1", .model = "cloud/big" };
         try testing.expectEqualStrings(
@@ -12707,7 +12707,7 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
         try testing.expect(failed.is_error);
         try testing.expect(std.mem.find(u8, failed.text, "ctx.set: unknown model nope") != null);
 
-        t.made.runEnd(.{ .session = "s1", .agent_id = "s1" }, null);
+        t.made.turnEnd(.{ .session = "s1", .agent_id = "s1" }, null);
         try testing.expectEqualStrings("s1", chooser.agent.items);
         try testing.expectEqual(.max, chooser.level);
     }
@@ -13627,13 +13627,13 @@ test "example extensions load and run their tools and hooks" {
     try testing.expect(std.mem.find(u8, leaked.text, "[redacted]") != null);
 
     const sub: tools.Context.Metadata = .{ .agent = &agents.default, .agent_id = "1", .parent = "s" };
-    made.runStart(sub, null, t.host.sink);
-    made.runEnd(sub, t.host.sink);
+    made.turnStart(sub, null, t.host.sink);
+    made.turnEnd(sub, t.host.sink);
     try testing.expectStringStartsWith(t.lastNotice(), "hid 1 secret");
     const root: tools.Context.Metadata = .{ .agent = &agents.default, .agent_id = "s" };
-    made.runStart(root, null, t.host.sink);
-    made.runEnd(root, t.host.sink);
-    try testing.expectStringStartsWith(t.lastNotice(), "the run took ");
+    made.turnStart(root, null, t.host.sink);
+    made.turnEnd(root, t.host.sink);
+    try testing.expectStringStartsWith(t.lastNotice(), "the turn took ");
 }
 
 test "Lua tools declare a background flag, run in background as coroutines, and read ctx.jobs" {
@@ -14823,9 +14823,9 @@ test "callbacks receive context with time, cwd, session and model" {
         \\jig.on("step_end", function(ctx) see("step_end", ctx) end)
         \\jig.on("tool_call", function(ctx) see("tool_call", ctx) end)
         \\jig.on("tool_result", function(ctx) see("tool_result", ctx) end)
-        \\jig.on("run_start", function(ctx) see("run_start", ctx) end)
-        \\jig.on("before_run_end", function(ctx) see("before_run_end", ctx) end)
-        \\jig.on("run_end", function(ctx) see("run_end", ctx) end)
+        \\jig.on("turn_start", function(ctx) see("turn_start", ctx) end)
+        \\jig.on("before_turn_end", function(ctx) see("before_turn_end", ctx) end)
+        \\jig.on("turn_end", function(ctx) see("turn_end", ctx) end)
         \\jig.tool {
         \\  name = "clock",
         \\  step = function(ctx) see("execute", ctx) return "ok" end,
@@ -14838,15 +14838,15 @@ test "callbacks receive context with time, cwd, session and model" {
     try testing.expectEqualStrings("ok", t.callAsModel("clock", "{}").text);
     _ = t.made.stepStart(t.dir.arena(), .{ .sections = &.{}, .run = run }, null);
     t.made.stepEnd(run, null);
-    t.made.runStart(run, null, null);
+    t.made.turnStart(run, null, null);
     var returned: std.ArrayList([]const u8) = .empty;
-    try t.made.beforeRunEnd(t.dir.arena(), run, null, null, &returned);
-    t.made.runEnd(run, null);
+    try t.made.beforeTurnEnd(t.dir.arena(), run, null, null, &returned);
+    t.made.turnEnd(run, null);
     try t.host.vm.run(
         \\for _, name in ipairs({ "step_start", "step_end", "tool_call", "tool_result", "execute" }) do
         \\  assert(seen[name] == "/work s1 true local/small nil", name .. ": " .. tostring(seen[name]))
         \\end
-        \\for _, name in ipairs({ "run_start", "before_run_end", "run_end" }) do
+        \\for _, name in ipairs({ "turn_start", "before_turn_end", "turn_end" }) do
         \\  assert(seen[name] == "/work s1 true local/small nil", name .. ": " .. tostring(seen[name]))
         \\end
         \\assert(seen.renderresult == "/work s1 true nil nil", tostring(seen.renderresult))
@@ -15059,11 +15059,11 @@ test "custom event emit propagates hook timeouts instead of swallowing them" {
             \\ran_after = false
             \\jig.on("demo.stop", function() while true do end end)
             \\jig.on("demo.stop", function() ran_after = true end)
-            \\jig.on("run_start", function(ctx) ctx.emit("demo", "stop") end)
+            \\jig.on("turn_start", function(ctx) ctx.emit("demo", "stop") end)
         );
         const made = t.builder.registry();
         abort.set(io);
-        made.runStart(.{}, &abort, notices.sink());
+        made.turnStart(.{}, &abort, notices.sink());
         try t.host.vm.run("assert(not ran_after)", "=test");
     }
 }
@@ -17648,11 +17648,11 @@ test "a dialog opened by an agent_quiescent hook has no waiting agent" {
         t.host.core = fake.coreHooks();
         try t.loadClean(
             \\local function ask() jig.ui.dialog { items = { { text = "Act?", options = { "Yes" } } } } end
-            \\jig.on("run_end", ask)
+            \\jig.on("turn_end", ask)
             \\jig.on("agent_quiescent", ask)
         );
         const made = t.builder.registry();
-        made.runEnd(.{ .agent_id = "s1/2" }, null);
+        made.turnEnd(.{ .agent_id = "s1/2" }, null);
         try testing.expectEqualStrings("s1/2", fake.last().agent);
         made.agentQuiescent(.{ .agent_id = "s1/2" }, .completed, null, null);
         try testing.expectEqualStrings("", fake.last().agent);
@@ -17757,7 +17757,7 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
     }
 }
 
-test "a run hook stops when the agent of its run stops" {
+test "a turn hook stops when the agent of its turn stops" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -17767,7 +17767,7 @@ test "a run hook stops when the agent of its run stops" {
         defer t.deinit();
         t.host.cwd = t.dir.root;
         try t.loadClean(
-            \\jig.on("run_start", function()
+            \\jig.on("turn_start", function()
             \\  assert(jig.fs.write('started', '')); while true do end
             \\end)
         );
@@ -17786,7 +17786,7 @@ test "a run hook stops when the agent of its run stops" {
             }
 
             fn run(self: *Self, hooks: *const registry.Registry, abort: *const Latch) void {
-                hooks.runStart(.{}, abort, .{ .ctx = self, .send = send });
+                hooks.turnStart(.{}, abort, .{ .ctx = self, .send = send });
             }
         };
         var failure: Start = .{};
@@ -18220,7 +18220,7 @@ test "jig.models.text validates args, returns reply or nil+err, and yields for o
             \\  if not reply then return "ERR:" .. e end
             \\  return reply.text .. "|" .. reply.finish .. "|" .. reply.model .. "|" .. tostring(reply.usage.output)
             \\end }
-            \\jig.on("run_start", function() ran_concurrent = true end)
+            \\jig.on("turn_start", function() ran_concurrent = true end)
         );
 
         const FakeModel = struct {
@@ -18260,7 +18260,7 @@ test "jig.models.text validates args, returns reply or nil+err, and yields for o
         };
         var call_future = try io.concurrent(CallRunner.run, .{&t});
         fake.entered.waitUncancelable(io);
-        t.made.runStart(.{}, null, null);
+        t.made.turnStart(.{}, null, null);
         fake.release.set(io);
         const res = call_future.await(io);
 
@@ -18882,14 +18882,14 @@ test "ctx.history frees snapshot scratch before returning" {
     try testing.expect(source.peak_job_scratch < 64 * 1024);
 }
 
-test "ctx.history sees the prompt or task in run_start, pre-compaction entries, and child agent's own history" {
+test "ctx.history sees the prompt or task in turn_start, pre-compaction entries, and child agent's own history" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
 
     try t.loadClean(
         \\seen = { starts = {}, sub = {} }
-        \\jig.on("run_start", function(ctx)
+        \\jig.on("turn_start", function(ctx)
         \\  local last, n = ctx.history({ kind = ctx.agent.parent and "post" or "user", from = -1 })
         \\  if ctx.agent.parent then
         \\    table.insert(seen.sub, { count = n, text = last[1] and last[1].text, id = last[1] and last[1].id })
@@ -18897,7 +18897,7 @@ test "ctx.history sees the prompt or task in run_start, pre-compaction entries, 
         \\    table.insert(seen.starts, { count = n, text = last[1] and last[1].text, id = last[1] and last[1].id })
         \\  end
         \\end)
-        \\jig.on("run_end", function(ctx)
+        \\jig.on("turn_end", function(ctx)
         \\  if ctx.agent.parent then return end
         \\  local all, n = ctx.history()
         \\  seen.last_all = { count = n, first_text = all[1] and all[1].text, first_id = all[1] and all[1].id }
@@ -19047,7 +19047,7 @@ test "step_start event.messages appends messages to one request without entering
         \\    event.messages = { { name = "jig.note", text = "reserved" } }
         \\  end
         \\end)
-        \\jig.on("run_end", function(ctx)
+        \\jig.on("turn_end", function(ctx)
         \\  local _, n = ctx.history({ kind = "post" })
         \\  posts_in_history = n
         \\end)
@@ -19800,22 +19800,22 @@ test "ctx.interrupt parses agent and reason and rejects invalid options" {
     }
 }
 
-test "step_end and run_end hooks run Lua loops and jig.exec after an interrupt" {
+test "step_end and turn_end hooks run Lua loops and jig.exec after an interrupt" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\step_done = false
-        \\run_done = false
+        \\turn_done = false
         \\jig.on("step_end", function()
         \\  for _ = 1, 20000 do end
         \\  local res = assert(jig.exec({ "/bin/sh", "-c", "printf step" }))
         \\  step_done = res.ok and res.stdout == "step"
         \\end)
-        \\jig.on("run_end", function()
+        \\jig.on("turn_end", function()
         \\  for _ = 1, 20000 do end
         \\  local res = assert(jig.exec({ "/bin/sh", "-c", "printf run" }))
-        \\  run_done = res.ok and res.stdout == "run"
+        \\  turn_done = res.ok and res.stdout == "run"
         \\end)
     );
     const made = t.builder.registry();
@@ -19865,7 +19865,7 @@ test "step_end and run_end hooks run Lua loops and jig.exec after an interrupt" 
     }));
     try log.waitForRunEnds(1);
 
-    try t.host.vm.run("assert(step_done and run_done)", "=test");
+    try t.host.vm.run("assert(step_done and turn_done)", "=test");
 }
 
 const TestNoticeWaiter = struct {
@@ -20167,7 +20167,7 @@ test "ctx.vars reads and writes only the variables of the context's agent" {
 
     try t.loadClean(
         \\jig.vars.set("shared", "session")
-        \\jig.on("run_start", function(ctx)
+        \\jig.on("turn_start", function(ctx)
         \\  if not ctx.agent then
         \\    jig.vars.set("without_agent", ctx.vars == nil)
         \\    return
@@ -20190,21 +20190,21 @@ test "ctx.vars reads and writes only the variables of the context's agent" {
         \\  assert(not pcall(jig.vars.get, "\xff"))
         \\  ctx.vars.set("checked", true)
         \\end)
-        \\jig.on("run_end", function(ctx)
+        \\jig.on("turn_end", function(ctx)
         \\  ctx.vars.set("phase", nil)
         \\  ctx.vars.set("ticket", "T-1", { persist = true })
         \\end)
     );
     const made = t.builder.registry();
     const agent: agents.Definition = .{ .name = "default", .description = "" };
-    made.runStart(.{}, null, null);
+    made.turnStart(.{}, null, null);
     const without_agent = try t.host.vars.get(testing.allocator, "without_agent");
     defer if (without_agent) |text| testing.allocator.free(text);
     try testing.expectEqualStrings("true", without_agent.?);
-    made.runStart(.{ .agent_id = "s", .agent = &agent }, null, null);
-    made.runStart(.{ .agent_id = "s/1", .agent = &agent }, null, null);
+    made.turnStart(.{ .agent_id = "s", .agent = &agent }, null, null);
+    made.turnStart(.{ .agent_id = "s/1", .agent = &agent }, null, null);
     try testing.expect(!fake.persisted);
-    made.runEnd(.{ .agent_id = "s/1" }, null);
+    made.turnEnd(.{ .agent_id = "s/1" }, null);
 
     const root = try fake.root.snapshot(testing.allocator);
     defer testing.allocator.free(root);
@@ -20276,7 +20276,7 @@ test "ctx.after is absent without an agent and delivers agent context when bound
             \\  jig_after_has_ctx_after = ctx.after ~= nil
             \\  jig.notify("plain")
             \\end)
-            \\jig.on("run_end", function(ctx)
+            \\jig.on("turn_end", function(ctx)
             \\  assert(type(ctx.after) == "function")
             \\  local id = ctx.agent.id
             \\  ctx.after(10, function(tctx)
@@ -20293,8 +20293,8 @@ test "ctx.after is absent without an agent and delivers agent context when bound
 
         _ = try t.uiOptions();
         const made = t.builder.registry();
-        made.runEnd(.{ .session = "sess-a", .cwd = "/work/a", .agent = &fake.def, .agent_id = "sess-a" }, t.host.sink);
-        made.runEnd(.{ .session = "sess-b", .cwd = "/work/b", .agent = &fake.def, .agent_id = "sess-b" }, t.host.sink);
+        made.turnEnd(.{ .session = "sess-a", .cwd = "/work/a", .agent = &fake.def, .agent_id = "sess-a" }, t.host.sink);
+        made.turnEnd(.{ .session = "sess-b", .cwd = "/work/b", .agent = &fake.def, .agent_id = "sess-b" }, t.host.sink);
 
         fake.alive_b.store(false, .release);
 
@@ -20330,9 +20330,9 @@ const TestAgents = struct {
         return .{ .session = copy, .cwd = "/work", .agent = &self.def, .agent_id = copy };
     }
 
-    fn endRun(self: *TestAgents, t: *TestHost, id: []const u8) !void {
+    fn endTurn(self: *TestAgents, t: *TestHost, id: []const u8) !void {
         const made = t.builder.registry();
-        made.runEnd(try self.of(t.dir.arena(), id), t.host.sink);
+        made.turnEnd(try self.of(t.dir.arena(), id), t.host.sink);
     }
 };
 
@@ -20351,7 +20351,7 @@ test "a task from ctx.async.start continues after its callback returns, with a n
 
         try t.loadClean(
             \\order = {}
-            \\jig.on("run_end", function(ctx)
+            \\jig.on("turn_end", function(ctx)
             \\  ctx.async.start(function(tctx)
             \\    order[#order + 1] = "start"
             \\    assert(tctx ~= ctx and tctx.agent.id == ctx.agent.id)
@@ -20362,7 +20362,7 @@ test "a task from ctx.async.start continues after its callback returns, with a n
             \\  order[#order + 1] = "hook"
             \\end)
         );
-        try fake.endRun(&t, "sess-a");
+        try fake.endTurn(&t, "sess-a");
         try t.loadClean("assert(order[1] == 'hook' and order[3] == nil)");
         try waiter.waitInfos(1);
         try t.loadClean("assert(table.concat(order, ' ') == 'hook start end')");
@@ -20384,7 +20384,7 @@ test "an agent stop cancels the tasks of that agent only" {
 
         try t.loadClean(
             \\finished, tasks = {}, {}
-            \\jig.on("run_end", function(ctx)
+            \\jig.on("turn_end", function(ctx)
             \\  local id = ctx.agent.id
             \\  tasks[id] = ctx.async.start(function()
             \\    jig.time.sleep(2)
@@ -20393,8 +20393,8 @@ test "an agent stop cancels the tasks of that agent only" {
             \\  end)
             \\end)
         );
-        try fake.endRun(&t, "sess-a");
-        try fake.endRun(&t, "sess-b");
+        try fake.endTurn(&t, "sess-a");
+        try fake.endTurn(&t, "sess-b");
         t.builder.registry().agentStop("sess-a");
         try waiter.waitInfos(1);
         try t.loadClean(
@@ -20670,7 +20670,7 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
             \\jig.on("ui_attach", function(ctx)
             \\  ui_usage = ctx.usage()
             \\end)
-            \\jig.on("run_end", function(ctx)
+            \\jig.on("turn_end", function(ctx)
             \\  assert(ctx.records == nil and ctx.send == nil)
             \\  assert(not pcall(ctx.post, { name = "x", data = {} }))
             \\  assert(not pcall(ctx.post, { name = "jig.x", data = {} }))
@@ -20685,9 +20685,9 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
         );
         _ = try t.uiOptions();
         const made = t.builder.registry();
-        made.runEnd(.{ .session = "tree-a", .cwd = "/a", .agent = &trees.def, .agent_id = "tree-a" }, t.host.sink);
-        made.runEnd(.{ .session = "tree-b", .cwd = "/b", .agent = &trees.def, .agent_id = "tree-b" }, t.host.sink);
-        made.runEnd(.{ .session = "gone", .cwd = "/c", .agent = &trees.def, .agent_id = "gone" }, t.host.sink);
+        made.turnEnd(.{ .session = "tree-a", .cwd = "/a", .agent = &trees.def, .agent_id = "tree-a" }, t.host.sink);
+        made.turnEnd(.{ .session = "tree-b", .cwd = "/b", .agent = &trees.def, .agent_id = "tree-b" }, t.host.sink);
+        made.turnEnd(.{ .session = "gone", .cwd = "/c", .agent = &trees.def, .agent_id = "gone" }, t.host.sink);
 
         try testing.expectEqual(3, trees.count);
         try t.loadClean(
@@ -20772,7 +20772,7 @@ test "ctx.post validates options and forwards recipients and payload" {
 
         try t.loadClean(
             \\step = 0
-            \\jig.on("run_end", function(ctx)
+            \\jig.on("turn_end", function(ctx)
             \\  step = step + 1
             \\  if step == 1 then
             \\    assert(ctx.post({ to = "s1/2", text = "one" }) == true)
@@ -20813,7 +20813,7 @@ test "ctx.post validates options and forwards recipients and payload" {
         const made = t.builder.registry();
         const meta: tools.Context.Metadata = .{ .session = "s1", .cwd = "/w", .agent = &cap.def, .agent_id = "s1/4" };
 
-        made.runEnd(meta, t.host.sink);
+        made.turnEnd(meta, t.host.sink);
         try testing.expectEqualStrings("s1/4", cap.agent);
         try testing.expectEqual(@as(usize, 1), cap.to.len);
         try testing.expectEqualStrings("s1/2", cap.to[0]);
@@ -20825,7 +20825,7 @@ test "ctx.post validates options and forwards recipients and payload" {
         try testing.expect(!cap.interrupt);
         cap.reset();
 
-        made.runEnd(meta, t.host.sink);
+        made.turnEnd(meta, t.host.sink);
         try testing.expectEqual(@as(usize, 2), cap.to.len);
         try testing.expectEqualStrings("s1/1", cap.to[0]);
         try testing.expectEqualStrings("s1/3", cap.to[1]);
@@ -20836,7 +20836,7 @@ test "ctx.post validates options and forwards recipients and payload" {
         try testing.expect(cap.wake);
         cap.reset();
 
-        made.runEnd(meta, t.host.sink);
+        made.turnEnd(meta, t.host.sink);
         try testing.expectEqual(@as(usize, 1), cap.to.len);
         try testing.expectEqualStrings("s1/9", cap.to[0]);
         try testing.expectEqualStrings("test.sample", cap.name);
@@ -20847,7 +20847,7 @@ test "ctx.post validates options and forwards recipients and payload" {
         try testing.expect(!cap.interrupt);
         cap.reset();
 
-        made.runEnd(meta, t.host.sink);
+        made.turnEnd(meta, t.host.sink);
         try testing.expectEqual(@as(usize, 0), cap.calls);
         try testing.expectEqualStrings("", cap.agent);
         try testing.expectEqual(@as(usize, 0), cap.to.len);
@@ -20856,11 +20856,11 @@ test "ctx.post validates options and forwards recipients and payload" {
         try testing.expectEqualStrings("", cap.data);
 
         cap.fail = true;
-        made.runEnd(meta, t.host.sink);
+        made.turnEnd(meta, t.host.sink);
         try testing.expectEqual(@as(usize, 1), cap.calls);
         cap.reset();
         cap.fail_id = "s1/9";
-        made.runEnd(meta, t.host.sink);
+        made.turnEnd(meta, t.host.sink);
         try testing.expectEqual(@as(usize, 1), cap.calls);
         try t.loadClean("assert(step == 6)");
     }
@@ -20908,7 +20908,7 @@ test "ctx.compact validates options, returns false without an agent, and forward
             \\jig.on("ui_attach", function(ctx)
             \\  ui_ok = ctx.compact()
             \\end)
-            \\jig.on("run_end", function(ctx)
+            \\jig.on("turn_end", function(ctx)
             \\  assert(not pcall(ctx.compact, "bad"))
             \\  assert(not pcall(ctx.compact, { instructions = 123 }))
             \\  assert(not pcall(ctx.compact, { unknown = true }))
@@ -20926,17 +20926,17 @@ test "ctx.compact validates options, returns false without an agent, and forward
         _ = try t.uiOptions();
         const made = t.builder.registry();
         const meta: tools.Context.Metadata = .{ .session = "s1", .cwd = "/w", .agent = &cap.def, .agent_id = "s1" };
-        made.runEnd(meta, t.host.sink);
+        made.turnEnd(meta, t.host.sink);
         try testing.expectEqual(@as(usize, 1), cap.calls);
         try testing.expectEqualStrings("s1", cap.last_agent[0..cap.last_agent_len]);
         try testing.expectEqualStrings("", cap.last_instructions[0..cap.last_instructions_len]);
 
-        made.runEnd(meta, t.host.sink);
+        made.turnEnd(meta, t.host.sink);
         try testing.expectEqual(@as(usize, 2), cap.calls);
         try testing.expectEqualStrings("keep test names", cap.last_instructions[0..cap.last_instructions_len]);
 
         cap.allow = false;
-        made.runEnd(meta, t.host.sink);
+        made.turnEnd(meta, t.host.sink);
         try t.loadClean("assert(ui_ok == false and res_default == true and res_custom == true and res_busy == false)");
     }
 }
@@ -20956,10 +20956,10 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
         try t.loadClean(
             \\busy_compact = "unset"
             \\idle_compact = "unset"
-            \\jig.on("run_start", function(ctx)
+            \\jig.on("turn_start", function(ctx)
             \\  busy_compact = ctx.compact()
             \\end)
-            \\jig.on("run_end", function(ctx)
+            \\jig.on("turn_end", function(ctx)
             \\  if ctx.agent and not ctx.agent.parent then
             \\    ctx.after(10, function(tctx)
             \\      idle_compact = tctx.compact({ instructions = "keep widget names" })
@@ -21201,9 +21201,9 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
             try t.loadClean("require('hooks.idle-compact')");
             const made = t.builder.registry();
 
-            made.runEnd(.{ .session = "root", .cwd = "/work", .agent = &fake.def, .agent_id = "root" }, t.host.sink);
+            made.turnEnd(.{ .session = "root", .cwd = "/work", .agent = &fake.def, .agent_id = "root" }, t.host.sink);
             fake.tokens = 900;
-            made.runEnd(.{
+            made.turnEnd(.{
                 .session = "root",
                 .cwd = "/work",
                 .agent = &fake.def,
@@ -21559,7 +21559,7 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
 
                 try t.loadClean(
                     \\child_hooks = 0
-                    \\jig.on("run_start", function(ctx)
+                    \\jig.on("turn_start", function(ctx)
                     \\  if ctx.agent and ctx.agent.parent then child_hooks = child_hooks + 1 end
                     \\end)
                     \\jig.tool({
@@ -21701,7 +21701,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\hook_send_result = nil
             \\action_stop_result = nil
             \\user_perms_ok = false
-            \\jig.on("run_end", function(ctx)
+            \\jig.on("turn_end", function(ctx)
             \\  if _G.fire_hook and ctx.agent and ctx.agent.id == "s" and hook_send_result == nil then
             \\    assert(pcall(ctx.post, { to = "s/1", text = "from hook" }))
             \\    hook_send_result = "sent to agent s/1"
@@ -21716,9 +21716,9 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\    assert(w0.reason and w1.reason and w3.reason)
             \\    local ok, werr = pcall(table.sort, { 2, 1 }, function() ctx.wait("s") return false end)
             \\    assert(not ok and werr:find("cannot wait here", 1, true), tostring(werr))
-            \\    assert(ctx.interrupt({ agent = "s" }) == "agent s has no run")
-            \\    assert(ctx.interrupt({ agent = "s/1" }) == "agent s/1 has no run")
-            \\    assert(ctx.interrupt({ agent = "s/3" }) == "agent s/3 has no run")
+            \\    assert(ctx.interrupt({ agent = "s" }) == "agent s has no turn")
+            \\    assert(ctx.interrupt({ agent = "s/1" }) == "agent s/1 has no turn")
+            \\    assert(ctx.interrupt({ agent = "s/3" }) == "agent s/3 has no turn")
             \\    assert(ctx.stop({ agent = "s/3" }) ~= nil)
             \\    user_perms_ok = true
             \\  end
@@ -21739,7 +21739,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\      assert(wself == nil and werr == "an agent cannot wait on itself")
             \\      assert(ctx.wait("s/2") ~= nil)
             \\      assert(ctx.wait("s/3") ~= nil)
-            \\      assert(ctx.interrupt({ agent = "s/2" }) == "agent s/2 has no run")
+            \\      assert(ctx.interrupt({ agent = "s/2" }) == "agent s/2 has no turn")
             \\      assert(ctx.stop({ agent = "s/2" }) ~= nil)
             \\      assert(ctx.stop({ agent = "s/3" }) ~= nil)
             \\      return "root-ok"
@@ -21760,7 +21760,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\      end
             \\      -- Grandchild s/3 is below s/1: wait/interrupt/stop allowed.
             \\      assert(ctx.wait("s/3").text == "g3 ready")
-            \\      assert(ctx.interrupt({ agent = "s/3" }) == "agent s/3 has no run")
+            \\      assert(ctx.interrupt({ agent = "s/3" }) == "agent s/3 has no turn")
             \\      assert(ctx.stop({ agent = "s/3" }) ~= nil)
             \\      -- Depth limit 2: spawning from depth 1 succeeds (agent s/4 at depth 2).
             \\      local s4 = assert(ctx.spawn({ title = "leaf", prompt = "init-4" }))

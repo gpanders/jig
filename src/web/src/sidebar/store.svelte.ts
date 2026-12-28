@@ -1,6 +1,6 @@
 import { SvelteSet } from "svelte/reactivity";
 import {
-  type AgentRun,
+  type AgentTurn,
   highestProgramState,
   type ProgramState,
   type ProgramStatus,
@@ -68,7 +68,7 @@ export interface SessionAgentInfo {
   agents: Agent[];
   /** Each busy agent's running job count. */
   busyAgents: ReadonlyMap<string, number>;
-  runOf: (agent: string) => AgentRun;
+  turnOf: (agent: string) => AgentTurn;
 }
 
 export const sidebar = $state({

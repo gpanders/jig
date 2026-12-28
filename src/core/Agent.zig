@@ -1,18 +1,18 @@
-//! One agent across its runs. It starts a run for pending input, with the run
+//! One agent across its turns. It starts a turn for pending input, with the turn
 //! hooks around it. It is quiescent when all of these hold:
 //!
-//! - No run or compaction is active.
-//! - No input can start a run.
+//! - No turn or compaction is active.
+//! - No input can start a turn.
 //! - No background jobs run.
 //! - No restart or resume holds it.
 //!
-//! An agent only decides, as a run does. It receives events and returns
+//! An agent only decides, as a turn does. It receives events and returns
 //! commands. It counts the input that waits. The loop holds the input.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
-const Run = @import("Run.zig");
+const Turn = @import("Turn.zig");
 
 const Agent = @This();
 
@@ -21,52 +21,52 @@ state: State = .idle,
 queued: u32 = 0,
 /// Events that wait for the next request.
 events: u32 = 0,
-/// How many times in a row `before_run_end` hooks continued the run.
+/// How many times in a row `before_turn_end` hooks continued the turn.
 continues: u8 = 0,
 /// Whether background jobs started by this agent still run.
 has_jobs: bool = false,
-/// Input waits without starting a run.
+/// Input waits without starting a turn.
 held: bool = false,
-/// A compaction outside a run is active.
+/// A compaction outside a turn is active.
 compacting: bool = false,
-/// The agent waits for startup to decide whether it resumes its last run.
+/// The agent waits for startup to decide whether it resumes its last turn.
 resume_pending: bool = false,
 /// Whether the agent was quiescent after the last `handle`.
 reported_quiescent: bool = true,
-/// The user interrupted the current run.
+/// The user interrupted the current turn.
 interrupted: bool = false,
-/// The user interrupted the last run, so events wait for the next prompt.
+/// The user interrupted the last turn, so events wait for the next prompt.
 waiting_for_user: bool = false,
-/// The agent is stopping. No new run starts until it becomes quiescent.
+/// The agent is stopping. No new turn starts until it becomes quiescent.
 stopping: bool = false,
 /// Waiting to emit `stop_jobs` after `.stop_requested`.
 stop_pending: bool = false,
-/// A restart is latched. No new step or run starts until restart clears or execs.
+/// A restart is latched. No new step or turn starts until restart clears or execs.
 pausing: bool = false,
-/// The current run paused mid-flight for a restart and should resume after exec.
+/// The current turn paused mid-flight for a restart and should resume after exec.
 paused_for_restart: bool = false,
-/// The last run ended for lack of memory.
+/// The last turn ended for lack of memory.
 out_of_memory: bool = false,
-/// Maximum automatic retries per request, for each run.
+/// Maximum automatic retries per request, for each turn.
 max_retries: u8 = 3,
 
-/// How many times in a row `before_run_end` hooks may continue a run.
+/// How many times in a row `before_turn_end` hooks may continue a turn.
 pub const max_continues = 8;
 
 /// The largest number of commands for one event.
-pub const max_commands = Run.max_commands + 4;
+pub const max_commands = Turn.max_commands + 4;
 
 pub const Commands = std.ArrayList(Command);
 
 pub const State = union(enum) {
-    /// No run runs.
+    /// No turn runs.
     idle,
-    /// Waits for the `run_start` hooks.
+    /// Waits for the `turn_start` hooks.
     starting,
-    running: Run,
-    /// Waits for the `before_run_end` hooks.
+    running: Turn,
+    /// Waits for the `before_turn_end` hooks.
     before_end,
-    /// Waits for the `run_end` hooks.
+    /// Waits for the `turn_end` hooks.
     ending,
 };
 
@@ -84,50 +84,50 @@ pub const Event = union(enum) {
         before_end: u32,
         end,
     },
-    /// For the run.
-    run: Run.Event,
+    /// For the turn.
+    turn: Turn.Event,
     /// The loop interrupted the agent (`.stop` to end, `.steer` to redirect).
-    interrupt: Run.Interrupt,
-    /// The agent is stopping. It drops its waiting input. A run ends at the
+    interrupt: Turn.Interrupt,
+    /// The agent is stopping. It drops its waiting input. A turn ends at the
     /// next `interrupt` with `.stop`.
     stop_requested,
     /// Whether background jobs started by the agent still run.
     jobs_running: bool,
-    /// Whether input waits without starting a run.
+    /// Whether input waits without starting a turn.
     hold: bool,
     /// The loop removed this many queued prompts.
     unqueued: u32,
     /// The loop dropped the agent's queued prompts and events.
     input_dropped,
-    /// A compaction outside a run started.
+    /// A compaction outside a turn started.
     compaction_started,
-    /// The compaction outside a run ended.
+    /// The compaction outside a turn ended.
     compaction_ended: CompactionEnd,
-    /// The agent was restored at startup and may resume its last run.
+    /// The agent was restored at startup and may resume its last turn.
     restored,
-    /// Latch a restart so the current run pauses at the next safe step boundary.
+    /// Latch a restart so the current turn pauses at the next safe step boundary.
     pause_for_restart,
-    /// Startup completed. When true, start a run on existing journal history
+    /// Startup completed. When true, start a turn on existing journal history
     /// without a new user prompt.
-    resume_run: bool,
-    /// The restart was cancelled. When true, resume a run that paused for it.
+    resume_turn: bool,
+    /// The restart was cancelled. When true, resume a turn that paused for it.
     unpause: bool,
     /// `take_input` failed for lack of memory. The loop skipped the commands
     /// after it.
     out_of_memory,
-    /// A command after the run's end failed for lack of memory. The loop ran
+    /// A command after the turn's end failed for lack of memory. The loop ran
     /// the commands after it.
-    run_ended_out_of_memory,
+    turn_ended_out_of_memory,
 };
 
 pub const Command = union(enum) {
     /// Runs the hooks on a worker. Answers with `hooks_ran`.
     run_hooks: Hooks,
     /// Adds the events that wait, then the prompts that wait, to the history.
-    /// The prompts of `before_run_end` hooks come before the queued prompts.
+    /// The prompts of `before_turn_end` hooks come before the queued prompts.
     take_input,
-    /// For the run.
-    run: Run.Command,
+    /// For the turn.
+    turn: Turn.Command,
     return_prompts,
     notice: Problem,
     /// The agent is stopping and idle. Stops its jobs and drops its input.
@@ -136,17 +136,17 @@ pub const Command = union(enum) {
     quiesced,
 };
 
-/// How a compaction outside a run ended.
+/// How a compaction outside a turn ended.
 pub const CompactionEnd = enum { done, interrupted, out_of_memory };
 
 pub const Problem = enum {
-    /// "before_run_end hooks continued a run 8 times in a row, so it ends"
+    /// "before_turn_end hooks continued a turn 8 times in a row, so it ends"
     continue_limit,
     interrupted,
     out_of_memory,
 };
 
-/// Whether a run or its hooks run.
+/// Whether a turn or its hooks run.
 pub fn busy(self: *const Agent) bool {
     return switch (self.state) {
         .idle => false,
@@ -186,10 +186,10 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
             if (self.mayStart() and self.hasInput()) self.start(out);
         },
         .hooks_ran => |hooks| self.applyHooksRan(hooks, out),
-        .run => |run_event| self.forward(run_event, out),
+        .turn => |turn_event| self.forward(turn_event, out),
         .interrupt => |kind| self.interrupt(kind, out),
         .stop_requested => self.requestStop(),
-        .run_ended_out_of_memory => self.out_of_memory = true,
+        .turn_ended_out_of_memory => self.out_of_memory = true,
         .jobs_running => |running| self.has_jobs = running,
         .hold => |held| {
             self.held = held;
@@ -214,9 +214,9 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
             self.pausing = true;
             if (self.state == .running) self.forward(.pause_at_step_end, out);
         },
-        .resume_run => |run| {
+        .resume_turn => |run| {
             self.resume_pending = false;
-            if (run and self.state == .idle and !self.compacting and self.mayRunAgain()) {
+            if (run and self.state == .idle and !self.compacting and self.mayStartAgain()) {
                 self.waiting_for_user = false;
                 self.out_of_memory = false;
                 self.start(out);
@@ -227,7 +227,7 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
             .starting => {
                 self.out_of_memory = true;
                 out.appendAssumeCapacity(.{ .notice = .out_of_memory });
-                self.runEndHooks(out);
+                self.turnEndHooks(out);
             },
             .running => self.forward(.out_of_memory, out),
             else => unreachable,
@@ -241,7 +241,7 @@ fn applyHooksRan(self: *Agent, hooks: @FieldType(Event, "hooks_ran"), out: *Comm
             assert(self.state == .starting);
             if (self.interrupted or self.stopping) {
                 out.appendAssumeCapacity(.{ .notice = .interrupted });
-                return self.runEndHooks(out);
+                return self.turnEndHooks(out);
             }
             if (self.pausing) {
                 self.paused_for_restart = true;
@@ -264,7 +264,7 @@ fn unpause(self: *Agent, resume_paused: bool, out: *Commands) void {
     self.paused_for_restart = false;
     if (!self.mayStart()) return;
     if (self.hasInput()) return self.start(out);
-    if (resume_paused and was_paused and self.mayRunAgain()) self.start(out);
+    if (resume_paused and was_paused and self.mayStartAgain()) self.start(out);
 }
 
 fn requestStop(self: *Agent) void {
@@ -281,22 +281,22 @@ pub fn waitsForPrompt(self: *const Agent) bool {
     return self.waiting_for_user;
 }
 
-/// Whether the input that waits may start a run.
-fn mayRunAgain(self: *const Agent) bool {
+/// Whether the input that waits may start a turn.
+fn mayStartAgain(self: *const Agent) bool {
     return !self.stopping and !self.pausing and !self.interrupted and !self.out_of_memory;
 }
 
-/// Whether a new run may start now.
+/// Whether a new turn may start now.
 fn mayStart(self: *const Agent) bool {
     return !self.busy() and !self.compacting and !self.held;
 }
 
 fn hasInput(self: *const Agent) bool {
-    if (!self.mayRunAgain()) return false;
+    if (!self.mayStartAgain()) return false;
     return self.queued > 0 or (self.events > 0 and !self.waiting_for_user);
 }
 
-/// Starts a run with the input that waits, then runs the `run_start` hooks.
+/// Starts a turn with the input that waits, then runs the `turn_start` hooks.
 fn start(self: *Agent, out: *Commands) void {
     self.continues = 0;
     self.state = .starting;
@@ -306,7 +306,7 @@ fn start(self: *Agent, out: *Commands) void {
     out.appendAssumeCapacity(.{ .run_hooks = .start });
 }
 
-/// Starts a run, optionally taking queued input first.
+/// Starts a turn, optionally taking queued input first.
 fn begin(self: *Agent, take: bool, out: *Commands) void {
     self.state = .{ .running = .{ .max_retries = self.max_retries } };
     if (take) {
@@ -314,7 +314,7 @@ fn begin(self: *Agent, take: bool, out: *Commands) void {
         self.tookPrompts();
         self.events = 0;
     }
-    self.forwardRun(null, out);
+    self.forwardTurn(null, out);
 }
 
 fn tookPrompts(self: *Agent) void {
@@ -323,32 +323,32 @@ fn tookPrompts(self: *Agent) void {
     self.continues = 0;
 }
 
-fn forward(self: *Agent, run_event: Run.Event, out: *Commands) void {
+fn forward(self: *Agent, turn_event: Turn.Event, out: *Commands) void {
     assert(self.state == .running);
-    if (run_event == .interrupt and run_event.interrupt == .stop) self.interrupted = true;
-    self.forwardRun(run_event, out);
+    if (turn_event == .interrupt and turn_event.interrupt == .stop) self.interrupted = true;
+    self.forwardTurn(turn_event, out);
 }
 
-/// Sends `run_event` to the run, or begins the run when it is null.
-fn forwardRun(self: *Agent, run_event: ?Run.Event, out: *Commands) void {
+/// Sends `turn_event` to the turn, or begins the turn when it is null.
+fn forwardTurn(self: *Agent, turn_event: ?Turn.Event, out: *Commands) void {
     const run = &self.state.running;
-    var buffer: [Run.max_commands]Run.Command = undefined;
-    var commands: Run.Commands = .initBuffer(&buffer);
-    if (run_event) |given| run.handle(given, &commands) else run.begin(&commands);
+    var buffer: [Turn.max_commands]Turn.Command = undefined;
+    var commands: Turn.Commands = .initBuffer(&buffer);
+    if (turn_event) |given| run.handle(given, &commands) else run.begin(&commands);
     for (commands.items) |command| {
         switch (command) {
             .add_events => self.events = 0,
             .add_prompts => if (!self.interrupted) self.tookPrompts(),
             else => {},
         }
-        out.appendAssumeCapacity(.{ .run = command });
+        out.appendAssumeCapacity(.{ .turn = command });
     }
     if (run.state != .done) return;
-    self.runEnded(commands.items[commands.items.len - 1].end, out);
+    self.turnEnded(commands.items[commands.items.len - 1].end, out);
 }
 
-/// Goes on after the run ended with `outcome`.
-fn runEnded(self: *Agent, outcome: Run.Outcome, out: *Commands) void {
+/// Goes on after the turn ended with `outcome`.
+fn turnEnded(self: *Agent, outcome: Turn.Outcome, out: *Commands) void {
     if (outcome == .paused) {
         self.paused_for_restart = true;
         self.state = .idle;
@@ -359,34 +359,34 @@ fn runEnded(self: *Agent, outcome: Run.Outcome, out: *Commands) void {
         out.appendAssumeCapacity(.{ .notice = .out_of_memory });
     }
     if (self.hasInput()) return self.begin(true, out);
-    if (self.mayRunAgain()) {
+    if (self.mayStartAgain()) {
         if (self.continues < max_continues) {
             self.state = .before_end;
             return out.appendAssumeCapacity(.{ .run_hooks = .before_end });
         }
         out.appendAssumeCapacity(.{ .notice = .continue_limit });
     }
-    self.runEndHooks(out);
+    self.turnEndHooks(out);
 }
 
-/// Continues the run with the `count` prompts of `before_run_end` hooks, or
-/// with the input that waits. Ends the run when there is none.
+/// Continues the turn with the `count` prompts of `before_turn_end` hooks, or
+/// with the input that waits. Ends the turn when there is none.
 fn continueWith(self: *Agent, count: u32, out: *Commands) void {
     assert(self.state == .before_end);
-    if (count > 0 and self.mayRunAgain()) {
+    if (count > 0 and self.mayStartAgain()) {
         self.continues += 1;
         return self.begin(true, out);
     }
     if (self.hasInput()) return self.begin(true, out);
-    self.runEndHooks(out);
+    self.turnEndHooks(out);
 }
 
-fn runEndHooks(self: *Agent, out: *Commands) void {
+fn turnEndHooks(self: *Agent, out: *Commands) void {
     self.state = .ending;
     out.appendAssumeCapacity(.{ .run_hooks = .end });
 }
 
-/// Starts a run for the input that waits, or leaves the agent idle.
+/// Starts a turn for the input that waits, or leaves the agent idle.
 fn settle(self: *Agent, out: *Commands) void {
     if (self.interrupted or self.out_of_memory) {
         if (!self.pausing) {
@@ -427,7 +427,7 @@ fn compactionEnded(self: *Agent, end: CompactionEnd, out: *Commands) void {
     if (self.mayStart() and self.hasInput()) self.start(out);
 }
 
-fn interrupt(self: *Agent, kind: Run.Interrupt, out: *Commands) void {
+fn interrupt(self: *Agent, kind: Turn.Interrupt, out: *Commands) void {
     switch (kind) {
         .stop => switch (self.state) {
             .idle => if (self.stop_pending and !self.compacting) self.stopJobs(out),
@@ -456,59 +456,59 @@ fn expectSteps(agent: *Agent, steps: []const Step) !void {
 }
 
 const started = [_]Command{ .take_input, .{ .run_hooks = .start } };
-const begun_first = [_]Command{ .{ .run = .add_events }, .{ .run = .check_model } };
-const begun = [_]Command{ .take_input, .{ .run = .add_events }, .{ .run = .check_model } };
+const begun_first = [_]Command{ .{ .turn = .add_events }, .{ .turn = .check_model } };
+const begun = [_]Command{ .take_input, .{ .turn = .add_events }, .{ .turn = .check_model } };
 const quiesced = [_]Command{.quiesced};
-const unavailable: Event = .{ .run = .{ .model = .unavailable } };
-const run_unavailable = [_]Command{ .{ .run = .{ .notice = .model_unavailable } }, .{ .run = .{ .end = .done } } };
+const unavailable: Event = .{ .turn = .{ .model = .unavailable } };
+const turn_unavailable = [_]Command{ .{ .turn = .{ .notice = .model_unavailable } }, .{ .turn = .{ .end = .done } } };
 
 /// The steps from a prompt to a streaming request.
 const to_stream = [_]Step{
     .{ .{ .prompted = 1 }, &started },
     .{ .{ .hooks_ran = .start }, &begun_first },
     .{
-        .{ .run = .{ .model = .{ .ready = .{ .over_limit = false } } } },
-        &.{ .{ .run = .record_selection }, .{ .run = .wait_tools } },
+        .{ .turn = .{ .model = .{ .ready = .{ .over_limit = false } } } },
+        &.{ .{ .turn = .record_selection }, .{ .turn = .wait_tools } },
     },
-    .{ .{ .run = .tools_ready }, &.{ .{ .run = .add_prompts }, .{ .run = .prepare } } },
-    .{ .{ .run = .prepared }, &.{.{ .run = .stream }} },
+    .{ .{ .turn = .tools_ready }, &.{ .{ .turn = .add_prompts }, .{ .turn = .prepare } } },
+    .{ .{ .turn = .prepared }, &.{.{ .turn = .stream }} },
 };
 
-const finished: Event = .{ .run = .{ .streamed = .{ .finished = .{
+const finished: Event = .{ .turn = .{ .streamed = .{ .finished = .{
     .reason = .stop,
     .calls = 0,
     .events_pending = false,
 } } } };
-const kept = [_]Command{ .{ .run = .record_usage }, .{ .run = .keep_reply }, .{ .run = .end_step } };
+const kept = [_]Command{ .{ .turn = .record_usage }, .{ .turn = .keep_reply }, .{ .turn = .end_step } };
 
-test "prompts during a run wait and start the next run without the run_end hooks" {
+test "prompts during a turn wait and start the next turn without the turn_end hooks" {
     var agent: Agent = .{};
     try expectSteps(&agent, &to_stream ++ [_]Step{
         .{ .{ .prompted = 2 }, &.{} },
         .{ finished, &kept },
-        .{ .{ .run = .step_ended }, &([_]Command{.{ .run = .{ .end = .done } }} ++ begun) },
+        .{ .{ .turn = .step_ended }, &([_]Command{.{ .turn = .{ .end = .done } }} ++ begun) },
     });
     try testing.expectEqual(0, agent.queued);
     try expectSteps(&agent, &.{
-        .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
+        .{ unavailable, &(turn_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .hooks_ran = .end }, &quiesced },
     });
     try testing.expect(!agent.busy());
 }
 
-test "before_run_end prompts continue a run at most max_continues times in a row" {
+test "before_turn_end prompts continue a turn at most max_continues times in a row" {
     var agent: Agent = .{};
     try expectSteps(&agent, &.{
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .hooks_ran = .start }, &begun_first },
     });
     for (0..max_continues) |_| try expectSteps(&agent, &.{
-        .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
+        .{ unavailable, &(turn_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .hooks_ran = .{ .before_end = 1 } }, &begun },
     });
     try expectSteps(&agent, &.{
-        .{ unavailable, &(run_unavailable ++ [_]Command{ .{ .notice = .continue_limit }, .{ .run_hooks = .end } }) },
+        .{ unavailable, &(turn_unavailable ++ [_]Command{ .{ .notice = .continue_limit }, .{ .run_hooks = .end } }) },
         .{ .{ .hooks_ran = .end }, &quiesced },
     });
 
@@ -516,11 +516,11 @@ test "before_run_end prompts continue a run at most max_continues times in a row
     try expectSteps(&prompted, &.{
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .hooks_ran = .start }, &begun_first },
-        .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
+        .{ unavailable, &(turn_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
     });
 }
 
-test "an interrupt ends the run or its hooks and gives the queued prompts back" {
+test "an interrupt ends the turn or its hooks and gives the queued prompts back" {
     var idle: Agent = .{};
     try expectSteps(&idle, &.{.{ .{ .interrupt = .stop }, &.{} }});
     try testing.expect(!idle.interrupted);
@@ -538,14 +538,14 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
     try expectSteps(&running, &.{
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .hooks_ran = .start }, &begun_first },
-        .{ .{ .run = .{ .model = .pending } }, &.{} },
+        .{ .{ .turn = .{ .model = .pending } }, &.{} },
         .{ .{ .prompted = 1 }, &.{} },
         .{
             .{ .interrupt = .stop },
             &.{
-                .{ .run = .record_interrupted },
-                .{ .run = .{ .notice = .interrupted } },
-                .{ .run = .{ .end = .done } },
+                .{ .turn = .record_interrupted },
+                .{ .turn = .{ .notice = .interrupted } },
+                .{ .turn = .{ .end = .done } },
                 .{ .run_hooks = .end },
             },
         },
@@ -556,7 +556,7 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
     try expectSteps(&before_end, &.{
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .hooks_ran = .start }, &begun_first },
-        .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
+        .{ unavailable, &(turn_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .interrupt = .stop }, &.{} },
         .{ .{ .hooks_ran = .{ .before_end = 2 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .hooks_ran = .end }, &quiesced },
@@ -566,7 +566,7 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
     try expectSteps(&ending, &.{
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .hooks_ran = .start }, &begun_first },
-        .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
+        .{ unavailable, &(turn_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .prompted = 1 }, &.{} },
         .{ .{ .interrupt = .stop }, &.{} },
@@ -574,23 +574,23 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
     });
 }
 
-test "a steer interrupt continues the same run without ending hooks or a notice" {
+test "a steer interrupt continues the same turn without ending hooks or a notice" {
     var running: Agent = .{};
     try expectSteps(&running, &to_stream ++ [_]Step{
         .{ .{ .prompted = 1 }, &.{} },
         .{ .{ .interrupt = .steer }, &.{} },
         .{
-            .{ .run = .{ .streamed = .{ .failed = .{ .overflow = false } } } },
+            .{ .turn = .{ .streamed = .{ .failed = .{ .overflow = false } } } },
             &.{
-                .{ .run = .record_usage },
-                .{ .run = .drop_shown },
-                .{ .run = .keep_text },
-                .{ .run = .end_step },
+                .{ .turn = .record_usage },
+                .{ .turn = .drop_shown },
+                .{ .turn = .keep_text },
+                .{ .turn = .end_step },
             },
         },
         .{
-            .{ .run = .step_ended },
-            &.{ .{ .run = .reset_abort }, .{ .run = .add_events }, .{ .run = .check_model } },
+            .{ .turn = .step_ended },
+            &.{ .{ .turn = .reset_abort }, .{ .turn = .add_events }, .{ .turn = .check_model } },
         },
     });
     try testing.expect(!running.interrupted);
@@ -602,7 +602,7 @@ test "an event wakes an idle agent, but not one that waits for the user" {
     try expectSteps(&awake, &.{
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .hooks_ran = .start }, &begun_first },
-        .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
+        .{ unavailable, &(turn_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .hooks_ran = .end }, &.{} },
         .{ .event_added, &started },
@@ -617,9 +617,9 @@ test "an event wakes an idle agent, but not one that waits for the user" {
         .{
             .{ .interrupt = .stop },
             &.{
-                .{ .run = .record_interrupted },
-                .{ .run = .{ .notice = .interrupted } },
-                .{ .run = .{ .end = .done } },
+                .{ .turn = .record_interrupted },
+                .{ .turn = .{ .notice = .interrupted } },
+                .{ .turn = .{ .end = .done } },
                 .{ .run_hooks = .end },
             },
         },
@@ -631,7 +631,7 @@ test "an event wakes an idle agent, but not one that waits for the user" {
     try testing.expectEqual(0, waiting.events);
 }
 
-test "out of memory ends the run, and the agent becomes quiescent and says so" {
+test "out of memory ends the turn, and the agent becomes quiescent and says so" {
     var agent: Agent = .{};
     try expectSteps(&agent, &.{
         .{ .{ .prompted = 1 }, &started },
@@ -640,7 +640,7 @@ test "out of memory ends the run, and the agent becomes quiescent and says so" {
         .{ .event_added, &.{} },
         .{
             .out_of_memory,
-            &.{ .{ .run = .{ .end = .out_of_memory } }, .{ .notice = .out_of_memory }, .{ .run_hooks = .end } },
+            &.{ .{ .turn = .{ .end = .out_of_memory } }, .{ .notice = .out_of_memory }, .{ .run_hooks = .end } },
         },
         .{
             .{ .hooks_ran = .end },
@@ -649,7 +649,7 @@ test "out of memory ends the run, and the agent becomes quiescent and says so" {
     });
 }
 
-test "stop ends the run, stops the jobs, and the agent becomes quiescent without a reply" {
+test "stop ends the turn, stops the jobs, and the agent becomes quiescent without a reply" {
     var agent: Agent = .{};
     try expectSteps(&agent, &.{
         .{ .{ .prompted = 1 }, &started },
@@ -659,9 +659,9 @@ test "stop ends the run, stops the jobs, and the agent becomes quiescent without
         .{
             .{ .interrupt = .stop },
             &.{
-                .{ .run = .record_interrupted },
-                .{ .run = .{ .notice = .interrupted } },
-                .{ .run = .{ .end = .done } },
+                .{ .turn = .record_interrupted },
+                .{ .turn = .{ .notice = .interrupted } },
+                .{ .turn = .{ .end = .done } },
                 .{ .run_hooks = .end },
             },
         },
@@ -686,7 +686,7 @@ test "an agent with running jobs becomes quiescent once, when its jobs end" {
         .{ .{ .jobs_running = true }, &.{} },
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .hooks_ran = .start }, &begun_first },
-        .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
+        .{ unavailable, &(turn_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .hooks_ran = .end }, &.{} },
     });
@@ -708,9 +708,9 @@ test "a stopping agent stops its jobs, then becomes quiescent when they end" {
         .{
             .{ .interrupt = .stop },
             &.{
-                .{ .run = .record_interrupted },
-                .{ .run = .{ .notice = .interrupted } },
-                .{ .run = .{ .end = .done } },
+                .{ .turn = .record_interrupted },
+                .{ .turn = .{ .notice = .interrupted } },
+                .{ .turn = .{ .end = .done } },
                 .{ .run_hooks = .end },
             },
         },
@@ -722,7 +722,7 @@ test "a stopping agent stops its jobs, then becomes quiescent when they end" {
     try testing.expect(!agent.stopping);
 }
 
-test "compaction outside a run holds the agent's input until it ends" {
+test "compaction outside a turn holds the agent's input until it ends" {
     var done: Agent = .{};
     try expectSteps(&done, &.{
         .{ .compaction_started, &.{} },
@@ -749,7 +749,7 @@ test "compaction outside a run holds the agent's input until it ends" {
     try testing.expect(oom.out_of_memory);
 }
 
-test "held input waits without starting a run and keeps the agent from being quiescent" {
+test "held input waits without starting a turn and keeps the agent from being quiescent" {
     var agent: Agent = .{};
     try expectSteps(&agent, &.{
         .{ .{ .hold = true }, &.{} },
@@ -781,16 +781,16 @@ test "a restored agent is not quiescent until startup decides whether it resumes
     var skipped: Agent = .{};
     try expectSteps(&skipped, &.{.{ .restored, &.{} }});
     try testing.expect(!skipped.quiescent());
-    try expectSteps(&skipped, &.{.{ .{ .resume_run = false }, &quiesced }});
+    try expectSteps(&skipped, &.{.{ .{ .resume_turn = false }, &quiesced }});
 
     var resumed: Agent = .{};
     try expectSteps(&resumed, &.{
         .{ .restored, &.{} },
-        .{ .{ .resume_run = true }, &started },
+        .{ .{ .resume_turn = true }, &started },
     });
 }
 
-test "unpausing starts a run for the prompts queued during a restart" {
+test "unpausing starts a turn for the prompts queued during a restart" {
     var agent: Agent = .{};
     try expectSteps(&agent, &.{
         .{ .pause_for_restart, &.{} },
@@ -822,9 +822,9 @@ test "a stop requested during a worker's step takes effect at the next interrupt
         .{
             .{ .interrupt = .stop },
             &.{
-                .{ .run = .record_interrupted },
-                .{ .run = .{ .notice = .interrupted } },
-                .{ .run = .{ .end = .done } },
+                .{ .turn = .record_interrupted },
+                .{ .turn = .{ .notice = .interrupted } },
+                .{ .turn = .{ .end = .done } },
                 .{ .run_hooks = .end },
             },
         },
@@ -832,13 +832,13 @@ test "a stop requested during a worker's step takes effect at the next interrupt
     });
 }
 
-test "running out of memory after the run ended leaves the agent waiting for the user" {
+test "running out of memory after the turn ended leaves the agent waiting for the user" {
     var agent: Agent = .{};
     try expectSteps(&agent, &.{
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .hooks_ran = .start }, &begun_first },
-        .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
-        .{ .run_ended_out_of_memory, &.{} },
+        .{ unavailable, &(turn_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
+        .{ .turn_ended_out_of_memory, &.{} },
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
         .{ .event_added, &.{} },
         .{ .{ .hooks_ran = .end }, &quiesced },

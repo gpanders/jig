@@ -15,10 +15,10 @@
   const surfaceList = $derived([...connection.surfaces.values()]);
   const info = $derived(pane.surface == null ? connection.agents.get(pane.agent) : undefined);
   const title = $derived(pane.surface == null ? connection.title(pane.agent) : (surface?.title || pane.surface || ""));
-  const run = $derived(connection.run(pane.agent));
-  const started = $derived(pane.surface == null ? run.started_ms : null);
+  const turn = $derived(connection.turn(pane.agent));
+  const started = $derived(pane.surface == null ? turn.started_ms : null);
   const clock = ticker(() => started != null);
-  const status = $derived(agentState(run, connection.hasRunningJobs(pane.agent)));
+  const status = $derived(agentState(turn, connection.hasRunningJobs(pane.agent)));
   const focused = $derived(workspace.focused === pane);
   const zoomed = $derived(workspace.tab?.zoomed ?? false);
   let confirmingDelete = $state(false);

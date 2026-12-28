@@ -215,7 +215,7 @@ export class Pane {
     this.attachments = [...restored, ...this.attachments];
   }
 
-  /** Sends the prompt, the images, and the recording to the agent, interrupting its run when `interrupt` holds. */
+  /** Sends the prompt, the images, and the recording to the agent, interrupting its turn when `interrupt` holds. */
   async submit(interrupt: boolean) {
     if (this.#submitting) return;
     this.#submitting = true;

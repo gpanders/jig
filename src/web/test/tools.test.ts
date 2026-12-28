@@ -192,7 +192,7 @@ test("a reused call ID preserves the previous result and expansion", () => {
   first.open = true;
   result(transcript, "id", true);
   assert.equal(first.held, "none");
-  transcript.endRun();
+  transcript.endTurn();
   transcript.prompt("again", 1);
   const second = call(transcript, "id");
   result(transcript, "id");
@@ -221,7 +221,7 @@ test("active groups survive model waits and settle on visible prose or idle", ()
     assert.equal(group.current, true);
     group.calls[0].groupOpen = true;
     group.calls[4].open = true;
-    if (replay) transcript.endRun();
+    if (replay) transcript.endTurn();
     else transcript.handle({ method: "reply", params: { text: "done", thinking: "", time: 2 } });
     assert.equal(group.current, false);
     assert.equal(group.calls[0].groupOpen, true);
@@ -391,7 +391,7 @@ test("streamed text shows gradually and ends complete", async () => {
   const item = transcript.items[0] as Text;
   const seen = new Set<string>();
   const deadline = Date.now() + 5000;
-  transcript.endRun();
+  transcript.endTurn();
   while (item.text !== text && Date.now() < deadline) {
     seen.add(item.text);
     await new Promise((resolve) => setTimeout(resolve, 5));
