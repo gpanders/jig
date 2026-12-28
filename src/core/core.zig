@@ -31177,25 +31177,6 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
         }
 
         {
-            var stream: Session.Stream = .{
-                .session = &harness.core.root,
-                .arena = .init(testing.allocator),
-                .model = "fake/fake",
-            };
-            defer stream.deinit();
-            const call: ToolCall = .{ .id = "c1", .name = "demo", .args_json = "{}" };
-            defer Session.send_start_tw.reset();
-            for ([_]usize{ 0, 1 }) |after| {
-                Session.send_start_tw.errorAfter(.action_name, error.OutOfMemory, after);
-                try testing.expectError(error.OutOfMemory, harness.core.root.sendStart(&stream, call));
-                try Session.send_start_tw.end(.reset);
-            }
-            Session.send_start_tw.errorAlways(.wire_id, error.OutOfMemory);
-            try testing.expectError(error.OutOfMemory, harness.core.root.sendStart(&stream, call));
-            try Session.send_start_tw.end(.reset);
-        }
-
-        {
             defer Core.job_output_tw.reset();
             for (std.meta.tags(Core.job_output_tw.FailPoint)) |point| {
                 Core.job_output_tw.errorAlways(point, error.OutOfMemory);

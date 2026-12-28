@@ -275,11 +275,6 @@ pub const create_tw = tripwire.Module(enum {
     append_session,
 }, error{OutOfMemory});
 
-pub const send_start_tw = tripwire.Module(enum {
-    action_name,
-    wire_id,
-}, error{OutOfMemory});
-
 /// Starts the session of a new child agent and adds it to the core's
 /// sessions. `destroy` frees it.
 pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
@@ -2526,32 +2521,15 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
     const gpa = core.gpa;
     const tool = core.currentRegistry().find(call.name);
     const can_bg = if (tool) |found| found.background else false;
-    const action_count: usize = 1 + @as(usize, @intFromBool(can_bg));
-    const offered = try gpa.alloc(tools.Action, action_count);
-    var done: usize = 0;
-    errdefer {
-        for (offered[0..done]) |action| deep.deinit(gpa, action);
-        gpa.free(offered);
-    }
-    {
-        try send_start_tw.check(.action_name);
-        const name = try gpa.dupe(u8, actions.tool_stop.name);
-        errdefer gpa.free(name);
-        offered[done] = .{ .name = name, .label = try gpa.dupe(u8, actions.tool_stop.label) };
-        done += 1;
-    }
-    if (can_bg) {
-        try send_start_tw.check(.action_name);
-        const name = try gpa.dupe(u8, actions.tool_background.name);
-        errdefer gpa.free(name);
-        offered[done] = .{ .name = name, .label = try gpa.dupe(u8, actions.tool_background.label) };
-        done += 1;
-    }
-    try send_start_tw.check(.wire_id);
+    const offered = [_]tools.Action{
+        .{ .name = actions.tool_stop.name, .label = actions.tool_stop.label },
+        .{ .name = actions.tool_background.name, .label = actions.tool_background.label },
+    };
     const id = try self.wireId(call.id);
+    defer gpa.free(id);
     const now = std.Io.Clock.real.now(core.io);
     const started_ms: i64 = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_ms));
-    self.send(.{ .tool_started = .{ .call_id = id, .started_ms = started_ms, .actions = offered } });
+    self.send(try buildNestedStart(gpa, id, started_ms, offered[0..if (can_bg) 2 else 1]));
 }
 
 fn recordUsage(self: *Session, model: *const models.Entry, name: []const u8, usage: provider.Usage) void {
@@ -3175,23 +3153,24 @@ pub const Stream = struct {
         raw_icon: ?[]const u8,
         summary: Block,
     ) !void {
-        const gpa = self.session.core.gpa;
-        const wire_id = try self.session.wireId(raw_id);
-        errdefer gpa.free(wire_id);
-        const call_name = try gpa.dupe(u8, name);
-        errdefer gpa.free(call_name);
-        const call_icon = if (raw_icon) |value| try gpa.dupe(u8, value) else null;
-        errdefer if (call_icon) |value| gpa.free(value);
-        const call_summary = try summary.dupe(gpa);
-        errdefer call_summary.deinit(gpa);
-        self.session.send(.{ .tool_call = .{
-            .call_id = wire_id,
-            .name = call_name,
-            .icon = call_icon,
-            .summary = call_summary,
+        try self.sendCall(raw_id, .{
+            .call_id = "",
+            .name = name,
+            .icon = raw_icon,
+            .summary = summary,
             .body = &.{},
             .streaming = true,
-        } });
+        });
+    }
+
+    /// Sends a copy of `call` with the wire ID of `raw_id`.
+    fn sendCall(self: *Stream, raw_id: []const u8, call: @FieldType(protocol.Message, "tool_call")) !void {
+        const gpa = self.session.core.gpa;
+        const id = try self.session.wireId(raw_id);
+        defer gpa.free(id);
+        var sent = call;
+        sent.call_id = id;
+        self.session.send(try deep.dupe(gpa, protocol.Message{ .tool_call = sent }));
     }
 
     fn streamingSummaryHash(name: []const u8, summary: Block) u64 {
@@ -3263,23 +3242,13 @@ pub const Stream = struct {
     }
 
     fn show(self: *Stream, call: ToolCall, shown: Journal.Assistant.View) !void {
-        const gpa = self.session.core.gpa;
-        const id = try self.session.wireId(call.id);
-        errdefer gpa.free(id);
-        const name = try gpa.dupe(u8, shown.name orelse call.name);
-        errdefer gpa.free(name);
-        const icon = if (shown.icon) |value| try gpa.dupe(u8, value) else null;
-        errdefer if (icon) |value| gpa.free(value);
-        const summary = try shown.summary.dupe(gpa);
-        errdefer summary.deinit(gpa);
-        const body = try tools.content.dupeBody(gpa, shown.body);
-        self.session.send(.{ .tool_call = .{
-            .call_id = id,
-            .name = name,
-            .icon = icon,
-            .summary = summary,
-            .body = body,
-        } });
+        try self.sendCall(call.id, .{
+            .call_id = "",
+            .name = shown.name orelse call.name,
+            .icon = shown.icon,
+            .summary = shown.summary,
+            .body = shown.body,
+        });
     }
 
     /// How a UI shows a call of the tool `name`.
