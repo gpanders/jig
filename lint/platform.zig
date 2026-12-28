@@ -90,6 +90,7 @@ fn declaresExtern(ast: Ast, token: Ast.TokenIndex) bool {
         if (!std.mem.eql(u8, ast.tokenSlice(next), "\"c\"")) return false;
         next += 1;
     }
+    if (tags[next] == .keyword_threadlocal) next += 1;
     return tags[next] == .keyword_fn or tags[next] == .keyword_var or tags[next] == .keyword_const;
 }
 
@@ -143,6 +144,7 @@ const c_sample =
     \\extern fn measure(at: u32) u32;
     \\const T = extern struct { a: u32 };
     \\pub extern "c" var environ: [*]u8;
+    \\extern "c" threadlocal var errno: c_int;
     \\extern "host" fn take(out: [*]u8) void;
     \\
 ;
@@ -152,7 +154,7 @@ test "extern declarations count as uses of platform APIs, and extern types and h
     defer arena_state.deinit();
     const lines = try found(arena_state.allocator(), "tui/tui.zig", c_sample);
     try testing.expectEqual(1, lines.len);
-    try testing.expectStringStartsWith(lines[0], "J008: src/tui/tui.zig:1: 3 uses of platform APIs");
+    try testing.expectStringStartsWith(lines[0], "J008: src/tui/tui.zig:1: 4 uses of platform APIs");
 }
 
 test "uses of platform APIs and their aliases count against the baseline" {

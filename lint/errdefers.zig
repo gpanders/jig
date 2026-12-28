@@ -66,13 +66,15 @@ fn innermost(functions: []const Function, token: Ast.TokenIndex) ?Function {
     return smallest;
 }
 
-/// Whether the return type of `function` is an error union or an error set, or
-/// is computed, so that its syntax does not show whether it is one.
+/// Whether the return type of `function` is an error union or an error set, is
+/// named as one, or is computed, so that its syntax does not show whether it is one.
 fn canFail(ast: Ast, function: Ast.Node.Index) bool {
     var buffer: [1]Ast.Node.Index = undefined;
     const proto = ast.fullFnProto(&buffer, function) orelse return true;
     const return_type = proto.ast.return_type.unwrap() orelse return true;
     if (ast.tokenTag(ast.firstToken(return_type) - 1) == .bang) return true;
+    const last = ast.tokenSlice(ast.lastToken(return_type));
+    if (std.mem.eql(u8, last, "anyerror") or std.mem.endsWith(u8, last, "Error")) return true;
     return switch (ast.nodeTag(return_type)) {
         .error_union, .error_set_decl, .merge_error_sets => true,
         .call, .call_comma, .call_one, .call_one_comma => true,
@@ -132,6 +134,12 @@ test "errdefer in a function that can return an error is not reported" {
         \\    errdefer free();
         \\}
         \\fn failure() error{Closed} {
+        \\    errdefer free();
+        \\}
+        \\fn named() Allocator.Error {
+        \\    errdefer free();
+        \\}
+        \\fn any() anyerror {
         \\    errdefer free();
         \\}
         \\test "x" {
