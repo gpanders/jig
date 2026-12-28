@@ -3141,7 +3141,7 @@ pub const Core = struct {
             .open = spec.open,
         };
         if (!spec.persist) {
-            try self.setSurfacePrebuilt(input);
+            try self.commitSurface(input);
         } else {
             try self.commitPersistedSurface(arena, &input);
         }
@@ -3164,7 +3164,7 @@ pub const Core = struct {
                 }
                 input.reuse_body = false;
                 input.reuse_data = false;
-                return self.setSurfacePrebuilt(input.*);
+                return self.commitSurface(input.*);
             },
         };
     }
@@ -3174,8 +3174,7 @@ pub const Core = struct {
         _ = self.postEvent(.{ .content_ready = job });
     }
 
-    /// Commits a surface update whose journal parts and data file were already prepared.
-    pub fn setSurfacePrebuilt(self: *Core, input: Surfaces.CommitInput) std.mem.Allocator.Error!void {
+    fn commitSurface(self: *Core, input: Surfaces.CommitInput) std.mem.Allocator.Error!void {
         self.surfaces.commitSet(input) catch |err| switch (err) {
             error.Retry => unreachable,
             error.OutOfMemory => return error.OutOfMemory,

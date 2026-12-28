@@ -16,6 +16,8 @@ const DeferredContent = @This();
 
 /// Limit of the content held in memory. The least recently used is removed.
 pub const max_memory_bytes: usize = 64 * 1024 * 1024;
+/// Maximum number of tracked content IDs, including disk-backed artifacts.
+pub const max_entries: usize = 16_384;
 
 pub const Source = struct {
     /// The agent that produced the content.
@@ -52,12 +54,13 @@ const State = struct {
         return self.tick;
     }
 
-    fn evictOldest(self: *State, gpa: Allocator) void {
+    fn evictOldest(self: *State, gpa: Allocator, in_memory_only: bool) void {
         var oldest: ?[]const u8 = null;
         var used: u64 = std.math.maxInt(u64);
         var all = self.entries.iterator();
         while (all.next()) |entry| {
-            if (entry.value_ptr.source.body.memory() == 0 or entry.value_ptr.used >= used) continue;
+            if (in_memory_only and entry.value_ptr.source.body.memory() == 0) continue;
+            if (entry.value_ptr.used >= used) continue;
             oldest = entry.key_ptr.*;
             used = entry.value_ptr.used;
         }
@@ -100,6 +103,16 @@ pub fn put(self: *DeferredContent, id: []const u8, source: Source) Allocator.Err
 }
 
 fn putBounded(self: *DeferredContent, id: []const u8, source: Source, limit: usize) Allocator.Error!void {
+    const size = source.body.memory();
+    if (size > limit) return;
+    {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        if (guard.value.entries.getPtr(id)) |entry| {
+            entry.used = guard.value.touch();
+            return;
+        }
+    }
     const key = try self.gpa.dupe(u8, id);
     errdefer self.gpa.free(key);
     const copy = try deep.dupe(self.gpa, source);
@@ -107,18 +120,20 @@ fn putBounded(self: *DeferredContent, id: []const u8, source: Source, limit: usi
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     const state = guard.value;
-    try state.entries.ensureUnusedCapacity(self.gpa, 1);
     if (state.entries.getPtr(id)) |entry| {
         entry.used = state.touch();
         self.gpa.free(key);
         deep.deinit(self.gpa, copy);
         return;
     }
+    try state.entries.ensureUnusedCapacity(self.gpa, 1);
 
-    const size = copy.body.memory();
-    while (state.memory > 0 and state.memory + size > limit) state.evictOldest(self.gpa);
+    while (state.memory > 0 and state.memory + size > limit) state.evictOldest(self.gpa, true);
+    while (state.entries.count() >= max_entries) state.evictOldest(self.gpa, false);
     state.entries.putAssumeCapacityNoClobber(key, .{ .source = copy, .used = state.touch() });
     state.memory += size;
+    assert(state.memory <= limit);
+    assert(state.entries.count() <= max_entries);
 }
 
 /// A copy of the source with this ID in `arena`, or null when none exists.
@@ -416,6 +431,12 @@ test "content in memory is limited and the least recently used is removed first"
     try testing.expectEqualStrings("1234", kept.body.bytes);
     try testing.expect(try store.find(arena, "c") != null);
     try testing.expect(try store.find(arena, "file") != null);
+
+    const oversized: Source = .{ .agent = "s", .mime = "text/plain", .body = .{ .bytes = "123456789" } };
+    try store.putBounded("huge", oversized, 8);
+    try testing.expectEqual(null, try store.find(arena, "huge"));
+    try testing.expect(try store.find(arena, "a") != null);
+    try testing.expect(try store.find(arena, "c") != null);
 }
 
 test "an ID keeps its first source" {

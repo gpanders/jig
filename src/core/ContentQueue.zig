@@ -172,24 +172,17 @@ pub fn read(self: *ContentQueue, core: *Core, reply: Loop.Reply, asked: Read) Al
     const gpa = core.gpa;
     if (asked.options.len > max_options_bytes) return .invalid;
     var arena_state: ArenaAllocator = .init(gpa);
-    errdefer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const source = try core.deferred.find(arena, asked.id) orelse
-        try core.surfaces.findContent(arena, asked.id) orelse {
-        arena_state.deinit();
+    defer arena_state.deinit();
+    const source = try core.deferred.find(arena_state.allocator(), asked.id) orelse
+        try core.surfaces.findContent(arena_state.allocator(), asked.id) orelse
         return .invalid;
-    };
     const lane: Lane = switch (ConverterPool.plan(core.currentRegistry(), source.mime, asked.accept)) {
         .source => .read,
         .convert => .convert,
-        .none => {
-            arena_state.deinit();
-            return .{ .ready = null };
-        },
+        .none => return .{ .ready = null },
     };
     const digest = digestOfRead(asked, source);
     if (lane == .convert) if (try core.converter_pool.lookup(gpa, cache_content, digest)) |hit| {
-        arena_state.deinit();
         const bytes = ConverterPool.sizeOf(hit.mime, hit.value);
         if (std.mem.eql(u8, hit.mime, content.mime_segments)) {
             defer gpa.free(hit.value);
@@ -206,32 +199,9 @@ pub fn read(self: *ContentQueue, core: *Core, reply: Loop.Reply, asked: Read) Al
             .bytes = bytes,
         } };
     };
-    if (self.waiting >= max_waiting) {
-        arena_state.deinit();
-        return .busy;
-    }
-    if (try self.join(gpa, reply, digest)) {
-        arena_state.deinit();
-        return .pending;
-    }
-    const accept = try deep.dupe(arena, asked.accept);
-    const converting: registry.Converter.Request = .{
-        .source = .{ .mime = source.mime },
-        .data = "",
-        .options = if (asked.options.len > 0) try arena.dupe(u8, asked.options) else null,
-        .ui = if (asked.ui.len > 0) try arena.dupe(u8, asked.ui) else null,
-    };
-    const job = try gpa.create(Job);
-    job.* = .{
-        .arena = arena_state,
-        .request = converting,
-        .accept = accept,
-        .agent_id = source.agent,
-        .digest = digest,
-        .lane = lane,
-        .task = .{ .content = .{ .source = source.body } },
-    };
-    arena_state = .init(gpa);
+    if (self.waiting >= max_waiting) return .busy;
+    if (try self.join(gpa, reply, digest)) return .pending;
+    const job = try createRead(gpa, &arena_state, asked, source, lane, digest);
     try self.add(gpa, reply, job);
     return .pending;
 }
@@ -342,8 +312,7 @@ fn create(gpa: Allocator, asked: Asked, digest: ConverterPool.Digest) Allocator.
     var arena_state: ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
-    const accept = try arena.alloc([]const u8, asked.accept.len);
-    for (asked.accept, accept) |mime, *copy| copy.* = try arena.dupe(u8, mime);
+    const accept = try deep.dupe(arena, asked.accept);
     const args = asked.args;
     const converting: registry.Converter.Request = .{
         .source = .{ .lang = try arena.dupe(u8, args.lang) },
@@ -360,6 +329,36 @@ fn create(gpa: Allocator, asked: Asked, digest: ConverterPool.Digest) Allocator.
         .digest = digest,
         .task = .{ .block = null },
     };
+    return job;
+}
+
+fn createRead(
+    gpa: Allocator,
+    arena_state: *ArenaAllocator,
+    asked: Read,
+    source: DeferredContent.Source,
+    lane: Lane,
+    digest: ConverterPool.Digest,
+) Allocator.Error!*Job {
+    const arena = arena_state.allocator();
+    const accept = try deep.dupe(arena, asked.accept);
+    const converting: registry.Converter.Request = .{
+        .source = .{ .mime = source.mime },
+        .data = "",
+        .options = if (asked.options.len > 0) try arena.dupe(u8, asked.options) else null,
+        .ui = if (asked.ui.len > 0) try arena.dupe(u8, asked.ui) else null,
+    };
+    const job = try gpa.create(Job);
+    job.* = .{
+        .arena = arena_state.*,
+        .request = converting,
+        .accept = accept,
+        .agent_id = source.agent,
+        .digest = digest,
+        .lane = lane,
+        .task = .{ .content = .{ .source = source.body } },
+    };
+    arena_state.* = .init(gpa);
     return job;
 }
 
