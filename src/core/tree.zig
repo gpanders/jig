@@ -43,7 +43,7 @@ pub const Refusal = enum {
 pub const Send = struct {
     /// The message starts a run when the recipient is idle.
     wakes: bool = false,
-    /// The message ends the recipient's current turn.
+    /// The message ends the recipient's current step.
     interrupt: bool = false,
     /// The sender may send the message to itself.
     allow_self: bool = false,

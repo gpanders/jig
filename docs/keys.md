@@ -49,7 +49,7 @@ Each UI defines and executes its own actions. Bind them as `<ui>.<action>` (for 
 The TUI has these actions, with their default keys:
 
 - `tui.submit` (`enter`)
-- `tui.submit_now` (`alt+enter`): sends the editor's prompt and interrupts an active turn without an interrupted notice. When the editor is empty, passes through to `send_now`.
+- `tui.submit_now` (`alt+enter`): sends the editor's prompt and interrupts an active step without an interrupted notice. When the editor is empty, passes through to `send_now`.
 - `tui.newline` (`shift+enter`, `ctrl+j`)
 - `tui.cursor_home` (`ctrl+a`), `tui.cursor_end` (`ctrl+e`), `tui.cursor_left` (`ctrl+b`), `tui.cursor_right` (`ctrl+f`), `tui.word_left` (`alt+b`), `tui.word_right` (`alt+f`)
 - `tui.delete_word_back` (`ctrl+w`), `tui.delete_word_forward` (`alt+d`), `tui.delete_to_start` (`ctrl+u`), `tui.delete_to_end` (`ctrl+k`), `tui.delete_forward` (`ctrl+d`)
@@ -124,7 +124,7 @@ Core actions are available only in specific states:
 - `interrupt` (`ctrl+c`, `esc`): available during an active run or while an extension action's function runs. Stops the active run and returns queued prompts to the editor, while background jobs and child agents keep running.
 - `stop` (unbound): available while the agent or an agent below it runs or has running jobs. Ends their runs and stops their jobs. The agent's queued prompts return to the editor.
 - `recall` (`alt+up`): available while the user's prompts are queued. Returns them to the editor while the run continues. Messages from other agents stay in the queue.
-- `send_now` (`alt+enter` when editor is empty): available while prompts are queued during an active run. Interrupts the current turn without a notice and sends queued prompts immediately in the same run.
+- `send_now` (`alt+enter` when editor is empty): available while prompts are queued during an active run. Interrupts the current step without a notice and sends queued prompts immediately in the same run.
 - `compact` (unbound): available while idle with a usable model. Accepts `{ instructions = "..." }` to guide the summary:
 
 ```lua

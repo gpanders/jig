@@ -22,12 +22,12 @@ jig = {}
 ---@field limits? jig.WorkLimits Limits on the child agent's work. A field here replaces that field of the agent definition's `limits`.
 
 ---@class jig.WorkLimits Limits on one period of an agent's work, from when it becomes busy until it is quiescent. When it reaches a limit, the agent stops as if by `ctx.stop`. Agents below it do not inherit the limits.
----@field turns? integer Maximum number of turns. A turn is one model request with its reply and tool calls. Retried requests and compaction do not count.
+---@field steps? integer Maximum number of steps. A step is one model request with its reply and tool calls. Retried requests and compaction do not count.
 ---@field time? number Maximum duration in seconds.
 
 ---@class jig.WorkResult How an agent's work ended.
 ---@field reason "completed"|"failed"|"stopped"|"limit"
----@field limit? "turns"|"time" The limit that ended the work. Set when `reason` is `"limit"`.
+---@field limit? "steps"|"time" The limit that ended the work. Set when `reason` is `"limit"`.
 ---@field text string The agent's last reply, or an empty string. It can be incomplete when `reason` is not `"completed"`.
 ---@field error? string Why the work did not complete.
 
@@ -47,7 +47,7 @@ jig = {}
 ---@field data? any Structured JSON data kept in the entry. It is never serialized into model context or shown to the user.
 ---@field to? string|string[] Recipients: agent IDs or `/N` shorthand (`/0` for root). Defaults to this context's agent, or the root agent when the context has no agent.
 ---@field visibility? "both"|"user"|"agent" Who receives `text`. Defaults to `"both"`. Requires `text`. Data is always retained in history.
----@field delivery? "interrupt"|"queue"|"defer" How the model receives `text`. `"queue"` (default) delivers it before the recipient's next request and starts an idle recipient. `"defer"` waits for the recipient's next run. `"interrupt"` ends the recipient's current turn. Only an entry whose text the model receives may set it. An agent may interrupt only itself or agents below it.
+---@field delivery? "interrupt"|"queue"|"defer" How the model receives `text`. `"queue"` (default) delivers it before the recipient's next request and starts an idle recipient. `"defer"` waits for the recipient's next run. `"interrupt"` ends the recipient's current step. Only an entry whose text the model receives may set it. An agent may interrupt only itself or agents below it.
 
 ---@class jig.UsageOptions Options passed to `ctx.usage`.
 ---@field include_children? boolean Whether to include descendant agents in token and cost totals. Defaults to `true`.
@@ -201,20 +201,20 @@ jig = {}
 
 ---@alias jig.ToolVisibility "both"|"direct"|"lua"|"deferred"
 
----@class jig.PromptTool Summary of one tool offered on a turn, passed to `prompt(ctx)`.
+---@class jig.PromptTool Summary of one tool offered on a step, passed to `prompt(ctx)`.
 ---@field description string Tool description.
 ---@field visibility jig.ToolVisibility Where the tool is offered.
 ---@field background boolean Whether calls of the tool can run as background jobs.
 
 ---@class jig.PromptContext Context passed to a dynamic `prompt(ctx)` function on `jig.tool`.
----@field tools table<string, jig.PromptTool|table<string, jig.PromptTool>> Tools offered on this turn, keyed by name.
+---@field tools table<string, jig.PromptTool|table<string, jig.PromptTool>> Tools offered on this step, keyed by name.
 
 ---@class jig.Tool
 ---@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `icon`, `prompt`, `parameters`, `result`, `visibility`, `background`, `step`, `rendercall`, `renderresult`, and `renderprogress`).
 ---@field name? string Standalone name or `namespace.name`. Required unless `extends` is set (defaults to the extended tool's name). Reusing an existing name replaces that tool.
 ---@field description? string Tool description sent to the model.
 ---@field icon? string|false Opaque UI icon name for calls of this tool. Pass `false` to clear an inherited icon.
----@field prompt? string[]|fun(ctx: jig.PromptContext): string[]? Markdown guideline lines added as bullets to the system prompt while registered, or a function that builds them from the tools offered on each turn.
+---@field prompt? string[]|fun(ctx: jig.PromptContext): string[]? Markdown guideline lines added as bullets to the system prompt while registered, or a function that builds them from the tools offered on each step.
 ---@field parameters? table JSON Schema object for tool arguments. Each object schema's `properties` keys serialize in `required` order first, then remaining keys alphabetically. A property can set `visibility` to `"both"` (default) or `"lua"`. A `"lua"` property is left out of the schema sent to the model. A `background` property must be a boolean. Omit the flag to start a job only when a step returns both a result and state.
 ---@field result? table JSON Schema for the final result, emitted in the tool's Lua stubs.
 ---@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"lua"` (inside `lua` only), or `"deferred"` (hidden until discovered).
@@ -248,18 +248,18 @@ jig.tool.namespaces = {}
 ---@field parameters table JSON Schema object for tool arguments.
 ---@field prompt string[] Guidelines added to the system prompt.
 
----@class jig.event.TurnMessage Message appended to one turn without entering history or UI transcripts.
+---@class jig.event.StepMessage Message appended to one step without entering history or UI transcripts.
 ---@field name? string `namespace.name`. The `jig` namespace is reserved.
 ---@field text string Text sent to the model.
 
----@class jig.event.TurnStart
----@field turn integer The current turn. The first turn after the agent was quiescent is 1. `ctx.agent.limits.turns` holds the turn limit, if any.
----@field prompt table<string, jig.Section> System prompt sections for the turn. `jig` contains Jig's own sections: lines are the base prompt and subsections are `agents`, `context`, `directory`, `docs`, `sandbox` and `skills`. After hooks run, Jig adds `tools` to `jig`.
----@field tools table<string, jig.event.Tool> Offered tools keyed by name. Set a tool to nil to omit it from the turn. Hooks cannot add new tools.
----@field messages (string|jig.event.TurnMessage)[] Messages appended at the tail of this turn only. Never stored in history or shown in UIs. A string is a message without a name.
+---@class jig.event.StepStart
+---@field step integer The current step. The first step after the agent was quiescent is 1. `ctx.agent.limits.steps` holds the step limit, if any.
+---@field prompt table<string, jig.Section> System prompt sections for the step. `jig` contains Jig's own sections: lines are the base prompt and subsections are `agents`, `context`, `directory`, `docs`, `sandbox` and `skills`. After hooks run, Jig adds `tools` to `jig`.
+---@field tools table<string, jig.event.Tool> Offered tools keyed by name. Set a tool to nil to omit it from the step. Hooks cannot add new tools.
+---@field messages (string|jig.event.StepMessage)[] Messages appended at the tail of this step only. Never stored in history or shown in UIs. A string is a message without a name.
 
----@class jig.event.TurnEnd
----@field usage? jig.ModelUsage Tokens from the final model request in this turn.
+---@class jig.event.StepEnd
+---@field usage? jig.ModelUsage Tokens from the final model request in this step.
 
 ---@class jig.Call
 ---@field id? string
@@ -279,7 +279,7 @@ jig.tool.namespaces = {}
 
 ---@class jig.event.AgentQuiescent
 ---@field reason "completed"|"failed"|"stopped"|"limit" How the agent's work ended.
----@field limit? "turns"|"time" The limit that ended the work. Set when `reason` is `"limit"`.
+---@field limit? "steps"|"time" The limit that ended the work. Set when `reason` is `"limit"`.
 
 ---@class jig.event.RunStart
 
@@ -335,10 +335,10 @@ function jig.converter(converter) end
 ---`"namespace.name"` with lowercase identifier segments; the `"jig"` namespace
 ---is reserved.
 ---
----`turn_start` runs before each turn's model request and can edit sections in
+---`step_start` runs before each step's model request and can edit sections in
 ---`event.prompt`, tools in `event.tools`, and the messages appended to the
----request in `event.messages` for that turn.
----`turn_end` runs when a turn ends, after the model's reply and any tool calls
+---request in `event.messages` for that step.
+---`step_end` runs when a step ends, after the model's reply and any tool calls
 ---finish, including after an interrupt.
 ---`tool_call` can return a string reason to block the call, or a dialog
 ---handle to wait for user input. A cancelled dialog or failing callback blocks
@@ -364,8 +364,8 @@ function jig.converter(converter) end
 ---`ui_attach` runs when a UI attaches and can change `event.options`.
 ---`change_directory` runs after an agent moves to another directory with the
 ---cd tool, or after a UI moves it.
----@overload fun(event: "turn_start", hook: fun(ctx: jig.Context, event: jig.event.TurnStart))
----@overload fun(event: "turn_end", hook: fun(ctx: jig.Context, event: jig.event.TurnEnd))
+---@overload fun(event: "step_start", hook: fun(ctx: jig.Context, event: jig.event.StepStart))
+---@overload fun(event: "step_end", hook: fun(ctx: jig.Context, event: jig.event.StepEnd))
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Dialog)?)
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, event: jig.event.ToolResult))
 ---@overload fun(event: "agent_spawn", hook: fun(ctx: jig.Context, event: jig.event.AgentSpawn))
@@ -377,7 +377,7 @@ function jig.converter(converter) end
 ---@overload fun(event: "change_directory", hook: fun(ctx: jig.Context, event: jig.event.ChangeDirectory))
 ---@overload fun(event: "surface_view", hook: fun(ctx: jig.Context, event: jig.event.SurfaceView))
 ---@overload fun(event: string, hook: fun(ctx: jig.Context, event: table))
----@param event "turn_start"|"turn_end"|"tool_call"|"tool_result"|"agent_spawn"|"agent_quiescent"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|"surface_view"|string
+---@param event "step_start"|"step_end"|"tool_call"|"tool_result"|"agent_spawn"|"agent_quiescent"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|"surface_view"|string
 ---@param hook function
 function jig.on(event, hook) end
 

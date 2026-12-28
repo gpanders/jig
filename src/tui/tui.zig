@@ -3466,8 +3466,8 @@ pub const Tui = struct {
         reason: []const u8,
     ) ![]const u8 {
         if (state == .forcing) return "Forcing restart…";
-        if (std.mem.eql(u8, reason, "end of turn")) {
-            return "Restarting at end of turn (Ctrl+Shift+R to force · Esc to cancel)";
+        if (std.mem.eql(u8, reason, "end of step")) {
+            return "Restarting at end of step (Ctrl+Shift+R to force · Esc to cancel)";
         }
         return arena.print("Restarting after {s} (Ctrl+Shift+R to force · Esc to cancel)", .{reason});
     }
@@ -13193,13 +13193,13 @@ test "ctrl+shift+r requests restart and exits TUI once answered" {
     try testing.expect(try latched.tui.handle(.{ .core = .{ .message = .{ .response = .{
         .id = first.id,
         .outcome = .{ .result = .{ .restart = .{
-            .pending = try testing.allocator.dupe(u8, "end of turn"),
+            .pending = try testing.allocator.dupe(u8, "end of step"),
         } } },
     } } } }));
     try testing.expect(latched.tui.outcome != .restart);
     try testing.expect(latched.tui.canRequest());
     try testing.expectEqual(.waiting, latched.tui.restart_state);
-    try testing.expectEqualStrings("end of turn", latched.tui.restart_reason.?);
+    try testing.expectEqualStrings("end of step", latched.tui.restart_reason.?);
 
     try testing.expect(try latched.tui.handle(restart_key));
     const second = latched.sent.requests.items[latched.sent.requests.items.len - 1];

@@ -15,15 +15,15 @@ fn catalog(script: []const u8) bool {
 }
 
 pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !void {
-    const work_counts = try arena.alloc(u32, session.turns.len);
-    const discovery = try arena.alloc(u32, session.turns.len);
-    const polls = try arena.alloc(u32, session.turns.len);
+    const work_counts = try arena.alloc(u32, session.steps.len);
+    const discovery = try arena.alloc(u32, session.steps.len);
+    const polls = try arena.alloc(u32, session.steps.len);
     @memset(work_counts, 0);
     @memset(discovery, 0);
     @memset(polls, 0);
     var job_completion: std.AutoHashMapUnmanaged(u64, u32) = .empty;
     for (session.calls) |call| {
-        if (call.parent == null and !call.isUi()) work_counts[call.turn] += 1;
+        if (call.parent == null and !call.isUi()) work_counts[call.step] += 1;
         if (call.facts.job) |job| {
             if (call.completion) |done_id| {
                 if (!std.mem.startsWith(u8, call.name, "job__")) try job_completion.put(arena, job, done_id);
@@ -34,7 +34,7 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
     var described_tools: std.StringHashMapUnmanaged(void) = .empty;
     var compaction_idx: usize = 0;
     for (session.calls) |call| {
-        while (compaction_idx < session.compactions.len and call.turn >= session.compactions[compaction_idx]) {
+        while (compaction_idx < session.compactions.len and call.step >= session.compactions[compaction_idx]) {
             described_tools.clearRetainingCapacity();
             compaction_idx += 1;
         }
@@ -57,10 +57,10 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
             try Episode.add(arena, out, .wait_timeout, call, 1);
         if (call.is("lua")) {
             try recordDescribed(arena, &described_tools, args.script);
-            if (catalog(args.script)) discovery[call.turn] += 1;
+            if (catalog(args.script)) discovery[call.step] += 1;
         }
         if ((call.is("job__status") or call.is("job__output")) and isPollingJob(call, job_completion))
-            polls[call.turn] += 1;
+            polls[call.step] += 1;
         if (!call.parsed) continue;
         if (call.is("read")) {
             if (args.limit) |limit| {
@@ -78,15 +78,15 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
     }
     var last: ?u32 = null;
     for (session.calls) |call| {
-        if (call.parent != null or call.isUi() or call.turn == last) continue;
-        last = call.turn;
-        const n = work_counts[call.turn];
+        if (call.parent != null or call.isUi() or call.step == last) continue;
+        last = call.step;
+        const n = work_counts[call.step];
         if (n == 0) continue;
-        if (discovery[call.turn] == n) {
+        if (discovery[call.step] == n) {
             try Episode.add(arena, out, .catalog, call, 1);
             continue;
         }
-        if (polls[call.turn] == n) {
+        if (polls[call.step] == n) {
             try Episode.add(arena, out, .poll, call, 1);
             continue;
         }
@@ -113,7 +113,7 @@ test "poll skips completed job__output, described_error resets at compaction, sh
     const a = memory.allocator();
     const session: Session = .{
         .compactions = &.{2},
-        .turns = &.{
+        .steps = &.{
             .{ .id = 0, .model = "m", .time = 1, .count = 2 },
             .{ .id = 1, .model = "m", .time = 2, .count = 2 },
             .{ .id = 2, .model = "m", .time = 3, .count = 1 },
@@ -121,7 +121,7 @@ test "poll skips completed job__output, described_error resets at compaction, sh
         },
         .calls = &.{
             .{
-                .turn = 0,
+                .step = 0,
                 .id = "sp0",
                 .name = "agent__spawn",
                 .facts = .{ .recorded = true, .job = 1 },
@@ -130,7 +130,7 @@ test "poll skips completed job__output, described_error resets at compaction, sh
                 .failed = false,
             },
             .{
-                .turn = 0,
+                .step = 0,
                 .id = "l0",
                 .name = "lua",
                 .input = .{ .script = "print(jig.catalog.describe('svc.get'))" },
@@ -138,7 +138,7 @@ test "poll skips completed job__output, described_error resets at compaction, sh
                 .failed = false,
             },
             .{
-                .turn = 1,
+                .step = 1,
                 .id = "o1",
                 .name = "job__output",
                 .input = .{ .id = 1 },
@@ -148,7 +148,7 @@ test "poll skips completed job__output, described_error resets at compaction, sh
                 .failed = false,
             },
             .{
-                .turn = 1,
+                .step = 1,
                 .id = "w1",
                 .name = "job__wait",
                 .input = .{ .id = 2, .timeout = 5 },
@@ -158,7 +158,7 @@ test "poll skips completed job__output, described_error resets at compaction, sh
                 .failed = false,
             },
             .{
-                .turn = 1,
+                .step = 1,
                 .id = "n1",
                 .name = "svc__get",
                 .parent = "l0",
@@ -166,7 +166,7 @@ test "poll skips completed job__output, described_error resets at compaction, sh
                 .text = "token has expired",
             },
             .{
-                .turn = 2,
+                .step = 2,
                 .id = "l2",
                 .name = "lua",
                 .input = .{ .script = "jig.tools.svc.get({})" },
@@ -174,7 +174,7 @@ test "poll skips completed job__output, described_error resets at compaction, sh
                 .failed = false,
             },
             .{
-                .turn = 2,
+                .step = 2,
                 .id = "n2",
                 .name = "svc__get",
                 .parent = "l2",
@@ -182,7 +182,7 @@ test "poll skips completed job__output, described_error resets at compaction, sh
                 .text = "Input validation error: Invalid arguments for tool get: id missing",
             },
             .{
-                .turn = 3,
+                .step = 3,
                 .id = "o3",
                 .name = "job__output",
                 .input = .{ .id = 1 },
@@ -200,7 +200,7 @@ test "poll skips completed job__output, described_error resets at compaction, sh
     var wait_timeouts: usize = 0;
     for (list.items) |item| {
         if (item.kind == .poll) {
-            try std.testing.expectEqual(3, item.call.turn);
+            try std.testing.expectEqual(3, item.call.step);
             polls_n += 1;
         }
         if (item.kind == .described_error) described_errs += 1;
@@ -299,43 +299,43 @@ test "unavailable arguments do not count as a default read limit" {
     defer memory.deinit();
     var list: Episode.List = .empty;
     try detect(memory.allocator(), .{
-        .turns = &.{.{ .model = "m", .id = 1, .time = 0, .count = 1 }},
-        .calls = &.{.{ .name = "read", .id = "a", .turn = 0 }},
+        .steps = &.{.{ .model = "m", .id = 1, .time = 0, .count = 1 }},
+        .calls = &.{.{ .name = "read", .id = "a", .step = 0 }},
     }, &list);
     for (list.items) |item| try std.testing.expect(item.kind != .read_default);
 }
 
-test "status batching preserves catalog/poll turns and cross-turn describe associates later calls" {
+test "status batching preserves catalog/poll steps and cross-step describe associates later calls" {
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     const session: Session = .{
-        .turns = &.{
+        .steps = &.{
             .{ .id = 0, .model = "m", .time = 1, .count = 2 },
             .{ .id = 1, .model = "m", .time = 2, .count = 2 },
             .{ .id = 2, .model = "m", .time = 3, .count = 1 },
         },
         .calls = &.{
-            .{ .turn = 0, .id = "s0", .name = "status", .failed = false },
+            .{ .step = 0, .id = "s0", .name = "status", .failed = false },
             .{
-                .turn = 0,
+                .step = 0,
                 .id = "l0",
                 .name = "lua",
                 .input = .{ .script = "print(jig.catalog.describe('sample.lookup'))" },
                 .parsed = true,
                 .failed = false,
             },
-            .{ .turn = 1, .id = "s1", .name = "status", .failed = false },
-            .{ .turn = 1, .id = "j1", .name = "job__status", .failed = false },
+            .{ .step = 1, .id = "s1", .name = "status", .failed = false },
+            .{ .step = 1, .id = "j1", .name = "job__status", .failed = false },
             .{
-                .turn = 2,
+                .step = 2,
                 .id = "l2",
                 .name = "lua",
                 .input = .{ .script = "jig.tools.sample.lookup({})" },
                 .parsed = true,
                 .failed = false,
             },
-            .{ .turn = 2, .id = "n2", .name = "sample__lookup", .parent = "l2", .failed = false },
+            .{ .step = 2, .id = "n2", .name = "sample__lookup", .parent = "l2", .failed = false },
         },
     };
     var list: Episode.List = .empty;
@@ -359,12 +359,12 @@ test "cd_prefix skips shell variables and activity records truncated, wait_timeo
     defer memory.deinit();
     const a = memory.allocator();
     const session: Session = .{
-        .turns = &.{
+        .steps = &.{
             .{ .id = 0, .model = "m", .time = 1, .count = 4 },
         },
         .calls = &.{
             .{
-                .turn = 0,
+                .step = 0,
                 .id = "b0",
                 .name = "bash",
                 .input = .{ .command = "cd $TMPDIR && ls" },
@@ -372,7 +372,7 @@ test "cd_prefix skips shell variables and activity records truncated, wait_timeo
                 .failed = false,
             },
             .{
-                .turn = 0,
+                .step = 0,
                 .id = "b1",
                 .name = "bash",
                 .input = .{ .command = "cd ~/proj && sleep 5 && echo ok" },
@@ -381,7 +381,7 @@ test "cd_prefix skips shell variables and activity records truncated, wait_timeo
                 .text = "[12000 earlier bytes omitted]\nok",
             },
             .{
-                .turn = 0,
+                .step = 0,
                 .id = "w0",
                 .name = "job__wait",
                 .parsed = true,
@@ -389,7 +389,7 @@ test "cd_prefix skips shell variables and activity records truncated, wait_timeo
                 .text = "[job 3 is still running after waiting 30s]",
             },
             .{
-                .turn = 0,
+                .step = 0,
                 .id = "r0",
                 .name = "read",
                 .input = .{ .path = "a.zig", .limit = 50 },
@@ -398,7 +398,7 @@ test "cd_prefix skips shell variables and activity records truncated, wait_timeo
                 .facts = .{ .recorded = true, .truncated = true },
             },
             .{
-                .turn = 0,
+                .step = 0,
                 .id = "m0",
                 .name = "api__list",
                 .parent = "l0",

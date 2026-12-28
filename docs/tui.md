@@ -27,7 +27,7 @@ When a run is active, Jig waits for the agents to pause before it restarts. Pres
 | Key | Action |
 | --- | --- |
 | `enter` | Send the prompt (queues if a run is active). |
-| `alt+enter` | Interrupt the active turn and send the prompt now (or send queued prompts if the editor is empty). |
+| `alt+enter` | Interrupt the active step and send the prompt now (or send queued prompts if the editor is empty). |
 | `shift+enter`, `ctrl+j` | Insert a new line. |
 | `esc` | Stop the active run or any running extension action. |
 | `alt+up` | Return your queued prompts to the editor without stopping the run. |
@@ -61,7 +61,7 @@ See [Keys and actions](keys.md) to change bindings or add custom actions.
 
 ## Queued prompts
 
-Press `alt+enter` with a prompt in the editor to interrupt the current turn and send it immediately without an interrupted notice. With prompts already queued, press `alt+enter` (with an empty editor) to send them now, press `alt+up` to move them back into the editor while the run continues, or press `esc` to stop the run and return them to the editor.
+Press `alt+enter` with a prompt in the editor to interrupt the current step and send it immediately without an interrupted notice. With prompts already queued, press `alt+enter` (with an empty editor) to send them now, press `alt+up` to move them back into the editor while the run continues, or press `esc` to stop the run and return them to the editor.
 
 ## Transcript
 
@@ -172,7 +172,7 @@ The table lists the template variables. In an editor border, per-agent variables
 | `$thinking` | The agent's thinking level, or empty when its model does not reason. |
 | `$usage.input`, `$usage.output`, `$usage.cache_read`, `$usage.cache_write` | Formatted token counts for the agent and its child agents, or empty when zero. |
 | `$usage.cache_hit` | Integer cache hit percentage, or empty with no prompt tokens. |
-| `$usage.cost` | USD cost for the agent and its child agents (`"0.012"` or `"0.012+"` with unpriced turns), or empty when zero. |
+| `$usage.cost` | USD cost for the agent and its child agents (`"0.012"` or `"0.012+"` with unpriced steps), or empty when zero. |
 | `$usage.context.tokens`, `$usage.context.window`, `$usage.context.percent`, `$usage.context.pill`, `$usage.context.ring` | The agent's context size after its last request, its model's window, the percentage, a horizontal progress pill icon, and a radial progress ring icon. |
 | `$usage.context.role` | `"normal"`, `"warning"` (>70%), or `"error"` (>90%). |
 | `$activity.text`, `$activity.progress` | Current activity label and integer progress percentage. |

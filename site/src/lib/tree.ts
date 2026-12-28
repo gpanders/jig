@@ -50,7 +50,7 @@ export class Tree {
     return this.#view(this.#exports.prompt(agent));
   }
 
-  /** Agent `from` sends a message to `to`. With `now`, it ends the recipient's turn. */
+  /** Agent `from` sends a message to `to`. With `now`, it ends the recipient's step. */
   message(from: number, to: number, now = false): View {
     return this.#view(this.#exports.message(from, to, now ? 1 : 0));
   }

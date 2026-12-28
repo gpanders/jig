@@ -76,7 +76,7 @@ test "a trial keeps the agent's journal, its work, and the result of the check" 
     var it = kept.iterate();
     while (try it.next(io)) |entry| try std.testing.expect(std.mem.find(u8, entry.name, "jig-trial") == null);
     const session: Session = try .load(a, io, try findJournal(a, io, out));
-    try std.testing.expectEqual(1, session.turns.len);
+    try std.testing.expectEqual(1, session.steps.len);
     try Dir.cwd().access(io, try a.print("{s}/work", .{out}), .{});
 }
 
@@ -390,8 +390,8 @@ fn readReview(
     defer result.cost_usd = cost(a, io, plan.reviewer, dir, seen);
     try box.work(a, io, plan.reviewer, prompt, dir, budget, &seen);
     const session: Session = try .load(a, io, try findJournal(a, io, dir));
-    if (session.turns.len == 0) return error.BadReview;
-    return Review.parse(a, session.turns[session.turns.len - 1].text, trial.turns.len);
+    if (session.steps.len == 0) return error.BadReview;
+    return Review.parse(a, session.steps[session.steps.len - 1].text, trial.steps.len);
 }
 
 /// The journal of the trial in the directory `out`.

@@ -131,8 +131,8 @@ work_timer: GraceTimer = .{},
 ephemeral_agents: u32 = 0,
 /// The highest agent number that `Journal.saveAgentNumber` saved.
 saved_number: u32 = 0,
-/// Whether an agent waits to be stopped because it used its last turn.
-turn_limit_reached: bool = false,
+/// Whether an agent waits to be stopped because it used its last step.
+step_limit_reached: bool = false,
 /// When the loop started, in Unix milliseconds.
 started_ms: i64 = 0,
 
@@ -1449,12 +1449,12 @@ pub const Node = struct {
     /// The time from when an agent becomes busy until it is quiescent.
     const Work = struct {
         active: bool = false,
-        /// Turns started. The first is 1.
-        turn: u32 = 0,
+        /// Steps started. The first is 1.
+        step: u32 = 0,
         /// Awake timestamp of its time limit.
         due_ns: ?i96 = null,
-        /// Whether the next turn would pass the turn limit.
-        out_of_turns: bool = false,
+        /// Whether the next step would pass the step limit.
+        out_of_steps: bool = false,
         /// The limit that ended it.
         limit: ?agents.WorkLimits.Kind = null,
     };
@@ -1815,7 +1815,7 @@ pub fn main(core: *Core, root: *Session) void {
     self.publish();
     self.syncAllIdleCompress();
     while (self.shouldContinue()) {
-        self.stopOutOfTurns();
+        self.stopOutOfSteps();
         self.unloadQuiescent();
         self.removeEphemeral();
         self.maybeReclaimReload();
@@ -3597,7 +3597,7 @@ fn interruptStopped(self: *Loop, stopped: Tree.Stopped) void {
     }
 }
 
-/// Interrupts `agent`'s active turn without a notice so newly queued input runs
+/// Interrupts `agent`'s active step without a notice so newly queued input runs
 /// immediately in the same run. False when `agent` is idle or already stopping.
 fn steer(self: *Loop, agent: *Node) bool {
     const machine = agent.machine();
@@ -4831,7 +4831,7 @@ fn formatRestartReason(self: *const Loop, buf: *[128]u8) []const u8 {
     if (self.restart_forced) return "";
     const blocking_jobs = self.core.jobs.runningUnresumable();
     const busy_run = self.anyRuns() or self.anyCompacting();
-    if (busy_run and blocking_jobs == 0) return "end of turn";
+    if (busy_run and blocking_jobs == 0) return "end of step";
     if (blocking_jobs > 0) {
         return std.mem.print(buf, "{d} background {s}", .{
             blocking_jobs,
@@ -6368,7 +6368,7 @@ fn addEvents(self: *Loop, agent: *Node) !void {
 }
 
 /// Takes the session of `spawn`, adds its agent to the tree, and delivers its
-/// initial task in the same turn so concurrent spawns cannot bypass
+/// initial task in the same step so concurrent spawns cannot bypass
 /// `jig.limits.agents`.
 fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     const core = self.core;
@@ -6756,9 +6756,9 @@ fn setFact(agent: *Node, event: Agent.Event) void {
     assert(out.items.len == 0);
 }
 
-/// Whether `agent`'s run repeats its current turn's request after a
+/// Whether `agent`'s run repeats its current step's request after a
 /// compaction made it shorter.
-fn repeatsTurn(agent: *const Node) bool {
+fn repeatsStep(agent: *const Node) bool {
     return switch (agent.machine().state) {
         .running => |run| run.overflowed,
         .idle, .starting, .before_end, .ending => false,
@@ -6775,7 +6775,7 @@ fn beginWork(self: *Loop, agent: *Node) void {
 
 fn endWork(self: *Loop, agent: *Node) void {
     agent.work.active = false;
-    agent.work.out_of_turns = false;
+    agent.work.out_of_steps = false;
     if (agent.work.due_ns == null) return;
     agent.work.due_ns = null;
     self.syncWorkTimer();
@@ -6801,19 +6801,19 @@ fn stopAtLimit(self: *Loop, agent: *Node, limit: agents.WorkLimits.Kind) void {
 
 fn limitText(limit: agents.WorkLimits.Kind) []const u8 {
     return switch (limit) {
-        .turns => "the agent reached its turn limit",
+        .steps => "the agent reached its step limit",
         .time => "the agent reached its time limit",
     };
 }
 
-fn stopOutOfTurns(self: *Loop) void {
-    if (!self.turn_limit_reached) return;
-    self.turn_limit_reached = false;
+fn stopOutOfSteps(self: *Loop) void {
+    if (!self.step_limit_reached) return;
+    self.step_limit_reached = false;
     var all = self.tree.iterate();
     while (all.next()) |agent| {
-        if (!agent.work.out_of_turns) continue;
-        agent.work.out_of_turns = false;
-        self.stopAtLimit(agent, .turns);
+        if (!agent.work.out_of_steps) continue;
+        agent.work.out_of_steps = false;
+        self.stopAtLimit(agent, .steps);
     }
 }
 
@@ -7226,14 +7226,14 @@ fn executeRun(
         .compact, .wait_tools, .prepare, .stream, .wait_retry => {
             if (command == .prepare) {
                 _ = ensureFreshPlace(agent);
-                if (!repeatsTurn(agent)) agent.work.turn += 1;
-                agent.session.require().turn = agent.work.turn;
+                if (!repeatsStep(agent)) agent.work.step += 1;
+                agent.session.require().step = agent.work.step;
             }
             if (self.runCommand(agent, command)) |event| return .{ .run = event };
             return null;
         },
-        .end_turn => {
-            if (!self.core.currentRegistry().hasTurnEnd()) return .{ .run = .turn_ended };
+        .end_step => {
+            if (!self.core.currentRegistry().hasStepEnd()) return .{ .run = .step_ended };
             if (self.runCommand(agent, command)) |event| return .{ .run = event };
             return null;
         },
@@ -7264,10 +7264,10 @@ fn executeRun(
         .add_events => self.addEvents(agent) catch return self.runOutOfMemory(agent, remaining),
         .check_model => {
             const session = agent.session.require();
-            if (!repeatsTurn(agent)) if (session.agentDefinition().limits.turns) |most| {
-                if (agent.work.turn >= most) {
-                    agent.work.out_of_turns = true;
-                    self.turn_limit_reached = true;
+            if (!repeatsStep(agent)) if (session.agentDefinition().limits.steps) |most| {
+                if (agent.work.step >= most) {
+                    agent.work.out_of_steps = true;
+                    self.step_limit_reached = true;
                     return null;
                 }
             };
@@ -7624,7 +7624,7 @@ fn checkModelAgain(self: *Loop) void {
         defer self.tree.unlockPointers();
         var all = self.tree.iterate();
         while (all.next()) |agent| {
-            if (agent.work.out_of_turns) continue;
+            if (agent.work.out_of_steps) continue;
             const run = agent.currentRunConst() orelse continue;
             if (run.state != .waiting_model) continue;
             self.advanceAgent(agent, .{ .run = .{ .model = agent.session.require().checkModel() } });

@@ -162,8 +162,8 @@ caller: ?[]const u8 = null,
 call_id: []const u8 = "",
 /// How many agents sit above the session's agent. The root session is at 0.
 depth: u32 = 0,
-/// The current turn of the agent's work, from 1. 0 before the first turn.
-turn: u32 = 0,
+/// The current step of the agent's work, from 1. 0 before the first step.
+step: u32 = 0,
 /// Unix milliseconds when this session was last active, loaded from its journal.
 last_active_ms: i64 = 0,
 /// A child agent session's last problem, for its result.
@@ -607,8 +607,8 @@ fn record(self: *Session) u32 {
         .depth = self.depth,
         .call = self.call_id,
         .limits = if (self.agent) |def|
-            if (def.limits.turns != null or def.limits.time != null)
-                .{ .turns = def.limits.turns, .time = def.limits.time }
+            if (def.limits.steps != null or def.limits.time != null)
+                .{ .steps = def.limits.steps, .time = def.limits.time }
             else
                 null
         else
@@ -1234,7 +1234,7 @@ fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
 }
 
 /// The prompt of a request about `run`. When `run_hooks` is true, applies
-/// `turn_start` hooks. In `arena`.
+/// `step_start` hooks. In `arena`.
 fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Context.Metadata, run_hooks: bool) !Prompt {
     const span = trace.begin("agent.build_prompt");
     defer span.end();
@@ -1255,7 +1255,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
         .sections = sections,
         .tools = try self.toolSet(arena),
         .run = run,
-        .turn = self.turn,
+        .step = self.step,
         .abort = &self.abort,
     };
     const initial_names: []const []const u8 = if (run_hooks)
@@ -1264,9 +1264,9 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
         &.{};
     const reg = core.currentRegistry();
     const shown = if (run_hooks) blk: {
-        const hooks = trace.begin("agent.turn_start");
+        const hooks = trace.begin("agent.step_start");
         defer hooks.end();
-        break :blk reg.turnStart(arena, initial, self.notifier());
+        break :blk reg.stepStart(arena, initial, self.notifier());
     } else initial;
     var removed: std.ArrayList([]const u8) = .empty;
     for (initial_names) |name| {
@@ -1336,7 +1336,7 @@ pub const Prompt = struct {
     system_static_len: usize = 0,
     /// Direct tools sent to the model provider (`visibility.inDirect()`).
     tools: tools.Set = .empty,
-    /// Access policy for nested tool lookups during this turn.
+    /// Access policy for nested tool lookups during this step.
     policy: tools.Policy = .{},
     /// Messages appended at the tail of this request only.
     messages: []const provider.Posted = &.{},
@@ -1402,9 +1402,9 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
             try self.prepare(ctx);
             return .prepared;
         },
-        .end_turn => {
-            self.endTurn(ctx);
-            return .turn_ended;
+        .end_step => {
+            self.endStep(ctx);
+            return .step_ended;
         },
         .stream => return .{ .streamed = try self.streamReply(ctx) },
         .record_usage => if (ctx.stream.?.usage) |usage| {
@@ -1521,15 +1521,15 @@ fn prepare(self: *Session, ctx: *RunContext) !void {
     ctx.prompt = try self.buildPrompt(ctx.prompt_arena.allocator(), run, true);
 }
 
-fn endTurn(self: *Session, ctx: *RunContext) void {
+fn endStep(self: *Session, ctx: *RunContext) void {
     const core = self.core;
-    const hooks = trace.begin("agent.turn_end");
+    const hooks = trace.begin("agent.step_end");
     defer hooks.end();
     const now = ctx.now;
     const run = self.metadataWith(.{ .entry = now.entry, .name = now.name, .level = now.selection.level });
     var about = run;
     about.request_usage = ctx.request_usage;
-    core.currentRegistry().turnEnd(about, self.notifier());
+    core.currentRegistry().stepEnd(about, self.notifier());
 }
 
 fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
@@ -1895,7 +1895,7 @@ fn callContext(
 }
 
 /// A snapshotted context in `arena` for a job of this agent that resumes
-/// outside a turn. Pair a returned context with `release`.
+/// outside a step. Pair a returned context with `release`.
 pub fn resumeContext(
     self: *Session,
     arena: std.mem.Allocator,
@@ -2567,7 +2567,7 @@ pub fn recordWarmUsage(self: *Session, name: []const u8, context_window: u32, us
     if (self.core.addUsage(self.id, name, usage, context)) |found| self.send(.{ .usage = found });
 }
 
-/// Records the usage of a model request made outside a turn.
+/// Records the usage of a model request made outside a step.
 pub fn recordAuxiliaryUsage(self: *Session, used: Core.AuxiliaryUsage) void {
     if (self.recorder()) |journal| self.keep(journal.auxiliaryUsage(used.model, used.usage, used.cost_usd, used.time));
 }
@@ -2596,11 +2596,11 @@ fn reportUsage(
     name: []const u8,
     usage: provider.Usage,
     context_tokens: u64,
-    turn: bool,
+    step: bool,
 ) void {
     if (self.recorder()) |journal| {
         const usd = if (model.cost) |prices| meter.cost(prices, usage) else null;
-        self.keep(journal.writeUsage(name, usage, turn, usd));
+        self.keep(journal.writeUsage(name, usage, step, usd));
     }
     const context: Core.ContextSize = .{ .tokens = context_tokens, .window = model.context_window };
     if (self.core.addUsage(self.id, name, usage, context)) |found| self.send(.{ .usage = found });

@@ -22,7 +22,7 @@ The figure below runs the real journal on a simulated disk. The disk writes in 1
 
 A session can grow large. jig never reads all of it into memory to show it.
 
-To replay, jig records where each record of the active path starts. While the journal is open, jig keeps this index and extends it, so a later page does not scan the file again. Jig then parses only the page that the client requested. A page always starts at a turn boundary, so a tool result is never shown without its call.
+To replay, jig records where each record of the active path starts. While the journal is open, jig keeps this index and extends it, so a later page does not scan the file again. Jig then parses only the page that the client requested. A page always starts at a step boundary, so a tool result is never shown without its call.
 
 A quiescent child agent can release its conversation from memory (section 4). The journal holds it, and jig reads it back when the child receives more work.
 
@@ -32,7 +32,7 @@ After an agent remains quiescent for 5 minutes (and is not cache-warming), jig t
 
 A restart has two forms. When only the configuration changed, the core reloads `init.lua`, prompts, and skills in place. Running turns and jobs continue. When the `jig` executable or a setting that affects the whole process changed, the core replaces itself with the new executable and continues the session from the journal.
 
-The core replaces itself only at a safe point, where no agent is in the middle of a turn. If agents are busy, the restart waits. Each busy agent pauses at the end of its current turn. A background job that can continue from a saved step, such as a job that waits for a child agent, does not block the restart (section 8). Other jobs must finish first. The user can cancel the waiting restart, or force it and interrupt the work.
+The core replaces itself only at a safe point, where no agent is in the middle of a turn. If agents are busy, the restart waits. Each busy agent pauses at the end of its current step. A background job that can continue from a saved step, such as a job that waits for a child agent, does not block the restart (section 8). Other jobs must finish first. The user can cancel the waiting restart, or force it and interrupt the work.
 
 Before it replaces itself, the core writes everything that is only in memory to the journals: queued prompts, waiting posts, and the jobs to resume. Each saved job records the tool name, original arguments, and step state under a unique restart id. The new core reads them, resumes the paused agents, and continues saved jobs with the same ids only when that restart id matches the replacement, so quitting and reopening a session does not replay saved jobs. Connected UIs stay connected and attach again to the new core.
 

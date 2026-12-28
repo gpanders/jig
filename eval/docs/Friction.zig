@@ -160,14 +160,14 @@ fn containsAny(text: Str, needles: []const Str) bool {
 }
 
 fn read(path: Str) Session.Call {
-    return .{ .id = "", .name = "read", .turn = 0, .input = .{ .path = path }, .failed = false };
+    return .{ .id = "", .name = "read", .step = 0, .input = .{ .path = path }, .failed = false };
 }
 
 fn bash(command: Str, code: i32) Session.Call {
     return .{
         .id = "",
         .name = "bash",
-        .turn = 0,
+        .step = 0,
         .input = .{ .command = command },
         .failed = false,
         .facts = .{ .recorded = true, .code = code },

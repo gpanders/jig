@@ -177,7 +177,7 @@ const EpisodeCounts = struct {
 const Result = struct {
     success: bool,
     ms: u64,
-    turns: u64 = 0,
+    steps: u64 = 0,
     tokens: ?u64 = null,
     cost_usd: ?f64 = null,
     affected: u64 = 0,
@@ -191,16 +191,16 @@ const Stats = struct {
     n: u32 = 0,
     successes: u32 = 0,
     ms: u64 = 0,
-    turns: u64 = 0,
+    steps: u64 = 0,
     tokens: ?u64 = 0,
     cost_usd: ?f64 = 0,
-    const Average = struct { ms: f64, turns: f64, tokens: ?f64 };
+    const Average = struct { ms: f64, steps: f64, tokens: ?f64 };
 
     fn add(self: *Stats, result: Result) void {
         self.n += 1;
         if (result.success) self.successes += 1;
         self.ms += result.ms;
-        self.turns += result.turns;
+        self.steps += result.steps;
         self.tokens = if (result.tokens != null and self.tokens != null)
             (result.tokens orelse unreachable) + (self.tokens orelse unreachable)
         else
@@ -216,7 +216,7 @@ const Stats = struct {
         const n: f64 = @floatFromInt(self.successes);
         return .{
             .ms = @as(f64, @floatFromInt(self.ms)) / n,
-            .turns = @as(f64, @floatFromInt(self.turns)) / n,
+            .steps = @as(f64, @floatFromInt(self.steps)) / n,
             .tokens = if (self.tokens) |v| @as(f64, @floatFromInt(v)) / n else null,
         };
     }
@@ -352,10 +352,10 @@ fn trial(
     const answer = try a.print("{s}/{s}", .{ work, case.answer });
     const text = dir.readFileAlloc(io, answer, a, .limited(4096)) catch "";
     const success = failure == null and verify(text, case.expected) and case.matches(sessions) and
-        report.turns > 0 and report.turns <= case.turns;
+        report.steps > 0 and report.steps <= case.steps;
     return .{
         .success = success,
-        .turns = report.turns,
+        .steps = report.steps,
         .affected = report.affected,
         .projections = report.projections,
         .errors = report.errors,
@@ -467,7 +467,7 @@ fn exchange(a: Allocator, io: Io, child: *std.process.Child, case: Case) !void {
         }
         if (std.mem.startsWith(u8, line, "{\"method\":\"reply\"")) {
             replies += 1;
-            if (limitReached(case.turns, replies)) break;
+            if (limitReached(case.steps, replies)) break;
         }
         if (!accepted or !std.mem.startsWith(u8, line, "{\"method\":\"agent_updated\"")) continue;
         if (std.mem.find(u8, line, "\"ended\":{") != null) {
@@ -483,38 +483,38 @@ fn exchange(a: Allocator, io: Io, child: *std.process.Child, case: Case) !void {
             else => return err,
         };
     }
-    if (!completed and !limitReached(case.turns, replies)) return error.Incomplete;
+    if (!completed and !limitReached(case.steps, replies)) return error.Incomplete;
 }
 
 test "correct answer alone cannot satisfy a tool task" {
     const job = tools.cases[3];
     try std.testing.expect(!job.matches(&.{.{}}));
     try std.testing.expect(job.matches(&.{.{ .calls = &.{
-        .{ .turn = 0, .name = "bash", .id = "a", .failed = false, .input = .{ .background = true }, .completion = 5 },
+        .{ .step = 0, .name = "bash", .id = "a", .failed = false, .input = .{ .background = true }, .completion = 5 },
     } }}));
     const cwd = tools.cases[2];
     try std.testing.expect(!cwd.matches(&.{.{ .calls = &.{
-        .{ .turn = 0, .name = "bash", .id = "a", .failed = false, .input = .{ .command = "cd sub && cat data" } },
+        .{ .step = 0, .name = "bash", .id = "a", .failed = false, .input = .{ .command = "cd sub && cat data" } },
     } }}));
     try std.testing.expect(cwd.matches(&.{.{ .calls = &.{
-        .{ .turn = 0, .name = "bash", .id = "a", .failed = false, .input = .{ .command = "cat data", .cwd = "sub" } },
+        .{ .step = 0, .name = "bash", .id = "a", .failed = false, .input = .{ .command = "cat data", .cwd = "sub" } },
     } }}));
     const nested = tools.cases[6];
     const root_spawn: Session = .{ .calls = &.{
-        .{ .turn = 0, .name = "agent__spawn", .id = "a", .failed = false },
+        .{ .step = 0, .name = "agent__spawn", .id = "a", .failed = false },
     } };
     const child_msg: Session = .{
         .meta = .{ .parent = "root" },
-        .calls = &.{.{ .turn = 0, .name = "agent__message", .id = "b", .failed = false }},
+        .calls = &.{.{ .step = 0, .name = "agent__message", .id = "b", .failed = false }},
     };
     try std.testing.expect(!nested.matches(&.{root_spawn}));
     try std.testing.expect(nested.matches(&.{ root_spawn, child_msg }));
     const mcp_bounds = tools.cases[5];
     try std.testing.expect(!mcp_bounds.matches(&.{.{ .calls = &.{
-        .{ .turn = 0, .name = "parcel-test__search", .id = "a", .failed = false },
+        .{ .step = 0, .name = "parcel-test__search", .id = "a", .failed = false },
     } }}));
     try std.testing.expect(mcp_bounds.matches(&.{.{ .calls = &.{
-        .{ .turn = 0, .name = "parcel-test__search", .id = "a", .parent = "lua-1", .failed = false },
+        .{ .step = 0, .name = "parcel-test__search", .id = "a", .parent = "lua-1", .failed = false },
     } }}));
 }
 

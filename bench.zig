@@ -99,15 +99,15 @@ const families = [_]Family{
         .benchmarks = &.{.{ .name = "prompt.render", .run = workloads.promptRender }},
     },
     .{
-        .name = "turn_start",
-        .description = "Runs the Lua `turn_start` hooks before a model request. " ++
+        .name = "step_start",
+        .description = "Runs the Lua `step_start` hooks before a model request. " ++
             "The hooks can change the prompt and the tools. " ++
             "The name shows how many hooks and tools each benchmark has.",
         .benchmarks = &.{
-            .{ .name = "turn_start.no_hooks 50 tools", .run = workloads.turnStartNoHooks },
-            .{ .name = "turn_start.1_hook 10 tools", .run = workloads.turnStartOneHook10 },
-            .{ .name = "turn_start.1_hook 50 tools", .run = workloads.turnStartOneHook50 },
-            .{ .name = "turn_start.5_hooks 50 tools", .run = workloads.turnStartFiveHooks50 },
+            .{ .name = "step_start.no_hooks 50 tools", .run = workloads.stepStartNoHooks },
+            .{ .name = "step_start.1_hook 10 tools", .run = workloads.stepStartOneHook10 },
+            .{ .name = "step_start.1_hook 50 tools", .run = workloads.stepStartOneHook50 },
+            .{ .name = "step_start.5_hooks 50 tools", .run = workloads.stepStartFiveHooks50 },
         },
     },
     .{

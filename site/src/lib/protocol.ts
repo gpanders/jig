@@ -38,12 +38,12 @@ export const scenarios: Scenario[] = [
   {
     name: "prompt",
     title: "Prompt",
-    text: "The user sends the prompt ping. The model replies pong without tool calls, so the run ends after one turn.",
+    text: "The user sends the prompt ping. The model replies pong without tool calls, so the run ends after one step.",
   },
   {
     name: "tools",
     title: "Tool call",
-    text: "The user asks for a shell command. The model calls the bash tool, the tool's output streams to the UI, and a second turn sends the result back to the model.",
+    text: "The user asks for a shell command. The model calls the bash tool, the tool's output streams to the UI, and a second step sends the result back to the model.",
   },
   {
     name: "queue",

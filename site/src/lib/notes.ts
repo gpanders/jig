@@ -2,29 +2,29 @@
 export const states: Record<string, string> = {
   idle: "The agent has nothing to do. It waits for a prompt from the user or an event.",
   starting: "A run is about to start. The run_start hooks run first: extension code that runs before every run.",
-  "running.waiting_model": "Every turn starts here. The run looks up the selected model to learn its context size.",
+  "running.waiting_model": "Every step starts here. The run looks up the selected model to learn its context size.",
   "running.compacting.auto":
     "The conversation is close to the model's context limit. The model summarizes it before the next request.",
   "running.compacting.overflow":
     "The provider refused the last request as too long. The model summarizes the conversation, then the run tries again.",
   "running.waiting_tools":
     "Tool servers (MCP) are still connecting. The request waits until they list their tools or the wait times out.",
-  "running.preparing": "The turn_start hooks run. They can change the request before it is sent.",
+  "running.preparing": "The step_start hooks run. They can change the request before it is sent.",
   "running.streaming": "The request is sent to the model, and the reply streams back.",
   "running.retrying": "The request failed with a temporary error. The run waits, then sends the request again.",
   "running.calling.checking":
     "The reply asked for tool calls. The tool_call hooks check each call first and can block it.",
   "running.calling.running": "The calls that the hooks allow run: for example a shell command or a file edit.",
   "running.calling.changing":
-    "The tool_result hooks run on the results. Then the results go into the conversation for the next turn.",
-  "running.ending_turn.next_turn":
-    "The turn_end hooks run. Then a new turn starts, so the model can read the tool results or new events.",
-  "running.ending_turn.finish":
-    "The turn_end hooks run. The model replied without tool calls, so the run ends after this turn.",
-  "running.ending_turn.stop":
-    "The turn_end hooks run after an interrupt. Then the run ends, or after a steer, a new turn starts with the new prompt.",
-  "running.ending_turn.compact_overflow":
-    "The turn_end hooks run. Then the conversation is summarized, because the last request was too long.",
+    "The tool_result hooks run on the results. Then the results go into the conversation for the next step.",
+  "running.ending_step.next_step":
+    "The step_end hooks run. Then a new step starts, so the model can read the tool results or new events.",
+  "running.ending_step.finish":
+    "The step_end hooks run. The model replied without tool calls, so the run ends after this step.",
+  "running.ending_step.stop":
+    "The step_end hooks run after an interrupt. Then the run ends, or after a steer, a new step starts with the new prompt.",
+  "running.ending_step.compact_overflow":
+    "The step_end hooks run. Then the conversation is summarized, because the last request was too long.",
   before_end:
     "The run is done. The before_run_end hooks can return prompts that continue the run, at most 8 times in a row.",
   ending: "The run_end hooks run. Then the agent is idle, or it starts the next run when prompts wait.",
@@ -43,7 +43,7 @@ export const events: Record<string, string> = {
   "run.model.unavailable": "The selected model does not exist. The run ends with a notice.",
   "run.compacted": "The summary finished (ok) or failed.",
   "run.tools_ready": "The tool servers are ready, or the wait timed out.",
-  "run.prepared": "The turn_start hooks finished.",
+  "run.prepared": "The step_start hooks finished.",
   "run.streamed.failed":
     "The request failed. overflow means that the provider found it too long. retryable means that the error is temporary.",
   "run.streamed.out_of_memory": "jig ran out of memory while the reply streamed.",
@@ -53,8 +53,8 @@ export const events: Record<string, string> = {
   "run.checked": "The tool_call hooks finished.",
   "run.ran": "The allowed tool calls finished.",
   "run.called": "This many calls are finished, including their tool_result hooks.",
-  "run.turn_ended": "The turn_end hooks finished.",
-  "run.pause_at_turn_end": "A restart is pending. The run stops at the end of this turn and resumes after the restart.",
+  "run.step_ended": "The step_end hooks finished.",
+  "run.pause_at_step_end": "A restart is pending. The run stops at the end of this step and resumes after the restart.",
   "run.interrupt": "The interrupt as it reaches the run. stop ends the run. steer continues it with a new prompt.",
   "run.out_of_memory": "A command of the run failed for lack of memory. The run ends.",
   interrupt: "The user interrupted the agent. stop ends the run. steer redirects it to a prompt that the user just sent.",
@@ -67,7 +67,7 @@ export const events: Record<string, string> = {
   compaction_ended: "The compaction outside a run ended.",
   restored: "The agent was restored at startup and may resume its last run.",
   unpause: "The restart was cancelled. A run that paused for it can resume.",
-  pause_for_restart: "A restart of jig is pending. The current run pauses at the next turn boundary.",
+  pause_for_restart: "A restart of jig is pending. The current run pauses at the next step boundary.",
   resume_run: "Start a run on the existing conversation without a new prompt, for example after a restart.",
   out_of_memory: "Moving the waiting input into the conversation failed for lack of memory.",
   run_ended_out_of_memory: "A command after the run ended failed for lack of memory. The agent waits for the user.",
@@ -81,7 +81,7 @@ export const commands: Record<string, string> = {
   notice: "Show the user a notice about the agent.",
   stop_jobs: "Stop the background jobs that the agent started. A stopping agent becomes quiescent when they end.",
   quiesced: "The agent has no run and no background jobs. Work that waits for the agent can continue.",
-  "run.reset_abort": "Clear the abort flag before a steered turn.",
+  "run.reset_abort": "Clear the abort flag before a steered step.",
   "run.add_events": "Add the waiting events to the conversation.",
   "run.check_model": "Look up the selected model in the model catalog.",
   "run.record_selection": "Write the model selection to the session journal when it changed.",
@@ -89,7 +89,7 @@ export const commands: Record<string, string> = {
   "run.record_summary": "Record the summary and the tokens that it used.",
   "run.wait_tools": "Wait for the tool servers to list their tools.",
   "run.add_prompts": "Add the steered prompts to the conversation.",
-  "run.prepare": "Run the turn_start hooks.",
+  "run.prepare": "Run the step_start hooks.",
   "run.stream": "Send the request to the model and stream the reply.",
   "run.record_usage": "Record the tokens that the request used.",
   "run.drop_shown": "Mark the calls that the stream showed as not run.",
@@ -102,7 +102,7 @@ export const commands: Record<string, string> = {
   "run.call": "Run the calls that the hooks allow.",
   "run.change": "Run the tool_result hooks and add the results to the conversation.",
   "run.skip_calls": "Answer the calls from this index on as not run.",
-  "run.end_turn": "Run the turn_end hooks.",
+  "run.end_step": "Run the step_end hooks.",
   "run.record_interrupted": "Record in the conversation that the run was interrupted.",
   "run.notice": "Show the user a notice about the run.",
   "run.end": "The run ended with this outcome.",

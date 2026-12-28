@@ -27,7 +27,7 @@ jig.on("tool_result", function(ctx, event)
   seen[full] = version(full)
 end)
 
-jig.on("turn_start", function(ctx, event)
+jig.on("step_start", function(ctx, event)
   if not M.enabled or not ctx.agent then return end
   local seen = files[ctx.agent.id]
   if not seen then return end

@@ -408,36 +408,36 @@ fn removeFixtureDir(h: *Harness, dir: std.Io.Dir) void {
     std.Io.Dir.cwd().deleteTree(h.io, fixture_dir) catch {};
 }
 
-pub fn turnStartNoHooks(h: *Harness) !Result {
-    return turnStartBench(h, 50, "");
+pub fn stepStartNoHooks(h: *Harness) !Result {
+    return stepStartBench(h, 50, "");
 }
 
-pub fn turnStartOneHook10(h: *Harness) !Result {
-    return turnStartBench(h, 10, "jig.on('turn_start', function(_, _) end)");
+pub fn stepStartOneHook10(h: *Harness) !Result {
+    return stepStartBench(h, 10, "jig.on('step_start', function(_, _) end)");
 }
 
-pub fn turnStartOneHook50(h: *Harness) !Result {
-    return turnStartBench(h, 50, "jig.on('turn_start', function(_, _) end)");
+pub fn stepStartOneHook50(h: *Harness) !Result {
+    return stepStartBench(h, 50, "jig.on('step_start', function(_, _) end)");
 }
 
-pub fn turnStartFiveHooks50(h: *Harness) !Result {
-    return turnStartBench(h, 50,
-        \\jig.on('turn_start', function(_, _) end)
-        \\jig.on('turn_start', function(_, _) end)
-        \\jig.on('turn_start', function(_, event) event.tools.tool_0.description = 'Edited.' end)
-        \\jig.on('turn_start', function(_, event) table.insert(event.prompt.jig, 'Note.') end)
-        \\jig.on('turn_start', function(_, _) end)
+pub fn stepStartFiveHooks50(h: *Harness) !Result {
+    return stepStartBench(h, 50,
+        \\jig.on('step_start', function(_, _) end)
+        \\jig.on('step_start', function(_, _) end)
+        \\jig.on('step_start', function(_, event) event.tools.tool_0.description = 'Edited.' end)
+        \\jig.on('step_start', function(_, event) table.insert(event.prompt.jig, 'Note.') end)
+        \\jig.on('step_start', function(_, _) end)
     );
 }
 
-const TurnStartBench = struct {
+const StepStartBench = struct {
     h: *Harness,
     reg: registry.Registry,
     sections: []const prompt.Section,
     offered: tools.Set,
 };
 
-fn turnStartBench(h: *Harness, count: usize, script: []const u8) !Result {
+fn stepStartBench(h: *Harness, count: usize, script: []const u8) !Result {
     var setup: std.heap.ArenaAllocator = .init(h.setup);
     defer setup.deinit();
     const arena = setup.allocator();
@@ -475,19 +475,19 @@ fn turnStartBench(h: *Harness, count: usize, script: []const u8) !Result {
     const lines = try arena.dupe([]const u8, &.{"You are a helpful assistant."});
     const sections = try arena.dupe(prompt.Section, &.{.{ .name = "jig", .lines = lines }});
 
-    var ctx: TurnStartBench = .{
+    var ctx: StepStartBench = .{
         .h = h,
         .reg = builder.registry(),
         .sections = sections,
         .offered = offered,
     };
-    return h.measure(&ctx, turnStartRun);
+    return h.measure(&ctx, stepStartRun);
 }
 
-fn turnStartRun(ctx: *TurnStartBench) !void {
+fn stepStartRun(ctx: *StepStartBench) !void {
     var arena: std.heap.ArenaAllocator = .init(ctx.h.allocator());
     defer arena.deinit();
-    _ = ctx.reg.turnStart(arena.allocator(), .{ .sections = ctx.sections, .tools = ctx.offered }, null);
+    _ = ctx.reg.stepStart(arena.allocator(), .{ .sections = ctx.sections, .tools = ctx.offered }, null);
 }
 
 const IconRasterBench = struct {

@@ -270,7 +270,7 @@ const message_description =
     \\Send a message to other agents by id. Every recipient gets the
     \\message, or none does. If one recipient cannot take it, the call fails
     \\and names that recipient and the reason. A message to an agent that runs
-    \\waits for the end of its current turn. A message to a quiescent agent
+    \\waits for the end of its current step. A message to a quiescent agent
     \\starts a run. An agent that the user stopped reads the message when the
     \\user prompts it again. On success, the result has one line for each
     \\recipient.
@@ -280,7 +280,7 @@ const MessageSchema = struct {
     to: Recipients,
     text: schema.String(.{ .description = "The message.", .min_length = 1 }),
     interrupt: ?schema.Boolean(.{
-        .description = "Whether to end the current turn of each recipient that runs, so that it reads the " ++
+        .description = "Whether to end the current step of each recipient that runs, so that it reads the " ++
             "message at once.",
     }) = null,
 };

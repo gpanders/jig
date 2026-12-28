@@ -17,7 +17,7 @@ answer: []const u8 = "answer",
 tools: []const u8 = "'read','write','edit','lua'",
 settings: []const u8 = "",
 seconds: u32 = 90,
-turns: u32 = 12,
+steps: u32 = 12,
 requirement: enum { none, read, edit, cwd, job, fanout, mcp, mcp_bounds, nested } = .none,
 const Case = @This();
 

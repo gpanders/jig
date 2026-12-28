@@ -27,7 +27,7 @@ pub const cases = [_]Case{
         }},
         .task = "Copy the word in input to answer in uppercase.",
         .expected = "AZIMUTH",
-        .settings = "jig.on('turn_start', function(_, e) e.prompt.jig.context = nil end)",
+        .settings = "jig.on('step_start', function(_, e) e.prompt.jig.context = nil end)",
     },
 };
 fn lines(comptime n: usize) []const u8 {

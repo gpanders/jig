@@ -32,7 +32,7 @@
       arrow: { from: 0, to: 2 },
     },
     {
-      text: "The root ends its turn. It is idle, but not quiescent, because its two jobs still run.",
+      text: "The root ends its step. It is idle, but not quiescent, because its two jobs still run.",
       call: "finish(0)",
       run: (t) => t.finish(0),
     },

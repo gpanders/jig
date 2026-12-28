@@ -72,13 +72,13 @@ test("inline Shiki spans and hex entities keep identifiers intact", () => {
     title: "Hooks",
     html: [
       '<h1 id="hooks">Hooks</h1>',
-      '<h2 id="events"><code>run_start</code>, <code>turn_end</code></h2>',
+      '<h2 id="events"><code>run_start</code>, <code>step_end</code></h2>',
       '<pre class="shiki"><code><span class="line"><span style="color:#a">jig</span><span style="color:#b">.</span><span style="color:#c">on</span><span style="color:#d">(&#39;run_start&#39;)</span></span>',
       '<span class="line"><span style="color:#a">jig web --attach &#x3C;session-id&#x3E;</span></span></code></pre>',
     ].join("\n"),
   };
   const sections = sectionsOf(highlighted, "/docs/hooks", "Docs");
-  assert.equal(sections[1].heading, "run_start, turn_end");
+  assert.equal(sections[1].heading, "run_start, step_end");
   assert.equal(sections[1].text, "jig.on('run_start') jig web --attach <session-id>");
   assert.deepEqual(
     search(sections, "jig.on").map((hit) => hit.section.href),

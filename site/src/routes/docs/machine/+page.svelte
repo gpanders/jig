@@ -31,10 +31,10 @@
     </p>
     <p>Four terms describe this loop:</p>
     <ul>
-      <li>A <strong>turn</strong> is one request to the model, its reply and the tool calls in the reply.</li>
-      <li>A <strong>run</strong> is the turns from a prompt until the model is done.</li>
+      <li>A <strong>step</strong> is one request to the model, its reply and the tool calls in the reply.</li>
+      <li>A <strong>run</strong> is the steps from a prompt until the model is done.</li>
       <li>
-        <strong>Hooks</strong> are extension code that runs at fixed points: before and after each run, turn and tool
+        <strong>Hooks</strong> are extension code that runs at fixed points: before and after each run, step and tool
         call. Hooks can block a call, change a request or continue a run.
       </li>
       <li>

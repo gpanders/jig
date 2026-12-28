@@ -198,7 +198,7 @@ fn tool(a: Allocator, io: Io, box: *const Box) !bool {
 
 fn post(a: Allocator, io: Io, box: *const Box) !bool {
     const session = try box.converse(a, io, &.{ "$ echo a > notes.txt", "ping", "ping" }) orelse return false;
-    if (session.turns.len != 4 or session.posts.len != 1) return false;
+    if (session.steps.len != 4 or session.posts.len != 1) return false;
     const entry = session.posts[0];
     return entry.visibility != .user and std.mem.find(u8, entry.text, "notes.txt changed") != null;
 }
@@ -259,5 +259,5 @@ fn client(a: Allocator, io: Io, box: *const Box) !bool {
 }
 
 fn call(name: Str, ok: bool) Session.Call {
-    return .{ .id = "", .name = name, .turn = 0, .failed = !ok };
+    return .{ .id = "", .name = name, .step = 0, .failed = !ok };
 }

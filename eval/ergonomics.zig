@@ -52,12 +52,12 @@ test {
 test "an edit retry after a read retains missing token coverage" {
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
-    const turn: Session.Turn = .{ .model = "m", .id = 0, .time = 0, .count = 1 };
+    const step: Session.Step = .{ .model = "m", .id = 0, .time = 0, .count = 1 };
     const input: Session.Args = .{ .path = "a" };
-    const session: Session = .{ .turns = &.{ turn, turn, turn }, .calls = &.{
-        .{ .turn = 0, .name = "edit", .id = "a", .input = input, .failed = true, .text = "edit 1: old was not found" },
-        .{ .turn = 1, .name = "read", .id = "b", .input = input, .failed = false },
-        .{ .turn = 2, .name = "edit", .id = "c", .input = input, .failed = false },
+    const session: Session = .{ .steps = &.{ step, step, step }, .calls = &.{
+        .{ .step = 0, .name = "edit", .id = "a", .input = input, .failed = true, .text = "edit 1: old was not found" },
+        .{ .step = 1, .name = "read", .id = "b", .input = input, .failed = false },
+        .{ .step = 2, .name = "edit", .id = "c", .input = input, .failed = false },
     } };
     const episodes = try detect(memory.allocator(), session);
     for (episodes) |item| {

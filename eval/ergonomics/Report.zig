@@ -6,13 +6,13 @@ const Episode = @import("Episode.zig");
 
 const Report = @This();
 
-test "overlapping episodes count one affected turn and keep evidence local" {
+test "overlapping episodes count one affected step and keep evidence local" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const secret = "CANARY-private";
-    const call: Session.Call = .{ .name = secret, .id = secret, .text = secret, .turn = 0, .failed = true };
-    const session: Session = .{ .id = secret, .project = secret, .turns = &.{
+    const call: Session.Call = .{ .name = secret, .id = secret, .text = secret, .step = 0, .failed = true };
+    const session: Session = .{ .id = secret, .project = secret, .steps = &.{
         .{ .model = secret, .id = 0, .time = 1, .count = 1 },
         .{ .model = secret, .id = 1, .time = 2, .tokens = 0 },
     }, .calls = &.{call} };
@@ -21,9 +21,9 @@ test "overlapping episodes count one affected turn and keep evidence local" {
         .{ .kind = .timeout, .call = call, .magnitude = 1 },
         .{ .kind = .repeated_failure, .call = call, .magnitude = 2 },
     }, .{});
-    try std.testing.expectEqual(2, report.turns);
+    try std.testing.expectEqual(2, report.steps);
     try std.testing.expectEqual(1, report.affected);
-    try std.testing.expectEqual(1, report.usage_turns);
+    try std.testing.expectEqual(1, report.usage_steps);
     const json = try std.json.Stringify.valueAlloc(a, report, .{});
     try std.testing.expect(std.mem.find(u8, json, secret) == null);
     try std.testing.expectEqualStrings(json, try std.json.Stringify.valueAlloc(a, report, .{}));
@@ -98,7 +98,7 @@ schema: u32 = 1,
 sessions: u64 = 0,
 partial: u64 = 0,
 skipped: u64 = 0,
-turns: u64 = 0,
+steps: u64 = 0,
 affected: u64 = 0,
 calls: u64 = 0,
 results: u64 = 0,
@@ -108,8 +108,8 @@ errors: u64 = 0,
 nested_calls: u64 = 0,
 nested_results: u64 = 0,
 nested_errors: u64 = 0,
-usage_turns: u64 = 0,
-turn_tokens: Histogram = .{},
+usage_steps: u64 = 0,
+step_tokens: Histogram = .{},
 tool_ms: Histogram = .{},
 watch_ms: Histogram = .{},
 requests: u64 = 0,
@@ -117,10 +117,10 @@ recorded_tokens: u64 = 0,
 jobs: u64 = 0,
 completed_jobs: u64 = 0,
 cost_usd: ?f64 = null,
-priced_turns: u64 = 0,
+priced_steps: u64 = 0,
 metrics: Metrics = .{},
 recovery: std.enums.EnumFieldStruct(Episode.Outcome, u64, 0) = .{},
-retry_turns: Histogram = .{},
+retry_steps: Histogram = .{},
 retry_calls: Histogram = .{},
 retry_tokens: Histogram = .{},
 retry_ms: Histogram = .{},
@@ -144,13 +144,13 @@ pub const Filter = struct {
         return if (expected) |name| eql(u8, name, actual) else true;
     }
 
-    pub fn accepts(self: Filter, session: Session, turn: Session.Turn) bool {
-        return self.acceptsAt(session, turn.time, turn.model);
+    pub fn accepts(self: Filter, session: Session, step: Session.Step) bool {
+        return self.acceptsAt(session, step.time, step.model);
     }
 
     pub fn acceptsCall(self: Filter, session: Session, call: Session.Call) bool {
-        const turn = session.turns[call.turn];
-        return self.acceptsAt(session, call.time orelse turn.time, turn.model);
+        const step = session.steps[call.step];
+        return self.acceptsAt(session, call.time orelse step.time, step.model);
     }
 
     fn acceptsAt(self: Filter, session: Session, time: i64, model: Str) bool {
@@ -169,16 +169,16 @@ pub const Filter = struct {
 };
 
 pub fn include(self: *Report, arena: Allocator, session: Session, episodes: []const Episode, filter: Filter) !void {
-    const included = try arena.alloc(bool, session.turns.len);
-    const affected = try arena.alloc(bool, session.turns.len);
+    const included = try arena.alloc(bool, session.steps.len);
+    const affected = try arena.alloc(bool, session.steps.len);
     @memset(affected, false);
     const restrict = filter.tool != null or filter.origin != null or filter.namespace != null;
-    for (session.turns, included) |turn, *keep| keep.* = !restrict and filter.accepts(session, turn);
+    for (session.steps, included) |step, *keep| keep.* = !restrict and filter.accepts(session, step);
     var any_call = false;
     for (session.calls) |call| {
         if (!filter.includes(call) or !filter.acceptsCall(session, call)) continue;
         any_call = true;
-        if (filter.accepts(session, session.turns[call.turn])) included[call.turn] = true;
+        if (filter.accepts(session, session.steps[call.step])) included[call.step] = true;
         if (call.parent == null) {
             self.calls += 1;
             if (call.parsed) self.parsed_calls += 1;
@@ -217,20 +217,20 @@ pub fn include(self: *Report, arena: Allocator, session: Session, episodes: []co
     };
     for (episodes) |item| {
         if (!filter.includes(item.call) or !filter.acceptsCall(session, item.call)) continue;
-        if (included[item.call.turn] and item.kind.affected()) affected[item.call.turn] = true;
+        if (included[item.call.step] and item.kind.affected()) affected[item.call.step] = true;
         self.observe(item);
     }
-    for (session.turns, included, affected) |turn, keep, hit| {
+    for (session.steps, included, affected) |step, keep, hit| {
         if (!keep) continue;
-        self.turns += 1;
+        self.steps += 1;
         if (hit) self.affected += 1;
-        if (turn.cost_usd) |cost| {
-            self.priced_turns += 1;
+        if (step.cost_usd) |cost| {
+            self.priced_steps += 1;
             self.cost_usd = (self.cost_usd orelse 0) + cost;
         }
-        if (turn.tokens) |tokens| {
-            self.usage_turns += 1;
-            self.turn_tokens.add(tokens);
+        if (step.tokens) |tokens| {
+            self.usage_steps += 1;
+            self.step_tokens.add(tokens);
         }
     }
 }
@@ -247,21 +247,21 @@ fn observe(self: *Report, item: Episode) void {
     switch (item.outcome) {
         inline else => |outcome| @field(self.recovery, @tagName(outcome)) += 1,
     }
-    if (item.distance) |n| self.retry_turns.add(n);
+    if (item.distance) |n| self.retry_steps.add(n);
     if (item.calls) |n| self.retry_calls.add(n);
     if (item.tokens) |n| self.retry_tokens.add(n);
     if (item.ms) |n| self.retry_ms.add(n);
 }
 
 pub fn print(self: *const Report, writer: *std.Io.Writer) !void {
-    try writer.print("{d} sessions ({d} partial, {d} skipped)   {d}/{d} affected turns\n", .{
-        self.sessions, self.partial, self.skipped, self.affected, self.turns,
+    try writer.print("{d} sessions ({d} partial, {d} skipped)   {d}/{d} affected steps\n", .{
+        self.sessions, self.partial, self.skipped, self.affected, self.steps,
     });
     try writer.print("model errors {d}/{d} of {d} calls   nested errors {d}/{d} of {d} calls\n", .{
         self.errors, self.results, self.calls, self.nested_errors, self.nested_results, self.nested_calls,
     });
-    try writer.print("{d} tokens on {d}/{d} turns   {d} recorded tokens over {d} requests\n", .{
-        self.turn_tokens.sum, self.usage_turns, self.turns, self.recorded_tokens, self.requests,
+    try writer.print("{d} tokens on {d}/{d} steps   {d} recorded tokens over {d} requests\n", .{
+        self.step_tokens.sum, self.usage_steps, self.steps, self.recorded_tokens, self.requests,
     });
     try writer.print("tool time {d} ms on {d}/{d} calls", .{
         self.tool_ms.sum, self.tool_ms.samples, self.calls + self.nested_calls -| self.watch_ms.samples,
@@ -270,8 +270,8 @@ pub fn print(self: *const Report, writer: *std.Io.Writer) !void {
         try writer.print("   watch time {d} ms on {d} calls", .{ self.watch_ms.sum, self.watch_ms.samples });
     }
     try writer.writeByte('\n');
-    if (self.cost_usd) |usd| try writer.print("USD {d:.6} on {d}/{d} turns\n", .{
-        usd, self.priced_turns, self.turns,
+    if (self.cost_usd) |usd| try writer.print("USD {d:.6} on {d}/{d} steps\n", .{
+        usd, self.priced_steps, self.steps,
     });
     inline for (comptime std.meta.tags(Kind)) |kind| {
         const metric = @field(self.metrics, @tagName(kind));
@@ -300,8 +300,8 @@ pub fn print(self: *const Report, writer: *std.Io.Writer) !void {
             self.recovery.direct,
             self.recovery.after_read,
         });
-        if (self.retry_turns.samples > 0) try writer.print("recovery distance {d}/{d}\n", .{
-            self.retry_turns.sum, self.retry_turns.samples,
+        if (self.retry_steps.samples > 0) try writer.print("recovery distance {d}/{d}\n", .{
+            self.retry_steps.sum, self.retry_steps.samples,
         });
         if (self.retry_calls.samples > 0) try writer.print("recovery calls {d}/{d}\n", .{
             self.retry_calls.sum, self.retry_calls.samples,
@@ -320,13 +320,13 @@ test "report retains zero prices and distinguishes unpriced requests" {
     defer memory.deinit();
     const a = memory.allocator();
     var report: Report = .{};
-    const session: Session = .{ .turns = &.{
+    const session: Session = .{ .steps = &.{
         .{ .id = 0, .time = 0, .model = "m", .cost_usd = 0 },
         .{ .id = 1, .time = 1, .model = "m", .cost_usd = 0.125 },
         .{ .id = 2, .time = 2, .model = "m" },
     } };
     try report.include(a, session, &.{}, .{});
-    try std.testing.expectEqual(2, report.priced_turns);
+    try std.testing.expectEqual(2, report.priced_steps);
     try std.testing.expectEqual(0.125, report.cost_usd.?);
 }
 
@@ -336,7 +336,7 @@ test "human report shows recorded tokens, recovery outcomes and edit batches" {
     const a = memory.allocator();
     const edit: Session.Call = .{
         .name = "edit",
-        .turn = 0,
+        .step = 0,
         .id = "a",
         .failed = true,
         .input = .{ .edits = &.{ .null, .null } },
@@ -353,7 +353,7 @@ test "human report shows recorded tokens, recovery outcomes and edit batches" {
     };
     const session: Session = .{
         .usage = &.{ usage, usage, usage },
-        .turns = &.{.{ .id = 0, .time = 1, .model = "m" }},
+        .steps = &.{.{ .id = 0, .time = 1, .model = "m" }},
         .calls = &.{edit},
     };
     var report: Report = .{};
@@ -373,11 +373,11 @@ test "report splits watch_ms from tool_ms and filters nested calls by call time"
     defer memory.deinit();
     const a = memory.allocator();
     const session: Session = .{
-        .turns = &.{.{ .id = 0, .time = 100, .model = "m", .count = 1 }},
+        .steps = &.{.{ .id = 0, .time = 100, .model = "m", .count = 1 }},
         .calls = &.{
-            .{ .turn = 0, .id = "p", .name = "lua", .time = 100, .failed = false, .elapsed_ms = 50 },
+            .{ .step = 0, .id = "p", .name = "lua", .time = 100, .failed = false, .elapsed_ms = 50 },
             .{
-                .turn = 0,
+                .step = 0,
                 .id = "p/1",
                 .parent = "p",
                 .name = "svc__watch_ev",

@@ -897,7 +897,7 @@ pub const Host = struct {
         });
         errdefer self.lua_actor.deinit();
         try self.setSettings(.{});
-        try builder.hook(.{ .name = "jig.prompt", .ctx = self, .turn_start = addPrompt });
+        try builder.hook(.{ .name = "jig.prompt", .ctx = self, .step_start = addPrompt });
         try builder.hook(.{ .name = "jig.tasks", .ctx = self, .agent_stop = stopTasks });
         return self;
     }
@@ -4115,7 +4115,7 @@ fn spawnLimits(state: State, arena: Allocator) agents.WorkLimits {
 
 fn readWorkLimits(state: State, arena: Allocator, index: c_int, who: []const u8) agents.WorkLimits {
     const limits = readAt(state, agents.WorkLimits, arena, index, who);
-    if (limits.turns) |turns| if (turns == 0) lua.raise(state, "{s}.turns must be at least 1", .{who});
+    if (limits.steps) |steps| if (steps == 0) lua.raise(state, "{s}.steps must be at least 1", .{who});
     if (limits.time) |time| if (!(time > 0)) lua.raise(state, "{s}.time must be more than 0", .{who});
     return limits;
 }
@@ -7083,8 +7083,8 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
 }
 
 const HookEvent = enum(c_int) {
-    turn_start,
-    turn_end,
+    step_start,
+    step_end,
     tool_call,
     tool_result,
     run_start,
@@ -7172,8 +7172,8 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
     kept.* = .{ .host = host, .name = name, .function = c.luaL_ref(state, c.LUA_REGISTRYINDEX) };
     var hook: registry.Hook = .{ .name = name, .ctx = kept };
     switch (event) {
-        .turn_start => hook.turn_start = turnStart,
-        .turn_end => hook.turn_end = turnEnd,
+        .step_start => hook.step_start = stepStart,
+        .step_end => hook.step_end = stepEnd,
         .tool_call => hook.tool_call = checkCall,
         .tool_result => hook.tool_result = changeResult,
         .run_start => hook.run_start = runStart,
@@ -7528,7 +7528,7 @@ const BeforeState = struct {
 };
 
 fn initBeforeMeta(state: State) void {
-    // Weak-keyed registry map associating lazy turn_start tables with their Zig state.
+    // Weak-keyed registry map associating lazy step_start tables with their Zig state.
     c.lua_createtable(state, 0, 0);
     c.lua_createtable(state, 0, 1);
     setString(state, "__mode", "k");
@@ -7892,8 +7892,8 @@ const HookRun = struct {
         self.before = .{ .arena = self.arena, .prompt = self.prompt.? };
         const before = &self.before.?;
         c.lua_createtable(state, 0, 1);
-        c.lua_pushinteger(state, before.prompt.turn);
-        c.lua_setfield(state, -2, "turn");
+        c.lua_pushinteger(state, before.prompt.step);
+        c.lua_setfield(state, -2, "step");
         _ = c.luaL_getmetatable(state, before_event_meta);
         _ = c.lua_setmetatable(state, -2);
         const raw = c.lua_newuserdatauv(state, @sizeOf(BeforeBox), 0);
@@ -8244,7 +8244,7 @@ const HookRun = struct {
         return count;
     }
 
-    fn turnEndStart(self: *HookRun, state: State) u16 {
+    fn stepEndStart(self: *HookRun, state: State) u16 {
         const count = self.emptyStart(state);
         if (self.about.request_usage) |used| {
             lua.push(state, used);
@@ -8559,7 +8559,7 @@ fn utf8Text(state: State, arena: Allocator, text: []const u8) []const u8 {
     return arena.print("{f}", .{std.unicode.fmtUtf8(text)}) catch outOfMemory(state);
 }
 
-fn turnStart(
+fn stepStart(
     ctx: ?*anyopaque,
     arena: Allocator,
     prompt: *registry.Prompt,
@@ -8576,7 +8576,7 @@ fn turnStart(
     try run.run(HookRun.beforeStart, HookRun.beforeFinish);
 }
 
-fn turnEnd(
+fn stepEnd(
     ctx: ?*anyopaque,
     about: tools.Context.Metadata,
     diagnostics: *registry.Diagnostics,
@@ -8587,7 +8587,7 @@ fn turnEnd(
         .about = about,
         .interruptible = false,
     };
-    try run.run(HookRun.turnEndStart, HookRun.emptyFinish);
+    try run.run(HookRun.stepEndStart, HookRun.emptyFinish);
 }
 
 fn checkCall(
@@ -11279,12 +11279,12 @@ test "Lua agent_spawn and agent_quiescent hooks receive ctx.agent" {
         const def: agents.Definition = .{ .name = "default", .description = "" };
         const run: tools.Context.Metadata = .{ .session = "s1", .agent = &def, .agent_id = "s1/2" };
         made.agentSpawn(run, null, null);
-        made.agentQuiescent(run, .{ .limit = .turns }, null, null);
-        try testing.expectEqualStrings("agent_spawn s1/2, agent_quiescent s1/2 limit turns", t.call("seen", "{}").text);
+        made.agentQuiescent(run, .{ .limit = .steps }, null, null);
+        try testing.expectEqualStrings("agent_spawn s1/2, agent_quiescent s1/2 limit steps", t.call("seen", "{}").text);
     }
 }
 
-test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, before_run_end and run_end events" {
+test "Lua hooks handle step_start, step_end, tool_call, tool_result, run_start, before_run_end and run_end events" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11293,13 +11293,13 @@ test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, 
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\started, ended, turns_ended = 0, 0, 0
+            \\started, ended, steps_ended = 0, 0, 0
             \\assert(not pcall(jig.on, "before_request", function() end))
-            \\jig.on("turn_start", function(_, event) table.insert(event.prompt.jig, "Be kind.") end)
-            \\jig.on("turn_start", function(_, event) table.insert(event.prompt.jig, "Twice.") end)
-            \\jig.on("turn_end", function(_, event)
-            \\  if turns_ended == 0 then assert(event.usage.output == 0) else assert(event.usage == nil) end
-            \\  turns_ended = turns_ended + 1 end)
+            \\jig.on("step_start", function(_, event) table.insert(event.prompt.jig, "Be kind.") end)
+            \\jig.on("step_start", function(_, event) table.insert(event.prompt.jig, "Twice.") end)
+            \\jig.on("step_end", function(_, event)
+            \\  if steps_ended == 0 then assert(event.usage.output == 0) else assert(event.usage == nil) end
+            \\  steps_ended = steps_ended + 1 end)
             \\jig.on("tool_call", function(_, event)
             \\  if event.name == "bash" and event.args.command:find("rm ") then return "no rm here" end
             \\end)
@@ -11317,7 +11317,7 @@ test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, 
             \\  if ended == 0 then return "Check the tests." end
             \\end)
             \\jig.tool { name = "shout", step = function(_, args) return args.text end }
-            \\jig.tool { name = "ended", step = function() return started .. " " .. turns_ended .. " " .. ended end }
+            \\jig.tool { name = "ended", step = function() return started .. " " .. steps_ended .. " " .. ended end }
         );
         const made = t.builder.registry();
         const arena = t.dir.arena();
@@ -11341,10 +11341,10 @@ test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, 
 
         var prompts: std.ArrayList([]const u8) = .empty;
         made.runStart(.{}, null, null);
-        made.turnEnd(.{ .request_usage = .{} }, null);
+        made.stepEnd(.{ .request_usage = .{} }, null);
         try made.beforeRunEnd(arena, .{}, null, null, &prompts);
         made.runEnd(.{}, null);
-        made.turnEnd(.{}, null);
+        made.stepEnd(.{}, null);
         try made.beforeRunEnd(arena, .{}, null, null, &prompts);
         made.runEnd(.{}, null);
         try testing.expectEqualStrings("1 2 2", t.call("ended", "{}").text);
@@ -11450,8 +11450,8 @@ test "failing Lua hook reports its location and failed tool_result withholds res
         defer notices.deinit();
         try t.loadClean(
             \\jig.on("tool_result", function(_, event) error("cannot change " .. event.output, 0) end)
-            \\jig.on("turn_start", function(_, event) event.prompt = 1 end)
-            \\jig.on("turn_end", function() error("turn failed", 0) end)
+            \\jig.on("step_start", function(_, event) event.prompt = 1 end)
+            \\jig.on("step_end", function() error("step failed", 0) end)
             \\jig.tool { name = "say", step = function() return "said sk-1" end }
         );
         const made = t.builder.registry();
@@ -11466,16 +11466,16 @@ test "failing Lua hook reports its location and failed tool_result withholds res
             withheld.text,
         );
         _ = try renderRequest(made, t.dir.arena(), notices.sink());
-        made.turnEnd(.{}, notices.sink());
+        made.stepEnd(.{}, notices.sink());
 
         try testing.expectEqual(3, notices.lines.items.len);
         try testing.expectEqualStrings("the hook init.lua:1 failed in tool_result: Lua", notices.lines.items[0].text);
         try testing.expectEqualStrings(
-            "the hook init.lua:2 failed in turn_start: event.prompt must be a table",
+            "the hook init.lua:2 failed in step_start: event.prompt must be a table",
             notices.lines.items[1].text,
         );
         try testing.expectEqualStrings(
-            "the hook init.lua:3 failed in turn_end: turn failed",
+            "the hook init.lua:3 failed in step_end: step failed",
             notices.lines.items[2].text,
         );
     }
@@ -11487,10 +11487,10 @@ fn renderRequest(made: registry.Registry, arena: Allocator, notices: ?tools.Noti
     const sections = [_]system_prompt.Section{
         .{ .name = "jig", .lines = &.{"You help."}, .sections = &.{.{ .name = "context", .lines = &.{"Notes."} }} },
     };
-    return system_prompt.render(arena, made.turnStart(arena, .{ .sections = &sections }, notices).sections);
+    return system_prompt.render(arena, made.stepStart(arena, .{ .sections = &sections }, notices).sections);
 }
 
-test "turn_start hooks edit event.prompt and jig.prompt adds sections per request" {
+test "step_start hooks edit event.prompt and jig.prompt adds sections per request" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11500,14 +11500,14 @@ test "turn_start hooks edit event.prompt and jig.prompt adds sections per reques
         defer t.deinit();
         try t.loadClean(
             \\jig.prompt.rules = { "Run the tests." }
-            \\jig.on("turn_start", function(_, event)
+            \\jig.on("step_start", function(_, event)
             \\  assert(event.prompt.jig[1] == "You help." and event.prompt.jig.context[1] == "Notes.")
             \\  assert(event.prompt.rules[1] == "Run the tests.")
             \\  event.prompt.memory = { "Remember.", global = { "- g" }, project = "- p\xff" }
             \\  event.prompt.jig.context = nil
             \\  table.insert(event.prompt.jig, "Be kind.")
             \\end)
-            \\jig.on("turn_start", function(_, event)
+            \\jig.on("step_start", function(_, event)
             \\  assert(event.prompt.memory.project[1] == "- p\u{FFFD}")
             \\  event.prompt.rules = nil
             \\end)
@@ -11538,7 +11538,7 @@ test "turn_start hooks edit event.prompt and jig.prompt adds sections per reques
     }
 }
 
-test "turn_start hooks remove or edit tools in event.tools" {
+test "step_start hooks remove or edit tools in event.tools" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11547,7 +11547,7 @@ test "turn_start hooks remove or edit tools in event.tools" {
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.on("turn_start", function(_, event)
+            \\jig.on("step_start", function(_, event)
             \\  local read = event.tools.read
             \\  assert(read.description == "Reads." and read.parameters.type == "object" and read.prompt[1] ==
             \\    "Read first.")
@@ -11555,7 +11555,7 @@ test "turn_start hooks remove or edit tools in event.tools" {
             \\  read.description = "Reads files."
             \\  table.insert(read.prompt, "Read twice.")
             \\end)
-            \\jig.on("turn_start", function(_, event)
+            \\jig.on("step_start", function(_, event)
             \\  assert(event.tools.bash == nil and event.tools.write)
             \\  event.tools.read.parameters.properties = { extra = { type = "string" } }
             \\end)
@@ -11565,7 +11565,7 @@ test "turn_start hooks remove or edit tools in event.tools" {
             .{ .description = "Runs.", .parameters_json = "{}" },
             .{ .description = "Writes.", .parameters_json = "{\"z\":1,\"a\":{\"y\":2,\"b\":3}}" },
         });
-        const shown = t.builder.registry().turnStart(t.dir.arena(), .{ .sections = &.{}, .tools = offered }, null);
+        const shown = t.builder.registry().stepStart(t.dir.arena(), .{ .sections = &.{}, .tools = offered }, null);
         try testing.expectEqualStrings("read", shown.tools.keys()[0]);
         try testing.expectEqualStrings("write", shown.tools.keys()[1]);
         try testing.expectEqual(2, shown.tools.count());
@@ -11581,7 +11581,7 @@ test "turn_start hooks remove or edit tools in event.tools" {
     }
 }
 
-test "turn_start parameter edits update lua_parameters_json and strip lua-only properties" {
+test "step_start parameter edits update lua_parameters_json and strip lua-only properties" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11590,7 +11590,7 @@ test "turn_start parameter edits update lua_parameters_json and strip lua-only p
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.on("turn_start", function(_, event)
+            \\jig.on("step_start", function(_, event)
             \\  assert(event.tools.agent__spawn == nil)
             \\  event.tools["agent.spawn"].parameters.properties.extra = { type = "string" }
             \\  event.tools["agent.message"].parameters = {
@@ -11599,7 +11599,7 @@ test "turn_start parameter edits update lua_parameters_json and strip lua-only p
             \\  }
             \\  event.tools.read.parameters.properties.secret = { type = "string", visibility = "lua" }
             \\end)
-            \\jig.on("turn_start", function(_, event)
+            \\jig.on("step_start", function(_, event)
             \\  assert(event.tools["agent.spawn"].parameters.properties.extra.type == "string")
             \\  assert(event.tools["agent.spawn"].parameters.properties.background.default == nil)
             \\  assert(event.tools.read.parameters.properties.secret.visibility == "lua")
@@ -11613,7 +11613,7 @@ test "turn_start parameter edits update lua_parameters_json and strip lua-only p
             message_def,
             .{ .description = "Reads.", .parameters_json = "{\"type\":\"object\",\"properties\":{}}" },
         });
-        const shown = t.builder.registry().turnStart(t.dir.arena(), .{ .sections = &.{}, .tools = offered }, null);
+        const shown = t.builder.registry().stepStart(t.dir.arena(), .{ .sections = &.{}, .tools = offered }, null);
 
         const spawn = shown.tools.get("agent__spawn").?;
         try testing.expect(std.mem.find(u8, spawn.parameters_json, "\"extra\"") != null);
@@ -11664,7 +11664,7 @@ test "Lua tool schemas order properties by required first then alphabetically" {
             \\  },
             \\  step = function() return "ok" end,
             \\}
-            \\jig.on("turn_start", function(ctx, event)
+            \\jig.on("step_start", function(ctx, event)
             \\  event.tools.ordered.parameters.required = { "script", "description" }
             \\end)
         );
@@ -11683,8 +11683,8 @@ test "Lua tool schemas order properties by required first then alphabetically" {
         const nested_props = reg_props.get("nested").?.object.get("properties").?.object;
         try testing.expectEqualDeep(@as([]const []const u8, &.{ "z", "b", "a" }), nested_props.keys());
 
-        const shown = t.builder.registry().turnStart(t.dir.arena(), .{ .sections = &.{}, .tools = defs }, null);
-        const turn_schema = try std.json.parseFromSliceLeaky(
+        const shown = t.builder.registry().stepStart(t.dir.arena(), .{ .sections = &.{}, .tools = defs }, null);
+        const step_schema = try std.json.parseFromSliceLeaky(
             std.json.Value,
             t.dir.arena(),
             shown.tools.get("ordered").?.parameters_json,
@@ -11692,12 +11692,12 @@ test "Lua tool schemas order properties by required first then alphabetically" {
         );
         try testing.expectEqualDeep(
             @as([]const []const u8, &.{ "script", "description", "alpha", "nested", "zeta" }),
-            turn_schema.object.get("properties").?.object.keys(),
+            step_schema.object.get("properties").?.object.keys(),
         );
     }
 }
 
-test "invalid prompt section fails turn_start hook without mutating prompt" {
+test "invalid prompt section fails step_start hook without mutating prompt" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11705,42 +11705,42 @@ test "invalid prompt section fails turn_start hook without mutating prompt" {
         const cases = [_]struct { []const u8, []const u8 }{
             .{
                 "jig.prompt.jig = 'mine'",
-                "the hook jig.prompt failed in turn_start: jig.prompt cannot hold a section named jig",
+                "the hook jig.prompt failed in step_start: jig.prompt cannot hold a section named jig",
             },
             .{
                 "jig.prompt = { 'loose' }",
-                "the hook jig.prompt failed in turn_start: jig.prompt holds only sections by name",
+                "the hook jig.prompt failed in step_start: jig.prompt holds only sections by name",
             },
             .{
-                "jig.on('turn_start', function(_, event) event.prompt.x = 5 end)",
-                "the hook init.lua:1 failed in turn_start: event.prompt.x must be a string or a table",
+                "jig.on('step_start', function(_, event) event.prompt.x = 5 end)",
+                "the hook init.lua:1 failed in step_start: event.prompt.x must be a string or a table",
             },
             .{
-                "jig.on('turn_start', function(_, event) event.prompt.x = { 'a', true } end)",
-                "the hook init.lua:1 failed in turn_start: event.prompt.x[2] must be a string",
+                "jig.on('step_start', function(_, event) event.prompt.x = { 'a', true } end)",
+                "the hook init.lua:1 failed in step_start: event.prompt.x[2] must be a string",
             },
             .{
-                "jig.on('turn_start', function(_, event) event.prompt.x = { [5] = 'a' } end)",
-                "the hook init.lua:1 failed in turn_start: event.prompt.x: a key must be a name or the number of a " ++
+                "jig.on('step_start', function(_, event) event.prompt.x = { [5] = 'a' } end)",
+                "the hook init.lua:1 failed in step_start: event.prompt.x: a key must be a name or the number of a " ++
                     "line",
             },
             .{
-                "jig.on('turn_start', function(_, event) local t = {} t.t = t event.prompt.x = t end)",
-                "the hook init.lua:1 failed in turn_start: event.prompt.x.t contains a cycle",
+                "jig.on('step_start', function(_, event) local t = {} t.t = t event.prompt.x = t end)",
+                "the hook init.lua:1 failed in step_start: event.prompt.x.t contains a cycle",
             },
             .{
-                "jig.on('turn_start', function(_, event) " ++
+                "jig.on('step_start', function(_, event) " ++
                     "local t = {} local c = t for _ = 1, 16 do c.t = {} c = c.t end event.prompt.x = t end)",
-                "the hook init.lua:1 failed in turn_start: event.prompt.x.t.t.t.t.t.t.t.t.t.t.t.t.t.t.t is nested " ++
+                "the hook init.lua:1 failed in step_start: event.prompt.x.t.t.t.t.t.t.t.t.t.t.t.t.t.t.t is nested " ++
                     "too deep",
             },
             .{
-                "jig.on('turn_start', function(_, event) event.prompt = nil end)",
-                "the hook init.lua:1 failed in turn_start: event.prompt must be a table",
+                "jig.on('step_start', function(_, event) event.prompt = nil end)",
+                "the hook init.lua:1 failed in step_start: event.prompt must be a table",
             },
             .{
-                "jig.on('turn_start', function(_, event) event.tools.nope = { description = '' } end)",
-                "the hook init.lua:1 failed in turn_start: event.tools.nope is not a tool of the request",
+                "jig.on('step_start', function(_, event) event.tools.nope = { description = '' } end)",
+                "the hook init.lua:1 failed in step_start: event.tools.nope is not a tool of the request",
             },
         };
         for (cases) |case| {
@@ -11762,7 +11762,7 @@ test "invalid prompt section fails turn_start hook without mutating prompt" {
     }
 }
 
-test "turn_start does not parse or encode untouched tool schemas" {
+test "step_start does not parse or encode untouched tool schemas" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11773,8 +11773,8 @@ test "turn_start does not parse or encode untouched tool schemas" {
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.on("turn_start", function(_, _) end)
-            \\jig.on("turn_start", function(_, event)
+            \\jig.on("step_start", function(_, _) end)
+            \\jig.on("step_start", function(_, event)
             \\  event.tools.tool_0.description = "Edited."
             \\  event.tools.tool_1 = nil
             \\end)
@@ -11808,7 +11808,7 @@ test "turn_start does not parse or encode untouched tool schemas" {
         defer req_arena.deinit();
         var counting: CountingAllocator = .init(req_arena.allocator());
 
-        const shown = t.builder.registry().turnStart(
+        const shown = t.builder.registry().stepStart(
             counting.allocator(),
             .{ .sections = &.{}, .tools = offered },
             null,
@@ -11822,7 +11822,7 @@ test "turn_start does not parse or encode untouched tool schemas" {
     }
 }
 
-test "lazy turn_start event supports pairs, replacements, nil validation, and post-hook access" {
+test "lazy step_start event supports pairs, replacements, nil validation, and post-hook access" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11834,7 +11834,7 @@ test "lazy turn_start event supports pairs, replacements, nil validation, and po
         defer notices.deinit();
         try t.loadClean(
             \\saved = {}
-            \\jig.on("turn_start", function(_, event)
+            \\jig.on("step_start", function(_, event)
             \\  local event_keys = {}
             \\  for k in pairs(event) do event_keys[k] = true end
             \\  assert(event_keys.prompt and event_keys.tools and event_keys.messages)
@@ -11852,20 +11852,20 @@ test "lazy turn_start event supports pairs, replacements, nil validation, and po
             \\  saved.read = event.tools.read
             \\  saved.write = event.tools.write
             \\end)
-            \\jig.on("turn_start", function(_, event)
+            \\jig.on("step_start", function(_, event)
             \\  event.tools.read.parameters = nil
             \\end)
-            \\jig.on("turn_start", function(_, event)
+            \\jig.on("step_start", function(_, event)
             \\  local _ = event.tools.read.parameters
             \\  event.tools.read.parameters = nil
             \\end)
-            \\jig.on("turn_start", function(_, event)
+            \\jig.on("step_start", function(_, event)
             \\  event.tools.read.prompt = nil
             \\end)
-            \\jig.on("turn_start", function(_, event)
+            \\jig.on("step_start", function(_, event)
             \\  event.tools.bash = { description = "Replaced.", parameters = { type = "object" }, prompt = { "P." } }
             \\end)
-            \\jig.on("turn_start", function(_, event)
+            \\jig.on("step_start", function(_, event)
             \\  event.tools = { bash = event.tools.bash, write = event.tools.write }
             \\end)
         );
@@ -11874,7 +11874,7 @@ test "lazy turn_start event supports pairs, replacements, nil validation, and po
             .{ .description = "Writes.", .parameters_json = "{\"z\":1,\"a\":2}", .prompt = &.{"Write first."} },
             .{ .description = "Runs.", .parameters_json = "{}" },
         });
-        const shown = t.builder.registry().turnStart(
+        const shown = t.builder.registry().stepStart(
             t.dir.arena(),
             .{ .sections = &.{}, .tools = offered },
             notices.sink(),
@@ -14819,8 +14819,8 @@ test "callbacks receive context with time, cwd, session and model" {
         \\local function see(name, ctx)
         \\  seen[name] = string.format("%s %s %s %s %s", ctx.cwd, ctx.session, ctx.now > 1.7e9, ctx.model, ctx.thinking)
         \\end
-        \\jig.on("turn_start", function(ctx) see("turn_start", ctx) end)
-        \\jig.on("turn_end", function(ctx) see("turn_end", ctx) end)
+        \\jig.on("step_start", function(ctx) see("step_start", ctx) end)
+        \\jig.on("step_end", function(ctx) see("step_end", ctx) end)
         \\jig.on("tool_call", function(ctx) see("tool_call", ctx) end)
         \\jig.on("tool_result", function(ctx) see("tool_result", ctx) end)
         \\jig.on("run_start", function(ctx) see("run_start", ctx) end)
@@ -14836,14 +14836,14 @@ test "callbacks receive context with time, cwd, session and model" {
     const run: tools.Context.Metadata = .{ .session = "s1", .agent_id = "s1", .cwd = "/work", .model = "local/small" };
     t.dir.metadata = run;
     try testing.expectEqualStrings("ok", t.callAsModel("clock", "{}").text);
-    _ = t.made.turnStart(t.dir.arena(), .{ .sections = &.{}, .run = run }, null);
-    t.made.turnEnd(run, null);
+    _ = t.made.stepStart(t.dir.arena(), .{ .sections = &.{}, .run = run }, null);
+    t.made.stepEnd(run, null);
     t.made.runStart(run, null, null);
     var returned: std.ArrayList([]const u8) = .empty;
     try t.made.beforeRunEnd(t.dir.arena(), run, null, null, &returned);
     t.made.runEnd(run, null);
     try t.host.vm.run(
-        \\for _, name in ipairs({ "turn_start", "turn_end", "tool_call", "tool_result", "execute" }) do
+        \\for _, name in ipairs({ "step_start", "step_end", "tool_call", "tool_result", "execute" }) do
         \\  assert(seen[name] == "/work s1 true local/small nil", name .. ": " .. tostring(seen[name]))
         \\end
         \\for _, name in ipairs({ "run_start", "before_run_end", "run_end" }) do
@@ -14945,7 +14945,7 @@ test "custom events run namespaced handlers in order, isolate errors, yield, and
 
     try t.loadClean(
         \\-- Built-in typo and removed "project" built-in are rejected.
-        \\assert(not pcall(jig.on, "turn_strat", function() end))
+        \\assert(not pcall(jig.on, "step_strat", function() end))
         \\assert(not pcall(jig.on, "project", function() end))
         \\-- Malformed or reserved extension event names are rejected.
         \\for _, bad in ipairs({ "jig.foo", ".foo", "foo.", "a.b.c", "Foo.bar", "foo.Bar", "1a.b", "a.1b", "a-b.c" }) do
@@ -18293,7 +18293,7 @@ test "Lua tool and hook participate in an agent run" {
             \\  jig.notify("adding")
             \\  return tostring(args.a + args.b)
             \\end }
-            \\jig.on("turn_start", function(_, event) table.insert(event.prompt.jig, "(lua)") end)
+            \\jig.on("step_start", function(_, event) table.insert(event.prompt.jig, "(lua)") end)
         );
         const made = t.builder.registry();
 
@@ -19013,7 +19013,7 @@ test "ctx.history sees the prompt or task in run_start, pre-compaction entries, 
     , "=test");
 }
 
-test "turn_start event.messages appends messages to one request without entering history or UI" {
+test "step_start event.messages appends messages to one request without entering history or UI" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
@@ -19023,26 +19023,26 @@ test "turn_start event.messages appends messages to one request without entering
         \\saw_from_first = nil
         \\posts_in_history = nil
         \\jig.tool { name = "ping", step = function() return "pong" end }
-        \\jig.on("turn_start", function(_, event)
+        \\jig.on("step_start", function(_, event)
         \\  calls = calls + 1
         \\  if calls == 1 then
         \\    table.insert(event.messages, "first note")
         \\    table.insert(event.messages, { name = "test.nudge", text = "second note" })
         \\  end
         \\end)
-        \\jig.on("turn_start", function(_, event)
+        \\jig.on("step_start", function(_, event)
         \\  if calls == 1 then
         \\    local first, second = event.messages[1], event.messages[2]
         \\    saw_from_first = #event.messages .. ":" .. tostring(first.name) .. ":" .. first.text .. ":" .. second.name
         \\    table.insert(event.messages, { text = "third note" })
         \\  end
         \\end)
-        \\jig.on("turn_start", function(_, event)
+        \\jig.on("step_start", function(_, event)
         \\  if calls == 1 then
         \\    event.messages = { 123 }
         \\  end
         \\end)
-        \\jig.on("turn_start", function(_, event)
+        \\jig.on("step_start", function(_, event)
         \\  if calls == 1 then
         \\    event.messages = { { name = "jig.note", text = "reserved" } }
         \\  end
@@ -19800,17 +19800,17 @@ test "ctx.interrupt parses agent and reason and rejects invalid options" {
     }
 }
 
-test "turn_end and run_end hooks run Lua loops and jig.exec after an interrupt" {
+test "step_end and run_end hooks run Lua loops and jig.exec after an interrupt" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
-        \\turn_done = false
+        \\step_done = false
         \\run_done = false
-        \\jig.on("turn_end", function()
+        \\jig.on("step_end", function()
         \\  for _ = 1, 20000 do end
-        \\  local res = assert(jig.exec({ "/bin/sh", "-c", "printf turn" }))
-        \\  turn_done = res.ok and res.stdout == "turn"
+        \\  local res = assert(jig.exec({ "/bin/sh", "-c", "printf step" }))
+        \\  step_done = res.ok and res.stdout == "step"
         \\end)
         \\jig.on("run_end", function()
         \\  for _ = 1, 20000 do end
@@ -19865,7 +19865,7 @@ test "turn_end and run_end hooks run Lua loops and jig.exec after an interrupt" 
     }));
     try log.waitForRunEnds(1);
 
-    try t.host.vm.run("assert(turn_done and run_done)", "=test");
+    try t.host.vm.run("assert(step_done and run_done)", "=test");
 }
 
 const TestNoticeWaiter = struct {
@@ -21379,7 +21379,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
                 if (request.model) |model| {
                     if (!std.mem.eql(u8, model, "fake/small")) return .{ .err = "bad model" };
                     if (request.thinking != .low) return .{ .err = "bad thinking" };
-                    if (!std.meta.eql(request.limits, .{ .turns = 8, .time = 1.5 })) return .{ .err = "bad limits" };
+                    if (!std.meta.eql(request.limits, .{ .steps = 8, .time = 1.5 })) return .{ .err = "bad limits" };
                 }
                 if (request.ephemeral != request.hidden) return .{ .err = "bad flags" };
                 self.spawn_calls += 1;
@@ -21469,7 +21469,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\    assert(s1.number == nil and s1.agent == "s/1" and s1.job == nil)
             \\    local s2 = assert(ctx.spawn({ title = "task", agent = "scout", prompt = "go", cwd = "../other",
             \\      vars = { triage = { event = 7 }, skip = jig.json.null }, model = "fake/small", thinking = "low",
-            \\      limits = { turns = 8, time = 1.5 } }))
+            \\      limits = { steps = 8, time = 1.5 } }))
             \\    assert(s2.number == nil and s2.agent == "s/2" and s2.job == nil)
             \\    ctx.post({ text = "self prompt", delivery = "interrupt" })
             \\    assert(not pcall(ctx.spawn, "bad"))
@@ -21485,7 +21485,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", hidden = 1 }))
             \\    assert(ctx.spawn({ title = "task", prompt = "go", ephemeral = true, hidden = true }))
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", thinking = "lots" }))
-            \\    for _, limits in ipairs({ 3, { turns = 0 }, { time = 0 }, { time = -1 }, { tokens = 1 } }) do
+            \\    for _, limits in ipairs({ 3, { steps = 0 }, { time = 0 }, { time = -1 }, { tokens = 1 } }) do
             \\      assert(not pcall(ctx.spawn, { title = "task", prompt = "go", limits = limits }))
             \\    end
             \\    assert(not pcall(ctx.post, { name = "bad", text = "x" }))

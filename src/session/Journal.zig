@@ -153,7 +153,7 @@ pub const result_unknown = "result unknown: the core stopped";
 
 /// The limits on each period of a child agent's work. Null means unlimited.
 pub const WorkLimits = struct {
-    turns: ?u32 = null,
+    steps: ?u32 = null,
     /// Seconds.
     time: ?f64 = null,
 };
@@ -433,7 +433,7 @@ pub const Restart = struct {
 
 pub const Usage = struct {
     type: []const u8 = "usage",
-    source: enum { unknown, turn, auxiliary } = .unknown,
+    source: enum { unknown, step, auxiliary } = .unknown,
     cost_usd: ?f64 = null,
     id: u32,
     parent: ?u32,
@@ -3868,7 +3868,7 @@ pub fn createAgent(
 }
 
 /// Opens an existing child agent journal `<session id>/agents/<agent_id>.jsonl`
-/// for appending follow-up turns. Do not move the open journal.
+/// for appending follow-up steps. Do not move the open journal.
 pub fn openAgent(
     self: *Journal,
     gpa: Allocator,
@@ -6012,13 +6012,13 @@ pub fn writeUsage(
     self: *Journal,
     model: []const u8,
     used: provider.Usage,
-    turn: bool,
+    step: bool,
     usd: ?f64,
 ) Error!void {
-    return self.appendUsage(model, used, if (turn) .turn else .auxiliary, usd, self.now());
+    return self.appendUsage(model, used, if (step) .step else .auxiliary, usd, self.now());
 }
 
-/// Records the usage of a request outside a turn that ended at `time`.
+/// Records the usage of a request outside a step that ended at `time`.
 pub fn auxiliaryUsage(self: *Journal, model: []const u8, used: provider.Usage, usd: ?f64, time: i64) Error!void {
     return self.appendUsage(model, used, .auxiliary, usd, time);
 }
@@ -6994,9 +6994,9 @@ test "a session file stores each result once and opening it holds at most 1.5 ti
 
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
-    for (0..50) |turn| {
+    for (0..50) |step| {
         var id_buffer: [16]u8 = undefined;
-        const call_id = try std.mem.print(&id_buffer, "call-{d}", .{turn});
+        const call_id = try std.mem.print(&id_buffer, "call-{d}", .{step});
         _ = try journal.user(.{ .text = "a question about the code" }, 0);
         _ = try journal.assistant("fake", .{
             .text = "an answer",

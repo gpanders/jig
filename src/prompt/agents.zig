@@ -23,15 +23,15 @@ pub const Limits = struct {
 pub const WorkLimits = struct {
     /// Model requests with their replies and tool calls. A retried request
     /// counts once.
-    turns: ?u32 = null,
+    steps: ?u32 = null,
     /// Seconds.
     time: ?f64 = null,
 
-    pub const Kind = enum { turns, time };
+    pub const Kind = enum { steps, time };
 
     /// These limits with each field that `over` sets.
     pub fn with(self: WorkLimits, over: WorkLimits) WorkLimits {
-        return .{ .turns = over.turns orelse self.turns, .time = over.time orelse self.time };
+        return .{ .steps = over.steps orelse self.steps, .time = over.time orelse self.time };
     }
 };
 
@@ -407,13 +407,13 @@ test "jig.agents limits apply to the named agent and are not inherited" {
     const arena = arena_state.allocator();
     const found: Found = .{ .definitions = &.{default}, .notices = &.{} };
     const resolved = try resolve(arena, found, &.{
-        .{ .name = "default", .settings = .{ .limits = .{ .turns = 8, .time = 60 } } },
-        .{ .name = "scout", .settings = .{ .description = "Looks.", .limits = .{ .turns = 3 } } },
+        .{ .name = "default", .settings = .{ .limits = .{ .steps = 8, .time = 60 } } },
+        .{ .name = "scout", .settings = .{ .description = "Looks.", .limits = .{ .steps = 3 } } },
     });
-    try testing.expectEqual(WorkLimits{ .turns = 8, .time = 60 }, resolved.root.limits);
+    try testing.expectEqual(WorkLimits{ .steps = 8, .time = 60 }, resolved.root.limits);
     const scout = try inherit(arena, resolved.definitions[1], resolved.root);
-    try testing.expectEqual(WorkLimits{ .turns = 3 }, scout.limits);
-    try testing.expectEqual(WorkLimits{ .turns = 3, .time = 5 }, scout.limits.with(.{ .time = 5 }));
+    try testing.expectEqual(WorkLimits{ .steps = 3 }, scout.limits);
+    try testing.expectEqual(WorkLimits{ .steps = 3, .time = 5 }, scout.limits.with(.{ .time = 5 }));
 }
 
 test "an agent file gives its name, description, tools, model, level and prompt" {

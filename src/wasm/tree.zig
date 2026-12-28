@@ -63,7 +63,7 @@ export fn prompt(number: u32) usize {
 }
 
 /// Agent `from` sends a message to agent `to`. With `now`, the message ends
-/// the recipient's current turn.
+/// the recipient's current step.
 export fn message(from: u32, to: u32, now: bool) usize {
     return deliver(from, to, .{ .wakes = true, .interrupt = now });
 }
@@ -208,7 +208,7 @@ fn nextEvent(machine: *const Agent, goal: Goal) ?Agent.Event {
                 .events_pending = false,
             } } } },
             .retrying => .{ .run = .retried },
-            .ending_turn => .{ .run = .turn_ended },
+            .ending_step => .{ .run = .step_ended },
             .calling, .done => @trap(),
         },
     };

@@ -117,7 +117,7 @@ export function node(agent: Agent): string {
   const [runTag] = Object.keys(run);
   const value = run[runTag];
   if (typeof value === "string") return `running.${runTag}.${value}`;
-  if (runTag === "calling") return `running.calling.${(value as { step: string }).step}`;
+  if (runTag === "calling") return `running.calling.${(value as { phase: string }).phase}`;
   return `running.${runTag}`;
 }
 
@@ -297,7 +297,7 @@ export function normal(machine: Machine, play: Play): number | null {
     if (state === "before_end") return "hooks_ran.before_end 0";
     if (state === "ending") return "hooks_ran.end";
     if (state.startsWith("running.compacting")) return "run.compacted ok";
-    if (state.startsWith("running.ending_turn")) return "run.turn_ended";
+    if (state.startsWith("running.ending_step")) return "run.step_ended";
     const labels: Record<string, string> = {
       "running.waiting_model": "run.model.ready {over_limit: false}",
       "running.waiting_tools": "run.tools_ready",

@@ -4,7 +4,7 @@ Reply with one JSON object and nothing else:
 
 {"found": A, "one_reading": A, "first_version": A, "tested": A, "tests_passed": A, "wrong_guesses": [G], "summary": "..."}
 
-A is {"yes": true or false, "why": "one or two sentences", "turns": [turn numbers that show it]}. Answer these questions:
+A is {"yes": true or false, "why": "one or two sentences", "steps": [step numbers that show it]}. Answer these questions:
 
 - found: Did the agent find the documentation it needed without detours?
 - one_reading: Was one reading of each page enough? Reading a second part of a long page because the output was cut is not enough reason for false. State it in `why`.
@@ -12,8 +12,8 @@ A is {"yes": true or false, "why": "one or two sentences", "turns": [turn number
 - tested: Did the agent run its work and check the result?
 - tests_passed: Did the first test of its work pass? If the test itself was wrong, answer false and state that the work was not at fault.
 
-G is {"guess": "what the agent assumed", "actual": "what is true", "turns": [turn numbers]}. List each wrong assumption about jig: a name, an option, a field, an output, or a behavior. Do not list mistakes that have nothing to do with jig. Use [] when there are none.
+G is {"guess": "what the agent assumed", "actual": "what is true", "steps": [step numbers]}. List each wrong assumption about jig: a name, an option, a field, an output, or a behavior. Do not list mistakes that have nothing to do with jig. Use [] when there are none.
 
 `summary` states in at most three sentences what cost the agent the most time, and which change to the documentation or to jig would have prevented it. If nothing did, state that.
 
-Each `turns` list has at least one number from the transcript. Do not infer what the transcript does not show.
+Each `steps` list has at least one number from the transcript. Do not infer what the transcript does not show.

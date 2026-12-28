@@ -4,7 +4,7 @@ const Session = @import("../Session.zig");
 const Episode = @import("Episode.zig");
 
 test "failure distinguishes shell exit, timeout and missing results" {
-    const shell: Session.Call = .{ .name = "bash", .turn = 0, .id = "a", .failed = false, .facts = .{ .code = 1 } };
+    const shell: Session.Call = .{ .name = "bash", .step = 0, .id = "a", .failed = false, .facts = .{ .code = 1 } };
     try std.testing.expectEqual(.domain, classify(shell).?);
     var timed = shell;
     timed.failed = true;
@@ -17,7 +17,7 @@ test "failure distinguishes shell exit, timeout and missing results" {
 test "a kill reason from the collector decides the failure over the result text" {
     const killed: Session.Call = .{
         .name = "bash",
-        .turn = 0,
+        .step = 0,
         .id = "a",
         .failed = true,
         .text = "retrying: aborted by user\n[timed out after 5s, killed, elapsed 5.00s]",
@@ -33,7 +33,7 @@ test "a kill reason from the collector decides the failure over the result text"
 test "result text that mentions a timeout is not a timeout when structured details are recorded" {
     const call: Session.Call = .{
         .name = "lua",
-        .turn = 0,
+        .step = 0,
         .id = "a",
         .failed = true,
         .text = "script error: lock wait timed out, request aborted",
@@ -45,7 +45,7 @@ test "result text that mentions a timeout is not a timeout when structured detai
 test "a nested call the harness did not run is a harness failure" {
     const call: Session.Call = .{
         .name = "read",
-        .turn = 0,
+        .step = 0,
         .id = "a",
         .parent = "p",
         .failed = true,
@@ -57,7 +57,7 @@ test "a nested call the harness did not run is a harness failure" {
 test "classify detects capitalized MCP invalid arguments, lua nil-index, and legacy bash timeouts" {
     const mcp_err: Session.Call = .{
         .name = "api__get",
-        .turn = 0,
+        .step = 0,
         .id = "a",
         .parent = "p",
         .failed = true,
@@ -67,7 +67,7 @@ test "classify detects capitalized MCP invalid arguments, lua nil-index, and leg
 
     const lua_index: Session.Call = .{
         .name = "lua",
-        .turn = 0,
+        .step = 0,
         .id = "b",
         .failed = true,
         .text = "script:1: attempt to index a nil value (field 'portal')",
@@ -76,7 +76,7 @@ test "classify detects capitalized MCP invalid arguments, lua nil-index, and leg
 
     const legacy_timeout: Session.Call = .{
         .name = "bash",
-        .turn = 0,
+        .step = 0,
         .id = "c",
         .failed = false,
         .text = "output\n[timed out after 120s, killed, elapsed 120.00s]",
@@ -85,7 +85,7 @@ test "classify detects capitalized MCP invalid arguments, lua nil-index, and leg
 
     const legacy_abort: Session.Call = .{
         .name = "bash",
-        .turn = 0,
+        .step = 0,
         .id = "d",
         .failed = false,
         .text = "[aborted by user, elapsed 0.96s]",
@@ -96,7 +96,7 @@ test "classify detects capitalized MCP invalid arguments, lua nil-index, and leg
 test "classify detects Pydantic validation errors, read FileNotFound as domain, core stop, and lua eof syntax" {
     const pydantic: Session.Call = .{
         .name = "api__search",
-        .turn = 0,
+        .step = 0,
         .id = "a",
         .parent = "p",
         .failed = true,
@@ -106,7 +106,7 @@ test "classify detects Pydantic validation errors, read FileNotFound as domain, 
 
     const missing: Session.Call = .{
         .name = "read",
-        .turn = 0,
+        .step = 0,
         .id = "b",
         .failed = true,
         .text = "/repo/BUILD.bazel: FileNotFound",
@@ -115,7 +115,7 @@ test "classify detects Pydantic validation errors, read FileNotFound as domain, 
 
     const is_dir: Session.Call = .{
         .name = "read",
-        .turn = 0,
+        .step = 0,
         .id = "c",
         .failed = true,
         .text = "/repo/src: IsDir",
@@ -124,7 +124,7 @@ test "classify detects Pydantic validation errors, read FileNotFound as domain, 
 
     const stopped: Session.Call = .{
         .name = "lua",
-        .turn = 0,
+        .step = 0,
         .id = "d",
         .failed = true,
         .text = "result unknown: the core stopped",
@@ -133,7 +133,7 @@ test "classify detects Pydantic validation errors, read FileNotFound as domain, 
 
     const eof_syntax: Session.Call = .{
         .name = "lua",
-        .turn = 0,
+        .step = 0,
         .id = "e",
         .failed = true,
         .text = "script:13: '}' expected (to close '{' at line 883) near '='",
@@ -142,7 +142,7 @@ test "classify detects Pydantic validation errors, read FileNotFound as domain, 
 
     const nested_aborted: Session.Call = .{
         .name = "svc__watch_event",
-        .turn = 0,
+        .step = 0,
         .id = "f",
         .parent = "p",
         .failed = true,
@@ -154,7 +154,7 @@ test "classify detects Pydantic validation errors, read FileNotFound as domain, 
 test "classify distinguishes lua timeout, runtime, syntax checks, auth, oversize, missing cwd, soft errors" {
     const lua_timeout: Session.Call = .{
         .name = "lua",
-        .turn = 0,
+        .step = 0,
         .id = "a",
         .failed = true,
         .facts = .{ .recorded = true },
@@ -164,7 +164,7 @@ test "classify distinguishes lua timeout, runtime, syntax checks, auth, oversize
 
     const lua_runtime: Session.Call = .{
         .name = "lua",
-        .turn = 0,
+        .step = 0,
         .id = "b",
         .failed = true,
         .text = "script:14: invalid pattern capture\nstack traceback:\n\tscript:14: in main chunk",
@@ -173,7 +173,7 @@ test "classify distinguishes lua timeout, runtime, syntax checks, auth, oversize
 
     const checked_file_syntax: Session.Call = .{
         .name = "lua",
-        .turn = 0,
+        .step = 0,
         .id = "c",
         .failed = true,
         .text = "script:4: SYNTAX_ERR: app.lua:876: 'end' expected near <eof>\nstack traceback:",
@@ -182,7 +182,7 @@ test "classify distinguishes lua timeout, runtime, syntax checks, auth, oversize
 
     const auth_err: Session.Call = .{
         .name = "svc__query",
-        .turn = 0,
+        .step = 0,
         .id = "d",
         .parent = "p",
         .failed = true,
@@ -192,7 +192,7 @@ test "classify distinguishes lua timeout, runtime, syntax checks, auth, oversize
 
     const oversize: Session.Call = .{
         .name = "svc__list",
-        .turn = 0,
+        .step = 0,
         .id = "e",
         .parent = "p",
         .failed = true,
@@ -202,7 +202,7 @@ test "classify distinguishes lua timeout, runtime, syntax checks, auth, oversize
 
     const missing_cwd: Session.Call = .{
         .name = "bash",
-        .turn = 0,
+        .step = 0,
         .id = "f",
         .failed = true,
         .text = "/tmp/deleted-dir: FileNotFound",
@@ -211,7 +211,7 @@ test "classify distinguishes lua timeout, runtime, syntax checks, auth, oversize
 
     const masked_bash: Session.Call = .{
         .name = "bash",
-        .turn = 0,
+        .step = 0,
         .id = "g",
         .failed = false,
         .input = .{ .command = "api get | jq .id" },
@@ -221,7 +221,7 @@ test "classify distinguishes lua timeout, runtime, syntax checks, auth, oversize
 
     const json_soft_err: Session.Call = .{
         .name = "svc__query",
-        .turn = 0,
+        .step = 0,
         .id = "h",
         .parent = "p",
         .failed = false,
@@ -231,7 +231,7 @@ test "classify distinguishes lua timeout, runtime, syntax checks, auth, oversize
 
     const empty_json_err: Session.Call = .{
         .name = "svc__query",
-        .turn = 0,
+        .step = 0,
         .id = "i",
         .parent = "p",
         .failed = false,

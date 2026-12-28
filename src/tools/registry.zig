@@ -78,10 +78,10 @@ pub const Prompt = struct {
     /// conversation history or sent to UIs.
     messages: []const provider.Posted = &.{},
     run: tools.Context.Metadata = .{},
-    /// The turn that the request belongs to. The first turn after the agent
+    /// The step that the request belongs to. The first step after the agent
     /// was quiescent is 1.
-    turn: u32 = 0,
-    /// Stops the hooks when the agent of the turn stops. Null leaves them to
+    step: u32 = 0,
+    /// Stops the hooks when the agent of the step stops. Null leaves them to
     /// the host's latch.
     abort: ?*const Latch = null,
 };
@@ -185,17 +185,17 @@ pub const Converter = struct {
 pub const Hook = struct {
     name: []const u8,
     ctx: ?*anyopaque = null,
-    /// Mutates `prompt` for a single turn without altering conversation
+    /// Mutates `prompt` for a single step without altering conversation
     /// state. Any added slices must live at least as long as `arena`.
-    turn_start: ?*const fn (
+    step_start: ?*const fn (
         ctx: ?*anyopaque,
         arena: Allocator,
         prompt: *Prompt,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
-    /// Runs after a turn ends (reply and any tool calls finished), including
+    /// Runs after a step ends (reply and any tool calls finished), including
     /// after an interrupt. Bounded by the hook time limit.
-    turn_end: ?*const fn (
+    step_end: ?*const fn (
         ctx: ?*anyopaque,
         run: tools.Context.Metadata,
         diagnostics: *Diagnostics,
@@ -820,26 +820,26 @@ pub const Registry = struct {
         }
     }
 
-    /// Applies all `turn_start` hooks to `prompt` and returns the result.
-    pub fn turnStart(
+    /// Applies all `step_start` hooks to `prompt` and returns the result.
+    pub fn stepStart(
         self: *const Registry,
         arena: Allocator,
         prompt: Prompt,
         notify: ?tools.Notify,
     ) Prompt {
-        return self.dispatchMutate("turn_start", arena, prompt, notify);
+        return self.dispatchMutate("step_start", arena, prompt, notify);
     }
 
-    pub fn hasTurnEnd(self: *const Registry) bool {
-        return self.has("turn_end");
+    pub fn hasStepEnd(self: *const Registry) bool {
+        return self.has("step_end");
     }
 
-    pub fn turnEnd(
+    pub fn stepEnd(
         self: *const Registry,
         about: tools.Context.Metadata,
         notify: ?tools.Notify,
     ) void {
-        self.dispatchVoid("turn_end", .{about}, notify);
+        self.dispatchVoid("step_end", .{about}, notify);
     }
 
     /// Applies all `ui_attach` hooks to `ui` and returns the result.
@@ -1400,15 +1400,15 @@ pub fn callAsModel(
 
 const TestHook = struct {
     blocked: usize = 0,
-    turn_ended: usize = 0,
+    step_ended: usize = 0,
     ended: usize = 0,
 
     fn hook(self: *TestHook) Hook {
         return .{
             .name = "test",
             .ctx = self,
-            .turn_start = before,
-            .turn_end = turnEnd,
+            .step_start = before,
+            .step_end = stepEnd,
             .tool_call = check,
             .tool_result = change,
             .run_end = end,
@@ -1421,9 +1421,9 @@ const TestHook = struct {
         prompt.sections = try arena.dupe(system_prompt.Section, &.{.{ .name = first.name, .lines = lines }});
     }
 
-    fn turnEnd(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn stepEnd(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *TestHook = @ptrCast(@alignCast(ctx.?));
-        self.turn_ended += 1;
+        self.step_ended += 1;
     }
 
     fn check(ctx: ?*anyopaque, _: Allocator, call: Call) anyerror!?[]const u8 {
@@ -1472,8 +1472,8 @@ const BrokenHook = struct {
         return error.Broken;
     }
 
-    fn turnEnd(_: ?*anyopaque, _: tools.Context.Metadata, diagnostics: *Diagnostics) anyerror!void {
-        diagnostics.set("the turn is gone");
+    fn stepEnd(_: ?*anyopaque, _: tools.Context.Metadata, diagnostics: *Diagnostics) anyerror!void {
+        diagnostics.set("the step is gone");
         return error.Broken;
     }
 
@@ -1482,7 +1482,7 @@ const BrokenHook = struct {
         return error.Broken;
     }
 
-    const hook: Hook = .{ .name = "broken", .turn_start = before, .turn_end = turnEnd, .run_end = end };
+    const hook: Hook = .{ .name = "broken", .step_start = before, .step_end = stepEnd, .run_end = end };
     const guard: Hook = .{ .name = "guard", .tool_call = check };
     const redact: Hook = .{ .name = "redact", .tool_result = change };
 
@@ -1575,16 +1575,16 @@ test "a hook changes the prompt of a request, blocks a call, changes a result an
     try builder.hook(state.hook());
     const registry = builder.registry();
 
-    const prompt = registry.turnStart(
+    const prompt = registry.stepStart(
         dir.arena(),
         .{ .sections = &.{.{ .name = "jig", .lines = &.{"system."} }} },
         null,
     );
     try testing.expectEqualDeep(&[_][]const u8{ "system.", "Be kind." }, prompt.sections[0].lines);
 
-    try testing.expect(registry.hasTurnEnd());
-    registry.turnEnd(.{}, null);
-    try testing.expectEqual(1, state.turn_ended);
+    try testing.expect(registry.hasStepEnd());
+    registry.stepEnd(.{}, null);
+    try testing.expectEqual(1, state.step_ended);
 
     const blocked = registry.call(
         dir.context(),
@@ -1624,7 +1624,7 @@ test "hooks run in registration order while failing request/end hooks emit notic
     var ctx = dir.context();
     ctx.runtime = tools.Runtime.fromNotify(&notify_sink);
 
-    const prompt = registry.turnStart(
+    const prompt = registry.stepStart(
         dir.arena(),
         .{ .sections = &.{.{ .name = "jig", .lines = &.{"system."} }} },
         notices.notify(),
@@ -1641,17 +1641,17 @@ test "hooks run in registration order while failing request/end hooks emit notic
     try testing.expectEqual(1, first.blocked);
     try testing.expectEqual(0, last.blocked);
 
-    registry.turnEnd(.{}, notices.notify());
-    try testing.expectEqual(1, first.turn_ended);
-    try testing.expectEqual(1, last.turn_ended);
+    registry.stepEnd(.{}, notices.notify());
+    try testing.expectEqual(1, first.step_ended);
+    try testing.expectEqual(1, last.step_ended);
 
     registry.runEnd(.{}, notices.notify());
     try testing.expectEqual(1, first.ended);
     try testing.expectEqual(1, last.ended);
 
     const want = [_][]const u8{
-        "the hook broken failed in turn_start: Broken",
-        "the hook broken failed in turn_end: the turn is gone",
+        "the hook broken failed in step_start: Broken",
+        "the hook broken failed in step_end: the step is gone",
         "the hook broken failed in run_end: the run is gone",
     };
     try testing.expectEqual(want.len, notices.texts.items.len);

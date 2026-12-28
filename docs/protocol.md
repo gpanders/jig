@@ -54,7 +54,7 @@ Send these requests in order. Wait for each response before sending the next req
    - `from` and `to` are the first and last ID that the page covers. The page replaces the entries that you have for those IDs.
    - `last` is the agent's last ID. When `to` equals `last`, the active run follows the entries. Replace everything after the page too.
 
-   To load a page at a time, set `limit` on the first request. For the page before it, send `replay` with `to` set to one less than `from`. When `from` is 0, you have reached the beginning. For a page that starts at a given ID, set `from` and `limit`. The core extends each page to whole turns and can end a large page early.
+   To load a page at a time, set `limit` on the first request. For the page before it, send `replay` with `to` set to one less than `from`. When `from` is 0, you have reached the beginning. For a page that starts at a given ID, set `from` and `limit`. The core extends each page to whole steps and can end a large page early.
 
 ## Send a prompt and stream the reply
 

@@ -22,7 +22,7 @@ jig.tool {
 | `name` | Yes (unless `extends` is set) | Tool name. Defaults to `extends` when omitted. Reusing an existing name replaces that tool. |
 | `description` | No | Description shown to the model. Default: `""`. |
 | `icon` | No | Opaque UI icon name for calls of this tool (for example `"terminal"` or `"cloud"`). Pass `false` to clear an inherited icon. |
-| `prompt` | No | List of Markdown lines added as bullets to the system prompt whenever the request offers the tool, or `function(ctx)` returning that list (or `nil`). `ctx.tools` maps each offered tool name on that turn to `{ description, visibility, background }`. |
+| `prompt` | No | List of Markdown lines added as bullets to the system prompt whenever the request offers the tool, or `function(ctx)` returning that list (or `nil`). `ctx.tools` maps each offered tool name on that step to `{ description, visibility, background }`. |
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. A property can set `visibility`. See [Background calls](#background-calls). |
 | `result` | No | JSON Schema for `step`'s result, emitted in the tool's Lua stubs. |
 | `visibility` | No | Where the tool is offered: `"both"` (default), `"direct"` (model only, unavailable in `lua`), `"lua"` (`lua` only), or `"deferred"` (hidden until discovered). |
@@ -61,7 +61,7 @@ Jig validates and applies namespace settings at the end of initialization. You c
 
 A model script calls `jig.tools.documents.guide {}`. An extension calls `ctx.tools.documents.guide.execute {}` or reads the definition from `jig.tools.documents.guide`. Use brackets for names such as `jig.tools.documents["release-notes"]`.
 
-Use the dotted string `"documents.guide"` in `extends`, agent tool lists, catalog queries and hooks. For example, set `event.tools["documents.guide"] = nil` in a `turn_start` hook to remove the tool for one turn.
+Use the dotted string `"documents.guide"` in `extends`, agent tool lists, catalog queries and hooks. For example, set `event.tools["documents.guide"] = nil` in a `step_start` hook to remove the tool for one step.
 
 A namespace cannot share a name with a standalone tool or end in an underscore. Use one dot between the namespace and the local name. Neither part can contain `__`. A member can override the namespace's `visibility` and `icon` (or pass `icon = false` to clear it). Jig includes up to 4 KiB of the shared `description` once in the system prompt.
 
@@ -209,11 +209,11 @@ Most callbacks belong to an agent: agent lifecycle and tool hooks, tool calls, a
 | `ctx.thinking` | Callbacks with an agent | The agent's thinking level for `ctx.model`, or `nil` if the model does not support thinking. |
 | `ctx.set(key, value)` | All callbacks | Updates `"title"`, `"activity"`, `"model"`, or `"thinking"` for `ctx`'s agent. Raises an error when `ctx` has no agent. `"title"` accepts a string or `nil` (empty or `nil` clears it). `"activity"` displays `value` in place of `"Working"` until the run ends (empty or `nil` clears it; no-op outside a run). `"model"` selects the model (`provider/name` or unique model name) for the next requests. `"thinking"` selects the thinking level, clamped to the nearest level supported by the model. `ctx.title` returns the new title at once. `ctx.model` and `ctx.thinking` do not change in the current callback. |
 | `ctx.history(options?)` | All callbacks | Reads one branch of the agent's conversation history as plain tables and returns `entries, count`, or `nil` when `ctx` has no agent. Optional fields in `options`: `kind` (`"user"`, `"assistant"`, `"tool_result"`, `"summary"`, `"post"`, or a list), `tool` (keeps assistant messages calling that tool and its tool results), `name` (keeps posted entries with that name), `from` and `to` (1-based or negative position over kept entries, or an entry `id` string), `at` (entry `id` ending the branch, defaulting to the current position), and `context` (`true` for the compacted model context, or `false` by default to include entries before compaction). Each entry has a stable `id` string and `kind`. `assistant` entries include `text`, optional `thinking`, and `calls` (`{ id, name, args }`). `tool_result` entries include `call_id`, `text`, and optional `images` (`{ media_type, bytes }`, without raw image data). `user` and `summary` entries include `text`. `post` entries include optional `name`, `text`, and decoded `data`, `origin` (`"agent"`, `"extension"`, `"client"`, or `"jig"`), `from_agent` (the sender's agent ID) when an agent posted them, and `visibility` when the text is not visible to both audiences. Posted entries appear in the stored branch even when their text is invisible to the model or the user. |
-| `ctx.post(options)` | All callbacks | Posts a session entry to one or more agents. `name` is a namespaced entry name (`namespace.name`, lowercase letters, digits, and underscores, with `jig` reserved). `text` is non-empty presentation text. `data` is any JSON value. An entry needs at least one of `name`, `text`, or `data`. `options.to` is an agent ID (or `/N` shorthand, `/0` for the root), a list of IDs, or omitted to target `ctx`'s own agent (the root agent when `ctx` has no agent). Optional `visibility` is `"both"` (default), `"user"`, or `"agent"`, requires `text`, and controls whether the user and the model receive `text`. Data is never serialized into model context or shown to the user. Optional `delivery` sets how the model receives `text`. `"queue"` (default) delivers it before the recipient's next request and starts an idle recipient. `"defer"` waits for the recipient's next run. `"interrupt"` ends the recipient's current turn. An agent may interrupt only itself or agents below it. Setting `delivery` on an entry whose text the model does not receive raises an error. Such an entry never starts or interrupts a run. The model receives the text in `<message>` tags. The tags carry `name` when the entry has one and `from-agent="ID"` when an agent posted it. The tags are not a security boundary, because a post's text can contain tags of its own. Jig records the entry in the session journal or keeps it in memory when persistence is disabled. Raises on invalid options. Returns `true` on delivery, or `nil` and an error string when delivery is refused. A script in the `lua` tool posts with `jig.post(options)`, which takes the same options. Its entries come from the script's agent (`from-agent="ID"`), its default recipient is that agent, and it may not interrupt that agent. |
+| `ctx.post(options)` | All callbacks | Posts a session entry to one or more agents. `name` is a namespaced entry name (`namespace.name`, lowercase letters, digits, and underscores, with `jig` reserved). `text` is non-empty presentation text. `data` is any JSON value. An entry needs at least one of `name`, `text`, or `data`. `options.to` is an agent ID (or `/N` shorthand, `/0` for the root), a list of IDs, or omitted to target `ctx`'s own agent (the root agent when `ctx` has no agent). Optional `visibility` is `"both"` (default), `"user"`, or `"agent"`, requires `text`, and controls whether the user and the model receive `text`. Data is never serialized into model context or shown to the user. Optional `delivery` sets how the model receives `text`. `"queue"` (default) delivers it before the recipient's next request and starts an idle recipient. `"defer"` waits for the recipient's next run. `"interrupt"` ends the recipient's current step. An agent may interrupt only itself or agents below it. Setting `delivery` on an entry whose text the model does not receive raises an error. Such an entry never starts or interrupts a run. The model receives the text in `<message>` tags. The tags carry `name` when the entry has one and `from-agent="ID"` when an agent posted it. The tags are not a security boundary, because a post's text can contain tags of its own. Jig records the entry in the session journal or keeps it in memory when persistence is disabled. Raises on invalid options. Returns `true` on delivery, or `nil` and an error string when delivery is refused. A script in the `lua` tool posts with `jig.post(options)`, which takes the same options. Its entries come from the script's agent (`from-agent="ID"`), its default recipient is that agent, and it may not interrupt that agent. |
 | `ctx.usage(options?)` | All callbacks | Returns token, cost, and context usage for this agent's tree in the same shape as `jig.usage()`, or `nil` when `ctx` has no agent. Pass `{ include_children = false }` to exclude descendants. In the `lua` tool, `jig.usage(options?)` accepts the same option for the calling agent. |
 | `ctx.compact(options?)` | All callbacks | Queues a compaction of this agent's tree. Optional `options` table accepts `{ instructions = "..." }` appended to the compaction prompt, and raises on invalid options. Returns `true` if compaction was scheduled, or `false` when the tree is busy, no usable model is selected, or `ctx` has no agent. |
 | `ctx.spawn(options)` | All callbacks | Starts a child agent under `ctx`'s agent with an initial prompt and returns `{ agent }`, or `nil` and an error string. It opens no job. Use `ctx.wait` to wait for the agent. `options` has `title` (non-empty), `prompt` (non-empty), optional `agent` (definition name, defaulting to `"default"`), optional `cwd` (existing directory, absolute or relative to the caller's working directory), and optional `vars` (a table of [agent variables](#callback-context) that the child agent has before its first run, saved in its journal). Optional `model` and `thinking` replace the definition's model and thinking level. Optional `limits` sets [limits on its work](configuration.md#work-limits). With `ephemeral = true`, the agent is [removed when its work ends](configuration.md#ephemeral-and-hidden-agents). With `hidden = true`, UIs list it, and the agents below it, only on demand. Refuses when the model is not available, when `depth` or `agents` in `jig.limits` would be exceeded or when `ctx` has no agent. |
-| `ctx.wait(agent)` | Yieldable callbacks | Waits until `agent` (agent ID or `/N` shorthand) becomes quiescent and returns how its work ended, or `nil` and an error string when it cannot wait. The result has `reason` (`"completed"`, `"failed"`, `"stopped"`, or `"limit"`), `text` (the last reply, which can be incomplete), `error` (why the work did not complete), and `limit` (`"turns"` or `"time"` when `reason` is `"limit"`). Yields only the calling callback without blocking the core loop; raises an error if called outside a yieldable callback. The target must be below `ctx`'s agent (a `ctx` with no agent acts as the user and may wait on any agent). |
+| `ctx.wait(agent)` | Yieldable callbacks | Waits until `agent` (agent ID or `/N` shorthand) becomes quiescent and returns how its work ended, or `nil` and an error string when it cannot wait. The result has `reason` (`"completed"`, `"failed"`, `"stopped"`, or `"limit"`), `text` (the last reply, which can be incomplete), `error` (why the work did not complete), and `limit` (`"steps"` or `"time"` when `reason` is `"limit"`). Yields only the calling callback without blocking the core loop; raises an error if called outside a yieldable callback. The target must be below `ctx`'s agent (a `ctx` with no agent acts as the user and may wait on any agent). |
 | `ctx.interrupt(options?)` | All callbacks | Ends the current run of `options.agent` (agent ID or `/N` shorthand, defaulting to `ctx`'s agent), leaving jobs running, and returns the result text (including any prompts taken out of its queue), or `nil` and an error string. Optional `options.reason` sets a custom warning notice and history marker instead of `"interrupted"`. `ctx` may act on itself and its descendants (or any agent when `ctx` has no agent). |
 | `ctx.stop(options?)` | All callbacks | Stops `options.agent` (agent ID or `/N` shorthand, defaulting to `ctx`'s agent), every busy agent below it, and their jobs, returning the result text (including any returned queued prompts), or `nil` and an error string. `ctx` may act on itself and its descendants (or any agent when `ctx` has no agent). |
 | `ctx.jobs` | All callbacks | Read-only view of background jobs started by `ctx`'s agent. `ctx.jobs.list()` returns a list of `{ id, tool, label, progress, status, elapsed }` tables (`status` is `"running"`, `"completed"`, `"failed"`, or `"stopped"`). `ctx.jobs.get(id)` returns one job table plus its buffered `output`, or `nil` if unknown. Without an agent, `list()` returns `{}` and `get(id)` returns `nil`. |
@@ -277,7 +277,7 @@ Jig registers fifteen built-in tools before `init.lua` runs:
 | `skill` | Load a skill's instructions by name from the active skill directories (up to 256 KiB). Returns the skill's base directory and full `SKILL.md` content. | `name`, `path`, `directory`, `content`. |
 | `lua` | Run a Lua 5.5 script in a fresh sandboxed VM without `io`, `os`, `require`, or `debug`. Scripts call agent tools via `jig.tools.<name>(args)` (see [Background calls](#background-calls) for the calls that run as jobs), run concurrent tasks with `jig.async` (`start`, `waitany`, `all`, `race`, `timeout`), pass a function as `jig.tools.<name>(args, callback)` to receive the call's output or each [MCP event](configuration.md#events) as it arrives, report live one-line progress with `jig.progress(text)`, post messages to agents without exiting via `jig.post(options)`, manage surfaces with `jig.ui.surfaces` (`set`, `get`, `list`), open interactive prompts with `jig.ui.dialog`, use `jig.json`, `jig.time`, `jig.crypto`, `jig.platform`, session-scoped `jig.store`, `jig.vars`, stateless `jig.models.text`/`transcribe`/`list`, `jig.catalog` (`search`, `describe`, `list`, `refresh`), and read-only introspection (`jig.agent`, `jig.agents`, `jig.jobs`, `jig.history`, `jig.usage`, `jig.limits`). `print` streams live while the script runs, and only printed text and non-nil return values go to the model. | None. |
 | `agent__spawn` | Start a child agent with a fresh conversation and return at once. The task comes to the child agent as a message from the caller. The call continues in the background as a job that waits for the child agent. The job ends with the child agent's last reply, which comes back as a `job_end` post. Use `job__status`, `job__output`, or `job__stop` to inspect, read, or stop the job (or `jig.tools.job.wait` from Lua). The result text is `started agent ID` and a line that identifies the job. With `background = false`, the call waits for the child's last reply. | With `background = false`: `agent` and `reply` (or `error`). With `background` omitted: `{ job, result = { agent } }`. With `background = true`: `{ job }`. |
-| `agent__message` | Send `text` to other agents in the tree. `to` is an agent ID (or `/N` shorthand for `<session id>/N`, `/0` for the root) or a list of up to 64 IDs. The recipient's model receives the message in `<message from-agent="ID">` tags, where `ID` is the sender's agent ID. A running agent receives it before its next request. A quiescent agent starts a run with its history. With `interrupt = true`, the message ends the current turn of each running recipient. The sender may interrupt only agents below it. A message to an agent below the sender continues in the background as a job of the sender. The job ends with the recipients' last replies when they become quiescent. A message to a busy recipient that a job of the sender already waits for joins that job. The message goes to every recipient or to none. When any recipient refuses it, the call fails and identifies that recipient and the reason. Otherwise the result has one line for each recipient: `sent to agent ID; job J waits for it`, `sent to agent ID`, or `sent to agent ID; it is held after an interrupt and reads the message when the user prompts it`. A line identifies the new job when there is one. | Directly (with `background = false` or when no new job starts): `recipients` (list of `{ agent, job?, sent, reply?, error? }`). When a new job starts with `background` omitted: `{ job, result = { recipients } }`. With `background = true`: `{ job }`. |
+| `agent__message` | Send `text` to other agents in the tree. `to` is an agent ID (or `/N` shorthand for `<session id>/N`, `/0` for the root) or a list of up to 64 IDs. The recipient's model receives the message in `<message from-agent="ID">` tags, where `ID` is the sender's agent ID. A running agent receives it before its next request. A quiescent agent starts a run with its history. With `interrupt = true`, the message ends the current step of each running recipient. The sender may interrupt only agents below it. A message to an agent below the sender continues in the background as a job of the sender. The job ends with the recipients' last replies when they become quiescent. A message to a busy recipient that a job of the sender already waits for joins that job. The message goes to every recipient or to none. When any recipient refuses it, the call fails and identifies that recipient and the reason. Otherwise the result has one line for each recipient: `sent to agent ID; job J waits for it`, `sent to agent ID`, or `sent to agent ID; it is held after an interrupt and reads the message when the user prompts it`. A line identifies the new job when there is one. | Directly (with `background = false` or when no new job starts): `recipients` (list of `{ agent, job?, sent, reply?, error? }`). When a new job starts with `background` omitted: `{ job, result = { recipients } }`. With `background = true`: `{ job }`. |
 | `agent__interrupt` | End the current run of the calling agent or an agent below it. `agent` is the agent's ID (or `/N` shorthand, `/0` for the root). Its jobs and the agents it started keep running. The result holds the prompts that were in its queue. For an agent with no run, the result is `agent ID has no run`. | None. |
 
 Lua tool calls return two values, `result, err`. When you wait with `background = false`, read the child's reply from `result.reply` after `jig.tools.agent.spawn`. For `jig.tools.agent.message`, each recipient has an `agent` ID and a delivery outcome. A recipient whose run you waited for also has a `reply` or `error`.
@@ -375,10 +375,10 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | --- | --- | --- |
 | `agent_spawn` | Empty | None. |
 | `run_start` | Empty | None. |
-| `turn_start` | `turn`, `prompt`, `tools`, `messages` | Change `prompt`, `tools`, or `messages`. |
+| `step_start` | `step`, `prompt`, `tools`, `messages` | Change `prompt`, `tools`, or `messages`. |
 | `tool_call` | `id`, `origin`, `name`, `args` | Return a reason or a dialog. |
 | `tool_result` | `call`, `details`, `output`, `is_error` | Change `output`, `details`, or `is_error`. |
-| `turn_end` | `usage` when available | None. |
+| `step_end` | `usage` when available | None. |
 | `before_run_end` | Empty | Return a prompt to continue the run. |
 | `run_end` | Empty | None. |
 | `agent_quiescent` | `reason`, `limit` | None. |
@@ -388,16 +388,16 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 
 Tool hooks expose `id` when available and `origin` (`model`, `script`, or `extension`) on the call. `tool_result` runs for `model` and `script` calls (not `extension` calls) and exposes `event.details` for structured output. A background launch reports the job ID. It does not confirm completion.
 
-### `turn_start` and `turn_end`
+### `step_start` and `step_end`
 
-A turn is one model request, its reply, and any tool calls in that reply. These hooks run for turns in every agent, including child agents. Compaction requests are not turns and do not run turn hooks.
+A step is one model request, its reply, and any tool calls in that reply. These hooks run for steps in every agent, including child agents. Compaction requests are not steps and do not run step hooks.
 
-`turn_start` runs before each turn's model request. `event.prompt` maps section names to section values. Edits apply to that turn only. `event.turn` is the number of the current turn. The first turn after the agent was quiescent is 1.
+`step_start` runs before each step's model request. `event.prompt` maps section names to section values. Edits apply to that step only. `event.step` is the number of the current step. The first step after the agent was quiescent is 1.
 
 A section is a string or a table. In a table, array elements are the section lines and string keys are nested subsections. Top-level sections render as `<section name="...">` tags. Shared `jig` subsections render first in order from most static to most dynamic (`docs`, `sandbox`, `skills`, `context`, `tools`, `agents`), followed by custom `jig` subsections sorted by name, then other top-level sections sorted by name, and finally a trailing `jig` section with `jig`'s lines and `directory`. This places the shared prefix before per-agent instructions and directory so child agents reuse the prompt cache. Other nested subsections render as Markdown headings sorted by name, one heading level deeper per level. Empty sections are omitted.
 
 ```lua
-jig.on("turn_start", function(_, event)
+jig.on("step_start", function(_, event)
   event.prompt.notes = { "Today is " .. os.date("%A") .. ".", rules = "- Keep it short." }
 end)
 ```
@@ -414,12 +414,12 @@ Today is Monday.
 </section>
 ```
 
-`event.prompt.jig` contains Jig's built-in sections. Its array lines hold the base prompt. Its subsections are `agents` (omitted when the agent cannot use the `agent__spawn` tool), `context`, `directory`, `docs`, `sandbox`, and `skills` (omitted when empty or when the agent cannot use the `skill` tool). Jig re-checks context files and skills on every turn. After `turn_start` hooks finish, Jig adds `event.prompt.jig.tools` with the guidelines for the offered tools. `event.prompt` also includes sections from [`jig.prompt`](configuration.md#context-files-and-system-prompt).
+`event.prompt.jig` contains Jig's built-in sections. Its array lines hold the base prompt. Its subsections are `agents` (omitted when the agent cannot use the `agent__spawn` tool), `context`, `directory`, `docs`, `sandbox`, and `skills` (omitted when empty or when the agent cannot use the `skill` tool). Jig re-checks context files and skills on every step. After `step_start` hooks finish, Jig adds `event.prompt.jig.tools` with the guidelines for the offered tools. `event.prompt` also includes sections from [`jig.prompt`](configuration.md#context-files-and-system-prompt).
 
-`event.tools` maps each tool name in the turn to a copy of the tool definition sent to the model: `{ description, parameters, prompt }`. Set a tool to `nil` to omit it and its guidelines from the turn. Calls to an omitted tool are rejected. A hook can edit tool fields, but cannot add new tools. The tool still receives the model's raw arguments, so narrowing a schema is safe. Unknown parameters fail if the model uses them. Changing the tool list across turns invalidates the provider's prompt cache.
+`event.tools` maps each tool name in the step to a copy of the tool definition sent to the model: `{ description, parameters, prompt }`. Set a tool to `nil` to omit it and its guidelines from the step. Calls to an omitted tool are rejected. A hook can edit tool fields, but cannot add new tools. The tool still receives the model's raw arguments, so narrowing a schema is safe. Unknown parameters fail if the model uses them. Changing the tool list across steps invalidates the provider's prompt cache.
 
 ```lua
-jig.on("turn_start", function(_, event)
+jig.on("step_start", function(_, event)
   if event.tools.edit and event.tools.write then
     event.prompt.notes = "Keep notes in NOTES.md."
   end
@@ -427,30 +427,30 @@ jig.on("turn_start", function(_, event)
 end)
 ```
 
-`event.messages` is a list of messages appended at the tail of this turn only. Each entry is a string or `{ name = "namespace.name", text = "..." }`, where `name` is optional and the `jig` namespace is reserved. The model receives each entry in `<message>` tags after the conversation messages. The tags carry the entry's `name` when it has one. These messages are not stored in the session journal, do not appear in `ctx.history()`, and are not shown in UI transcripts.
+`event.messages` is a list of messages appended at the tail of this step only. Each entry is a string or `{ name = "namespace.name", text = "..." }`, where `name` is optional and the `jig` namespace is reserved. The model receives each entry in `<message>` tags after the conversation messages. The tags carry the entry's `name` when it has one. These messages are not stored in the session journal, do not appear in `ctx.history()`, and are not shown in UI transcripts.
 
 ```lua
-jig.on("turn_start", function(_, event)
+jig.on("step_start", function(_, event)
   table.insert(event.messages, { name = "reminder.brief", text = "Keep your reply brief." })
 end)
 ```
 
-This hook shows the model how many turns it has left:
+This hook shows the model how many steps it has left:
 
 ```lua
-jig.on("turn_start", function(ctx, event)
-  local limit = ctx.agent.limits.turns
+jig.on("step_start", function(ctx, event)
+  local limit = ctx.agent.limits.steps
   if not limit then return end
-  table.insert(event.messages, ("You have %d turns remaining after this one."):format(limit - event.turn))
+  table.insert(event.messages, ("You have %d steps remaining after this one."):format(limit - event.step))
 end)
 ```
 
-`turn_end` runs when a turn ends, after the model's reply and its tool calls finish, or when the turn fails or is interrupted. `event.usage` contains the final request's `input`, `output`, `cache_read` and `cache_write` counts if reported. Every `turn_start` pairs with a `turn_end` unless the process runs out of memory.
+`step_end` runs when a step ends, after the model's reply and its tool calls finish, or when the step fails or is interrupted. `event.usage` contains the final request's `input`, `output`, `cache_read` and `cache_write` counts if reported. Every `step_start` pairs with a `step_end` unless the process runs out of memory.
 
 ```lua
-jig.on("turn_end", function(ctx)
+jig.on("step_end", function(ctx)
   local entries = ctx.history({ from = -1 })
-  if entries and entries[1] then jig.notify("turn ended on " .. entries[1].kind) end
+  if entries and entries[1] then jig.notify("step ended on " .. entries[1].kind) end
 end)
 ```
 
@@ -661,9 +661,9 @@ A hook has 10 seconds of Lua execution time. Time spent waiting on yielding call
 - Both omit the Lua error message from the notice.
 - If the user interrupts a run while `tool_result` hooks run, short hooks finish. Long hooks stop and withhold the result.
 - An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a child agent's hooks.
-- `turn_end`, `run_end`, and `agent_quiescent` still run to completion within the hook time limit after an agent interrupt. Core shutdown does not start new `agent_quiescent` hooks and waits up to 2 seconds for running ones before aborting them.
+- `step_end`, `run_end`, and `agent_quiescent` still run to completion within the hook time limit after an agent interrupt. Core shutdown does not start new `agent_quiescent` hooks and waits up to 2 seconds for running ones before aborting them.
 - `pcall`, `xpcall` and `coroutine.resume` do not catch an interrupt.
-- Errors in `agent_spawn`, `agent_quiescent`, `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, `change_directory`, `surface_view`, converters, and extension events make no change.
+- Errors in `agent_spawn`, `agent_quiescent`, `step_start`, `step_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, `change_directory`, `surface_view`, converters, and extension events make no change.
 
 ## Notices
 

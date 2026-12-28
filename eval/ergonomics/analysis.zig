@@ -102,11 +102,11 @@ const Analysis = struct {
         const items = try detect(a, session);
         var filter = self.opts.filter;
         if (self.opts.episodes) for (items) |item| {
-            const turn = session.turns[item.call.turn];
+            const step = session.steps[item.call.step];
             if (!filter.acceptsCall(session, item.call) or !filter.includes(item.call)) continue;
-            try self.writer.print("{s} turn={d} call={s} result={?d} {t} {d} {s} {s}\n", .{
+            try self.writer.print("{s} step={d} call={s} result={?d} {t} {d} {s} {s}\n", .{
                 path,
-                turn.id,
+                step.id,
                 item.call.id,
                 item.call.result,
                 item.kind,
@@ -140,16 +140,16 @@ const Analysis = struct {
                 };
                 try keys.put(a, key, {});
             },
-            else => for (session.turns) |turn| {
-                if (!base.accepts(session, turn)) continue;
+            else => for (session.steps) |step| {
+                if (!base.accepts(session, step)) continue;
                 const key = switch (group) {
-                    .model => turn.model,
-                    .provider => turn.model[0 .. std.mem.findScalar(u8, turn.model, '/') orelse 0],
+                    .model => step.model,
+                    .provider => step.model[0 .. std.mem.findScalar(u8, step.model, '/') orelse 0],
                     .revision => session.revision,
                     .config => session.config,
                     .project => session.project,
                     .role => if (session.meta.parent == null) "root" else "child",
-                    .day => try a.print("{d}", .{@divFloor(turn.time, std.time.ms_per_day)}),
+                    .day => try a.print("{d}", .{@divFloor(step.time, std.time.ms_per_day)}),
                     else => unreachable,
                 };
                 try keys.put(a, key, {});

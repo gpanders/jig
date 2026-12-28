@@ -40,19 +40,19 @@ end)
 The last label applies to the file. Missing labels have no inferred value.
 Request totals count each usage record, legacy records included, by its
 own time and model. Tool, namespace, and origin filters omit request
-totals. Only attributed turn requests contribute to turn tokens and prices. Cache warming and
-compaction do not count as turn requests. Check coverage before comparing.
+totals. Only attributed step requests contribute to step tokens and prices. Cache warming and
+compaction do not count as step requests. Check coverage before comparing.
 
 ## Reading the report
 
-Each assistant record counts as one turn. A batch contains multiple non-UI
-model calls (`status` and `notify` are excluded) in one turn. Work counts
-tool-using turns outside pure catalog discovery or polling of running jobs
-(text-only turns are excluded; checking a completed job with `job__status`
+Each assistant record counts as one step. A batch contains multiple non-UI
+model calls (`status` and `notify` are excluded) in one step. Work counts
+tool-using steps outside pure catalog discovery or polling of running jobs
+(text-only steps are excluded; checking a completed job with `job__status`
 or `job__output` does not count as polling). The affected count includes
-each matching turn once. Episodes can overlap. A nonzero shell exit, an
+each matching step once. Episodes can overlap. A nonzero shell exit, an
 abort, an auth expiration, a compaction reread, or an unclassified error
-alone does not mark a turn as affected (`payload_too_large` and
+alone does not mark a step as affected (`payload_too_large` and
 `soft_error` do). Active `tool_ms` excludes long-poll `__watch_` calls,
 which are reported separately under `watch_ms`.
 
@@ -60,8 +60,8 @@ Use `--group=day` for UTC days since 1970-01-01. Other group keys are
 `model`, `provider`, `role`, `tool`, `namespace`, `origin`, `project`,
 `config` and `revision`. Use these keys as exact filters, for example
 `--origin=script`, `--tool=job__output` or `--role=child`. Tool filters
-restrict turn counts to turns with matching calls. Use Unix milliseconds
-for `--from` (inclusive), `--until` (exclusive) and `--split` (first turn
+restrict step counts to steps with matching calls. Use Unix milliseconds
+for `--from` (inclusive), `--until` (exclusive) and `--split` (first step
 time in the second group). Nested calls use their own call timestamp when
 recorded. A split and a grouping are mutually exclusive.
 
@@ -70,13 +70,13 @@ locally. Script and result text matches are heuristics. A literal describe
 call in the parent script does not prove execution order; described tool
 tracking resets at compactions, and `described_error` counts only
 `invalid_args` failures on described tools. Recovery estimates scan up to
-six turns ahead for the next call to the same tool (and the same path when
-the failed model call has one), allowing batched turns and intervening calls,
+six steps ahead for the next call to the same tool (and the same path when
+the failed model call has one), allowing batched steps and intervening calls,
 and skip domain, aborted, and auth failures. Repeated failures track the
-same tool (or tool and path) failing again within three turns. Repeated
+same tool (or tool and path) failing again within three steps. Repeated
 ranges detect overlapping reads of at least 20 lines and 50% of the new
-range within ten turns (cleared on edit, write, or compaction; reads of
-previously read files within five turns after compaction count as
+range within ten steps (cleared on edit, write, or compaction; reads of
+previously read files within five steps after compaction count as
 `compaction_reread`). Missing retries or non-path tools without a retry
 leave the outcome unknown. A background launch alone does not prove
 completion. Compare similar cohorts. Historical differences do not establish
@@ -123,6 +123,6 @@ For comparisons, keep the model, server settings and fixture fixed. Change
 only the factor under test. The runner alternates executable order each
 round. Use 10 to 20 trials per condition for exploration. Repeat if needed.
 Read success counts and Wilson 95% intervals first. Each trial includes
-wall time, turns, detected affected turns, and available token counts.
+wall time, steps, detected affected steps, and available token counts.
 Per-success totals include failed trials. Missing token coverage yields
 null. Compare the trial rows for distributions. Model runs are manual.

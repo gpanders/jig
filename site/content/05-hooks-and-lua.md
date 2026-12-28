@@ -10,10 +10,10 @@ A hook is a Lua function that runs at a fixed lifecycle point. The agent and run
 | --- | --- |
 | `agent_spawn` | Observe a new agent before its first run. |
 | `run_start` | Observe the start of a run. |
-| `turn_start` | Change the system prompt sections, the tools, and the messages that go into one request. |
+| `step_start` | Change the system prompt sections, the tools, and the messages that go into one request. |
 | `tool_call` | Block a call, or ask the user about it first. |
 | `tool_result` | Change a result before the model receives it. |
-| `turn_end` | Observe a finished turn. |
+| `step_end` | Observe a finished step. |
 | `before_run_end` | Continue the run with a new prompt. |
 | `run_end` | Observe the end of a run. |
 | `agent_quiescent` | Observe that an agent has no run, no running jobs, and no waiting input. The agent does not wait for this hook. |

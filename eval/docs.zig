@@ -68,18 +68,18 @@ const Totals = struct {
     /// Trials that the runner stopped, such as at the budget. `trials` leaves them out.
     stopped: u32 = 0,
     successes: u32 = 0,
-    turns: u64 = 0,
+    steps: u64 = 0,
     ms: u64 = 0,
     cost_usd: ?f64 = 0,
 
-    fn add(self: *Totals, review: ?Review, friction: Friction, turns: usize, result: trial.Result) void {
+    fn add(self: *Totals, review: ?Review, friction: Friction, steps: usize, result: trial.Result) void {
         if (review) |found| self.problems.add(found);
         inline for (@typeInfo(Friction).@"struct".field_names) |field| {
             @field(self.friction, field) += @field(friction, field);
         }
         if (result.wasStopped()) self.stopped += 1 else self.trials += 1;
         if (result.success) self.successes += 1;
-        self.turns += turns;
+        self.steps += steps;
         self.ms += result.ms;
         self.cost_usd = if (self.cost_usd) |sum| if (result.cost_usd) |usd| sum + usd else null else null;
     }
@@ -88,15 +88,15 @@ const Totals = struct {
 test "task totals add friction and lose the cost when one trial has none" {
     var totals: Totals = .{};
     const result: trial.Result = .{ .task = .hook, .model = "m", .success = true, .ms = 5, .cost_usd = 0.5 };
-    const yes: Review.Answer = .{ .yes = true, .why = "", .turns = &.{1} };
-    const no: Review.Answer = .{ .yes = false, .why = "", .turns = &.{1} };
+    const yes: Review.Answer = .{ .yes = true, .why = "", .steps = &.{1} };
+    const no: Review.Answer = .{ .yes = false, .why = "", .steps = &.{1} };
     totals.add(.{
         .found = yes,
         .one_reading = no,
         .first_version = yes,
         .tested = yes,
         .tests_passed = yes,
-        .wrong_guesses = &.{.{ .guess = "", .actual = "", .turns = &.{1} }},
+        .wrong_guesses = &.{.{ .guess = "", .actual = "", .steps = &.{1} }},
         .summary = "",
     }, .{ .searches = 2 }, 3, result);
     try std.testing.expectEqual(Problems{ .reviews = 1, .one_reading = 1, .wrong_guesses = 1 }, totals.problems);
@@ -104,7 +104,7 @@ test "task totals add friction and lose the cost when one trial has none" {
     try std.testing.expectEqual(3, totals.friction.searches);
     try std.testing.expectEqual(1, totals.friction.errors);
     try std.testing.expectEqual(1, totals.successes);
-    try std.testing.expectEqual(7, totals.turns);
+    try std.testing.expectEqual(7, totals.steps);
     try std.testing.expectEqual(0.75, totals.cost_usd.?);
     totals.add(null, .{}, 1, .{ .task = .hook, .model = "m" });
     try std.testing.expectEqual(null, totals.cost_usd);
@@ -148,15 +148,15 @@ fn report(arena: std.mem.Allocator, io: Io, path: []const u8, out: *Io.Writer) !
         };
         const reviewed = try trial.readJson(trial.Reviewed, arena, io, full, trial.review_name);
         const friction: Friction = if (session) |*found| Friction.count(found) else .{};
-        const turns = if (session) |found| found.turns.len else 0;
+        const steps = if (session) |found| found.steps.len else 0;
         try out.print("{f}\n", .{std.json.fmt(.{
             .trial = entry,
             .review = reviewed,
             .friction = friction,
-            .turns = turns,
+            .steps = steps,
             .result = result,
         }, .{})});
-        totals.getPtr(result.task).add(if (reviewed) |found| found.review else null, friction, turns, result);
+        totals.getPtr(result.task).add(if (reviewed) |found| found.review else null, friction, steps, result);
     }
     if (trials == 0) return error.NoTrials;
     for (std.enums.values(check.Task)) |task| {

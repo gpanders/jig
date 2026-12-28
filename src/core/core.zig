@@ -235,7 +235,7 @@ pub const Core = struct {
         }
     };
 
-    /// The usage of one model request outside a turn.
+    /// The usage of one model request outside a step.
     pub const AuxiliaryUsage = struct {
         agent: []const u8,
         model: []const u8,
@@ -336,7 +336,7 @@ pub const Core = struct {
         posted: JobOutput,
         /// A display artifact recorded and broadcast on the single-writer loop.
         display: DisplayEvent,
-        /// The usage of a model request outside a turn, for the agent's journal.
+        /// The usage of a model request outside a step, for the agent's journal.
         auxiliary_usage: AuxiliaryUsage,
         /// A tool call (optionally with a parent call) emitted to the loop for journaling and UI broadcast.
         tool_call: ToolCallEvent,
@@ -5862,7 +5862,7 @@ pub const Core = struct {
         const place = parent.place;
         const name = loaded.meta.agent orelse agents.default.name;
         var inherited = try resolveRestoredAgent(arena, parent, place, name);
-        if (loaded.meta.limits) |saved| inherited.limits = .{ .turns = saved.turns, .time = saved.time };
+        if (loaded.meta.limits) |saved| inherited.limits = .{ .steps = saved.steps, .time = saved.time };
         const selection = self.restoredSelection(&inherited, caller, parent.selection, loaded.selection);
         const jobs = try owned_mem.dupe(gpa, loaded.jobsForRestart(self.restart_id));
         errdefer owned_mem.deinit(gpa, jobs);
@@ -8844,7 +8844,7 @@ test "background lua streams nested calls with structured details to the journal
     }
 }
 
-test "tool visibility filters direct tools and turn_start hides removed tools from lua" {
+test "tool visibility filters direct tools and step_start hides removed tools from lua" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -8877,7 +8877,7 @@ test "tool visibility filters direct tools and turn_start hides removed tools fr
             .visibility = .deferred,
             .execute = Hooks.run,
         });
-        try builder.hook(.{ .name = "drop-bash", .turn_start = Hooks.removeBash });
+        try builder.hook(.{ .name = "drop-bash", .step_start = Hooks.removeBash });
         const registry = builder.registry();
 
         const lua_args = try std.json.Stringify.valueAlloc(arena, .{
@@ -9121,7 +9121,7 @@ test "jig.catalog.refresh exposes new dynamic tools in turn, background job, and
 
         var builder: Registry.Builder = try .init(dir.arena());
         for (tools.builtin) |builtin_tool| try builder.register(builtin_tool.*);
-        try builder.hook(.{ .name = "drop-read", .turn_start = Dyn.dropRead });
+        try builder.hook(.{ .name = "drop-read", .step_start = Dyn.dropRead });
         var reg = builder.registry();
         var dyn: Dyn = .{};
         reg.dynamic = .{
@@ -9138,20 +9138,20 @@ test "jig.catalog.refresh exposes new dynamic tools in turn, background job, and
         options.session_id = "refresh-policy";
 
         const fg_script =
-            \\assert(jig.tools.read == nil, "turn_start exclusion must hold before refresh")
+            \\assert(jig.tools.read == nil, "step_start exclusion must hold before refresh")
             \\assert(jig.tools.gw.beta == nil, "beta should not exist before refresh")
             \\local a, aerr = jig.tools.gw.alpha({})
             \\assert(aerr == nil and a == "alpha-ok", tostring(aerr))
             \\local res, rerr = jig.catalog.refresh()
             \\assert(rerr == nil and res.added == 1 and res.changed == true, tostring(rerr))
-            \\assert(jig.tools.read == nil, "turn_start exclusion must hold after refresh")
+            \\assert(jig.tools.read == nil, "step_start exclusion must hold after refresh")
             \\assert(jig.tools.gw.beta ~= nil, "beta must appear in jig.tools after refresh")
             \\local b, berr = jig.tools.gw.beta({})
             \\assert(berr == nil and b == "beta-ok", tostring(berr))
             \\return "fg-ok"
         ;
         const bg_script =
-            \\assert(jig.tools.read == nil, "turn_start exclusion must hold in background job")
+            \\assert(jig.tools.read == nil, "step_start exclusion must hold in background job")
             \\assert(jig.tools.gw.gamma == nil, "gamma should not exist before background refresh")
             \\local res, rerr = jig.catalog.refresh()
             \\assert(rerr == nil and res.added == 1 and res.changed == true, tostring(rerr))
@@ -11865,7 +11865,7 @@ fn journalResumesWork(journal: *Journal) !bool {
     return false;
 }
 
-test "restart during a reply latches until the turn finishes, then runs hook" {
+test "restart during a reply latches until the step finishes, then runs hook" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11956,7 +11956,7 @@ test "latched restart waits for all attached UIs to receive restarting before ex
     }
 }
 
-test "restart during a tool-call turn waits for tool results and logs resume in journal" {
+test "restart during a tool-call step waits for tool results and logs resume in journal" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -12045,7 +12045,7 @@ test "restart while a child agent runs latches until the child finishes and logs
             .restart_pending => |r| last_pending = r,
             else => {},
         };
-        try testing.expectEqualStrings("end of turn", last_pending.?.waiting);
+        try testing.expectEqualStrings("end of step", last_pending.?.waiting);
         try testing.expect(!restart.asked);
         harness.script.release();
 
@@ -12058,7 +12058,7 @@ test "restart while a child agent runs latches until the child finishes and logs
     }
 }
 
-test "restart pauses a multi-turn child agent at turn boundary and resumes it with the job that waits for it" {
+test "restart pauses a multi-step child agent at step boundary and resumes it with the job that waits for it" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -12839,7 +12839,7 @@ test "background lua job yields at sleep safe point on restart and records gener
     }
 }
 
-test "background lua job waiting in job__wait yields on restart once child pauses at turn boundary" {
+test "background lua job waiting in job__wait yields on restart once child pauses at step boundary" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -15451,7 +15451,7 @@ test "a request that the provider refused for its size compacts once and goes ag
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        const Turns = struct {
+        const Steps = struct {
             seen: [8]u32 = undefined,
             len: usize = 0,
 
@@ -15459,12 +15459,12 @@ test "a request that the provider refused for its size compacts once and goes ag
 
             fn started(ctx: ?*anyopaque, _: std.mem.Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
                 const self: *Self = @ptrCast(@alignCast(ctx orelse return));
-                self.seen[self.len] = prompt.turn;
+                self.seen[self.len] = prompt.step;
                 self.len += 1;
             }
         };
-        var turns: Turns = .{};
-        const hooks = [_]Hook{.{ .name = "turns", .ctx = &turns, .turn_start = Turns.started }};
+        var steps: Steps = .{};
+        const hooks = [_]Hook{.{ .name = "steps", .ctx = &steps, .step_start = Steps.started }};
         const registry: Registry = .{ .tools = .empty, .hooks = &hooks };
         var options = compactingOptions();
         options.registry = &registry;
@@ -15485,7 +15485,7 @@ test "a request that the provider refused for its size compacts once and goes ag
             .{ .summary = "the summary" },
             .{ .user = .{ .text = "second" } },
         }, harness.request(3).messages);
-        try testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, turns.seen[0..turns.len]);
+        try testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, steps.seen[0..steps.len]);
     }
 }
 
@@ -17642,7 +17642,7 @@ const RunHook = struct {
     ended: usize = 0,
 
     fn hook(self: *RunHook) Hook {
-        return .{ .name = "run", .ctx = self, .turn_start = before, .tool_call = check, .run_end = end };
+        return .{ .name = "run", .ctx = self, .step_start = before, .tool_call = check, .run_end = end };
     }
 
     fn before(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
@@ -17867,7 +17867,7 @@ fn hideBash(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagn
     prompt.tools = kept;
 }
 
-test "tool removed by turn_start hook is hidden from prompt and blocked if called" {
+test "tool removed by step_start hook is hidden from prompt and blocked if called" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -17875,7 +17875,7 @@ test "tool removed by turn_start hook is hidden from prompt and blocked if calle
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
-        try builder.hook(.{ .name = "hide", .turn_start = hideBash });
+        try builder.hook(.{ .name = "hide", .step_start = hideBash });
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
@@ -17901,7 +17901,7 @@ test "tool removed by turn_start hook is hidden from prompt and blocked if calle
     }
 }
 
-test "turn_start and turn_end pair around each turn across tool calls, interrupts, and errors" {
+test "step_start and step_end pair around each step across tool calls, interrupts, and errors" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -17911,7 +17911,7 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
             io: std.Io,
             mutex: std.Io.Mutex = .init,
             events: std.ArrayList([]const u8) = .empty,
-            fail_turn_end: bool = false,
+            fail_step_end: bool = false,
 
             fn record(self: *Self, name: []const u8) void {
                 self.mutex.lockUncancelable(self.io);
@@ -17924,10 +17924,10 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
                     .name = "trace",
                     .ctx = self,
                     .run_start = onRunStart,
-                    .turn_start = onTurnStart,
+                    .step_start = onStepStart,
                     .tool_call = onToolCall,
                     .tool_result = onToolResult,
-                    .turn_end = onTurnEnd,
+                    .step_end = onStepEnd,
                     .run_end = onRunEnd,
                 };
             }
@@ -17942,9 +17942,9 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
                 self.record("run_start");
             }
 
-            fn onTurnStart(ctx: ?*anyopaque, _: std.mem.Allocator, _: *Prompt, _: *Diagnostics) anyerror!void {
+            fn onStepStart(ctx: ?*anyopaque, _: std.mem.Allocator, _: *Prompt, _: *Diagnostics) anyerror!void {
                 const self: *Self = @ptrCast(@alignCast(ctx.?));
-                self.record("turn_start");
+                self.record("step_start");
             }
 
             fn onToolCall(ctx: ?*anyopaque, _: std.mem.Allocator, _: HookCall) anyerror!?[]const u8 {
@@ -17958,15 +17958,15 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
                 self.record("tool_result");
             }
 
-            fn onTurnEnd(
+            fn onStepEnd(
                 ctx: ?*anyopaque,
                 _: tools.Context.Metadata,
                 diagnostics: *Diagnostics,
             ) anyerror!void {
                 const self: *Self = @ptrCast(@alignCast(ctx.?));
-                self.record("turn_end");
-                if (self.fail_turn_end) {
-                    diagnostics.set("turn cleanup failed");
+                self.record("step_end");
+                if (self.fail_step_end) {
+                    diagnostics.set("step cleanup failed");
                     return error.Failed;
                 }
             }
@@ -18000,19 +18000,19 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
         try testing.expectEqualDeep(
             @as([]const []const u8, &.{
                 "run_start",
-                "turn_start",
+                "step_start",
                 "tool_call",
                 "tool_result",
-                "turn_end",
-                "turn_start",
-                "turn_end",
+                "step_end",
+                "step_start",
+                "step_end",
                 "run_end",
             }),
             trace_state.events.items,
         );
 
         trace_state.events.clearRetainingCapacity();
-        trace_state.fail_turn_end = true;
+        trace_state.fail_step_end = true;
         harness.script.steps = &.{
             .{ .calls = &.{toolCall("call-1", "echo", "{}")}, .finish = .tool_calls },
             .{ .text = &.{"done"} },
@@ -18024,14 +18024,14 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
         try harness.log.waitForRunEnds(2);
 
         try testing.expectEqualDeep(
-            @as([]const []const u8, &.{ "run_start", "turn_start", "turn_end", "run_end" }),
+            @as([]const []const u8, &.{ "run_start", "step_start", "step_end", "run_end" }),
             trace_state.events.items,
         );
-        try expectNotice(&harness, "the hook trace failed in turn_end: turn cleanup failed");
+        try expectNotice(&harness, "the hook trace failed in step_end: step cleanup failed");
     }
 }
 
-test "compaction does not run turn_start or turn_end hooks" {
+test "compaction does not run step_start or step_end hooks" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -18042,7 +18042,7 @@ test "compaction does not run turn_start or turn_end hooks" {
             ends: std.atomic.Value(usize) = .init(0),
 
             fn hook(self: *Self) Hook {
-                return .{ .name = "count", .ctx = self, .turn_start = onStart, .turn_end = onEnd };
+                return .{ .name = "count", .ctx = self, .step_start = onStart, .step_end = onEnd };
             }
 
             fn onStart(ctx: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
@@ -21753,7 +21753,7 @@ const LifecycleHooks = struct {
     }
 };
 
-test "an agent stops when it would pass its turn limit" {
+test "an agent stops when it would pass its step limit" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -21773,9 +21773,9 @@ test "an agent stops when it would pass its turn limit" {
         defer harness.deinit();
         const core = harness.core;
         var never: Latch = .{};
-        const limited = core.spawnFrom(arena, core.id, .{ .title = "a", .prompt = "go", .limits = .{ .turns = 2 } });
+        const limited = core.spawnFrom(arena, core.id, .{ .title = "a", .prompt = "go", .limits = .{ .steps = 2 } });
         const ended = core.waitOutcome(arena, null, limited.ok.agent, &never, null).ended;
-        try testing.expectEqual(agents.WorkEnd{ .limit = .turns }, ended.end);
+        try testing.expectEqual(agents.WorkEnd{ .limit = .steps }, ended.end);
         try testing.expectEqualStrings("two", ended.text);
         try testing.expectEqual(2, harness.script.count());
     }
@@ -22178,7 +22178,7 @@ test "an agent that ends within its limits completes" {
         const limited = core.spawnFrom(arena, core.id, .{
             .title = "a",
             .prompt = "go",
-            .limits = .{ .turns = 1, .time = 60 },
+            .limits = .{ .steps = 1, .time = 60 },
         });
         const ended = core.waitOutcome(arena, null, limited.ok.agent, &never, null).ended;
         try testing.expectEqual(agents.WorkEnd.completed, ended.end);
@@ -22241,7 +22241,7 @@ test "a spawned agent has its variables before its first run and keeps them and 
                 .title = "triage",
                 .prompt = "go",
                 .vars = &.{ .{ .name = "triage.event", .json = "7" }, .{ .name = "route", .json = "\"wake\"" } },
-                .limits = .{ .turns = 3, .time = 60 },
+                .limits = .{ .steps = 3, .time = 60 },
             });
             try testing.expectEqualStrings(UnloadDir.sid ++ "/1", spawned.ok.agent);
             try harness.waitQuiescent(UnloadDir.sid ++ "/1");
@@ -22254,7 +22254,7 @@ test "a spawned agent has its variables before its first run and keeps them and 
             try harness.waitQuiescent(UnloadDir.sid ++ "/2");
         }
 
-        kinds.definitions = &.{.{ .name = "default", .description = "", .limits = .{ .turns = 9 } }};
+        kinds.definitions = &.{.{ .name = "default", .description = "", .limits = .{ .steps = 9 } }};
         options.agents = &kinds;
         options.journal = null;
         var resumed: Harness = undefined;
@@ -22268,14 +22268,14 @@ test "a spawned agent has its variables before its first run and keeps them and 
         const seen = (try resumed.core.enterSessionSnapshot(arena, child)) orelse return error.TestUnexpectedResult;
         defer resumed.core.leave(seen.place);
         const definition = seen.metadata.agent orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(agents.WorkLimits{ .turns = 3, .time = 60 }, definition.limits);
+        try testing.expectEqual(agents.WorkLimits{ .steps = 3, .time = 60 }, definition.limits);
         const plain = UnloadDir.sid ++ "/2";
         try resumed.waitQuiescent(plain);
         const plain_seen = (try resumed.core.enterSessionSnapshot(arena, plain)) orelse
             return error.TestUnexpectedResult;
         defer resumed.core.leave(plain_seen.place);
         const plain_def = plain_seen.metadata.agent orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(agents.WorkLimits{ .turns = 9 }, plain_def.limits);
+        try testing.expectEqual(agents.WorkLimits{ .steps = 9 }, plain_def.limits);
     }
 }
 
@@ -23656,7 +23656,7 @@ test "agent operations accept /N shorthand, <session>/0, and deduplicate aliased
     }
 }
 
-test "a message to a running child agent reaches it at its next turn boundary and stays when the user recalls" {
+test "a message to a running child agent reaches it at its next step boundary and stays when the user recalls" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27843,7 +27843,7 @@ test "recall returns queued prompts to editor while run continues" {
     }
 }
 
-test "submit with interrupt redirects a stream mid-turn without an interrupted notice" {
+test "submit with interrupt redirects a stream mid-step without an interrupted notice" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {

@@ -13,7 +13,7 @@ const DeferredContent = @import("DeferredContent.zig");
 const RecordTag = std.meta.Tag(Journal.Record);
 
 /// Soft byte budget per replay page so bursts of large artifacts stay below the
-/// outbox limit. Always includes at least the final turn so pagination advances.
+/// outbox limit. Always includes at least the final step so pagination advances.
 pub const default_page_bytes: usize = 4 << 20;
 
 /// Optional context for artifact hydration and replay page sizing.
@@ -70,7 +70,7 @@ pub fn fromLines(
 ) !Page {
     var line_arena: std.heap.ArenaAllocator = .init(gpa);
     defer line_arena.deinit();
-    const reader: FileTurnReader = .{ .gpa = gpa, .io = io, .file = file, .arena = &line_arena };
+    const reader: FileStepReader = .{ .gpa = gpa, .io = io, .file = file, .arena = &line_arena };
     const window = try windowOf(Journal.FileLineRef, branch, range, options.page_bytes, reader);
     const page = pageOf(Journal.FileLineRef, branch, window);
     sink.start(page);
@@ -121,7 +121,7 @@ pub fn fromText(gpa: Allocator, text: []const u8, range: Range, options: Options
 
     var line_arena: std.heap.ArenaAllocator = .init(gpa);
     defer line_arena.deinit();
-    const reader: TextTurnReader = .{ .arena = &line_arena };
+    const reader: TextStepReader = .{ .arena = &line_arena };
     const window = try windowOf(Journal.LineRef, index.branch, range, options.page_bytes, reader);
     const page = pageOf(Journal.LineRef, index.branch, window);
     sink.start(page);
@@ -325,7 +325,7 @@ fn isDisplayRecord(comptime T: type, item: T) bool {
 
 /// Whether a page can start at `position` without separating a call from its
 /// result. A post can come between them.
-fn isTurnStart(comptime T: type, branch: []const T, position: usize) bool {
+fn isStepStart(comptime T: type, branch: []const T, position: usize) bool {
     if (!isShown(T, branch[position])) return false;
     switch (tagOf(T, branch[position])) {
         .user, .assistant, .compaction => return true,
@@ -363,13 +363,13 @@ fn recordArtifactWireBytes(arena: Allocator, tag: std.meta.Tag(Journal.Record), 
     };
 }
 
-const FileTurnReader = struct {
+const FileStepReader = struct {
     gpa: Allocator,
     io: std.Io,
     file: std.Io.File,
     arena: *std.heap.ArenaAllocator,
 
-    fn entryBytes(self: FileTurnReader, line_buf: *std.ArrayList(u8), entry: Journal.FileLineRef) !usize {
+    fn entryBytes(self: FileStepReader, line_buf: *std.ArrayList(u8), entry: Journal.FileLineRef) !usize {
         var bytes: usize = entry.len;
         if (entry.tag == .user or entry.tag == .tool_result) {
             defer _ = self.arena.reset(.retain_capacity);
@@ -382,10 +382,10 @@ const FileTurnReader = struct {
     }
 };
 
-const TextTurnReader = struct {
+const TextStepReader = struct {
     arena: *std.heap.ArenaAllocator,
 
-    fn entryBytes(self: TextTurnReader, _: *std.ArrayList(u8), entry: Journal.LineRef) !usize {
+    fn entryBytes(self: TextStepReader, _: *std.ArrayList(u8), entry: Journal.LineRef) !usize {
         var bytes: usize = entry.line.len;
         if (entry.tag == .user or entry.tag == .tool_result) {
             defer _ = self.arena.reset(.retain_capacity);
@@ -398,8 +398,8 @@ const TextTurnReader = struct {
 /// Positions in a branch. `end` is exclusive.
 const Window = struct { start: usize, end: usize };
 
-/// The whole turns that `range` selects, cut to `budget` bytes unless it is 0.
-/// Keeps at least one turn, at the end that `range` counts from.
+/// The whole steps that `range` selects, cut to `budget` bytes unless it is 0.
+/// Keeps at least one step, at the end that `range` counts from.
 fn windowOf(comptime T: type, branch: []const T, range: Range, budget: usize, reader: anytype) !Window {
     const empty: Window = .{ .start = 0, .end = 0 };
     if (branch.len == 0 or range.limit == 0) return empty;
@@ -408,21 +408,21 @@ fn windowOf(comptime T: type, branch: []const T, range: Range, budget: usize, re
     if (start >= end) return empty;
 
     var count = range.limit orelse std.math.maxInt(u32);
-    end = turnEnd(T, branch, end);
+    end = stepEnd(T, branch, end);
     if (range.from != null) {
-        start = turnStart(T, branch, start);
+        start = stepStart(T, branch, start);
         var limited = start;
         while (limited < end and count > 0) : (limited += 1) {
             if (isDisplayRecord(T, branch[limited])) count -= 1;
         }
-        end = turnEnd(T, branch, limited);
+        end = stepEnd(T, branch, limited);
     } else if (range.limit != null) {
         start = end;
         while (start > 0 and count > 0) {
             start -= 1;
             if (isDisplayRecord(T, branch[start])) count -= 1;
         }
-        start = turnStart(T, branch, start);
+        start = stepStart(T, branch, start);
     }
 
     var window: Window = .{ .start = start, .end = end };
@@ -454,17 +454,17 @@ fn cutToBudget(
         .{ .start = window.end, .end = window.end };
     var total: usize = 0;
     while (if (forward) kept.end < window.end else kept.start > window.start) {
-        const turn: Window = if (forward)
-            .{ .start = kept.end, .end = turnEnd(T, branch, kept.end + 1) }
+        const step: Window = if (forward)
+            .{ .start = kept.end, .end = stepEnd(T, branch, kept.end + 1) }
         else
-            .{ .start = turnStart(T, branch, kept.start - 1), .end = kept.start };
+            .{ .start = stepStart(T, branch, kept.start - 1), .end = kept.start };
         var bytes: usize = 0;
-        for (branch[turn.start..turn.end]) |entry| {
+        for (branch[step.start..step.end]) |entry| {
             if (isDisplayRecord(T, entry)) bytes +|= try reader.entryBytes(&line_buf, entry);
         }
         if (total > 0 and bytes > 0 and total +| bytes > budget) break;
         total +|= bytes;
-        if (forward) kept.end = turn.end else kept.start = turn.start;
+        if (forward) kept.end = step.end else kept.start = step.start;
     }
     return kept;
 }
@@ -491,17 +491,17 @@ fn positionOf(comptime T: type, branch: []const T, id: u32) usize {
     return low;
 }
 
-/// The start of the turn that holds `position`.
-fn turnStart(comptime T: type, branch: []const T, position: usize) usize {
+/// The start of the step that holds `position`.
+fn stepStart(comptime T: type, branch: []const T, position: usize) usize {
     var start = position;
-    while (start > 0 and !isTurnStart(T, branch, start)) start -= 1;
+    while (start > 0 and !isStepStart(T, branch, start)) start -= 1;
     return start;
 }
 
-/// The first turn start at `position` or after it, or the branch's end.
-fn turnEnd(comptime T: type, branch: []const T, position: usize) usize {
+/// The first step start at `position` or after it, or the branch's end.
+fn stepEnd(comptime T: type, branch: []const T, position: usize) usize {
     var end = position;
-    while (end < branch.len and !isTurnStart(T, branch, end)) end += 1;
+    while (end < branch.len and !isStepStart(T, branch, end)) end += 1;
     return end;
 }
 
@@ -549,7 +549,7 @@ const Collector = struct {
     }
 };
 
-test "messages paginates on turn boundaries without orphaning tool results" {
+test "messages paginates on step boundaries without orphaning tool results" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -617,18 +617,18 @@ test "fromText paginates large sessions without parsing records outside the page
     @memset(payload, 'a');
 
     var id: u32 = 0;
-    for (0..80) |turn| {
+    for (0..80) |step| {
         if (id == 0) {
             try text.print(
                 testing.allocator,
                 "{{\"type\":\"user\",\"id\":{d},\"parent\":null,\"time\":1,\"text\":\"q{d}\"}}\n",
-                .{ id, turn },
+                .{ id, step },
             );
         } else {
             try text.print(
                 testing.allocator,
                 "{{\"type\":\"user\",\"id\":{d},\"parent\":{d},\"time\":1,\"text\":\"q{d}\"}}\n",
-                .{ id, id - 1, turn },
+                .{ id, id - 1, step },
             );
         }
         id += 1;
@@ -636,7 +636,7 @@ test "fromText paginates large sessions without parsing records outside the page
             testing.allocator,
             "{{\"type\":\"assistant\",\"id\":{d},\"parent\":{d},\"time\":2,\"model\":\"m\",\"text\":\"a{d}\"," ++
                 "\"calls\":[{{\"id\":\"c{d}\",\"name\":\"read\",\"args\":\"{{}}\"}}]}}\n",
-            .{ id, id - 1, turn, turn },
+            .{ id, id - 1, step, step },
         );
         id += 1;
         try text.print(
@@ -644,7 +644,7 @@ test "fromText paginates large sessions without parsing records outside the page
             "{{\"type\":\"tool_result\",\"id\":{d},\"parent\":{d},\"time\":3,\"call_id\":\"c{d}\"," ++
                 "\"is_error\":false,\"summary\":{{\"text\":\"ok\"}}," ++
                 "\"parts\":[{{\"bundle\":{{\"text/plain\":\"{s}\\n\"}}}}]}}\n",
-            .{ id, id - 1, turn, payload },
+            .{ id, id - 1, step, payload },
         );
         id += 1;
         try text.print(
@@ -736,18 +736,18 @@ test "fromFile paginates a large journal file without reading the whole file int
         "{\"type\":\"session\",\"version\":1,\"id\":\"20260102T030405-0123abcd\",\"cwd\":\"/work\",\"time\":1}\n",
     );
     var id: u32 = 0;
-    for (0..80) |turn| {
+    for (0..80) |step| {
         if (id == 0) {
             try text.print(
                 testing.allocator,
                 "{{\"type\":\"user\",\"id\":{d},\"parent\":null,\"time\":1,\"text\":\"q{d}\"}}\n",
-                .{ id, turn },
+                .{ id, step },
             );
         } else {
             try text.print(
                 testing.allocator,
                 "{{\"type\":\"user\",\"id\":{d},\"parent\":{d},\"time\":1,\"text\":\"q{d}\"}}\n",
-                .{ id, id - 1, turn },
+                .{ id, id - 1, step },
             );
         }
         id += 1;
@@ -755,7 +755,7 @@ test "fromFile paginates a large journal file without reading the whole file int
             testing.allocator,
             "{{\"type\":\"assistant\",\"id\":{d},\"parent\":{d},\"time\":2,\"model\":\"m\",\"text\":\"a{d}\"," ++
                 "\"calls\":[{{\"id\":\"c{d}\",\"name\":\"read\",\"args\":\"{{}}\"}}]}}\n",
-            .{ id, id - 1, turn, turn },
+            .{ id, id - 1, step, step },
         );
         id += 1;
         try text.print(
@@ -763,7 +763,7 @@ test "fromFile paginates a large journal file without reading the whole file int
             "{{\"type\":\"tool_result\",\"id\":{d},\"parent\":{d},\"time\":3,\"call_id\":\"c{d}\"," ++
                 "\"is_error\":false,\"summary\":{{\"text\":\"ok\"}}," ++
                 "\"parts\":[{{\"bundle\":{{\"text/plain\":\"{s}\\n\"}}}}]}}\n",
-            .{ id, id - 1, turn, payload },
+            .{ id, id - 1, step, payload },
         );
         id += 1;
     }
@@ -933,7 +933,7 @@ test "replay strips nested model_only parts of a tool_result and defers nested d
     try testing.expectEqualStrings(&DeferredContent.artifactId(sid, "n2.html"), drawn.parts[0].deferred.?.id);
 }
 
-test "a page covers whole turns around the requested ids and reports the ids it covers" {
+test "a page covers whole steps around the requested ids and reports the ids it covers" {
     const text =
         "{\"type\":\"session\",\"version\":1,\"id\":\"20260102T030405-0123abcd\",\"cwd\":\"/w\",\"time\":1}\n" ++
         "{\"type\":\"cwd\",\"id\":0,\"parent\":null,\"time\":1,\"cwd\":\"/w\"}\n" ++

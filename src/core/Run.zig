@@ -1,6 +1,6 @@
 //! One run. It sends requests to the model and runs the calls in each reply,
 //! until the model replies without calls. Each request, with its reply and
-//! that reply's calls, is one turn.
+//! that reply's calls, is one step.
 //!
 //! A run only decides. It receives events and returns commands. The loop
 //! runs the commands and sends their results back as events. When a command
@@ -18,8 +18,8 @@ state: State = .waiting_model,
 /// Set on interrupt. The run stops or steers after the active worker replies.
 interrupted: ?Interrupt = null,
 /// Set when a restart is latched. The run finishes with `.paused` at the next
-/// safe turn boundary instead of starting another model request.
-pause_at_turn_end: bool = false,
+/// safe step boundary instead of starting another model request.
+pause_at_step_end: bool = false,
 /// Set after emitting `.keep_reply` until the next non-OOM event so OOM in
 /// `keep_reply` still drops shown calls.
 unkept_reply: bool = false,
@@ -32,9 +32,9 @@ overflowed: bool = false,
 retries: u8 = 0,
 /// Maximum automatic retries per request.
 max_retries: u8 = 3,
-/// Consecutive turns whose tool calls were truncated at the token limit.
+/// Consecutive steps whose tool calls were truncated at the token limit.
 truncations: u8 = 0,
-/// Maximum consecutive truncated tool-call turns that ask again before ending.
+/// Maximum consecutive truncated tool-call steps that ask again before ending.
 max_truncations: u8 = 2,
 
 /// The largest number of commands for one event.
@@ -49,7 +49,7 @@ pub const State = union(enum) {
     compacting: enum { auto, overflow },
     /// Waits while servers connect and list their tools.
     waiting_tools,
-    /// Waits for the `turn_start` hooks.
+    /// Waits for the `step_start` hooks.
     preparing,
     /// Waits until the provider stream ends.
     streaming,
@@ -60,8 +60,8 @@ pub const State = union(enum) {
         calls: u32,
         /// Index of the first unfinished call.
         next: u32 = 0,
-        /// The step of the calls from `next` on that run together.
-        step: enum {
+        /// The phase of the calls from `next` on that run together.
+        phase: enum {
             /// Waits for the `tool_call` hooks.
             checking,
             /// Waits for the calls that the hooks allow.
@@ -70,13 +70,13 @@ pub const State = union(enum) {
             changing,
         } = .checking,
     },
-    /// Waits for the `turn_end` hooks.
-    ending_turn: AfterTurn,
+    /// Waits for the `step_end` hooks.
+    ending_step: AfterStep,
     done,
 };
 
-pub const AfterTurn = enum {
-    next_turn,
+pub const AfterStep = enum {
+    next_step,
     compact_overflow,
     stop,
     finish,
@@ -114,10 +114,10 @@ pub const Event = union(enum) {
     ran,
     /// Number of calls finished.
     called: u32,
-    /// The `turn_end` hooks ran.
-    turn_ended,
-    /// Stop at the next safe turn boundary so the core can restart and resume.
-    pause_at_turn_end,
+    /// The `step_end` hooks ran.
+    step_ended,
+    /// Stop at the next safe step boundary so the core can restart and resume.
+    pause_at_step_end,
     interrupt: Interrupt,
     out_of_memory,
 };
@@ -141,7 +141,7 @@ pub const Streamed = union(enum) {
 };
 
 pub const Command = union(enum) {
-    /// Resets the agent's abort latch before starting a steered turn.
+    /// Resets the agent's abort latch before starting a steered step.
     reset_abort,
     /// Adds waiting events to the history.
     add_events,
@@ -157,7 +157,7 @@ pub const Command = union(enum) {
     wait_tools,
     /// Adds the user's steered prompts to the history.
     add_prompts,
-    /// Runs the `turn_start` hooks. Answers with `prepared`.
+    /// Runs the `step_start` hooks. Answers with `prepared`.
     prepare,
     /// Sends the request. Answers with `streamed`.
     stream,
@@ -182,8 +182,8 @@ pub const Command = union(enum) {
     /// answers the calls that did not run. Answers with `called`.
     change,
     skip_calls: u32,
-    /// Runs the `turn_end` hooks. Answers with `turn_ended`.
-    end_turn,
+    /// Runs the `step_end` hooks. Answers with `step_ended`.
+    end_step,
     /// Adds a stop/interrupt event to history and journal using the stop reason
     /// or `"interrupted"`.
     record_interrupted,
@@ -218,12 +218,12 @@ pub fn begin(self: *Run, out: *Commands) void {
 /// `max_commands`). After `end`, only `interrupt` and `out_of_memory` are valid.
 pub fn handle(self: *Run, event: Event, out: *Commands) void {
     if (self.state == .done) {
-        assert(event == .interrupt or event == .out_of_memory or event == .pause_at_turn_end);
+        assert(event == .interrupt or event == .out_of_memory or event == .pause_at_step_end);
     }
     if (event != .out_of_memory) self.unkept_reply = false;
     switch (event) {
-        .pause_at_turn_end => {
-            self.pause_at_turn_end = true;
+        .pause_at_step_end => {
+            self.pause_at_step_end = true;
             if (self.state == .waiting_model) self.finish(.paused, out);
         },
         .interrupt => |kind| self.interrupt(kind, out),
@@ -233,34 +233,34 @@ pub fn handle(self: *Run, event: Event, out: *Commands) void {
         .tools_ready => {
             assert(self.state == .waiting_tools);
             if (self.interrupted != null) return self.onInterrupted(out);
-            if (self.pause_at_turn_end) return self.finish(.paused, out);
+            if (self.pause_at_step_end) return self.finish(.paused, out);
             self.state = .preparing;
             out.appendAssumeCapacity(.add_prompts);
             out.appendAssumeCapacity(.prepare);
         },
         .prepared => {
             assert(self.state == .preparing);
-            if (self.interrupted != null) return self.endTurn(.stop, out);
-            if (self.pause_at_turn_end) return self.finish(.paused, out);
+            if (self.interrupted != null) return self.endStep(.stop, out);
+            if (self.pause_at_step_end) return self.finish(.paused, out);
             self.state = .streaming;
             out.appendAssumeCapacity(.stream);
         },
         .streamed => |streamed| self.streamEnded(streamed, out),
         .retried => {
             assert(self.state == .retrying);
-            if (self.interrupted != null) return self.endTurn(.stop, out);
-            if (self.pause_at_turn_end) return self.finish(.paused, out);
+            if (self.interrupted != null) return self.endStep(.stop, out);
+            if (self.pause_at_step_end) return self.finish(.paused, out);
             self.state = .streaming;
             out.appendAssumeCapacity(.stream);
         },
         .checked => self.checked(out),
         .ran => {
-            assert(self.state.calling.step == .running);
-            self.state.calling.step = .changing;
+            assert(self.state.calling.phase == .running);
+            self.state.calling.phase = .changing;
             out.appendAssumeCapacity(.change);
         },
         .called => |count| self.callsEnded(count, out),
-        .turn_ended => self.turnEnded(out),
+        .step_ended => self.stepEnded(out),
     }
 }
 
@@ -278,7 +278,7 @@ fn interrupt(self: *Run, kind: Interrupt, out: *Commands) void {
     self.interrupted = kind;
     switch (self.state) {
         .waiting_model => self.onInterrupted(out),
-        .waiting_tools, .compacting, .preparing, .streaming, .retrying, .calling, .ending_turn => {},
+        .waiting_tools, .compacting, .preparing, .streaming, .retrying, .calling, .ending_step => {},
         .done => unreachable,
     }
 }
@@ -321,7 +321,7 @@ fn compacted(self: *Run, result: @FieldType(Event, "compacted"), out: *Commands)
     // A failed or interrupted summary request was billed too.
     out.appendAssumeCapacity(.record_summary);
     if (self.interrupted != null) return self.onInterrupted(out);
-    if (self.pause_at_turn_end) return self.finish(.paused, out);
+    if (self.pause_at_step_end) return self.finish(.paused, out);
     switch (why) {
         .auto => {
             if (result == .failed) self.auto_failed = true;
@@ -352,7 +352,7 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
             if (self.interrupted != null) {
                 out.appendAssumeCapacity(.drop_shown);
                 out.appendAssumeCapacity(.keep_text);
-                return self.endTurn(.stop, out);
+                return self.endStep(.stop, out);
             }
             if (failed.retryable and self.retries < self.max_retries) {
                 self.retries += 1;
@@ -364,10 +364,10 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
             out.appendAssumeCapacity(.drop_shown);
             if (failed.overflow and !self.overflowed) {
                 self.overflowed = true;
-                return self.endTurn(.compact_overflow, out);
+                return self.endStep(.compact_overflow, out);
             }
             out.appendAssumeCapacity(.{ .notice = .provider_error });
-            self.endTurn(.finish, out);
+            self.endStep(.finish, out);
         },
         .finished => |reply| {
             self.retries = 0;
@@ -376,7 +376,7 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
             if (self.interrupted != null) {
                 out.appendAssumeCapacity(.drop_shown);
                 out.appendAssumeCapacity(.keep_text);
-                return self.endTurn(.stop, out);
+                return self.endStep(.stop, out);
             }
             self.unkept_reply = true;
             out.appendAssumeCapacity(.keep_reply);
@@ -390,72 +390,72 @@ fn replied(self: *Run, reply: @FieldType(Streamed, "finished"), out: *Commands) 
         .filtered, .other => {
             out.appendAssumeCapacity(.{ .answer_calls = .ended_early });
             out.appendAssumeCapacity(.{ .notice = if (reply.reason == .filtered) .filtered else .ended_early });
-            return self.endTurn(.finish, out);
+            return self.endStep(.finish, out);
         },
         .stop, .length, .tool_calls => {},
     }
     if (reply.reason != .length) self.truncations = 0;
     if (reply.calls == 0) {
         if (reply.reason == .length) out.appendAssumeCapacity(.{ .notice = .token_limit });
-        if (reply.events_pending) return self.endTurn(.next_turn, out);
-        return self.endTurn(.finish, out);
+        if (reply.events_pending) return self.endStep(.next_step, out);
+        return self.endStep(.finish, out);
     }
     if (reply.reason == .length) {
         out.appendAssumeCapacity(.{ .answer_calls = .truncated });
         if (self.truncations < self.max_truncations) {
             self.truncations += 1;
-            return self.endTurn(.next_turn, out);
+            return self.endStep(.next_step, out);
         }
         out.appendAssumeCapacity(.{ .notice = .token_limit });
-        return self.endTurn(.finish, out);
+        return self.endStep(.finish, out);
     }
     self.state = .{ .calling = .{ .calls = reply.calls } };
     out.appendAssumeCapacity(.{ .check = 0 });
 }
 
 fn checked(self: *Run, out: *Commands) void {
-    assert(self.state.calling.step == .checking);
+    assert(self.state.calling.phase == .checking);
     if (self.interrupted != null) {
-        self.state.calling.step = .changing;
+        self.state.calling.phase = .changing;
         out.appendAssumeCapacity(.change);
     } else {
-        self.state.calling.step = .running;
+        self.state.calling.phase = .running;
         out.appendAssumeCapacity(.call);
     }
 }
 
 fn callsEnded(self: *Run, count: u32, out: *Commands) void {
     var calling = self.state.calling;
-    assert(calling.step == .changing);
+    assert(calling.phase == .changing);
     assert(count > 0);
     assert(calling.next + count <= calling.calls);
     calling.next += count;
-    calling.step = .checking;
+    calling.phase = .checking;
     self.state = .{ .calling = calling };
     if (self.interrupted != null) {
         if (calling.next < calling.calls) out.appendAssumeCapacity(.{ .skip_calls = calling.next });
-        return self.endTurn(.stop, out);
+        return self.endStep(.stop, out);
     }
     if (calling.next < calling.calls) return out.appendAssumeCapacity(.{ .check = calling.next });
-    self.endTurn(.next_turn, out);
+    self.endStep(.next_step, out);
 }
 
-fn endTurn(self: *Run, after: AfterTurn, out: *Commands) void {
-    self.state = .{ .ending_turn = after };
-    out.appendAssumeCapacity(.end_turn);
+fn endStep(self: *Run, after: AfterStep, out: *Commands) void {
+    self.state = .{ .ending_step = after };
+    out.appendAssumeCapacity(.end_step);
 }
 
-fn turnEnded(self: *Run, out: *Commands) void {
-    const after = self.state.ending_turn;
+fn stepEnded(self: *Run, out: *Commands) void {
+    const after = self.state.ending_step;
     switch (after) {
-        .next_turn => {
+        .next_step => {
             if (self.interrupted != null) return self.onInterrupted(out);
-            if (self.pause_at_turn_end) return self.finish(.paused, out);
+            if (self.pause_at_step_end) return self.finish(.paused, out);
             self.requestModel(out);
         },
         .compact_overflow => {
             if (self.interrupted != null) return self.onInterrupted(out);
-            if (self.pause_at_turn_end) return self.finish(.paused, out);
+            if (self.pause_at_step_end) return self.finish(.paused, out);
             self.compact(.overflow, out);
         },
         .stop => self.onInterrupted(out),
@@ -515,16 +515,16 @@ fn finished(reason: provider.Finish, calls: u32) Event {
     return .{ .streamed = .{ .finished = .{ .reason = reason, .calls = calls, .events_pending = false } } };
 }
 
-test "a reply without calls ends the turn" {
+test "a reply without calls ends the run" {
     var run: Run = .{};
     try expectSteps(&run, &to_stream ++ [_]Step{
-        .{ finished(.stop, 0), &.{ .record_usage, .keep_reply, .end_turn } },
-        .{ .turn_ended, &.{.{ .end = .done }} },
+        .{ finished(.stop, 0), &.{ .record_usage, .keep_reply, .end_step } },
+        .{ .step_ended, &.{.{ .end = .done }} },
     });
     try testing.expectEqual(.done, run.state);
 }
 
-test "a turn waits for a pending model and ends when the model is unavailable" {
+test "a run waits for a pending model and ends when the model is unavailable" {
     var run: Run = .{};
     try expectSteps(&run, &.{
         .{ .{ .model = .pending }, &.{} },
@@ -533,7 +533,7 @@ test "a turn waits for a pending model and ends when the model is unavailable" {
     });
 }
 
-test "a reply's calls run in batches, then the turn asks again" {
+test "a reply's calls run in batches, then the run asks again" {
     var run: Run = .{};
     try expectSteps(&run, &to_stream ++ [_]Step{
         .{ finished(.tool_calls, 3), &.{ .record_usage, .keep_reply, .{ .check = 0 } } },
@@ -542,11 +542,11 @@ test "a reply's calls run in batches, then the turn asks again" {
         .{ .{ .called = 2 }, &.{.{ .check = 2 }} },
         .{ .checked, &.{.call} },
         .{ .ran, &.{.change} },
-        .{ .{ .called = 1 }, &.{.end_turn} },
-        .{ .turn_ended, &.{ .add_events, .check_model } },
+        .{ .{ .called = 1 }, &.{.end_step} },
+        .{ .step_ended, &.{ .add_events, .check_model } },
     } ++ to_stream ++ [_]Step{
-        .{ finished(.stop, 0), &.{ .record_usage, .keep_reply, .end_turn } },
-        .{ .turn_ended, &.{.{ .end = .done }} },
+        .{ finished(.stop, 0), &.{ .record_usage, .keep_reply, .end_step } },
+        .{ .step_ended, &.{.{ .end = .done }} },
     });
 }
 
@@ -556,8 +556,8 @@ test "events during a reply without calls get their own reply" {
         .finished = .{ .reason = .stop, .calls = 0, .events_pending = true },
     } };
     try expectSteps(&run, &to_stream ++ [_]Step{
-        .{ with_events, &.{ .record_usage, .keep_reply, .end_turn } },
-        .{ .turn_ended, &.{ .add_events, .check_model } },
+        .{ with_events, &.{ .record_usage, .keep_reply, .end_step } },
+        .{ .step_ended, &.{ .add_events, .check_model } },
     });
 }
 
@@ -567,57 +567,57 @@ test "calls get a result when the reply ends early or reaches the token limit" {
     const done: Command = .{ .end = .done };
     var filtered: Run = .{};
     try expectSteps(&filtered, &to_stream ++ [_]Step{
-        .{ finished(.filtered, 2), &(kept ++ [_]Command{ ended_early, .{ .notice = .filtered }, .end_turn }) },
-        .{ .turn_ended, &.{done} },
+        .{ finished(.filtered, 2), &(kept ++ [_]Command{ ended_early, .{ .notice = .filtered }, .end_step }) },
+        .{ .step_ended, &.{done} },
     });
     var other: Run = .{};
     try expectSteps(&other, &to_stream ++ [_]Step{
-        .{ finished(.other, 0), &(kept ++ [_]Command{ ended_early, .{ .notice = .ended_early }, .end_turn }) },
-        .{ .turn_ended, &.{done} },
+        .{ finished(.other, 0), &(kept ++ [_]Command{ ended_early, .{ .notice = .ended_early }, .end_step }) },
+        .{ .step_ended, &.{done} },
     });
     var long: Run = .{};
     try expectSteps(&long, &to_stream ++ [_]Step{
-        .{ finished(.length, 0), &(kept ++ [_]Command{ .{ .notice = .token_limit }, .end_turn }) },
-        .{ .turn_ended, &.{done} },
+        .{ finished(.length, 0), &(kept ++ [_]Command{ .{ .notice = .token_limit }, .end_step }) },
+        .{ .step_ended, &.{done} },
     });
     var cut: Run = .{};
     try expectSteps(&cut, &to_stream ++ [_]Step{
-        .{ finished(.length, 1), &(kept ++ [_]Command{ .{ .answer_calls = .truncated }, .end_turn }) },
-        .{ .turn_ended, &.{ .add_events, .check_model } },
+        .{ finished(.length, 1), &(kept ++ [_]Command{ .{ .answer_calls = .truncated }, .end_step }) },
+        .{ .step_ended, &.{ .add_events, .check_model } },
     });
 }
 
 test "consecutive truncated replies stop after max_truncations and reset after a normal reply" {
     const kept = [_]Command{ .record_usage, .keep_reply };
-    const truncated_retry = kept ++ [_]Command{ .{ .answer_calls = .truncated }, .end_turn };
+    const truncated_retry = kept ++ [_]Command{ .{ .answer_calls = .truncated }, .end_step };
     const truncated_stop = kept ++ [_]Command{
         .{ .answer_calls = .truncated },
         .{ .notice = .token_limit },
-        .end_turn,
+        .end_step,
     };
 
-    // Truncated turn followed by a normal tool turn resets the truncation count.
+    // Truncated step followed by a normal tool step resets the truncation count.
     var resets: Run = .{ .max_truncations = 1 };
     try expectSteps(&resets, &to_stream ++ [_]Step{
         .{ finished(.length, 1), &truncated_retry },
-        .{ .turn_ended, &.{ .add_events, .check_model } },
+        .{ .step_ended, &.{ .add_events, .check_model } },
     } ++ to_stream ++ [_]Step{
         .{ finished(.tool_calls, 1), &(kept ++ [_]Command{.{ .check = 0 }}) },
         .{ .checked, &.{.call} },
         .{ .ran, &.{.change} },
-        .{ .{ .called = 1 }, &.{.end_turn} },
-        .{ .turn_ended, &.{ .add_events, .check_model } },
+        .{ .{ .called = 1 }, &.{.end_step} },
+        .{ .step_ended, &.{ .add_events, .check_model } },
     } ++ to_stream ++ [_]Step{
         .{ finished(.length, 1), &truncated_retry },
-        .{ .turn_ended, &.{ .add_events, .check_model } },
+        .{ .step_ended, &.{ .add_events, .check_model } },
     } ++ to_stream ++ [_]Step{
         .{ finished(.length, 1), &truncated_stop },
-        .{ .turn_ended, &.{.{ .end = .done }} },
+        .{ .step_ended, &.{.{ .end = .done }} },
     });
     try testing.expectEqual(.done, resets.state);
 }
 
-test "a turn over the limit compacts first and does not retry after a failure" {
+test "a step over the limit compacts first and does not retry after a failure" {
     var run: Run = .{};
     const over: Event = .{ .model = .{ .ready = .{ .over_limit = true } } };
     try expectSteps(&run, &.{
@@ -628,8 +628,8 @@ test "a turn over the limit compacts first and does not retry after a failure" {
         .{ finished(.tool_calls, 1), &.{ .record_usage, .keep_reply, .{ .check = 0 } } },
         .{ .checked, &.{.call} },
         .{ .ran, &.{.change} },
-        .{ .{ .called = 1 }, &.{.end_turn} },
-        .{ .turn_ended, &.{ .add_events, .check_model } },
+        .{ .{ .called = 1 }, &.{.end_step} },
+        .{ .step_ended, &.{ .add_events, .check_model } },
         .{ over, &.{ .record_selection, .wait_tools } },
     });
 }
@@ -638,22 +638,22 @@ test "a request is retried after overflow compaction" {
     var run: Run = .{};
     const overflow: Event = .{ .streamed = .{ .failed = .{ .overflow = true } } };
     try expectSteps(&run, &to_stream ++ [_]Step{
-        .{ overflow, &.{ .record_usage, .drop_shown, .end_turn } },
-        .{ .turn_ended, &.{.{ .compact = .overflow }} },
+        .{ overflow, &.{ .record_usage, .drop_shown, .end_step } },
+        .{ .step_ended, &.{.{ .compact = .overflow }} },
         .{ .{ .compacted = .ok }, &.{ .record_summary, .add_events, .check_model } },
     } ++ to_stream ++ [_]Step{
-        .{ overflow, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .end_turn } },
-        .{ .turn_ended, &.{.{ .end = .done }} },
+        .{ overflow, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .end_step } },
+        .{ .step_ended, &.{.{ .end = .done }} },
     });
 }
 
-test "compaction is allowed again on a later turn after overflow compaction" {
+test "compaction is allowed again on a later step after overflow compaction" {
     var run: Run = .{};
     const overflow: Event = .{ .streamed = .{ .failed = .{ .overflow = true } } };
     const over: Event = .{ .model = .{ .ready = .{ .over_limit = true } } };
     try expectSteps(&run, &to_stream ++ [_]Step{
-        .{ overflow, &.{ .record_usage, .drop_shown, .end_turn } },
-        .{ .turn_ended, &.{.{ .compact = .overflow }} },
+        .{ overflow, &.{ .record_usage, .drop_shown, .end_step } },
+        .{ .step_ended, &.{.{ .compact = .overflow }} },
         .{ .{ .compacted = .ok }, &.{ .record_summary, .add_events, .check_model } },
         .{ over, &.{ .record_selection, .wait_tools } },
         .{ .tools_ready, &.{ .add_prompts, .prepare } },
@@ -661,23 +661,23 @@ test "compaction is allowed again on a later turn after overflow compaction" {
         .{ finished(.tool_calls, 1), &.{ .record_usage, .keep_reply, .{ .check = 0 } } },
         .{ .checked, &.{.call} },
         .{ .ran, &.{.change} },
-        .{ .{ .called = 1 }, &.{.end_turn} },
-        .{ .turn_ended, &.{ .add_events, .check_model } },
+        .{ .{ .called = 1 }, &.{.end_step} },
+        .{ .step_ended, &.{ .add_events, .check_model } },
         .{ over, &.{ .record_selection, .{ .compact = .auto } } },
         .{ .{ .compacted = .ok }, &.{ .record_summary, .wait_tools } },
         .{ .tools_ready, &.{ .add_prompts, .prepare } },
         .{ .prepared, &.{.stream} },
-        .{ overflow, &.{ .record_usage, .drop_shown, .end_turn } },
-        .{ .turn_ended, &.{.{ .compact = .overflow }} },
+        .{ overflow, &.{ .record_usage, .drop_shown, .end_step } },
+        .{ .step_ended, &.{.{ .compact = .overflow }} },
     });
 }
 
-test "a failed request ends the turn with a notice" {
+test "a failed request ends the run with a notice" {
     var run: Run = .{};
     const failed: Event = .{ .streamed = .{ .failed = .{ .overflow = false } } };
     try expectSteps(&run, &to_stream ++ [_]Step{
-        .{ failed, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .end_turn } },
-        .{ .turn_ended, &.{.{ .end = .done }} },
+        .{ failed, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .end_step } },
+        .{ .step_ended, &.{.{ .end = .done }} },
     });
 }
 
@@ -693,33 +693,33 @@ test "a retryable failure retries up to max_retries, resets after success, and s
         .{ finished(.tool_calls, 1), &.{ .record_usage, .keep_reply, .{ .check = 0 } } },
         .{ .checked, &.{.call} },
         .{ .ran, &.{.change} },
-        .{ .{ .called = 1 }, &.{.end_turn} },
-        .{ .turn_ended, &.{ .add_events, .check_model } },
+        .{ .{ .called = 1 }, &.{.end_step} },
+        .{ .step_ended, &.{ .add_events, .check_model } },
     } ++ to_stream ++ [_]Step{
         .{ retryable, &.{ .record_usage, .discard_stream, .{ .wait_retry = 1 } } },
         .{ .retried, &.{.stream} },
-        .{ finished(.stop, 0), &.{ .record_usage, .keep_reply, .end_turn } },
-        .{ .turn_ended, &.{.{ .end = .done }} },
+        .{ finished(.stop, 0), &.{ .record_usage, .keep_reply, .end_step } },
+        .{ .step_ended, &.{.{ .end = .done }} },
     });
 
     var exhausted: Run = .{ .max_retries = 1 };
     try expectSteps(&exhausted, &to_stream ++ [_]Step{
         .{ retryable, &.{ .record_usage, .discard_stream, .{ .wait_retry = 1 } } },
         .{ .retried, &.{.stream} },
-        .{ retryable, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .end_turn } },
-        .{ .turn_ended, &.{.{ .end = .done }} },
+        .{ retryable, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .end_step } },
+        .{ .step_ended, &.{.{ .end = .done }} },
     });
 
     var interrupted_wait: Run = .{ .max_retries = 2 };
     try expectSteps(&interrupted_wait, &to_stream ++ [_]Step{
         .{ retryable, &.{ .record_usage, .discard_stream, .{ .wait_retry = 1 } } },
         .{ .{ .interrupt = .stop }, &.{} },
-        .{ .retried, &.{.end_turn} },
-        .{ .turn_ended, &.{ .record_interrupted, .{ .notice = .interrupted }, .{ .end = .done } } },
+        .{ .retried, &.{.end_step} },
+        .{ .step_ended, &.{ .record_interrupted, .{ .notice = .interrupted }, .{ .end = .done } } },
     });
 }
 
-test "an interrupt ends the turn at once when no worker runs" {
+test "an interrupt ends the run at once when no worker runs" {
     const interrupted = [_]Command{ .record_interrupted, .{ .notice = .interrupted }, .{ .end = .done } };
     var model: Run = .{};
     try expectSteps(&model, &.{
@@ -729,7 +729,7 @@ test "an interrupt ends the turn at once when no worker runs" {
     });
 }
 
-test "an interrupt ends the turn after the worker answers" {
+test "an interrupt ends the run after the worker answers" {
     const interrupted = [_]Command{ .record_interrupted, .{ .notice = .interrupted }, .{ .end = .done } };
     var tools: Run = .{};
     try expectSteps(&tools, &.{
@@ -746,32 +746,32 @@ test "an interrupt ends the turn after the worker answers" {
     var preparing: Run = .{};
     try expectSteps(&preparing, &to_stream[0..2].* ++ [_]Step{
         .{ .{ .interrupt = .stop }, &.{} },
-        .{ .prepared, &.{.end_turn} },
-        .{ .turn_ended, &interrupted },
+        .{ .prepared, &.{.end_step} },
+        .{ .step_ended, &interrupted },
     });
     var streaming: Run = .{};
     try expectSteps(&streaming, &to_stream ++ [_]Step{
         .{ .{ .interrupt = .stop }, &.{} },
         .{ .{ .interrupt = .stop }, &.{} },
-        .{ finished(.tool_calls, 2), &.{ .record_usage, .drop_shown, .keep_text, .end_turn } },
-        .{ .turn_ended, &interrupted },
+        .{ finished(.tool_calls, 2), &.{ .record_usage, .drop_shown, .keep_text, .end_step } },
+        .{ .step_ended, &interrupted },
     });
     var failing: Run = .{};
     try expectSteps(&failing, &to_stream ++ [_]Step{
         .{ .{ .interrupt = .stop }, &.{} },
         .{
             .{ .streamed = .{ .failed = .{ .overflow = false } } },
-            &.{ .record_usage, .drop_shown, .keep_text, .end_turn },
+            &.{ .record_usage, .drop_shown, .keep_text, .end_step },
         },
-        .{ .turn_ended, &interrupted },
+        .{ .step_ended, &interrupted },
     });
     var checking: Run = .{};
     try expectSteps(&checking, &to_stream ++ [_]Step{
         .{ finished(.tool_calls, 3), &.{ .record_usage, .keep_reply, .{ .check = 0 } } },
         .{ .{ .interrupt = .stop }, &.{} },
         .{ .checked, &.{.change} },
-        .{ .{ .called = 2 }, &.{ .{ .skip_calls = 2 }, .end_turn } },
-        .{ .turn_ended, &interrupted },
+        .{ .{ .called = 2 }, &.{ .{ .skip_calls = 2 }, .end_step } },
+        .{ .step_ended, &interrupted },
     });
     var calling: Run = .{};
     try expectSteps(&calling, &to_stream ++ [_]Step{
@@ -779,8 +779,8 @@ test "an interrupt ends the turn after the worker answers" {
         .{ .checked, &.{.call} },
         .{ .{ .interrupt = .stop }, &.{} },
         .{ .ran, &.{.change} },
-        .{ .{ .called = 1 }, &.{ .{ .skip_calls = 1 }, .end_turn } },
-        .{ .turn_ended, &interrupted },
+        .{ .{ .called = 1 }, &.{ .{ .skip_calls = 1 }, .end_step } },
+        .{ .step_ended, &interrupted },
     });
     var changing: Run = .{};
     try expectSteps(&changing, &to_stream ++ [_]Step{
@@ -788,33 +788,33 @@ test "an interrupt ends the turn after the worker answers" {
         .{ .checked, &.{.call} },
         .{ .ran, &.{.change} },
         .{ .{ .interrupt = .stop }, &.{} },
-        .{ .{ .called = 1 }, &.{.end_turn} },
-        .{ .turn_ended, &interrupted },
+        .{ .{ .called = 1 }, &.{.end_step} },
+        .{ .step_ended, &interrupted },
     });
     var ending_next: Run = .{};
     try expectSteps(&ending_next, &to_stream ++ [_]Step{
         .{ finished(.tool_calls, 1), &.{ .record_usage, .keep_reply, .{ .check = 0 } } },
         .{ .checked, &.{.call} },
         .{ .ran, &.{.change} },
-        .{ .{ .called = 1 }, &.{.end_turn} },
+        .{ .{ .called = 1 }, &.{.end_step} },
         .{ .{ .interrupt = .stop }, &.{} },
-        .{ .turn_ended, &interrupted },
+        .{ .step_ended, &interrupted },
     });
     var ending_overflow: Run = .{};
     const overflow: Event = .{ .streamed = .{ .failed = .{ .overflow = true } } };
     try expectSteps(&ending_overflow, &to_stream ++ [_]Step{
-        .{ overflow, &.{ .record_usage, .drop_shown, .end_turn } },
+        .{ overflow, &.{ .record_usage, .drop_shown, .end_step } },
         .{ .{ .interrupt = .stop }, &.{} },
-        .{ .turn_ended, &interrupted },
+        .{ .step_ended, &interrupted },
     });
 }
 
-test "a steer during overflow compaction starts a new turn" {
+test "a steer during overflow compaction starts a new step" {
     var run: Run = .{};
     const overflow: Event = .{ .streamed = .{ .failed = .{ .overflow = true } } };
     try expectSteps(&run, &to_stream ++ [_]Step{
-        .{ overflow, &.{ .record_usage, .drop_shown, .end_turn } },
-        .{ .turn_ended, &.{.{ .compact = .overflow }} },
+        .{ overflow, &.{ .record_usage, .drop_shown, .end_step } },
+        .{ .step_ended, &.{.{ .compact = .overflow }} },
     });
     try testing.expect(run.overflowed);
     var buffer: [max_commands]Command = undefined;
@@ -831,9 +831,9 @@ test "a steer interrupt resets abort and requests the model again without a noti
         .{ .{ .interrupt = .steer }, &.{} },
         .{
             .{ .streamed = .{ .failed = .{ .overflow = false } } },
-            &.{ .record_usage, .drop_shown, .keep_text, .end_turn },
+            &.{ .record_usage, .drop_shown, .keep_text, .end_step },
         },
-        .{ .turn_ended, &steered },
+        .{ .step_ended, &steered },
     });
     var calling: Run = .{};
     try expectSteps(&calling, &to_stream ++ [_]Step{
@@ -841,14 +841,14 @@ test "a steer interrupt resets abort and requests the model again without a noti
         .{ .checked, &.{.call} },
         .{ .{ .interrupt = .steer }, &.{} },
         .{ .ran, &.{.change} },
-        .{ .{ .called = 1 }, &.{ .{ .skip_calls = 1 }, .end_turn } },
-        .{ .turn_ended, &steered },
+        .{ .{ .called = 1 }, &.{ .{ .skip_calls = 1 }, .end_step } },
+        .{ .step_ended, &steered },
     });
     var finishing: Run = .{};
     try expectSteps(&finishing, &to_stream ++ [_]Step{
-        .{ finished(.stop, 0), &.{ .record_usage, .keep_reply, .end_turn } },
+        .{ finished(.stop, 0), &.{ .record_usage, .keep_reply, .end_step } },
         .{ .{ .interrupt = .steer }, &.{} },
-        .{ .turn_ended, &steered },
+        .{ .step_ended, &steered },
     });
     // A stop interrupt overrides an in-flight steer interrupt.
     var escalated: Run = .{};
@@ -857,13 +857,13 @@ test "a steer interrupt resets abort and requests the model again without a noti
         .{ .{ .interrupt = .stop }, &.{} },
         .{
             .{ .streamed = .{ .failed = .{ .overflow = false } } },
-            &.{ .record_usage, .drop_shown, .keep_text, .end_turn },
+            &.{ .record_usage, .drop_shown, .keep_text, .end_step },
         },
-        .{ .turn_ended, &.{ .record_interrupted, .{ .notice = .interrupted }, .{ .end = .done } } },
+        .{ .step_ended, &.{ .record_interrupted, .{ .notice = .interrupted }, .{ .end = .done } } },
     });
 }
 
-test "out of memory ends the turn and drops the calls shown during the stream" {
+test "out of memory ends the run and drops the calls shown during the stream" {
     var stream: Run = .{};
     try expectSteps(&stream, &to_stream ++ [_]Step{
         .{ .{ .streamed = .out_of_memory }, &.{ .record_usage, .drop_shown, .{ .end = .out_of_memory } } },
@@ -897,7 +897,7 @@ test "out of memory ends the turn and drops the calls shown during the stream" {
             .keep_reply,
             .{ .answer_calls = .ended_early },
             .{ .notice = .filtered },
-            .end_turn,
+            .end_step,
         } },
         .{ .out_of_memory, &.{ .drop_shown, .{ .end = .out_of_memory } } },
     });

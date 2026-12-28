@@ -47,7 +47,7 @@ Three operations end work early. They differ in what continues afterwards.
 | Operation | Ends | Continues |
 | --- | --- | --- |
 | Interrupt | The agent's current run. Queued prompts return to the UI. | The agent's jobs and child agents. |
-| Send now | The current turn. The new message goes into the same run. | The run. |
+| Send now | The current step. The new message goes into the same run. | The run. |
 | Stop | The run of the agent and of every busy agent below it, and their jobs. | Nothing below the agent. |
 
 Interrupt is the safe default. It is what `esc` does in the TUI. Use stop when work must not continue. Stopping the session stops every agent in it.

@@ -33,7 +33,7 @@
       {#if sendNow}
         <button
           class="link"
-          title="Interrupt the current turn and send the queued prompts (Alt+Enter)"
+          title="Interrupt the current step and send the queued prompts (Alt+Enter)"
           onclick={() => pane.run("send_now")}>Send now</button
         >
       {/if}

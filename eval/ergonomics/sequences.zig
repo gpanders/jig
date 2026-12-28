@@ -4,9 +4,9 @@ const Session = @import("../Session.zig");
 const Episode = @import("Episode.zig");
 const failures = @import("failures.zig");
 
-test "continuation needs the exact next offset on the next turn" {
+test "continuation needs the exact next offset on the next step" {
     const a: Session.Call = .{
-        .turn = 0,
+        .step = 0,
         .id = "1",
         .name = "read",
         .input = .{ .path = "x" },
@@ -14,14 +14,14 @@ test "continuation needs the exact next offset on the next turn" {
         .failed = false,
     };
     var b: Session.Call = .{
-        .turn = 1,
+        .step = 1,
         .id = "2",
         .name = "read",
         .input = .{ .path = "x", .offset = 4 },
         .failed = false,
     };
     try std.testing.expect(continuation(a, b));
-    b.turn = 2;
+    b.step = 2;
     try std.testing.expect(!continuation(a, b));
 }
 
@@ -30,7 +30,7 @@ test "status batching does not blind recovery, repeated failures, or parallel co
     defer memory.deinit();
     const a = memory.allocator();
     const session: Session = .{
-        .turns = &.{
+        .steps = &.{
             .{ .id = 0, .model = "m", .time = 10, .count = 2 },
             .{ .id = 1, .model = "m", .time = 20, .count = 2 },
             .{ .id = 2, .model = "m", .time = 30, .count = 2 },
@@ -40,15 +40,15 @@ test "status batching does not blind recovery, repeated failures, or parallel co
             .{ .id = 6, .model = "m", .time = 70, .count = 2 },
         },
         .calls = &.{
-            .{ .turn = 0, .id = "s0", .name = "status", .failed = false },
-            .{ .turn = 0, .id = "e0", .name = "edit", .input = .{ .path = "f.zig" }, .failed = true },
-            .{ .turn = 1, .id = "s1", .name = "status", .failed = false },
-            .{ .turn = 1, .id = "r1", .name = "read", .input = .{ .path = "f.zig", .offset = 1 }, .failed = false },
-            .{ .turn = 2, .id = "s2", .name = "status", .failed = false },
-            .{ .turn = 2, .id = "e2", .name = "edit", .input = .{ .path = "f.zig" }, .failed = false },
-            .{ .turn = 3, .id = "s3", .name = "status", .failed = false },
+            .{ .step = 0, .id = "s0", .name = "status", .failed = false },
+            .{ .step = 0, .id = "e0", .name = "edit", .input = .{ .path = "f.zig" }, .failed = true },
+            .{ .step = 1, .id = "s1", .name = "status", .failed = false },
+            .{ .step = 1, .id = "r1", .name = "read", .input = .{ .path = "f.zig", .offset = 1 }, .failed = false },
+            .{ .step = 2, .id = "s2", .name = "status", .failed = false },
+            .{ .step = 2, .id = "e2", .name = "edit", .input = .{ .path = "f.zig" }, .failed = false },
+            .{ .step = 3, .id = "s3", .name = "status", .failed = false },
             .{
-                .turn = 3,
+                .step = 3,
                 .id = "ra1",
                 .name = "read",
                 .input = .{ .path = "a.zig", .offset = 1 },
@@ -56,20 +56,20 @@ test "status batching does not blind recovery, repeated failures, or parallel co
                 .failed = false,
             },
             .{
-                .turn = 3,
+                .step = 3,
                 .id = "rb1",
                 .name = "read",
                 .input = .{ .path = "b.zig", .offset = 1 },
                 .text = "[continue with offset=8; 12 lines total]",
                 .failed = false,
             },
-            .{ .turn = 4, .id = "s4", .name = "status", .failed = false },
-            .{ .turn = 4, .id = "ra2", .name = "read", .input = .{ .path = "a.zig", .offset = 5 }, .failed = false },
-            .{ .turn = 4, .id = "rb2", .name = "read", .input = .{ .path = "b.zig", .offset = 8 }, .failed = false },
-            .{ .turn = 5, .id = "s5", .name = "status", .failed = false },
-            .{ .turn = 5, .id = "b5", .name = "bash", .args = "{\"command\":\"x\"}", .failed = true },
-            .{ .turn = 6, .id = "s6", .name = "status", .failed = false },
-            .{ .turn = 6, .id = "b6", .name = "bash", .args = "{\"command\":\"x\"}", .failed = true },
+            .{ .step = 4, .id = "s4", .name = "status", .failed = false },
+            .{ .step = 4, .id = "ra2", .name = "read", .input = .{ .path = "a.zig", .offset = 5 }, .failed = false },
+            .{ .step = 4, .id = "rb2", .name = "read", .input = .{ .path = "b.zig", .offset = 8 }, .failed = false },
+            .{ .step = 5, .id = "s5", .name = "status", .failed = false },
+            .{ .step = 5, .id = "b5", .name = "bash", .args = "{\"command\":\"x\"}", .failed = true },
+            .{ .step = 6, .id = "s6", .name = "status", .failed = false },
+            .{ .step = 6, .id = "b6", .name = "bash", .args = "{\"command\":\"x\"}", .failed = true },
         },
     };
     var list: Episode.List = .empty;
@@ -90,36 +90,36 @@ test "status batching does not blind recovery, repeated failures, or parallel co
     try std.testing.expectEqual(1, repeated);
 }
 
-test "recovery tracks batched turns and non-path tools and repeated_range survives bash" {
+test "recovery tracks batched steps and non-path tools and repeated_range survives bash" {
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     const session: Session = .{
-        .turns = &.{
+        .steps = &.{
             .{ .id = 0, .model = "m", .time = 10, .tokens = 100, .count = 2 },
             .{ .id = 1, .model = "m", .time = 20, .tokens = 200, .count = 2 },
             .{ .id = 2, .model = "m", .time = 30, .tokens = 300, .count = 2 },
         },
         .calls = &.{
             .{
-                .turn = 0,
+                .step = 0,
                 .id = "r0",
                 .name = "read",
                 .input = .{ .path = "f.zig", .offset = 1, .limit = 50 },
                 .failed = false,
             },
-            .{ .turn = 0, .id = "e0", .name = "edit", .input = .{ .path = "g.zig" }, .failed = true },
-            .{ .turn = 1, .id = "b1", .name = "bash", .input = .{ .command = "rg foo" }, .failed = false },
-            .{ .turn = 1, .id = "l1", .name = "lua", .failed = true },
+            .{ .step = 0, .id = "e0", .name = "edit", .input = .{ .path = "g.zig" }, .failed = true },
+            .{ .step = 1, .id = "b1", .name = "bash", .input = .{ .command = "rg foo" }, .failed = false },
+            .{ .step = 1, .id = "l1", .name = "lua", .failed = true },
             .{
-                .turn = 2,
+                .step = 2,
                 .id = "r2",
                 .name = "read",
                 .input = .{ .path = "f.zig", .offset = 1, .limit = 50 },
                 .failed = false,
             },
-            .{ .turn = 2, .id = "e2", .name = "edit", .input = .{ .path = "g.zig" }, .failed = false },
-            .{ .turn = 2, .id = "l2", .name = "lua", .failed = false },
+            .{ .step = 2, .id = "e2", .name = "edit", .input = .{ .path = "g.zig" }, .failed = false },
+            .{ .step = 2, .id = "l2", .name = "lua", .failed = false },
         },
     };
     var list: Episode.List = .empty;
@@ -151,7 +151,7 @@ test "sequences detect overlapping re-reads, compaction rereads, non-adjacent re
     const a = memory.allocator();
     const session: Session = .{
         .compactions = &.{3},
-        .turns = &.{
+        .steps = &.{
             .{ .id = 0, .model = "m", .time = 10, .count = 2 },
             .{ .id = 1, .model = "m", .time = 20, .count = 2 },
             .{ .id = 2, .model = "m", .time = 30, .count = 2 },
@@ -159,7 +159,7 @@ test "sequences detect overlapping re-reads, compaction rereads, non-adjacent re
         },
         .calls = &.{
             .{
-                .turn = 0,
+                .step = 0,
                 .id = "r0",
                 .name = "read",
                 .input = .{ .path = "a.zig", .offset = 1, .limit = 200 },
@@ -167,7 +167,7 @@ test "sequences detect overlapping re-reads, compaction rereads, non-adjacent re
                 .failed = false,
             },
             .{
-                .turn = 0,
+                .step = 0,
                 .id = "e0",
                 .name = "edit",
                 .input = .{ .path = "b.zig" },
@@ -175,7 +175,7 @@ test "sequences detect overlapping re-reads, compaction rereads, non-adjacent re
                 .failed = true,
             },
             .{
-                .turn = 1,
+                .step = 1,
                 .id = "r1",
                 .name = "read",
                 .input = .{ .path = "a.zig", .offset = 20, .limit = 80 },
@@ -183,7 +183,7 @@ test "sequences detect overlapping re-reads, compaction rereads, non-adjacent re
                 .failed = false,
             },
             .{
-                .turn = 1,
+                .step = 1,
                 .id = "nf1",
                 .name = "read",
                 .input = .{ .path = "missing.zig" },
@@ -191,7 +191,7 @@ test "sequences detect overlapping re-reads, compaction rereads, non-adjacent re
                 .failed = true,
             },
             .{
-                .turn = 1,
+                .step = 1,
                 .id = "n1",
                 .name = "svc__get",
                 .parent = "l1",
@@ -199,7 +199,7 @@ test "sequences detect overlapping re-reads, compaction rereads, non-adjacent re
                 .failed = true,
             },
             .{
-                .turn = 2,
+                .step = 2,
                 .id = "e2",
                 .name = "edit",
                 .input = .{ .path = "b.zig" },
@@ -207,7 +207,7 @@ test "sequences detect overlapping re-reads, compaction rereads, non-adjacent re
                 .failed = true,
             },
             .{
-                .turn = 2,
+                .step = 2,
                 .id = "n2",
                 .name = "svc__get",
                 .parent = "l2",
@@ -215,7 +215,7 @@ test "sequences detect overlapping re-reads, compaction rereads, non-adjacent re
                 .failed = true,
             },
             .{
-                .turn = 3,
+                .step = 3,
                 .id = "r3",
                 .name = "read",
                 .input = .{ .path = "a.zig", .offset = 1, .limit = 100 },
@@ -253,7 +253,7 @@ fn samePath(a: Session.Call, b: Session.Call) bool {
 }
 
 fn continuation(a: Session.Call, b: Session.Call) bool {
-    if (a.turn + 1 != b.turn or !samePath(a, b) or a.failed != false) return false;
+    if (a.step + 1 != b.step or !samePath(a, b) or a.failed != false) return false;
     if (a.facts.truncated == true) return (a.facts.last orelse return false) +| 1 == b.input.offset;
     const prefix = "[continue with offset=";
     const pos = std.mem.findLast(u8, a.text, prefix) orelse return false;
@@ -262,14 +262,14 @@ fn continuation(a: Session.Call, b: Session.Call) bool {
     return offset == b.input.offset;
 }
 
-const max_recovery_turns: u32 = 6;
-const max_repeated_range_turns: u32 = 10;
-const max_repeat_turns: u32 = 3;
-const max_compaction_reread_turns: u32 = 5;
+const max_recovery_steps: u32 = 6;
+const max_repeated_range_steps: u32 = 10;
+const max_repeat_steps: u32 = 3;
+const max_compaction_reread_steps: u32 = 5;
 const max_ranges_per_path: usize = 8;
 
 const ReadRange = struct {
-    turn: u32,
+    step: u32,
     start: u64,
     end: u64,
     limit: ?u64,
@@ -347,25 +347,25 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
     var compacted_paths: std.StringHashMapUnmanaged(void) = .empty;
     var last_fail: std.StringHashMapUnmanaged(u32) = .empty;
     var compaction_idx: usize = 0;
-    var last_compaction_turn: ?u32 = null;
+    var last_compaction_step: ?u32 = null;
 
     for (session.calls, 0..) |call, i| {
-        while (compaction_idx < session.compactions.len and call.turn >= session.compactions[compaction_idx]) {
+        while (compaction_idx < session.compactions.len and call.step >= session.compactions[compaction_idx]) {
             var it = ranges.keyIterator();
             while (it.next()) |key| try compacted_paths.put(arena, key.*, {});
             ranges.clearRetainingCapacity();
-            last_compaction_turn = session.compactions[compaction_idx];
+            last_compaction_step = session.compactions[compaction_idx];
             compaction_idx += 1;
         }
         if (call.isUi()) continue;
         if (isTrackableFailure(call)) {
             try recovery(arena, session, out, i);
             const key = try failureKey(arena, call);
-            if (last_fail.get(key)) |prior_turn| {
-                if (call.turn >= prior_turn and call.turn - prior_turn <= max_repeat_turns)
+            if (last_fail.get(key)) |prior_step| {
+                if (call.step >= prior_step and call.step - prior_step <= max_repeat_steps)
                     try Episode.add(arena, out, .repeated_failure, call, 2);
             }
-            try last_fail.put(arena, key, call.turn);
+            try last_fail.put(arena, key, call.step);
         } else if (call.failed == false and last_fail.count() > 0) {
             var key_buf: [512]u8 = undefined;
             const key = try failureKeyBuf(&key_buf, arena, call);
@@ -378,7 +378,7 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
             var repeated = false;
             if (ranges.get(call.input.path)) |list| {
                 for (list.slice()) |prior| {
-                    if (call.turn >= prior.turn and call.turn - prior.turn <= max_repeated_range_turns and
+                    if (call.step >= prior.step and call.step - prior.step <= max_repeated_range_steps and
                         overlapsPrior(prior, start, end, call.input.limit))
                     {
                         repeated = true;
@@ -388,8 +388,8 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
             }
             if (repeated) {
                 try Episode.add(arena, out, .repeated_range, call, 1);
-            } else if (last_compaction_turn) |ct| {
-                if (call.turn >= ct and call.turn - ct <= max_compaction_reread_turns and
+            } else if (last_compaction_step) |ct| {
+                if (call.step >= ct and call.step - ct <= max_compaction_reread_steps and
                     compacted_paths.remove(call.input.path))
                 {
                     try Episode.add(arena, out, .compaction_reread, call, 1);
@@ -397,7 +397,7 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
             }
             const entry = try ranges.getOrPut(arena, call.input.path);
             if (!entry.found_existing) entry.value_ptr.* = .{};
-            entry.value_ptr.push(.{ .turn = call.turn, .start = start, .end = end, .limit = call.input.limit });
+            entry.value_ptr.push(.{ .step = call.step, .start = start, .end = end, .limit = call.input.limit });
 
             var chain: u32 = 1;
             if (reads.get(call.input.path)) |prior| {
@@ -430,8 +430,8 @@ fn recovery(
     for (session.calls[index + 1 ..]) |next| {
         if (next.isUi()) continue;
         if ((next.parent != null) != is_nested) continue;
-        if (next.turn > call.turn + max_recovery_turns) return;
-        if (next.turn == call.turn) continue;
+        if (next.step > call.step + max_recovery_steps) return;
+        if (next.step == call.step) continue;
         count += 1;
         if (has_path) {
             if (!samePath(call, next)) continue;
@@ -441,14 +441,14 @@ fn recovery(
             }
         }
         if (!call.is(next.name) or next.failed == null) continue;
-        item.distance = next.turn - call.turn;
+        item.distance = next.step - call.step;
         item.calls = count;
         item.outcome = if (next.failed == true) .unresolved else if (read) .after_read else .direct;
-        const start = session.turns[call.turn].time;
-        const end = session.turns[next.turn].time;
+        const start = session.steps[call.step].time;
+        const end = session.steps[next.step].time;
         if (end >= start) item.ms = @intCast(end - start);
         var total: u64 = 0;
-        for (session.turns[call.turn + 1 .. next.turn + 1]) |turn| total += turn.tokens orelse return;
+        for (session.steps[call.step + 1 .. next.step + 1]) |step| total += step.tokens orelse return;
         item.tokens = total;
         return;
     }

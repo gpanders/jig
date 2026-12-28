@@ -66,9 +66,9 @@ passed. `review.md` holds its instructions. It answers these questions:
 - `tests_passed`: did the first test pass?
 
 It also lists the agent's wrong guesses about Jig and what cost the most time.
-Each answer cites turns. The runner rejects a review that cites no turn or a turn
+Each answer cites steps. The runner rejects a review that cites no step or a step
 that does not exist, and records the reason in `failure` of `review.json`. The
-runner cannot check whether a cited turn supports the answer, so read the turn
+runner cannot check whether a cited step supports the answer, so read the step
 before you act on a review.
 
 `review` replaces the reviews of saved trials, for example to compare reviewers.

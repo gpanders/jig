@@ -30,7 +30,7 @@ jig.on("run_start", function(ctx)
   }
 end)
 
-jig.on("turn_start", function(ctx, event)
+jig.on("step_start", function(ctx, event)
   if not active_for(ctx) then return end
   local state = runs[ctx.agent.id]
   if not state then return end

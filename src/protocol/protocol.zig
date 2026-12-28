@@ -273,7 +273,7 @@ pub const PostOrigin = enum {
 
 /// How a post reaches its agent.
 pub const PostDelivery = enum {
-    /// Ends the agent's current turn so that it reads the post at once.
+    /// Ends the agent's current step so that it reads the post at once.
     interrupt,
     /// Arrives before the agent's next request and starts an idle agent.
     queue,
@@ -726,7 +726,7 @@ pub const ReplayRequest = struct {
     /// and any active run.
     to: ?u32 = null,
     /// Target number of entries, counted forward when `from` is set. Null
-    /// replays the whole range. A page is extended to whole turns so that tool
+    /// replays the whole range. A page is extended to whole steps so that tool
     /// results stay with their calls, and can end early when it is large.
     limit: ?u32 = null,
     /// Whether the replay includes the reply in progress and `tool_output`.
@@ -1508,7 +1508,7 @@ pub const Request = struct {
         search: SearchRequest,
         /// The user submitted a prompt to the agent with this id. An agent
         /// without a run starts one with its history. When `interrupt` is
-        /// true and the agent is busy, interrupts the current turn without a
+        /// true and the agent is busy, interrupts the current step without a
         /// notice and sends the prompt immediately in the same run.
         /// `images` go to the model with the text when the model reads
         /// images. Otherwise the model gets a note in their place.
@@ -1525,7 +1525,7 @@ pub const Request = struct {
             audio: ?ui_content.Audio = null,
             /// How the user produced the prompt. Defaults to `text`.
             medium: PromptMedium = .text,
-            /// Interrupt the current turn before delivery. Defaults to false.
+            /// Interrupt the current step before delivery. Defaults to false.
             interrupt: bool = false,
         },
         /// Delivers a post to each agent in `agents`. The post's origin is

@@ -35,7 +35,7 @@ test "load snapshots an exclusively locked live journal without blocking" {
 
     const session = try load(arena, testing.io, path);
     try testing.expectEqualStrings("live", session.id);
-    try testing.expectEqual(1, session.turns.len);
+    try testing.expectEqual(1, session.steps.len);
     try testing.expect(session.partial);
 }
 
@@ -78,8 +78,8 @@ test "normalize distinguishes missing usage, zero tokens and background launches
     }, 5);
     const session = try normalize(arena, try Journal.read(arena, try journal.snapshot(arena)));
     try testing.expectEqual(ended, session.calls[0].completion.?);
-    try testing.expect(session.turns[0].tokens == null);
-    try testing.expectEqual(0, session.turns[1].tokens.?);
+    try testing.expect(session.steps[0].tokens == null);
+    try testing.expectEqual(0, session.steps[1].tokens.?);
     try testing.expectEqualStrings("c", session.calls[1].parent.?);
     try testing.expect(session.calls[0].facts.recorded);
     try testing.expectEqual(7, session.calls[0].facts.job.?);
@@ -95,14 +95,14 @@ project: Str = "",
 meta: Journal.AgentMeta = .{},
 revision: Str = "",
 config: Str = "",
-turns: []const Turn = &.{},
+steps: []const Step = &.{},
 calls: []const Call = &.{},
 compactions: []const u32 = &.{},
 partial: bool = false,
 usage: []const Journal.Usage = &.{},
 posts: []const Journal.Post = &.{},
 
-pub const Turn = struct {
+pub const Step = struct {
     id: u32,
     model: Str,
     time: i64,
@@ -127,7 +127,7 @@ pub const Facts = struct {
 pub const Call = struct {
     id: Str,
     name: Str,
-    turn: u32,
+    step: u32,
     time: ?i64 = null,
     parent: ?Str = null,
     result: ?u32 = null,
@@ -187,7 +187,7 @@ pub fn findPath(arena: Allocator, io: std.Io, root: Str, id: Str) !Str {
 
 pub fn normalize(arena: Allocator, file: Journal.File) !Session {
     var out: Session = .{ .id = file.id, .project = file.header_cwd, .meta = file.meta };
-    var turns: std.ArrayList(Turn) = .empty;
+    var steps: std.ArrayList(Step) = .empty;
     var calls: std.ArrayList(Call) = .empty;
     var compactions: std.ArrayList(u32) = .empty;
     var ids: std.StringHashMapUnmanaged(u32) = .empty;
@@ -200,19 +200,19 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
     for (file.path) |entry| switch (entry) {
         .usage => |usage| {
             try usages.append(arena, usage);
-            if (usage.source == .turn) {
+            if (usage.source == .step) {
                 if (request) |*pending_req| addUsage(pending_req, usage) else request = usage;
             }
         },
         .compaction => {
             request = null;
-            try compactions.append(arena, @intCast(turns.items.len));
+            try compactions.append(arena, @intCast(steps.items.len));
         },
         .user, .restart => request = null,
         .post => |entry_post| try posts.append(arena, entry_post),
         .assistant => |reply| {
-            const index: u32 = @intCast(turns.items.len);
-            try turns.append(arena, .{
+            const index: u32 = @intCast(steps.items.len);
+            try steps.append(arena, .{
                 .id = reply.id,
                 .time = reply.time,
                 .model = if (request) |u| u.model else reply.model,
@@ -235,7 +235,7 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
                     q.value_ptr.* = .{ .head = idx, .tail = idx };
                 }
                 try calls.append(arena, .{
-                    .turn = index,
+                    .step = index,
                     .time = reply.time,
                     .id = call.id,
                     .name = call.name,
@@ -244,10 +244,10 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
             }
         },
         .tool_call => |c| {
-            const turn = if (c.parent_call_id) |parent_id|
-                calls.items[ids.get(parent_id) orelse continue].turn
-            else if (turns.items.len > 0)
-                @as(u32, @intCast(turns.items.len - 1))
+            const step = if (c.parent_call_id) |parent_id|
+                calls.items[ids.get(parent_id) orelse continue].step
+            else if (steps.items.len > 0)
+                @as(u32, @intCast(steps.items.len - 1))
             else
                 continue;
             const idx: u32 = @intCast(calls.items.len);
@@ -261,7 +261,7 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
                 q.value_ptr.* = .{ .head = idx, .tail = idx };
             }
             try calls.append(arena, .{
-                .turn = turn,
+                .step = step,
                 .time = c.time,
                 .id = c.call_id,
                 .name = c.name,
@@ -298,7 +298,7 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
         }) catch continue;
         call.parsed = true;
     }
-    out.turns = turns.items;
+    out.steps = steps.items;
     out.calls = calls.items;
     out.compactions = compactions.items;
     out.usage = usages.items;
@@ -426,7 +426,7 @@ test "normalize retains legacy counts without attributing a request" {
     const file = try Journal.read(arena, text);
     try testing.expectEqual(1, file.last_request.?.input);
     const session = try normalize(arena, file);
-    try testing.expect(session.turns[0].tokens == null);
+    try testing.expect(session.steps[0].tokens == null);
 }
 
 pub const Args = struct {
@@ -447,7 +447,7 @@ test "normalize matches child script projections with scoped IDs" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
-    var calls = [_]Call{.{ .name = "read", .id = "c/1", .parent = "c", .turn = 0 }};
+    var calls = [_]Call{.{ .name = "read", .id = "c/1", .parent = "c", .step = 0 }};
     var ids: std.StringHashMapUnmanaged(u32) = .empty;
     try ids.put(a, "c/1", 0);
     var session: Session = .{ .id = "s/1", .meta = .{ .parent = "s" } };
@@ -499,7 +499,7 @@ test "normalize matches scoped projections in a child journal with a numeric hea
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
-    var calls = [_]Call{.{ .name = "read", .id = "c/1", .parent = "c", .turn = 0 }};
+    var calls = [_]Call{.{ .name = "read", .id = "c/1", .parent = "c", .step = 0 }};
     var ids: std.StringHashMapUnmanaged(u32) = .empty;
     try ids.put(a, "c/1", 0);
     var session: Session = .{ .id = "1", .meta = .{ .parent = "s" } };
@@ -514,7 +514,7 @@ test "normalize matches scoped projections in a child journal with a numeric hea
     try testing.expectEqual(6, calls[0].facts.last);
 }
 
-test "normalize sums turn usage across retries and keeps auxiliary usage out of turns" {
+test "normalize sums step usage across retries and keeps auxiliary usage out of steps" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
@@ -527,8 +527,8 @@ test "normalize sums turn usage across retries and keeps auxiliary usage out of 
     _ = try journal.assistant("a", .{ .text = "hi", .tool_calls = &.{} }, &.{}, 1);
     const session = try normalize(arena, try Journal.read(arena, try journal.snapshot(arena)));
     try testing.expectEqual(3, session.usage.len);
-    try testing.expectEqual(@as(?u64, 35), session.turns[0].tokens);
-    try testing.expectEqual(@as(?f64, 0.75), session.turns[0].cost_usd);
+    try testing.expectEqual(@as(?u64, 35), session.steps[0].tokens);
+    try testing.expectEqual(@as(?f64, 0.75), session.steps[0].cost_usd);
 }
 
 test "normalize reads native args and details from child tool_call and tool_result records" {

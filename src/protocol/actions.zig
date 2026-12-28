@@ -257,7 +257,7 @@ pub const recall: Available = .{
     .label = "Recall queued",
     .description = "Return queued prompts to the editor",
 };
-/// Interrupts the active turn and sends queued prompts immediately.
+/// Interrupts the active step and sends queued prompts immediately.
 pub const send_now: Available = .{
     .name = "send_now",
     .label = "Send now",
@@ -296,7 +296,7 @@ pub const mcp_refresh: Available = .{
     .description = "Refresh tools and reconnect MCP servers",
     .params = &mcp_refresh_params,
 };
-/// Stops a running foreground tool call without aborting the turn.
+/// Stops a running foreground tool call without aborting the step.
 pub const tool_stop: Available = .{
     .name = "tool_stop",
     .label = "Stop",

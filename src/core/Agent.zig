@@ -41,7 +41,7 @@ waiting_for_user: bool = false,
 stopping: bool = false,
 /// Waiting to emit `stop_jobs` after `.stop_requested`.
 stop_pending: bool = false,
-/// A restart is latched. No new turn or run starts until restart clears or execs.
+/// A restart is latched. No new step or run starts until restart clears or execs.
 pausing: bool = false,
 /// The current run paused mid-flight for a restart and should resume after exec.
 paused_for_restart: bool = false,
@@ -105,7 +105,7 @@ pub const Event = union(enum) {
     compaction_ended: CompactionEnd,
     /// The agent was restored at startup and may resume its last run.
     restored,
-    /// Latch a restart so the current run pauses at the next safe turn boundary.
+    /// Latch a restart so the current run pauses at the next safe step boundary.
     pause_for_restart,
     /// Startup completed. When true, start a run on existing journal history
     /// without a new user prompt.
@@ -212,7 +212,7 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
         .restored => self.resume_pending = true,
         .pause_for_restart => {
             self.pausing = true;
-            if (self.state == .running) self.forward(.pause_at_turn_end, out);
+            if (self.state == .running) self.forward(.pause_at_step_end, out);
         },
         .resume_run => |run| {
             self.resume_pending = false;
@@ -479,14 +479,14 @@ const finished: Event = .{ .run = .{ .streamed = .{ .finished = .{
     .calls = 0,
     .events_pending = false,
 } } } };
-const kept = [_]Command{ .{ .run = .record_usage }, .{ .run = .keep_reply }, .{ .run = .end_turn } };
+const kept = [_]Command{ .{ .run = .record_usage }, .{ .run = .keep_reply }, .{ .run = .end_step } };
 
 test "prompts during a run wait and start the next run without the run_end hooks" {
     var agent: Agent = .{};
     try expectSteps(&agent, &to_stream ++ [_]Step{
         .{ .{ .prompted = 2 }, &.{} },
         .{ finished, &kept },
-        .{ .{ .run = .turn_ended }, &([_]Command{.{ .run = .{ .end = .done } }} ++ begun) },
+        .{ .{ .run = .step_ended }, &([_]Command{.{ .run = .{ .end = .done } }} ++ begun) },
     });
     try testing.expectEqual(0, agent.queued);
     try expectSteps(&agent, &.{
@@ -585,11 +585,11 @@ test "a steer interrupt continues the same run without ending hooks or a notice"
                 .{ .run = .record_usage },
                 .{ .run = .drop_shown },
                 .{ .run = .keep_text },
-                .{ .run = .end_turn },
+                .{ .run = .end_step },
             },
         },
         .{
-            .{ .run = .turn_ended },
+            .{ .run = .step_ended },
             &.{ .{ .run = .reset_abort }, .{ .run = .add_events }, .{ .run = .check_model } },
         },
     });

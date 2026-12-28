@@ -51,7 +51,7 @@ An agent can use `jig session` to send a message to an agent in another session.
 
 With `--name`, the recipient's model receives the text in `<message name="session.message">` tags. Without `--name`, the text arrives as a prompt from the user.
 
-An idle recipient starts a run. A running recipient reads the message before its next request. Use `--interrupt` to end its current turn so that it reads the message at once, or `--no-run` to leave the message for its next run.
+An idle recipient starts a run. A running recipient reads the message before its next request. Use `--interrupt` to end its current step so that it reads the message at once, or `--no-run` to leave the message for its next run.
 
 `send` works only with a running session. To message a saved session, first resume it with `jig session start --session ID`.
 
