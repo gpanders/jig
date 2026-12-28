@@ -40,10 +40,9 @@ buffer: [4096]u8 = undefined,
 file_writer: Io.File.Writer = undefined,
 next_id: u32,
 leaf: ?u32,
-storage: Storage = .closed,
+last_transcript_id: ?u32 = null,
+storage: Locked(Storage) = .init(.closed),
 write_active: if (write_guard_enabled) std.atomic.Value(bool) else void = if (write_guard_enabled) .init(false) else {},
-/// Guards `storage` transitions and in-memory buffer access, which `snapshot` reads from another task.
-lock: Locked(void) = .init({}),
 
 const Storage = union(enum) {
     closed,
@@ -3726,17 +3725,20 @@ pub fn createMemory(self: *Journal, gpa: Allocator, io: Io, cwd: []const u8) Err
         .io = io,
         .next_id = 0,
         .leaf = null,
-        .storage = .{ .memory = .{ .writer = .init(gpa), .header_len = 0 } },
+        .last_transcript_id = null,
+        .storage = .init(.{ .memory = .{ .writer = .init(gpa), .header_len = 0 } }),
     };
     errdefer self.close();
     try self.write(Header{ .type = "session", .version = version, .id = "", .cwd = cwd, .time = self.now() });
-    self.storage.memory.header_len = self.storage.memory.writer.written().len;
+    const guard = self.storage.lock(self.io);
+    defer guard.unlock(self.io);
+    guard.value.memory.header_len = guard.value.memory.writer.written().len;
 }
 
 pub fn clear(self: *Journal) void {
-    const guard = self.lock.lock(self.io);
+    const guard = self.storage.lock(self.io);
     defer guard.unlock(self.io);
-    const mem = switch (self.storage) {
+    const mem = switch (guard.value.*) {
         .memory => |*m| m,
         else => return,
     };
@@ -3750,6 +3752,7 @@ pub fn clear(self: *Journal) void {
     }
     self.next_id = 0;
     self.leaf = null;
+    self.last_transcript_id = null;
 }
 
 /// Makes the file of a new session with this id in `dir`. Do not move
@@ -3771,7 +3774,7 @@ pub fn create(self: *Journal, io: Io, dir: Io.Dir, id: []const u8, cwd: []const 
     errdefer {
         file.close(io);
         dir.deleteFile(io, name) catch {};
-        self.storage = .closed;
+        self.storage = .init(.closed);
     }
     self.begin(io, file, 0, null);
     try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
@@ -3792,13 +3795,14 @@ pub fn createDeferred(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: [
         .io = io,
         .next_id = 0,
         .leaf = null,
-        .storage = .{ .pending = .{
+        .last_transcript_id = null,
+        .storage = .init(.{ .pending = .{
             .gpa = gpa,
             .dir = dir,
             .id = id_copy,
             .cwd = owned_cwd,
             .time = Io.Timestamp.now(io, .real).toMilliseconds(),
-        } },
+        } }),
     };
 }
 
@@ -3846,7 +3850,7 @@ pub fn createAgent(
     errdefer {
         file.close(io);
         dir.deleteFile(io, path.items) catch {};
-        self.storage = .closed;
+        self.storage = .init(.closed);
     }
     self.begin(io, file, 0, null);
     try create_agent_tw.check(.write_header);
@@ -4701,7 +4705,7 @@ fn openPath(
     const file = try dir.openFile(io, path, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
     errdefer {
         file.close(io);
-        self.storage = .closed;
+        self.storage = .init(.closed);
     }
     // Reject an unlinked inode if compressSession removed the file between open and flock.
     if ((try dir.statFile(io, path, .{})).inode != (try file.stat(io)).inode) return error.FileNotFound;
@@ -4752,7 +4756,8 @@ fn begin(self: *Journal, io: Io, file: Io.File, offset: u64, leaf: ?u32) void {
         .io = io,
         .next_id = if (leaf) |id| id + 1 else 0,
         .leaf = leaf,
-        .storage = .{ .open = file },
+        .last_transcript_id = null,
+        .storage = .init(.{ .open = file }),
     };
     self.file_writer = file.writer(io, &self.buffer);
     self.file_writer.pos = offset;
@@ -4772,9 +4777,9 @@ pub fn readGzipFile(gpa: Allocator, io: Io, file: Io.File) ![]u8 {
 /// can call this while the task of the journal writes; the text then
 /// ends with the last record that was written whole, or inside the next.
 pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
-    const guard = self.lock.lock(self.io);
+    const guard = self.storage.lock(self.io);
     defer guard.unlock(self.io);
-    switch (self.storage) {
+    switch (guard.value.*) {
         .closed => return gpa.dupe(u8, ""),
         .memory => |*mem| return gpa.dupe(u8, mem.writer.written()),
         .pending => |*pending| {
@@ -4808,9 +4813,9 @@ pub fn querySnapshots(
     query: HistoryQuery,
     source: ?ArtifactSource,
 ) !HistoryPage {
-    const guard = self.lock.lock(self.io);
+    const guard = self.storage.lock(self.io);
     defer guard.unlock(self.io);
-    switch (self.storage) {
+    switch (guard.value.*) {
         .open => |file| {
             try syncHistoryIndexFromFile(gpa, self.io, file, index);
             return queryIndexedSnapshots(
@@ -4838,7 +4843,7 @@ pub fn querySnapshots(
         .pending, .compressed => {
             var scratch: std.heap.ArenaAllocator = .init(gpa);
             defer scratch.deinit();
-            const text = switch (self.storage) {
+            const text = switch (guard.value.*) {
                 .compressed => |comp| try readGzipFile(scratch.allocator(), self.io, comp.file),
                 .pending => |*pending| blk: {
                     var out: Io.Writer.Allocating = .init(scratch.allocator());
@@ -4881,9 +4886,9 @@ pub fn readFileSnapshot(gpa: Allocator, io: Io, file: Io.File, max_bytes: usize)
 /// The open backing file of this journal, or null for closed, in-memory, pending,
 /// or compressed journals.
 pub fn openFile(self: *Journal) ?Io.File {
-    const guard = self.lock.lock(self.io);
+    const guard = self.storage.lock(self.io);
     defer guard.unlock(self.io);
-    return switch (self.storage) {
+    return switch (guard.value.*) {
         .open => |file| file,
         else => null,
     };
@@ -4894,13 +4899,16 @@ pub const OpenBranch = struct { file: Io.File, lines: []const FileLineRef };
 
 /// The active branch of the open journal file, or null when no plain file is
 /// open. Reads only the lines that `index` does not hold yet. The lines are in
-/// `arena`.
+/// `arena`. The caller must keep the session pinned against unload, close, and
+/// idle compression (for example via `history_readers`) while reading `file`.
 pub fn openBranch(self: *Journal, gpa: Allocator, arena: Allocator, index: *HistoryIndex) !?OpenBranch {
-    const guard = self.lock.lock(self.io);
-    defer guard.unlock(self.io);
-    const file = switch (self.storage) {
-        .open => |file| file,
-        else => return null,
+    const file = blk: {
+        const guard = self.storage.lock(self.io);
+        defer guard.unlock(self.io);
+        break :blk switch (guard.value.*) {
+            .open => |file| file,
+            else => return null,
+        };
     };
     try syncHistoryIndexFromFile(gpa, self.io, file, index);
     const nodes = index.nodes.items;
@@ -4927,18 +4935,24 @@ pub fn openBranch(self: *Journal, gpa: Allocator, arena: Allocator, index: *Hist
 }
 
 /// Whether a session file has been created on disk for this journal (plain or compressed).
-pub fn hasFile(self: *const Journal) bool {
-    return self.storage == .open or self.storage == .compressed;
+pub fn hasFile(self: *Journal) bool {
+    const guard = self.storage.lock(self.io);
+    defer guard.unlock(self.io);
+    return guard.value.* == .open or guard.value.* == .compressed;
 }
 
 /// Whether this journal currently holds an uncompressed `.jsonl` file on disk.
-pub fn isPlainFile(self: *const Journal) bool {
-    return self.storage == .open;
+pub fn isPlainFile(self: *Journal) bool {
+    const guard = self.storage.lock(self.io);
+    defer guard.unlock(self.io);
+    return guard.value.* == .open;
 }
 
 /// Whether this journal is waiting to create its file on the first record.
-pub fn isPending(self: *const Journal) bool {
-    return self.storage == .pending;
+pub fn isPending(self: *Journal) bool {
+    const guard = self.storage.lock(self.io);
+    defer guard.unlock(self.io);
+    return guard.value.* == .pending;
 }
 
 const LockedStaging = struct {
@@ -5009,9 +5023,13 @@ pub fn compressInPlace(self: *Journal, gpa: Allocator, dir: Io.Dir, path: []cons
     defer if (write_guard_enabled) {
         self.write_active.store(false, .release);
     };
-    const open_file = switch (self.storage) {
-        .open => |file| file,
-        else => return false,
+    const open_file = blk: {
+        const guard = self.storage.lock(self.io);
+        defer guard.unlock(self.io);
+        break :blk switch (guard.value.*) {
+            .open => |file| file,
+            else => return false,
+        };
     };
     const stat = try open_file.stat(self.io);
     var gz_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
@@ -5047,9 +5065,9 @@ pub fn compressInPlace(self: *Journal, gpa: Allocator, dir: Io.Dir, path: []cons
     syncParents(self.io, dir, gz_path) catch {};
 
     {
-        const guard = self.lock.lock(self.io);
+        const guard = self.storage.lock(self.io);
         defer guard.unlock(self.io);
-        self.storage = .{ .compressed = .{
+        guard.value.* = .{ .compressed = .{
             .gpa = gpa,
             .dir = dir,
             .path = owned_path,
@@ -5063,9 +5081,13 @@ pub fn compressInPlace(self: *Journal, gpa: Allocator, dir: Io.Dir, path: []cons
 }
 
 fn inflateCompressed(self: *Journal) Error!void {
-    const comp = switch (self.storage) {
-        .compressed => |c| c,
-        else => return,
+    const comp = blk: {
+        const guard = self.storage.lock(self.io);
+        defer guard.unlock(self.io);
+        break :blk switch (guard.value.*) {
+            .compressed => |c| c,
+            else => return,
+        };
     };
     const stat = comp.file.stat(self.io) catch return error.WriteFailed;
     var gz_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
@@ -5098,9 +5120,9 @@ fn inflateCompressed(self: *Journal) Error!void {
     syncParents(self.io, comp.dir, comp.path) catch {};
 
     {
-        const guard = self.lock.lock(self.io);
+        const guard = self.storage.lock(self.io);
         defer guard.unlock(self.io);
-        self.storage = .{ .open = staged.file };
+        guard.value.* = .{ .open = staged.file };
         self.file_writer = staged.file.writer(self.io, &self.buffer);
         self.file_writer.pos = written;
         // ziglint-ignore: Z026 -- best-effort old gz cleanup after locked plain rename
@@ -5111,9 +5133,9 @@ fn inflateCompressed(self: *Journal) Error!void {
 }
 
 pub fn close(self: *Journal) void {
-    const guard = self.lock.lock(self.io);
+    const guard = self.storage.lock(self.io);
     defer guard.unlock(self.io);
-    switch (self.storage) {
+    switch (guard.value.*) {
         .closed => return,
         .memory => |*mem| mem.writer.deinit(),
         .pending => |*pending| pending.deinit(),
@@ -5123,12 +5145,12 @@ pub fn close(self: *Journal) void {
             comp.gpa.free(comp.path);
         },
     }
-    self.storage = .closed;
+    guard.value.* = .closed;
 }
 
 /// Appends a user-facing `display` record. `time` is in Unix milliseconds.
 pub fn display(self: *Journal, parts: []const Display.Part, time: i64) Error!u32 {
-    return self.appendRecord(Display{
+    return self.appendRecord(.display, Display{
         .id = self.next_id,
         .parent = self.leaf,
         .time = time,
@@ -5148,7 +5170,7 @@ pub fn surface(
     actions: []const []const u8,
     time: i64,
 ) Error!u32 {
-    return self.appendRecord(Surface{
+    return self.appendRecord(.surface, Surface{
         .id = self.next_id,
         .parent = self.leaf,
         .surface = surface_id,
@@ -5164,7 +5186,7 @@ pub fn surface(
 
 /// Appends a `surface_remove` record for a persisted surface. `time` is in Unix milliseconds.
 pub fn surfaceRemove(self: *Journal, surface_id: []const u8, time: i64) Error!u32 {
-    return self.appendRecord(SurfaceRemove{
+    return self.appendRecord(.surface_remove, SurfaceRemove{
         .id = self.next_id,
         .parent = self.leaf,
         .surface = surface_id,
@@ -5768,7 +5790,7 @@ pub fn userWithArtifacts(
     artifacts: []const Display.Artifact,
     time: i64,
 ) Error!u32 {
-    return self.appendRecord(User{
+    return self.appendRecord(.user, User{
         .id = self.next_id,
         .parent = self.leaf,
         .time = time,
@@ -5790,7 +5812,7 @@ pub fn assistant(
     shown: []const ?Assistant.Shown,
     time: i64,
 ) Error!u32 {
-    return self.appendRecord(.{
+    return self.appendRecord(.assistant, .{
         .type = "assistant",
         .id = self.next_id,
         .parent = self.leaf,
@@ -5826,7 +5848,7 @@ pub const ToolCallInput = struct {
 };
 
 pub fn toolCallRecord(self: *Journal, entry: *const ToolCallInput) Error!u32 {
-    return self.appendRecord(ToolCall{
+    return self.appendRecord(.tool_call, ToolCall{
         .id = self.next_id,
         .parent = self.leaf,
         .time = entry.time,
@@ -5851,7 +5873,7 @@ pub const ToolResultInput = struct {
 };
 
 pub fn toolResultRecord(self: *Journal, entry: *const ToolResultInput) Error!u32 {
-    return self.appendRecord(ToolResult{
+    return self.appendRecord(.tool_result, ToolResult{
         .id = self.next_id,
         .parent = self.leaf,
         .time = entry.time,
@@ -5893,6 +5915,7 @@ pub fn toolResultWithArtifacts(
 
 pub fn selection(self: *Journal, model: []const u8, level: protocol.Level) Error!void {
     _ = try self.appendRecord(
+        .selection,
         Selection{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .model = model, .level = level },
     );
 }
@@ -5901,47 +5924,56 @@ pub fn selection(self: *Journal, model: []const u8, level: protocol.Level) Error
 /// record of a journal whose file waits for it, it changes the header
 /// instead, so that an empty session still has no file.
 pub fn changeDir(self: *Journal, cwd: []const u8) Error!void {
-    if (self.storage == .pending) {
-        const pending = &self.storage.pending;
-        const owned = pending.gpa.dupe(u8, cwd) catch return error.WriteFailed;
-        const guard = self.lock.lock(self.io);
+    {
+        const guard = self.storage.lock(self.io);
         defer guard.unlock(self.io);
-        pending.gpa.free(pending.cwd);
-        pending.cwd = owned;
-        return;
+        if (guard.value.* == .pending) {
+            const pending = &guard.value.pending;
+            const owned = pending.gpa.dupe(u8, cwd) catch return error.WriteFailed;
+            pending.gpa.free(pending.cwd);
+            pending.cwd = owned;
+            return;
+        }
     }
-    _ = try self.appendRecord(Cwd{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .cwd = cwd });
+    _ = try self.appendRecord(.cwd, Cwd{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .cwd = cwd });
 }
 
 /// Records the agent's title. An empty string clears it. Before the first
 /// record of a deferred journal, stores the title without creating the file.
 pub fn setTitle(self: *Journal, text: []const u8) Error!void {
-    if (self.storage == .pending) {
-        const pending = &self.storage.pending;
-        const owned: ?[]u8 = if (text.len > 0)
-            (pending.gpa.dupe(u8, text) catch return error.WriteFailed)
-        else
-            null;
-        const guard = self.lock.lock(self.io);
+    {
+        const guard = self.storage.lock(self.io);
         defer guard.unlock(self.io);
-        if (pending.title) |old| pending.gpa.free(old);
-        pending.title = owned;
-        return;
+        if (guard.value.* == .pending) {
+            const pending = &guard.value.pending;
+            const owned: ?[]u8 = if (text.len > 0)
+                (pending.gpa.dupe(u8, text) catch return error.WriteFailed)
+            else
+                null;
+            if (pending.title) |old| pending.gpa.free(old);
+            pending.title = owned;
+            return;
+        }
     }
-    _ = try self.appendRecord(Title{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .title = text });
+    _ = try self.appendRecord(
+        .title,
+        Title{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .title = text },
+    );
 }
 
 /// Records the transcription model that the user chose. An empty name records
 /// automatic selection. A deferred journal stores it without creating the file.
 pub fn setTranscriptionModel(self: *Journal, model: []const u8) Error!void {
-    if (self.storage == .pending) {
-        const guard = self.lock.lock(self.io);
+    {
+        const guard = self.storage.lock(self.io);
         defer guard.unlock(self.io);
-        const pending = &self.storage.pending;
-        replaceOwned(pending.gpa, &pending.transcription_model, model) catch return error.WriteFailed;
-        return;
+        if (guard.value.* == .pending) {
+            const pending = &guard.value.pending;
+            replaceOwned(pending.gpa, &pending.transcription_model, model) catch return error.WriteFailed;
+            return;
+        }
     }
-    _ = try self.appendRecord(TranscriptionModel{
+    _ = try self.appendRecord(.transcription_model, TranscriptionModel{
         .id = self.next_id,
         .parent = self.leaf,
         .time = self.now(),
@@ -5951,14 +5983,17 @@ pub fn setTranscriptionModel(self: *Journal, model: []const u8) Error!void {
 
 /// Records a persisted variable update in `scope`, or clears `name` when `value_json` is null.
 pub fn setVar(self: *Journal, scope: Var.Scope, name: []const u8, value_json: ?[]const u8) Error!void {
-    if (self.storage == .pending) {
-        const guard = self.lock.lock(self.io);
+    {
+        const guard = self.storage.lock(self.io);
         defer guard.unlock(self.io);
-        const pending = &self.storage.pending;
-        putVarEntry(pending.gpa, pending.vars.getPtr(scope), name, value_json orelse "") catch return error.WriteFailed;
-        return;
+        if (guard.value.* == .pending) {
+            const pending = &guard.value.pending;
+            putVarEntry(pending.gpa, pending.vars.getPtr(scope), name, value_json orelse "") catch
+                return error.WriteFailed;
+            return;
+        }
     }
-    _ = try self.appendRecord(Var{
+    _ = try self.appendRecord(.@"var", Var{
         .id = self.next_id,
         .parent = self.leaf,
         .time = self.now(),
@@ -5977,7 +6012,7 @@ pub fn compaction(
     model: []const u8,
     elapsed_ms: ?u64,
 ) Error!u32 {
-    return self.appendRecord(Compaction{
+    return self.appendRecord(.compaction, Compaction{
         .id = self.next_id,
         .parent = self.leaf,
         .time = self.now(),
@@ -5991,7 +6026,7 @@ pub fn compaction(
 }
 
 pub fn appendPost(self: *Journal, entry: Post, time: i64) Error!u32 {
-    return self.appendRecord(Post{
+    return self.appendRecord(.post, Post{
         .id = self.next_id,
         .parent = self.leaf,
         .time = time,
@@ -6031,7 +6066,7 @@ fn appendUsage(
     usd: ?f64,
     time: i64,
 ) Error!void {
-    _ = try self.appendRecord(Usage{
+    _ = try self.appendRecord(.usage, Usage{
         .source = source,
         .cost_usd = usd,
         .id = self.next_id,
@@ -6051,7 +6086,7 @@ pub fn restart(
     restart_id: ?u64,
     jobs: []const Restart.Job,
 ) Error!void {
-    _ = try self.appendRecord(Restart{
+    _ = try self.appendRecord(.restart, Restart{
         .id = self.next_id,
         .parent = self.leaf,
         .time = self.now(),
@@ -6061,15 +6096,48 @@ pub fn restart(
     });
 }
 
-fn appendRecord(self: *Journal, value: anytype) Error!u32 {
+/// Whether records with `tag` belong to the transcript.
+pub fn isTranscriptTag(tag: std.meta.Tag(Record)) bool {
+    return switch (tag) {
+        .user, .assistant, .tool_call, .tool_result, .event, .post, .display, .compaction => true,
+        .surface,
+        .surface_remove,
+        .selection,
+        .usage,
+        .cwd,
+        .title,
+        .@"var",
+        .transcription_model,
+        .restart,
+        .unknown,
+        => false,
+    };
+}
+
+fn isShownTranscriptRecord(comptime tag: std.meta.Tag(Record), value: anytype) bool {
+    if (comptime !isTranscriptTag(tag)) return false;
+    return switch (tag) {
+        .post => value.isShown(),
+        .event => eventPost(value).isShown(),
+        .tool_call => value.shown != .nothing,
+        else => true,
+    };
+}
+
+fn appendRecord(self: *Journal, comptime tag: std.meta.Tag(Record), value: anytype) Error!u32 {
     if (write_guard_enabled) {
         std.debug.assert(!self.write_active.swap(true, .acq_rel));
     }
     defer if (write_guard_enabled) {
         self.write_active.store(false, .release);
     };
-    if (self.storage == .pending) try self.materialize();
-    if (self.storage == .compressed) try self.inflateCompressed();
+    const state = blk: {
+        const guard = self.storage.lock(self.io);
+        defer guard.unlock(self.io);
+        break :blk std.meta.activeTag(guard.value.*);
+    };
+    if (state == .pending) try self.materialize();
+    if (state == .compressed) try self.inflateCompressed();
     var record = value;
     record.id = self.next_id;
     record.parent = self.leaf;
@@ -6077,6 +6145,9 @@ fn appendRecord(self: *Journal, value: anytype) Error!u32 {
     const id = self.next_id;
     self.leaf = id;
     self.next_id += 1;
+    if (isShownTranscriptRecord(tag, value)) {
+        self.last_transcript_id = id;
+    }
     return id;
 }
 
@@ -6127,9 +6198,13 @@ fn materializeWith(
     self: *Journal,
     comptime write_header: fn (*Journal, *const Pending, *Io.Writer) Error!void,
 ) Error!void {
-    const target = switch (self.storage) {
-        .pending => |p| .{ .dir = p.dir, .id = p.id },
-        else => return,
+    const target = blk: {
+        const guard = self.storage.lock(self.io);
+        defer guard.unlock(self.io);
+        break :blk switch (guard.value.*) {
+            .pending => |p| .{ .dir = p.dir, .id = p.id },
+            else => return,
+        };
     };
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const name = fileName(&name_buffer, &target.id) catch return error.WriteFailed;
@@ -6148,36 +6223,38 @@ fn materializeWith(
         file.close(self.io);
         target.dir.deleteFile(self.io, name) catch {};
     }
-    const guard = self.lock.lock(self.io);
-    defer guard.unlock(self.io);
-    var pending = self.storage.pending;
-    var writer = file.writer(self.io, &self.buffer);
-    writer.pos = 0;
-    try write_header(self, &pending, &writer.interface);
-    file.sync(self.io) catch return error.WriteFailed;
-    syncParents(self.io, target.dir, name) catch return error.WriteFailed;
-    const pos = writer.pos;
-    self.storage = .{ .open = file };
-    self.file_writer = file.writer(self.io, &self.buffer);
-    self.file_writer.pos = pos;
+    var pending = blk: {
+        const guard = self.storage.lock(self.io);
+        defer guard.unlock(self.io);
+        var pending = guard.value.pending;
+        var writer = file.writer(self.io, &self.buffer);
+        writer.pos = 0;
+        try write_header(self, &pending, &writer.interface);
+        file.sync(self.io) catch return error.WriteFailed;
+        syncParents(self.io, target.dir, name) catch return error.WriteFailed;
+        const pos = writer.pos;
+        guard.value.* = .{ .open = file };
+        self.file_writer = file.writer(self.io, &self.buffer);
+        self.file_writer.pos = pos;
+        break :blk pending;
+    };
     pending.deinit();
 }
 
 fn write(self: *Journal, value: anytype) Error!void {
     const span = trace.begin("session.write");
     defer span.end();
-    switch (self.storage) {
-        .memory => |*mem| {
-            const guard = self.lock.lock(self.io);
-            defer guard.unlock(self.io);
-            return writeLine(&mem.writer.writer, value);
-        },
-        .open => |file| {
-            try writeLine(&self.file_writer.interface, value);
-            file.sync(self.io) catch return error.WriteFailed;
-        },
-        .closed, .pending, .compressed => return error.WriteFailed,
-    }
+    const open_file = blk: {
+        const guard = self.storage.lock(self.io);
+        defer guard.unlock(self.io);
+        switch (guard.value.*) {
+            .memory => |*mem| return writeLine(&mem.writer.writer, value),
+            .open => |file| break :blk file,
+            .closed, .pending, .compressed => return error.WriteFailed,
+        }
+    };
+    try writeLine(&self.file_writer.interface, value);
+    open_file.sync(self.io) catch return error.WriteFailed;
 }
 
 /// Makes the directory entries on the way to `path` durable, from the
@@ -6599,7 +6676,7 @@ test "a new session is private and allows only one writer" {
             return error.SessionOpenedTwice;
         } else |err| try testing.expectEqual(error.WouldBlock, err);
         if (@hasDecl(Permissions, "toMode")) {
-            try testing.expectEqual(0o600, (try first.storage.open.stat(io)).permissions.toMode() & 0o777);
+            try testing.expectEqual(0o600, (try first.storage.inner.open.stat(io)).permissions.toMode() & 0o777);
             try testing.expectEqual(0o700, (try dir.stat(io)).permissions.toMode() & 0o777);
         }
     }
@@ -8311,7 +8388,7 @@ test "Journal.createAgent removes partial file and closes storage on write failu
         }),
     );
     try create_agent_tw.end(.reset);
-    try testing.expect(journal.storage == .closed);
+    try testing.expect(journal.storage.inner == .closed);
     journal.close();
     try testing.expectError(
         error.FileNotFound,
@@ -8342,7 +8419,7 @@ test "Journal.openPath closes storage and frees loaded history on repair write f
     open_path_tw.errorAlways(.write_missing_result, error.WriteFailed);
     try testing.expectError(error.WriteFailed, reopened.open(testing.allocator, io, tmp.dir, sid, null));
     try open_path_tw.end(.reset);
-    try testing.expect(reopened.storage == .closed);
+    try testing.expect(reopened.storage.inner == .closed);
     reopened.close();
 }
 
@@ -9027,4 +9104,100 @@ test "Journal.user persists voice medium and typed length, and omits their defau
     try testing.expectEqualStrings("typed line", msgs[0].user.text);
     try testing.expectEqual(protocol.PromptMedium.voice, msgs[1].user.medium);
     try testing.expectEqualStrings("spoken line", msgs[1].user.text);
+}
+
+test "Journal.last_transcript_id advances only on transcript records" {
+    const io = testing.io;
+    var journal: Journal = undefined;
+    try journal.createMemory(testing.allocator, io, "/work");
+    defer journal.close();
+
+    try testing.expectEqual(@as(?u32, null), journal.last_transcript_id);
+    try journal.selection("fake/m", .off);
+    try testing.expectEqual(@as(?u32, null), journal.last_transcript_id);
+    try journal.setTitle("title");
+    try testing.expectEqual(@as(?u32, null), journal.last_transcript_id);
+    try journal.setVar(.session, "k", "1");
+    try testing.expectEqual(@as(?u32, null), journal.last_transcript_id);
+    try journal.changeDir("/other");
+    try testing.expectEqual(@as(?u32, null), journal.last_transcript_id);
+    _ = try journal.surface("s1", "a", "t", &.{}, "", "", &.{}, 1);
+    try testing.expectEqual(@as(?u32, null), journal.last_transcript_id);
+    try journal.usage("fake/m", .{});
+    try testing.expectEqual(@as(?u32, null), journal.last_transcript_id);
+
+    const user_id = try journal.user(.{ .text = "hello" }, 2);
+    try testing.expectEqual(@as(?u32, user_id), journal.last_transcript_id);
+    try journal.usage("fake/m", .{ .input = 10 });
+    try testing.expectEqual(@as(?u32, user_id), journal.last_transcript_id);
+    try journal.setTitle("renamed");
+    try testing.expectEqual(@as(?u32, user_id), journal.last_transcript_id);
+
+    const reply_id = try journal.assistant("fake/m", .{ .text = "hi", .tool_calls = &.{} }, &.{}, 3);
+    try testing.expectEqual(@as(?u32, reply_id), journal.last_transcript_id);
+    try journal.usage("fake/m", .{ .output = 5 });
+    try testing.expectEqual(@as(?u32, reply_id), journal.last_transcript_id);
+
+    const display_id = try journal.display(&.{}, 4);
+    try testing.expectEqual(@as(?u32, display_id), journal.last_transcript_id);
+    const hidden_post = try journal.appendPost(
+        .{ .id = 0, .parent = null, .time = 5, .text = "hidden", .visibility = .agent },
+        5,
+    );
+    try testing.expectEqual(@as(?u32, display_id), journal.last_transcript_id);
+    try testing.expect(hidden_post > display_id);
+    _ = try journal.toolCallRecord(&.{
+        .call_id = "h1",
+        .name = "secret",
+        .shown = .nothing,
+        .time = 5,
+    });
+    try testing.expectEqual(@as(?u32, display_id), journal.last_transcript_id);
+    const post_id = try journal.appendPost(
+        .{ .id = 0, .parent = null, .time = 5, .text = "note", .visibility = .user },
+        5,
+    );
+    try testing.expectEqual(@as(?u32, post_id), journal.last_transcript_id);
+
+    journal.clear();
+    try testing.expectEqual(@as(?u32, null), journal.last_transcript_id);
+}
+
+test "Journal.snapshot runs safely during materialization, compression, and inflation" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sid = "20260401T120000-lock0001";
+    var journal: Journal = undefined;
+    try journal.createDeferred(testing.allocator, io, tmp.dir, sid, "/work");
+    defer journal.close();
+
+    const Reader = struct {
+        fn run(j: *Journal, worker_io: Io, stop: *std.atomic.Value(bool)) !void {
+            while (!stop.load(.acquire)) {
+                const text = try j.snapshot(testing.allocator);
+                defer testing.allocator.free(text);
+                try testing.expect(text.len > 0);
+                try Io.sleep(worker_io, .fromMilliseconds(1), .awake);
+            }
+        }
+    };
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    var reader = try io.concurrent(Reader.run, .{ &journal, io, &stop });
+    defer {
+        stop.store(true, .release);
+        reader.await(io) catch {};
+    }
+
+    try journal.setTitle("before");
+    _ = try journal.user(.{ .text = "materialize" }, 1);
+    _ = try journal.assistant("fake/m", .{ .text = "reply", .tool_calls = &.{} }, &.{}, 2);
+    try testing.expect(try journal.compressInPlace(testing.allocator, tmp.dir, sid ++ extension));
+    _ = try journal.user(.{ .text = "inflate" }, 3);
+    try testing.expect(journal.isPlainFile());
+
+    stop.store(true, .release);
+    try reader.await(io);
 }
