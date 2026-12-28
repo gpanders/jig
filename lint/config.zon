@@ -1,7 +1,7 @@
 .{
     .imports = .{
         .root = "src",
-        .skip = .{ "generate_protocol.zig", "generate_proxy.zig", "main.zig", "testing.zig", "testing/Sim.zig", "testing/GuardAllocator.zig", "testing/TempDir.zig", "test_runner.zig", "test_timing.zig", "wasm.zig" },
+        .skip = .{ "generate_protocol.zig", "generate_proxy.zig", "main.zig", "testing.zig", "testing/Sim.zig", "testing/GuardAllocator.zig", "testing/TempDir.zig", "testing/growth.zig", "test_runner.zig", "test_timing.zig", "wasm.zig" },
         .modules = .{
             .{ .name = "base" },
             .{ .name = "protocol", .may_import = .{"base"} },
@@ -168,6 +168,7 @@
     .debug_prints = .{
         .root = "src",
         .baseline = .{
+            .{ .path = "testing/growth.zig", .uses = 1 },
             .{ .path = "app/child.zig", .uses = 1 },
             .{ .path = "core/core.zig", .uses = 1 },
             .{ .path = "lua/extension.zig", .uses = 2 },

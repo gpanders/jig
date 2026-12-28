@@ -11,6 +11,7 @@ pub const filtered = test_options.filtered;
 /// Directory of compiled tree-sitter test grammars, or empty when built with `-Dtree-sitter=false`.
 pub const grammars_dir = test_options.grammars_dir;
 
+pub const growth = @import("testing/growth.zig");
 pub const GuardAllocator = @import("testing/GuardAllocator.zig");
 pub const Sim = @import("testing/Sim.zig");
 pub const TempDir = @import("testing/TempDir.zig");

@@ -764,6 +764,7 @@ fn parseList(p: *Parser, lines: []const []const u8, begin: usize, first: Marker)
         const line = lines[index];
         const content_at = @min(marker.content, line.len);
         try item.append(arena, if (marker.empty) line[line.len..] else line[content_at..]);
+        var fence: ?Fence = fenceAfter(null, item.items[0]);
         var end = index + 1;
         var previous_blank = marker.empty;
         while (end < lines.len) : (end += 1) {
@@ -777,10 +778,14 @@ fn parseList(p: *Parser, lines: []const []const u8, begin: usize, first: Marker)
             }
             if (indentOf(next) >= marker.content) {
                 try item.append(arena, next[marker.content..]);
+                fence = fenceAfter(fence, next[marker.content..]);
             } else if (!previous_blank and !interruptsParagraph(
                 next,
-            ) and listMarker(next) == null and lastIsParagraph(item.items)) {
+            ) and listMarker(next) == null and fence == null and
+                isParagraphLine(item.items[item.items.len - 1]))
+            {
                 try item.append(arena, next);
+                fence = fenceAfter(fence, next);
             } else break;
             previous_blank = false;
         }
@@ -828,18 +833,15 @@ fn parseList(p: *Parser, lines: []const []const u8, begin: usize, first: Marker)
     };
 }
 
-/// Whether the last line that is not blank continues a paragraph, so a lazy line can follow it.
-fn lastIsParagraph(lines: []const []const u8) bool {
-    if (lines.len == 0) return false;
-    const last = lines[lines.len - 1];
-    if (isBlank(last)) return false;
-    var fence: ?Fence = null;
-    for (lines) |line| {
-        if (fence) |open| {
-            if (closesFence(line, open)) fence = null;
-        } else fence = openFence(line);
-    }
-    return fence == null and indentOf(last) < 4 and !isRule(last) and atxHeading(last) == null;
+/// The fence that is open after `line`, when `open` was open before it.
+fn fenceAfter(open: ?Fence, line: []const u8) ?Fence {
+    const fence = open orelse return openFence(line);
+    return if (closesFence(line, fence)) null else fence;
+}
+
+/// Whether `line`, outside a fence, is part of a paragraph, so a lazy line can follow it.
+fn isParagraphLine(line: []const u8) bool {
+    return !isBlank(line) and indentOf(line) < 4 and !isRule(line) and atxHeading(line) == null;
 }
 
 fn isDelimiterRow(line: []const u8) bool {
@@ -919,17 +921,24 @@ fn parseTable(p: *Parser, lines: []const []const u8, begin: usize) Allocator.Err
     var extent: Span = .{ .start = head.outer.start, .end = p.lineEnd(std.mem.trimEnd(u8, lines[begin + 1], " ")) };
     var rows: std.ArrayList([]const []const Inline) = .empty;
     var index = begin + 2;
+    var added: usize = 0;
     while (index < lines.len) : (index += 1) {
         const line = lines[index];
         if (isBlank(
             line,
         ) or openFence(line) != null or atxHeading(line) != null or isRule(line) or startsQuote(line)) break;
+        added += columns -| splitRow(line).count;
+        if (added > added_cells_max) break;
         const row = try parseCells(p, line, columns);
         try rows.append(arena, row.cells);
         extent.end = row.outer.end;
     }
     return .{ .table = .{ .aligns = aligns, .head = head.cells, .rows = rows.items }, .end = index, .extent = extent };
 }
+
+/// The most empty cells that a table adds to short rows. A table with more ends
+/// at the row that passes the limit, as in cmark-gfm.
+const added_cells_max = 100_000;
 
 const Cells = struct { cells: []const []const Inline, outer: Span };
 
@@ -990,7 +999,7 @@ const Token = union(enum) {
     text: Range,
     /// Text shown for the input bytes `range`: an escape or an entity.
     replaced: struct { text: []const u8, range: Range },
-    node: Inline,
+    node: struct { item: Inline, depth: u8 = 1 },
     delimiter: Delimiter,
     /// A URL without markup. It is text inside another link.
     bare_link: struct { range: Range, url: []const u8 },
@@ -1000,7 +1009,6 @@ const Token = union(enum) {
 
 const Bracket = struct {
     at: u32,
-    active: bool,
     /// The bracket follows a `!`, where `at` points.
     image: bool,
 
@@ -1104,10 +1112,20 @@ test "nextSpecial finds the first special byte at any offset" {
     }
 }
 
+/// The most nested links, images and emphasis. Deeper markup stays as text.
+const inline_depth_max = 64;
+
 const Inlines = struct {
     parser: *Parser,
     input: Text,
     tokens: *std.ArrayList(Token),
+    /// The indexes of the bracket tokens.
+    brackets: std.ArrayList(u32) = .empty,
+    /// The number of `brackets` that open before a link. A link cannot contain
+    /// a link, so these brackets start only images.
+    brackets_before_link: usize = 0,
+    /// The lengths of backtick runs that no later run closes.
+    unclosed_runs: std.bit_set.Static(64) = .empty,
 
     fn run(self: *Inlines) Allocator.Error![]const Inline {
         const arena = self.parser.arena;
@@ -1151,18 +1169,20 @@ const Inlines = struct {
                         const start = index;
                         index += 2;
                         while (index < text.len and text[index] == ' ') index += 1;
-                        try self.tokens.append(arena, .{ .node = .{ .hard_break = self.between(start, index) } });
+                        try self.tokens.append(arena, .{
+                            .node = .{ .item = .{ .hard_break = self.between(start, index) } },
+                        });
                         plain_start = index;
                         continue;
                     }
                 },
                 '`' => {
                     const run_len = (std.mem.findNone(u8, text[index..], "`") orelse text.len - index);
-                    if (findCodeClose(text, index + run_len, run_len)) |close| {
+                    if (self.codeClose(index + run_len, run_len)) |close| {
                         try self.flush(plain_start, index);
                         const content = try codeContent(arena, try self.input.slice(arena, index + run_len, close));
                         if (visible(content)) |inner| try self.parser.node(self.span(index, close + run_len), inner);
-                        try self.tokens.append(arena, .{ .node = .{ .code = content } });
+                        try self.tokens.append(arena, .{ .node = .{ .item = .{ .code = content } } });
                         index = close + run_len;
                         plain_start = index;
                         continue;
@@ -1209,9 +1229,10 @@ const Inlines = struct {
                     const image = index > plain_start and text[index - 1] == '!';
                     const at = if (image) index - 1 else index;
                     try self.flush(plain_start, at);
+                    try self.brackets.append(arena, @intCast(self.tokens.items.len));
                     try self.tokens.append(
                         arena,
-                        .{ .bracket = .{ .at = @intCast(at), .active = true, .image = image } },
+                        .{ .bracket = .{ .at = @intCast(at), .image = image } },
                     );
                     index += 1;
                     plain_start = index;
@@ -1236,7 +1257,9 @@ const Inlines = struct {
                             &.{.{ .text = try self.input.slice(arena, index + 1, index + link.len - 1) }},
                         );
                         try self.node(index, index + link.len, index + 1, index + link.len - 1);
-                        try self.tokens.append(arena, .{ .node = .{ .link = .{ .url = url, .content = content } } });
+                        try self.tokens.append(arena, .{
+                            .node = .{ .item = .{ .link = .{ .url = url, .content = content } } },
+                        });
                         index += link.len;
                         plain_start = index;
                         continue;
@@ -1264,20 +1287,33 @@ const Inlines = struct {
                     const line_end = self.between(kept, index);
                     try self.tokens.append(
                         arena,
-                        .{ .node = if (hard) .{ .hard_break = line_end } else .{ .soft_break = line_end } },
+                        .{
+                            .node = .{
+                                .item = if (hard) .{ .hard_break = line_end } else .{ .soft_break = line_end },
+                            },
+                        },
                     );
                     plain_start = index;
                     continue;
                 },
                 else => {},
             }
-            index = nextSpecial(text, index + 1);
-            if (bare) |link| index = @min(index, @max(link.range.start, plain_start));
+            const end = if (bare) |link| @max(link.range.start, plain_start) else text.len;
+            index = if (end <= index) end else nextSpecial(text[0..end], index + 1);
         }
         try self.flush(plain_start, text.len);
         try self.linkBare();
         try self.processEmphasis(0);
         return self.toInlines(self.tokens.items);
+    }
+
+    /// The start of the run of `ticks` backticks that closes a code span whose content starts at `from`.
+    fn codeClose(self: *Inlines, from: usize, ticks: usize) ?usize {
+        const tracked = ticks < self.unclosed_runs.capacity();
+        if (tracked and self.unclosed_runs.isSet(ticks)) return null;
+        if (findCodeClose(self.input.text, from, ticks)) |close| return close;
+        if (tracked) self.unclosed_runs.set(ticks);
+        return null;
     }
 
     const BareLink = struct { range: Range, url: []const u8 };
@@ -1303,7 +1339,7 @@ const Inlines = struct {
             .bare_link => |bare| {
                 const shown = try self.input.slice(arena, bare.range.start, bare.range.end);
                 const content = try arena.dupe(Inline, &.{.{ .text = shown }});
-                token.* = .{ .node = .{ .link = .{ .url = bare.url, .content = content } } };
+                token.* = .{ .node = .{ .item = .{ .link = .{ .url = bare.url, .content = content } } } };
             },
             else => {},
         };
@@ -1348,22 +1384,15 @@ const Inlines = struct {
     fn closeBracket(self: *Inlines, index: usize) Allocator.Error!usize {
         const arena = self.parser.arena;
         const tokens = self.tokens;
-        var opener: ?usize = null;
-        var at = tokens.items.len;
-        while (at > 0) {
-            at -= 1;
-            if (tokens.items[at] == .bracket) {
-                opener = at;
-                break;
-            }
-        }
-        const open = opener orelse {
+        const open: usize = self.brackets.pop() orelse {
             try tokens.append(arena, .{ .text = range(index, index + 1) });
             return index + 1;
         };
+        const active = self.brackets.items.len >= self.brackets_before_link;
+        self.brackets_before_link = @min(self.brackets_before_link, self.brackets.items.len);
         const bracket = tokens.items[open].bracket;
         const content_at = bracket.at + bracket.len();
-        const destination = if (!bracket.active)
+        const destination = if (!active and !bracket.image)
             null
         else
             try linkDestination(arena, self.input.text, index + 1) orelse try self.reference(content_at - 1, index);
@@ -1379,15 +1408,24 @@ const Inlines = struct {
             }
         }
         try self.processEmphasis(open + 1);
+        const depth = depthAround(tokens.items[open + 1 ..]);
+        if (depth > inline_depth_max) {
+            tokens.items[open] = .{ .text = range(bracket.at, content_at) };
+            try tokens.append(arena, .{ .text = range(index, index + 1) });
+            self.brackets.clearRetainingCapacity();
+            self.brackets_before_link = 0;
+            return index + 1;
+        }
         const content = try self.toInlines(tokens.items[open + 1 ..]);
         try self.node(bracket.at, found.end, content_at, index);
         tokens.shrinkRetainingCapacity(open);
         const link: Inline.Link = .{ .url = found.target.url, .title = found.target.title, .content = content };
-        try tokens.append(arena, .{ .node = if (bracket.image) .{ .image = link } else .{ .link = link } });
+        try tokens.append(arena, .{ .node = .{
+            .item = if (bracket.image) .{ .image = link } else .{ .link = link },
+            .depth = depth,
+        } });
         if (bracket.image) return found.end;
-        for (tokens.items[0..open]) |*token| {
-            if (token.* == .bracket and !token.bracket.image) token.bracket.active = false;
-        }
+        self.brackets_before_link = self.brackets.items.len;
         return found.end;
     }
 
@@ -1415,75 +1453,97 @@ const Inlines = struct {
     /// Pairs the delimiter runs from `bottom` on into emphasis, strong and
     /// strikethrough, as CommonMark's "process emphasis" does.
     fn processEmphasis(self: *Inlines, bottom: usize) Allocator.Error!void {
-        const arena = self.parser.arena;
         const tokens = self.tokens;
-        var closer = bottom;
-        while (closer < tokens.items.len) {
-            const closing = switch (tokens.items[closer]) {
-                .delimiter => |delimiter| delimiter,
-                else => {
-                    closer += 1;
-                    continue;
-                },
-            };
-            if (!closing.can_close) {
-                closer += 1;
-                continue;
-            }
-            var opener: ?usize = null;
-            var at = closer;
-            while (at > bottom) {
-                at -= 1;
-                const opening = switch (tokens.items[at]) {
-                    .delimiter => |delimiter| delimiter,
-                    else => continue,
+        var bottoms: [bottom_kinds]usize = @splat(bottom);
+        var kept = bottom;
+        for (bottom..tokens.items.len) |index| {
+            var token = tokens.items[index];
+            while (token == .delimiter and token.delimiter.can_close) {
+                const closing = token.delimiter;
+                const kind_bottom = &bottoms[bottomKind(closing)];
+                const open = findOpener(tokens.items[0..kept], kind_bottom.*, closing) orelse {
+                    kind_bottom.* = kept;
+                    break;
                 };
-                if (opening.char != closing.char or !opening.can_open) continue;
-                if (closing.char == '~') {
-                    if (opening.len != closing.len) continue;
-                } else if ((opening.can_close or closing.can_open) and
-                    (opening.original + closing.original) % 3 == 0 and !(opening.original % 3 == 0 and
-                    closing.original % 3 == 0))
-                {
-                    continue;
+                const content = tokens.items[open + 1 .. kept];
+                const depth = depthAround(content);
+                if (depth > inline_depth_max) {
+                    kind_bottom.* = kept;
+                    break;
                 }
-                opener = at;
-                break;
-            }
-            const open = opener orelse {
-                closer += 1;
-                continue;
-            };
-            const opening = tokens.items[open].delimiter;
-            const used: u32 = if (closing.char == '~') closing.len else if (opening.len >= 2 and
-                closing.len >= 2) 2 else 1;
-            const inner = try self.toInlines(tokens.items[open + 1 .. closer]);
-            const node_value: Inline = if (closing.char == '~') .{
-                .strike = inner,
-            } else if (used == 2) .{ .strong = inner } else .{ .emphasis = inner };
-            try self.node(opening.at + opening.len - used, closing.at + used, opening.at + opening.len, closing.at);
+                const opening = tokens.items[open].delimiter;
+                const used: u32 = if (closing.char == '~') closing.len else if (opening.len >= 2 and
+                    closing.len >= 2) 2 else 1;
+                const inner = try self.toInlines(content);
+                const item: Inline = if (closing.char == '~') .{
+                    .strike = inner,
+                } else if (used == 2) .{ .strong = inner } else .{ .emphasis = inner };
+                try self.node(opening.at + opening.len - used, closing.at + used, opening.at + opening.len, closing.at);
 
-            var replacement: [3]Token = undefined;
-            var replacement_len: usize = 0;
-            if (opening.len > used) {
-                var left = opening;
-                left.len -= used;
-                replacement[replacement_len] = .{ .delimiter = left };
-                replacement_len += 1;
+                kept = open;
+                if (opening.len > used) {
+                    tokens.items[open].delimiter.len -= used;
+                    kept += 1;
+                }
+                for (&bottoms) |*lowest| lowest.* = @min(lowest.*, kept);
+                token = .{ .node = .{ .item = item, .depth = depth } };
+                if (closing.len > used) {
+                    std.debug.assert(kept < index);
+                    tokens.items[kept] = token;
+                    kept += 1;
+                    token = .{ .delimiter = closing };
+                    token.delimiter.at += used;
+                    token.delimiter.len -= used;
+                }
             }
-            const node_at = open + replacement_len;
-            replacement[replacement_len] = .{ .node = node_value };
-            replacement_len += 1;
-            if (closing.len > used) {
-                var right = closing;
-                right.at += used;
-                right.len -= used;
-                replacement[replacement_len] = .{ .delimiter = right };
-                replacement_len += 1;
-            }
-            try tokens.replaceRange(arena, open, closer + 1 - open, replacement[0..replacement_len]);
-            closer = node_at + 1;
+            std.debug.assert(kept <= index);
+            tokens.items[kept] = token;
+            kept += 1;
         }
+        tokens.shrinkRetainingCapacity(kept);
+    }
+
+    /// The last delimiter run of `tokens`, from `bottom` on, that `closing` can close.
+    fn findOpener(tokens: []const Token, bottom: usize, closing: Delimiter) ?usize {
+        var at = tokens.len;
+        while (at > bottom) {
+            at -= 1;
+            if (tokens[at] != .delimiter) continue;
+            const opening = tokens[at].delimiter;
+            if (opening.char != closing.char or !opening.can_open) continue;
+            if (closing.char == '~') {
+                if (opening.len == closing.len) return at;
+                continue;
+            }
+            const either_side = opening.can_close or closing.can_open;
+            const both_multiples = opening.original % 3 == 0 and closing.original % 3 == 0;
+            if (either_side and (opening.original + closing.original) % 3 == 0 and !both_multiples) continue;
+            return at;
+        }
+        return null;
+    }
+
+    /// The depth of a node that contains `tokens`.
+    fn depthAround(tokens: []const Token) u8 {
+        var deepest: u8 = 0;
+        for (tokens) |token| {
+            if (token == .node) deepest = @max(deepest, token.node.depth);
+        }
+        return deepest + 1;
+    }
+
+    const bottom_kinds = 3 * 2 * 3;
+
+    /// Closers of the same kind accept the same openers, so where one finds no
+    /// opener, a later one finds none.
+    fn bottomKind(closing: Delimiter) usize {
+        const char: usize = switch (closing.char) {
+            '*' => 0,
+            '_' => 1,
+            '~' => 2,
+            else => unreachable,
+        };
+        return (char * 2 + @intFromBool(closing.can_open)) * 3 + closing.original % 3;
     }
 
     fn toInlines(self: *Inlines, tokens: []const Token) Allocator.Error![]const Inline {
@@ -1505,7 +1565,7 @@ const Inlines = struct {
         var i: usize = 0;
         while (i < tokens.len) {
             if (tokens[i] == .node) {
-                out[out_idx] = tokens[i].node;
+                out[out_idx] = tokens[i].node.item;
                 out_idx += 1;
                 i += 1;
                 continue;
@@ -1580,9 +1640,9 @@ fn codeContent(arena: Allocator, raw: Text) Allocator.Error!Text {
 const Autolink = struct { len: usize, email: bool };
 
 fn autolink(text: []const u8) ?Autolink {
-    const close = std.mem.findScalar(u8, text, '>') orelse return null;
+    const close = 1 + (std.mem.findAny(u8, text[1..], "> <\n\t") orelse return null);
     const inside = text[1..close];
-    if (inside.len == 0 or std.mem.findAny(u8, inside, " <\n\t") != null) return null;
+    if (inside.len == 0 or text[close] != '>') return null;
     if (std.mem.findScalar(u8, inside, ':')) |colon| {
         const scheme = inside[0..colon];
         if (scheme.len < 2 or scheme.len > 32 or !std.ascii.isAlphabetic(scheme[0])) return null;
@@ -1701,6 +1761,9 @@ fn linkDestination(arena: Allocator, text: []const u8, start: usize) Allocator.E
     };
 }
 
+/// The most nested parentheses in a link destination, as in cmark.
+const url_depth_max = 32;
+
 fn linkUrl(text: []const u8, start: usize) ?Part {
     var index = start;
     if (index < text.len and text[index] == '<') {
@@ -1719,6 +1782,7 @@ fn linkUrl(text: []const u8, start: usize) ?Part {
             index += 1;
         } else if (char == '(') {
             depth += 1;
+            if (depth > url_depth_max) return null;
         } else if (char == ')') {
             if (depth == 0) break;
             depth -= 1;
@@ -2525,4 +2589,60 @@ fn parseAnyText(text: []const u8) anyerror!void {
     const plain = try parse(arena_state.allocator(), text, .{ .sources = false });
     try testing.expectEqualSlices(usize, document.starts, plain.starts);
     try testing.expectEqual(0, plain.nodes.len);
+}
+
+/// Tokens that start, end or change the meaning of a construct.
+const growth_tokens = [_][]const u8{
+    "*",    "**a",   "_a ",     "*a_ ",  "a* ", "~~a", "[",     "![",          "](",   "]",
+    "a]",   "(",     "`",       "``a",   "<a",  "&",   "\\",    "|",           "a|\n", "\n",
+    "\n\n", "> ",    "- ",      "- a\n", "1. ", "a\n", "```\n", "http://a.b ", "\"",   "[a](b)",
+    "](a)", "[](<a", "[](a \"",
+};
+
+fn parseAndRender(arena: Allocator, text: []const u8) anyerror!void {
+    const document = try parse(arena, text, .{ .bare_links = true });
+    _ = try toHtml(arena, document.blocks, .{});
+}
+
+/// A table with as many columns as rows, whose rows have one cell each.
+fn parseTableOfShortRows(arena: Allocator, text: []const u8) anyerror!void {
+    const columns = text.len / 8;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendNTimes(arena, '|', columns + 1);
+    try out.append(arena, '\n');
+    for (0..columns) |_| try out.appendSlice(arena, "|-");
+    try out.appendSlice(arena, "|\n");
+    for (0..columns) |_| try out.appendSlice(arena, "a\n");
+    try parseAndRender(arena, out.items);
+}
+
+test "the cost of parsing and rendering grows with the length of the input" {
+    try helpers.growth.expectLinear(parseAndRender, testing.io, &growth_tokens);
+    try helpers.growth.expectLinear(parseTableOfShortRows, testing.io, &.{"a"});
+}
+
+fn inlineDepth(inlines: []const Inline) usize {
+    var deepest: usize = 0;
+    for (inlines) |item| deepest = @max(deepest, switch (item) {
+        .emphasis, .strong, .strike => |inner| 1 + inlineDepth(inner),
+        .link, .image => |link| 1 + inlineDepth(link.content),
+        else => 0,
+    });
+    return deepest;
+}
+
+test "nested emphasis and images past the depth limit stay as text" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{ .{ "*", "*" }, .{ "*a **b ", " c** d*" }, .{ "![", "](u)" } }) |pair| {
+        var text: std.ArrayList(u8) = .empty;
+        for (0..400) |_| try text.appendSlice(arena, pair[0]);
+        try text.append(arena, 'x');
+        for (0..400) |_| try text.appendSlice(arena, pair[1]);
+        const document = try parse(arena, text.items, .{});
+        const depth = inlineDepth(document.blocks[0].paragraph);
+        try testing.expect(depth > 8);
+        try testing.expect(depth <= 64);
+    }
 }
