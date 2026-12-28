@@ -96,10 +96,15 @@ pub const LastPrompt = struct {
     }
 };
 
+pub const HistoryState = struct {
+    history: Journal.History = .empty,
+    /// Whether `history` holds the history.
+    loaded: bool = true,
+};
+
 core: *Core,
-history: Journal.History = .empty,
-/// Guards mutations and cross-task snapshots of `history`.
-history_lock: Locked(void) = .init({}),
+/// Guards mutations and cross-task snapshots of `history` and `loaded`.
+history_state: Locked(HistoryState) = .init(.{}),
 /// Running history queries. While it is above zero, the history stays loaded
 /// and the session is not freed. Guarded by `Core.status_lock`.
 history_readers: u32 = 0,
@@ -107,8 +112,6 @@ history_readers: u32 = 0,
 unload_deferred: bool = false,
 /// Append-only line index of `journal` for incremental history queries.
 history_index: Locked(Journal.HistoryIndex) = .init(.{}),
-/// Whether `history` holds the history. Guarded by `history_lock`.
-loaded: bool = true,
 /// Next entry id when no journal records the session (or after a write error).
 next_id: u32 = 0,
 /// The file that records the session, which the session owns. It is
@@ -304,7 +307,7 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
         gpa.destroy(self);
     }
     self.number = options.number;
-    self.loaded = false;
+    self.history_state.inner.loaded = false;
     self.last_active_ms = options.loaded.last_time_ms;
     self.used = try meter.cloneUsed(gpa, options.loaded.used);
     self.agent_used = try meter.cloneUsed(gpa, options.loaded.used);
@@ -338,9 +341,9 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
 
 /// Whether the session holds its history. Callable from any task.
 pub fn isLoaded(self: *Session) bool {
-    const history_guard = self.history_lock.lock(self.core.io);
+    const history_guard = self.history_state.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
-    return self.loaded;
+    return history_guard.value.loaded;
 }
 
 /// Whether a history query runs. Callable from any task.
@@ -394,8 +397,8 @@ pub fn destroyDetached(self: *Session) void {
 /// whose file holds its history.
 pub fn canUnload(self: *const Session) bool {
     const journal = self.journal orelse return false;
-    return self.loaded and self.number > 0 and !self.unrecorded.load(.acquire) and journal.hasFile() and
-        self.core.session_dir != null;
+    return self.history_state.inner.loaded and self.number > 0 and !self.unrecorded.load(.acquire) and
+        journal.hasFile() and self.core.session_dir != null;
 }
 
 /// Frees the history and closes the file. `load` reads them again. While
@@ -412,10 +415,10 @@ pub fn unload(self: *Session) void {
         self.unload_deferred = true;
         return;
     }
-    const history_guard = self.history_lock.lock(io);
+    const history_guard = self.history_state.lock(io);
     defer history_guard.unlock(io);
-    Journal.deinitHistory(self.core.gpa, &self.history);
-    self.history = .empty;
+    Journal.deinitHistory(self.core.gpa, &history_guard.value.history);
+    history_guard.value.history = .empty;
     Journal.freePostItems(self.core.gpa, self.posts.items);
     self.posts.clearRetainingCapacity();
     {
@@ -424,12 +427,12 @@ pub fn unload(self: *Session) void {
         index_guard.value.release(self.core.gpa);
     }
     self.journal.?.close();
-    self.loaded = false;
+    history_guard.value.loaded = false;
 }
 
 /// Opens the file again and reads the history from it.
 pub fn load(self: *Session) !void {
-    assert(!self.loaded);
+    assert(!self.history_state.inner.loaded);
     const core = self.core;
     const journal = self.journal.?;
     {
@@ -445,15 +448,15 @@ pub fn load(self: *Session) !void {
         }
         try cloned.ensureTotalCapacity(core.gpa, loaded.posts.len);
         for (loaded.posts) |post| cloned.appendAssumeCapacity(try Journal.dupePost(core.gpa, post));
-        const history_guard = self.history_lock.lock(core.io);
+        const history_guard = self.history_state.lock(core.io);
         defer history_guard.unlock(core.io);
         Journal.freePostItems(core.gpa, self.posts.items);
         self.posts.deinit(core.gpa);
         self.posts = cloned;
-        self.history = loaded.history.toMultiArrayList();
+        history_guard.value.history = loaded.history.toMultiArrayList();
         loaded.history = .empty;
-        self.next_id = nextId(self.history.slice(), journal);
-        self.loaded = true;
+        self.next_id = nextId(history_guard.value.history.slice(), journal);
+        history_guard.value.loaded = true;
     }
     self.flushTitle();
     self.flushVars();
@@ -477,7 +480,7 @@ pub fn destroy(self: *Session) void {
 pub fn deinit(self: *Session) void {
     const gpa = self.core.gpa;
     self.call_controls.clear(gpa, self.core.io, &self.abort);
-    Journal.deinitHistory(gpa, &self.history);
+    Journal.deinitHistory(gpa, &self.history_state.inner.history);
     deep.deinit(gpa, self.available);
     deep.deinit(gpa, self.running_calls);
     self.problem.deinit(gpa);
@@ -503,7 +506,7 @@ pub fn deinit(self: *Session) void {
 /// Writes any pending title change to `journal`. Called only by the task that
 /// currently owns this session.
 pub fn flushTitle(self: *Session) void {
-    if (!self.loaded) return;
+    if (!self.history_state.inner.loaded) return;
     const gpa = self.core.gpa;
     const text = blk: {
         const status_guard = self.core.status_lock.lock(self.core.io);
@@ -530,7 +533,7 @@ pub fn flushVars(self: *Session) void {
 }
 
 fn recordTranscriptionModel(self: *Session) void {
-    if (!self.loaded) return;
+    if (!self.history_state.inner.loaded) return;
     const file = self.recorder() orelse return;
     const gpa = self.core.gpa;
     const chosen = (self.core.takeTranscriptionChoice(gpa) catch return) orelse return;
@@ -539,7 +542,7 @@ fn recordTranscriptionModel(self: *Session) void {
 }
 
 fn recordVars(self: *Session, scope: Journal.Var.Scope, vars: *Vars) void {
-    if (!self.loaded) return;
+    if (!self.history_state.inner.loaded) return;
     const file = self.recorder() orelse return;
     const gpa = self.core.gpa;
     const pending = vars.persistedChanges(gpa) catch return;
@@ -814,20 +817,20 @@ pub fn addPost(self: *Session, post: Core.Post, time: i64, recorded: ?u32) !?u32
     var stored = try Journal.dupePost(gpa, entry);
     errdefer Journal.freePost(gpa, stored);
     {
-        const history_guard = self.history_lock.lock(self.core.io);
+        const history_guard = self.history_state.lock(self.core.io);
         defer history_guard.unlock(self.core.io);
-        if (message != null) try self.history.ensureUnusedCapacity(gpa, 1);
+        if (message != null) try history_guard.value.history.ensureUnusedCapacity(gpa, 1);
         try self.posts.ensureUnusedCapacity(gpa, 1);
     }
     const id = recorded orelse
         self.recordEntry(if (self.recorder()) |journal| journal.appendPost(entry, time) else null);
     stored.id = id;
-    const history_guard = self.history_lock.lock(self.core.io);
+    const history_guard = self.history_state.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
     var at = self.posts.items.len;
     while (at > 0 and self.posts.items[at - 1].id > id) at -= 1;
     self.posts.insertAssumeCapacity(at, stored);
-    if (message) |made| self.history.appendAssumeCapacity(.{ .id = id, .message = made });
+    if (message) |made| history_guard.value.history.appendAssumeCapacity(.{ .id = id, .message = made });
     return self.sharedId(id);
 }
 
@@ -859,16 +862,16 @@ pub fn recordSurfaceRemove(self: *Session, surface_id: []const u8, time: i64) vo
 
 /// Whether the history holds a model reply or a compaction summary.
 pub fn hasReply(self: *const Session) bool {
-    assert(self.loaded);
-    for (self.history.items(.message)) |message| switch (message) {
+    assert(self.history_state.inner.loaded);
+    for (self.history_state.inner.history.items(.message)) |message| switch (message) {
         .assistant, .summary => return true,
         .user, .tool_result, .post => {},
     };
     return false;
 }
 
-fn hasCompacted(self: *const Session) bool {
-    return self.history.len > 0 and self.history.items(.message)[0] == .summary;
+fn hasCompacted(history: *const Journal.History) bool {
+    return history.len > 0 and history.items(.message)[0] == .summary;
 }
 
 fn artifactSource(self: *const Session) ?Journal.ArtifactSource {
@@ -925,8 +928,14 @@ const MemoryEntry = struct {
 
 /// The entries on the branch ending at `at` (or the current position when
 /// null). Empty when `at` is not on the branch.
-fn memoryBranch(self: *const Session, scratch: std.mem.Allocator, at: ?u32, context: bool) ![]const MemoryEntry {
-    const ids = self.history.items(.id);
+fn memoryBranch(
+    self: *const Session,
+    history: *const Journal.History,
+    scratch: std.mem.Allocator,
+    at: ?u32,
+    context: bool,
+) ![]const MemoryEntry {
+    const ids = history.items(.id);
     const posts = self.posts.items;
     var post_indexes: std.AutoHashMapUnmanaged(u32, usize) = .empty;
     try post_indexes.ensureTotalCapacity(scratch, @intCast(posts.len));
@@ -970,14 +979,19 @@ fn memoryBranch(self: *const Session, scratch: std.mem.Allocator, at: ?u32, cont
 
 /// Answers `query` from the history in memory, copying only the entries that
 /// it returns into `arena`.
-fn queryMemory(self: *const Session, arena: std.mem.Allocator, query: Journal.HistoryQuery) !Journal.HistoryPage {
+fn queryMemory(
+    self: *const Session,
+    history: *const Journal.History,
+    arena: std.mem.Allocator,
+    query: Journal.HistoryQuery,
+) !Journal.HistoryPage {
     var scratch_state: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
-    const messages = self.history.items(.message);
+    const messages = history.items(.message);
     const posts = self.posts.items;
 
-    const branch = try self.memoryBranch(scratch, query.at, query.context);
+    const branch = try self.memoryBranch(history, scratch, query.at, query.context);
     var selection: Journal.HistorySelection = try .init(scratch, query, branch.len);
     for (branch) |entry| try selection.add(entry.id, switch (entry.source) {
         .post => |index| .{ .post = posts[index].name },
@@ -1004,6 +1018,7 @@ fn queryMemory(self: *const Session, arena: std.mem.Allocator, query: Journal.Hi
 /// Conversation entries on the branch ending at `at` (or the current position)
 fn readUnrecorded(
     self: *const Session,
+    history: *const Journal.History,
     scratch: std.mem.Allocator,
     journal: *Journal,
     at: ?u32,
@@ -1020,9 +1035,9 @@ fn readUnrecorded(
     var out: std.ArrayList(Journal.Snapshot) = .empty;
     try out.appendSlice(scratch, base);
     const posts = self.posts.items;
-    var ids: std.ArrayList(u32) = try .initCapacity(scratch, self.history.len);
-    var messages: std.ArrayList(Message) = try .initCapacity(scratch, self.history.len);
-    for (self.history.items(.id), self.history.items(.message)) |id, message| if (id > cutoff) {
+    var ids: std.ArrayList(u32) = try .initCapacity(scratch, history.len);
+    var messages: std.ArrayList(Message) = try .initCapacity(scratch, history.len);
+    for (history.items(.id), history.items(.message)) |id, message| if (id > cutoff) {
         ids.appendAssumeCapacity(id);
         messages.appendAssumeCapacity(message);
     };
@@ -1059,11 +1074,12 @@ pub fn snapshotHistoryQuery(
     defer span.end();
     var loaded = true;
     {
-        const history_guard = self.history_lock.lock(self.core.io);
+        const history_guard = self.history_state.lock(self.core.io);
         defer history_guard.unlock(self.core.io);
-        loaded = self.loaded;
-        if (loaded and ((query.context and query.at == null) or !self.hasCompacted() or self.journal == null)) {
-            return self.queryMemory(arena, query);
+        loaded = history_guard.value.loaded;
+        const history = &history_guard.value.history;
+        if (loaded and ((query.context and query.at == null) or !hasCompacted(history) or self.journal == null)) {
+            return self.queryMemory(history, arena, query);
         }
     }
     if (loaded and !self.unrecorded.load(.acquire)) {
@@ -1135,18 +1151,18 @@ fn snapshotJournalEntries(
         const text = try journal.snapshot(scratch);
         return Journal.branchSnapshots(scratch, text, at, context, self.artifactSource());
     }
-    const history_guard = self.history_lock.lock(self.core.io);
+    const history_guard = self.history_state.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
-    return self.readUnrecorded(scratch, journal, at, context);
+    return self.readUnrecorded(&history_guard.value.history, scratch, journal, at, context);
 }
 
 /// Adds a prompt of the user and takes ownership of it. `time` is in Unix
 /// milliseconds. Returns the prompt's id for clients.
 pub fn addPrompt(self: *Session, prompt: provider.Prompt, time: i64) !?u32 {
     {
-        const history_guard = self.history_lock.lock(self.core.io);
+        const history_guard = self.history_state.lock(self.core.io);
         defer history_guard.unlock(self.core.io);
-        self.history.ensureUnusedCapacity(self.core.gpa, 1) catch |err| {
+        history_guard.value.history.ensureUnusedCapacity(self.core.gpa, 1) catch |err| {
             prompt.deinit(self.core.gpa);
             return err;
         };
@@ -1158,9 +1174,9 @@ pub fn addPrompt(self: *Session, prompt: provider.Prompt, time: i64) !?u32 {
         const artifacts = self.core.externalizePromptImages(arena_state.allocator(), prompt.images) catch &.{};
         break :blk journal.userWithArtifacts(prompt, artifacts, time);
     } else null);
-    const history_guard = self.history_lock.lock(self.core.io);
+    const history_guard = self.history_state.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
-    self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .user = prompt } });
+    history_guard.value.history.appendAssumeCapacity(.{ .id = id, .message = .{ .user = prompt } });
     return self.sharedId(id);
 }
 
@@ -1539,7 +1555,7 @@ fn streamReply(self: *Session, ctx: *TurnContext) !Turn.Streamed {
     };
     const stream = &ctx.stream.?;
     defer ctx.request_usage = stream.usage;
-    const history_messages = self.history.items(.message);
+    const history_messages = self.history_state.inner.history.items(.message);
     const messages = if (ctx.prompt.messages.len == 0)
         history_messages
     else blk: {
@@ -1597,9 +1613,9 @@ fn keepReply(self: *Session, ctx: *TurnContext) !void {
     const gpa = self.core.gpa;
     const stream = &ctx.stream.?;
     {
-        const history_guard = self.history_lock.lock(self.core.io);
+        const history_guard = self.history_state.lock(self.core.io);
         defer history_guard.unlock(self.core.io);
-        try self.history.ensureUnusedCapacity(gpa, 1);
+        try history_guard.value.history.ensureUnusedCapacity(gpa, 1);
     }
     const hidden = try hiddenCalls(stream.arena.allocator(), stream.calls.items, stream.shown.items);
     const text = try stream.text.toOwnedSlice(gpa);
@@ -1619,9 +1635,9 @@ fn keepReply(self: *Session, ctx: *TurnContext) !void {
     else
         null);
     {
-        const history_guard = self.history_lock.lock(self.core.io);
+        const history_guard = self.history_state.lock(self.core.io);
         defer history_guard.unlock(self.core.io);
-        self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
+        history_guard.value.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
     }
     stream.id = self.sharedId(id);
     stream.kept_calls = calls;
@@ -1643,9 +1659,9 @@ fn keepText(self: *Session, ctx: *TurnContext) !void {
     // Providers reject a text block that holds only whitespace.
     if (std.mem.trim(u8, stream.text.items, &std.ascii.whitespace).len == 0) return;
     {
-        const history_guard = self.history_lock.lock(self.core.io);
+        const history_guard = self.history_state.lock(self.core.io);
         defer history_guard.unlock(self.core.io);
-        try self.history.ensureUnusedCapacity(gpa, 1);
+        try history_guard.value.history.ensureUnusedCapacity(gpa, 1);
     }
     const answer: provider.Assistant = .{ .text = try stream.text.toOwnedSlice(gpa), .tool_calls = &.{} };
     const id = self.recordEntry(if (self.recorder()) |journal|
@@ -1653,9 +1669,9 @@ fn keepText(self: *Session, ctx: *TurnContext) !void {
     else
         null);
     stream.id = self.sharedId(id);
-    const history_guard = self.history_lock.lock(self.core.io);
+    const history_guard = self.history_state.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
-    self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
+    history_guard.value.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
 }
 
 pub fn recordInterrupted(self: *Session, reason: ?[]const u8) !void {
@@ -2593,7 +2609,7 @@ fn summarize(self: *Session, ctx: *TurnContext, why: Turn.Compaction) !bool {
     const now = ctx.now;
     const comp = core.currentCompaction();
     const limits = compaction.limits(comp, now.entry);
-    const at = compaction.cut(self.history.items(.message), limits.keep_recent) orelse {
+    const at = compaction.cut(self.history_state.inner.history.items(.message), limits.keep_recent) orelse {
         self.notify(
             if (why == .manual) .info else .err,
             "Nothing to compact: the conversation is not longer than what compaction keeps",
@@ -2619,7 +2635,7 @@ fn summarize(self: *Session, ctx: *TurnContext, why: Turn.Compaction) !bool {
         false,
     );
     const messages = try arena.alloc(Message, at + 1);
-    @memcpy(messages[0..at], self.history.items(.message)[0..at]);
+    @memcpy(messages[0..at], self.history_state.inner.history.items(.message)[0..at]);
     messages[at] = .{ .user = .{ .text = try compaction.request(arena, comp, ctx.instructions) } };
 
     core.setCompacting(self.id, true);
@@ -2704,7 +2720,7 @@ fn keepSummary(self: *Session, ctx: *TurnContext) void {
     const gpa = self.core.gpa;
     const summarized = ctx.summary orelse return;
     ctx.summary = null;
-    const messages = self.history.items(.message);
+    const messages = self.history_state.inner.history.items(.message);
     const before = if (self.context_tokens > 0) self.context_tokens else compaction.estimateAll(messages);
     const after = if (summarized.text) |text|
         before -| compaction.estimateAll(messages[0..summarized.at]) +
@@ -2717,17 +2733,21 @@ fn keepSummary(self: *Session, ctx: *TurnContext) void {
     }
     const text = summarized.text orelse return;
     assert(summarized.at >= 1);
-    const kept = self.history.len - summarized.at;
+    const kept = self.history_state.inner.history.len - summarized.at;
     const id = self.recordEntry(if (self.recorder()) |journal|
         journal.compaction(text, kept, before, after, summarized.writer.name, summarized.elapsed_ms)
     else
         null);
     {
-        const history_guard = self.history_lock.lock(self.core.io);
+        const history_guard = self.history_state.lock(self.core.io);
         defer history_guard.unlock(self.core.io);
-        Journal.compactHistory(gpa, &self.history, summarized.at, .{ .id = id, .message = .{ .summary = text } }) catch
-            unreachable;
-        const kept_ids = self.history.items(.id);
+        Journal.compactHistory(
+            gpa,
+            &history_guard.value.history,
+            summarized.at,
+            .{ .id = id, .message = .{ .summary = text } },
+        ) catch unreachable;
+        const kept_ids = history_guard.value.history.items(.id);
         var write: usize = 0;
         for (self.posts.items) |post| {
             const model = post.visibility != .user and post.text.len > 0;
@@ -2774,9 +2794,9 @@ fn recordResult(
 ) !void {
     const gpa = self.core.gpa;
     {
-        const history_guard = self.history_lock.lock(self.core.io);
+        const history_guard = self.history_state.lock(self.core.io);
         defer history_guard.unlock(self.core.io);
-        try self.history.ensureUnusedCapacity(gpa, 1);
+        try history_guard.value.history.ensureUnusedCapacity(gpa, 1);
     }
     const id = try gpa.dupe(u8, call_id);
     errdefer gpa.free(id);
@@ -2796,9 +2816,9 @@ fn recordResult(
         if (message) |made| self.send(made);
         break :blk recorded;
     };
-    const history_guard = self.history_lock.lock(self.core.io);
+    const history_guard = self.history_state.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
-    self.history.appendAssumeCapacity(.{
+    history_guard.value.history.appendAssumeCapacity(.{
         .id = entry_id,
         .message = .{
             .tool_result = .{

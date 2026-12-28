@@ -2607,9 +2607,9 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
     };
     var preview: []u8 = &.{};
     {
-        const history_guard = self.core.root.history_lock.lock(self.core.io);
+        const history_guard = self.core.root.history_state.lock(self.core.io);
         defer history_guard.unlock(self.core.io);
-        for (self.core.root.history.items(.message)) |message| {
+        for (history_guard.value.history.items(.message)) |message| {
             if (message == .user and message.user.text.len > 0) {
                 preview = session_dirs.formatPreview(gpa, message.user.text) catch &.{};
                 break;
@@ -2668,9 +2668,9 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
         .borrowed => self.core.sessionWith(agent.id),
     };
     if (session) |s| {
-        const history_guard = s.history_lock.lock(self.core.io);
+        const history_guard = s.history_state.lock(self.core.io);
         defer history_guard.unlock(self.core.io);
-        for (s.history.items(.message)) |message| switch (message) {
+        for (history_guard.value.history.items(.message)) |message| switch (message) {
             .user => user_messages += 1,
             .assistant => |assistant| {
                 assistant_messages += 1;
@@ -4529,7 +4529,7 @@ fn shouldResumeAgent(agent: *const Node) bool {
         .owned => |s| s,
         .borrowed => return false,
     };
-    const messages = session.history.items(.message);
+    const messages = session.history_state.inner.history.items(.message);
     if (messages.len == 0) return false;
     return switch (messages[messages.len - 1]) {
         .user, .post, .tool_result, .summary => true,
@@ -4904,10 +4904,13 @@ fn flushPendingForRestart(self: *Loop) !void {
         const should_resume = agent.queued.items.len > 0 or wakingEvents(agent) > 0;
         const session = agent.session.require();
         {
-            const guard = session.history_lock.lock(self.core.io);
+            const guard = session.history_state.lock(self.core.io);
             defer guard.unlock(self.core.io);
             try restart_tw.check(.input);
-            try session.history.ensureUnusedCapacity(self.core.gpa, agent.queued.items.len + agent.events.items.len);
+            try guard.value.history.ensureUnusedCapacity(
+                self.core.gpa,
+                agent.queued.items.len + agent.events.items.len,
+            );
         }
         try self.addEvents(agent);
         while (agent.queued.items.len > 0) {
@@ -6220,7 +6223,7 @@ fn promptsText(arena: Allocator, prompts: []const Queued, done: []const u8, agen
 
 /// The last assistant text in the history of `session`, trimmed.
 fn lastText(session: *const Session) []const u8 {
-    const messages = session.history.items(.message);
+    const messages = session.history_state.inner.history.items(.message);
     var index = messages.len;
     while (index > 0) {
         index -= 1;
@@ -6868,7 +6871,7 @@ fn load(self: *Loop, agent: *Node) bool {
         .owned => |s| s,
         .borrowed => return true,
     };
-    if (session.loaded) return true;
+    if (session.history_state.inner.loaded) return true;
     session.load() catch |err| {
         var buffer: [128]u8 = undefined;
         const text = std.mem.print(&buffer, "cannot read the history of agent {s}: {t}", .{ agent.id, err }) catch
@@ -8182,7 +8185,7 @@ fn handleReplay(self: *Loop, reply: Reply, req: *const protocol.ReplayRequest) v
     const gpa = core.gpa;
     if (self.agentWith(req.agent)) |agent| {
         const no_journal = switch (agent.session.state) {
-            .owned => |session| session.loaded and session.journal == null,
+            .owned => |session| session.history_state.inner.loaded and session.journal == null,
             .borrowed => false,
         };
         if (no_journal) {
@@ -8260,7 +8263,7 @@ fn createReplayTask(
 
 fn liveJournal(self: *const Loop, agent: *const Node) ?*Journal {
     switch (agent.session.state) {
-        .owned => |session| if (!session.loaded) return null,
+        .owned => |session| if (!session.history_state.inner.loaded) return null,
         .borrowed => {},
     }
     return if (agent.parent() == null) self.core.root.journal else agent.journal;
@@ -8573,7 +8576,7 @@ fn armCacheWarm(self: *Loop, root: *Node) void {
         .owned => |s| s,
         .borrowed => return,
     };
-    const messages = session.history.items(.message);
+    const messages = session.history_state.inner.history.items(.message);
     if (messages.len == 0) return;
     switch (messages[messages.len - 1]) {
         .assistant => |said| if (said.tool_calls.len > 0) return,
@@ -8703,7 +8706,7 @@ fn dispatchWarmPing(self: *Loop, generation: u64, ready: Core.ReadyModel, sessio
         session.last_prompt.system,
         session.last_prompt.system_static_len,
         session.last_prompt.tools,
-        session.history.items(.message),
+        session.history_state.inner.history.items(.message),
         core.id,
         cancel,
     ) catch {

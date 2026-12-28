@@ -1344,7 +1344,7 @@ pub const Core = struct {
             .title = root_title,
             .last_active_ms = options.last_active_ms,
             .place = &self.first_place,
-            .history = options.history.toMultiArrayList(),
+            .history_state = .init(.{ .history = options.history.toMultiArrayList() }),
             .next_id = Session.nextId(options.history, options.journal),
             .journal = options.journal,
             .vars = .init(gpa, io),
@@ -7444,7 +7444,7 @@ test "posted entries without a journal stay in memory and ordered in history" {
     try testing.expectEqualStrings("note", core.root.posts.items[1].text);
     try testing.expectEqual(Journal.Post.Origin.agent, core.root.posts.items[1].origin);
     try testing.expectEqualStrings(core.id, core.root.posts.items[1].from);
-    try testing.expectEqual(@as(usize, 3), core.root.history.len);
+    try testing.expectEqual(@as(usize, 3), core.root.history_state.inner.history.len);
 
     const full = (try core.readHistory(arena, core.id, null, false)).?;
     try testing.expectEqual(@as(usize, 4), full.len);
@@ -15359,8 +15359,8 @@ test "history entries keep journal record ids across compaction and resume" {
 
         try harness.run("first");
         const root = &harness.core.root;
-        const first_user_id = root.history.items(.id)[0];
-        const first_assistant_id = root.history.items(.id)[1];
+        const first_user_id = root.history_state.inner.history.items(.id)[0];
+        const first_assistant_id = root.history_state.inner.history.items(.id)[1];
         try testing.expect(first_assistant_id > first_user_id);
 
         const ends = harness.log.turnEnds();
@@ -15368,7 +15368,7 @@ test "history entries keep journal record ids across compaction and resume" {
         try harness.log.waitForRunEnds(ends + 1);
         try harness.run("next");
 
-        const compacted_ids = try testing.allocator.dupe(u32, root.history.items(.id));
+        const compacted_ids = try testing.allocator.dupe(u32, root.history_state.inner.history.items(.id));
         defer testing.allocator.free(compacted_ids);
         try testing.expectEqual(4, compacted_ids.len);
         try testing.expectEqual(first_assistant_id, compacted_ids[1]);
@@ -15424,8 +15424,9 @@ test "history entries keep journal record ids across compaction and resume" {
 
         try resumed.run("again");
         const resumed_root = &resumed.core.root;
-        try testing.expectEqualSlices(u32, compacted_ids, resumed_root.history.items(.id)[0..compacted_ids.len]);
-        try testing.expect(resumed_root.history.items(.id)[compacted_ids.len] > compacted_ids[compacted_ids.len - 1]);
+        const resumed_ids = resumed_root.history_state.inner.history.items(.id);
+        try testing.expectEqualSlices(u32, compacted_ids, resumed_ids[0..compacted_ids.len]);
+        try testing.expect(resumed_ids[compacted_ids.len] > compacted_ids[compacted_ids.len - 1]);
 
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
@@ -23468,7 +23469,7 @@ test "other tasks can use the core while a history query runs" {
             return entries.?.len;
         }
     };
-    const history_guard = core.root.history_lock.lock(io);
+    const history_guard = core.root.history_state.lock(io);
     var reader = io.concurrent(Reader.run, .{core}) catch |err| {
         history_guard.unlock(io);
         return err;
@@ -25498,7 +25499,7 @@ test "allocation failure during a turn leaks nothing" {
                 try testing.expectEqual(error.OutOfMemory, err);
                 continue;
             };
-            const history = root.history.items(.message);
+            const history = root.history_state.inner.history.items(.message);
             try testing.expectEqual(4, history.len);
             try expectMessages(
                 &.{.{ .assistant = .{ .text = "ab", .tool_calls = &.{toolCall("call-1", "nope", "{}")} } }},
@@ -32525,7 +32526,7 @@ test "idle cache warming pings at interval until break-even or max_idle_s withou
         try testing.expectEqualStrings(".", r1.messages[2].user.text);
         try testing.expect(r1.at_ns - r0.at_ns >= 270 * std.time.ns_per_s);
         try testing.expect(r2.at_ns - r1.at_ns >= 270 * std.time.ns_per_s);
-        try testing.expectEqual(@as(usize, 2), harness.core.root.history.len);
+        try testing.expectEqual(@as(usize, 2), harness.core.root.history_state.inner.history.len);
         try testing.expectEqual(@as(u64, 100_000), harness.core.root.used.map.get("fake/opus").?.cache_read);
     }
 }
@@ -33250,7 +33251,7 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
 
         try harness.run("start");
         const requests_before = harness.script.count();
-        const history_before = harness.core.root.history.len;
+        const history_before = harness.core.root.history_state.inner.history.len;
         const posts_before = harness.log.count(.post);
 
         const user_only: Core.Sending.Payload = .{
@@ -33269,7 +33270,7 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
         ).is_error);
         try harness.log.waitFor(.post, posts_before + 1);
         try testing.expectEqual(requests_before, harness.script.count());
-        try testing.expectEqual(history_before, harness.core.root.history.len);
+        try testing.expectEqual(history_before, harness.core.root.history_state.inner.history.len);
 
         const data_only: Core.Sending.Payload = .{
             .name = "test.sample",
@@ -33286,7 +33287,7 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
             true,
         ).is_error);
         try testing.expectEqual(requests_before, harness.script.count());
-        try testing.expectEqual(history_before, harness.core.root.history.len);
+        try testing.expectEqual(history_before, harness.core.root.history_state.inner.history.len);
 
         const model_only: Core.Sending.Payload = .{
             .text = "for model",
@@ -33303,7 +33304,7 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
             true,
         ).is_error);
         try testing.expectEqual(requests_before, harness.script.count());
-        try testing.expectEqual(history_before + 1, harness.core.root.history.len);
+        try testing.expectEqual(history_before + 1, harness.core.root.history_state.inner.history.len);
 
         const named_both: Core.Sending.Payload = .{
             .name = "watch.changed",
@@ -33321,7 +33322,7 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
         ).is_error);
         try harness.log.waitFor(.post, posts_before + 2);
         try testing.expectEqual(requests_before, harness.script.count());
-        try testing.expectEqual(history_before + 2, harness.core.root.history.len);
+        try testing.expectEqual(history_before + 2, harness.core.root.history_state.inner.history.len);
 
         const prompt_both: Core.Sending.Payload = .{
             .text = "prompt",
@@ -33338,7 +33339,7 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
         ).is_error);
         try harness.log.waitFor(.post, posts_before + 3);
         try testing.expectEqual(requests_before, harness.script.count());
-        try testing.expectEqual(history_before + 3, harness.core.root.history.len);
+        try testing.expectEqual(history_before + 3, harness.core.root.history_state.inner.history.len);
 
         const wake_up: Core.Sending.Payload = .{ .text = "wake up", .origin = .extension };
         try testing.expect(!harness.core.sendPayloadFrom(
@@ -33949,7 +33950,7 @@ test "prompt_send.audio, voice medium, and transcription choices" {
     try log.waitFor(.text_delta, 2);
 
     core.stop();
-    const msgs = core.root.history.items(.message);
+    const msgs = core.root.history_state.inner.history.items(.message);
     try testing.expectEqualStrings("ship it", msgs[0].user.text);
     try testing.expectEqual(protocol.PromptMedium.voice, msgs[0].user.medium);
     var saw_dictated = false;
@@ -34229,9 +34230,18 @@ test "prompt_send.audio rejects whitespace-only transcripts and joins text prefi
         try log.waitFor(.text_delta, 1);
         try testing.expectEqualStrings("Context:\ncheck tests", lastOf(&log, .user_message).?.text.?);
         core.stop();
-        try testing.expectEqualStrings("Context:\ncheck tests", core.root.history.items(.message)[0].user.text);
-        try testing.expectEqual(protocol.PromptMedium.voice, core.root.history.items(.message)[0].user.medium);
-        try testing.expectEqual("Context:\n".len, core.root.history.items(.message)[0].user.typed);
+        try testing.expectEqualStrings(
+            "Context:\ncheck tests",
+            core.root.history_state.inner.history.items(.message)[0].user.text,
+        );
+        try testing.expectEqual(
+            protocol.PromptMedium.voice,
+            core.root.history_state.inner.history.items(.message)[0].user.medium,
+        );
+        try testing.expectEqual(
+            "Context:\n".len,
+            core.root.history_state.inner.history.items(.message)[0].user.typed,
+        );
     }
 }
 
