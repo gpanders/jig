@@ -38,7 +38,7 @@ pub const Range = struct {
     from: ?u32 = null,
     /// Null means the last record.
     to: ?u32 = null,
-    /// The number of display records. Null means every one in the range.
+    /// The number of transcript records. Null means every one in the range.
     limit: ?u32 = null,
 };
 
@@ -52,10 +52,27 @@ pub fn fromFile(
     options: Options,
     sink: anytype,
 ) !Page {
+    var hidden_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer hidden_arena.deinit();
+    var hidden: std.ArrayList([]const u8) = .empty;
+    return fromFileWithHidden(gpa, hidden_arena.allocator(), io, file, range, options, &hidden, sink);
+}
+
+/// Like `fromFile`, appending hidden call ids to `hidden` using `hidden_arena`.
+pub fn fromFileWithHidden(
+    gpa: Allocator,
+    hidden_arena: Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    range: Range,
+    options: Options,
+    hidden: *std.ArrayList([]const u8),
+    sink: anytype,
+) !Page {
     var index_arena: std.heap.ArenaAllocator = .init(gpa);
     defer index_arena.deinit();
     const index = try Journal.readFileIndex(gpa, index_arena.allocator(), io, file);
-    return fromLines(gpa, io, file, index.branch, range, options, sink);
+    return fromLinesWithHidden(gpa, hidden_arena, io, file, index.branch, range, options, hidden, sink);
 }
 
 /// Like `fromFile`, for a file whose active branch is `branch`.
@@ -68,18 +85,100 @@ pub fn fromLines(
     options: Options,
     sink: anytype,
 ) !Page {
+    var hidden_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer hidden_arena.deinit();
+    var hidden: std.ArrayList([]const u8) = .empty;
+    return fromLinesWithHidden(gpa, hidden_arena.allocator(), io, file, branch, range, options, &hidden, sink);
+}
+
+/// Like `fromLines`, appending hidden call ids to `hidden` using `hidden_arena`.
+pub fn fromLinesWithHidden(
+    gpa: Allocator,
+    hidden_arena: Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    branch: []const Journal.FileLineRef,
+    range: Range,
+    options: Options,
+    hidden: *std.ArrayList([]const u8),
+    sink: anytype,
+) !Page {
     var line_arena: std.heap.ArenaAllocator = .init(gpa);
     defer line_arena.deinit();
     const reader: FileStepReader = .{ .gpa = gpa, .io = io, .file = file, .arena = &line_arena };
     const window = try windowOf(Journal.FileLineRef, branch, range, options.page_bytes, reader);
     const page = pageOf(Journal.FileLineRef, branch, window);
     sink.start(page);
-    const lines = branch[window.start..window.end];
-    if (lines.len == 0) return page;
+    _ = try emitFileLines(
+        gpa,
+        hidden_arena,
+        io,
+        file,
+        branch[window.start..window.end],
+        options,
+        hidden,
+        0,
+        sink,
+    );
+    return page;
+}
 
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    var hidden: std.ArrayList([]const u8) = .empty;
+/// Emits transcript records in `branch` with id strictly greater than `after_id`,
+/// suppressing tool results whose call ids are in `hidden`. When `max_bytes` is
+/// nonzero and `sink.queuedBytes()` reaches `max_bytes` after at least one
+/// emitted transcript record, stops early and returns the last processed id.
+/// Returns the last branch record id when finished, or null when `branch` is empty.
+pub fn fromLinesAfter(
+    gpa: Allocator,
+    hidden_arena: Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    branch: []const Journal.FileLineRef,
+    after_id: u32,
+    options: Options,
+    hidden: *std.ArrayList([]const u8),
+    max_bytes: usize,
+    sink: anytype,
+) !?u32 {
+    if (branch.len == 0) return null;
+    const last = branch[branch.len - 1].id;
+    if (after_id == std.math.maxInt(u32)) return last;
+    const start = positionOf(Journal.FileLineRef, branch, after_id + 1);
+    if (start < branch.len) {
+        return try emitFileLines(
+            gpa,
+            hidden_arena,
+            io,
+            file,
+            branch[start..],
+            options,
+            hidden,
+            max_bytes,
+            sink,
+        );
+    }
+    return last;
+}
+
+fn sinkBytes(sink: anytype) usize {
+    const T = @TypeOf(sink.*);
+    return if (comptime @hasDecl(T, "queuedBytes")) sink.queuedBytes() else 0;
+}
+
+fn emitFileLines(
+    gpa: Allocator,
+    hidden_arena: Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    lines: []const Journal.FileLineRef,
+    options: Options,
+    hidden: *std.ArrayList([]const u8),
+    max_bytes: usize,
+    sink: anytype,
+) !u32 {
+    if (lines.len == 0) return 0;
+    var line_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer line_arena.deinit();
     const first_offset = lines[0].offset;
     const span_end = lines[lines.len - 1].offset + lines[lines.len - 1].len;
     std.debug.assert(span_end >= first_offset);
@@ -87,15 +186,25 @@ pub fn fromLines(
     var buffer: std.ArrayList(u8) = .empty;
     defer buffer.deinit(gpa);
     if (batched) try readSpan(gpa, io, file, &buffer, first_offset, @intCast(span_end - first_offset));
+    var emitted_any = false;
+    var last_id = lines[0].id;
     for (lines) |entry| {
-        if (!isDisplayRecord(Journal.FileLineRef, entry)) continue;
+        if (!isTranscriptRecord(Journal.FileLineRef, entry)) {
+            last_id = entry.id;
+            continue;
+        }
+        if (emitted_any and max_bytes > 0 and sinkBytes(sink) >= max_bytes) {
+            return last_id;
+        }
         defer _ = line_arena.reset(.retain_capacity);
         if (!batched) try readSpan(gpa, io, file, &buffer, entry.offset, entry.len);
         const start: usize = if (batched) @intCast(entry.offset - first_offset) else 0;
         const record = try Journal.parseRecord(line_arena.allocator(), entry.tag, buffer.items[start..][0..entry.len]);
-        try emitRecord(gpa, arena_state.allocator(), io, options, &record, &hidden, sink);
+        try emitRecord(gpa, hidden_arena, io, options, &record, hidden, sink);
+        emitted_any = true;
+        last_id = entry.id;
     }
-    return page;
+    return last_id;
 }
 
 const max_batch_bytes = 4 << 20;
@@ -115,6 +224,22 @@ fn readSpan(
 
 /// Like `fromFile`, for the text of a journal.
 pub fn fromText(gpa: Allocator, text: []const u8, range: Range, options: Options, sink: anytype) !Page {
+    var hidden_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer hidden_arena.deinit();
+    var hidden: std.ArrayList([]const u8) = .empty;
+    return fromTextWithHidden(gpa, hidden_arena.allocator(), text, range, options, &hidden, sink);
+}
+
+/// Like `fromText`, appending hidden call ids to `hidden` using `hidden_arena`.
+pub fn fromTextWithHidden(
+    gpa: Allocator,
+    hidden_arena: Allocator,
+    text: []const u8,
+    range: Range,
+    options: Options,
+    hidden: *std.ArrayList([]const u8),
+    sink: anytype,
+) !Page {
     var index_arena: std.heap.ArenaAllocator = .init(gpa);
     defer index_arena.deinit();
     const index = try Journal.readIndex(index_arena.allocator(), text);
@@ -125,14 +250,67 @@ pub fn fromText(gpa: Allocator, text: []const u8, range: Range, options: Options
     const window = try windowOf(Journal.LineRef, index.branch, range, options.page_bytes, reader);
     const page = pageOf(Journal.LineRef, index.branch, window);
     sink.start(page);
-    var hidden: std.ArrayList([]const u8) = .empty;
-    for (index.branch[window.start..window.end]) |entry| {
-        if (!isDisplayRecord(Journal.LineRef, entry)) continue;
+    _ = try emitTextLines(gpa, hidden_arena, index.branch[window.start..window.end], options, hidden, 0, sink);
+    return page;
+}
+
+/// Emits transcript records in `text` with id strictly greater than `after_id`,
+/// suppressing tool results whose call ids are in `hidden`. When `max_bytes` is
+/// nonzero and `sink.queuedBytes()` reaches `max_bytes` after at least one
+/// emitted transcript record, stops early and returns the last processed id.
+/// Returns the last branch record id when finished, or null when the branch is empty.
+pub fn fromTextAfter(
+    gpa: Allocator,
+    hidden_arena: Allocator,
+    text: []const u8,
+    after_id: u32,
+    options: Options,
+    hidden: *std.ArrayList([]const u8),
+    max_bytes: usize,
+    sink: anytype,
+) !?u32 {
+    var index_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer index_arena.deinit();
+    const index = try Journal.readIndex(index_arena.allocator(), text);
+    if (index.branch.len == 0) return null;
+    const last = index.branch[index.branch.len - 1].id;
+    if (after_id == std.math.maxInt(u32)) return last;
+    const start = positionOf(Journal.LineRef, index.branch, after_id + 1);
+    if (start < index.branch.len) {
+        return try emitTextLines(gpa, hidden_arena, index.branch[start..], options, hidden, max_bytes, sink);
+    }
+    return last;
+}
+
+fn emitTextLines(
+    gpa: Allocator,
+    hidden_arena: Allocator,
+    lines: []const Journal.LineRef,
+    options: Options,
+    hidden: *std.ArrayList([]const u8),
+    max_bytes: usize,
+    sink: anytype,
+) !u32 {
+    if (lines.len == 0) return 0;
+    var line_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer line_arena.deinit();
+    var emitted_any = false;
+    var last_id = lines[0].id;
+    for (lines) |entry| {
+        if (!isTranscriptRecord(Journal.LineRef, entry)) {
+            last_id = entry.id;
+            continue;
+        }
+        if (emitted_any and max_bytes > 0 and sinkBytes(sink) >= max_bytes) {
+            return last_id;
+        }
         defer _ = line_arena.reset(.retain_capacity);
         const record = try Journal.parseRecord(line_arena.allocator(), entry.tag, entry.line);
-        try emitRecord(gpa, index_arena.allocator(), options.io, options, &record, &hidden, sink);
+        try emitRecord(gpa, hidden_arena, options.io, options, &record, hidden, sink);
+        emitted_any = true;
+        last_id = entry.id;
     }
-    return page;
+    return last_id;
 }
 
 /// Like `fromFile`, for the parsed records of `file`, without a byte budget.
@@ -167,12 +345,14 @@ fn emitRecord(
                 .from = from,
             });
             const text = try gpa.dupe(u8, user.text);
-            errdefer gpa.free(text);
-            const images = try Journal.hydrateUserImages(gpa, io, options.dir, options.session_id, user);
-            sink.send(.{ .user_message = .{ .id = user.id, .text = text, .images = images, .time = user.time } });
+            const images = Journal.hydrateUserImages(gpa, io, options.dir, options.session_id, user) catch |err| {
+                gpa.free(text);
+                return err;
+            };
+            try sink.send(.{ .user_message = .{ .id = user.id, .text = text, .images = images, .time = user.time } });
         },
         .assistant => |*assistant| {
-            sink.send(.{ .reply = try wire.own(@FieldType(protocol.Message, "reply"), gpa, .{
+            try sink.send(.{ .reply = try wire.own(@FieldType(protocol.Message, "reply"), gpa, .{
                 .id = assistant.id,
                 .time = assistant.time,
                 .thinking = assistant.thinking,
@@ -188,7 +368,7 @@ fn emitRecord(
                     },
                 };
                 const wire_id = try scopedId(arena, options.call_id_prefix, call.id);
-                sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
+                try sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
                     .id = assistant.id,
                     .call_id = wire_id,
                     .name = shown.name orelse call.name,
@@ -211,11 +391,16 @@ fn emitRecord(
                     options.session_id,
                     result,
                 );
-                errdefer content.deinitBody(gpa, hydrated);
-                const call_id = try gpa.dupe(u8, wire_id);
-                errdefer gpa.free(call_id);
-                const summary = try wire.own(content.Block, gpa, result.summary);
-                sink.send(.{ .tool_result = .{
+                const call_id = gpa.dupe(u8, wire_id) catch |err| {
+                    content.deinitBody(gpa, hydrated);
+                    return err;
+                };
+                const summary = wire.own(content.Block, gpa, result.summary) catch |err| {
+                    gpa.free(call_id);
+                    content.deinitBody(gpa, hydrated);
+                    return err;
+                };
+                try sink.send(.{ .tool_result = .{
                     .id = result.id,
                     .call_id = call_id,
                     .is_error = result.is_error,
@@ -227,7 +412,7 @@ fn emitRecord(
                 return;
             }
             const ui_body = try content.uiBody(arena, result.parts);
-            sink.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
+            try sink.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
                 .id = result.id,
                 .call_id = wire_id,
                 .is_error = result.is_error,
@@ -245,7 +430,7 @@ fn emitRecord(
                     try scopedId(arena, options.call_id_prefix, parent_id)
                 else
                     null;
-                sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
+                try sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
                     .id = call.id,
                     .call_id = wire_id,
                     .parent = wire_parent,
@@ -266,9 +451,13 @@ fn emitRecord(
             var parts_arena: std.heap.ArenaAllocator = .init(gpa);
             defer parts_arena.deinit();
             const parts = try DeferredContent.partsOf(parts_arena.allocator(), options.session_id, disp.parts);
-            sink.send(.{ .display = .{ .id = disp.id, .parts = try content.dupeBody(gpa, parts), .time = disp.time } });
+            try sink.send(.{ .display = .{
+                .id = disp.id,
+                .parts = try content.dupeBody(gpa, parts),
+                .time = disp.time,
+            } });
         },
-        .compaction => |*done| sink.send(.{ .compaction = .{
+        .compaction => |*done| try sink.send(.{ .compaction = .{
             .id = done.id,
             .tokens_before = done.tokens_before,
             .tokens_after = done.tokens_after,
@@ -290,7 +479,7 @@ fn emitRecord(
 
 fn sendPost(gpa: Allocator, sink: anytype, post: Journal.Post) !void {
     if (!post.isShown()) return;
-    sink.send(.{ .post = try wire.own(@FieldType(protocol.Message, "post"), gpa, .{
+    try sink.send(.{ .post = try wire.own(@FieldType(protocol.Message, "post"), gpa, .{
         .id = post.id,
         .name = post.name,
         .text = post.text,
@@ -305,22 +494,8 @@ fn scopedId(arena: Allocator, prefix: []const u8, id: []const u8) Allocator.Erro
     return arena.print("{s}/{s}", .{ prefix, id });
 }
 
-fn isDisplayRecord(comptime T: type, item: T) bool {
-    if (!isShown(T, item)) return false;
-    return switch (tagOf(T, item)) {
-        .user, .assistant, .tool_call, .tool_result, .event, .display, .compaction, .post => true,
-        .surface,
-        .surface_remove,
-        .selection,
-        .usage,
-        .cwd,
-        .title,
-        .@"var",
-        .transcription_model,
-        .restart,
-        .unknown,
-        => false,
-    };
+fn isTranscriptRecord(comptime T: type, item: T) bool {
+    return isShown(T, item) and Journal.isTranscriptTag(tagOf(T, item));
 }
 
 /// Whether a page can start at `position` without separating a call from its
@@ -413,14 +588,14 @@ fn windowOf(comptime T: type, branch: []const T, range: Range, budget: usize, re
         start = stepStart(T, branch, start);
         var limited = start;
         while (limited < end and count > 0) : (limited += 1) {
-            if (isDisplayRecord(T, branch[limited])) count -= 1;
+            if (isTranscriptRecord(T, branch[limited])) count -= 1;
         }
         end = stepEnd(T, branch, limited);
     } else if (range.limit != null) {
         start = end;
         while (start > 0 and count > 0) {
             start -= 1;
-            if (isDisplayRecord(T, branch[start])) count -= 1;
+            if (isTranscriptRecord(T, branch[start])) count -= 1;
         }
         start = stepStart(T, branch, start);
     }
@@ -430,7 +605,7 @@ fn windowOf(comptime T: type, branch: []const T, range: Range, budget: usize, re
         window = try cutToBudget(T, branch, window, range.from != null, budget, reader);
     }
     const has_earlier = for (branch[0..window.start]) |entry| {
-        if (isDisplayRecord(T, entry)) break true;
+        if (isTranscriptRecord(T, entry)) break true;
     } else false;
     if (!has_earlier) window.start = 0;
     std.debug.assert(window.start < window.end);
@@ -460,7 +635,7 @@ fn cutToBudget(
             .{ .start = stepStart(T, branch, kept.start - 1), .end = kept.start };
         var bytes: usize = 0;
         for (branch[step.start..step.end]) |entry| {
-            if (isDisplayRecord(T, entry)) bytes +|= try reader.entryBytes(&line_buf, entry);
+            if (isTranscriptRecord(T, entry)) bytes +|= try reader.entryBytes(&line_buf, entry);
         }
         if (total > 0 and bytes > 0 and total +| bytes > budget) break;
         total +|= bytes;
@@ -538,8 +713,9 @@ const Collector = struct {
         self.started = page;
     }
 
-    pub fn send(self: *Collector, message: protocol.Message) void {
-        self.items.append(self.gpa, message) catch unreachable;
+    pub fn send(self: *Collector, message: protocol.Message) Allocator.Error!void {
+        errdefer message.deinit(self.gpa);
+        try self.items.append(self.gpa, message);
     }
 
     fn deinit(self: *Collector) void {
@@ -969,4 +1145,164 @@ test "a page covers whole steps around the requested ids and reports the ids it 
         try testing.expectEqual(Page{ .from = case.from, .to = case.to, .last = 6 }, page);
         try testing.expectEqual(page, out.started.?);
     }
+}
+
+test "fromTextAfter suppresses hidden tool results from an earlier pass and guards maxInt" {
+    const head = "{\"type\":\"session\",\"version\":1,\"id\":\"20260102T030405-0123abcd\",\"cwd\":\"/w\",\"time\":1}\n";
+    const prefix = head ++
+        "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":1,\"text\":\"go\"}\n" ++
+        "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":2,\"model\":\"m\",\"text\":\"\"," ++
+        "\"calls\":[{\"id\":\"h1\",\"name\":\"secret\",\"args\":\"{}\",\"shown\":false}," ++
+        "{\"id\":\"v1\",\"name\":\"read\",\"args\":\"{}\"}]}\n";
+    const text = prefix ++
+        "{\"type\":\"tool_result\",\"id\":2,\"parent\":1,\"time\":3,\"call_id\":\"h1\"," ++
+        "\"is_error\":false,\"parts\":[{\"bundle\":{\"text/plain\":\"hidden\"}}]}\n" ++
+        "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":4,\"call_id\":\"v1\"," ++
+        "\"is_error\":false,\"parts\":[{\"bundle\":{\"text/plain\":\"shown\"}}]}\n";
+
+    var hidden_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer hidden_arena.deinit();
+    var hidden: std.ArrayList([]const u8) = .empty;
+    var out: Collector = .{ .gpa = testing.allocator };
+    defer out.deinit();
+
+    const first = try fromTextWithHidden(
+        testing.allocator,
+        hidden_arena.allocator(),
+        prefix,
+        .{ .limit = 10 },
+        .{},
+        &hidden,
+        &out,
+    );
+    try testing.expectEqual(@as(?u32, 1), first.to);
+
+    const last = try fromTextAfter(
+        testing.allocator,
+        hidden_arena.allocator(),
+        text,
+        first.to.?,
+        .{},
+        &hidden,
+        0,
+        &out,
+    );
+    try testing.expectEqual(@as(?u32, 3), last);
+
+    var tool_results: usize = 0;
+    for (out.items.items) |msg| {
+        if (msg == .tool_result) {
+            try testing.expectEqualStrings("v1", msg.tool_result.call_id);
+            tool_results += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), tool_results);
+
+    const before_empty = out.items.items.len;
+    try testing.expectEqual(
+        @as(?u32, 3),
+        try fromTextAfter(testing.allocator, hidden_arena.allocator(), text, 3, .{}, &hidden, 0, &out),
+    );
+    try testing.expectEqual(
+        @as(?u32, 3),
+        try fromTextAfter(
+            testing.allocator,
+            hidden_arena.allocator(),
+            text,
+            std.math.maxInt(u32),
+            .{},
+            &hidden,
+            0,
+            &out,
+        ),
+    );
+    try testing.expectEqual(before_empty, out.items.items.len);
+}
+
+test "fromLinesAfter replays records appended after an earlier pass with hidden state" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const head = "{\"type\":\"session\",\"version\":1,\"id\":\"20260102T030405-0123abcd\",\"cwd\":\"/w\",\"time\":1}\n";
+    const text = head ++
+        "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":1,\"text\":\"go\"}\n" ++
+        "{\"type\":\"tool_call\",\"id\":1,\"parent\":0,\"time\":2,\"call_id\":\"h1\"," ++
+        "\"name\":\"secret\",\"shown\":false}\n" ++
+        "{\"type\":\"tool_result\",\"id\":2,\"parent\":1,\"time\":3,\"call_id\":\"h1\"," ++
+        "\"is_error\":false,\"parts\":[]}\n" ++
+        "{\"type\":\"tool_call\",\"id\":3,\"parent\":2,\"time\":4,\"call_id\":\"v1\"," ++
+        "\"name\":\"read\",\"shown\":{\"summary\":{\"text\":\"read\"}}}\n" ++
+        "{\"type\":\"tool_result\",\"id\":4,\"parent\":3,\"time\":5,\"call_id\":\"v1\"," ++
+        "\"is_error\":false,\"parts\":[]}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.jsonl", .data = text });
+    const file = try tmp.dir.openFile(io, "s.jsonl", .{ .mode = .read_only });
+    defer file.close(io);
+
+    var index_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer index_arena.deinit();
+    const index = try Journal.readFileIndex(testing.allocator, index_arena.allocator(), io, file);
+
+    var hidden_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer hidden_arena.deinit();
+    var hidden: std.ArrayList([]const u8) = .empty;
+    var out: Collector = .{ .gpa = testing.allocator };
+    defer out.deinit();
+
+    const first = try fromLinesWithHidden(
+        testing.allocator,
+        hidden_arena.allocator(),
+        io,
+        file,
+        index.branch[0..2],
+        .{ .limit = 10 },
+        .{},
+        &hidden,
+        &out,
+    );
+    try testing.expectEqual(@as(?u32, 1), first.to);
+
+    const last = try fromLinesAfter(
+        testing.allocator,
+        hidden_arena.allocator(),
+        io,
+        file,
+        index.branch,
+        1,
+        .{},
+        &hidden,
+        0,
+        &out,
+    );
+    try testing.expectEqual(@as(?u32, 4), last);
+
+    var calls: usize = 0;
+    var results: usize = 0;
+    for (out.items.items) |msg| switch (msg) {
+        .tool_call => |c| {
+            try testing.expectEqualStrings("v1", c.call_id);
+            calls += 1;
+        },
+        .tool_result => |r| {
+            try testing.expectEqualStrings("v1", r.call_id);
+            results += 1;
+        },
+        else => {},
+    };
+    try testing.expectEqual(@as(usize, 1), calls);
+    try testing.expectEqual(@as(usize, 1), results);
+    try testing.expectEqual(
+        @as(?u32, 4),
+        try fromLinesAfter(
+            testing.allocator,
+            hidden_arena.allocator(),
+            io,
+            file,
+            index.branch,
+            std.math.maxInt(u32),
+            .{},
+            &hidden,
+            0,
+            &out,
+        ),
+    );
 }

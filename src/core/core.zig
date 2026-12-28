@@ -53,7 +53,9 @@ const ContentQueue = @import("ContentQueue.zig");
 const ConverterPool = @import("ConverterPool.zig");
 const DeferredContent = @import("DeferredContent.zig");
 const Loop = @import("Loop.zig");
+const Outbox = @import("Outbox.zig");
 const Place = @import("Place.zig");
+const replay_records = @import("replay.zig");
 const RuntimeGate = @import("RuntimeGate.zig");
 const Session = @import("Session.zig");
 const Turn = @import("Turn.zig");
@@ -61,7 +63,7 @@ const Vars = @import("Vars.zig");
 
 pub const cache = @import("cache.zig");
 /// Where a connection's messages go.
-pub const DeliverySink = @import("Outbox.zig").ClientSink;
+pub const DeliverySink = Outbox.ClientSink;
 pub const Surfaces = @import("Surfaces.zig");
 
 pub const ClientSink = protocol.Sink(protocol.Message, .blocking);
@@ -182,6 +184,7 @@ pub const Core = struct {
     confirms: Pending(u32, ?u32) = .{},
     dialog_waits: DialogWaits = .{},
     runtime_gate: ?*RuntimeGate = null,
+    replay_hook: if (builtin.is_test) ?ReplayHook else void = if (builtin.is_test) null else {},
     loop_task: ?std.Io.Future(void) = null,
     loop_running: std.atomic.Value(bool) = .init(false),
     stopping: Latch = .{},
@@ -434,6 +437,7 @@ pub const Core = struct {
         /// A `prompt_send.audio` transcription worker finished.
         transcribe_prompt_done: TranscribePromptDone,
         search_done: SearchDone,
+        replay_done: *ReplayTask,
         /// The agent with this id changed its working directory. The loop owns the id.
         moved: []const u8,
         /// A worker with nothing to hand back ended.
@@ -649,6 +653,52 @@ pub const Core = struct {
     pub const SearchDone = struct {
         reply: Loop.Reply,
         outcome: protocol.Response.Outcome,
+    };
+
+    pub const ReplayHook = if (builtin.is_test) struct {
+        ctx: *anyopaque,
+        run: *const fn (ctx: *anyopaque, pass: u32) void,
+    } else void;
+
+    pub const max_replay_delta_bytes: usize = 2 * replay_records.default_page_bytes;
+
+    pub const ReplayTask = struct {
+        /// Holds `agent`, `call_id_prefix`, and hidden call ids across passes.
+        arena: std.heap.ArenaAllocator,
+        reply: Loop.Reply,
+        agent: []const u8 = "",
+        call_id_prefix: []const u8 = "",
+        number: ?u32 = null,
+        /// Pinned session held until `finishReplay` or `dropEvent` releases it.
+        session: ?*Session = null,
+        opened_source: bool = false,
+        range: replay_records.Range = .{},
+        stream: bool = true,
+        tail: bool = false,
+        abort: *const Latch,
+        page: ?protocol.ReplayPage = null,
+        worker_leaf: ?u32 = null,
+        messages: std.ArrayList(protocol.Message) = .empty,
+        bytes: usize = 0,
+        hidden: std.ArrayList([]const u8) = .empty,
+        after_id: ?u32 = null,
+        err: ?anyerror = null,
+        passes: u32 = 0,
+
+        pub fn clearMessages(self: *ReplayTask, gpa: std.mem.Allocator) void {
+            for (self.messages.items) |message| message.deinit(gpa);
+            self.messages.clearRetainingCapacity();
+            self.bytes = 0;
+        }
+
+        pub fn deinit(self: *ReplayTask, gpa: std.mem.Allocator) void {
+            std.debug.assert(self.session == null);
+            self.clearMessages(gpa);
+            self.messages.deinit(gpa);
+            self.arena.deinit();
+            self.* = undefined;
+            gpa.destroy(self);
+        }
     };
 
     pub const AgentsSnapshot = struct {
@@ -1727,7 +1777,14 @@ pub const Core = struct {
         return session;
     }
 
-    fn endHistoryRead(self: *Core, session: *Session) void {
+    /// Pins `session` against unload, close, and idle compression until `endHistoryRead`.
+    pub fn pinHistoryRead(self: *Core, session: *Session) void {
+        const status_guard = self.status_lock.lock(self.io);
+        defer status_guard.unlock(self.io);
+        session.history_readers += 1;
+    }
+
+    pub fn endHistoryRead(self: *Core, session: *Session) void {
         const deferred = deferred: {
             const status_guard = self.status_lock.lock(self.io);
             defer status_guard.unlock(self.io);
@@ -2881,6 +2938,13 @@ pub const Core = struct {
             .action_ended => |ended| ended.outcome.deinit(self.gpa),
             .content_ready => |job| job.destroy(self.gpa),
             .transcribe_prompt_done => |done| done.deinit(self.gpa),
+            .replay_done => |task| {
+                if (task.session) |session| {
+                    task.session = null;
+                    self.endHistoryRead(session);
+                }
+                task.deinit(self.gpa);
+            },
             .delivered,
             .stale,
             .marked,
@@ -3946,6 +4010,216 @@ pub const Core = struct {
             .reply = task.reply,
             .outcome = outcome,
         } }) catch unreachable;
+    }
+
+    const ReplayCollector = struct {
+        gpa: std.mem.Allocator,
+        task: *ReplayTask,
+
+        pub fn start(self: *ReplayCollector, page: protocol.ReplayPage) void {
+            self.task.page = page;
+            self.task.worker_leaf = page.last;
+        }
+
+        pub fn queuedBytes(self: *const ReplayCollector) usize {
+            return self.task.bytes;
+        }
+
+        pub fn send(
+            self: *ReplayCollector,
+            message: protocol.Message,
+        ) (std.mem.Allocator.Error || error{Canceled})!void {
+            if (self.task.abort.isSet()) {
+                message.deinit(self.gpa);
+                return error.Canceled;
+            }
+            errdefer message.deinit(self.gpa);
+            try self.task.messages.append(self.gpa, message);
+            self.task.bytes +|= Outbox.sizeOf(message);
+        }
+    };
+
+    /// Replays the transcript of `task` and posts `replay_done` to the core event queue.
+    pub fn runReplay(self: *Core, task: *ReplayTask) void {
+        defer {
+            self.events.putUncancelable(self.io, .{ .replay_done = task }) catch unreachable;
+        }
+        task.opened_source = false;
+        if (task.abort.isSet()) {
+            task.err = error.Canceled;
+            return;
+        }
+        self.executeReplay(task) catch |err| {
+            task.err = err;
+            return;
+        };
+        if (comptime builtin.is_test) {
+            if (self.replay_hook) |hook| hook.run(hook.ctx, task.passes);
+        }
+    }
+
+    fn executeReplay(self: *Core, task: *ReplayTask) !void {
+        const span = trace.begin("session.replay");
+        defer span.end();
+        const options: replay_records.Options = .{
+            .io = self.io,
+            .dir = self.session_dir,
+            .session_id = self.id,
+            .deferred = if (self.session_dir != null) &self.deferred else null,
+            .agent = task.agent,
+            .call_id_prefix = task.call_id_prefix,
+        };
+        var collector: ReplayCollector = .{ .gpa = self.gpa, .task = task };
+        if (task.session) |session| {
+            if (session.isLoaded()) {
+                const journal = session.journal orelse return;
+                task.opened_source = true;
+                {
+                    var branch_arena: std.heap.ArenaAllocator = .init(self.gpa);
+                    defer branch_arena.deinit();
+                    const open = blk: {
+                        const guard = session.history_index.lock(self.io);
+                        defer guard.unlock(self.io);
+                        break :blk try journal.openBranch(self.gpa, branch_arena.allocator(), guard.value);
+                    };
+                    if (open) |branch| {
+                        try self.replayLines(task, branch.file, branch.lines, options, &collector);
+                        return;
+                    }
+                }
+                const text = try journal.snapshot(self.gpa);
+                defer self.gpa.free(text);
+                if (text.len == 0) return;
+                try self.replayText(task, text, options, &collector);
+                return;
+            }
+            const dir = self.session_dir orelse return;
+            const number = task.number orelse return;
+            const saved = (try Journal.openSaved(self.io, dir, self.id, number)) orelse return;
+            defer saved.file.close(self.io);
+            task.opened_source = true;
+            try self.replaySaved(task, saved, options, &collector);
+            return;
+        }
+        const dir = self.session_dir orelse return error.UnknownAgent;
+        const number = task.number orelse return error.UnknownAgent;
+        const saved = (try Journal.openSaved(self.io, dir, self.id, number)) orelse return error.UnknownAgent;
+        defer saved.file.close(self.io);
+        task.opened_source = true;
+        try self.replaySaved(task, saved, options, &collector);
+    }
+
+    fn replayLines(
+        self: *Core,
+        task: *ReplayTask,
+        file: std.Io.File,
+        branch: []const Journal.FileLineRef,
+        options: replay_records.Options,
+        collector: *ReplayCollector,
+    ) !void {
+        if (task.after_id) |after_id| {
+            const new_last = try replay_records.fromLinesAfter(
+                self.gpa,
+                task.arena.allocator(),
+                self.io,
+                file,
+                branch,
+                after_id,
+                options,
+                &task.hidden,
+                max_replay_delta_bytes,
+                collector,
+            );
+            updateDeltaPage(task, new_last);
+            return;
+        }
+        _ = try replay_records.fromLinesWithHidden(
+            self.gpa,
+            task.arena.allocator(),
+            self.io,
+            file,
+            branch,
+            task.range,
+            options,
+            &task.hidden,
+            collector,
+        );
+    }
+
+    fn replayText(
+        self: *Core,
+        task: *ReplayTask,
+        text: []const u8,
+        options: replay_records.Options,
+        collector: *ReplayCollector,
+    ) !void {
+        if (task.after_id) |after_id| {
+            const new_last = try replay_records.fromTextAfter(
+                self.gpa,
+                task.arena.allocator(),
+                text,
+                after_id,
+                options,
+                &task.hidden,
+                max_replay_delta_bytes,
+                collector,
+            );
+            updateDeltaPage(task, new_last);
+            return;
+        }
+        _ = try replay_records.fromTextWithHidden(
+            self.gpa,
+            task.arena.allocator(),
+            text,
+            task.range,
+            options,
+            &task.hidden,
+            collector,
+        );
+    }
+
+    fn replaySaved(
+        self: *Core,
+        task: *ReplayTask,
+        saved: Journal.Saved,
+        options: replay_records.Options,
+        collector: *ReplayCollector,
+    ) !void {
+        if (saved.form == .plain) {
+            if (task.after_id != null) {
+                var index_arena: std.heap.ArenaAllocator = .init(self.gpa);
+                defer index_arena.deinit();
+                const index = try Journal.readFileIndex(self.gpa, index_arena.allocator(), self.io, saved.file);
+                try self.replayLines(task, saved.file, index.branch, options, collector);
+                return;
+            }
+            _ = try replay_records.fromFileWithHidden(
+                self.gpa,
+                task.arena.allocator(),
+                self.io,
+                saved.file,
+                task.range,
+                options,
+                &task.hidden,
+                collector,
+            );
+            return;
+        }
+        const text = try Journal.readGzipFile(self.gpa, self.io, saved.file);
+        defer self.gpa.free(text);
+        try self.replayText(task, text, options, collector);
+    }
+
+    fn updateDeltaPage(task: *ReplayTask, new_last: ?u32) void {
+        const last = new_last orelse return;
+        task.worker_leaf = last;
+        if (task.page) |*page| {
+            page.last = last;
+            page.to = last;
+            if (page.from == null) page.from = 0;
+        } else {
+            task.page = .{ .from = 0, .to = last, .last = last };
+        }
     }
 
     fn searchPage(self: *Core, task: *SearchTask) !protocol.SearchResult {
@@ -35704,4 +35978,371 @@ test "content_read returns structured segments from a converter across cache hit
         try testing.expectEqualStrings("ok", parsed.value.value.segments.text);
     }
     try testing.expectEqual(1, fake.runs);
+}
+
+const ReplayGate = struct {
+    io: std.Io,
+    target_pass: u32 = 0,
+    reached: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+    calls: std.atomic.Value(u32) = .init(0),
+
+    fn hook(self: *ReplayGate) Core.ReplayHook {
+        return .{ .ctx = self, .run = run };
+    }
+
+    fn run(ctx: *anyopaque, pass: u32) void {
+        const self: *ReplayGate = @ptrCast(@alignCast(ctx));
+        _ = self.calls.fetchAdd(1, .acq_rel);
+        if (pass != self.target_pass) return;
+        self.reached.set(self.io);
+        self.release.waitUncancelable(self.io);
+    }
+};
+
+test "the loop answers status while a replay worker is paused" {
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(io, tmp.dir, session_id, "/work");
+    var options = testOptions(&.{});
+    options.journal = journal;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
+    defer harness.deinit();
+    try harness.run("hello");
+
+    var gate: ReplayGate = .{ .io = io };
+    harness.core.replay_hook = gate.hook();
+    defer harness.core.replay_hook = null;
+    defer gate.release.set(io);
+
+    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer viewer.deinit();
+    try harness.sendFrom(viewer.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id), .limit = 10 },
+    });
+    gate.reached.waitUncancelable(io);
+
+    var other: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer other.deinit();
+    try testing.expectEqual(.ok, try harness.roundTripOn(&other, .{ .status = .{} }));
+    try testing.expectEqual(@as(usize, 0), viewer.count(.replay_ended));
+
+    gate.release.set(io);
+    try viewer.waitFor(.replay_ended, 1);
+    try testing.expectEqual(@as(u32, 1), gate.calls.load(.acquire));
+}
+
+test "a tail replay catches a transcript record committed while the worker reads" {
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(io, tmp.dir, session_id, "/work");
+    var options = testOptions(&.{});
+    options.journal = journal;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{
+        .{ .text = &.{"first"} },
+        .{ .text = &.{"second"} },
+    }, options);
+    defer harness.deinit();
+    try harness.run("u1");
+
+    var gate: ReplayGate = .{ .io = io };
+    harness.core.replay_hook = gate.hook();
+    defer harness.core.replay_hook = null;
+    defer gate.release.set(io);
+
+    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer viewer.deinit();
+    try harness.sendFrom(viewer.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id), .limit = 10 },
+    });
+    gate.reached.waitUncancelable(io);
+
+    try harness.run("u2");
+    gate.release.set(io);
+    try viewer.waitFor(.replay_ended, 1);
+    try testing.expectEqual(@as(u32, 2), gate.calls.load(.acquire));
+
+    var users: usize = 0;
+    var saw_u2 = false;
+    var saw_second = false;
+    var ended_page: ?protocol.ReplayPage = null;
+    for (viewer.events.items) |ev| switch (ev) {
+        .user_message => |u| {
+            users += 1;
+            if (std.mem.eql(u8, u.text.?, "u2")) saw_u2 = true;
+        },
+        .reply => |r| if (std.mem.eql(u8, r.text, "second")) {
+            saw_second = true;
+        },
+        .replay_ended => |p| ended_page = p,
+        else => {},
+    };
+    try testing.expectEqual(@as(usize, 2), users);
+    try testing.expect(saw_u2);
+    try testing.expect(saw_second);
+    try testing.expectEqual(ended_page.?.last.?, ended_page.?.to.?);
+}
+
+test "a tail replay aligns a non-transcript record committed while the worker reads in one pass" {
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(io, tmp.dir, session_id, "/work");
+    var options = testOptions(&.{});
+    options.journal = journal;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
+    defer harness.deinit();
+    try harness.run("u1");
+
+    var gate: ReplayGate = .{ .io = io };
+    harness.core.replay_hook = gate.hook();
+    defer harness.core.replay_hook = null;
+    defer gate.release.set(io);
+
+    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer viewer.deinit();
+    try harness.sendFrom(viewer.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id), .limit = 10 },
+    });
+    gate.reached.waitUncancelable(io);
+
+    const before_leaf = harness.core.root.journal.?.leaf.?;
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .agent_update = .{
+        .agent = try testing.allocator.dupe(u8, harness.core.id),
+        .title = try testing.allocator.dupe(u8, "Updated"),
+    } }));
+    try testing.expect(harness.core.root.journal.?.leaf.? > before_leaf);
+
+    gate.release.set(io);
+    try viewer.waitFor(.replay_ended, 1);
+    try testing.expectEqual(@as(u32, 1), gate.calls.load(.acquire));
+
+    var ended_page: ?protocol.ReplayPage = null;
+    for (viewer.events.items) |ev| {
+        if (ev == .replay_ended) ended_page = ev.replay_ended;
+    }
+    try testing.expectEqual(harness.core.root.journal.?.leaf.?, ended_page.?.last.?);
+    try testing.expectEqual(ended_page.?.last.?, ended_page.?.to.?);
+}
+
+test "a tail replay emits streaming deltas that arrived while the worker read" {
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(io, tmp.dir, session_id, "/work");
+    var options = testOptions(&.{});
+    options.journal = journal;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{.{ .text = &.{"partial"}, .hold = true }}, options);
+    defer harness.deinit();
+    defer harness.script.release();
+
+    var gate: ReplayGate = .{ .io = io };
+    harness.core.replay_hook = gate.hook();
+    defer harness.core.replay_hook = null;
+    defer gate.release.set(io);
+
+    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer viewer.deinit();
+    try harness.sendFrom(viewer.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id), .limit = 10 },
+    });
+    gate.reached.waitUncancelable(io);
+
+    try harness.submit("go");
+    try harness.log.waitFor(.text_delta, 1);
+
+    gate.release.set(io);
+    try viewer.waitFor(.replay_ended, 1);
+
+    var saw_delta = false;
+    for (viewer.events.items) |ev| {
+        if (ev == .text_delta and std.mem.eql(u8, ev.text_delta, "partial")) saw_delta = true;
+    }
+    try testing.expect(saw_delta);
+    harness.script.release();
+    try harness.log.waitForRunEnds(1);
+}
+
+test "child unload waits until an active replay worker finishes" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var jobs: Jobs = .init(testing.allocator, io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+    var store: UnloadDir = try .init(io, &options, .immediately);
+    defer store.deinit();
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{.{ .text = &.{"child reply"}, .prompt = "work" }}, options);
+    defer harness.deinit();
+    const spawned = harness.core.spawnFrom(arena, harness.core.id, .{ .title = "Child", .prompt = "work" });
+    try testing.expect(spawned == .ok);
+    const child_id = spawned.ok.agent;
+    try harness.script.waitForCount(1);
+    try harness.waitIdle(child_id);
+
+    var gate: ReplayGate = .{ .io = io };
+    harness.core.replay_hook = gate.hook();
+    defer harness.core.replay_hook = null;
+    defer gate.release.set(io);
+
+    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer viewer.deinit();
+    try harness.sendFrom(viewer.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, child_id), .limit = 10 },
+    });
+    gate.reached.waitUncancelable(io);
+
+    const child_session = blk: {
+        const guard = harness.core.status_lock.lock(io);
+        defer guard.unlock(io);
+        const child = harness.core.sessionWith(child_id).?;
+        try testing.expectEqual(@as(u32, 1), child.history_readers);
+        break :blk child;
+    };
+    try testing.expect(child_session.readingHistory());
+
+    gate.release.set(io);
+    try viewer.waitFor(.replay_ended, 1);
+
+    const guard = harness.core.status_lock.lock(io);
+    defer guard.unlock(io);
+    const child = harness.core.sessionWith(child_id).?;
+    try testing.expectEqual(@as(u32, 0), child.history_readers);
+}
+
+test "a client that disconnects while a replay worker is paused leaks nothing" {
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(io, tmp.dir, session_id, "/work");
+    var options = testOptions(&.{});
+    options.journal = journal;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
+    defer harness.deinit();
+    try harness.run("hello");
+
+    var gate: ReplayGate = .{ .io = io };
+    harness.core.replay_hook = gate.hook();
+    defer harness.core.replay_hook = null;
+    defer gate.release.set(io);
+
+    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer viewer.deinit();
+    const conn = try harness.core.connect(viewer.deliveries(), null);
+    try testing.expect(conn.requests().send(.{
+        .id = 1,
+        .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id), .limit = 10 } },
+    }));
+    gate.reached.waitUncancelable(io);
+    conn.close();
+
+    gate.release.set(io);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .status = .{} }));
+}
+
+test "replaying an ended compressed child agent succeeds and an unknown agent fails" {
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(io, tmp.dir, session_id, "/work");
+    {
+        var child: Journal = undefined;
+        try child.createAgent(io, tmp.dir, session_id, 7, "/work", .{
+            .parent = session_id,
+            .agent = "helper",
+            .title = "Helper",
+            .depth = 1,
+        });
+        defer child.close();
+        _ = try child.user(.{ .text = "from gz" }, 1);
+    }
+    try testing.expect(try Journal.compressAgentFile(testing.allocator, io, tmp.dir, session_id, 7));
+
+    var options = testOptions(&.{});
+    options.session_id = session_id;
+    options.journal = journal;
+    options.session_dir = tmp.dir;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, options);
+    defer harness.deinit();
+
+    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer viewer.deinit();
+    try harness.sendFrom(viewer.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.print("{s}/7", .{session_id}), .limit = 10 },
+    });
+    try viewer.waitFor(.replay_ended, 1);
+
+    var saw_user = false;
+    for (viewer.events.items) |ev| {
+        if (ev == .user_message and std.mem.eql(u8, ev.user_message.text.?, "from gz")) saw_user = true;
+    }
+    try testing.expect(saw_user);
+
+    const missing = try harness.roundTripOn(&viewer, .{
+        .replay = .{ .agent = try testing.allocator.print("{s}/999", .{session_id}) },
+    });
+    try testing.expectEqual(.unknown_agent, missing);
+}
+
+test "shutdown completes cleanly while a replay worker is paused" {
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(io, tmp.dir, session_id, "/work");
+    var options = testOptions(&.{});
+    options.journal = journal;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
+    var stopped = false;
+    defer if (!stopped) harness.deinit();
+    try harness.run("hello");
+
+    var gate: ReplayGate = .{ .io = io };
+    harness.core.replay_hook = gate.hook();
+    defer if (!stopped) {
+        harness.core.replay_hook = null;
+    };
+    defer gate.release.set(io);
+
+    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer viewer.deinit();
+    try harness.sendFrom(viewer.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id), .limit = 10 },
+    });
+    gate.reached.waitUncancelable(io);
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.stop));
+    gate.release.set(io);
+    harness.core.replay_hook = null;
+    harness.deinit();
+    stopped = true;
 }

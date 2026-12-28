@@ -180,13 +180,16 @@ const Core = struct {
     }
 
     pub fn start(self: *Core, page: protocol.ReplayPage) void {
-        self.send(.{ .replay_started = page });
+        self.send(.{ .replay_started = page }) catch |err| {
+            self.failure = err;
+        };
     }
 
-    pub fn send(self: *Core, message: protocol.Message) void {
+    pub fn send(self: *Core, message: protocol.Message) !void {
         if (self.failure != null) return message.deinit(self.gpa);
         self.deliver(message) catch |err| {
             self.failure = err;
+            return err;
         };
     }
 };

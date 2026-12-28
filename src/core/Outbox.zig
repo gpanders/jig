@@ -449,7 +449,7 @@ fn canDrop(tag: std.meta.Tag(Message)) bool {
 
 /// Estimates the wire size of `value` from its text length, plus a few bytes
 /// for each other field. This is much cheaper than encoding it.
-fn sizeOf(value: anytype) u32 {
+pub fn sizeOf(value: anytype) u32 {
     const T = @TypeOf(value);
     return switch (@typeInfo(T)) {
         .pointer => |pointer| if (pointer.size != .slice)

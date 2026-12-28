@@ -32,7 +32,6 @@ const ContentQueue = @import("ContentQueue.zig");
 const Core = @import("core.zig").Core;
 const DeferredContent = @import("DeferredContent.zig");
 const Outbox = @import("Outbox.zig");
-const replay_records = @import("replay.zig");
 const Session = @import("Session.zig");
 const Surfaces = @import("Surfaces.zig");
 const agent_tree = @import("tree.zig");
@@ -98,6 +97,10 @@ transcribe_workers: u32 = 0,
 search_abort: Latch = .{},
 /// The searches that run, at most `max_search_workers`.
 search_workers: u32 = 0,
+/// Stops the replays that run.
+replay_abort: Latch = .{},
+/// The replays that run, at most `max_replay_workers`.
+replay_workers: u32 = 0,
 /// Separate latch for `agent_quiescent` hooks, set only after the shutdown grace
 /// period expires.
 quiescent_abort: Latch = .{},
@@ -1971,6 +1974,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.search_workers -= 1;
                 self.respond(done.reply, done.outcome);
             },
+            .replay_done => |task| self.finishReplay(task),
             .delivered => self.deliveries -= 1,
             .moved => |id| {
                 defer core.gpa.free(id);
@@ -5273,34 +5277,6 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
     self.sendAgent(node);
 }
 
-/// Replays the entries of `agent` that `request` selects. Its active turn
-/// follows when the page reaches the end.
-/// Streams the reply in progress when `stream` is true.
-fn replay(self: *Loop, agent: *Node, request: *const protocol.ReplayRequest, stream: bool) void {
-    var sink: ReplaySink = .{ .loop = self };
-    self.replayFile(agent, request, &sink) catch |err| self.cannotReplay(err);
-    if (sink.page == null) sink.start(.{});
-    const page = sink.page orelse unreachable;
-    if (page.to == page.last) self.replayLiveState(agent, stream);
-    self.send(.{ .replay_ended = page });
-}
-
-const ReplaySink = struct {
-    loop: *Loop,
-    page: ?protocol.ReplayPage = null,
-
-    pub fn start(self: *ReplaySink, page: protocol.ReplayPage) void {
-        assert(self.page == null);
-        self.page = page;
-        self.loop.send(.{ .replay_started = page });
-    }
-
-    pub fn send(self: *ReplaySink, message: protocol.Message) void {
-        assert(self.page != null);
-        self.loop.send(message);
-    }
-};
-
 fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
     const streaming = &agent.streaming;
     if (stream) {
@@ -5367,71 +5343,6 @@ fn replayJobOutputs(self: *Loop, agent: *const Node) void {
 fn cannotReplay(self: *Loop, err: anyerror) void {
     var text: [128]u8 = undefined;
     self.sendNotice(.err, std.mem.print(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
-}
-
-fn replayFile(
-    self: *Loop,
-    agent: *const Node,
-    request: *const protocol.ReplayRequest,
-    sink: *ReplaySink,
-) !void {
-    const span = trace.begin("session.replay");
-    defer span.end();
-    const gpa = self.core.gpa;
-    const io = self.core.io;
-    const root = agent.parent() == null;
-    const range = rangeOf(request);
-    const options = self.replayOptions(if (root) "" else agent.id);
-    switch (agent.session.state) {
-        .owned => |session| if (!session.loaded) {
-            if (self.agentFile(agent.id)) |file| {
-                defer file.close(io);
-                _ = try replay_records.fromFile(gpa, io, file, range, options, sink);
-                return;
-            }
-            const gz_file = self.agentGzipFile(agent.id) orelse return;
-            defer gz_file.close(io);
-            const text = try Journal.readGzipFile(gpa, io, gz_file);
-            defer gpa.free(text);
-            _ = try replay_records.fromText(gpa, text, range, options, sink);
-            return;
-        },
-        .borrowed => {},
-    }
-    const session = if (root) &self.core.root else self.core.sessionWith(agent.id) orelse return;
-    const journal = session.journal orelse return;
-    {
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        const open = blk: {
-            const guard = session.history_index.lock(io);
-            defer guard.unlock(io);
-            break :blk try journal.openBranch(gpa, arena_state.allocator(), guard.value);
-        };
-        if (open) |branch| {
-            _ = try replay_records.fromLines(gpa, io, branch.file, branch.lines, range, options, sink);
-            return;
-        }
-    }
-    const text = try journal.snapshot(gpa);
-    defer gpa.free(text);
-    if (text.len == 0) return;
-    _ = try replay_records.fromText(gpa, text, range, options, sink);
-}
-
-fn rangeOf(request: *const protocol.ReplayRequest) replay_records.Range {
-    return .{ .from = request.from, .to = request.to, .limit = request.limit };
-}
-
-fn replayOptions(self: *const Loop, call_id_prefix: []const u8) replay_records.Options {
-    return .{
-        .io = self.core.io,
-        .dir = self.core.session_dir,
-        .session_id = self.core.id,
-        .deferred = if (self.core.session_dir != null) &self.core.deferred else null,
-        .agent = if (call_id_prefix.len > 0) call_id_prefix else self.core.id,
-        .call_id_prefix = call_id_prefix,
-    };
 }
 
 /// Answers after the ui_attach hooks ran. The messages for the UI that
@@ -7826,6 +7737,7 @@ fn stop(self: *Loop) void {
     self.change_dir_abort.set(core.io);
     self.transcribe_abort.set(core.io);
     self.search_abort.set(core.io);
+    self.replay_abort.set(core.io);
     self.surface_view_abort.set(core.io);
     if (!self.quiescent_workers.idle()) self.armQuiescentGrace();
     self.abortAll();
@@ -8195,13 +8107,6 @@ fn respond(self: *Loop, reply: Reply, outcome: protocol.Response.Outcome) void {
     self.clients.respond(self.core.gpa, reply, outcome);
 }
 
-/// Replays entries of `agent` to `peer` only.
-fn replayTo(self: *Loop, peer: Peer, agent: *Node, request: *const protocol.ReplayRequest) void {
-    const prev = self.clients.focus(peer, agent.id, .full);
-    defer self.clients.unfocus(prev);
-    self.replay(agent, request, self.clients.streamOf(peer.serial, agent.id) orelse request.stream);
-}
-
 /// Subscribes the client to a live agent, or to every agent.
 fn subscribe(self: *Loop, reply: Reply, sub: protocol.Subscription) void {
     const gpa = self.core.gpa;
@@ -8269,27 +8174,229 @@ fn sendState(self: *Loop, agent: *Node) void {
     self.sendQueue(agent);
 }
 
-/// Replays a live or ended agent's transcript.
+const max_replay_workers: u32 = 8;
+
+/// Replays a live or ended agent's transcript on a worker task.
 fn handleReplay(self: *Loop, reply: Reply, req: *const protocol.ReplayRequest) void {
+    const core = self.core;
+    const gpa = core.gpa;
     if (self.agentWith(req.agent)) |agent| {
-        self.answer(reply, .replay);
-        self.replayTo(reply.to, agent, req);
+        const no_journal = switch (agent.session.state) {
+            .owned => |session| session.loaded and session.journal == null,
+            .borrowed => false,
+        };
+        if (no_journal) {
+            self.answer(reply, .replay);
+            const before = self.clients.focus(reply.to, agent.id, .full);
+            defer self.clients.unfocus(before);
+            self.send(.{ .replay_started = .{} });
+            if (req.limit != 0) {
+                const stream = self.clients.streamOf(reply.to.serial, agent.id) orelse req.stream;
+                self.replayLiveState(agent, stream);
+            }
+            self.send(.{ .replay_ended = .{} });
+            return;
+        }
+        if (self.replay_workers >= max_replay_workers) return self.fail(reply, .busy);
+        const root = agent.parent() == null;
+        const session = if (root) &core.root else core.sessionWith(agent.id) orelse
+            return self.fail(reply, .unknown_agent);
+        const task = self.createReplayTask(reply, agent.id, if (root) "" else agent.id, agent.number, req, true) catch
+            return self.fail(reply, .busy);
+        core.pinHistoryRead(session);
+        task.session = session;
+        self.workers.start(core.io, Core.runReplay, .{ core, task }) catch {
+            task.session = null;
+            core.endHistoryRead(session);
+            task.deinit(gpa);
+            return self.fail(reply, .busy);
+        };
+        self.replay_workers += 1;
         return;
     }
-    const io = self.core.io;
-    const file = self.agentFile(req.agent) orelse return self.fail(reply, .unknown_agent);
-    defer file.close(io);
-    self.answer(reply, .replay);
-    const before = self.clients.focus(reply.to, req.agent, .full);
-    defer self.clients.unfocus(before);
-    var sink: ReplaySink = .{ .loop = self };
-    const options = self.replayOptions(req.agent);
-    _ = replay_records.fromFile(self.core.gpa, io, file, rangeOf(req), options, &sink) catch |err| blk: {
-        self.cannotReplay(err);
-        break :blk protocol.ReplayPage{};
+    const number = parseTreeNumber(core.id, req.agent) orelse return self.fail(reply, .unknown_agent);
+    if (core.session_dir == null) return self.fail(reply, .unknown_agent);
+    if (self.replay_workers >= max_replay_workers) return self.fail(reply, .busy);
+    const task = self.createReplayTask(reply, req.agent, req.agent, number, req, false) catch
+        return self.fail(reply, .busy);
+    self.workers.start(core.io, Core.runReplay, .{ core, task }) catch {
+        task.deinit(gpa);
+        return self.fail(reply, .busy);
     };
-    if (sink.page == null) sink.start(.{});
-    self.send(.{ .replay_ended = sink.page orelse unreachable });
+    self.replay_workers += 1;
+}
+
+fn createReplayTask(
+    self: *Loop,
+    reply: Reply,
+    agent_id: []const u8,
+    call_id_prefix: []const u8,
+    number: ?u32,
+    req: *const protocol.ReplayRequest,
+    live: bool,
+) Allocator.Error!*Core.ReplayTask {
+    const gpa = self.core.gpa;
+    const task = try gpa.create(Core.ReplayTask);
+    task.* = .{
+        .arena = .init(gpa),
+        .reply = reply,
+        .range = .{ .from = req.from, .to = req.to, .limit = req.limit },
+        .stream = req.stream,
+        .tail = live and req.to == null and req.limit != 0,
+        .abort = &self.replay_abort,
+        .number = number,
+    };
+    errdefer task.deinit(gpa);
+    const arena = task.arena.allocator();
+    task.agent = try arena.dupe(u8, agent_id);
+    task.call_id_prefix = if (call_id_prefix.len == 0)
+        ""
+    else if (std.mem.eql(u8, call_id_prefix, agent_id))
+        task.agent
+    else
+        try arena.dupe(u8, call_id_prefix);
+    return task;
+}
+
+fn liveJournal(self: *const Loop, agent: *const Node) ?*Journal {
+    switch (agent.session.state) {
+        .owned => |session| if (!session.loaded) return null,
+        .borrowed => {},
+    }
+    return if (agent.parent() == null) self.core.root.journal else agent.journal;
+}
+
+fn atReplayTail(task: *const Core.ReplayTask) bool {
+    const page = task.page orelse return task.tail;
+    return task.tail and page.to == page.last;
+}
+
+fn unpinReplay(self: *Loop, task: *Core.ReplayTask) void {
+    if (task.session) |session| {
+        task.session = null;
+        self.core.endHistoryRead(session);
+    }
+}
+
+fn releaseReplay(self: *Loop, task: *Core.ReplayTask) void {
+    self.unpinReplay(task);
+    task.deinit(self.core.gpa);
+}
+
+fn settleReplayFrontier(self: *Loop, task: *Core.ReplayTask, agent: *Node) ?bool {
+    if (!task.opened_source) return false;
+    const journal = self.liveJournal(agent) orelse return false;
+    if (atReplayTail(task)) {
+        const missed_transcript = if (journal.last_transcript_id) |transcript_id|
+            if (task.worker_leaf) |seen| transcript_id > seen else true
+        else
+            false;
+        if (missed_transcript) {
+            if (self.ending or self.replay_abort.isSet()) return null;
+            self.retryReplay(task, agent);
+            return true;
+        }
+        if (journal.leaf) |leaf| {
+            if (task.page) |*page| {
+                const old_last = page.last;
+                page.last = leaf;
+                if (page.to == old_last) page.to = leaf;
+            }
+        }
+        return false;
+    }
+    if (journal.leaf) |leaf| {
+        if (task.page) |*page| {
+            page.last = @max(page.last orelse leaf, leaf);
+        }
+    }
+    return false;
+}
+
+fn finishReplay(self: *Loop, task: *Core.ReplayTask) void {
+    const gpa = self.core.gpa;
+    self.workers.ended();
+    assert(self.replay_workers > 0);
+    self.replay_workers -= 1;
+    task.passes += 1;
+
+    if (self.clients.connection(task.reply.to.serial) == null) return self.releaseReplay(task);
+    if (task.err) |err| {
+        if (err == error.UnknownAgent) {
+            self.fail(task.reply, .unknown_agent);
+            return self.releaseReplay(task);
+        }
+        if (err == error.Canceled or self.ending) {
+            self.fail(task.reply, .busy);
+            return self.releaseReplay(task);
+        }
+    } else if (self.ending) {
+        self.fail(task.reply, .busy);
+        return self.releaseReplay(task);
+    }
+
+    const live_agent = self.agentWith(task.agent);
+    if (task.err == null) if (live_agent) |agent| {
+        const settled = self.settleReplayFrontier(task, agent) orelse {
+            self.fail(task.reply, .busy);
+            return self.releaseReplay(task);
+        };
+        if (settled) return;
+    };
+
+    defer self.releaseReplay(task);
+    self.answer(task.reply, .replay);
+    const before = self.clients.focus(task.reply.to, task.agent, .full);
+    defer self.clients.unfocus(before);
+    if (task.err) |err| {
+        task.clearMessages(gpa);
+        task.page = null;
+        task.worker_leaf = null;
+        self.cannotReplay(err);
+    }
+    const page = task.page orelse protocol.ReplayPage{};
+    self.send(.{ .replay_started = page });
+    for (task.messages.items) |message| self.send(message);
+    task.messages.clearRetainingCapacity();
+    if (live_agent) |agent| {
+        if (task.range.limit != 0 and page.to == page.last) {
+            const stream = self.clients.streamOf(task.reply.to.serial, agent.id) orelse task.stream;
+            self.replayLiveState(agent, stream);
+        }
+    }
+    self.unpinReplay(task);
+    self.send(.{ .replay_ended = page });
+}
+
+fn retryReplay(self: *Loop, task: *Core.ReplayTask, agent: *Node) void {
+    const core = self.core;
+    const gpa = core.gpa;
+    const root = agent.parent() == null;
+    const session = if (root) &core.root else core.sessionWith(agent.id) orelse {
+        self.fail(task.reply, .unknown_agent);
+        return self.releaseReplay(task);
+    };
+    if (task.worker_leaf != null and task.bytes < Core.max_replay_delta_bytes) {
+        task.after_id = task.worker_leaf;
+    } else {
+        task.clearMessages(gpa);
+        task.hidden.clearRetainingCapacity();
+        task.after_id = null;
+        task.page = null;
+        task.worker_leaf = null;
+    }
+    task.err = null;
+    if (task.session == null) {
+        core.pinHistoryRead(session);
+        task.session = session;
+    } else {
+        assert(task.session == session);
+    }
+    self.workers.start(core.io, Core.runReplay, .{ core, task }) catch {
+        self.fail(task.reply, .busy);
+        return self.releaseReplay(task);
+    };
+    self.replay_workers += 1;
 }
 
 const max_search_workers: u32 = 4;
