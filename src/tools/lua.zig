@@ -5883,7 +5883,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-one") == null);
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-two") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    try testing.expect(desc.len < 7850);
+    try testing.expect(desc.len < 7900);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {

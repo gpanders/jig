@@ -33,7 +33,10 @@ fn lifecycle(status: ?Jobs.Status) Lifecycle {
 
 const JobData = struct {
     job: ?u32 = null,
+    tool: ?[]const u8 = null,
+    label: ?[]const u8 = null,
     status: ?Lifecycle = null,
+    elapsed: ?f64 = null,
     progress: ?[]const u8 = null,
     active_ago: ?f64 = null,
     result: ?std.json.Value = null,
@@ -50,7 +53,10 @@ const JobData = struct {
 pub const JobOutput = struct {
     text: []const u8,
     job: ?u32 = null,
+    tool: ?[]const u8 = null,
+    label: ?[]const u8 = null,
     status: ?Lifecycle = null,
+    elapsed: ?f64 = null,
     progress: ?[]const u8 = null,
     active_ago: ?f64 = null,
     details_json: []const u8 = "",
@@ -76,7 +82,10 @@ fn jobData(arena: Allocator, output: JobOutput) Allocator.Error!JobData {
         };
     return .{
         .job = output.job,
+        .tool = output.tool,
+        .label = output.label,
         .status = output.status,
+        .elapsed = output.elapsed,
         .progress = output.progress,
         .active_ago = output.active_ago,
         .result = result,
@@ -91,13 +100,240 @@ fn jobData(arena: Allocator, output: JobOutput) Allocator.Error!JobData {
     };
 }
 
-fn renderReport(arena: Allocator, _: []const u8, data: JobData) Allocator.Error!tools.RenderedResult {
+const quiet_warning_seconds: f64 = 30.0;
+const max_duration_seconds: f64 = 9999.0 * 3600.0;
+const no_jobs_text = "no background jobs";
+
+fn statusRole(status: Lifecycle, active_ago: ?f64) tools.content.Role {
+    return switch (status) {
+        .running => if (active_ago) |ago| (if (ago >= quiet_warning_seconds) .warning else .added) else .added,
+        .completed, .stopped => .muted,
+        .failed => .err,
+    };
+}
+
+fn formatDuration(buf: []u8, raw_seconds: f64) []const u8 {
+    const clamped = if (!std.math.isFinite(raw_seconds) or raw_seconds < 0)
+        0.0
+    else
+        @min(raw_seconds, max_duration_seconds);
+    if (clamped < 60.0) {
+        return std.mem.print(buf, "{d:.1}s", .{clamped}) catch "";
+    }
+    const whole: u64 = @intFromFloat(@round(clamped));
+    if (whole < 3600) {
+        return std.mem.print(buf, "{d}m {d:0>2}s", .{ whole / 60, whole % 60 }) catch "";
+    }
+    return std.mem.print(buf, "{d}h {d:0>2}m", .{ whole / 3600, (whole % 3600) / 60 }) catch "";
+}
+
+fn appendEscapedMarkdownCell(out: *std.ArrayList(u8), arena: Allocator, raw: []const u8) Allocator.Error!void {
+    for (raw) |c| {
+        switch (c) {
+            '\r', '\n' => try out.append(arena, ' '),
+            '\\', '`', '*', '_', '[', ']', '<', '>', '|' => {
+                try out.append(arena, '\\');
+                try out.append(arena, c);
+            },
+            else => try out.append(arena, c),
+        }
+    }
+}
+
+fn appendMarkdownTableHeader(md: *std.ArrayList(u8), arena: Allocator, cols: []const []const u8) Allocator.Error!void {
+    try md.append(arena, '|');
+    for (cols) |col| try md.print(arena, " {s} |", .{col});
+    try md.appendSlice(arena, "\n|");
+    for (cols) |_| try md.appendSlice(arena, " --- |");
+}
+
+fn distinctLabel(label: []const u8, raw_tool: []const u8, dotted_tool: []const u8) ?[]const u8 {
+    if (label.len == 0) return null;
+    if (std.mem.eql(u8, label, raw_tool) or std.mem.eql(u8, label, dotted_tool)) return null;
+    return label;
+}
+
+fn renderSingleSummary(arena: Allocator, data: JobData) Allocator.Error!tools.content.Content {
     const status = data.status orelse .running;
-    const body = data.body orelse try tools.CallOutput.render(arena, data);
+    const label_role = statusRole(status, data.active_ago);
+    const tail_role: tools.content.Role = if (status == .failed) .err else .muted;
+    var dur_buf: [32]u8 = undefined;
+    var ago_buf: [32]u8 = undefined;
+    var tail: std.ArrayList(u8) = .empty;
+    if (data.elapsed) |elapsed| {
+        try tail.print(arena, " \u{00b7} {s}", .{formatDuration(&dur_buf, elapsed)});
+    }
+    if (status == .running) {
+        if (data.active_ago) |ago| {
+            try tail.print(arena, " (active {s} ago)", .{formatDuration(&ago_buf, ago)});
+        }
+        if (data.progress) |progress| {
+            if (progress.len > 0) {
+                try tail.print(arena, " \u{00b7} {f}", .{std.unicode.fmtUtf8(progress)});
+            }
+        }
+    }
+    if (tail.items.len == 0) {
+        return tools.content.role(arena, @tagName(status), label_role);
+    }
+    return arena.dupe(tools.content.Span, &.{
+        .{ .text = @tagName(status), .style = .{ .role = label_role } },
+        .{ .text = tail.items, .style = .{ .role = tail_role } },
+    });
+}
+
+fn renderStatusBody(arena: Allocator, text: []const u8, data: JobData) Allocator.Error!tools.content.Body {
+    const id = data.job orelse return tools.content.plainBody(arena, text);
+    const status = data.status orelse .running;
+    const progress: ?[]const u8 = if (status == .running) blk: {
+        if (data.progress) |p| if (p.len > 0) break :blk p;
+        break :blk null;
+    } else null;
+    const active_ago: ?f64 = if (status == .running) data.active_ago else null;
+    var md: std.ArrayList(u8) = .empty;
+
+    const tool_name = data.tool orelse "";
+    const label = distinctLabel(data.label orelse "", tool_name, tool_name);
+    try md.appendSlice(arena, "**");
+    if (label) |shown_label| {
+        try appendEscapedMarkdownCell(&md, arena, shown_label);
+    } else {
+        try md.print(arena, "Job {d}", .{id});
+    }
+    try md.appendSlice(arena, "**");
+    if (tool_name.len > 0) try md.print(arena, " `{s}`", .{tool_name});
+    try md.appendSlice(arena, "\n\n");
+
+    var cols_buf: [4][]const u8 = undefined;
+    var col_count: usize = 0;
+    cols_buf[col_count] = "Status";
+    col_count += 1;
+    if (data.elapsed != null) {
+        cols_buf[col_count] = "Elapsed";
+        col_count += 1;
+    }
+    if (active_ago != null) {
+        cols_buf[col_count] = "Last active";
+        col_count += 1;
+    }
+    if (progress != null) {
+        cols_buf[col_count] = "Activity";
+        col_count += 1;
+    }
+    try appendMarkdownTableHeader(&md, arena, cols_buf[0..col_count]);
+
+    var dur_buf: [32]u8 = undefined;
+    var ago_buf: [32]u8 = undefined;
+    try md.print(arena, "\n| {s} |", .{@tagName(status)});
+    if (data.elapsed) |elapsed| try md.print(arena, " {s} |", .{formatDuration(&dur_buf, elapsed)});
+    if (active_ago) |ago| try md.print(arena, " {s} ago |", .{formatDuration(&ago_buf, ago)});
+    if (progress) |p| {
+        try md.appendSlice(arena, " ");
+        try appendEscapedMarkdownCell(&md, arena, p);
+        try md.appendSlice(arena, " |");
+    }
+    return tools.content.markdownBody(arena, md.items);
+}
+
+fn renderReport(arena: Allocator, text: []const u8, data: JobData) Allocator.Error!tools.RenderedResult {
+    const rendered = data.body orelse try tools.CallOutput.render(arena, data);
+    const body = if (rendered.len > 0) rendered else try renderStatusBody(arena, text, data);
     return .{
-        .summary = try tools.content.role(arena, @tagName(status), if (status == .failed) .err else .muted),
+        .summary = try renderSingleSummary(arena, data),
         .body = body,
     };
+}
+
+fn renderListSummaryFromText(arena: Allocator, listed: []const u8) Allocator.Error!tools.content.Content {
+    if (std.mem.eql(u8, listed, no_jobs_text)) return tools.content.role(arena, "no jobs", .muted);
+    var running: usize = 0;
+    var completed: usize = 0;
+    var failed: usize = 0;
+    var stopped: usize = 0;
+    var lines = std.mem.splitScalar(u8, listed, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "): running (") != null) {
+            running += 1;
+        } else if (std.mem.find(u8, line, " completed after ") != null) {
+            completed += 1;
+        } else if (std.mem.find(u8, line, " failed after ") != null) {
+            failed += 1;
+        } else if (std.mem.find(u8, line, " was stopped after ") != null) {
+            stopped += 1;
+        }
+    }
+    var spans: std.ArrayList(tools.content.Span) = .empty;
+    const parts = [_]struct { count: usize, label: []const u8, role: tools.content.Role }{
+        .{ .count = running, .label = "running", .role = .added },
+        .{ .count = completed, .label = "completed", .role = .muted },
+        .{ .count = failed, .label = "failed", .role = .err },
+        .{ .count = stopped, .label = "stopped", .role = .muted },
+    };
+    for (parts) |part| {
+        if (part.count == 0) continue;
+        if (spans.items.len > 0) {
+            try spans.append(arena, .{ .text = " \u{00b7} ", .style = .{ .role = .muted } });
+        }
+        try spans.append(arena, .{
+            .text = try arena.print("{d} {s}", .{ part.count, part.label }),
+            .style = .{ .role = part.role },
+        });
+    }
+    if (spans.items.len == 0) {
+        const count = 1 + std.mem.countScalar(u8, listed, '\n');
+        const label = try arena.print("{d} {s}", .{ count, if (count == 1) "job" else "jobs" });
+        return tools.content.role(arena, label, .muted);
+    }
+    return spans.items;
+}
+
+fn renderListBody(
+    arena: Allocator,
+    listed: []const Jobs.Summary,
+    dotted_tools: []const []const u8,
+) Allocator.Error!tools.content.Body {
+    if (listed.len == 0) return tools.content.markdownBody(arena, "No background jobs.");
+    var any_active = false;
+    for (listed) |info| {
+        if (info.since_activity_ms != null) {
+            any_active = true;
+            break;
+        }
+    }
+    var md: std.ArrayList(u8) = .empty;
+    const with_active = [_][]const u8{ "Job", "Tool", "Status", "Elapsed", "Active", "Detail" };
+    const without_active = [_][]const u8{ "Job", "Tool", "Status", "Elapsed", "Detail" };
+    try appendMarkdownTableHeader(&md, arena, if (any_active) &with_active else &without_active);
+    var dur_buf: [32]u8 = undefined;
+    var ago_buf: [32]u8 = undefined;
+    for (listed, dotted_tools) |info, tool_name| {
+        const status = lifecycle(info.status);
+        try md.print(arena, "\n| **#{d}** | `{s}` | {s} | {s} |", .{
+            info.id,
+            tool_name,
+            @tagName(status),
+            formatDuration(&dur_buf, secondsOf(info.elapsed_ms)),
+        });
+        if (any_active) {
+            if (info.since_activity_ms) |ms| {
+                try md.print(arena, " {s} ago |", .{formatDuration(&ago_buf, secondsOf(ms))});
+            } else {
+                try md.appendSlice(arena, " \u{2014} |");
+            }
+        }
+        const detail = if (info.progress.len > 0)
+            info.progress
+        else
+            distinctLabel(info.label, info.tool, tool_name) orelse "";
+        try md.appendSlice(arena, " ");
+        if (detail.len > 0) {
+            try appendEscapedMarkdownCell(&md, arena, detail);
+        } else {
+            try md.appendSlice(arena, "\u{2014}");
+        }
+        try md.appendSlice(arena, " |");
+    }
+    return tools.content.markdownBody(arena, md.items);
 }
 
 fn invalid(detail: tools.Detail, message: []const u8) error{InvalidArguments} {
@@ -135,15 +371,9 @@ pub const status_tool = struct {
     pub fn renderResult(arena: Allocator, text: []const u8, data: Data) Allocator.Error!tools.RenderedResult {
         if (data.job != null) return renderReport(arena, text, data);
         const listed = data.output orelse text;
-        const summary = if (std.mem.eql(u8, listed, "no background jobs"))
-            "no jobs"
-        else blk: {
-            const count = 1 + std.mem.countScalar(u8, listed, '\n');
-            break :blk try arena.print("{d} {s}", .{ count, if (count == 1) "job" else "jobs" });
-        };
         return .{
-            .summary = try tools.content.role(arena, summary, .muted),
-            .body = try tools.content.plainBody(arena, listed),
+            .summary = try renderListSummaryFromText(arena, listed),
+            .body = data.body orelse try tools.content.plainBody(arena, listed),
         };
     }
 
@@ -362,13 +592,15 @@ fn formatRunningLine(
 }
 
 fn formatStatus(arena: Allocator, info: Jobs.Summary) !JobOutput {
+    const tool_name = try protocol.dottedToolName(arena, info.tool);
+    const elapsed = secondsOf(info.elapsed_ms);
     var line_buffer: [256]u8 = undefined;
     const text = if (info.status) |ended|
-        try arena.print("[{s}]", .{statusLine(&line_buffer, info.id, ended, secondsOf(info.elapsed_ms))})
+        try arena.print("[{s}]", .{statusLine(&line_buffer, info.id, ended, elapsed)})
     else
         try formatRunningLine(
             arena,
-            try arena.print("job {d} ({s}) is running", .{ info.id, info.tool }),
+            try arena.print("job {d} ({s}) is running", .{ info.id, tool_name }),
             info.elapsed_ms,
             info.since_activity_ms,
             info.progress,
@@ -376,7 +608,10 @@ fn formatStatus(arena: Allocator, info: Jobs.Summary) !JobOutput {
     return .{
         .text = text,
         .job = info.id,
+        .tool = tool_name,
+        .label = distinctLabel(info.label, info.tool, tool_name),
         .status = lifecycle(info.status),
+        .elapsed = elapsed,
         .progress = if (info.progress.len > 0) info.progress else null,
         .active_ago = optionalSeconds(info.since_activity_ms),
     };
@@ -384,10 +619,15 @@ fn formatStatus(arena: Allocator, info: Jobs.Summary) !JobOutput {
 
 fn formatList(arena: Allocator, listed: []const Jobs.Summary) !JobOutput {
     if (listed.len == 0) {
-        return .{ .text = "no background jobs" };
+        return .{ .text = no_jobs_text, .body = try renderListBody(arena, listed, &.{}) };
     }
+    const dotted_tools = try arena.alloc([]const u8, listed.len);
+    for (listed, dotted_tools) |info, *slot| {
+        slot.* = try protocol.dottedToolName(arena, info.tool);
+    }
+    const body = try renderListBody(arena, listed, dotted_tools);
     var out: std.ArrayList(u8) = .empty;
-    for (listed, 0..) |info, index| {
+    for (listed, dotted_tools, 0..) |info, tool_name, index| {
         if (index > 0) try out.append(arena, '\n');
         const seconds = secondsOf(info.elapsed_ms);
         if (info.status) |ended| {
@@ -395,10 +635,10 @@ fn formatList(arena: Allocator, listed: []const Jobs.Summary) !JobOutput {
             try out.print(
                 arena,
                 "{s} ({s})",
-                .{ statusLine(&line_buffer, info.id, ended, seconds), info.tool },
+                .{ statusLine(&line_buffer, info.id, ended, seconds), tool_name },
             );
         } else {
-            try out.print(arena, "job {d} ({s}): running ({d:.2}s", .{ info.id, info.tool, seconds });
+            try out.print(arena, "job {d} ({s}): running ({d:.2}s", .{ info.id, tool_name, seconds });
             if (info.since_activity_ms) |ms| {
                 try out.print(arena, ", active {d:.2}s ago", .{secondsOf(ms)});
             }
@@ -408,7 +648,7 @@ fn formatList(arena: Allocator, listed: []const Jobs.Summary) !JobOutput {
             }
         }
     }
-    return .{ .text = out.items };
+    return .{ .text = out.items, .body = body };
 }
 
 fn formatReport(
@@ -417,10 +657,12 @@ fn formatReport(
     report: Jobs.Report,
     override_line: ?[]const u8,
 ) !JobOutput {
+    const tool_name = try protocol.dottedToolName(arena, report.tool);
+    const elapsed = secondsOf(report.elapsed_ms);
     var line_buffer: [256]u8 = undefined;
     const line = override_line orelse if (report.status) |ended|
         try arena.print("[{s}{s}]", .{
-            statusLine(&line_buffer, id, ended, secondsOf(report.elapsed_ms)),
+            statusLine(&line_buffer, id, ended, elapsed),
             if (report.incomplete) Jobs.incomplete_note else "",
         })
     else
@@ -448,7 +690,10 @@ fn formatReport(
         else
             &.{},
         .job = id,
+        .tool = tool_name,
+        .label = distinctLabel(report.label, report.tool, tool_name),
         .status = lifecycle(report.status),
+        .elapsed = elapsed,
         .progress = if (report.progress.len > 0) report.progress else null,
         .active_ago = optionalSeconds(report.since_activity_ms),
     };
@@ -745,6 +990,7 @@ pub const Jobs = struct {
     pub const Report = struct {
         details_json: []const u8 = "",
         tool: []const u8,
+        label: []const u8 = "",
         progress: []const u8 = "",
         /// The output since the last read, at most `max_read` bytes of its end.
         text: []const u8,
@@ -2518,6 +2764,7 @@ const Job = struct {
             if (self.has_outcome_body) body = try tools.content.dupeBody(arena, self.end_body);
         }
         const tool_name = try arena.dupe(u8, self.tool);
+        const label = try arena.dupe(u8, self.label);
         const progress = try arena.dupe(u8, self.progress);
         const file = if (self.spilled) |found|
             try owned.dupe(arena, found)
@@ -2532,6 +2779,7 @@ const Job = struct {
         if (self.status != null and lost + skip == 0) self.result_read = true;
         return .{
             .tool = tool_name,
+            .label = label,
             .progress = progress,
             .text = text,
             .omitted = lost + skip,
@@ -3112,14 +3360,17 @@ test "only an explicit background flag launches a single-stage call" {
     const listed = reg.call(ctx, arena, "job__status", "{}");
     try testing.expect(!listed.is_error);
     try testing.expect(std.mem.find(u8, listed.text, "job 1") != null);
-    try testing.expectEqualStrings("1 job", try tools.content.plain(arena, listed.summary));
+    try testing.expectEqualStrings("1 completed", try tools.content.plain(arena, listed.summary));
     try testing.expectEqual(tools.content.Role.muted, listed.summary[0].style.role);
-    try testing.expectEqualStrings(listed.text, listed.body[0].bundle.plain().?);
+    try testing.expectStringStartsWith(
+        listed.body[0].bundle.markdown().?,
+        "| Job | Tool | Status | Elapsed | Detail |",
+    );
 
     const empty_list = reg.call(other_ctx, arena, "job__status", "{}");
     try testing.expectEqualStrings("no jobs", try tools.content.plain(arena, empty_list.summary));
     try testing.expectEqual(tools.content.Role.muted, empty_list.summary[0].style.role);
-    try testing.expectEqualStrings("no background jobs", empty_list.body[0].bundle.plain().?);
+    try testing.expectEqualStrings("No background jobs.", empty_list.body[0].bundle.markdown().?);
 
     const omitted = reg.call(ctx, arena, "always_bg", "{}");
     try testing.expectEqualStrings("args={}", omitted.text);
@@ -3265,7 +3516,11 @@ test "a wait on a running job times out and job__stop ends it" {
 
     try testing.expect(!reg.call(ctx, arena, "hold", "{\"background\":true}").is_error);
     const pending = reg.call(ctx, arena, "job__status", "{\"id\":1}");
-    try testing.expectEqualStrings("{\"job\":1,\"status\":\"running\"}", pending.details_json);
+    const pending_json = try std.json.parseFromSliceLeaky(std.json.Value, arena, pending.details_json, .{});
+    try testing.expectEqual(@as(i64, 1), pending_json.object.get("job").?.integer);
+    try testing.expectEqualStrings("running", pending_json.object.get("status").?.string);
+    try testing.expectEqualStrings("hold", pending_json.object.get("tool").?.string);
+    try testing.expect(pending_json.object.get("elapsed") != null);
     const timed = (try jobs.wait(arena, "s", 1, 20, &abort, null)).?;
     try testing.expect(timed.timed_out);
     try testing.expect(timed.report.status == null);
@@ -3503,7 +3758,10 @@ test "job output and wait forward the underlying tool's rich MIME body" {
     // A second output read after the result was already consumed does not repeat the body.
     const again = reg.call(ctx, arena, "job__output", "{\"id\":1}");
     try testing.expect(!again.is_error);
-    try testing.expect(again.body.len == 0 or again.body[0].bundle.markdown() == null);
+    try testing.expectEqual(@as(usize, 1), again.body.len);
+    const again_md = again.body[0].bundle.markdown().?;
+    try testing.expectStringStartsWith(again_md, "**Job 1** `md`");
+    try testing.expect(std.mem.find(u8, again_md, "**bold** reply") == null);
 
     // action=wait on job 2 also preserves its diff MIME body.
     const waited = reg.call(ctx, arena, "job__wait", "{\"id\":2,\"timeout\":5}");
@@ -3734,7 +3992,7 @@ test "job__status, job__output, and job__wait report live progress and activity 
         var runner: Runner = .{ .done = &done };
         const id = try jobs.startTask("a1", .{
             .call_id = "c1",
-            .tool = "worker",
+            .tool = "my__worker",
             .label = "run task",
             .started = Io.Clock.awake.now(io),
             .state = &runner,
@@ -3758,6 +4016,12 @@ test "job__status, job__output, and job__wait report live progress and activity 
         const before = reg.call(ctx, arena, "job__status", "{\"id\":1}");
         try testing.expect(!before.is_error);
         try testing.expect(std.mem.find(u8, before.text, "active ") == null);
+        try testing.expectEqualStrings("running \u{00b7} 2.0s", try tools.content.plain(arena, before.summary));
+        try testing.expectEqual(tools.content.Role.added, before.summary[0].style.role);
+        try testing.expectEqualStrings(
+            "**run task** `my.worker`\n\n| Status | Elapsed |\n| --- | --- |\n| running | 2.0s |",
+            before.body[0].bundle.markdown().?,
+        );
         const before_json = try std.json.parseFromSliceLeaky(std.json.Value, arena, before.details_json, .{});
         try testing.expect(before_json.object.get("progress") == null);
         try testing.expect(before_json.object.get("active_ago") == null);
@@ -3777,19 +4041,49 @@ test "job__status, job__output, and job__wait report live progress and activity 
         }.get;
 
         const single = reg.call(ctx, arena, "job__status", "{\"id\":1}");
+        try testing.expect(std.mem.find(u8, single.text, "(my.worker)") != null);
         try testing.expect(std.mem.find(u8, single.text, "active 3.00s ago") != null);
         try testing.expect(std.mem.find(u8, single.text, "phase 1") != null);
+        try testing.expectEqualStrings(
+            "running \u{00b7} 5.0s (active 3.0s ago) \u{00b7} phase 1",
+            try tools.content.plain(arena, single.summary),
+        );
+        try testing.expectEqual(@as(usize, 1), single.body.len);
+        try testing.expectEqualStrings(
+            "**run task** `my.worker`\n\n| Status | Elapsed | Last active | Activity |\n" ++
+                "| --- | --- | --- | --- |\n| running | 5.0s | 3.0s ago | phase 1 |",
+            single.body[0].bundle.markdown().?,
+        );
         const single_json = try std.json.parseFromSliceLeaky(std.json.Value, arena, single.details_json, .{});
+        try testing.expectEqualStrings("my.worker", single_json.object.get("tool").?.string);
         try testing.expectEqualStrings("phase 1", single_json.object.get("progress").?.string);
         try testing.expectApproxEqAbs(@as(f64, 3.0), asFloat(single_json.object.get("active_ago").?), 0.05);
 
         const listed = reg.call(ctx, arena, "job__status", "{}");
+        try testing.expect(std.mem.find(u8, listed.text, "(my.worker)") != null);
         try testing.expect(std.mem.find(u8, listed.text, "active 3.00s ago") != null);
         try testing.expect(std.mem.find(u8, listed.text, "phase 1") != null);
+        try testing.expectEqualStrings("1 running", try tools.content.plain(arena, listed.summary));
+        try testing.expectEqualStrings(
+            "| Job | Tool | Status | Elapsed | Active | Detail |\n" ++
+                "| --- | --- | --- | --- | --- | --- |\n" ++
+                "| **#1** | `my.worker` | running | 5.0s | 3.0s ago | phase 1 |",
+            listed.body[0].bundle.markdown().?,
+        );
 
         const out = reg.call(ctx, arena, "job__output", "{\"id\":1}");
         try testing.expect(std.mem.find(u8, out.text, "active 3.00s ago") != null);
         try testing.expect(std.mem.find(u8, out.text, "phase 1") != null);
+        try testing.expectEqualStrings(
+            "running \u{00b7} 5.0s (active 3.0s ago) \u{00b7} phase 1",
+            try tools.content.plain(arena, out.summary),
+        );
+        try testing.expectEqual(@as(usize, 1), out.body.len);
+        try testing.expectEqualStrings(
+            "**run task** `my.worker`\n\n| Status | Elapsed | Last active | Activity |\n" ++
+                "| --- | --- | --- | --- |\n| running | 5.0s | 3.0s ago | phase 1 |",
+            out.body[0].bundle.markdown().?,
+        );
         const out_json = try std.json.parseFromSliceLeaky(std.json.Value, arena, out.details_json, .{});
         try testing.expectEqualStrings("phase 1", out_json.object.get("progress").?.string);
         try testing.expectApproxEqAbs(@as(f64, 3.0), asFloat(out_json.object.get("active_ago").?), 0.05);
@@ -3806,10 +4100,113 @@ test "job__status, job__output, and job__wait report live progress and activity 
 
         done.set(io);
         const finished = reg.call(ctx, arena, "job__wait", "{\"id\":1,\"timeout\":5}");
+        try testing.expectEqualStrings(
+            "completed \u{00b7} 6.0s",
+            try tools.content.plain(arena, finished.summary),
+        );
+        try testing.expectEqualStrings(
+            "**run task** `my.worker`\n\n| Status | Elapsed |\n| --- | --- |\n| completed | 6.0s |",
+            finished.body[0].bundle.markdown().?,
+        );
         const finished_json = try std.json.parseFromSliceLeaky(std.json.Value, arena, finished.details_json, .{});
         try testing.expect(finished_json.object.get("progress") == null);
         try testing.expect(finished_json.object.get("active_ago") == null);
     }
+}
+
+test "job status rendering formats durations, escapes Markdown, warns when quiet, and replays cleanly" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("0.0s", formatDuration(&buf, -5.0));
+    try testing.expectEqualStrings("0.0s", formatDuration(&buf, std.math.nan(f64)));
+    try testing.expectEqualStrings("0.0s", formatDuration(&buf, std.math.inf(f64)));
+    try testing.expectEqualStrings("59.9s", formatDuration(&buf, 59.9));
+    try testing.expectEqualStrings("1m 00s", formatDuration(&buf, 60.0));
+    try testing.expectEqualStrings("2m 14s", formatDuration(&buf, 134.2));
+    try testing.expectEqualStrings("1h 05m", formatDuration(&buf, 3900.0));
+    try testing.expectEqualStrings("9999h 00m", formatDuration(&buf, 1e30));
+
+    const quiet = try renderReport(arena, "", .{
+        .job = 3,
+        .tool = "my.worker",
+        .label = "check | `a` *b*\nc",
+        .status = .running,
+        .elapsed = 134.2,
+        .active_ago = 35.0,
+        .progress = "step 2 \u{00b7} read_file | *all*",
+    });
+    try testing.expectEqual(tools.content.Role.warning, quiet.summary[0].style.role);
+    try testing.expectEqualStrings(
+        "running \u{00b7} 2m 14s (active 35.0s ago) \u{00b7} step 2 \u{00b7} read_file | *all*",
+        try tools.content.plain(arena, quiet.summary),
+    );
+    try testing.expectEqualStrings(
+        "**check \\| \\`a\\` \\*b\\* c** `my.worker`\n\n" ++
+            "| Status | Elapsed | Last active | Activity |\n" ++
+            "| --- | --- | --- | --- |\n" ++
+            "| running | 2m 14s | 35.0s ago | step 2 \u{00b7} read\\_file \\| \\*all\\* |",
+        quiet.body[0].bundle.markdown().?,
+    );
+
+    const raw_label = try formatStatus(arena, .{
+        .id = 4,
+        .tool = "my__worker",
+        .label = "my__worker",
+        .status = null,
+        .elapsed_ms = 1200,
+    });
+    try testing.expect(raw_label.label == null);
+    const raw_rendered = try renderReport(arena, raw_label.text, try jobData(arena, raw_label));
+    try testing.expectStringStartsWith(raw_rendered.body[0].bundle.markdown().?, "**Job 4** `my.worker`");
+
+    const stopped = try renderReport(arena, "stopped job 5", .{ .job = 5, .status = .stopped });
+    try testing.expectEqualStrings("stopped", try tools.content.plain(arena, stopped.summary));
+    try testing.expectEqualStrings(
+        "**Job 5**\n\n| Status |\n| --- |\n| stopped |",
+        stopped.body[0].bundle.markdown().?,
+    );
+
+    const legacy = try renderReport(arena, "[job 6 is running, elapsed 1.00s]", .{ .job = 6, .status = .running });
+    try testing.expectEqualStrings("running", try tools.content.plain(arena, legacy.summary));
+    try testing.expectEqualStrings(
+        "**Job 6**\n\n| Status |\n| --- |\n| running |",
+        legacy.body[0].bundle.markdown().?,
+    );
+
+    const mixed_text =
+        "job 1 (bash): running (5.00s, active 1.00s ago)\n" ++
+        "job 2 completed after 4.00s (agent.spawn)\n" ++
+        "job 3 failed after 2.00s (bash)\n" ++
+        "job 4 was stopped after 1.00s (bash)";
+    const mixed_summary = try renderListSummaryFromText(arena, mixed_text);
+    try testing.expectEqualStrings(
+        "1 running \u{00b7} 1 completed \u{00b7} 1 failed \u{00b7} 1 stopped",
+        try tools.content.plain(arena, mixed_summary),
+    );
+
+    const list_out = try formatList(arena, &.{
+        .{ .id = 1, .tool = "my__worker", .label = "my__worker", .status = null, .elapsed_ms = 5000 },
+    });
+    const list_json = try std.json.Stringify.valueAlloc(arena, try jobData(arena, list_out), .{
+        .emit_null_optional_fields = false,
+    });
+    const parsed_list = try std.json.parseFromSliceLeaky(
+        status_tool.Data,
+        arena,
+        list_json,
+        .{ .ignore_unknown_fields = true },
+    );
+    const replayed_list = try status_tool.renderResult(arena, list_out.text, parsed_list);
+    try testing.expectEqualStrings("1 running", try tools.content.plain(arena, replayed_list.summary));
+    try testing.expectEqualStrings(
+        "| Job | Tool | Status | Elapsed | Detail |\n| --- | --- | --- | --- | --- |\n" ++
+            "| **#1** | `my.worker` | running | 5.0s | \u{2014} |",
+        replayed_list.body[0].bundle.markdown().?,
+    );
 }
 
 test "Jobs.setMaxRunning caps concurrent running jobs and frees capacity on completion" {

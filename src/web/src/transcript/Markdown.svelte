@@ -56,11 +56,12 @@
   .md :global(blockquote) { border-left: 3px solid var(--line); padding-left: 12px; color: var(--muted); }
   .md :global(hr) { border: 0; border-top: 1px solid var(--line); margin: 1em 0; }
   .md :global(table) { border-collapse: collapse; font-size: .92em; display: block; overflow-x: auto; overflow-wrap: normal; }
-  .md :global(:is(th, td)) { border: 1px solid var(--line); padding: 4px 9px; text-align: left; }
+  .md :global(:is(th, td)) { border-bottom: 1px solid var(--line); padding: 5px 12px 5px 0; text-align: left; }
+  .md :global(tr:last-child td) { border-bottom: 0; }
   .md :global(img) { max-width: 100%; }
   .md :global([align="center"]) { text-align: center; }
   .md :global([align="right"]) { text-align: right; }
-  .md :global(th) { background: var(--soft); font-weight: 600; }
+  .md :global(th) { font-size: .88em; font-weight: 600; color: var(--muted); padding-top: 2px; padding-bottom: 6px; }
   .md :global(:not(pre) > code) {
     font-family: var(--mono); font-size: .86em; color: var(--code); background: var(--code-bg);
     padding: 1px 5px; border-radius: 4px;
