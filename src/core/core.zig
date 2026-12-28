@@ -22112,7 +22112,7 @@ test "an ephemeral agent waits for active history reads without blocking and dro
         core.endHistoryRead(reader_session);
         try waitForAgents(&harness, 1);
         try harness.log.waitFor(.agent_removed, 1);
-        try testing.expectEqual(0, core.jobs.entries.count());
+        try testing.expectEqual(0, core.jobs.state.inner.entries.count());
 
         const empty_model = core.classify(arena, .{ .query = .{
             .model = "",

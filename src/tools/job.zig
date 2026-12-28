@@ -708,27 +708,30 @@ pub const max_event_result = 16 * 1024;
 pub const max_ended_jobs = 16;
 
 pub const Jobs = struct {
+    const State = struct {
+        /// Insertion-ordered map from job id to job, so the oldest ended entry for
+        /// an agent is its first ended match.
+        entries: std.array_hash_map.Auto(u32, *Job) = .empty,
+        next_id: u32 = 1,
+        /// Maximum running background jobs across the session. Null means unlimited.
+        max_running: ?u32 = null,
+        /// Receives each job that ended, on the job's task. Set it with `listen`.
+        ended: ?Ended = null,
+        /// How many end reports are on their way to `ended`.
+        sending: usize = 0,
+        /// Set when an ephemeral agent waits for its jobs to settle or lose waiters.
+        removal_waiting: bool = false,
+        preparation_failed: bool = false,
+    };
+
     gpa: Allocator,
     io: Io,
     /// Held briefly by job tasks and by callers that read or manage them.
-    mutex: Locked(void) = .init({}),
-    /// Insertion-ordered map from job id to job, so the oldest ended entry for
-    /// an agent is its first ended match.
-    entries: std.array_hash_map.Auto(u32, *Job) = .empty,
-    next_id: u32 = 1,
-    /// Maximum running background jobs across the session. Null means unlimited.
-    max_running: ?u32 = null,
-    /// Receives each job that ended, on the job's task. Set it with `listen`.
-    ended: ?Ended = null,
-    /// How many end reports are on their way to `ended`.
-    sending: usize = 0,
-    /// Set when an ephemeral agent waits for its jobs to settle or lose waiters.
-    removal_waiting: bool = false,
+    state: Locked(State) = .init(.{}),
     /// Set during graceful restart once non-yieldable work is clear so
     /// yieldable jobs unwind cleanly at their next leaf wait primitive.
     restart_yield: Latch = .{},
     preparation: Latch = .{},
-    preparation_failed: bool = false,
     /// Set while a non-forced restart waits for jobs to reach safe wait points.
     watch_safe_wait: std.atomic.Value(bool) = .init(false),
 
@@ -852,7 +855,7 @@ pub const Jobs = struct {
         /// restart still resumes it from the state of its last step.
         pub fn endStages(self: Handle) void {
             const jobs = self.job.jobs;
-            const guard = jobs.mutex.lock(jobs.io);
+            const guard = jobs.state.lock(jobs.io);
             defer guard.unlock(jobs.io);
             self.job.steps_ended = true;
         }
@@ -862,14 +865,14 @@ pub const Jobs = struct {
         pub fn discardCheckpoint(self: Handle) void {
             const jobs = self.job.jobs;
             const old_state, const old_output = blk: {
-                const guard = jobs.mutex.lock(jobs.io);
+                const guard = jobs.state.lock(jobs.io);
                 defer guard.unlock(jobs.io);
                 const prev_state = self.job.next_state;
                 const prev_output = self.job.next_output;
                 self.job.next_state = "";
                 self.job.next_output = "";
                 if (self.job.resumable and jobs.preparation.isSet() and !self.job.stopping) {
-                    jobs.preparation_failed = true;
+                    guard.value.preparation_failed = true;
                 }
                 self.job.steps_ended = true;
                 break :blk .{ prev_state, prev_output };
@@ -891,7 +894,7 @@ pub const Jobs = struct {
             errdefer jobs.gpa.free(copy_state);
             const copy_output = if (output.len > 0) try jobs.gpa.dupe(u8, output) else "";
             const old_state, const old_output, const park = blk: {
-                const guard = jobs.mutex.lock(jobs.io);
+                const guard = jobs.state.lock(jobs.io);
                 defer guard.unlock(jobs.io);
                 const prev_state = self.job.next_state;
                 const prev_output = self.job.next_output;
@@ -1022,22 +1025,22 @@ pub const Jobs = struct {
 
     /// Sets the maximum number of concurrently running jobs (null for unlimited).
     pub fn setMaxRunning(self: *Jobs, limit: ?u32) void {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        self.max_running = limit;
+        guard.value.max_running = limit;
     }
 
     /// Returns whether another running job fits under `max_running`.
     pub fn hasCapacity(self: *Jobs) bool {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        const limit = self.max_running orelse return true;
-        return self.runningCountLocked() < limit;
+        const limit = guard.value.max_running orelse return true;
+        return runningCountLocked(guard.value) < limit;
     }
 
-    fn runningCountLocked(self: *const Jobs) u32 {
+    fn runningCountLocked(state: *const State) u32 {
         var count: u32 = 0;
-        for (self.entries.values()) |entry| {
+        for (state.entries.values()) |entry| {
             if (entry.status == null) count += 1;
         }
         return count;
@@ -1048,10 +1051,10 @@ pub const Jobs = struct {
     pub fn shutdown(self: *Jobs) void {
         while (true) {
             const job = next: {
-                const guard = self.mutex.lock(self.io);
+                const guard = self.state.lock(self.io);
                 defer guard.unlock(self.io);
-                if (self.entries.count() == 0) break :next null;
-                const entry = self.entries.pop().?;
+                if (guard.value.entries.count() == 0) break :next null;
+                const entry = guard.value.entries.pop().?;
                 stopLocked(self.io, entry.value);
                 break :next entry.value;
             } orelse break;
@@ -1062,7 +1065,7 @@ pub const Jobs = struct {
     /// Ends every job that still runs and frees them all.
     pub fn deinit(self: *Jobs) void {
         self.shutdown();
-        self.entries.deinit(self.gpa);
+        self.state.inner.entries.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -1166,10 +1169,10 @@ pub const Jobs = struct {
     /// step, or whose last continue stage returned before their end reached
     /// the agent.
     pub fn continuing(self: *Jobs, arena: Allocator, agent_id: []const u8) Allocator.Error![]const Continuing {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
         var out: std.ArrayList(Continuing) = .empty;
-        for (self.entries.values()) |job| {
+        for (guard.value.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
             if (job.next_state.len == 0) continue;
             if (!std.mem.eql(u8, job.agent_id, agent_id)) continue;
@@ -1191,9 +1194,9 @@ pub const Jobs = struct {
     /// `resumeCall` keeps it.
     pub fn reserveId(self: *Jobs, id: u32) void {
         if (id == 0 or id == std.math.maxInt(u32)) return;
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        self.next_id = @max(self.next_id, id +| 1);
+        guard.value.next_id = @max(guard.value.next_id, id +| 1);
     }
 
     /// Starts a job with the id of `resumed` that runs the continue stage of
@@ -1501,37 +1504,39 @@ pub const Jobs = struct {
     /// notify of the start. Leaves `job.ready` unset so `startTask` notifies
     /// observers before the worker task can emit output or finish.
     fn reserveSlot(self: *Jobs, job: *Job, response: ?*Response) Error!?Ended {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        if (self.max_running) |limit| {
-            if (self.runningCountLocked() >= limit) return error.TooManyJobs;
+        if (guard.value.max_running) |limit| {
+            if (runningCountLocked(guard.value) >= limit) return error.TooManyJobs;
         }
-        try self.entries.ensureUnusedCapacity(self.gpa, 1);
-        const chosen = if (job.id != 0 and job.id != std.math.maxInt(u32) and !self.entries.contains(job.id))
+        try guard.value.entries.ensureUnusedCapacity(self.gpa, 1);
+        const chosen = if (job.id != 0 and job.id != std.math.maxInt(u32) and !guard.value.entries.contains(job.id))
             job.id
         else
-            self.next_id;
-        if (chosen == 0 or chosen == std.math.maxInt(u32) or self.entries.contains(chosen)) return error.InvalidId;
+            guard.value.next_id;
+        if (chosen == 0 or chosen == std.math.maxInt(u32) or guard.value.entries.contains(chosen)) {
+            return error.InvalidId;
+        }
         job.id = chosen;
         if (response) |reply| try reply.prepare(chosen);
         job.task = try self.io.concurrent(Job.runTask, .{job});
         job.has_task = true;
-        self.next_id = @max(self.next_id, chosen +| 1);
-        self.entries.putAssumeCapacity(job.id, job);
-        const ended = self.ended orelse return null;
+        guard.value.next_id = @max(guard.value.next_id, chosen +| 1);
+        guard.value.entries.putAssumeCapacity(job.id, job);
+        const ended = guard.value.ended orelse return null;
         if (ended.on_start == null) return null;
-        self.sending += 1;
+        guard.value.sending += 1;
         return ended;
     }
 
     /// Removes the oldest settled ended job of `agent_id` once it has more than
     /// `max_ended_jobs` ended jobs, preferring ones whose result was read.
     /// Never removes a job that is waited on or whose end event is in flight.
-    fn evictLocked(self: *Jobs, agent_id: []const u8) ?*Job {
+    fn evictLocked(state: *State, agent_id: []const u8) ?*Job {
         var count: u32 = 0;
         var oldest: ?u32 = null;
         var oldest_read: ?u32 = null;
-        for (self.entries.keys(), self.entries.values()) |id, entry| {
+        for (state.entries.keys(), state.entries.values()) |id, entry| {
             if (entry.status == null or !std.mem.eql(u8, entry.agent_id, agent_id)) continue;
             count += 1;
             if (!entry.settled or entry.waiters > 0 or entry.notifying) continue;
@@ -1540,22 +1545,22 @@ pub const Jobs = struct {
         }
         if (count <= max_ended_jobs) return null;
         const victim = oldest_read orelse oldest orelse return null;
-        return self.entries.fetchOrderedRemove(victim).?.value;
+        return state.entries.fetchOrderedRemove(victim).?.value;
     }
 
     /// Whether `agent_id` has any job that cannot yet be removed (running,
     /// unsettled, notifying, or waited on). Marks the table so `on_settle`
     /// fires once a job settles or drops its last waiter.
     pub fn hasBusy(self: *Jobs, agent_id: []const u8) bool {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        if (!self.hasBusyLocked(agent_id)) return false;
-        self.removal_waiting = true;
+        if (!hasBusyLocked(guard.value, agent_id)) return false;
+        guard.value.removal_waiting = true;
         return true;
     }
 
-    fn hasBusyLocked(self: *const Jobs, agent_id: []const u8) bool {
-        for (self.entries.values()) |job| {
+    fn hasBusyLocked(state: *const State, agent_id: []const u8) bool {
+        for (state.entries.values()) |job| {
             if (!std.mem.eql(u8, job.agent_id, agent_id)) continue;
             if (job.status == null or !job.settled or job.waiters > 0 or job.notifying) return true;
         }
@@ -1570,21 +1575,21 @@ pub const Jobs = struct {
             var victims: [16]*Job = undefined;
             var count: usize = 0;
             {
-                const guard = self.mutex.lock(self.io);
+                const guard = self.state.lock(self.io);
                 defer guard.unlock(self.io);
-                if (self.hasBusyLocked(agent_id)) {
-                    self.removal_waiting = true;
+                if (hasBusyLocked(guard.value, agent_id)) {
+                    guard.value.removal_waiting = true;
                     return false;
                 }
                 while (count < victims.len) {
                     var found: ?u32 = null;
-                    for (self.entries.keys(), self.entries.values()) |id, job| {
+                    for (guard.value.entries.keys(), guard.value.entries.values()) |id, job| {
                         if (!std.mem.eql(u8, job.agent_id, agent_id)) continue;
                         found = id;
                         break;
                     }
                     const id = found orelse break;
-                    const entry = self.entries.fetchOrderedRemove(id) orelse unreachable;
+                    const entry = guard.value.entries.fetchOrderedRemove(id) orelse unreachable;
                     victims[count] = entry.value;
                     count += 1;
                 }
@@ -1599,16 +1604,16 @@ pub const Jobs = struct {
         while (true) {
             var listener: ?Ended = null;
             const victim = removed: {
-                const guard = self.mutex.lock(self.io);
+                const guard = self.state.lock(self.io);
                 defer guard.unlock(self.io);
-                const evicted = self.evictLocked(agent_id) orelse {
+                const evicted = evictLocked(guard.value, agent_id) orelse {
                     if (settle) |job| {
                         job.settled = true;
-                        if (self.removal_waiting) {
-                            self.removal_waiting = false;
-                            if (self.ended) |ended| {
+                        if (guard.value.removal_waiting) {
+                            guard.value.removal_waiting = false;
+                            if (guard.value.ended) |ended| {
                                 if (ended.on_settle != null) {
-                                    self.sending += 1;
+                                    guard.value.sending += 1;
                                     settled_listener = ended;
                                 }
                             }
@@ -1616,9 +1621,9 @@ pub const Jobs = struct {
                     }
                     break :removed null;
                 };
-                if (self.ended) |ended| {
+                if (guard.value.ended) |ended| {
                     if (ended.on_remove != null) {
-                        self.sending += 1;
+                        guard.value.sending += 1;
                         listener = ended;
                     }
                 }
@@ -1638,14 +1643,14 @@ pub const Jobs = struct {
     }
 
     fn finishSending(self: *Jobs) void {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        self.sending -= 1;
-        if (self.sending == 0) guard.broadcast(self.io);
+        guard.value.sending -= 1;
+        if (guard.value.sending == 0) guard.broadcast(self.io);
     }
 
-    fn findFor(self: *Jobs, agent_id: []const u8, id: u32) ?*Job {
-        const job = self.entries.get(id) orelse return null;
+    fn findFor(state: *const State, agent_id: []const u8, id: u32) ?*Job {
+        const job = state.entries.get(id) orelse return null;
         if (!std.mem.eql(u8, job.agent_id, agent_id)) return null;
         return job;
     }
@@ -1653,18 +1658,18 @@ pub const Jobs = struct {
     /// Sets the receiver for each job that ends, or none. Returns once no
     /// report is on its way to the one before.
     pub fn listen(self: *Jobs, ended: ?Ended) void {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        self.ended = ended;
-        while (self.sending > 0) guard.waitUncancelable(self.io);
+        guard.value.ended = ended;
+        while (guard.value.sending > 0) guard.waitUncancelable(self.io);
     }
 
     /// Lists all jobs started by `agent_id`, in creation order.
     pub fn list(self: *Jobs, arena: Allocator, agent_id: []const u8) Allocator.Error![]Summary {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
         var items: std.ArrayList(Summary) = .empty;
-        for (self.entries.values()) |job| {
+        for (guard.value.entries.values()) |job| {
             if (!std.mem.eql(u8, job.agent_id, agent_id)) continue;
             try items.append(arena, try job.summary(arena, self.io));
         }
@@ -1673,9 +1678,9 @@ pub const Jobs = struct {
 
     /// Status summary for job `id` if it belongs to `agent_id`.
     pub fn statusOf(self: *Jobs, arena: Allocator, agent_id: []const u8, id: u32) Allocator.Error!?Summary {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        const job = self.findFor(agent_id, id) orelse return null;
+        const job = findFor(guard.value, agent_id, id) orelse return null;
         return try job.summary(arena, self.io);
     }
 
@@ -1683,9 +1688,9 @@ pub const Jobs = struct {
     /// output or result text without advancing the incremental read cursor), or
     /// null if no such job belongs to `agent_id`.
     pub fn inspect(self: *Jobs, arena: Allocator, agent_id: []const u8, id: u32) Allocator.Error!?Inspect {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        const job = self.findFor(agent_id, id) orelse return null;
+        const job = findFor(guard.value, agent_id, id) orelse return null;
         const output = try job.snapshotOutput(arena);
         return .{
             .summary = try job.summary(arena, self.io),
@@ -1696,9 +1701,9 @@ pub const Jobs = struct {
     /// Returns incremental output and status for job `id` since the last read,
     /// or null if no such job belongs to `agent_id`.
     pub fn read(self: *Jobs, arena: Allocator, agent_id: []const u8, id: u32) Allocator.Error!?Report {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        const job = self.findFor(agent_id, id) orelse return null;
+        const job = findFor(guard.value, agent_id, id) orelse return null;
         return try job.readLocked(arena, self.io);
     }
 
@@ -1715,9 +1720,9 @@ pub const Jobs = struct {
         restart: ?*tools.Context.RestartPoint,
     ) Allocator.Error!?WaitOutcome {
         const job = blk: {
-            const guard = self.mutex.lock(self.io);
+            const guard = self.state.lock(self.io);
             defer guard.unlock(self.io);
-            const found = self.findFor(agent_id, id) orelse return null;
+            const found = findFor(guard.value, agent_id, id) orelse return null;
             if (found.status != null) {
                 return .{
                     .report = try found.readLocked(arena, self.io),
@@ -1753,14 +1758,14 @@ pub const Jobs = struct {
 
         var settled_listener: ?Ended = null;
         const result: WaitOutcome = blk: {
-            const guard = self.mutex.lock(self.io);
+            const guard = self.state.lock(self.io);
             defer guard.unlock(self.io);
             job.waiters -= 1;
-            if (job.waiters == 0 and job.status != null and self.removal_waiting) {
-                self.removal_waiting = false;
-                if (self.ended) |ended| {
+            if (job.waiters == 0 and job.status != null and guard.value.removal_waiting) {
+                guard.value.removal_waiting = false;
+                if (guard.value.ended) |ended| {
                     if (ended.on_settle != null) {
-                        self.sending += 1;
+                        guard.value.sending += 1;
                         settled_listener = ended;
                     }
                 }
@@ -1791,13 +1796,13 @@ pub const Jobs = struct {
         var victims: [16]*Job = undefined;
         var count: usize = 0;
         {
-            const guard = self.mutex.lock(self.io);
+            const guard = self.state.lock(self.io);
             defer guard.unlock(self.io);
-            const job = self.entries.get(id) orelse return removed[0..0];
+            const job = guard.value.entries.get(id) orelse return removed[0..0];
             job.notifying = false;
             const limit = @min(victims.len, removed.len);
             while (count < limit) {
-                const victim = self.evictLocked(job.agent_id) orelse break;
+                const victim = evictLocked(guard.value, job.agent_id) orelse break;
                 victims[count] = victim;
                 removed[count] = victim.id;
                 count += 1;
@@ -1840,9 +1845,9 @@ pub const Jobs = struct {
         raw: []const u8,
     ) Allocator.Error!ProgressUpdateResult {
         const clean = std.mem.trim(u8, std.mem.sliceTo(raw, '\n'), " \t\r");
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        const job = self.entries.get(id) orelse return .gone;
+        const job = guard.value.entries.get(id) orelse return .gone;
         if (job.status != null) return .gone;
         const seq = job.applyProgressLocked(clean, false) orelse return .unchanged;
         const agent = try gpa.dupe(u8, job.agent_id);
@@ -1876,18 +1881,18 @@ pub const Jobs = struct {
         var label_copy: []const u8 = "";
         var progress_copy: []const u8 = "";
         {
-            const guard = self.mutex.lock(self.io);
+            const guard = self.state.lock(self.io);
             defer guard.unlock(self.io);
-            const job = self.entries.get(id) orelse return;
+            const job = guard.value.entries.get(id) orelse return;
             seq = job.applyProgressLocked(clean, true) orelse return;
-            if (self.ended) |ended| {
+            if (guard.value.ended) |ended| {
                 if (ended.on_progress != null) {
                     agent_copy = if (job.agent_id.len > 0) self.gpa.dupe(u8, job.agent_id) catch "" else "";
                     call_copy = if (job.call_id.len > 0) self.gpa.dupe(u8, job.call_id) catch "" else "";
                     tool_copy = if (job.tool.len > 0) self.gpa.dupe(u8, job.tool) catch "" else "";
                     label_copy = if (job.label.len > 0) self.gpa.dupe(u8, job.label) catch "" else "";
                     progress_copy = if (job.progress.len > 0) self.gpa.dupe(u8, job.progress) catch "" else "";
-                    self.sending += 1;
+                    guard.value.sending += 1;
                     listener = ended;
                 }
             }
@@ -1916,9 +1921,9 @@ pub const Jobs = struct {
 
     /// Stores a rendered display block for running job `id` when `seq` still matches.
     pub fn setDisplay(self: *Jobs, id: u32, seq: u64, display: tools.content.Block) void {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        const job = self.entries.get(id) orelse return;
+        const job = guard.value.entries.get(id) orelse return;
         if (job.status != null or job.progress_seq != seq) return;
         const owned_block = if (display.text.len > 0) display.dupe(self.gpa) catch return else tools.content.Block{};
         job.display.deinit(self.gpa);
@@ -1927,10 +1932,10 @@ pub const Jobs = struct {
 
     /// Snapshots every job currently in the table (running and ended), oldest first.
     pub fn snapshot(self: *Jobs, arena: Allocator) Allocator.Error![]Snapshot {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        const items = try arena.alloc(Snapshot, self.entries.count());
-        for (self.entries.values(), items) |job, *slot| {
+        const items = try arena.alloc(Snapshot, guard.value.entries.count());
+        for (guard.value.entries.values(), items) |job, *slot| {
             slot.* = .{
                 .id = job.id,
                 .agent_id = try arena.dupe(u8, job.agent_id),
@@ -1956,10 +1961,10 @@ pub const Jobs = struct {
         agent_id: []const u8,
         max_bytes: usize,
     ) Allocator.Error![]OutputTail {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
         var items: std.ArrayList(OutputTail) = .empty;
-        for (self.entries.values()) |job| {
+        for (guard.value.entries.values()) |job| {
             if (job.status != null or !std.mem.eql(u8, job.agent_id, agent_id)) continue;
             if (job.kept.items.len == 0) continue;
             const tail = job.kept.items[protocol.outputTail(job.kept.items, max_bytes)..];
@@ -1983,9 +1988,9 @@ pub const Jobs = struct {
     }
 
     fn stopMatch(self: *Jobs, agent_id: ?[]const u8, id: u32) StopResult {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        const job = if (agent_id) |owner| self.findFor(owner, id) else self.entries.get(id);
+        const job = if (agent_id) |owner| findFor(guard.value, owner, id) else guard.value.entries.get(id);
         const found = job orelse return .not_found;
         if (found.status != null) return .not_running;
         stopLocked(self.io, found);
@@ -1993,17 +1998,17 @@ pub const Jobs = struct {
     }
 
     pub fn prepare(self: *Jobs) void {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
         if (!self.preparation.isSet()) self.preparation.set(self.io);
     }
 
     pub fn cancelPreparation(self: *Jobs) void {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
         self.preparation.clear(self.io);
-        self.preparation_failed = false;
-        for (self.entries.values()) |job| {
+        guard.value.preparation_failed = false;
+        for (guard.value.entries.values()) |job| {
             if (!job.parked) continue;
             job.parked = false;
             job.resume_work.set(self.io);
@@ -2011,9 +2016,9 @@ pub const Jobs = struct {
     }
 
     pub fn preparationFailed(self: *Jobs) bool {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        return self.preparation_failed;
+        return guard.value.preparation_failed;
     }
 
     /// Signals yieldable background jobs to unwind cleanly at their next leaf
@@ -2041,11 +2046,11 @@ pub const Jobs = struct {
     fn notifyPreparation(self: *Jobs) void {
         if (!self.watch_safe_wait.load(.acquire)) return;
         const listener = blk: {
-            const guard = self.mutex.lock(self.io);
+            const guard = self.state.lock(self.io);
             defer guard.unlock(self.io);
-            const ended = self.ended orelse return;
+            const ended = guard.value.ended orelse return;
             if (ended.on_safe_wait == null) return;
-            self.sending += 1;
+            guard.value.sending += 1;
             break :blk ended;
         };
         defer self.finishSending();
@@ -2055,10 +2060,10 @@ pub const Jobs = struct {
     /// Running jobs that are neither in a continue stage nor parked in a
     /// restart-safe wait primitive.
     pub fn runningNonYieldable(self: *Jobs) usize {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
         var count: usize = 0;
-        for (self.entries.values()) |job| {
+        for (guard.value.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
             if (job.cooperating) {
                 count += 1;
@@ -2100,10 +2105,10 @@ pub const Jobs = struct {
     };
 
     fn runningCount(self: *Jobs, agent_id: ?[]const u8, filter: CountFilter) usize {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
         var count: usize = 0;
-        for (self.entries.values()) |job| {
+        for (guard.value.entries.values()) |job| {
             if (job.status != null and (!filter.include_notifying or !job.notifying)) continue;
             if (filter.exclude_continuing and job.next_state.len > 0 and !job.cooperating) continue;
             if (agent_id) |owner| if (!std.mem.eql(u8, job.agent_id, owner)) continue;
@@ -2115,9 +2120,9 @@ pub const Jobs = struct {
     /// Stops every running job started by `agent_id`. Their ends reach
     /// `on_end` but not `send`, so they wake no agent.
     pub fn stopFor(self: *Jobs, agent_id: []const u8) void {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        for (self.entries.values()) |job| {
+        for (guard.value.entries.values()) |job| {
             if (job.status != null or !std.mem.eql(u8, job.agent_id, agent_id)) continue;
             job.quiet = true;
             stopLocked(self.io, job);
@@ -2126,9 +2131,9 @@ pub const Jobs = struct {
 
     /// Stops every running background job.
     pub fn stopAll(self: *Jobs) void {
-        const guard = self.mutex.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        for (self.entries.values()) |job| {
+        for (guard.value.entries.values()) |job| {
             if (job.status != null) continue;
             stopLocked(self.io, job);
         }
@@ -2794,7 +2799,7 @@ const Job = struct {
     }
 
     fn hasOutput(self: *Job) bool {
-        const guard = self.jobs.mutex.lock(self.jobs.io);
+        const guard = self.jobs.state.lock(self.jobs.io);
         defer guard.unlock(self.jobs.io);
         return self.kept.items.len > 0;
     }
@@ -2803,7 +2808,7 @@ const Job = struct {
     fn appendLine(self: *Job, text: []const u8) void {
         if (text.len == 0) return;
         const ended = ended: {
-            const guard = self.jobs.mutex.lock(self.jobs.io);
+            const guard = self.jobs.state.lock(self.jobs.io);
             defer guard.unlock(self.jobs.io);
             break :ended std.mem.endsWith(u8, self.kept.items, "\n");
         };
@@ -2815,7 +2820,7 @@ const Job = struct {
         const jobs = self.jobs;
         var listener: ?Jobs.Ended = null;
         {
-            const guard = jobs.mutex.lock(jobs.io);
+            const guard = jobs.state.lock(jobs.io);
             defer guard.unlock(jobs.io);
             self.kept.appendSlice(jobs.gpa, bytes) catch return;
             self.total += bytes.len;
@@ -2827,9 +2832,9 @@ const Job = struct {
                 self.kept.shrinkRetainingCapacity(max_read);
             }
             if (bytes.len > 0) {
-                if (jobs.ended) |ended| {
+                if (guard.value.ended) |ended| {
                     if (ended.on_output != null) {
-                        jobs.sending += 1;
+                        guard.value.sending += 1;
                         listener = ended;
                     }
                 }
@@ -2886,14 +2891,14 @@ const Job = struct {
         var label_copy: []const u8 = "";
         var progress_copy: []const u8 = "";
         {
-            const guard = jobs.mutex.lock(jobs.io);
+            const guard = jobs.state.lock(jobs.io);
             defer guard.unlock(jobs.io);
             seq = self.applyProgressLocked(clean, true) orelse return;
-            if (jobs.ended) |ended| {
+            if (guard.value.ended) |ended| {
                 if (ended.on_progress != null) {
                     label_copy = jobs.gpa.dupe(u8, self.label) catch "";
                     progress_copy = if (self.progress.len > 0) jobs.gpa.dupe(u8, self.progress) catch "" else "";
-                    jobs.sending += 1;
+                    guard.value.sending += 1;
                     listener = ended;
                 }
             }
@@ -2921,11 +2926,11 @@ const Job = struct {
 
     fn acquireNested(self: *Job) ?ActiveNested {
         const jobs = self.jobs;
-        const guard = jobs.mutex.lock(jobs.io);
+        const guard = jobs.state.lock(jobs.io);
         defer guard.unlock(jobs.io);
-        const ended = jobs.ended orelse return null;
+        const ended = guard.value.ended orelse return null;
         const cb = ended.nested orelse return null;
-        jobs.sending += 1;
+        guard.value.sending += 1;
         return .{ .ctx = ended.ctx, .cb = cb };
     }
 
@@ -2960,7 +2965,7 @@ const Job = struct {
         const jobs = self.jobs;
         while (true) {
             {
-                const guard = jobs.mutex.lock(jobs.io);
+                const guard = jobs.state.lock(jobs.io);
                 defer guard.unlock(jobs.io);
                 if (!jobs.preparation.isSet() or self.next_state.len == 0 or self.stopping or self.cooperating) {
                     self.cooperating = true;
@@ -3000,7 +3005,7 @@ const Job = struct {
         var short_preview: []const u8 = "";
         var quiet = false;
         {
-            const guard = jobs.mutex.lock(io);
+            const guard = jobs.state.lock(io);
             defer guard.unlock(io);
             if (owned_text.len == 0 and self.kept.items.len > 0) {
                 const tail = tailPreview(self.kept.items, self.total);
@@ -3018,10 +3023,10 @@ const Job = struct {
                     self.end_body = tools.content.dupeBody(jobs.gpa, plain_body) catch &.{};
                 } else |_| {}
             }
-            listener = jobs.ended;
+            listener = guard.value.ended;
             quiet = self.quiet;
             if (listener != null) {
-                jobs.sending += 1;
+                guard.value.sending += 1;
                 self.notifying = !quiet;
             }
             self.ended = self.started.untilNow(io, .awake);
@@ -3034,7 +3039,7 @@ const Job = struct {
                 if (self.next_output.len != 0) jobs.gpa.free(self.next_output);
                 self.next_state = "";
                 self.next_output = "";
-                if (jobs.preparation.isSet() and !self.stopping) jobs.preparation_failed = true;
+                if (jobs.preparation.isSet() and !self.stopping) guard.value.preparation_failed = true;
             }
             self.status = final_status;
             if (self.progress.len > 0) {
@@ -3068,11 +3073,11 @@ const Job = struct {
         );
         if (!quiet) ended.send(ended.ctx, self.agent_id, self.tool, self.id, text, self.end_body);
         {
-            const guard = jobs.mutex.lock(io);
+            const guard = jobs.state.lock(io);
             defer guard.unlock(io);
             if (!ended.ack_on_deliver) self.notifying = false;
-            jobs.sending -= 1;
-            if (jobs.sending == 0) guard.broadcast(io);
+            guard.value.sending -= 1;
+            if (guard.value.sending == 0) guard.broadcast(io);
         }
         self.evict();
     }
@@ -3204,8 +3209,8 @@ test "job output compacts without losing readable bytes or changing the omitted 
         .started_ms = 0,
     };
     defer job.kept.deinit(testing.allocator);
-    try jobs.entries.put(testing.allocator, 1, &job);
-    defer jobs.entries.deinit(testing.allocator);
+    try jobs.state.inner.entries.put(testing.allocator, 1, &job);
+    defer jobs.state.inner.entries.deinit(testing.allocator);
 
     for ("abcde") |byte| {
         var chunk: [max_read / 2]u8 = @splat(byte);
@@ -3856,7 +3861,7 @@ test "job progress updates Snapshot, Summary, and display with monotonic seq gua
 
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
-    jobs.ended = .{ .ctx = &watcher, .send = Watcher.noop, .on_progress = Watcher.onProgress };
+    jobs.state.inner.ended = .{ .ctx = &watcher, .send = Watcher.noop, .on_progress = Watcher.onProgress };
 
     var ready: Io.Event = .unset;
     var done: Io.Event = .unset;
@@ -3975,7 +3980,7 @@ test "job__status, job__output, and job__wait report live progress and activity 
 
         var jobs: Jobs = .init(testing.allocator, io);
         defer jobs.deinit();
-        jobs.ended = .{ .ctx = &watcher, .send = Watcher.noop, .on_progress = Watcher.onProgress };
+        jobs.state.inner.ended = .{ .ctx = &watcher, .send = Watcher.noop, .on_progress = Watcher.onProgress };
 
         var done: Io.Event = .unset;
         defer done.set(io);
