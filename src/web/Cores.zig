@@ -715,32 +715,13 @@ pub fn unloadSession(
 
     if (!session_dirs.validSessionId(sid)) return error.NotFound;
 
-    const found = blk: {
-        const guard = self.state.lock(self.io);
-        defer guard.unlock(self.io);
-        for (guard.value.started.items, 0..) |core, idx| {
-            const matches = match: {
-                const state_guard = core.state.lock(self.io);
-                defer state_guard.unlock(self.io);
-                break :match if (state_guard.value.id) |id| std.mem.eql(u8, id, sid) else false;
-            };
-            if (matches) {
-                const removed = guard.value.started.swapRemove(idx);
-                if (guard.value.first) |first| switch (first) {
-                    .spawned => |first_core| if (first_core == removed) {
-                        guard.value.first = null;
-                    },
-                    .live => {},
-                };
-                break :blk removed;
-            }
-        }
-        break :blk null;
-    };
-
-    if (found) |core| {
-        on_disconnect(ctx, sid);
+    var stopped = false;
+    while (self.takeStarted(sid)) |core| {
+        if (!stopped) on_disconnect(ctx, sid);
+        stopped = true;
         _ = core.closeAndDestroy();
+    }
+    if (stopped) {
         self.changed.set(self.io);
         return;
     }
@@ -1487,6 +1468,44 @@ test "Cores.shouldExit returns false after unloading the first spawned session" 
     }
     try testing.expect(!exiting_core.isRunning());
     try testing.expect(cores.shouldExit(&ctx, noClients));
+}
+
+test "unloading a session stops the core that replaced an ended one" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "s1");
+    const addr = try runtime.unixAddress(try Io.Dir.path.join(arena, &.{ tmp.path(), "s1", "sock" }));
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fake-core.sh",
+        .data = fake_core_script,
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    const script_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "fake-core.sh" });
+
+    var env: std.process.Environ.Map = .init(arena);
+    var cores: Cores = undefined;
+    try cores.init(testing.allocator, io, &env, script_path, &.{}, tmp.path(), null);
+    defer _ = cores.close();
+
+    const ended = try cores.startCore(&.{}, null);
+    if (ended.stdin.swap(io, null)) |stdin| stdin.close(io);
+    const deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + 5_000;
+    while (ended.isRunning() and Io.Clock.awake.now(io).toMilliseconds() < deadline_ms) {
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expect(!ended.isRunning());
+    _ = try cores.startCore(&.{}, null);
+    try testing.expect(cores.findSpawned("s1") != null);
+
+    var ctx: u8 = 0;
+    try cores.unloadSession(arena, "s1", &ctx, noopDisconnect);
+    try testing.expectEqual(null, cores.findSpawned("s1"));
 }
 
 test "Cores: concurrent unloadSession and resolveTarget on spawned core do not race" {
