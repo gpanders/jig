@@ -26,7 +26,7 @@ Write tests that test behavior and interfaces. Write tests first based on the re
 
 Do not add inline comments (`//`). Remove the inline comments in code you change. Keep `// ziglint-ignore` and `// lint-ignore` directives (each requires a reason after `--`).
 
-Avoid `.?` optional unwraps outside tests; handle null explicitly or justify the invariant with `// lint-ignore: J011 -- <reason>`.
+Avoid `.?` and `orelse unreachable` outside tests; handle null explicitly or justify the invariant with `// lint-ignore: J011 -- <reason>`.
 
 Doc comments (`///`) and module comments (`//!`) are allowed. Keep them brief, plain and literal, and never narrate the code. Doc comments are comments on public interfaces (functions, APIs, types, etc). Doc comments must describe BEHAVIOR and INTERFACES only, NOT implementation details. Use generic examples (if at all) in doc comments, do not couple doc comments to the implementation.
 

@@ -1,5 +1,4 @@
-//! Flags optional unwraps (`.?`) outside tests unless justified or covered by
-//! the ratcheted baseline.
+//! Counts `.?` and `orelse unreachable` outside tests against the same baseline.
 
 const std = @import("std");
 const Io = std.Io;
@@ -135,7 +134,14 @@ fn unwrapLines(arena: Allocator, ast: Ast) Allocator.Error![]const usize {
     var lines: std.ArrayList(usize) = .empty;
     const main_tokens = ast.nodes.items(.main_token);
     for (ast.nodes.items(.tag), 0..) |tag, index| {
-        if (tag != .unwrap_optional) continue;
+        if (tag == .@"orelse") {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+            var fallback = ast.nodeData(node).node_and_node[1];
+            while (ast.nodeTag(fallback) == .grouped_expression) {
+                fallback = ast.nodeData(fallback).node_and_token[0];
+            }
+            if (ast.nodeTag(fallback) != .unreachable_literal) continue;
+        } else if (tag != .unwrap_optional) continue;
         const token = main_tokens[index];
         if (within(tests.items, token)) continue;
         const line = ast.tokenLocation(0, token).line + 1;
@@ -236,12 +242,12 @@ test "unjustified optional unwraps outside tests fail, while tests and justified
         \\const std = @import("std");
         \\
         \\fn bad(x: ?u32) u32 {
-        \\    return x.?;
+        \\    return x orelse (unreachable);
         \\}
         \\
         \\fn justified(x: ?u32, y: ?u32) u32 {
         \\    // lint-ignore: J011 -- invariant holds here
-        \\    const a = x.?;
+        \\    const a = x orelse unreachable;
         \\    const b = y.?; // lint-ignore: J011 -- checked by caller
         \\    return a + b;
         \\}
@@ -253,7 +259,11 @@ test "unjustified optional unwraps outside tests fail, while tests and justified
         \\
         \\test "tests may unwrap directly" {
         \\    const v: ?u32 = 1;
-        \\    try std.testing.expectEqual(1, v.?);
+        \\    try std.testing.expectEqual(1, v orelse unreachable);
+        \\}
+        \\
+        \\fn fallback(x: ?u32) u32 {
+        \\    return x orelse 0;
         \\}
         \\
     ;
