@@ -676,6 +676,7 @@ jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 ---@field events? string[] Raw server event names to expose, independent of `tools`. Default exposes all events.
 ---@field collapse? boolean Summarize the namespace in the Lua tool description. Defaults to true.
 ---@field defer? boolean Connect when an agent first calls one of the tools. Applies once the tool list is saved. `false` connects at startup. Defaults to true.
+---@field connect_timeout? number Seconds to wait for a connection to the server. Does not limit logins or tool calls. Defaults to `60`.
 ---@field visibility? "both"|"direct"|"lua"|"deferred" Where this server's tools are offered. Defaults to `"lua"`.
 ---@field description? string Short summary of what this server provides. Overrides the server's own `instructions`.
 ---@field icon? string Opaque UI icon name inherited by every tool registered from this server.

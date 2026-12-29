@@ -1729,10 +1729,18 @@ pub const Host = struct {
         visibility: tools.Visibility = .lua,
         collapse: bool = true,
         @"defer": bool = true,
+        connect_timeout: f64 = 60,
         description: ?[]const u8 = null,
         icon: ?[]const u8 = null,
 
+        const max_connect_timeout: f64 = 24 * 60 * 60;
+
         pub fn check(self: ServerFields) ?[]const u8 {
+            if (!(self.connect_timeout > 0 and self.connect_timeout <= max_connect_timeout)) {
+                return std.fmt.comptimePrint("connect_timeout must be more than 0 and at most {d}", .{
+                    max_connect_timeout,
+                });
+            }
             if (self.url != null and self.command != null) return "give either url or command, not both";
             if (self.command) |command| {
                 if (command.len == 0) return "command must not be empty";
@@ -1781,6 +1789,7 @@ pub const Host = struct {
                 .visibility = fields.visibility,
                 .collapse = fields.collapse,
                 .@"defer" = fields.@"defer",
+                .connect_timeout = .fromNanoseconds(@trunc(fields.connect_timeout * std.time.ns_per_s)),
                 .description = fields.description,
                 .icon = fields.icon,
             };
@@ -12314,7 +12323,8 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
             \\jig.mcp.docs = { url = "https://example.com/mcp", oauth = { client_id = "cid", client_secret = "${SEC}",
             \\  scopes = { "read", "write" } } }
             \\jig.mcp.gh = { command = { "github-mcp-server", "stdio" }, env = { GITHUB_TOKEN = "${GH}" },
-            \\  events = jig.json.array(), sandbox = false, description = "GitHub tools", icon = "git" }
+            \\  events = jig.json.array(), sandbox = false, connect_timeout = 0.5,
+            \\  description = "GitHub tools", icon = "git" }
         );
         const read = try t.host.readSettings(arena, .{});
         try testing.expectEqual(3, read.mcp.len);
@@ -12322,6 +12332,8 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try testing.expect(!read.mcp[2].collapse);
         try testing.expect(read.mcp[0].@"defer");
         try testing.expect(!read.mcp[2].@"defer");
+        try testing.expectEqual(60, read.mcp[0].connect_timeout.toSeconds());
+        try testing.expectEqual(500, read.mcp[1].connect_timeout.toMilliseconds());
         try testing.expectEqualStrings("docs", read.mcp[0].name);
         try testing.expectEqual(null, read.mcp[0].tools);
         try testing.expectEqual(null, read.mcp[0].events);
@@ -12356,6 +12368,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
                 "give either url or command, not both",
             },
             .{ "jig.mcp.x = { command = { \"srv\" }, headers = {} }", "apply only to HTTP MCP servers" },
+            .{ "jig.mcp.x = { command = { \"srv\" }, connect_timeout = 0 }", "connect_timeout must be more than 0" },
             .{
                 "jig.mcp.x = { url = \"https://a.example\", visibility = \"hidden\" }",
                 "visibility must be one of both, direct, lua, deferred",

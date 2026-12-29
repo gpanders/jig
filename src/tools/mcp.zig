@@ -28,7 +28,6 @@ const Tool = tools.Tool;
 
 const cancel_wait: Io.Duration = .fromSeconds(2);
 const refresh_timeout: Io.Duration = .fromSeconds(30);
-const restart_timeout: Io.Duration = .fromSeconds(60);
 const max_list_pages: u32 = 100;
 const refresh_skew_ms: i64 = 60_000;
 const max_stdio_line: usize = 64 * 1024 * 1024;
@@ -123,6 +122,8 @@ pub const Server = struct {
     collapse: bool = true,
     /// Whether to connect on the first call when the tool list is saved.
     @"defer": bool = true,
+    /// Limits each attempt to connect, without the time a login takes.
+    connect_timeout: Io.Duration = .fromSeconds(60),
     /// Short summary of what this server provides. Overrides the server's `instructions`.
     description: ?[]const u8 = null,
     /// Opaque UI icon name inherited by every tool registered from this server.
@@ -154,7 +155,6 @@ pub const Servers = struct {
     login_timeout: Io.Duration = .fromSeconds(300),
     shutdown_wait: Io.Duration = .fromSeconds(2),
     discover_timeout: Io.Duration = .fromSeconds(10),
-    connect_timeout: Io.Duration = .fromSeconds(60),
     cwd: []const u8 = "",
     sandbox: ?*const sandbox.Sandbox = null,
     signals: Signals = .os,
@@ -174,8 +174,6 @@ pub const Servers = struct {
         shutdown_wait: Io.Duration = .fromSeconds(2),
         /// Time a server has to reply to `server/discover` before jig sends `initialize`.
         discover_timeout: Io.Duration = .fromSeconds(10),
-        /// Time an HTTP server has to reply to each request that connects to it.
-        connect_timeout: Io.Duration = .fromSeconds(60),
         cwd: []const u8 = "",
         sandbox: ?*const sandbox.Sandbox = null,
         /// Stops stdio servers.
@@ -228,7 +226,6 @@ pub const Servers = struct {
             .login_timeout = options.login_timeout,
             .shutdown_wait = options.shutdown_wait,
             .discover_timeout = options.discover_timeout,
-            .connect_timeout = options.connect_timeout,
             .cwd = cwd,
             .sandbox = options.sandbox,
             .signals = options.signals,
@@ -1250,6 +1247,7 @@ const Connection = struct {
     visibility: tools.Visibility = .lua,
     collapse: bool = true,
     defer_connection: bool = true,
+    connect_timeout: Io.Duration,
     description: ?[]const u8 = null,
     /// The `instructions` that the server returned last.
     instructions: ?[]const u8 = null,
@@ -1348,6 +1346,7 @@ const Connection = struct {
             .visibility = server.visibility,
             .collapse = server.collapse,
             .defer_connection = server.@"defer",
+            .connect_timeout = server.connect_timeout,
             .client = .{ .allocator = owner.gpa, .io = owner.io },
         };
         errdefer self.arena_state.deinit();
@@ -1549,7 +1548,7 @@ const Connection = struct {
             var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
             defer scratch.deinit();
             var ignored: ?oauth.Challenge = null;
-            _ = self.handshake(&diagnostics, scratch.allocator(), &ignored) catch |err| switch (err) {
+            self.greet(&diagnostics, scratch.allocator(), &ignored) catch |err| switch (err) {
                 error.Canceled => return,
                 else => {
                     st.terminateCurrent();
@@ -1562,7 +1561,7 @@ const Connection = struct {
         var challenge_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer challenge_arena.deinit();
         var challenge: ?oauth.Challenge = null;
-        _ = self.handshake(&diagnostics, challenge_arena.allocator(), &challenge) catch |err| switch (err) {
+        self.greet(&diagnostics, challenge_arena.allocator(), &challenge) catch |err| switch (err) {
             error.Canceled => return,
             error.Unauthorized => {
                 if (!self.has_static_auth) return self.authorizeAndConnect(challenge);
@@ -1664,44 +1663,37 @@ const Connection = struct {
         };
         const guard = self.refresh_lock.lockCancelable(self.owner.io) catch return;
         defer guard.unlock(self.owner.io);
-        // The old session may belong to the old credentials.
-        self.clearSession();
         var diagnostics: Diagnostics = .{};
-        var ignored: ?oauth.Challenge = null;
         const scratch = probe_arena.allocator();
-        const connecting = self.connectOptions();
-        const opened = switch (self.protocol) {
-            .session => self.initializeSession(scratch, connecting, &diagnostics, scratch, &ignored),
-            .stateless => self.rpcInner(
-                scratch,
-                "server/discover",
-                Empty{},
-                connecting,
-                &diagnostics,
-                scratch,
-                &ignored,
-            ),
-        };
-        const started = opened catch |err| switch (err) {
+        self.connectWithin(&diagnostics, reopen, .{ self, &diagnostics, scratch }) catch |err| switch (err) {
             error.Canceled => return,
             else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
         };
-        if (self.protocol == .stateless) {
-            self.events_supported = supportsEvents(started);
-        }
-        const catalog = self.fetchCatalog(
-            scratch,
-            connecting,
-            &diagnostics,
-            scratch,
-            &ignored,
-        ) catch |err| switch (err) {
-            error.Canceled => return,
-            else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
-        };
-        _ = self.installCatalog(catalog);
         self.enter(.ready);
         self.notify(.info, "MCP server {s} reconnected", .{self.name});
+    }
+
+    /// Starts a session with the negotiated protocol and replaces the tools.
+    fn reopen(self: *Connection, diagnostics: *Diagnostics, scratch: Allocator) anyerror!void {
+        // The old session may belong to the old credentials.
+        self.clearSession();
+        var ignored: ?oauth.Challenge = null;
+        switch (self.protocol) {
+            .session => _ = try self.initializeSession(scratch, .{}, diagnostics, scratch, &ignored),
+            .stateless => {
+                const found = try self.rpcInner(
+                    scratch,
+                    "server/discover",
+                    Empty{},
+                    .{},
+                    diagnostics,
+                    scratch,
+                    &ignored,
+                );
+                self.events_supported = supportsEvents(found);
+            },
+        }
+        _ = self.installCatalog(try self.fetchCatalog(scratch, .{}, diagnostics, scratch, &ignored));
     }
 
     /// Requests the challenge of the server when `known` is null.
@@ -1764,9 +1756,25 @@ const Connection = struct {
         };
     }
 
-    /// A stdio server has no limit, because its command can install packages first.
-    fn connectOptions(self: *const Connection) RequestOptions {
-        return .{ .timeout = if (self.url != null) self.owner.connect_timeout else null };
+    /// Runs `step` and cancels it when `connect_timeout` ends.
+    fn connectWithin(self: *Connection, diagnostics: *Diagnostics, comptime step: anytype, args: anytype) !void {
+        const Done = union(enum) {
+            connected: anyerror!void,
+            late: Io.Cancelable!void,
+        };
+        var buffer: [2]Done = undefined;
+        var select: Io.Select(Done) = .init(self.owner.io, &buffer);
+        defer select.cancelDiscard();
+        try select.concurrent(.late, Io.sleep, .{ self.owner.io, self.connect_timeout, .awake });
+        try select.concurrent(.connected, step, args);
+        switch (try select.await()) {
+            .connected => |result| return result,
+            .late => |slept| try slept,
+        }
+        select.cancelDiscard();
+        const limit = @as(f64, @floatFromInt(self.connect_timeout.nanoseconds)) / std.time.ns_per_s;
+        diagnostics.* = .{};
+        return failHttp(diagnostics, "no connection within {d} seconds; connect_timeout sets the limit", .{limit});
     }
 
     fn initializeSession(
@@ -1804,8 +1812,7 @@ const Connection = struct {
         if (try self.discover(scratch, diagnostics, challenge_arena, challenge_out)) |found| return found;
         self.protocol = .{ .session = session_version };
         diagnostics.* = .{};
-        const options = self.connectOptions();
-        const started = try self.initializeSession(scratch, options, diagnostics, challenge_arena, challenge_out);
+        const started = try self.initializeSession(scratch, .{}, diagnostics, challenge_arena, challenge_out);
         if (started.object.get("protocolVersion")) |version| if (version == .string) {
             self.protocol = .{ .session = try arena.dupe(u8, version.string) };
         };
@@ -2154,13 +2161,7 @@ const Connection = struct {
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
         try self.open(diagnostics, scratch, challenge_arena, challenge_out);
-        const catalog = try self.fetchCatalog(
-            scratch,
-            self.connectOptions(),
-            diagnostics,
-            challenge_arena,
-            challenge_out,
-        );
+        const catalog = try self.fetchCatalog(scratch, .{}, diagnostics, challenge_arena, challenge_out);
         return self.installCatalog(catalog);
     }
 
@@ -2434,6 +2435,15 @@ const Connection = struct {
     /// Offered tools stay, so that the prompt does not change. The new list is
     /// saved for later sessions.
     fn greet(self: *Connection, diagnostics: *Diagnostics, arena: Allocator, challenge_out: *?oauth.Challenge) !void {
+        return self.connectWithin(diagnostics, openAndList, .{ self, diagnostics, arena, challenge_out });
+    }
+
+    fn openAndList(
+        self: *Connection,
+        diagnostics: *Diagnostics,
+        arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) anyerror!void {
         if (self.hasCatalog()) {
             try self.open(diagnostics, arena, arena, challenge_out);
             self.scheduleSave();
@@ -2943,13 +2953,14 @@ const Connection = struct {
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
         var ignored: ?oauth.Challenge = null;
+        const options: RequestOptions = .{ .abort = abort, .timeout = self.connect_timeout };
         const started = switch (self.protocol) {
-            .session => self.initializeSession(scratch, .{ .abort = abort }, diagnostics, scratch, &ignored),
+            .session => self.initializeSession(scratch, options, diagnostics, scratch, &ignored),
             .stateless => self.rpcInner(
                 scratch,
                 "server/discover",
                 Empty{},
-                .{ .abort = abort, .timeout = restart_timeout },
+                options,
                 diagnostics,
                 scratch,
                 &ignored,
@@ -3251,7 +3262,7 @@ const Connection = struct {
             st.writeLine(body) catch return failHttp(diagnostics, "stdio server disconnected", .{});
             return;
         }
-        const message: Message = .{ .body = body, .timeout = self.owner.connect_timeout };
+        const message: Message = .{ .body = body, .timeout = self.connect_timeout };
         _ = try self.sendWithAuthRetry(arena, message, null, diagnostics, false, challenge_arena, challenge_out);
     }
 
@@ -3327,7 +3338,7 @@ const Connection = struct {
         return try arena.print("Bearer {s}", .{active.stored.access});
     }
 
-    fn currentBearer(self: *Connection, arena: Allocator) Allocator.Error!?[]const u8 {
+    fn currentBearer(self: *Connection, arena: Allocator) (Allocator.Error || Io.Cancelable)!?[]const u8 {
         if (self.has_static_auth) return null;
         const guard = self.auth.lock(self.owner.io);
         defer guard.unlock(self.owner.io);
@@ -3342,8 +3353,9 @@ const Connection = struct {
                 {
                     if (self.refreshLocked(state)) |_| {} else |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
+                        error.Canceled => return error.Canceled,
                         error.OAuth => state.refresh_failed = true,
-                        error.Transient, error.Timeout, error.Canceled => {},
+                        error.Transient, error.Timeout => {},
                     }
                 }
             }
@@ -6291,11 +6303,72 @@ test "connecting to an MCP server that never replies ends with an error" {
     const servers = try Servers.init(testing.allocator, io, &.{.{
         .name = "work",
         .transport = .{ .http = .{ .url = url } },
-    }}, &env, .{ .discover_timeout = .fromMilliseconds(50), .connect_timeout = .fromMilliseconds(50) });
+        .connect_timeout = .fromMilliseconds(50),
+    }}, &env, .{});
     defer servers.deinit();
     servers.start(null);
     settled(servers);
     try testing.expectError(error.Http, servers.connect("work"));
+}
+
+test "the limit to connect to an MCP server ends a token refresh" {
+    const io = testing.io;
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.deinit();
+    const address: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var silent = address.listen(io, .{}) catch |err| switch (err) {
+        error.Unexpected => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    defer silent.deinit(io);
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const auth_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "auth.json" });
+    try auth.saveEntry(testing.allocator, io, auth_path, fake.url(), .{ .kind = .{ .oauth = .{
+        .access = "acc-1",
+        .refresh = "ref-1",
+        .expires = 0,
+        .issuer = fake.baseUrl(),
+        .resource = fake.url(),
+        .token_endpoint = try arena.print("http://127.0.0.1:{d}/token", .{silent.socket.address.getPort()}),
+        .client_id = "mcp-dcr-1",
+        .token_auth_method = "none",
+    } } });
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const servers = try Servers.init(testing.allocator, io, &.{.{
+        .name = "work",
+        .transport = .{ .http = .{ .url = fake.url() } },
+        .connect_timeout = .fromMilliseconds(50),
+    }}, &env, .{ .auth_path = auth_path });
+    defer servers.deinit();
+    servers.start(null);
+    settled(servers);
+    try testing.expectEqual(0, fake.requests().len);
+}
+
+test "connecting to a stdio MCP server that never replies ends with an error and stops it" {
+    const io = testing.io;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    var notices: Notices = .{ .io = io };
+    defer notices.deinit();
+    const servers = try Servers.init(testing.allocator, io, &.{.{
+        .name = "local",
+        .transport = .{ .stdio = .{ .command = &.{ "/bin/sh", "-c", "while read -r line; do :; done" } } },
+        .connect_timeout = .fromMilliseconds(50),
+    }}, &env, .{ .shutdown_wait = .fromMilliseconds(200) });
+    defer servers.deinit();
+    servers.start(notices.notify());
+    settled(servers);
+    try testing.expectError(error.Http, servers.connect("local"));
+    try testing.expect(!hasProcess(servers));
+    _ = try notices.waitForSubstring("no connection within 0.05 seconds; connect_timeout sets the limit", 0);
 }
 
 test "a failed connection to a deferred MCP server is tried again on the next call" {
