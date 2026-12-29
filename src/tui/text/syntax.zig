@@ -15,6 +15,7 @@ const tripwire = @import("../../base/tripwire.zig");
 const markdown = @import("../../markdown/markdown.zig");
 const md_source = @import("../../markdown/source.zig");
 const by_hint = @import("../../protocol/languages.zig").by_hint;
+const languageOfFile = @import("../../protocol/languages.zig").ofFile;
 const helpers = @import("../../testing.zig");
 
 const below_prefix = "share/jig/grammars";
@@ -536,30 +537,14 @@ pub fn resolve(hint: []const u8) ?[]const u8 {
     const token = extractToken(hint);
     if (token.len == 0) return null;
 
-    var lower_buf: [64]u8 = undefined;
-    if (isMimeHint(token)) {
-        const lower = toLowerBuf(token, &lower_buf) orelse return null;
-        return by_hint.get(lower);
-    }
+    if (isMimeHint(token)) return by_hint.get(token);
 
     const base = basenameOf(token);
     if (base.len == 0) return null;
-    if (toLowerBuf(base, &lower_buf)) |lower| {
-        if (plain_names.has(lower)) return null;
-        if (by_hint.get(lower)) |canonical| return canonical;
-    }
+    if (languageOfFile(base)) |language| return language;
 
-    if (mem.findScalarLast(u8, base, '.')) |dot| {
-        const ext = base[dot + 1 ..];
-        if (ext.len == 0) return null;
-        if (toLowerBuf(ext, &lower_buf)) |lower| {
-            if (plain_names.has(lower)) return null;
-            if (by_hint.get(lower)) |canonical| return canonical;
-        }
-        return if (isLowerIdent(ext)) ext else null;
-    }
-
-    return if (isLowerIdent(base)) base else null;
+    const name = if (mem.findScalarLast(u8, base, '.')) |dot| base[dot + 1 ..] else base;
+    return if (isLowerIdent(name) and !plain_names.has(name)) name else null;
 }
 
 fn isSafeName(name: []const u8) bool {
@@ -1040,11 +1025,6 @@ fn isMimeHint(token: []const u8) bool {
 
 fn basenameOf(path: []const u8) []const u8 {
     return if (mem.findScalarLast(u8, path, '/')) |slash| path[slash + 1 ..] else path;
-}
-
-fn toLowerBuf(text: []const u8, buf: *[64]u8) ?[]const u8 {
-    if (text.len > buf.len) return null;
-    return std.ascii.lowerString(buf, text);
 }
 
 fn isLowerIdent(text: []const u8) bool {

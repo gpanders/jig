@@ -2,6 +2,7 @@
 
 const std = @import("std");
 
+const languages = @import("../protocol/languages.zig");
 const schema = @import("schema.zig");
 const tools = @import("tools.zig");
 const max_bytes = tools.content.max_image_bytes;
@@ -198,7 +199,7 @@ fn loadPathPayload(
 
     const detected = detectMime(path, raw_bytes);
     if (explicit_mime.len == 0 and detected == null) {
-        if (detectCodeLanguage(path) != null) {
+        if (languages.ofFile(path) != null) {
             return buildCodePayload(detail, arena, raw_path, path, raw_bytes, args);
         }
         return fail("{s}: could not determine MIME type; specify mime", detail, arena, .{path});
@@ -463,50 +464,6 @@ fn detectMime(path: []const u8, bytes: []const u8) ?[]const u8 {
     return null;
 }
 
-fn detectCodeLanguage(path: []const u8) ?[]const u8 {
-    const base = std.Io.Dir.path.basename(path);
-    if (std.ascii.eqlIgnoreCase(base, "Makefile") or std.ascii.eqlIgnoreCase(base, "GNUmakefile")) return "makefile";
-    if (std.ascii.eqlIgnoreCase(base, "Dockerfile")) return "dockerfile";
-    const ext = std.Io.Dir.path.extension(base);
-    if (ext.len <= 1) return null;
-    const raw = ext[1..];
-    const table = [_]struct { ext: []const u8, lang: []const u8 }{
-        .{ .ext = "zig", .lang = "zig" },
-        .{ .ext = "ts", .lang = "typescript" },
-        .{ .ext = "tsx", .lang = "tsx" },
-        .{ .ext = "js", .lang = "javascript" },
-        .{ .ext = "jsx", .lang = "jsx" },
-        .{ .ext = "mjs", .lang = "javascript" },
-        .{ .ext = "cjs", .lang = "javascript" },
-        .{ .ext = "svelte", .lang = "svelte" },
-        .{ .ext = "lua", .lang = "lua" },
-        .{ .ext = "py", .lang = "python" },
-        .{ .ext = "rs", .lang = "rust" },
-        .{ .ext = "go", .lang = "go" },
-        .{ .ext = "c", .lang = "c" },
-        .{ .ext = "h", .lang = "c" },
-        .{ .ext = "cpp", .lang = "cpp" },
-        .{ .ext = "cc", .lang = "cpp" },
-        .{ .ext = "hpp", .lang = "cpp" },
-        .{ .ext = "sh", .lang = "bash" },
-        .{ .ext = "bash", .lang = "bash" },
-        .{ .ext = "zsh", .lang = "bash" },
-        .{ .ext = "css", .lang = "css" },
-        .{ .ext = "sql", .lang = "sql" },
-        .{ .ext = "yaml", .lang = "yaml" },
-        .{ .ext = "yml", .lang = "yaml" },
-        .{ .ext = "toml", .lang = "toml" },
-        .{ .ext = "zon", .lang = "zig" },
-        .{ .ext = "rb", .lang = "ruby" },
-        .{ .ext = "java", .lang = "java" },
-        .{ .ext = "xml", .lang = "xml" },
-    };
-    for (table) |entry| {
-        if (std.ascii.eqlIgnoreCase(raw, entry.ext)) return entry.lang;
-    }
-    return null;
-}
-
 fn fail(
     comptime fmt: []const u8,
     detail: tools.Detail,
@@ -717,6 +674,36 @@ test "display emits code slices with annotations on a named surface" {
             .{root},
         ),
         rec.file.?,
+    );
+}
+
+test "display shows a source file as text without a MIME type" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var rec: Recorder = .{ .gpa = testing.allocator };
+    defer rec.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const env: tools.Env = .{ .io = io, .environ = .empty, .metadata = .{ .cwd = root } };
+
+    const long_name: []const u8 = &(@as([80]u8, @splat('x')) ++ ".zig".*);
+    for ([_][]const u8{ "App.svelte", "GNUmakefile", long_name, ".zshrc", "Main.KT", "flake.nix" }) |name| {
+        errdefer std.debug.print("file: {s}\n", .{name});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "code\n" });
+        _ = try execute(env, rec.runtime(), .{}, arena, .{ .path = .{ .value = name } });
+        try testing.expectEqualStrings("text/plain", rec.mime.?);
+        try testing.expect(rec.file != null);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "data.unknown", .data = "code\n" });
+    try testing.expectError(
+        error.InvalidDisplay,
+        execute(env, rec.runtime(), .{}, arena, .{ .path = .{ .value = "data.unknown" } }),
     );
 }
 

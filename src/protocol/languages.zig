@@ -3,8 +3,11 @@
 const std = @import("std");
 
 /// The language for each known name, file extension, file name, and MIME type.
-/// Every key is lowercase.
-pub const by_hint: std.StaticStringMap([]const u8) = .initComptime(.{
+/// Every key is lowercase. A lookup ignores case.
+pub const by_hint: std.static_string_map.StaticStringMapWithEql(
+    []const u8,
+    std.static_string_map.eqlAsciiIgnoreCase,
+) = .initComptime(.{
     .{ "bash", "bash" },
     .{ "sh", "bash" },
     .{ "shell", "bash" },
@@ -53,6 +56,7 @@ pub const by_hint: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "css", "css" },
     .{ "scss", "scss" },
     .{ "sql", "sql" },
+    .{ "svelte", "svelte" },
     .{ "markdown", "markdown" },
     .{ "md", "markdown" },
     .{ "make", "make" },
@@ -139,3 +143,11 @@ pub const by_hint: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "text/x-markdown", "markdown" },
     .{ "text/x-diff", "diff" },
 });
+
+/// The language of the file at `path`, by its name or its extension.
+pub fn ofFile(path: []const u8) ?[]const u8 {
+    const name = std.Io.Dir.path.basename(path);
+    if (by_hint.get(name)) |language| return language;
+    const dot = std.mem.findScalarLast(u8, name, '.') orelse return null;
+    return by_hint.get(name[dot + 1 ..]);
+}
