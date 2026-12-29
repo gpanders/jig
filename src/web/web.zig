@@ -1,4 +1,4 @@
-//! Built-in HTTP/SSE proxy for the Jig web UI (`jig web`).
+//! Built-in HTTP and WebSocket proxy for the Jig web UI (`jig web`).
 //! Talks to Jig cores strictly over their Unix socket / stdio protocol.
 
 const std = @import("std");
@@ -12,7 +12,6 @@ const browser = @import("../base/browser.zig");
 const cli = @import("../base/cli.zig");
 const handover = @import("../base/handover.zig");
 const Locked = @import("../base/locked.zig").Locked;
-const workaround = @import("../base/workaround.zig");
 const net_http = @import("../net/http.zig");
 const ws = @import("../net/ws.zig");
 const wire = @import("../protocol/wire.zig");
@@ -27,12 +26,9 @@ const Watcher = @import("Watcher.zig");
 
 const heartbeat_ms: u64 = 15_000;
 const close_wait: Io.Duration = .fromSeconds(1);
-const max_rpc_body_bytes: usize = 64 << 20;
+const max_body_bytes: usize = 64 << 20;
 const private_dir: Io.File.Permissions = .fromMode(0o700);
 const private_file: Io.File.Permissions = .fromMode(0o600);
-const max_sse_batch_events: usize = 256;
-
-const max_sse_batch_bytes: usize = 256 * 1024;
 
 const EmbeddedAsset = struct {
     gzip: []const u8,
@@ -76,13 +72,11 @@ pub const Route = struct {
 
 pub const routes = [_]Route{
     .{ .method = .GET, .path = "/connect", .handler = .{ .take = App.handleConnect } },
-    .{ .method = .GET, .path = "/events", .handler = .{ .take = App.handleEvents } },
     .{ .method = .GET, .path = "/sessions", .handler = .{ .respond = App.handleSessions } },
     .{ .method = .GET, .path = "/status", .handler = .{ .respond = App.handleStatus } },
     .{ .method = .GET, .path = "/push", .handler = .{ .respond = App.handlePushKey } },
     .{ .method = .GET, .path = "/dirs", .handler = .{ .respond = App.handleDirs } },
     .{ .method = .GET, .path = "/search", .handler = .{ .respond = App.handleSearch } },
-    .{ .method = .POST, .path = "/rpc", .handler = .{ .respond = App.handleRpc } },
     .{ .method = .POST, .path = "/open", .handler = .{ .respond = App.handleOpen } },
     .{ .method = .POST, .path = "/unload", .handler = .{ .respond = App.handleUnload } },
     .{ .method = .POST, .path = "/push", .handler = .{ .respond = App.handlePushAdd } },
@@ -995,7 +989,7 @@ pub const App = struct {
 
     /// The JSON body of `req`. Null after a response that reports why there is none.
     fn readJson(arena: Allocator, req: *http.Server.Request) ?JsonBody {
-        const text = readBody(arena, req, max_rpc_body_bytes) catch |err| {
+        const text = readBody(arena, req, max_body_bytes) catch |err| {
             switch (err) {
                 error.TooLarge => respondText(req, .payload_too_large, "body too large\n"),
                 else => respondText(req, .bad_request, "invalid body\n"),
@@ -1007,23 +1001,6 @@ pub const App = struct {
             return null;
         };
         return .{ .text = text, .value = value };
-    }
-
-    fn handleRpc(self: *App, arena: Allocator, req: *http.Server.Request, query_raw: []const u8) void {
-        const body = readJson(arena, req) orelse return;
-        if (body.value != .object or body.value.object.get("method") == null) {
-            return respondText(req, .bad_request, "not a request\n");
-        }
-        const client_id = (queryParam(arena, query_raw, "client") catch null) orelse "";
-        const compact = compactJson(arena, body.text) catch {
-            return respondText(req, .bad_request, "invalid JSON\n");
-        };
-        switch (self.bridge.send(client_id, compact)) {
-            .ok => {},
-            .unknown_client => return respondText(req, .conflict, "unknown client\n"),
-            .write_failed => return respondText(req, .bad_gateway, "core write failed\n"),
-        }
-        respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
     }
 
     fn handlePushAdd(self: *App, arena: Allocator, req: *http.Server.Request, _: []const u8) void {
@@ -1156,7 +1133,7 @@ pub const App = struct {
         defer conn.deinit();
 
         const sid = (queryParam(arena, query_raw, "session") catch null) orelse "";
-        const client = self.connectEventsClient(arena, sid) catch |err| return self.servePage(conn, .{
+        const client = self.connectClient(arena, sid) catch |err| return self.servePage(conn, .{
             .refused = switch (err) {
                 error.NotFound, error.NoActiveSession => .unknown_session,
                 error.Unavailable => .unavailable,
@@ -1169,9 +1146,9 @@ pub const App = struct {
         if (sid.len > 0 and attach.len > 0) {
             const raw_limit = (queryParam(arena, query_raw, "limit") catch null) orelse "";
             const limit = std.fmt.parseInt(u32, raw_limit, 10) catch 0;
-            self.bootstrapClient(
+            bootstrapClient(
                 arena,
-                client.tokenSlice(),
+                client,
                 sid,
                 attach,
                 if (limit > 0) limit else null,
@@ -1242,7 +1219,6 @@ pub const App = struct {
             .event => |event| {
                 defer event.deinit(self.gpa);
                 switch (event) {
-                    .hello => {},
                     .message => |line| try conn.writeText(line),
                     .status => |status| {
                         const text = try self.gpa.print("{{\"event\":\"status\",\"data\":{s}}}", .{status});
@@ -1256,112 +1232,9 @@ pub const App = struct {
         };
     }
 
-    fn handleEvents(
-        self: *App,
-        arena: Allocator,
-        req: *http.Server.Request,
-        query_raw: []const u8,
-        _: Io.net.Stream,
-    ) void {
-        const sid = (queryParam(arena, query_raw, "session") catch null) orelse "";
-        const attach = (queryParam(arena, query_raw, "attach") catch null) orelse "";
-        const do_bootstrap = sid.len > 0 and attach.len > 0;
-        const limit_param: ?u32 = blk: {
-            const raw = (queryParam(arena, query_raw, "limit") catch null) orelse break :blk null;
-            const parsed = std.fmt.parseInt(u32, raw, 10) catch break :blk null;
-            break :blk if (parsed > 0) parsed else null;
-        };
-
-        const client = self.connectEventsClient(arena, sid) catch |err| switch (err) {
-            error.NotFound => return respondText(req, .not_found, "unknown session\n"),
-            error.NoActiveSession => return respondText(req, .not_found, "no active session\n"),
-            error.Unavailable => return respondText(req, .service_unavailable, "core unavailable\n"),
-        };
-        defer self.bridge.disconnect(client);
-        self.status.add(client);
-
-        if (do_bootstrap) {
-            self.bootstrapClient(arena, client.tokenSlice(), sid, attach, limit_param) catch |err| switch (err) {
-                error.InvalidAttach => return respondText(req, .bad_request, "invalid attach\n"),
-                error.Unavailable => return respondText(req, .service_unavailable, "core unavailable\n"),
-            };
-        }
-
-        const use_gzip = acceptsGzip(req);
-        const headers = [_]http.Header{
-            .{ .name = "content-type", .value = "text/event-stream" },
-            .{ .name = "cache-control", .value = "no-store" },
-            .{ .name = "content-encoding", .value = "gzip" },
-            .{ .name = "vary", .value = "accept-encoding" },
-        };
-
-        var stream_buf: [16 * 1024]u8 = undefined;
-        var body = req.respondStreaming(&stream_buf, .{
-            .respond_options = .{
-                .status = .ok,
-                .keep_alive = false,
-                .transfer_encoding = .none,
-                .extra_headers = headers[0..if (use_gzip) 4 else 2],
-            },
-        }) catch return;
-        self.streamEvents(arena, client, &body, use_gzip);
-    }
-
-    fn streamEvents(
-        self: *App,
+    fn bootstrapClient(
         arena: Allocator,
         client: *Bridge.Client,
-        body: *http.BodyWriter,
-        use_gzip: bool,
-    ) void {
-        const gz_state: ?*GzipStream = if (use_gzip)
-            initGzipStream(self.gpa, &body.writer) catch return
-        else
-            null;
-        defer if (gz_state) |gz| self.gpa.destroy(gz);
-        const out: *Io.Writer = if (gz_state) |gz| &gz.comp.writer else &body.writer;
-
-        const hello_line = arena.print("retry: 500\n\nevent: hello\ndata: {{\"client\":\"{s}\"}}\n\n", .{
-            client.tokenSlice(),
-        }) catch return;
-        out.writeAll(hello_line) catch return;
-        flushSse(body, gz_state) catch return;
-
-        while (true) {
-            switch (client.popTimeout(heartbeat_ms)) {
-                .timeout => {
-                    out.writeAll(": \n\n") catch return;
-                    flushSse(body, gz_state) catch return;
-                },
-                .closed => {
-                    if (gz_state) |gz| {
-                        gz.comp.finish() catch return;
-                        body.writer.flush() catch return;
-                        body.flush() catch return;
-                    }
-                    return;
-                },
-                .event => |first| {
-                    var batch_bytes: usize = 0;
-                    var batch_count: usize = 0;
-                    var next: ?Bridge.Event = first;
-                    while (next) |cur| {
-                        defer cur.deinit(self.gpa);
-                        batch_bytes += writeSseEvent(out, cur) catch return;
-                        batch_count += 1;
-                        if (batch_count >= max_sse_batch_events or batch_bytes >= max_sse_batch_bytes) break;
-                        next = client.tryPop();
-                    }
-                    flushSse(body, gz_state) catch return;
-                },
-            }
-        }
-    }
-
-    fn bootstrapClient(
-        self: *App,
-        arena: Allocator,
-        client_token: []const u8,
         sid: []const u8,
         attach: []const u8,
         limit: ?u32,
@@ -1374,24 +1247,24 @@ pub const App = struct {
             .{ .id = @as(u32, 1), .method = "attach", .params = params },
             .{},
         ) catch return error.Unavailable;
-        if (self.bridge.send(client_token, attach_json) != .ok) return error.Unavailable;
+        if (!client.writeLine(attach_json)) return error.Unavailable;
 
         const sub_json = std.json.Stringify.valueAlloc(
             arena,
             .{ .id = @as(u32, 2), .method = "subscribe", .params = .{ .agent = sid } },
             .{},
         ) catch return error.Unavailable;
-        if (self.bridge.send(client_token, sub_json) != .ok) return error.Unavailable;
+        if (!client.writeLine(sub_json)) return error.Unavailable;
 
         const rep_json = std.json.Stringify.valueAlloc(
             arena,
             .{ .id = @as(u32, 3), .method = "replay", .params = .{ .agent = sid, .limit = limit } },
             .{ .emit_null_optional_fields = false },
         ) catch return error.Unavailable;
-        if (self.bridge.send(client_token, rep_json) != .ok) return error.Unavailable;
+        if (!client.writeLine(rep_json)) return error.Unavailable;
     }
 
-    fn connectEventsClient(
+    fn connectClient(
         self: *App,
         arena: Allocator,
         sid: []const u8,
@@ -1508,79 +1381,6 @@ fn dirNameLess(_: void, a: []const u8, b: []const u8) bool {
     const order = std.ascii.orderIgnoreCase(a, b);
     if (order != .eq) return order == .lt;
     return std.mem.order(u8, a, b) == .lt;
-}
-
-const GzipStream = struct {
-    const Slot = Io.Writer.Error!std.compress.flate.Compress;
-
-    slot: Slot,
-    comp: *std.compress.flate.Compress,
-    buf: [std.compress.flate.max_window_len]u8,
-};
-
-noinline fn initGzipSlot(slot: *GzipStream.Slot, target: *Io.Writer, buf: []u8) void {
-    slot.* = .init(target, buf, .gzip, .fastest);
-}
-
-noinline fn unwrapGzipSlot(slot: *GzipStream.Slot) Io.Writer.Error!*std.compress.flate.Compress {
-    return if (slot.*) |*comp| comp else |err| err;
-}
-
-/// Starts a gzip stream for SSE responses, separating `flate.Compress.init`
-/// and error-union unwrapping into `noinline` frames to keep caller stacks small.
-fn initGzipStream(gpa: Allocator, target: *Io.Writer) !*GzipStream {
-    comptime workaround.recheckAfter(
-        "0.17.1",
-        "std.compress.flate.Compress.init copies ~225 KiB through the stack in debug builds",
-    );
-    const gz = try gpa.create(GzipStream);
-    errdefer gpa.destroy(gz);
-    initGzipSlot(&gz.slot, target, &gz.buf);
-    gz.comp = try unwrapGzipSlot(&gz.slot);
-    return gz;
-}
-
-fn flushSse(body: *http.BodyWriter, gz_state: ?*GzipStream) !void {
-    if (gz_state) |gz| try gz.comp.writer.flush();
-    try body.writer.flush();
-    try body.flush();
-}
-
-fn writeSseEvent(writer: *Io.Writer, ev: Bridge.Event) !usize {
-    const suffix = "\n\n";
-    switch (ev) {
-        .hello => |data| {
-            const prefix = "event: hello\ndata: ";
-            try writer.writeAll(prefix);
-            try writer.writeAll(data);
-            try writer.writeAll(suffix);
-            return prefix.len + data.len + suffix.len;
-        },
-        .message => |data| {
-            const prefix = "data: ";
-            try writer.writeAll(prefix);
-            try writer.writeAll(data);
-            try writer.writeAll(suffix);
-            return prefix.len + data.len + suffix.len;
-        },
-        .status => |data| {
-            const prefix = "event: status\ndata: ";
-            try writer.writeAll(prefix);
-            try writer.writeAll(data);
-            try writer.writeAll(suffix);
-            return prefix.len + data.len + suffix.len;
-        },
-        .reload => {
-            const frame = "event: reload\ndata: {}\n\n";
-            try writer.writeAll(frame);
-            return frame.len;
-        },
-        .end => {
-            const frame = "event: end\ndata: {}\n\n";
-            try writer.writeAll(frame);
-            return frame.len;
-        },
-    }
 }
 
 fn acceptsGzipHeader(value: []const u8) bool {
@@ -1708,15 +1508,6 @@ fn readBody(arena: Allocator, req: *http.Server.Request, max_bytes: usize) ![]u8
 }
 
 /// Ensures a JSON payload contains no raw newlines before writing to line-framed protocol sockets.
-fn compactJson(arena: Allocator, raw: []const u8) ![]const u8 {
-    if (std.mem.findAny(u8, raw, "\r\n") == null) return raw;
-    const parsed = try std.json.parseFromSlice(std.json.Value, arena, raw, .{});
-    var out: Io.Writer.Allocating = .init(arena);
-    var jw: std.json.Stringify = .{ .writer = &out.writer };
-    try jw.write(parsed.value);
-    return out.written();
-}
-
 fn serveDiskAsset(arena: Allocator, io: Io, assets_dir: []const u8, path: []const u8) ?DiskAsset {
     const decoded = percentDecode(arena, path) catch return null;
     const rel = std.mem.trimStart(u8, decoded, "/");
@@ -1906,7 +1697,22 @@ test "web: embedded assets include every file of the UI build" {
     try testing.expect(embedded_assets.get("/vendor/../web.zig") == null);
 }
 
-test "web: built jig web serves default mode, auth checks, SSE, and in-place reload" {
+/// Requests the process ID of the core of session `sid`.
+fn corePid(arena: Allocator, page: *ws.Conn, sid: []const u8) !i64 {
+    try page.writeText(try arena.print(
+        "{{\"id\":9,\"method\":\"status\",\"params\":{{\"agent\":\"{s}\",\"details\":true}}}}",
+        .{sid},
+    ));
+    while (true) {
+        const text = (try nextPageMessage(arena, page)).text;
+        if (std.mem.find(u8, text, "\"id\":9") == null) continue;
+        const Response = struct { result: struct { details: struct { pid: i64 } } };
+        const parsed = try std.json.parseFromSliceLeaky(Response, arena, text, .{ .ignore_unknown_fields = true });
+        return parsed.result.details.pid;
+    }
+}
+
+test "web: built jig web serves default mode, auth checks, a WebSocket, and in-place reload" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2065,68 +1871,30 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     try testing.expect(found_ws);
     try testing.expect(found_saved);
 
-    const sse_addr: Io.net.IpAddress = try .parse("127.0.0.1", port);
-    const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
-    defer sse_stream.close(io);
-    var sse_wbuf: [512]u8 = undefined;
-    var sse_writer = sse_stream.writer(io, &sse_wbuf);
-    try sse_writer.interface.print(
-        "GET /events?token={s}&session={s} HTTP/1.1\r\nHost: {s}\r\n\r\n",
-        .{ token, sid, host },
-    );
-    try sse_writer.interface.flush();
-
-    var sse_rbuf: [4096]u8 = undefined;
-    var sse_reader = sse_stream.reader(io, &sse_rbuf);
-    const hello_data = try readSseEventData(arena, &sse_reader.interface, "hello");
-    const hello_json = try std.json.parseFromSlice(std.json.Value, arena, hello_data, .{});
-    const client_id = hello_json.value.object.get("client").?.string;
-    try testing.expect(client_id.len >= 16);
-
-    const rpc_url = try arena.print("/rpc?token={s}&client={s}", .{ token, client_id });
-    const rpc_res = try rawHttp(arena, io, port, "POST", rpc_url, host, "{\"id\":7,\"method\":\"status\"}");
-    try testing.expectEqual(@as(u16, 204), rpc_res.status);
-
-    const status_data = try readSseEventData(arena, &sse_reader.interface, "message");
+    var http_client: net_http.Client = .{ .allocator = testing.allocator, .io = io };
+    defer http_client.deinit();
+    const page_url = try arena.print("ws://{s}/connect?token={s}&session={s}", .{ host, token, sid });
+    const page = try ws.Conn.connect(arena, &http_client, try .parse(page_url), .{}, null);
+    defer page.deinit();
+    try page.writeText("{\"id\":7,\"method\":\"status\"}");
+    const status_data = (try nextPageMessage(arena, page)).text;
     try testing.expect(std.mem.find(u8, status_data, "\"id\":7") != null);
     try testing.expect(std.mem.find(u8, status_data, sid) != null);
 
-    // Body larger than handleConnection's 8 KiB read_buf must not clobber query_raw.
     const padding = try arena.alloc(u8, 16 * 1024);
     @memset(padding, 'x');
-    const large_rpc = try arena.print(
+    try page.writeText(try arena.print(
         "{{\"id\":8,\"method\":\"prompt_send\",\"params\":{{\"agent\":\"{s}\",\"text\":\"{s}\"}}}}",
         .{ sid, padding },
-    );
-    const large_res = try rawHttp(arena, io, port, "POST", rpc_url, host, large_rpc);
-    try testing.expectEqual(@as(u16, 204), large_res.status);
-    while (true) {
-        const msg = try readSseEventData(arena, &sse_reader.interface, "message");
-        if (std.mem.find(u8, msg, "\"id\":8") != null) break;
-    }
-
-    const info_before = try rawHttp(
-        arena,
-        io,
-        port,
-        "POST",
-        rpc_url,
-        host,
-        try arena.print("{{\"id\":9,\"method\":\"status\",\"params\":{{\"agent\":\"{s}\",\"details\":true}}}}", .{sid}),
-    );
-    try testing.expectEqual(@as(u16, 204), info_before.status);
-    const core_pid_before = pid: while (true) {
-        const msg = try readSseEventData(arena, &sse_reader.interface, "message");
-        if (std.mem.find(u8, msg, "\"id\":9") == null) continue;
-        const parsed = try std.json.parseFromSlice(std.json.Value, arena, msg, .{});
-        break :pid parsed.value.object.get("result").?.object.get("details").?.object.get("pid").?.integer;
-    };
+    ));
+    while (std.mem.find(u8, (try nextPageMessage(arena, page)).text, "\"id\":8") == null) {}
+    const core_pid_before = try corePid(arena, page, sid);
     try testing.expect(core_pid_before > 0);
 
     const orig_pid = proc.id.?;
     const rel = try rawHttp(arena, io, port, "POST", try arena.print("/reload?token={s}", .{token}), host, "");
     try testing.expectEqual(@as(u16, 204), rel.status);
-    _ = try readSseEventData(arena, &sse_reader.interface, "reload");
+    while (!std.mem.eql(u8, (try nextPageMessage(arena, page)).text, "{\"event\":\"reload\"}")) {}
 
     line.clearRetainingCapacity();
     _ = try reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(512));
@@ -2143,40 +1911,9 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     _ = try reader.interface.takeByte();
     try testing.expectEqualStrings(url, std.mem.trim(u8, line.written(), "\r\n"));
 
-    const sse_after_stream = try sse_addr.connect(io, .{ .mode = .stream });
-    defer sse_after_stream.close(io);
-    var sse_after_wbuf: [512]u8 = undefined;
-    var sse_after_writer = sse_after_stream.writer(io, &sse_after_wbuf);
-    try sse_after_writer.interface.print(
-        "GET /events?token={s}&session={s} HTTP/1.1\r\nHost: {s}\r\n\r\n",
-        .{ token, sid, host },
-    );
-    try sse_after_writer.interface.flush();
-    var sse_after_rbuf: [4096]u8 = undefined;
-    var sse_after_reader = sse_after_stream.reader(io, &sse_after_rbuf);
-    const hello_after = try readSseEventData(arena, &sse_after_reader.interface, "hello");
-    const hello_after_json = try std.json.parseFromSlice(std.json.Value, arena, hello_after, .{});
-    const client_after = hello_after_json.value.object.get("client").?.string;
-    const rpc_after = try arena.print("/rpc?token={s}&client={s}", .{ token, client_after });
-    const info_after = try rawHttp(
-        arena,
-        io,
-        port,
-        "POST",
-        rpc_after,
-        host,
-        try arena.print(
-            "{{\"id\":10,\"method\":\"status\",\"params\":{{\"agent\":\"{s}\",\"details\":true}}}}",
-            .{sid},
-        ),
-    );
-    try testing.expectEqual(@as(u16, 204), info_after.status);
-    const core_pid_after = pid: while (true) {
-        const msg = try readSseEventData(arena, &sse_after_reader.interface, "message");
-        if (std.mem.find(u8, msg, "\"id\":10") == null) continue;
-        const parsed = try std.json.parseFromSlice(std.json.Value, arena, msg, .{});
-        break :pid parsed.value.object.get("result").?.object.get("details").?.object.get("pid").?.integer;
-    };
+    const page_after = try ws.Conn.connect(arena, &http_client, try .parse(page_url), .{}, null);
+    defer page_after.deinit();
+    const core_pid_after = try corePid(arena, page_after, sid);
     try testing.expectEqual(core_pid_before, core_pid_after);
 
     const sess_after = try rawHttp(arena, io, port, "GET", try arena.print("/sessions?token={s}", .{token}), host, "");
@@ -2606,102 +2343,6 @@ test "web: a WebSocket carries a page's requests in order, the core's messages, 
         try testing.expectEqualStrings(expected, (try nextPageMessage(arena, page)).text);
     }
 
-    app.requestReload();
-    try testing.expectEqualStrings("{\"event\":\"reload\"}", (try nextPageMessage(arena, page)).text);
-    const closed = try nextPageMessage(arena, page);
-    try testing.expectEqual(1001, closed.close.code);
-    try testing.expectEqual(RunOutcome.reload, run_task.await(io));
-    stopped = true;
-}
-
-test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" {
-    const io = testing.io;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var tmp: helpers.TempDir = try .init(io);
-    defer tmp.cleanup();
-    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
-    const unix_addr = try runtime.unixAddress(sock_path);
-    var unix_server = try unix_addr.listen(io, .{});
-    defer unix_server.deinit(io);
-
-    // Minimal echo core over Unix socket (loop to ignore liveness probes).
-    var stopping: std.atomic.Value(bool) = .init(false);
-    var core_task = try io.concurrent(struct {
-        fn run(srv: *Io.net.Server, stop: *std.atomic.Value(bool), task_io: Io) void {
-            while (!stop.load(.acquire)) {
-                const conn = srv.accept(task_io) catch return;
-                defer conn.close(task_io);
-                if (stop.load(.acquire)) return;
-                var rbuf: [1024]u8 = undefined;
-                var wbuf: [1024]u8 = undefined;
-                var r = conn.reader(task_io, &rbuf);
-                var w = conn.writer(task_io, &wbuf);
-                var line_buf: [1024]u8 = undefined;
-                var aw: Io.Writer = .fixed(&line_buf);
-                _ = r.interface.streamDelimiterLimit(&aw, '\n', .limited(line_buf.len)) catch continue;
-                w.interface.writeAll(aw.buffered()) catch continue;
-                w.interface.writeByte('\n') catch continue;
-                w.interface.flush() catch continue;
-                _ = r.interface.takeByte() catch continue;
-                _ = r.interface.takeByte() catch continue;
-            }
-        }
-    }.run, .{ &unix_server, &stopping, io });
-    defer stopFakeCore(io, &stopping, &unix_addr, &core_task);
-
-    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
-    const listener = try addr.listen(io, .{ .reuse_address = true });
-    const port = listener.socket.address.getPort();
-    var env: std.process.Environ.Map = .init(arena);
-
-    var app: App = undefined;
-    try app.init(testing.allocator, arena, io, &env, .{
-        .listener = listener,
-        .port = port,
-        .token = "tok123",
-        .jig_exe = "/nonexistent",
-        .core_args = &.{},
-        .runtime_parent = tmp.path(),
-        .sessions_root = null,
-        .assets_dir = null,
-    });
-    app.cores.setFirst(.{ .live = sock_path });
-    app.bridge.disconnect_grace_ms = 0;
-
-    var run_task = try io.concurrent(App.run, .{&app});
-    defer _ = app.close();
-
-    const host = try arena.print("127.0.0.1:{d}", .{port});
-    const sse_addr: Io.net.IpAddress = try .parse("127.0.0.1", port);
-    const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
-    defer sse_stream.close(io);
-    var sse_wbuf: [512]u8 = undefined;
-    var sse_w = sse_stream.writer(io, &sse_wbuf);
-    try sse_w.interface.print("GET /events?token=tok123 HTTP/1.1\r\nHost: {s}\r\n\r\n", .{host});
-    try sse_w.interface.flush();
-
-    var sse_rbuf: [4096]u8 = undefined;
-    var sse_r = sse_stream.reader(io, &sse_rbuf);
-    const hello = try readSseEventData(arena, &sse_r.interface, "hello");
-    const parsed_hello = try std.json.parseFromSlice(std.json.Value, arena, hello, .{});
-    const cid = parsed_hello.value.object.get("client").?.string;
-
-    const rpc_res = try rawHttp(
-        arena,
-        io,
-        port,
-        "POST",
-        try arena.print("/rpc?token=tok123&client={s}", .{cid}),
-        host,
-        "{\"id\":9,\"method\":\"status\"}",
-    );
-    try testing.expectEqual(@as(u16, 204), rpc_res.status);
-    const echoed = try readSseEventData(arena, &sse_r.interface, "message");
-    try testing.expectEqualStrings("{\"id\":9,\"method\":\"status\"}", echoed);
-
     const live_dir = try Io.Dir.path.join(arena, &.{ tmp.path(), "s1" });
     try Io.Dir.cwd().createDirPath(io, live_dir);
     const live_addr = try runtime.unixAddress(try Io.Dir.path.join(arena, &.{ live_dir, "sock" }));
@@ -2709,16 +2350,17 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
     defer live_server.deinit(io);
     var live_core = try io.concurrent(serveStatus, .{ io, &live_server });
     defer live_core.cancel(io);
-    var status = try readSseEventData(arena, &sse_r.interface, "status");
-    if (std.mem.eql(u8, status, "{}")) status = try readSseEventData(arena, &sse_r.interface, "status");
-    try testing.expectEqualStrings("{\"s1\":{\"state\":\"working\",\"activity\":\"Testing\",\"jobs\":2}}", status);
+    const status =
+        \\{"event":"status","data":{"s1":{"state":"working","activity":"Testing","jobs":2}}}
+    ;
+    while (!std.mem.eql(u8, (try page.readMessage()).text, status)) {}
 
-    const rel = try rawHttp(arena, io, port, "POST", "/reload?token=tok123", host, "");
-    try testing.expectEqual(@as(u16, 204), rel.status);
-    _ = try readSseEventData(arena, &sse_r.interface, "reload");
-
-    const outcome = run_task.await(io);
-    try testing.expectEqual(RunOutcome.reload, outcome);
+    app.requestReload();
+    try testing.expectEqualStrings("{\"event\":\"reload\"}", (try nextPageMessage(arena, page)).text);
+    const closed = try nextPageMessage(arena, page);
+    try testing.expectEqual(1001, closed.close.code);
+    try testing.expectEqual(RunOutcome.reload, run_task.await(io));
+    stopped = true;
 }
 
 test "web: a server keeps running when the file that would replace it cannot run" {
@@ -2932,158 +2574,7 @@ test "web: static embedded assets send ETag, Cache-Control, and 304 on If-None-M
     try testing.expectEqual(@as(usize, 0), gz_not_mod.body.len);
 }
 
-test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" {
-    const io = testing.io;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var tmp: helpers.TempDir = try .init(io);
-    defer tmp.cleanup();
-    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
-    const unix_addr = try runtime.unixAddress(sock_path);
-    var unix_server = try unix_addr.listen(io, .{});
-    defer unix_server.deinit(io);
-
-    var stopping: std.atomic.Value(bool) = .init(false);
-    var core_task = try io.concurrent(struct {
-        fn run(srv: *Io.net.Server, stop: *std.atomic.Value(bool), task_io: Io) void {
-            while (!stop.load(.acquire)) {
-                const conn = srv.accept(task_io) catch return;
-                defer conn.close(task_io);
-                if (stop.load(.acquire)) return;
-                var rbuf: [1024]u8 = undefined;
-                var wbuf: [1024]u8 = undefined;
-                var r = conn.reader(task_io, &rbuf);
-                var w = conn.writer(task_io, &wbuf);
-                var line_buf: [1024]u8 = undefined;
-                var aw: Io.Writer = .fixed(&line_buf);
-                _ = r.interface.streamDelimiterLimit(&aw, '\n', .limited(line_buf.len)) catch continue;
-                w.interface.writeAll(aw.buffered()) catch continue;
-                w.interface.writeByte('\n') catch continue;
-                w.interface.writeAll("{\"n\":2}\n{\"n\":3}\n") catch continue;
-                w.interface.flush() catch continue;
-                _ = r.interface.takeByte() catch continue;
-                _ = r.interface.takeByte() catch continue;
-            }
-        }
-    }.run, .{ &unix_server, &stopping, io });
-    defer stopFakeCore(io, &stopping, &unix_addr, &core_task);
-
-    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
-    const listener = try addr.listen(io, .{ .reuse_address = true });
-    const port = listener.socket.address.getPort();
-    var env: std.process.Environ.Map = .init(arena);
-
-    var app: App = undefined;
-    try app.init(testing.allocator, arena, io, &env, .{
-        .listener = listener,
-        .port = port,
-        .token = "tok123",
-        .jig_exe = "/nonexistent",
-        .core_args = &.{},
-        .runtime_parent = tmp.path(),
-        .sessions_root = null,
-        .assets_dir = null,
-    });
-    app.cores.setFirst(.{ .live = sock_path });
-    app.bridge.disconnect_grace_ms = 0;
-
-    var run_task = try io.concurrent(App.run, .{&app});
-    defer {
-        app.stop_requested.store(true, .release);
-        app.cores.changed.set(io);
-        _ = run_task.await(io);
-        _ = app.close();
-    }
-
-    const host = try arena.print("127.0.0.1:{d}", .{port});
-    const sse_addr: Io.net.IpAddress = try .parse("127.0.0.1", port);
-    const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
-    defer sse_stream.close(io);
-    var sse_wbuf: [512]u8 = undefined;
-    var sse_w = sse_stream.writer(io, &sse_wbuf);
-    try sse_w.interface.print(
-        "GET /events?token=tok123 HTTP/1.1\r\nHost: {s}\r\nAccept-Encoding: br, gzip, deflate\r\n\r\n",
-        .{host},
-    );
-    try sse_w.interface.flush();
-
-    var sse_rbuf: [4096]u8 = undefined;
-    var sse_r = sse_stream.reader(io, &sse_rbuf);
-    var hdr_buf: Io.Writer.Allocating = .init(arena);
-    while (true) {
-        var line: Io.Writer.Allocating = .init(arena);
-        _ = try sse_r.interface.streamDelimiterLimit(&line.writer, '\n', .limited(4096));
-        _ = try sse_r.interface.takeByte();
-        const trimmed = std.mem.trimEnd(u8, line.written(), "\r");
-        if (trimmed.len == 0) break;
-        try hdr_buf.writer.writeAll(trimmed);
-        try hdr_buf.writer.writeAll("\r\n");
-    }
-    try testing.expectEqualStrings("gzip", findHeader(hdr_buf.written(), "content-encoding") orelse "");
-
-    var compressed: Io.Writer.Allocating = .init(arena);
-
-    const cid = blk: {
-        while (true) {
-            if (sse_r.interface.bufferedLen() == 0) try sse_r.interface.fillMore();
-            const avail = sse_r.interface.buffered();
-            try compressed.writer.writeAll(avail);
-            sse_r.interface.tossBuffered();
-            const partial = decompressPrefix(arena, compressed.written());
-            var partial_r: Io.Reader = .fixed(partial);
-            if (readSseEventData(arena, &partial_r, "hello") catch null) |hello_json| {
-                const parsed_hello = try std.json.parseFromSlice(std.json.Value, arena, hello_json, .{});
-                break :blk parsed_hello.value.object.get("client").?.string;
-            }
-        }
-    };
-
-    const rpc_res = try rawHttp(
-        arena,
-        io,
-        port,
-        "POST",
-        try arena.print("/rpc?token=tok123&client={s}", .{cid}),
-        host,
-        "{\"id\":1,\"method\":\"status\"}",
-    );
-    try testing.expectEqual(@as(u16, 204), rpc_res.status);
-
-    while (true) {
-        if (sse_r.interface.bufferedLen() == 0) try sse_r.interface.fillMore();
-        const avail = sse_r.interface.buffered();
-        try compressed.writer.writeAll(avail);
-        sse_r.interface.tossBuffered();
-        const partial = decompressPrefix(arena, compressed.written());
-        if (std.mem.find(u8, partial, "data: {\"n\":3}\n\n") != null) break;
-    }
-
-    const rel = try rawHttp(arena, io, port, "POST", "/reload?token=tok123", host, "");
-    try testing.expectEqual(@as(u16, 204), rel.status);
-    while (true) {
-        if (sse_r.interface.bufferedLen() == 0) {
-            sse_r.interface.fillMore() catch break;
-        }
-        const avail = sse_r.interface.buffered();
-        if (avail.len == 0) break;
-        try compressed.writer.writeAll(avail);
-        sse_r.interface.tossBuffered();
-    }
-
-    var full_in: Io.Reader = .fixed(compressed.written());
-    const dec_buf = try arena.alloc(u8, std.compress.flate.max_window_len);
-    var dec: std.compress.flate.Decompress = .init(&full_in, .gzip, dec_buf);
-    var plain: Io.Writer.Allocating = .init(arena);
-    _ = try dec.reader.streamRemaining(&plain.writer);
-    try testing.expect(std.mem.find(u8, plain.written(), "data: {\"id\":1,\"method\":\"status\"}\n\n") != null);
-    try testing.expect(std.mem.find(u8, plain.written(), "data: {\"n\":2}\n\n") != null);
-    try testing.expect(std.mem.find(u8, plain.written(), "data: {\"n\":3}\n\n") != null);
-    try testing.expect(std.mem.find(u8, plain.written(), "event: reload\ndata: {}\n\n") != null);
-}
-
-test "web: /events with attach pipelines the client's attach, subscribe, and replay over local socket" {
+test "web: a connection with attach parameters attaches, subscribes, and replays" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -3100,47 +2591,7 @@ test "web: /events with attach pipelines the client's attach, subscribe, and rep
     defer unix_server.deinit(io);
 
     var stopping: std.atomic.Value(bool) = .init(false);
-    var core_task = try io.concurrent(struct {
-        fn run(srv: *Io.net.Server, stop: *std.atomic.Value(bool), task_io: Io) void {
-            while (!stop.load(.acquire)) {
-                const conn = srv.accept(task_io) catch return;
-                defer conn.close(task_io);
-                if (stop.load(.acquire)) return;
-                var rbuf: [4096]u8 = undefined;
-                var wbuf: [4096]u8 = undefined;
-                var r = conn.reader(task_io, &rbuf);
-                var w = conn.writer(task_io, &wbuf);
-                var n: usize = 0;
-                var ok = true;
-                while (n < 3) : (n += 1) {
-                    var line_buf: [4096]u8 = undefined;
-                    var aw: Io.Writer = .fixed(&line_buf);
-                    _ = r.interface.streamDelimiterLimit(&aw, '\n', .limited(line_buf.len)) catch {
-                        ok = false;
-                        break;
-                    };
-                    _ = r.interface.takeByte() catch {
-                        ok = false;
-                        break;
-                    };
-                    w.interface.writeAll(aw.buffered()) catch {
-                        ok = false;
-                        break;
-                    };
-                    w.interface.writeByte('\n') catch {
-                        ok = false;
-                        break;
-                    };
-                    w.interface.flush() catch {
-                        ok = false;
-                        break;
-                    };
-                }
-                if (!ok) continue;
-                _ = r.interface.takeByte() catch continue;
-            }
-        }
-    }.run, .{ &unix_server, &stopping, io });
+    var core_task = try io.concurrent(echoCore, .{ io, &unix_server, &stopping });
     defer stopFakeCore(io, &stopping, &unix_addr, &core_task);
 
     const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
@@ -3169,29 +2620,87 @@ test "web: /events with attach pipelines the client's attach, subscribe, and rep
         _ = app.close();
     }
 
-    const host = try arena.print("127.0.0.1:{d}", .{port});
-    const sse_addr: Io.net.IpAddress = try .parse("127.0.0.1", port);
-    const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
-    defer sse_stream.close(io);
-    var sse_wbuf: [512]u8 = undefined;
-    var sse_w = sse_stream.writer(io, &sse_wbuf);
-    try sse_w.interface.print(
-        "GET /events?token=tok123&session={s}&attach=%7B%22name%22%3A%22custom%22%7D&limit=120 HTTP/1.1\r\n" ++
-            "Host: {s}\r\n\r\n",
-        .{ sid, host },
+    var http_client: net_http.Client = .{ .allocator = testing.allocator, .io = io };
+    defer http_client.deinit();
+    const url = try arena.print(
+        "ws://127.0.0.1:{d}/connect?token=tok123&session={s}&attach=%7B%22name%22%3A%22custom%22%7D&limit=120",
+        .{ port, sid },
     );
-    try sse_w.interface.flush();
-
-    var sse_rbuf: [4096]u8 = undefined;
-    var sse_r = sse_stream.reader(io, &sse_rbuf);
-    _ = try readSseEventData(arena, &sse_r.interface, "hello");
-    const m1 = try readSseEventData(arena, &sse_r.interface, "message");
-    const m2 = try readSseEventData(arena, &sse_r.interface, "message");
-    const m3 = try readSseEventData(arena, &sse_r.interface, "message");
+    const page = try ws.Conn.connect(arena, &http_client, try .parse(url), .{}, null);
+    defer page.deinit();
+    const m1 = (try nextPageMessage(arena, page)).text;
+    const m2 = (try nextPageMessage(arena, page)).text;
+    const m3 = (try nextPageMessage(arena, page)).text;
     try testing.expectEqualStrings("{\"id\":1,\"method\":\"attach\",\"params\":{\"name\":\"custom\"}}", m1);
     try testing.expect(std.mem.find(u8, m2, "\"method\":\"subscribe\"") != null);
     try testing.expect(std.mem.find(u8, m3, "\"method\":\"replay\"") != null);
     try testing.expect(std.mem.find(u8, m3, "\"limit\":120") != null);
+}
+
+test "web: a connection ends while its core does not read" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const sid = "20260101T000000-abcdef01";
+    const sess_dir = try Io.Dir.path.join(arena, &.{ tmp.path(), sid });
+    try Io.Dir.cwd().createDirPath(io, sess_dir);
+    const sock_path = try Io.Dir.path.join(arena, &.{ sess_dir, "sock" });
+    const unix_addr = try runtime.unixAddress(sock_path);
+    var unix_server = try unix_addr.listen(io, .{});
+    defer unix_server.deinit(io);
+
+    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env: std.process.Environ.Map = .init(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = null,
+        .assets_dir = null,
+    });
+    app.bridge.disconnect_grace_ms = 0;
+
+    var run_task = try io.concurrent(App.run, .{&app});
+    defer {
+        app.stop_requested.store(true, .release);
+        app.cores.changed.set(io);
+        _ = run_task.await(io);
+        _ = app.close();
+    }
+
+    var http_client: net_http.Client = .{ .allocator = testing.allocator, .io = io };
+    defer http_client.deinit();
+    const url = try arena.print(
+        "ws://127.0.0.1:{d}/connect?token=tok123&session={s}",
+        .{ port, sid },
+    );
+    const page = try ws.Conn.connect(arena, &http_client, try .parse(url), .{}, null);
+    defer page.deinit();
+    const text = try arena.alloc(u8, 4 * 1024 * 1024);
+    @memset(text, 'x');
+    try page.writeText(text);
+    const clients = app.bridge.snapshotClients();
+    defer app.bridge.releaseSnapshot(clients);
+    try testing.expectEqual(1, clients.len);
+    clients[0].closeQueue();
+    try testing.expectEqual(1001, (try nextPageMessage(arena, page)).close.code);
+
+    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 5_000;
+    while (app.bridge.hasClients()) {
+        if (Io.Clock.awake.now(io).toMilliseconds() > deadline) return error.Timeout;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
 }
 
 /// Answers each status request as a session that runs.
@@ -3210,18 +2719,6 @@ fn serveStatus(io: Io, server: *Io.net.Server) void {
         ) catch continue;
         writer.interface.flush() catch continue;
     }
-}
-
-fn decompressPrefix(arena: Allocator, raw: []const u8) []const u8 {
-    var in: Io.Reader = .fixed(raw);
-    const dec_buf = arena.alloc(u8, std.compress.flate.max_window_len) catch return "";
-    var dec: std.compress.flate.Decompress = .init(&in, .gzip, dec_buf);
-    var out: Io.Writer.Allocating = .init(arena);
-    _ = dec.reader.streamRemaining(&out.writer) catch {}; // ziglint-ignore: Z026
-    if (dec.reader.bufferedLen() > 0) {
-        out.writer.writeAll(dec.reader.buffered()) catch {}; // ziglint-ignore: Z026
-    }
-    return out.written();
 }
 
 test "web: acceptsGzipHeader and etagHeaderMatches handle edge cases" {
@@ -3607,7 +3104,7 @@ test "web: GET /doc serves the installed docs without a token and nothing outsid
     try testing.expectEqual(@as(u16, 403), bad_host.status);
 }
 
-test "web: connectEventsClient returns Unavailable while stopping without opening a session" {
+test "web: connectClient returns Unavailable while stopping without opening a session" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -3641,7 +3138,7 @@ test "web: connectEventsClient returns Unavailable while stopping without openin
     defer _ = app.close();
     app.bridge.closeAll();
 
-    try testing.expectError(error.Unavailable, app.connectEventsClient(arena, sid));
+    try testing.expectError(error.Unavailable, app.connectClient(arena, sid));
 }
 
 fn findHeader(headers: []const u8, name: []const u8) ?[]const u8 {
@@ -3653,30 +3150,6 @@ fn findHeader(headers: []const u8, name: []const u8) ?[]const u8 {
         }
     }
     return null;
-}
-
-fn readSseEventData(arena: Allocator, reader: *Io.Reader, wanted_event: []const u8) ![]const u8 {
-    var cur_event: []const u8 = "message";
-    var cur_data: ?[]const u8 = null;
-    while (true) {
-        var line: Io.Writer.Allocating = .init(arena);
-        _ = try reader.streamDelimiterLimit(&line.writer, '\n', .limited(64 * 1024));
-        _ = try reader.takeByte();
-        const text = std.mem.trimEnd(u8, line.written(), "\r");
-        if (text.len == 0) {
-            if (cur_data) |data| {
-                if (std.mem.eql(u8, cur_event, wanted_event)) return data;
-            }
-            cur_event = "message";
-            cur_data = null;
-            continue;
-        }
-        if (std.mem.startsWith(u8, text, "event:")) {
-            cur_event = std.mem.trim(u8, text["event:".len..], " \t");
-        } else if (std.mem.startsWith(u8, text, "data:")) {
-            cur_data = std.mem.trim(u8, text["data:".len..], " \t");
-        }
-    }
 }
 
 const RawHttpResponse = struct {

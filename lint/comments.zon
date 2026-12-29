@@ -69,7 +69,7 @@
         .{ .path = "tui/view/selection.zig", .lines = 20 },
         .{ .path = "tui/view/tool.zig", .lines = 12 },
         .{ .path = "tui/view/transcript.zig", .lines = 17 },
-        .{ .path = "web/web.zig", .lines = 10 },
+        .{ .path = "web/web.zig", .lines = 8 },
     },
     .approved = .{},
 }

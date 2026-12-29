@@ -22,7 +22,7 @@ Syntax highlighting uses tree-sitter grammars. The TUI loads a grammar on a back
 
 ## Web UI
 
-`jig web` runs a small HTTP server. Each browser connection becomes one client of a core. The server maps the protocol onto HTTP: a stream of server-sent events carries messages, and requests go to an RPC endpoint. The server starts cores for new sessions, finds running cores from their runtime directories, and keeps a core running while a browser uses it.
+`jig web` runs a small HTTP server. Each browser connection becomes one client of a core. A WebSocket carries the protocol messages in both directions. The server starts cores for new sessions, finds running cores from their runtime directories, and keeps a core running while a browser uses it.
 
 Extensions and tools can show HTML and SVG in the web UI. Such content runs in an iframe with scripts allowed but without access to the page's origin. It cannot read the page around it or the page's storage. A surface can run only the session actions that it lists, and both the web UI and the core check the list.
 

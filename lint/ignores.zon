@@ -31,6 +31,6 @@
         .{ .path = "tui/transcript.zig", .bare = 2 },
         .{ .path = "tui/tui.zig", .bare = 2 },
         .{ .path = "web/Bridge.zig", .bare = 2 },
-        .{ .path = "web/web.zig", .bare = 10 },
+        .{ .path = "web/web.zig", .bare = 8 },
     },
 }

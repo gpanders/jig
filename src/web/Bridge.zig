@@ -1,4 +1,4 @@
-//! Bridges each browser SSE connection to a Jig core's Unix socket as a
+//! Bridges each browser connection to a Jig core's Unix socket as a
 //! separate UI client.
 
 const std = @import("std");
@@ -15,7 +15,6 @@ const Cores = @import("Cores.zig");
 const max_queued_events: usize = 16_384;
 
 pub const Event = union(enum) {
-    hello: []u8,
     message: []u8,
     status: []u8,
     reload,
@@ -23,7 +22,6 @@ pub const Event = union(enum) {
 
     pub fn deinit(self: Event, gpa: Allocator) void {
         switch (self) {
-            .hello => |s| gpa.free(s),
             .message => |s| gpa.free(s),
             .status => |s| gpa.free(s),
             .reload, .end => {},
@@ -35,7 +33,6 @@ pub const Client = struct {
     gpa: Allocator,
     io: Io,
     bridge: *Bridge,
-    token: [16]u8,
     stream: Io.net.Stream,
     sock_path: []u8,
     session_id: []u8,
@@ -70,10 +67,6 @@ pub const Client = struct {
             return ev;
         }
     };
-
-    pub fn tokenSlice(self: *const Client) []const u8 {
-        return &self.token;
-    }
 
     pub fn retain(self: *Client) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -215,7 +208,7 @@ io: Io,
 runtime_parent: []const u8,
 cores: ?*Cores = null,
 disconnect_grace_ms: u64 = 2_000,
-clients: Locked(std.array_hash_map.String(*Client)) = .init(.empty),
+clients: Locked(std.array_hash_map.Auto(*Client, void)) = .init(.empty),
 stopping: std.atomic.Value(bool) = .init(false),
 grace: Io.Group = .init,
 
@@ -259,13 +252,10 @@ pub fn connect(self: *Bridge, sid: []const u8, target: Cores.Target) !*Client {
 
         try connect_tw.check(.alloc_client);
         const c = try self.gpa.create(Client);
-        var raw_token: [8]u8 = undefined;
-        self.io.random(&raw_token);
         c.* = .{
             .gpa = self.gpa,
             .io = self.io,
             .bridge = self,
-            .token = std.fmt.bytesToHex(raw_token, .lower),
             .stream = stream,
             .sock_path = sock_copy,
             .session_id = sid_copy,
@@ -281,51 +271,31 @@ pub fn connect(self: *Bridge, sid: []const u8, target: Cores.Target) !*Client {
         if (self.stopping.load(.acquire)) return error.Stopping;
         try connect_tw.check(.stopping);
         try connect_tw.check(.clients_put);
-        try guard.value.put(self.gpa, client.tokenSlice(), client);
+        try guard.value.put(self.gpa, client, {});
     }
 
     client.reader_task = blk: {
         connect_tw.check(.spawn_reader) catch |err| {
             const guard = self.clients.lock(self.io);
             defer guard.unlock(self.io);
-            _ = guard.value.swapRemove(client.tokenSlice());
+            _ = guard.value.swapRemove(client);
             return err;
         };
         break :blk self.io.concurrent(Client.readLoop, .{client}) catch |err| {
             const guard = self.clients.lock(self.io);
             defer guard.unlock(self.io);
-            _ = guard.value.swapRemove(client.tokenSlice());
+            _ = guard.value.swapRemove(client);
             return err;
         };
     };
     return client;
 }
 
-pub const SendResult = enum {
-    ok,
-    unknown_client,
-    write_failed,
-};
-
-pub fn send(self: *Bridge, client_token: []const u8, json_line: []const u8) SendResult {
-    const client = blk: {
-        const guard = self.clients.lock(self.io);
-        defer guard.unlock(self.io);
-        const found = guard.value.get(client_token);
-        if (found) |c| c.retain();
-        break :blk found;
-    };
-
-    const found = client orelse return .unknown_client;
-    defer found.release();
-    return if (found.writeLine(json_line)) .ok else .write_failed;
-}
-
 pub fn disconnect(self: *Bridge, client: *Client) void {
     const already, const immediate = blk: {
         const guard = self.clients.lock(self.io);
         defer guard.unlock(self.io);
-        _ = guard.value.swapRemove(client.tokenSlice());
+        _ = guard.value.swapRemove(client);
         break :blk .{
             client.disconnect_started.swap(true, .acq_rel),
             self.stopping.load(.acquire) or self.disconnect_grace_ms == 0,
@@ -417,7 +387,7 @@ pub fn snapshotClients(self: *Bridge) []*Client {
     const guard = self.clients.lock(self.io);
     defer guard.unlock(self.io);
     const list = self.gpa.alloc(*Client, guard.value.count()) catch return &.{};
-    for (guard.value.values(), 0..) |client, i| {
+    for (guard.value.keys(), 0..) |client, i| {
         client.retain();
         list[i] = client;
     }
@@ -447,7 +417,6 @@ fn checkSlowBrowser(io: Io, dir: []const u8) !void {
         .gpa = testing.allocator,
         .io = io,
         .bridge = &bridge,
-        .token = @splat('0'),
         .stream = ours,
         .sock_path = &.{},
         .session_id = &.{},

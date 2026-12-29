@@ -48,7 +48,7 @@ The page shows one pane at first. A pane shows one agent: its transcript, its qu
   - Hold a pane over a tab to open that tab.
 - The command palette (`ctrl+k` / `cmd+k`) lists available core actions (such as `Stop` while an agent runs or has jobs) and extension actions. It also splits right or down or opens a new tab on the focused pane's agent, switches the focused pane's agent (showing each agent's state and current activity), and moves focus, closes, zooms, and switches panes and tabs.
 - The layout and unsent prompt text stay after a reload of the browser tab.
-- The page keeps one event stream for each session that a pane shows. It closes the stream when the last pane on that session closes.
+- The page keeps one connection for each session that a pane shows. It closes the connection when the last pane on that session closes.
 - While the panes show more than one session, each question dialog names its session.
 - On a narrow screen, a tab shows only its focused pane. See [On a phone](#on-a-phone).
 
@@ -225,8 +225,6 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 | Request | Does |
 | --- | --- |
 | `GET /connect` | Connects one UI client to a core over a WebSocket. |
-| `GET /events` | Streams core messages to one UI client. |
-| `POST /rpc` | Sends one protocol request from a UI client to its core. |
 | `POST /open` | Makes sure that a core runs a session. |
 | `POST /unload` | Stops the live core for a session. |
 | `GET /sessions` | Lists saved and live sessions. |
@@ -240,27 +238,31 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 | `GET /dirs` | Lists local subdirectories matching a path prefix. |
 | `POST /reload` | Restarts `jig web` in place with the same port and token. Returns 503 if the `jig` file is missing or cannot run. |
 
-### Events
+### Connections
 
-`GET /events?token=TOKEN&session=ID` connects a new UI client to the core of session `ID`. If no core runs the session, `jig web` starts one. The response is a stream of server-sent events. The stream is gzip-compressed when the request accepts gzip.
+`GET /connect?token=TOKEN&session=ID` opens a WebSocket that connects a new UI client to the core of session `ID`. If no core runs the session, `jig web` starts one. Without `session`, it connects to the core of the `--attach` target, or else to the newest live session.
 
-- `hello` comes first. Its data is `{"client":"CLIENT"}`. Send `CLIENT` with each request to `/rpc`.
-- Each message without an event name holds one protocol message from the core: a notification or the response to a request.
-- `status` holds the state of each live core, in the format of [`GET /status`](#sessions). It comes after `hello` and after each change.
-- `reload` means that `jig web` is restarting. Reload the page when `/status` answers again.
-- `end` means that the core stopped.
+Each text message holds one JSON object. The client sends [protocol](protocol.md) requests, and `jig web` passes them to the core in order. The client receives the core's responses and notifications, and these events from `jig web`:
 
-The client must attach before the core sends it messages. To skip a round trip, add `attach=PARAMS`, where `PARAMS` is the JSON params of the `attach` request. `jig web` then sends `attach` with ID 1, `subscribe` for the session with ID 2, and `replay` with ID 3. Add `limit=N` to limit the first page of the replay to `N` records. The responses come on the stream.
+- `{"event":"status","data":STATUS}`: the state of each live core, in the format of [`GET /status`](#sessions). It comes first and after each change.
+- `{"event":"reload"}`: `jig web` is restarting. Reload the page when `/status` answers again.
+- `{"event":"end"}`: the core stopped.
 
-### Requests
+The client must attach before the core sends it messages. To skip a round trip, add `attach=PARAMS`, where `PARAMS` is the JSON params of the `attach` request. `jig web` then sends `attach` with ID 1, `subscribe` for the session with ID 2, and `replay` with ID 3. Add `limit=N` to limit the first page of the replay to `N` records.
 
-`POST /rpc?token=TOKEN&client=CLIENT` sends the body to the core of client `CLIENT`. The body is one protocol request as JSON. The response is `204 No Content`. The core's response comes on the client's event stream. The response is `409 Conflict` when the client is not connected.
+If `jig web` cannot connect the client, it closes the WebSocket with one of these codes:
+
+| Code | Cause |
+| --- | --- |
+| 4400 | `attach` is not a JSON object. |
+| 4404 | There is no such session, or no session to connect to. |
+| 4503 | The session's core does not answer. |
 
 ### Sessions
 
 `POST /open?token=TOKEN` with the body `{"session":"ID"}` starts a core for session `ID` if none runs. Use `{"session":"new","cwd":"DIR"}` to start a new session in directory `DIR` (leading `~` expands to `HOME`; omit `cwd` to inherit `jig web`'s working directory). The body `{}` opens the session of the `--attach` core, or else the newest live session. The response is `{"session":"ID"}`, or `{"session":null}` when there is no session to open. The status is 503 when the session's core does not answer.
 
-`POST /unload?token=TOKEN` with the body `{"session":"ID"}` stops the live core for session `ID`, ends any browser streams attached to it, releases its lock and socket, and returns `204 No Content`. It returns `404 Not Found` when no live core is running for `ID`.
+`POST /unload?token=TOKEN` with the body `{"session":"ID"}` stops the live core for session `ID`, ends any browser connections to it, releases its lock and socket, and returns `204 No Content`. It returns `404 Not Found` when no live core is running for `ID`.
 
 `GET /dirs?token=TOKEN&path=PREFIX` lists up to 64 subdirectories matching `PREFIX` as a JSON array of absolute paths. A trailing `/` (or `~` or empty `path`) lists the subdirectories inside that directory; otherwise the last component filters by case-insensitive prefix. Hidden directories appear only when the prefix starts with `.`.
 
