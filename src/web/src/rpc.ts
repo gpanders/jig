@@ -1,5 +1,4 @@
 import type { ErrorCode, Notifications, Requests, Results } from "$protocol";
-import { token } from "./state.svelte.ts";
 
 export interface RpcError {
   code: ErrorCode | (string & {});
@@ -26,33 +25,31 @@ interface Pending {
   done?: (result: unknown, error?: RpcError) => boolean | void;
 }
 
-/** The ID of the attach request that opening the event stream sends. */
+/** The ID of the attach request that `jig web` sends for a new connection. */
 export const ATTACH_ID = 1;
 
-/** The requests of one UI client of `jig web`, which its event stream answers. */
+/** The requests of one UI client of `jig web`. */
 export class Rpc {
   #pending = new Map<number, Pending>();
   #nextId = 10;
-  /** The client ID that the event stream's hello names. */
-  client = "";
 
-  /** `report` shows the error of a request. */
-  constructor(readonly report: (method: string, error: RpcError) => void) {}
+  /** `send` returns false when there is no connection. `report` shows the error of a request. */
+  constructor(
+    readonly send: (text: string) => boolean,
+    readonly report: (method: string, error: RpcError) => void,
+  ) {}
 
   readonly request: Request = (method, ...[params, done]) => {
     const id = this.#nextId++;
     const message = params === undefined ? { id, method } : { id, method, params };
     this.#pending.set(id, { method, done: done as Pending["done"] });
-    fetch(`/rpc?token=${encodeURIComponent(token)}&client=${this.client}`, {
-      method: "POST",
-      body: JSON.stringify(message),
-    }).then((response) => {
-      if (!response.ok) this.settle({ id, error: { code: "unsent", message: `HTTP ${response.status}` } });
-    }, () => this.settle({ id, error: { code: "unsent", message: "the proxy is not reachable" } }));
+    if (!this.send(JSON.stringify(message))) {
+      queueMicrotask(() => this.settle({ id, error: { code: "unsent", message: "the core is not connected" } }));
+    }
     return id;
   };
 
-  /** Waits for the response to the attach request that the event stream sends. */
+  /** Waits for the response to the attach request that `jig web` sends. */
   expectAttach(done: Done<"attach">) {
     this.#pending.set(ATTACH_ID, { method: "attach", done: done as Pending["done"] });
   }

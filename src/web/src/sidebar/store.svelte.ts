@@ -281,7 +281,7 @@ let polling = false;
 
 let streamed = () => false;
 
-/** Sets the check for an event stream that delivers the status changes. The page polls when it returns false. */
+/** Sets the check for a connection that delivers the status changes. The page polls when it returns false. */
 export function setStatusStreamed(on: () => boolean) {
   streamed = on;
 }

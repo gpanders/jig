@@ -202,7 +202,7 @@ export class Connection {
     for (const feed of this.feeds.values()) feed.setRunning(false);
   }
 
-  /** Starts again before the core attaches, as on a new event stream. */
+  /** Starts again before the core attaches, as on a new connection. */
   reset(preserve = false) {
     this.#live = false;
     this.#subscribed.clear();
@@ -258,7 +258,7 @@ export class Connection {
     return tabs;
   }
 
-  /** Takes the core's attach result. The event stream subscribes to the root agent itself. */
+  /** Takes the core's attach result. `jig web` subscribes to the root agent itself. */
   attached(result: Attached) {
     const { given, invalid } = readOptions(result.options);
     const snapshot = result.snapshot;

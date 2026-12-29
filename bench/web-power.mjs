@@ -29,9 +29,9 @@ const seconds = Number(secondsArg ?? 8);
 const chromium = process.env.CHROMIUM ?? "/Applications/Chromium.app/Contents/MacOS/Chromium";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Keeps the page's event streams, so that a test can add messages to them.
+// Keeps the page's connection, so that a test can add messages to it.
 const probe = `
-  window.EventSource = class extends EventSource {
+  window.WebSocket = class extends WebSocket {
     constructor(...args) {
       super(...args);
       window.benchSource = this;

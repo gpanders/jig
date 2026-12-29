@@ -463,9 +463,17 @@ test("a request that the core has no room for shows a toast, and other errors st
   }
 });
 
+test("a request without a connection fails as unsent", async () => {
+  const notes: string[] = [];
+  const rpc = new Rpc(() => false, (method, error) => notes.push(`${method}: ${error.code}`));
+  rpc.request("interrupt", {});
+  await Promise.resolve();
+  assert.deepEqual(notes, ["interrupt: unsent"]);
+});
+
 test("Rpc.settle skips reporting when the done callback returns true", () => {
   const notes: string[] = [];
-  const rpc = new Rpc((method, error) => notes.push(`${method}: ${error.code} ${error.message}`));
+  const rpc = new Rpc(() => true, (method, error) => notes.push(`${method}: ${error.code} ${error.message}`));
 
   rpc.expectAttach((_, error) => error?.code === "incompatible");
   rpc.settle({ id: ATTACH_ID, error: { code: "incompatible", message: "version mismatch" } });

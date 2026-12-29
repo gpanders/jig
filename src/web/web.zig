@@ -1899,7 +1899,7 @@ test "web: embedded assets include every file of the UI build" {
     const index = try gunzip(arena, embedded_assets.get("/index.html").?.gzip);
     try testing.expect(std.mem.find(u8, index, "<script") != null);
     const app_js = try gunzip(arena, embedded_assets.get("/app.js").?.gzip);
-    try testing.expect(std.mem.find(u8, app_js, "EventSource") != null);
+    try testing.expect(std.mem.find(u8, app_js, "WebSocket") != null);
     try testing.expect(embedded_assets.get("/vendor/highlight.min.js") != null);
     try testing.expect(embedded_assets.get("/vendor/zig.min.js") != null);
     try testing.expect(embedded_assets.get("/markdown.wasm") != null);

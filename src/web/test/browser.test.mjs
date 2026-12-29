@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
@@ -116,48 +117,22 @@ const helpers = `
     setTimeout(() => paneAt(0).querySelector(".send").click());
   };
   window.streams = new Set();
-  const NativeEventSource = window.EventSource;
-  window.EventSource = class {
-    static CONNECTING = NativeEventSource.CONNECTING;
-    static OPEN = NativeEventSource.OPEN;
-    static CLOSED = NativeEventSource.CLOSED;
-    #inner;
-    #listeners = [];
-    onmessage = null;
-    onerror = null;
-    constructor(url, init) {
-      this.url = url;
-      this.#init = init;
-      this.#attach(new NativeEventSource(url, init));
+  // Tests set onSend(message, deliver) to hold a request, for which it returns true,
+  // and onReceive(message) to read the messages from the server.
+  window.WebSocket = class extends WebSocket {
+    constructor(url) {
+      super(url);
       streams.add(this);
+      this.addEventListener("message", ({ data }) => window.onReceive?.(JSON.parse(data)));
+      this.addEventListener("close", () => streams.delete(this));
     }
-    #init;
-    #attach(inner) {
-      this.#inner = inner;
-      inner.onmessage = (event) => this.onmessage?.(event);
-      inner.onerror = (event) => this.onerror?.(event);
-      for (const [type, fn, opts] of this.#listeners) inner.addEventListener(type, fn, opts);
-    }
-    get readyState() { return this.#inner.readyState; }
-    addEventListener(type, fn, opts) {
-      this.#listeners.push([type, fn, opts]);
-      this.#inner.addEventListener(type, fn, opts);
-    }
-    removeEventListener(type, fn, opts) {
-      this.#listeners = this.#listeners.filter(([t, f]) => t !== type || f !== fn);
-      this.#inner.removeEventListener(type, fn, opts);
-    }
-    reconnect() {
-      this.#inner.close();
-      this.#attach(new NativeEventSource(this.url, this.#init));
-    }
-    fail() {
-      this.#inner.close();
-      this.onerror?.(new Event("error"));
+    send(data) {
+      const deliver = () => super.send(data);
+      if (!window.onSend?.(JSON.parse(data), deliver)) deliver();
     }
     close() {
       streams.delete(this);
-      this.#inner.close();
+      super.close();
     }
   };
   window.searchFor = (text) => {
@@ -485,6 +460,29 @@ test("panes on two sessions show their own transcripts", { skip }, async () => {
   assert.ok(!(await evaluate(`paneAll(1).includes("first session")`)));
   await evaluate(`press(1, "Close pane")`);
   await until(`document.querySelectorAll(".pane").length === 1 && streams.size === 1`);
+});
+
+test("a prompt runs while eight sessions are open", { skip }, async () => {
+  await load();
+  const ids = [];
+  for (let count = 1; count <= 8; count += 1) {
+    await evaluate(`location.hash = "new"`);
+    await until(`${JSON.stringify(ids)}.every((id) => !location.hash.includes(id)) && location.hash.length > 5 && paneAll(0).includes("Ready") && !paneText(0).includes("pong")`);
+    await evaluate(`send(0, "ping")`);
+    await until(`paneText(0).includes("pong")`);
+    ids.push(await evaluate(`decodeURIComponent(location.hash.slice(1))`));
+  }
+  const expand = `[...document.querySelectorAll("button.more:not(.agent-more)")]
+    .find((button) => button.textContent.trim() !== "Show less")?.click()`;
+  for (const [index, id] of ids.slice(0, -1).entries()) {
+    const button = `document.querySelector('.session-row:has(.session[data-session=${JSON.stringify(id)}]) .tab-session')`;
+    await until(`(${expand}, ${button})`);
+    await evaluate(`${button}.click()`);
+    await until(`document.querySelectorAll('[role="tablist"] [role="tab"]').length === ${index + 2}`);
+  }
+  await until(`streams.size === 8 && paneText(7).includes("pong")`);
+  await evaluate(`send(7, "$ echo eighth")`);
+  await until(`paneText(7).includes("done")`);
 });
 
 test("a narrow screen shows only the focused pane", { skip }, async () => {
@@ -922,16 +920,13 @@ test("an answer to an earlier query is not shown", { skip }, async () => {
   await until(`document.querySelector("footer .status")?.textContent.trim() === "Ready" && document.querySelector(".list > .user:not(.queued)")`);
   await evaluate(openSearch);
   await evaluate(`(() => {
-    const { fetch } = window;
     window.statuses = [];
-    window.fetch = (...args) => {
-      const sent = fetch(...args);
-      if (String(args[1]?.body).includes('"needle"')) {
+    window.onSend = (message) => {
+      if (JSON.stringify(message).includes('"needle"')) {
         searchFor("missing");
         const status = document.querySelector("search [role=status]");
         new MutationObserver(() => statuses.push(status.textContent)).observe(status, { childList: true, characterData: true, subtree: true });
       }
-      return sent;
     };
   })()`);
   await evaluate(`searchFor("needle")`);
@@ -1461,15 +1456,8 @@ test("clicking a Part.actions button in a foldable summary runs action_run witho
   // Intercept action_run request and verify button click dispatches it without opening <details>.
   await evaluate(`(() => {
     window.__partActionCalls = [];
-    const origFetch = window.fetch;
-    window.fetch = async (input, init) => {
-      if (typeof init?.body === "string") {
-        try {
-          const msg = JSON.parse(init.body);
-          if (msg?.method === "action_run") window.__partActionCalls.push(msg.params);
-        } catch {}
-      }
-      return origFetch(input, init);
+    window.onSend = ({ method, params }) => {
+      if (method === "action_run") window.__partActionCalls.push(params);
     };
     document.querySelector(".surface-view details summary button.part-action").click();
   })()`);
@@ -1513,15 +1501,8 @@ test("typing in an application/vnd.jig.input+json part and pressing Enter dispat
 
   await evaluate(`(() => {
     window.__inputActionCalls = [];
-    const origFetch = window.fetch;
-    window.fetch = async (input, init) => {
-      if (typeof init?.body === "string") {
-        try {
-          const msg = JSON.parse(init.body);
-          if (msg?.method === "action_run") window.__inputActionCalls.push(msg.params);
-        } catch {}
-      }
-      return origFetch(input, init);
+    window.onSend = ({ method, params }) => {
+      if (method === "action_run") window.__inputActionCalls.push(params);
     };
     const form = document.querySelector(".surface-view form.part-input-bar");
     const input = form.querySelector("textarea");
@@ -2200,7 +2181,7 @@ test("tabs reorder by drag, sessions open in new tabs, and unread replies show d
   await until(`!document.querySelector('[role="tablist"]')`);
 });
 
-test("SSE reconnect preserves the visible transcript, scroll position, and open tools without flashing empty", { skip }, async () => {
+test("a reconnect preserves the visible transcript, scroll position, and open tools without flashing empty", { skip }, async () => {
   await load();
   await evaluate(`send(0, "$ seq 1 200")`);
   await until(`paneText(0).includes("done") && document.querySelector(".tool .toggle")`);
@@ -2225,25 +2206,19 @@ test("SSE reconnect preserves the visible transcript, scroll position, and open 
 
   await evaluate(`(() => {
     const list = document.querySelector("#transcript .list");
-    window.__reconnect = { minChildren: list.children.length, hellos: 0, replaysEnded: 0, observer: null };
+    window.__reconnect = { minChildren: list.children.length, replaysEnded: 0, observer: null };
     const observer = new MutationObserver(() => {
       window.__reconnect.minChildren = Math.min(window.__reconnect.minChildren, list.children.length);
     });
     observer.observe(list, { childList: true });
     window.__reconnect.observer = observer;
-    for (const s of window.streams) {
-      if (s.readyState !== EventSource.CLOSED) {
-        s.addEventListener("hello", () => { window.__reconnect.hellos += 1; });
-        s.addEventListener("message", (event) => {
-          const msg = JSON.parse(event.data);
-          if (msg.method === "replay_ended") window.__reconnect.replaysEnded += 1;
-        });
-        s.reconnect();
-      }
-    }
+    window.onReceive = ({ method }) => {
+      if (method === "replay_ended") window.__reconnect.replaysEnded += 1;
+    };
+    [...streams][0].close();
   })()`);
 
-  await until(`window.__reconnect.hellos >= 1 && window.__reconnect.replaysEnded >= 1`);
+  await until(`window.__reconnect.replaysEnded >= 1`);
   await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
 
   const after = await evaluate(`(() => {
@@ -2389,16 +2364,24 @@ test("tabbed surface switches panels by click and keyboard and preserves nested 
   assert.equal(restored.scrollTop, beforeScroll);
 });
 
-test("a pane whose event stream closed reconnects when the page becomes visible or online", { skip }, async () => {
+test("a pane whose connection closed reconnects after a delay, or when the page becomes visible or online", { skip }, async () => {
   await load();
   await evaluate(`send(0, "$ echo kept")`);
   await until(`paneText(0).includes("done") && paneAll(0).includes("Ready")`);
+  await evaluate(`[...streams][0].close()`);
+  await until(`paneAll(0).includes("Reconnecting")`);
+  await until(`paneAll(0).includes("Ready") && streams.size === 1`);
+  // Without the delayed attempt, only the event can reconnect the pane.
+  await evaluate(`(() => {
+    const later = window.setTimeout;
+    window.setTimeout = (run, ms, ...args) => (ms === 500 ? 0 : later(run, ms, ...args));
+  })()`);
   for (const wake of [
     `document.dispatchEvent(new Event("visibilitychange"))`,
     `window.dispatchEvent(new Event("online"))`,
   ]) {
-    await evaluate(`[...streams][0].fail()`);
-    await until(`paneAll(0).includes("Cannot connect to the session")`);
+    await evaluate(`[...streams][0].close()`);
+    await until(`paneAll(0).includes("Reconnecting") && streams.size === 0`);
     await evaluate(wake);
     assert.ok(await evaluate(`paneText(0).includes("$ echo kept")`), "the transcript stays while the pane reconnects");
     await until(`paneAll(0).includes("Ready")`);
@@ -2935,11 +2918,11 @@ test("a live waveform replaces the text box while a recording runs", { skip }, a
   await evaluate(`volume.gain.value = 0`);
   await until(`${newest}.every((height) => height < 0.3)`);
   await evaluate(`(() => {
-    const send = window.fetch;
-    window.fetch = (url, init) => {
-      if (!String(init?.body).includes("prompt_send")) return send(url, init);
-      window.fetch = send;
-      return new Promise((resolve) => (window.sendPrompt = () => resolve(send(url, init))));
+    window.onSend = ({ method }, deliver) => {
+      if (method !== "prompt_send") return false;
+      window.onSend = null;
+      window.sendPrompt = deliver;
+      return true;
     };
   })()`);
   await evaluate(`document.activeElement.blur()`);
@@ -2999,11 +2982,12 @@ test("a recording that cannot be sent returns to the prompt box and can be sent 
   const button = (label) => `document.querySelector('footer button[aria-label="${label}"]')`;
   const chip = `document.querySelector("footer .recording-chip")`;
   await evaluate(`(() => {
-    const send = window.fetch;
-    window.fetch = (url, init) => {
-      if (!String(init?.body).includes("prompt_send")) return send(url, init);
-      window.fetch = send;
-      return new Promise((resolve) => (window.failPrompt = () => resolve(new Response("", { status: 502 }))));
+    window.onSend = ({ id, method }) => {
+      if (method !== "prompt_send") return false;
+      window.onSend = null;
+      const [stream] = streams;
+      window.failPrompt = () => stream.onmessage({ data: JSON.stringify({ id, error: { code: "unsent", message: "" } }) });
+      return true;
     };
   })()`);
   await until(button("Dictate"));
@@ -3034,12 +3018,29 @@ async function startProxy(state, port = 0) {
     outgoing.on("close", () => forward.destroy());
     incoming.pipe(forward);
   });
+  const upgraded = new Set();
+  server.on("upgrade", (incoming, socket, head) => {
+    if (state.status) return socket.end(`HTTP/1.1 ${state.status} proxy error\r\nConnection: close\r\n\r\n`);
+    const headers = { ...incoming.headers, host: target.host, origin: target.origin };
+    const forward = connect(target.port, target.hostname, () => {
+      const lines = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`);
+      forward.write(`GET ${incoming.url} HTTP/1.1\r\n${lines.join("")}\r\n`);
+      forward.write(head);
+      socket.pipe(forward).pipe(socket);
+    });
+    for (const [from, to] of [[socket, forward], [forward, socket]]) {
+      from.on("error", () => to.destroy());
+      from.on("close", () => to.destroy());
+    }
+    upgraded.add(socket);
+  });
   await new Promise((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {
     port: server.address().port,
     stop: () => new Promise((resolve) => {
       server.close(resolve);
       server.closeAllConnections();
+      for (const socket of upgraded) socket.destroy();
     }),
   };
 }
@@ -3136,11 +3137,8 @@ test("a code block shows the form that its converter returns", { skip }, async (
     window.block = (lang) => document.querySelector('.reply jig-diagram[lang="' + lang + '"]');
     window.shown = (lang) => block(lang)?.shadowRoot.querySelector(".converted").firstChild;
     window.converts = [];
-    const send = window.fetch;
-    window.fetch = (url, init) => {
-      const message = init?.body && JSON.parse(init.body);
-      if (message?.params?.name === "convert") converts.push(message.params.args);
-      return send(url, init);
+    window.onSend = ({ params }) => {
+      if (params?.name === "convert") converts.push(params.args);
     };
     say("reply_started", { time: Date.now() });
     say("text_delta", "\`\`\`boxes\\na\\n");
@@ -3230,12 +3228,10 @@ test("visible parts request their deferred content and show it", { skip }, async
     const agent = decodeURIComponent(location.hash.slice(1));
     window.reads = [];
     window.answer = (index, result) => stream.onmessage({ data: JSON.stringify({ id: reads[index].id, result }) });
-    const send = window.fetch;
-    window.fetch = (url, init) => {
-      const message = init?.body && JSON.parse(init.body);
-      if (message?.method !== "content_read") return send(url, init);
+    window.onSend = (message) => {
+      if (message.method !== "content_read") return false;
       reads.push(message);
-      return Promise.resolve(new Response(null, { status: 204 }));
+      return true;
     };
     const part = (id, rest) => ({ id, bundle: { "text/plain": "[text/csv]" }, deferred: { id, mime: "text/csv", bytes: 3 }, ...rest });
     window.display = (...parts) => stream.onmessage({ data: JSON.stringify({ method: "display", agent, params: { parts, time: Date.now() } }) });
@@ -3265,12 +3261,10 @@ test("an image has the same box before and after it loads", { skip }, async () =
     const [stream] = window.streams;
     const agent = decodeURIComponent(location.hash.slice(1));
     window.reads = [];
-    const send = window.fetch;
-    window.fetch = (url, init) => {
-      const message = init?.body && JSON.parse(init.body);
-      if (message?.method !== "content_read") return send(url, init);
+    window.onSend = (message) => {
+      if (message.method !== "content_read") return false;
       reads.push(message);
-      return Promise.resolve(new Response(null, { status: 204 }));
+      return true;
     };
     window.answer = (id, result) => stream.onmessage({ data: JSON.stringify({ id: reads.find(({ params }) => params.id === id).id, result }) });
     window.partOf = (id) => document.querySelectorAll(".pane .deferred")[["small", "tall", "gone"].indexOf(id)];

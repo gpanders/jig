@@ -32,7 +32,7 @@ let reloading = false;
 
 setStatusStreamed(() => [...streams.values()].some((stream) => stream.connected));
 
-/** The page's tabs and panes, with one event stream for each session that a pane shows. */
+/** The page's tabs and panes, with one connection for each session that a pane shows. */
 export const workspace = new Workspace({
   open(id, host) {
     const stream = new Stream(id, host);
@@ -333,51 +333,76 @@ export function cancelReload(connection: Connection | undefined = focusedConnect
   });
 }
 
-/** One UI client of `jig web`: the event stream and the requests of one session's core. */
+type ServerEvent = { event: "status"; data: Parameters<typeof applyStatus>[0] } | { event: "reload" } | { event: "end" };
+
+const RETRY_MS = 500;
+const RETRY_MAX_MS = 5000;
+/** The first close code of a connection that `jig web` refused. */
+const REFUSED = 4400;
+
+/** One UI client of `jig web`: the WebSocket to one session's core. */
 class Stream {
   readonly rpc: Rpc;
   readonly connection: Connection;
-  #source: EventSource | null = null;
+  #socket: WebSocket | null = null;
+  #retry = 0;
+  #retryMs = RETRY_MS;
   #opening = false;
   #closed = false;
-  /** Whether the core has answered on any event stream. */
+  /** Whether the core has answered on any connection. */
   #opened = false;
-  /** Whether the event stream failed and no request to replace it is in progress. */
+  /** Whether the connection failed and no request to replace it is in progress. */
   #lost = false;
 
   constructor(readonly id: string, host: PaneHost) {
-    this.rpc = new Rpc((method, error) => this.connection.fail(method, error));
+    this.rpc = new Rpc((text) => this.#send(text), (method, error) => this.connection.fail(method, error));
     this.connection = new Connection(this.rpc.request, host);
     this.connection.connecting = id;
     if (id) this.#connect();
   }
 
   get connected() {
-    return this.#source?.readyState === EventSource.OPEN;
+    return this.#socket?.readyState === WebSocket.OPEN;
   }
 
   close() {
     this.#closed = true;
-    this.#source?.close();
-    this.#source = null;
+    this.#drop();
     this.rpc.clear();
   }
 
-  /** Connects again if the event stream failed. Keeps the transcript. */
+  /** Connects again if the connection failed. Keeps the transcript. */
   resume() {
     if (!this.#lost || this.#closed || reloading) return;
-    this.#source?.close();
     this.#opening = false;
-    this.rpc.failPending(null);
     this.connection.line = { text: "Reconnecting", kind: "" };
     this.#connect();
   }
 
+  #send(text: string) {
+    if (!this.connected) return false;
+    this.#socket?.send(text);
+    return true;
+  }
+
+  #drop() {
+    clearTimeout(this.#retry);
+    const socket = this.#socket;
+    this.#socket = null;
+    if (!socket) return;
+    socket.onmessage = null;
+    socket.onclose = null;
+    socket.close();
+  }
+
   #connect() {
+    this.#drop();
     this.#lost = false;
-    const preserve = this.#opened;
     const { connection, rpc, id } = this;
-    const applyAttach = (result: Attached | undefined, error?: RpcError) => {
+    const params = new URLSearchParams({ token, session: id, attach: JSON.stringify(ATTACH), limit: String(REPLAY_PAGE) });
+    rpc.clear();
+    connection.reset(this.#opened);
+    rpc.expectAttach((result, error) => {
       if (result) connection.attached(result);
       else if (error?.code === "incompatible") {
         rpc.failPending(null);
@@ -386,53 +411,50 @@ class Stream {
         connection.line = { text: "The core uses a different protocol version than this UI. Restart jig.", kind: "" };
         return true;
       }
-    };
-    let opened = false;
-    const params = new URLSearchParams({ token, session: id, attach: JSON.stringify(ATTACH), limit: String(REPLAY_PAGE) });
-    rpc.clear();
-    connection.reset(preserve);
-    rpc.expectAttach(applyAttach);
-    const source = new EventSource(`/events?${params}`);
-    this.#source = source;
-    source.addEventListener("hello", (event) => {
-      const reconnected = opened;
-      opened = true;
+    });
+    const url = new URL(`/connect?${params}`, location.href);
+    url.protocol = url.protocol.replace("http", "ws");
+    const socket = new WebSocket(url);
+    this.#socket = socket;
+    socket.onmessage = ({ data }) => {
       this.#opened = true;
-      this.#lost = false;
       this.#opening = false;
-      rpc.client = JSON.parse(event.data).client;
-      rpc.failPending(reconnected ? null : ATTACH_ID);
-      connection.reset(reconnected || preserve);
-      if (reconnected) rpc.expectAttach(applyAttach);
-    });
-    source.addEventListener("status", (event) => applyStatus(JSON.parse(event.data)));
-    source.addEventListener("reload", () => waitForReload());
-    source.addEventListener("end", () => {
-      source.close();
-      this.#lost = false;
-      rpc.failPending(null);
-      connection.disconnect();
-      connection.line = { text: "The core ended", kind: "" };
-    });
-    source.onmessage = (event) => {
-      const message: Notification | Response = JSON.parse(event.data);
-      if (!("method" in message)) rpc.settle(message);
-      else if (message.method !== "restarting") connection.handle(message);
+      this.#retryMs = RETRY_MS;
+      this.#receive(JSON.parse(data));
+    };
+    socket.onclose = ({ code }) => this.#ended(code);
+  }
+
+  #receive(message: Notification | Response | ServerEvent) {
+    const { connection, rpc } = this;
+    if ("event" in message) {
+      if (message.event === "status") applyStatus(message.data);
+      else if (message.event === "reload") waitForReload();
       else {
-        connection.restartPending = { none: {} };
-        reloadProxy();
+        this.#drop();
+        rpc.failPending(null);
+        connection.disconnect();
+        connection.line = { text: "The core ended", kind: "" };
       }
-    };
-    source.onerror = () => {
-      if (reloading || this.#closed) return;
-      if (!opened && source.readyState === EventSource.CLOSED) {
-        source.close();
-        this.#open();
-        return;
-      }
-      this.#lost = true;
-      connection.line = { text: source.readyState === EventSource.CLOSED ? "Cannot connect to the session" : "Reconnecting", kind: "" };
-    };
+    } else if (!("method" in message)) rpc.settle(message);
+    else if (message.method !== "restarting") connection.handle(message);
+    else {
+      connection.restartPending = { none: {} };
+      reloadProxy();
+    }
+  }
+
+  #ended(code: number) {
+    if (reloading) return;
+    this.rpc.failPending(ATTACH_ID);
+    if (code >= REFUSED) {
+      this.#open();
+      return;
+    }
+    this.#lost = true;
+    this.connection.line = { text: "Reconnecting", kind: "" };
+    this.#retry = window.setTimeout(() => this.resume(), this.#retryMs);
+    this.#retryMs = Math.min(this.#retryMs * 2, RETRY_MAX_MS);
   }
 
   // The session has no live core, so `/open` starts one, once.
