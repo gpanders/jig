@@ -144,10 +144,11 @@ pub fn find(arena: Allocator, io: Io, dirs: []const []const u8) Allocator.Error!
         std.sort.heap([]const u8, names.items, {}, lessThan);
         for (names.items) |file_name| {
             const path = try Io.Dir.path.join(arena, &.{ dir_path, file_name });
-            const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024)) catch |err| switch (err) {
+            const bytes = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
             };
+            const text = try resources.utf8(arena, bytes);
             var definition = try parse(arena, text, file_name[0 .. file_name.len - ".md".len], path, &notices);
             if (definition.description.len == 0 and std.mem.eql(u8, definition.name, default.name)) {
                 definition.description = default.description;
@@ -506,6 +507,10 @@ test "higher-priority agent wins, the default agent is built in unless overridde
     const bare_default = try find(arena, io, dirs);
     try testing.expectEqualStrings(default.description, bare_default.definitions[2].description);
     try testing.expectEqualStrings("Be brief.", bare_default.definitions[2].prompt);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/default.md", .data = "Be \xff brief.\n" });
+    const invalid = try find(arena, io, dirs);
+    try testing.expectEqualStrings("Be \u{fffd} brief.", invalid.definitions[2].prompt);
 }
 
 test "an agent may use the tools that its list allows" {
