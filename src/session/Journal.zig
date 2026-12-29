@@ -4362,44 +4362,37 @@ pub fn compressSession(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !voi
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const name = try fileName(&name_buffer, id);
     const session = name[0..id_len];
-    const plain_file: ?Io.File = dir.openFile(io, name, .{
-        .lock = .exclusive,
-        .lock_nonblocking = true,
-    }) catch |err| switch (err) {
-        error.FileNotFound => null,
-        error.WouldBlock => return,
-        else => return err,
-    };
-    if (plain_file) |file| {
+    const plain = openLocked(io, dir, name) catch |err| return if (err == error.WouldBlock) {} else err;
+    if (plain) |file| {
         defer file.close(io);
-        const stat = try file.stat(io);
-        const path_stat = dir.statFile(io, name, .{}) catch |err| switch (err) {
-            error.FileNotFound => return,
-            else => return err,
-        };
-        if (path_stat.inode != stat.inode) return;
         try compressSessionCompanions(gpa, io, dir, session);
-        try compressLockedFile(gpa, io, dir, name, file, stat, true);
-        return;
+        return compressLockedFile(gpa, io, dir, name, file, true);
     }
 
     var gz_buf: [id_len + compressed_extension.len]u8 = undefined;
     const gz_name = try std.mem.print(&gz_buf, "{s}" ++ compressed_extension, .{session});
-    const gz_file = dir.openFile(io, gz_name, .{
-        .lock = .exclusive,
-        .lock_nonblocking = true,
-    }) catch |err| switch (err) {
-        error.FileNotFound, error.WouldBlock => return,
-        else => return err,
-    };
+    const gz = openLocked(io, dir, gz_name) catch |err| return if (err == error.WouldBlock) {} else err;
+    const gz_file = gz orelse return;
     defer gz_file.close(io);
-    const stat = try gz_file.stat(io);
-    const path_stat = dir.statFile(io, gz_name, .{}) catch |err| switch (err) {
-        error.FileNotFound => return,
+    try compressSessionCompanions(gpa, io, dir, session);
+}
+
+/// Opens the file at `path` and locks it. Returns null when there is no file,
+/// or when another process replaced it before it was locked.
+fn openLocked(io: Io, dir: Io.Dir, path: []const u8) !?Io.File {
+    const file = dir.openFile(io, path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.FileNotFound => return null,
         else => return err,
     };
-    if (path_stat.inode != stat.inode) return;
-    try compressSessionCompanions(gpa, io, dir, session);
+    errdefer file.close(io);
+    const stat = try file.stat(io);
+    const path_stat = dir.statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (path_stat) |found| if (found.inode == stat.inode) return file;
+    file.close(io);
+    return null;
 }
 
 fn isAlreadyCompressedArtifact(name: []const u8) bool {
@@ -4477,59 +4470,18 @@ fn compressDir(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, suffix: []
 /// Replaces `path` with `path` and ".gz". Returns false when another
 /// process holds the file.
 fn compressFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, trimmed: bool) !bool {
-    const file = dir.openFile(io, path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
-        error.FileNotFound, error.WouldBlock => return false,
-        else => return err,
-    };
+    const locked = openLocked(io, dir, path) catch |err| return if (err == error.WouldBlock) false else err;
+    const file = locked orelse return false;
     defer file.close(io);
-    const stat = try file.stat(io);
-    const path_stat = dir.statFile(io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    if (path_stat.inode != stat.inode) return false;
-    try compressLockedFile(gpa, io, dir, path, file, stat, trimmed);
+    try compressLockedFile(gpa, io, dir, path, file, trimmed);
     return true;
 }
 
-fn compressLockedFile(
-    gpa: Allocator,
-    io: Io,
-    dir: Io.Dir,
-    path: []const u8,
-    file: Io.File,
-    stat: Io.File.Stat,
-    trimmed: bool,
-) !void {
+fn compressLockedFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, file: Io.File, trimmed: bool) !void {
     var gz_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const gz_path = try std.mem.print(&gz_buffer, "{s}.gz", .{path});
-    var atomic = try dir.createFileAtomic(io, gz_path, .{ .permissions = private_file, .replace = true });
-    defer atomic.deinit(io);
-    const write_buffer = try gpa.alloc(u8, 65536);
-    defer gpa.free(write_buffer);
-    var out = atomic.file.writer(io, write_buffer);
-    const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
-    defer gpa.free(window);
-    const gzip: Gzip = try .start(gpa, &out.interface, window);
-    defer gzip.deinit(gpa);
-    if (trimmed) {
-        try trim(gpa, io, file, &gzip.compress.writer);
-    } else {
-        const read_buffer = try gpa.alloc(u8, 65536);
-        defer gpa.free(read_buffer);
-        var reader = file.reader(io, read_buffer);
-        _ = try reader.interface.streamRemaining(&gzip.compress.writer);
-    }
-    try gzip.compress.finish();
-    try out.interface.flush();
-    try atomic.file.setTimestamps(io, .{
-        .access_timestamp = .init(stat.atime),
-        .modify_timestamp = .{ .new = stat.mtime },
-    });
-    try atomic.file.sync(io);
-    // Lock the replacement before publishing so no concurrent inflateFile can see both unlocked.
-    try atomic.file.lock(io, .exclusive);
-    try atomic.replace(io);
+    const gz = try publishConverted(gpa, io, dir, gz_path, file, if (trimmed) .trim_and_gzip else .gzip);
+    defer gz.file.close(io);
     try dir.deleteFile(io, path);
 }
 
@@ -4561,17 +4513,8 @@ fn inflateDir(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
 fn inflateFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
     var gz_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const gz_path = try std.mem.print(&gz_buffer, "{s}.gz", .{path});
-    const gz = dir.openFile(io, gz_path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
+    const gz = try openLocked(io, dir, gz_path) orelse return;
     defer gz.close(io);
-    const gz_stat = try gz.stat(io);
-    const gz_path_stat = dir.statFile(io, gz_path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
-    if (gz_path_stat.inode != gz_stat.inode) return;
 
     if (dir.openFile(io, path, .{ .lock = .exclusive, .lock_nonblocking = true })) |existing| {
         defer existing.close(io);
@@ -4581,26 +4524,77 @@ fn inflateFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
         else => return err,
     }
 
-    var atomic = try dir.createFileAtomic(io, path, .{ .permissions = private_file, .replace = true });
-    defer atomic.deinit(io);
-    var write_buffer: [65536]u8 = undefined;
-    var out = atomic.file.writer(io, &write_buffer);
-    var read_buffer: [65536]u8 = undefined;
-    var in = gz.reader(io, &read_buffer);
-    const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
-    defer gpa.free(window);
-    var decompress: std.compress.flate.Decompress = .init(&in.interface, .gzip, window);
-    _ = try decompress.reader.streamRemaining(&out.interface);
-    try out.interface.flush();
-    try atomic.file.setTimestamps(io, .{
-        .access_timestamp = .init(gz_stat.atime),
-        .modify_timestamp = .{ .new = gz_stat.mtime },
-    });
-    try atomic.file.sync(io);
-    // Lock the replacement before publishing so no concurrent compressFile can see both unlocked.
-    try atomic.file.lock(io, .exclusive);
-    try atomic.replace(io);
+    const plain = try publishConverted(gpa, io, dir, path, gz, .gunzip);
+    defer plain.file.close(io);
     try dir.deleteFile(io, gz_path);
+}
+
+const Conversion = enum { gzip, trim_and_gzip, gunzip };
+
+const Published = struct {
+    file: Io.File,
+    len: u64,
+};
+
+/// Writes a converted copy of `source` to `path`, replacing any file there.
+/// The copy survives a power loss, so the caller can delete `source`. Returns
+/// the copy open for reading and writing. It has been locked exclusively since
+/// before it was available at `path`.
+fn publishConverted(
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    path: []const u8,
+    source: Io.File,
+    conversion: Conversion,
+) !Published {
+    comptime workaround.recheckAfter(
+        "0.17.1",
+        "std.Io.File.Atomic cannot read its file, and replace closes the file, which releases its lock",
+    );
+    const stat = try source.stat(io);
+    var staging_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const staged = try createLockedStaging(io, dir, path, &staging_buffer);
+    errdefer staged.file.close(io);
+    const len = len: {
+        errdefer dir.deleteFile(io, staged.path) catch {};
+        const len = try convert(gpa, io, source, staged.file, conversion);
+        try staged.file.setTimestamps(io, .{
+            .access_timestamp = .init(stat.atime),
+            .modify_timestamp = .{ .new = stat.mtime },
+        });
+        try staged.file.sync(io);
+        try dir.rename(staged.path, dir, path, io);
+        break :len len;
+    };
+    try syncDir(io, dir, Io.Dir.path.dirname(path) orelse ".");
+    return .{ .file = staged.file, .len = len };
+}
+
+fn convert(gpa: Allocator, io: Io, source: Io.File, target: Io.File, conversion: Conversion) !u64 {
+    const buffers = try gpa.alloc(u8, 2 * 65536 + std.compress.flate.max_window_len);
+    defer gpa.free(buffers);
+    var reader = source.reader(io, buffers[0..65536]);
+    var out = target.writer(io, buffers[65536..][0..65536]);
+    const window = buffers[2 * 65536 ..];
+    switch (conversion) {
+        .gzip, .trim_and_gzip => {
+            const gzip: Gzip = try .start(gpa, &out.interface, window);
+            defer gzip.deinit(gpa);
+            if (conversion == .trim_and_gzip) {
+                try trim(gpa, io, source, &gzip.compress.writer);
+            } else {
+                _ = try reader.interface.streamRemaining(&gzip.compress.writer);
+            }
+            try gzip.compress.finish();
+        },
+        .gunzip => {
+            var decompress: std.compress.flate.Decompress = .init(&reader.interface, .gzip, window);
+            _ = try decompress.reader.streamRemaining(&out.interface);
+        },
+    }
+    try out.interface.flush();
+    return out.pos;
 }
 
 const open_path_tw = tripwire.Module(enum {
@@ -4946,38 +4940,11 @@ pub fn compressInPlace(self: *Journal, gpa: Allocator, dir: Io.Dir, path: []cons
             else => return false,
         };
     };
-    const stat = try open_file.stat(self.io);
     var gz_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const gz_path = try std.mem.print(&gz_buffer, "{s}.gz", .{path});
-    var tmp_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
-    const staged = try createLockedStaging(self.io, dir, gz_path, &tmp_buffer);
-    var committed = false;
-    errdefer if (!committed) {
-        staged.file.close(self.io);
-        dir.deleteFile(self.io, staged.path) catch {};
-    };
-    const write_buffer = try gpa.alloc(u8, 65536);
-    defer gpa.free(write_buffer);
-    var out = staged.file.writer(self.io, write_buffer);
-    const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
-    defer gpa.free(window);
-    const gzip: Gzip = try .start(gpa, &out.interface, window);
-    defer gzip.deinit(gpa);
-    try trim(gpa, self.io, open_file, &gzip.compress.writer);
-    try gzip.compress.finish();
-    try out.interface.flush();
-    try staged.file.setTimestamps(self.io, .{
-        .access_timestamp = .init(stat.atime),
-        .modify_timestamp = .{ .new = stat.mtime },
-    });
-    try staged.file.sync(self.io);
     const owned_path = try gpa.dupe(u8, path);
     errdefer gpa.free(owned_path);
-
-    try Io.Dir.rename(dir, staged.path, dir, gz_path, self.io);
-    committed = true;
-    // ziglint-ignore: Z026 -- best-effort directory sync after atomic rename
-    syncParents(self.io, dir, gz_path) catch {};
+    const gz = try publishConverted(gpa, self.io, dir, gz_path, open_file, .trim_and_gzip);
 
     {
         const guard = self.storage.lock(self.io);
@@ -4986,7 +4953,7 @@ pub fn compressInPlace(self: *Journal, gpa: Allocator, dir: Io.Dir, path: []cons
             .gpa = gpa,
             .dir = dir,
             .path = owned_path,
-            .file = staged.file,
+            .file = gz.file,
         } };
         // ziglint-ignore: Z026 -- best-effort old plain file cleanup after locked gz rename
         dir.deleteFile(self.io, path) catch {};
@@ -5004,42 +4971,17 @@ fn inflateCompressed(self: *Journal) Error!void {
             else => return,
         };
     };
-    const stat = comp.file.stat(self.io) catch return error.WriteFailed;
     var gz_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const gz_path = std.mem.print(&gz_buffer, "{s}.gz", .{comp.path}) catch return error.WriteFailed;
-    var tmp_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
-    const staged = createLockedStaging(self.io, comp.dir, comp.path, &tmp_buffer) catch return error.WriteFailed;
-    var committed = false;
-    errdefer if (!committed) {
-        staged.file.close(self.io);
-        comp.dir.deleteFile(self.io, staged.path) catch {};
-    };
-    var write_buffer: [65536]u8 = undefined;
-    var out = staged.file.writer(self.io, &write_buffer);
-    var read_buffer: [65536]u8 = undefined;
-    var in = comp.file.reader(self.io, &read_buffer);
-    const window = comp.gpa.alloc(u8, std.compress.flate.max_window_len) catch return error.WriteFailed;
-    defer comp.gpa.free(window);
-    var decompress: std.compress.flate.Decompress = .init(&in.interface, .gzip, window);
-    const written = decompress.reader.streamRemaining(&out.interface) catch return error.WriteFailed;
-    out.interface.flush() catch return error.WriteFailed;
-    staged.file.setTimestamps(self.io, .{
-        .access_timestamp = .init(stat.atime),
-        .modify_timestamp = .{ .new = stat.mtime },
-    }) catch return error.WriteFailed;
-    staged.file.sync(self.io) catch return error.WriteFailed;
-
-    Io.Dir.rename(comp.dir, staged.path, comp.dir, comp.path, self.io) catch return error.WriteFailed;
-    committed = true;
-    // ziglint-ignore: Z026 -- best-effort directory sync after atomic rename
-    syncParents(self.io, comp.dir, comp.path) catch {};
+    const plain = publishConverted(comp.gpa, self.io, comp.dir, comp.path, comp.file, .gunzip) catch
+        return error.WriteFailed;
 
     {
         const guard = self.storage.lock(self.io);
         defer guard.unlock(self.io);
-        guard.value.* = .{ .open = staged.file };
-        self.file_writer = staged.file.writer(self.io, &self.buffer);
-        self.file_writer.pos = written;
+        guard.value.* = .{ .open = plain.file };
+        self.file_writer = plain.file.writer(self.io, &self.buffer);
+        self.file_writer.pos = plain.len;
         // ziglint-ignore: Z026 -- best-effort old gz cleanup after locked plain rename
         comp.dir.deleteFile(self.io, gz_path) catch {};
         comp.file.close(self.io);
@@ -7816,6 +7758,55 @@ test "compressInPlace trims, keeps lock on gz, snapshots without inflating, and 
     try testing.expectEqual(@as(usize, 2), msgs.len);
     try testing.expectEqualStrings("sum", msgs[0].summary);
     try testing.expectEqualStrings("after-wake", msgs[1].user.text);
+}
+
+/// Fails a rename when the renamed file is not locked under its new name.
+const LockedRenameIo = struct {
+    var inner: Io.VTable = undefined;
+    var vtable: Io.VTable = undefined;
+    var renames: usize = 0;
+
+    fn io(base: Io) Io {
+        inner = base.vtable.*;
+        vtable = inner;
+        vtable.dirRename = dirRename;
+        renames = 0;
+        return .{ .userdata = base.userdata, .vtable = &vtable };
+    }
+
+    fn dirRename(
+        userdata: ?*anyopaque,
+        old_dir: Io.Dir,
+        old_path: []const u8,
+        new_dir: Io.Dir,
+        new_path: []const u8,
+    ) Io.Dir.RenameError!void {
+        try inner.dirRename(userdata, old_dir, old_path, new_dir, new_path);
+        renames += 1;
+        const base: Io = .{ .userdata = userdata, .vtable = &inner };
+        const file = new_dir.openFile(base, new_path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| {
+            return if (err == error.WouldBlock) {} else error.Unexpected;
+        };
+        file.close(base);
+        return error.AccessDenied;
+    }
+};
+
+test "a compressed or restored session file is locked when it gets its name" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = LockedRenameIo.io(testing.io);
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    _ = try journal.user(.{ .text = "question" }, 1);
+    journal.close();
+
+    try compressSession(testing.allocator, io, tmp.dir, test_id);
+    try testing.expectEqual(1, LockedRenameIo.renames);
+    const loaded = try journal.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    defer journal.close();
+    try testing.expectEqual(2, LockedRenameIo.renames);
 }
 
 test "compressSession still compresses companion outputs when root is already gz" {

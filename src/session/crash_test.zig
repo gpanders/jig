@@ -204,3 +204,73 @@ test "a chosen transcription model survives a power loss once it is written" {
         }
     }
 }
+
+test "a session keeps its records when power is lost while it is compressed or restored" {
+    const Step = enum { compress, compress_open, restore, restore_open };
+    for (std.enums.values(Step)) |step| for (0..4) |seed| {
+        var ops: u64 = 0;
+        while (true) : (ops += 1) {
+            try testing.expect(ops < 1000);
+            var world: mar.World = try .init(std.heap.smp_allocator, .{ .seed = seed });
+            defer world.deinit();
+            const sim = try world.simulate(.{ .disk = .{ .sector_size = 16 } });
+            const io = sim.env.io();
+            try std.Io.Dir.cwd().createDirPath(io, "sessions");
+            try sim.env.disk.syncDir(.{ .path = "." });
+            const dir = try std.Io.Dir.cwd().openDir(io, "sessions", .{ .iterate = true });
+            var journal: Journal = undefined;
+            try journal.create(io, dir, id, "/work");
+            for (prompts) |prompt| _ = try journal.user(.{ .text = prompt }, 0);
+            const path = id ++ Journal.extension;
+            if (step == .restore_open) {
+                try testing.expect(try journal.compressInPlace(testing.allocator, dir, path));
+            } else if (step != .compress_open) {
+                journal.close();
+                if (step == .restore) try Journal.compressSession(testing.allocator, io, dir, id);
+            }
+
+            try sim.control.disk.setFaults(.{
+                .crash_lost_write_rate = .percent(50),
+                .crash_torn_write_rate = .percent(50),
+                .crash_reordered_write_rate = .percent(50),
+                .crash_lost_metadata_rate = .percent(50),
+            });
+            try sim.control.disk.crashAfterOps(ops);
+            switch (step) {
+                .compress => if (Journal.compressSession(testing.allocator, io, dir, id)) |_| {} else |_| {},
+                .compress_open => {
+                    _ = journal.compressInPlace(testing.allocator, dir, path) catch false;
+                    journal.close();
+                },
+                .restore => if (journal.open(testing.allocator, io, dir, id, null)) |loaded| {
+                    loaded.deinit(testing.allocator);
+                    journal.close();
+                } else |_| {},
+                .restore_open => {
+                    _ = journal.user(.{ .text = "last" }, 0) catch 0;
+                    journal.close();
+                },
+            }
+            const finished = try sim.control.disk.disarmCrash();
+            if (finished) try sim.control.disk.crash();
+            try sim.control.disk.restart();
+            try sim.control.process.restart(0);
+
+            const after = try std.Io.Dir.cwd().openDir(io, "sessions", .{ .iterate = true });
+            defer after.close(io);
+            var again: Journal = undefined;
+            const loaded = again.open(testing.allocator, io, after, id, null) catch |err| {
+                std.debug.print("{t}, seed {d}, crash after {d} ops: open failed: {t}\n", .{ step, seed, ops, err });
+                return err;
+            };
+            defer loaded.deinit(testing.allocator);
+            defer again.close();
+            const messages = loaded.history.items(.message);
+            try testing.expect(messages.len >= prompts.len);
+            for (prompts, messages[0..prompts.len]) |prompt, message| {
+                try testing.expectEqualStrings(prompt, message.user.text);
+            }
+            if (finished) break;
+        }
+    };
+}
