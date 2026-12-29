@@ -4320,6 +4320,20 @@ const ModelChatRun = struct {
     }
 };
 
+/// Pushes a history page in a protected call, so that the caller can free the
+/// page after a Lua error.
+const HistoryPush = struct {
+    arena: Allocator,
+    page: Journal.HistoryPage,
+
+    fn run(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const self: *const HistoryPush = @ptrCast(@alignCast(c.lua_touserdata(state, 1)));
+        library.pushHistoryPage(state, self.arena, self.page);
+        return 2;
+    }
+};
+
 /// `ctx.history(opts?)`: reads one branch of the agent's history as plain
 /// tables and returns `(entries, count)`, or `nil` outside an agent.
 fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
@@ -4344,6 +4358,7 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
     else
         null;
 
+    var pushed = true;
     const outcome: ?Host.CoreHooks.HistoryError = blk: {
         var scratch: std.heap.ArenaAllocator = .init(host.gpa);
         defer scratch.deinit();
@@ -4355,9 +4370,13 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
             c.lua_pushnil(state);
             return 1;
         };
-        library.pushHistoryPage(state, arena, page);
+        var push: HistoryPush = .{ .arena = arena, .page = page };
+        c.lua_pushcclosure(state, HistoryPush.run, 0);
+        c.lua_pushlightuserdata(state, &push);
+        pushed = c.lua_pcallk(state, 1, 2, 0, 0, null) == c.LUA_OK;
         break :blk null;
     };
+    if (!pushed) return c.lua_error(state);
     if (outcome) |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
         error.ReadFailed => lua.raise(state, "ctx.history: cannot read session history", .{}),
@@ -18331,6 +18350,45 @@ test "ctx.history frees snapshot scratch before returning" {
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("ok", result.text);
     try testing.expect(source.peak_job_scratch < 64 * 1024);
+}
+
+test "ctx.history frees its page when an entry cannot become a Lua value" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+
+    const Source = struct {
+        fn read(
+            _: *anyopaque,
+            arena: Allocator,
+            _: []const u8,
+            query: Journal.HistoryQuery,
+        ) Host.CoreHooks.HistoryError!?Journal.HistoryPage {
+            const open: [100]u8 = @splat('[');
+            const shut: [100]u8 = @splat(']');
+            const calls = try arena.dupe(provider.ToolCall, &.{
+                .{ .id = "c1", .name = "read", .args_json = try arena.dupe(u8, &open ++ &shut) },
+            });
+            const out = try arena.alloc(Journal.Snapshot, 1);
+            out[0] = .{ .id = 1, .body = .{ .assistant = .{ .text = "", .thinking = "", .calls = calls } } };
+            return try Journal.filterAndSliceSnapshots(arena, out, query);
+        }
+    };
+    var unused: u8 = 0;
+    t.host.core = .{ .ctx = &unused, .read_history = Source.read };
+
+    try t.loadClean(
+        \\jig.tool { name = "deep", advance = function(ctx)
+        \\  local ok, message = pcall(ctx.history)
+        \\  assert(not ok and message:find("nested too deep", 1, true), message)
+        \\  return "ok"
+        \\end }
+    );
+
+    t.made = t.builder.registry();
+    t.dir.metadata = .{ .session = "s1", .agent = &agents.default, .agent_id = "s1", .cwd = "/work" };
+    const result = t.call("deep", "{}");
+    try testing.expectEqualStrings("ok", result.text);
 }
 
 test "ctx.history sees the prompt or task in turn_start, pre-compaction entries, and child agent's own history" {
