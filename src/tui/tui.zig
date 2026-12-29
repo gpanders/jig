@@ -12,6 +12,7 @@ const termios = @import("../base/termios.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
 const actions = @import("../protocol/actions.zig");
+const attachments = @import("../protocol/attachments.zig");
 const content = @import("../protocol/content.zig");
 const dialogs_ui = @import("../protocol/dialog.zig");
 const meter = @import("../protocol/meter.zig");
@@ -581,14 +582,14 @@ pub const Tui = struct {
 
     const Prompt = struct {
         text: []const u8,
-        images: []const content.Image = &.{},
+        items: []const attachments.PromptAttachment = &.{},
         /// The feed of the agent that the prompt went to, or null after the
         /// feed is freed.
         feed: ?*Feed,
 
         fn deinit(self: Prompt, gpa: std.mem.Allocator) void {
             gpa.free(self.text);
-            owned.deinit(gpa, self.images);
+            attachments.deinitSubmitted(gpa, self.items);
         }
     };
 
@@ -1737,7 +1738,7 @@ pub const Tui = struct {
                         for (returned.queue_refs) |ref| {
                             if (feed.takeQueued(ref)) |entry| Feed.freeQueued(self.gpa, entry);
                         }
-                        try self.promptPane(feed).restore(returned.text, returned.images);
+                        try self.promptPane(feed).restore(returned.text, returned.attachments);
                     },
                     .ui_options => |opts| {
                         defer self.gpa.free(opts.text);
@@ -1827,7 +1828,8 @@ pub const Tui = struct {
                         .time = prompt.time orelse 0,
                     }, if (prompt.text) |text| .{ .prompt = .{
                         .text = text,
-                        .images = prompt.images,
+                        .occurrences = prompt.occurrences,
+                        .payloads = prompt.payloads,
                         .time = prompt.time orelse 0,
                     } } else null),
                     .post => |post| try self.takeMessage(feed, .{
@@ -2082,7 +2084,7 @@ pub const Tui = struct {
                 if (sent.prompt) |prompt| {
                     defer prompt.deinit(self.gpa);
                     const pane = if (prompt.feed) |feed| self.promptPane(feed) else self.pane;
-                    try pane.restore(prompt.text, prompt.images);
+                    try pane.restore(prompt.text, prompt.items);
                 }
                 switch (err.code) {
                     .already_attached => return error.AlreadyAttached,
@@ -2281,7 +2283,7 @@ pub const Tui = struct {
                 .ref = state.queue_ref orelse 0,
                 .message = message,
                 .pictures = if (show_images and message == .prompt)
-                    try feed.transcript.decodePictures(message.prompt.images)
+                    try feed.transcript.decodePictures(message.prompt.payloads)
                 else
                     &.{},
             };
@@ -2631,10 +2633,10 @@ pub const Tui = struct {
     fn returnPrompts(self: *Tui, feed: ?*Feed) !void {
         var waiting: std.ArrayList(u8) = .empty;
         defer waiting.deinit(self.gpa);
-        var waiting_images: std.ArrayList(content.Image) = .empty;
+        var waiting_items: std.ArrayList(attachments.PromptAttachment) = .empty;
         defer {
-            for (waiting_images.items) |img| owned.deinit(self.gpa, img);
-            waiting_images.deinit(self.gpa);
+            for (waiting_items.items) |item| item.deinit(self.gpa);
+            waiting_items.deinit(self.gpa);
         }
         if (feed) |shown| {
             for (shown.queued.items) |entry| {
@@ -2642,11 +2644,22 @@ pub const Tui = struct {
                     .prompt => |prompt| prompt,
                     .post => continue,
                 };
+                const base: u32 = @intCast(@min(waiting.items.len, std.math.maxInt(u32)));
+                var placed: u32 = base;
                 if (std.mem.trim(u8, prompt.text, &std.ascii.whitespace).len > 0) {
-                    try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt.text });
+                    if (waiting.items.len > 0) {
+                        try waiting.appendSlice(self.gpa, "\n\n");
+                        placed = @intCast(@min(waiting.items.len, std.math.maxInt(u32)));
+                    }
+                    try waiting.appendSlice(self.gpa, prompt.text);
                 }
-                for (prompt.images) |img| {
-                    try waiting_images.append(self.gpa, try owned.dupe(self.gpa, img));
+                const back = try attachments.toSubmitted(self.gpa, prompt.occurrences, prompt.payloads);
+                defer self.gpa.free(back);
+                errdefer for (back) |item| item.deinit(self.gpa);
+                for (back) |item| {
+                    var rebased = item;
+                    if (rebased.range) |range| rebased.range = attachments.rebaseRange(range, placed);
+                    try waiting_items.append(self.gpa, rebased);
                 }
             }
             for (shown.queued.items) |entry| Feed.freeQueued(self.gpa, entry);
@@ -2654,15 +2667,23 @@ pub const Tui = struct {
         }
         for (self.pending.items) |sent| if (sent.prompt) |prompt| {
             if (prompt.feed != feed) continue;
+            const base: u32 = @intCast(@min(waiting.items.len, std.math.maxInt(u32)));
+            var placed: u32 = base;
             if (std.mem.trim(u8, prompt.text, &std.ascii.whitespace).len > 0) {
-                try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt.text });
+                if (waiting.items.len > 0) {
+                    try waiting.appendSlice(self.gpa, "\n\n");
+                    placed = @intCast(@min(waiting.items.len, std.math.maxInt(u32)));
+                }
+                try waiting.appendSlice(self.gpa, prompt.text);
             }
-            for (prompt.images) |img| {
-                try waiting_images.append(self.gpa, try owned.dupe(self.gpa, img));
+            for (prompt.items) |item| {
+                var copy = try item.dupe(self.gpa);
+                if (copy.range) |range| copy.range = attachments.rebaseRange(range, placed);
+                try waiting_items.append(self.gpa, copy);
             }
         };
         const pane = if (feed) |shown| self.promptPane(shown) else self.pane;
-        try pane.restore(waiting.items, waiting_images.items);
+        try pane.restore(waiting.items, waiting_items.items);
     }
 
     /// Detaches from the core and frees the core messages that arrive until
@@ -2690,7 +2711,7 @@ pub const Tui = struct {
                         const feed = if (delivery.agent) |agent| self.feedOf(agent) else null;
                         const pane = if (feed) |shown| self.promptPane(shown) else self.pane;
                         // ziglint-ignore: Z026 -- best-effort prompt restore while detaching
-                        pane.restore(returned.text, returned.images) catch {};
+                        pane.restore(returned.text, returned.attachments) catch {};
                     },
                     else => {},
                 }
@@ -3230,6 +3251,24 @@ pub const Tui = struct {
 
     const SubmitMode = enum { normal, interrupt };
 
+    fn wrapImages(
+        gpa: std.mem.Allocator,
+        images_slice: []const content.Image,
+    ) std.mem.Allocator.Error![]const attachments.PromptAttachment {
+        if (images_slice.len == 0) return &.{};
+        const out = try gpa.alloc(attachments.PromptAttachment, images_slice.len);
+        var built: usize = 0;
+        errdefer {
+            for (out[0..built]) |item| item.deinit(gpa);
+            gpa.free(out);
+        }
+        for (images_slice) |img| {
+            out[built] = .{ .range = null, .kind = .{ .image = try owned.dupe(gpa, img) } };
+            built += 1;
+        }
+        return out;
+    }
+
     /// Sends the prompt in the editor to the core, or keeps it in the editor
     /// and reports why not. With `.interrupt`, interrupts an active turn
     /// without a notice so the prompt sends immediately.
@@ -3246,32 +3285,33 @@ pub const Tui = struct {
             errdefer self.gpa.free(prompt);
             const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
             errdefer self.gpa.free(agent);
-            const attached: []const content.Image = try self.pane.editor.images(self.gpa);
-            errdefer owned.deinit(self.gpa, attached);
-            if (attached.len > content.max_prompt_images) {
-                owned.deinit(self.gpa, attached);
+            const attached_images: []const content.Image = try self.pane.editor.images(self.gpa);
+            defer owned.deinit(self.gpa, attached_images);
+            if (attached_images.len > content.max_prompt_images) {
                 self.gpa.free(agent);
                 self.gpa.free(prompt);
                 try self.showToast(.err, "Too many images on one prompt (max 8)", .{});
                 return;
             }
-            const kept_images: []const content.Image = try self.pane.editor.images(self.gpa);
-            errdefer owned.deinit(self.gpa, kept_images);
+            const attached = try wrapImages(self.gpa, attached_images);
+            errdefer attachments.deinitSubmitted(self.gpa, attached);
+            const kept_items = try attachments.dupeSubmitted(self.gpa, attached);
+            errdefer attachments.deinitSubmitted(self.gpa, kept_items);
             const copy = try self.gpa.dupe(u8, prompt);
             if (self.request(
                 .{ .prompt_send = .{
                     .agent = agent,
                     .text = copy,
-                    .images = attached,
+                    .attachments = attached,
                     .interrupt = mode == .interrupt,
                 } },
-                .{ .text = prompt, .images = kept_images, .feed = self.pane.feed },
+                .{ .text = prompt, .items = kept_items, .feed = self.pane.feed },
             )) {
                 self.pane.editor.clear();
                 break :send true;
             }
-            owned.deinit(self.gpa, kept_images);
-            owned.deinit(self.gpa, attached);
+            attachments.deinitSubmitted(self.gpa, kept_items);
+            attachments.deinitSubmitted(self.gpa, attached);
             self.gpa.free(copy);
             self.gpa.free(agent);
             self.gpa.free(prompt);
@@ -9629,15 +9669,6 @@ fn dupe(text: []const u8) ![]const u8 {
     return testing.allocator.dupe(u8, text);
 }
 
-fn dupeImages() ![]const content.Image {
-    const list = try testing.allocator.alloc(content.Image, 1);
-    errdefer testing.allocator.free(list);
-    const media_type = try dupe("image/png");
-    errdefer testing.allocator.free(media_type);
-    list[0] = .{ .media_type = media_type, .data = try dupe("aGk=") };
-    return list;
-}
-
 fn ctrl(codepoint: u21) Event {
     return .{ .key_press = .{ .codepoint = codepoint, .mods = .{ .ctrl = true } } };
 }
@@ -9982,14 +10013,26 @@ test "the prompts in the transcript and the queue keep their images" {
     defer harness.deinit();
     const tui = harness.tui;
 
-    try harness.apply(.{ .user_message = .{ .text = try dupe("old"), .images = try dupeImages(), .time = 0 } });
+    const old_att = try attachments.fromImages(testing.allocator, &.{
+        .{ .media_type = "image/png", .data = "aGk=" },
+    });
+    try harness.apply(.{ .user_message = .{
+        .text = try dupe("old"),
+        .occurrences = old_att.occurrences,
+        .payloads = old_att.payloads,
+        .time = 0,
+    } });
+    const new_att = try attachments.fromImages(testing.allocator, &.{
+        .{ .media_type = "image/png", .data = "aGk=" },
+    });
     try harness.apply(.{ .user_message = .{
         .queue_ref = 1,
         .queued = true,
         .text = try dupe("new"),
-        .images = try dupeImages(),
+        .occurrences = new_att.occurrences,
+        .payloads = new_att.payloads,
     } });
-    try testing.expectEqual(1, tui.pane.feed.queued.items[0].message.prompt.images.len);
+    try testing.expectEqual(@as(usize, 1), tui.pane.feed.queued.items[0].message.prompt.imageCount());
     try harness.apply(.{ .user_message = .{ .id = 1, .queue_ref = 1, .time = 0 } });
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 1), items[items.len - 1].user.image_count);
@@ -10015,9 +10058,9 @@ test "a pasted image path becomes a marker and its image goes with the prompt" {
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"see [image #1 png 1 KB]"});
     const sent = lastMethod(&harness).prompt_send;
-    try testing.expectEqual(1, sent.images.len);
-    try testing.expectEqualStrings("image/png", sent.images[0].media_type);
-    try testing.expectEqualStrings("iVBORw0KGgo=", sent.images[0].data);
+    try testing.expectEqual(@as(usize, 1), sent.attachments.len);
+    try testing.expectEqualStrings("image/png", sent.attachments[0].kind.image.media_type);
+    try testing.expectEqualStrings("iVBORw0KGgo=", sent.attachments[0].kind.image.data);
 }
 
 test "a draft stays in its pane when the focus moves" {

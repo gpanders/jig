@@ -260,7 +260,13 @@ fn writeItems(
             try json.write("user");
             try json.objectField("content");
             try json.beginArray();
-            for (prompt.images) |image| try writeImage(json, image);
+            for (prompt.payloads) |payload| switch (payload) {
+                .image => |image| try writeImage(json, image),
+                .reference => |ref| if (ref.content == .image) {
+                    try writeImage(json, ref.content.image);
+                },
+                .paste => {},
+            };
             if (prompt.text.len > 0) {
                 try json.beginObject();
                 try json.objectField("type");
@@ -271,7 +277,7 @@ fn writeItems(
             }
             try json.endArray();
             try json.endObject();
-        } else if (prompt.text.len > 0 or prompt.images.len > 0) {
+        } else if (prompt.text.len > 0 or prompt.imageCount() > 0) {
             try writeMessage(json, "user", &prompt.parts(model), "");
         },
         .post => |post| try writeMessage(json, "user", &post.parts(), ""),
@@ -1068,7 +1074,11 @@ test "a prompt's images come before its text for vision models or become a note 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
-    const messages = [_]provider.Message{.{ .user = .{ .text = "what is [image 1]?", .images = &images } }};
+    const messages = [_]provider.Message{.{ .user = .{
+        .text = "what is [image 1]?",
+        .occurrences = &.{.{ .range = null, .payload = 0 }},
+        .payloads = &.{.{ .image = images[0] }},
+    } }};
     var seeing = test_model;
     seeing.images = true;
     const seen = try http.bodyOf(@This(), arena, .{
@@ -1097,7 +1107,11 @@ test "a prompt's images come before its text for vision models or become a note 
         .{ .media_type = "image/png", .data = "iVBO" },
         .{ .media_type = "image/jpeg", .data = "/9j/" },
     };
-    const image_only = [_]provider.Message{.{ .user = .{ .text = "", .images = &multi } }};
+    const image_only = [_]provider.Message{.{ .user = .{
+        .text = "",
+        .occurrences = &.{ .{ .range = null, .payload = 0 }, .{ .range = null, .payload = 1 } },
+        .payloads = &.{ .{ .image = multi[0] }, .{ .image = multi[1] } },
+    } }};
     const only_seen = try http.bodyOf(@This(), arena, .{
         .system = "",
         .messages = &image_only,

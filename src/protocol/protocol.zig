@@ -8,6 +8,7 @@ const actions = @import("actions.zig");
 const dialogs = @import("dialog.zig");
 const meter = @import("meter.zig");
 
+pub const attachments = @import("attachments.zig");
 pub const ui_content = @import("content.zig");
 
 /// Picked by the client. The response to a request carries the same id.
@@ -1112,11 +1113,13 @@ pub const Prompt = struct {
     /// Whether the prompt waits in the agent's queue. It is not part of the
     /// transcript yet.
     queued: bool = false,
-    /// Prompt text. Null leaves the text and the images of the message with the
-    /// same `queue_ref` unchanged.
+    /// Prompt text. Null leaves the text and attachments of the message with
+    /// the same `queue_ref` unchanged.
     text: ?[]const u8 = null,
-    /// Attached images.
-    images: []const ui_content.Image = &.{},
+    /// Per-occurrence attachment ranges referencing shared `payloads`.
+    occurrences: []const attachments.AttachmentOccurrence = &.{},
+    /// Captured attachment payloads referenced by `occurrences`.
+    payloads: []const attachments.AttachmentPayload = &.{},
     /// When the session recorded the prompt, in Unix milliseconds. Null while
     /// the prompt waits.
     time: ?i64 = null,
@@ -1399,16 +1402,17 @@ pub const Message = union(enum) {
     agent_vars: Json,
     /// An interrupt took prompts off the subscribed agent's queue. `text`
     /// joins the user's prompts among them in queue order with blank lines, and
-    /// `images` holds their attached images. An empty `queue_refs` returns
-    /// prompts from interrupts that no attached UI received. Each client that
-    /// subscribes receives them, until an attached UI does.
+    /// `attachments` holds their submitted attachment descriptors with rebased
+    /// byte ranges. An empty `queue_refs` returns prompts from interrupts that
+    /// no attached UI received. Each client that subscribes receives them,
+    /// until an attached UI does.
     prompts_returned: struct {
         /// The `queue_ref` of each prompt that left the queue.
         queue_refs: []const u32 = &.{},
         /// Returned user prompts separated by blank lines.
         text: []const u8,
-        /// Images from the returned prompts.
-        images: []const ui_content.Image = &.{},
+        /// Attachments from the returned prompts with rebased byte ranges.
+        attachments: []const attachments.PromptAttachment = &.{},
     },
     /// Refreshed UI options after an in-place reload re-ran `ui_attach` hooks.
     ui_options: Json,
@@ -1538,15 +1542,15 @@ pub const Request = struct {
         /// without a turn starts one with its history. When `interrupt` is
         /// true and the agent is busy, interrupts the current step without a
         /// notice and sends the prompt immediately in the same turn.
-        /// `images` go to the model with the text when the model reads
-        /// images. Otherwise the model gets a note in their place.
+        /// Images in `attachments` go to the model when the model reads images.
+        /// Otherwise the model gets a note in their place.
         prompt_send: struct {
             /// Target agent id.
             agent: []const u8,
-            /// Prompt text. May be empty when `audio` or `images` are provided.
+            /// Prompt text. May be empty when `audio` or `attachments` are provided.
             text: []const u8 = "",
-            /// Attached images in display order.
-            images: []const ui_content.Image = &.{},
+            /// Ordered prompt attachments (images, pastes, or accepted references).
+            attachments: []const attachments.PromptAttachment = &.{},
             /// Optional audio recording to transcribe into prompt text.
             /// When present, the core transcribes the audio and submits the
             /// resulting text with `medium` set to `voice`.

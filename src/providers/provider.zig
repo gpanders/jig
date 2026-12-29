@@ -2,6 +2,7 @@ const std = @import("std");
 
 const Latch = @import("../base/Latch.zig");
 const http = @import("../net/http.zig");
+const attachments = @import("../protocol/attachments.zig");
 const content = @import("../protocol/content.zig");
 const meter = @import("../protocol/meter.zig");
 const protocol = @import("../protocol/protocol.zig");
@@ -182,7 +183,8 @@ pub const Posted = struct {
 /// A prompt from the user.
 pub const Prompt = struct {
     text: []const u8,
-    images: []const content.Image = &.{},
+    occurrences: []const attachments.AttachmentOccurrence = &.{},
+    payloads: []const attachments.AttachmentPayload = &.{},
     medium: protocol.PromptMedium = .text,
     /// Length of the typed text at the start of a voice prompt. The rest of
     /// the text is a transcript.
@@ -190,22 +192,50 @@ pub const Prompt = struct {
 
     pub fn deinit(self: Prompt, gpa: std.mem.Allocator) void {
         gpa.free(self.text);
-        for (self.images) |image| {
-            gpa.free(image.media_type);
-            gpa.free(image.data);
-        }
-        gpa.free(self.images);
+        attachments.deinitOccurrences(gpa, self.occurrences);
+        attachments.deinitPayloads(gpa, self.payloads);
     }
 
     pub fn dupe(self: Prompt, gpa: std.mem.Allocator) std.mem.Allocator.Error!Prompt {
         const text = try gpa.dupe(u8, self.text);
         errdefer gpa.free(text);
+        const occ = try attachments.dupeOccurrences(gpa, self.occurrences);
+        errdefer attachments.deinitOccurrences(gpa, occ);
         return .{
             .text = text,
-            .images = try dupeImages(gpa, self.images),
+            .occurrences = occ,
+            .payloads = try attachments.dupePayloads(gpa, self.payloads),
             .medium = self.medium,
             .typed = self.typed,
         };
+    }
+
+    /// Returns the number of image payloads (direct images and image-valued references).
+    pub fn imageCount(self: Prompt) usize {
+        return attachments.countImages(self.payloads);
+    }
+
+    /// Calls `out.append(allocator, image)` for each image payload in order.
+    pub fn collectImages(self: Prompt, arena: std.mem.Allocator) std.mem.Allocator.Error![]const content.Image {
+        const count = self.imageCount();
+        if (count == 0) return &.{};
+        const out = try arena.alloc(content.Image, count);
+        var idx: usize = 0;
+        for (self.payloads) |payload| switch (payload) {
+            .image => |img| {
+                out[idx] = img;
+                idx += 1;
+            },
+            .reference => |ref| switch (ref.content) {
+                .image => |img| {
+                    out[idx] = img;
+                    idx += 1;
+                },
+                .text => {},
+            },
+            .paste => {},
+        };
+        return out;
     }
 
     /// The parts of the text that `model` reads. The spoken part of a voice
@@ -216,7 +246,8 @@ pub const Prompt = struct {
         const typed = @min(self.typed, self.text.len);
         const wrap = model != null and self.medium == .voice and typed < self.text.len;
         const image_input = if (model) |entry| entry.images else true;
-        const note: []const u8 = if (self.images.len == 0 or image_input)
+        const has_images = self.imageCount() > 0;
+        const note: []const u8 = if (!has_images or image_input)
             ""
         else if (self.text.len > 0)
             "\n" ++ image_left_out
@@ -233,7 +264,7 @@ pub const Prompt = struct {
 
     /// Whether `model` gets the images of the prompt.
     pub fn sendsImages(self: Prompt, model: *const models.Entry) bool {
-        return self.images.len > 0 and model.images;
+        return self.imageCount() > 0 and model.images;
     }
 };
 

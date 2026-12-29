@@ -1,5 +1,17 @@
 import { tick, untrack } from "svelte";
-import type { Available, Block, Bundle, Compaction, Image, Job, Notifications, Part, ReplayPage } from "$protocol";
+import type {
+  AttachmentOccurrence,
+  AttachmentPayload,
+  Available,
+  Block,
+  Bundle,
+  Compaction,
+  Image,
+  Job,
+  Notifications,
+  Part,
+  ReplayPage,
+} from "$protocol";
 import { Folds, Tabs } from "../parts.svelte.ts";
 import type { Notification } from "../rpc.ts";
 import { app } from "../state.svelte.ts";
@@ -32,12 +44,29 @@ export class Gap {
   constructor(readonly from: number, readonly to: number, readonly height: number) {}
 }
 
+export function imagesOf(payloads: AttachmentPayload[] = []): Image[] {
+  const out: Image[] = [];
+  for (const payload of payloads) {
+    if ("image" in payload) out.push(payload.image);
+    else if ("reference" in payload && "image" in payload.reference.content) out.push(payload.reference.content.image);
+  }
+  return out;
+}
+
 export class User extends Entry {
   readonly kind = "user";
   open = $state(false);
+  readonly images: Image[];
   /** `from` is the id of the agent that sent the text, or empty for the user. */
-  constructor(readonly text: string, readonly time: number, readonly from = "", readonly images: Image[] = []) {
+  constructor(
+    readonly text: string,
+    readonly time: number,
+    readonly from = "",
+    readonly occurrences: AttachmentOccurrence[] = [],
+    readonly payloads: AttachmentPayload[] = [],
+  ) {
     super();
+    this.images = imagesOf(payloads);
   }
 }
 
@@ -367,8 +396,8 @@ class Builder {
         break;
       case "reply_finished": this.#finishReply(message.params.id ?? null); break;
       case "user_message": {
-        const { id, text, time, images } = message.params;
-        this.user(id ?? null, text ?? "", time ?? 0, "", images);
+        const { id, text, time, occurrences, payloads } = message.params;
+        this.user(id ?? null, text ?? "", time ?? 0, "", occurrences, payloads);
         break;
       }
       case "text_delta": this.delta("assistant", message.params); break;
@@ -449,7 +478,14 @@ class Builder {
     this.aside(new Post(name || origin, text), post.id);
   }
 
-  user(id: number | null, text: string, time: number, from = "", images: Image[] = []) {
+  user(
+    id: number | null,
+    text: string,
+    time: number,
+    from = "",
+    occurrences: AttachmentOccurrence[] = [],
+    payloads: AttachmentPayload[] = [],
+  ) {
     this.open = null;
     this.release();
     this.settle();
@@ -461,7 +497,7 @@ class Builder {
       this.items.push(line);
     }
     this.seen(time);
-    const user = new User(text, time, from, images);
+    const user = new User(text, time, from, occurrences, payloads);
     user.id = id;
     this.items.push(user);
   }
@@ -779,8 +815,8 @@ export class Transcript {
     this.#main.release();
   }
 
-  prompt(text: string, time: number, images: Image[] = []) {
-    this.#main.user(null, text, time, "", images);
+  prompt(text: string, time: number, occurrences: AttachmentOccurrence[] = [], payloads: AttachmentPayload[] = []) {
+    this.#main.user(null, text, time, "", occurrences, payloads);
   }
 
   /** Shows that a message with the id `id` is missing. An id leaves a gap, which can load. */
@@ -1132,7 +1168,12 @@ function sameItem(a: Item, b: Item): boolean {
   switch (a.kind) {
     case "user": {
       const other = b as User;
-      return a.text === other.text && a.from === other.from && sameJson(a.images, other.images);
+      return (
+        a.text === other.text &&
+        a.from === other.from &&
+        sameJson(a.occurrences, other.occurrences) &&
+        sameJson(a.payloads, other.payloads)
+      );
     }
     case "divider":
       return a.text === (b as Divider).text;

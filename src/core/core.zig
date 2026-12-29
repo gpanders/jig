@@ -12,6 +12,7 @@ const agents = @import("../prompt/agents.zig");
 const FileCache = @import("../prompt/FileCache.zig");
 const system_prompt = @import("../prompt/prompt.zig");
 const actions = @import("../protocol/actions.zig");
+const ui_attachments = @import("../protocol/attachments.zig");
 const ui_content = @import("../protocol/content.zig");
 const dialogs = @import("../protocol/dialog.zig");
 const meter = @import("../protocol/meter.zig");
@@ -647,7 +648,8 @@ pub const Core = struct {
         reply: Loop.Reply,
         agent: []u8,
         text: []const u8,
-        images: []const tools.content.Image,
+        occurrences: []const ui_attachments.AttachmentOccurrence,
+        payloads: []const ui_attachments.AttachmentPayload,
         interrupt: bool,
         audio_data: []u8,
         media_type: []u8,
@@ -656,7 +658,8 @@ pub const Core = struct {
         pub fn deinit(self: *TranscribePromptTask, gpa: std.mem.Allocator) void {
             gpa.free(self.agent);
             gpa.free(self.text);
-            owned_mem.deinit(gpa, self.images);
+            ui_attachments.deinitOccurrences(gpa, self.occurrences);
+            ui_attachments.deinitPayloads(gpa, self.payloads);
             gpa.free(self.audio_data);
             gpa.free(self.media_type);
             gpa.destroy(self);
@@ -3544,6 +3547,48 @@ pub const Core = struct {
         return out.items;
     }
 
+    /// Writes image entries inside `payloads` as binary files under
+    /// `<session>/artifacts/` when the session is disk-backed. Returns empty
+    /// artifacts on in-memory sessions or failure so callers fall back to
+    /// inline storage without losing data.
+    pub fn externalizePromptPayloads(
+        self: *Core,
+        arena: std.mem.Allocator,
+        payloads: []const ui_attachments.AttachmentPayload,
+    ) std.mem.Allocator.Error!struct {
+        payloads: []const ui_attachments.AttachmentPayload,
+        artifacts: []const Journal.PayloadArtifact,
+    } {
+        if (payloads.len == 0) return .{ .payloads = payloads, .artifacts = &.{} };
+        const dir = self.session_dir orelse return .{ .payloads = payloads, .artifacts = &.{} };
+        const copies = try arena.dupe(ui_attachments.AttachmentPayload, payloads);
+        var out: std.ArrayList(Journal.PayloadArtifact) = .empty;
+        for (copies, 0..) |*payload, index| {
+            const img_ptr: *ui_content.Image = switch (payload.*) {
+                .image => |*img| img,
+                .reference => |*ref| switch (ref.content) {
+                    .image => |*img| img,
+                    .text => continue,
+                },
+                .paste => continue,
+            };
+            const raw = (try decodeArtifactPayload(arena, img_ptr.media_type, img_ptr.data)) orelse
+                return .{ .payloads = payloads, .artifacts = &.{} };
+            const num = self.next_artifact.fetchAdd(1, .monotonic);
+            const name = try arena.print("a{d}{s}", .{ num, Journal.artifactExt(img_ptr.media_type) });
+            Journal.writeArtifact(self.io, dir, self.id, name, raw) catch
+                return .{ .payloads = payloads, .artifacts = &.{} };
+            try out.append(arena, .{
+                .payload = @intCast(index),
+                .mime = img_ptr.media_type,
+                .file = name,
+                .bytes = raw.len,
+            });
+            img_ptr.data = "";
+        }
+        return .{ .payloads = copies, .artifacts = out.items };
+    }
+
     pub const ExternalizedParts = struct {
         parts: ui_content.Body,
         artifacts: []const Journal.ToolResult.PartArtifact = &.{},
@@ -4619,15 +4664,18 @@ pub const Core = struct {
         };
         const transcript = std.mem.trim(u8, reply.text, &std.ascii.whitespace);
         const combined = try combinePromptText(gpa, task.text, transcript);
-        if (std.mem.trim(u8, combined, &std.ascii.whitespace).len == 0 and task.images.len == 0) {
+        if (std.mem.trim(u8, combined, &std.ascii.whitespace).len == 0 and task.payloads.len == 0) {
             gpa.free(combined);
             return .{ .err = try gpa.dupe(u8, "transcription returned empty text") };
         }
-        const images = task.images;
-        task.images = &.{};
+        const occurrences = task.occurrences;
+        const payloads = task.payloads;
+        task.occurrences = &.{};
+        task.payloads = &.{};
         return .{ .ok = .{
             .text = combined,
-            .images = images,
+            .occurrences = occurrences,
+            .payloads = payloads,
             .medium = .voice,
             .typed = combined.len - transcript.len,
         } };
@@ -7603,20 +7651,23 @@ test "a submitted prompt keeps its images for the model, the queue, and the repl
         defer harness.deinit();
 
         const gpa = testing.allocator;
-        const images = try gpa.alloc(ui_content.Image, 1);
-        images[0] = .{ .media_type = try gpa.dupe(u8, "image/png"), .data = try gpa.dupe(u8, "aGk=") };
+        const items = try gpa.alloc(ui_attachments.PromptAttachment, 1);
+        items[0] = .{
+            .range = null,
+            .kind = .{ .image = .{ .media_type = try gpa.dupe(u8, "image/png"), .data = try gpa.dupe(u8, "aGk=") } },
+        };
         var method = try harness.rootPrompt("look");
-        method.prompt_send.images = images;
+        method.prompt_send.attachments = items;
         harness.log.collect();
         const ends = harness.log.turnEnds();
         try harness.send(method);
         try harness.log.waitForRunEnds(ends + 1);
 
         const sent = harness.request(0).messages[0].user;
-        try testing.expectEqual(1, sent.images.len);
-        try testing.expectEqualStrings("aGk=", sent.images[0].data);
+        try testing.expectEqual(@as(usize, 1), sent.imageCount());
+        try testing.expectEqualStrings("aGk=", sent.payloads[0].image.data);
         for (harness.log.events.items) |event| switch (event) {
-            .user_message => |prompt| try testing.expectEqualStrings("aGk=", prompt.images[0].data),
+            .user_message => |prompt| try testing.expectEqualStrings("aGk=", prompt.payloads[0].image.data),
             else => {},
         };
 
@@ -7626,8 +7677,79 @@ test "a submitted prompt keeps its images for the model, the queue, and the repl
             .user_message => |prompt| break prompt,
             else => {},
         } else return error.TestUnexpectedResult;
-        try testing.expectEqualStrings("aGk=", shown.images[0].data);
+        try testing.expectEqualStrings("aGk=", shown.payloads[0].image.data);
     }
+}
+
+test "prompt_send rejects invalid attachment ranges and unsupported descriptors before acceptance" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var harness: Harness = undefined;
+    try harness.init(io, &.{.{ .text = &.{"ok"} }});
+    defer harness.deinit();
+
+    const invalid_cases = [_]struct {
+        text: []const u8,
+        item: ui_attachments.PromptAttachment,
+        code: protocol.Response.Error.Code,
+    }{
+        .{
+            .text = "é @x",
+            .item = .{
+                .range = .{ .start = 1, .end = 3 },
+                .kind = .{ .reference = .{ .provider = "file", .value = "x" } },
+            },
+            .code = .invalid,
+        },
+        .{
+            .text = "é @x",
+            .item = .{
+                .range = .{ .start = 3, .end = 6 },
+                .kind = .{ .reference = .{ .provider = "file", .value = "x" } },
+            },
+            .code = .invalid,
+        },
+        .{
+            .text = "é @x",
+            .item = .{
+                .range = null,
+                .kind = .{ .paste = "pasted" },
+            },
+            .code = .invalid,
+        },
+        .{
+            .text = "é @x",
+            .item = .{
+                .range = .{ .start = 3, .end = 5 },
+                .kind = .{ .paste = "pasted" },
+            },
+            .code = .unsupported,
+        },
+        .{
+            .text = "é @x",
+            .item = .{
+                .range = .{ .start = 3, .end = 5 },
+                .kind = .{ .reference = .{ .provider = "file", .value = "x" } },
+            },
+            .code = .unsupported,
+        },
+    };
+
+    for (invalid_cases) |case| {
+        const items = try gpa.alloc(ui_attachments.PromptAttachment, 1);
+        items[0] = try case.item.dupe(gpa);
+        var method = try harness.rootPrompt(case.text);
+        method.prompt_send.attachments = items;
+        const outcome = try harness.roundTrip(method);
+        switch (outcome) {
+            .err => |err| {
+                defer gpa.free(err.message);
+                try testing.expectEqual(case.code, err.code);
+            },
+            .ok => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), harness.provider.calls.items.len);
 }
 
 test "attach holds each agent's turn state, and a subscription starts with the actions and the queue" {
@@ -30857,17 +30979,20 @@ test "prompt and tool_result images externalize to artifacts and hydrate on repl
     const core = harness.core;
     const plink = try core.connect(harness.log.deliveries(), null);
     defer plink.close();
-    const p_imgs = try testing.allocator.alloc(ui_content.Image, 1);
-    p_imgs[0] = .{
-        .media_type = try testing.allocator.dupe(u8, "image/png"),
-        .data = try testing.allocator.dupe(u8, png_b64),
+    const p_items = try testing.allocator.alloc(ui_attachments.PromptAttachment, 1);
+    p_items[0] = .{
+        .range = null,
+        .kind = .{ .image = .{
+            .media_type = try testing.allocator.dupe(u8, "image/png"),
+            .data = try testing.allocator.dupe(u8, png_b64),
+        } },
     };
     try testing.expect(plink.requests().send(.{
         .id = 9,
         .method = .{ .prompt_send = .{
             .agent = try testing.allocator.dupe(u8, core.id),
             .text = try testing.allocator.dupe(u8, "check [image 1]"),
-            .images = p_imgs,
+            .attachments = p_items,
         } },
     }));
     try harness.log.waitForRunEnds(1);
@@ -30903,8 +31028,8 @@ test "prompt and tool_result images externalize to artifacts and hydrate on repl
     const replayed_user = for (rlog.events.items) |ev| {
         if (ev == .user_message) break ev.user_message;
     } else return error.TestExpectedEqual;
-    try testing.expectEqual(@as(usize, 1), replayed_user.images.len);
-    try testing.expectEqualStrings(png_b64, replayed_user.images[0].data);
+    try testing.expectEqual(@as(usize, 1), replayed_user.payloads.len);
+    try testing.expectEqualStrings(png_b64, replayed_user.payloads[0].image.data);
     const replayed_tr = for (rlog.events.items) |ev| {
         if (ev == .tool_result) break ev.tool_result;
     } else return error.TestExpectedEqual;

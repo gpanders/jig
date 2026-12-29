@@ -1,6 +1,7 @@
 <script lang="ts">
   import { usePane } from "../context.ts";
   import { formatDuration } from "../footer/voice.ts";
+  import { imagesOf } from "./model.svelte.ts";
   import Scan from "./Scan.svelte";
   import UserPrompt from "./UserPrompt.svelte";
 
@@ -16,7 +17,7 @@
       {@const { name, from_agent: from, origin, text } = entry.params}
       <div class="post">{name || from || origin}: {text}</div>
     {:else}
-      <UserPrompt text={entry.params.text ?? ""} images={entry.params.images ?? []} queued />
+      <UserPrompt text={entry.params.text ?? ""} images={imagesOf(entry.params.payloads)} queued />
     {/if}
   {/each}
   {#if recall || sendNow}

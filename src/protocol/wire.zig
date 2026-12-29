@@ -92,6 +92,9 @@ pub fn readRequest(
         std.meta.Tag(Request.Method),
         envelope.method orelse return error.Invalid,
     ) orelse return error.Invalid;
+    if (tag == .prompt_send and envelope.params == .object and envelope.params.object.contains("images")) {
+        return error.Invalid;
+    }
     const method: Request.Method = switch (tag) {
         inline else => |known| blk: {
             const Payload = @FieldType(Request.Method, @tagName(known));
@@ -653,7 +656,32 @@ test "every message is one line and reads back as the same message" {
             .queue_ref = 2,
             .queued = true,
             .text = "x",
-            .images = &.{.{ .media_type = "image/png", .data = "aGk=" }},
+            .occurrences = &.{.{ .range = null, .payload = 0 }},
+            .payloads = &.{.{ .image = .{ .media_type = "image/png", .data = "aGk=" } }},
+        } },
+        .{ .user_message = .{
+            .queue_ref = 3,
+            .queued = true,
+            .text = "é @x [p]",
+            .occurrences = &.{
+                .{ .range = .{ .start = 3, .end = 5 }, .payload = 0, .value = "@x" },
+                .{ .range = .{ .start = 6, .end = 9 }, .payload = 1 },
+            },
+            .payloads = &.{
+                .{ .reference = .{
+                    .provider = "file",
+                    .value = "x",
+                    .display = "@x",
+                    .content = .{ .text = "const x = 1;" },
+                    .mime = "text/plain",
+                    .icon = "file",
+                    .summary = .{ .text = "1 line" },
+                    .body = &.{.{ .bundle = block_bundle }},
+                    .file = .{ .path = "/w/x", .start = 1 },
+                    .path_only = false,
+                } },
+                .{ .paste = "big paste" },
+            },
         } },
         .{ .post = .{ .queue_ref = 3, .queued = true, .name = "bg.ended", .text = "done", .origin = .extension } },
         .{ .post = .{ .id = 9, .queue_ref = 3, .time = 5 } },
@@ -663,6 +691,17 @@ test "every message is one line and reads back as the same message" {
         .{ .vars = .{ .text = "{\"branch\":\"main\"}" } },
         .{ .agent_vars = .{ .text = "{\"elapsed\":\"5s\"}" } },
         .{ .prompts_returned = .{ .queue_refs = &.{ 1, 2 }, .text = "one\n\ntwo" } },
+        .{ .prompts_returned = .{
+            .queue_refs = &.{3},
+            .text = "é @x",
+            .attachments = &.{
+                .{
+                    .range = .{ .start = 3, .end = 5 },
+                    .kind = .{ .reference = .{ .provider = "file", .value = "x" } },
+                },
+                .{ .range = null, .kind = .{ .image = .{ .media_type = "image/png", .data = "aGk=" } } },
+            },
+        } },
         .{ .ui_options = .{ .text = "{\"theme\":\"day\"}" } },
         .{ .restart_pending = .{ .waiting = "end of step" } },
         .{ .restart_pending = .none },
@@ -750,6 +789,12 @@ test "an action result can be null but cannot also be an error" {
     ));
 }
 
+test "legacy prompt_send images field is rejected" {
+    const legacy = "{\"id\":1,\"method\":\"prompt_send\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"," ++
+        "\"images\":[{\"media_type\":\"image/png\",\"data\":\"aGk=\"}]}}";
+    try testing.expectError(error.Invalid, readRequest(testing.allocator, legacy));
+}
+
 test "every request is one line and reads back as the same request" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -783,7 +828,10 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 3, .method = .{ .prompt_send = .{
             .agent = "s",
             .text = "see",
-            .images = &.{.{ .media_type = "image/png", .data = "aGk=" }},
+            .attachments = &.{
+                .{ .range = null, .kind = .{ .image = .{ .media_type = "image/png", .data = "aGk=" } } },
+                .{ .range = .{ .start = 0, .end = 3 }, .kind = .{ .paste = "pasted" } },
+            },
         } } },
         .{ .id = 4, .method = .{ .interrupt = "call-1/b" } },
         .{ .id = 5, .method = .{ .agent_update = .{ .agent = "call-1", .model = "kimi-k2.6" } } },
@@ -878,7 +926,7 @@ test "the lines have the documented form" {
 
     try testing.expectEqualStrings(
         "{\"id\":1,\"method\":\"prompt_send\",\"params\":{\"agent\":\"s\"," ++
-            "\"text\":\"hi\",\"images\":[],\"audio\":null,\"medium\":\"text\",\"interrupt\":false}}\n",
+            "\"text\":\"hi\",\"attachments\":[],\"audio\":null,\"medium\":\"text\",\"interrupt\":false}}\n",
         try encodeRequest(arena, .{ .id = 1, .method = .{ .prompt_send = .{ .agent = "s", .text = "hi" } } }),
     );
     try testing.expectEqualStrings(

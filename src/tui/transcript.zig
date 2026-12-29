@@ -4,6 +4,7 @@ const std = @import("std");
 
 const owned = @import("../base/owned.zig");
 const tripwire = @import("../base/tripwire.zig");
+const attachments = @import("../protocol/attachments.zig");
 const ui_content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
 const Conversions = @import("Conversions.zig");
@@ -19,10 +20,15 @@ pub const State = enum { running, ok, failed };
 /// A prompt with its content.
 pub const Prompt = struct {
     text: []const u8,
-    images: []const ui_content.Image = &.{},
+    occurrences: []const attachments.AttachmentOccurrence = &.{},
+    payloads: []const attachments.AttachmentPayload = &.{},
     id: ?u32 = null,
     /// When it was recorded, in Unix milliseconds, or 0.
     time: i64 = 0,
+
+    pub fn imageCount(self: Prompt) usize {
+        return attachments.countImages(self.payloads);
+    }
 };
 
 /// A post with its content.
@@ -1605,18 +1611,27 @@ pub const Transcript = struct {
         }
     }
 
-    /// Decodes PNG entries in `imgs` into `self.images`. Returns an empty slice
+    /// Decodes PNG entries in `payloads` into `self.images`. Returns an empty slice
     /// when no image decodes as a PNG.
     pub fn decodePictures(
         self: *Transcript,
-        imgs: []const ui_content.Image,
+        payloads: []const attachments.AttachmentPayload,
     ) std.mem.Allocator.Error![]const ?images.Picture {
-        if (imgs.len == 0) return &.{};
+        const count = attachments.countImages(payloads);
+        if (count == 0) return &.{};
         var found: std.ArrayList(?images.Picture) = .empty;
         errdefer found.deinit(self.gpa);
-        try found.ensureTotalCapacity(self.gpa, imgs.len);
+        try found.ensureTotalCapacity(self.gpa, count);
         var any_picture = false;
-        for (imgs) |image| {
+        for (payloads) |payload| {
+            const image = switch (payload) {
+                .image => |img| img,
+                .reference => |ref| switch (ref.content) {
+                    .image => |img| img,
+                    .text => continue,
+                },
+                .paste => continue,
+            };
             const picture: ?images.Picture = if (std.mem.eql(u8, image.media_type, images.mime_png))
                 try self.images.add(self.gpa, image.data)
             else
@@ -1632,11 +1647,11 @@ pub const Transcript = struct {
     }
 
     /// Appends `prompt`, which it then owns. Decodes PNG images when
-    /// `show_images` is true, and frees raw `prompt.images` immediately so no
+    /// `show_images` is true, and frees raw payloads immediately so no
     /// duplicate base64 copy stays in memory.
     pub fn addUser(self: *Transcript, prompt: Prompt, show_images: bool) std.mem.Allocator.Error!void {
         const decoded = if (show_images)
-            self.decodePictures(prompt.images) catch |err| {
+            self.decodePictures(prompt.payloads) catch |err| {
                 owned.deinit(self.gpa, prompt);
                 return err;
             }
@@ -1661,9 +1676,10 @@ pub const Transcript = struct {
             .id = prompt.id,
             .time = prompt.time,
             .pictures = decoded_pictures,
-            .image_count = prompt.images.len,
+            .image_count = prompt.imageCount(),
         } });
-        owned.deinit(self.gpa, prompt.images);
+        attachments.deinitOccurrences(self.gpa, prompt.occurrences);
+        attachments.deinitPayloads(self.gpa, prompt.payloads);
         self.markChangedFrom(self.items.items.len - 1);
     }
 
@@ -3744,10 +3760,16 @@ test "a prompt keeps its PNG images as pictures" {
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
-    const shown = try gpa.alloc(ui_content.Image, 2);
-    shown[0] = .{ .media_type = try gpa.dupe(u8, "image/jpeg"), .data = try gpa.dupe(u8, "/9j/") };
-    shown[1] = .{ .media_type = try gpa.dupe(u8, images.mime_png), .data = try gpa.dupe(u8, images.test_png) };
-    try transcript.addUser(.{ .text = try gpa.dupe(u8, "see"), .images = shown, .time = 0 }, true);
+    const shown = try attachments.fromImages(gpa, &.{
+        .{ .media_type = "image/jpeg", .data = "/9j/" },
+        .{ .media_type = images.mime_png, .data = images.test_png },
+    });
+    try transcript.addUser(.{
+        .text = try gpa.dupe(u8, "see"),
+        .occurrences = shown.occurrences,
+        .payloads = shown.payloads,
+        .time = 0,
+    }, true);
 
     const user = transcript.items.items[0].user;
     try testing.expectEqualStrings("see", user.text);
@@ -4753,9 +4775,15 @@ test "the images of dropped items are freed" {
     defer transcript.deinit();
     const addImage = struct {
         fn add(to: *Transcript) !void {
-            const shown = try gpa.alloc(ui_content.Image, 1);
-            shown[0] = .{ .media_type = try gpa.dupe(u8, images.mime_png), .data = try gpa.dupe(u8, images.test_png) };
-            try to.addUser(.{ .text = try gpa.dupe(u8, "see"), .images = shown, .id = 5 }, true);
+            const shown = try attachments.fromImages(gpa, &.{
+                .{ .media_type = images.mime_png, .data = images.test_png },
+            });
+            try to.addUser(.{
+                .text = try gpa.dupe(u8, "see"),
+                .occurrences = shown.occurrences,
+                .payloads = shown.payloads,
+                .id = 5,
+            }, true);
         }
     }.add;
     try addImage(&transcript);

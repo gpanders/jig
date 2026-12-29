@@ -124,7 +124,7 @@ fn writeGenerationConfig(json: *std.json.Stringify, request: provider.Request) s
 
 fn hasContent(message: provider.Message) bool {
     return switch (message) {
-        .user => |prompt| prompt.text.len > 0 or prompt.images.len > 0,
+        .user => |prompt| prompt.text.len > 0 or prompt.imageCount() > 0,
         .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0,
         .tool_result, .post, .summary => true,
     };
@@ -134,9 +134,17 @@ fn writeParts(json: *std.json.Stringify, request: provider.Request, at: usize) s
     switch (request.messages[at]) {
         .user => |prompt| {
             const sends = prompt.sendsImages(request.model);
-            if (sends) for (prompt.images) |image| try json.write(.{
-                .inlineData = .{ .mimeType = image.media_type, .data = image.data },
-            });
+            if (sends) for (prompt.payloads) |payload| switch (payload) {
+                .image => |image| try json.write(.{
+                    .inlineData = .{ .mimeType = image.media_type, .data = image.data },
+                }),
+                .reference => |ref| if (ref.content == .image) {
+                    try json.write(.{
+                        .inlineData = .{ .mimeType = ref.content.image.media_type, .data = ref.content.image.data },
+                    });
+                },
+                .paste => {},
+            };
             if (prompt.text.len > 0 or !sends) try writeText(json, &prompt.parts(request.model));
         },
         .post => |post| try writeText(json, &post.parts()),
@@ -636,7 +644,11 @@ test "a prompt's images come before its text for vision models or become a note 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
-    const messages = [_]provider.Message{.{ .user = .{ .text = "what is [image 1]?", .images = &images } }};
+    const messages = [_]provider.Message{.{ .user = .{
+        .text = "what is [image 1]?",
+        .occurrences = &.{.{ .range = null, .payload = 0 }},
+        .payloads = &.{.{ .image = images[0] }},
+    } }};
     var seeing = test_model;
     seeing.images = true;
     const seen = try http.bodyOf(@This(), arena, .{
@@ -664,7 +676,11 @@ test "a prompt's images come before its text for vision models or become a note 
         .{ .media_type = "image/png", .data = "iVBO" },
         .{ .media_type = "image/jpeg", .data = "/9j/" },
     };
-    const image_only = [_]provider.Message{.{ .user = .{ .text = "", .images = &multi } }};
+    const image_only = [_]provider.Message{.{ .user = .{
+        .text = "",
+        .occurrences = &.{ .{ .range = null, .payload = 0 }, .{ .range = null, .payload = 1 } },
+        .payloads = &.{ .{ .image = multi[0] }, .{ .image = multi[1] } },
+    } }};
     const only_seen = try http.bodyOf(@This(), arena, .{
         .system = "",
         .messages = &image_only,

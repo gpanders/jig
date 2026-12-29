@@ -889,6 +889,7 @@ test {
     _ = @import("tui/view/transcript.zig");
     _ = @import("tui/view/Memo.zig");
     _ = @import("session/Store.zig");
+    _ = @import("protocol/attachments.zig");
     _ = @import("protocol/wire.zig");
     _ = @import("base/CountingAllocator.zig");
     _ = @import("core/RuntimeGate.zig");

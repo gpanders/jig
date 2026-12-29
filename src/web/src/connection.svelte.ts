@@ -483,8 +483,8 @@ export class Connection {
     switch (message.method) {
       case "prompts_returned":
         feed.queued = feed.queued.filter((entry) => !message.params.queue_refs.includes(entry.ref));
-        if (message.params.text || (message.params.images && message.params.images.length > 0)) {
-          this.#returnPrompts(feed.agent, message.params.text, message.params.images ?? []);
+        if (message.params.text || message.params.attachments.length > 0) {
+          this.#returnPrompts(feed.agent, message.params.text, message.params.attachments);
         }
         break;
       case "usage": feed.usage = message.params; break;
@@ -528,12 +528,12 @@ export class Connection {
   }
 
   // Returned prompts go back to the focused pane's prompt box when it shows the agent.
-  #returnPrompts(agent: string, text: string, images: import("$protocol").Image[] = []) {
+  #returnPrompts(agent: string, text: string, attachments: import("$protocol").PromptAttachment[] = []) {
     const focused = this.host.focused();
     const pane = focused && !focused.surface && focused.agent === agent
       ? focused
       : this.host.panes().find((pane) => !pane.surface && pane.agent === agent);
-    if (pane) pane.restore(text, images);
+    if (pane) pane.restore(text, attachments);
   }
 
   #openDialog(dialog: Dialog) {

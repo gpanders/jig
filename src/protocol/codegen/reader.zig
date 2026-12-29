@@ -55,7 +55,7 @@ fn typeName(comptime T: type) []const u8 {
 /// The container types in the payloads of `unions`. The wire carries a
 /// response's result as its own envelope, so `response` is left out.
 fn reachable(comptime unions: []const type) []const type {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(2_000_000);
     var found: []const type = &.{};
     for (unions) |Root| {
         const info = @typeInfo(Root).@"union";
@@ -67,7 +67,7 @@ fn reachable(comptime unions: []const type) []const type {
 }
 
 fn namedTypes(comptime types: []const type) []const type {
-    @setEvalBranchQuota(500_000);
+    @setEvalBranchQuota(2_000_000);
     var named: []const type = &.{};
     for (types) |T| {
         if (!isNamed(T)) continue;
@@ -108,7 +108,7 @@ fn fields(comptime types: []const type, comptime found: []const type) []const ty
 
 pub fn read(arena: Allocator) !ir.Schema {
     var docs: Reader(&.{}, incoming) = .{ .arena = arena };
-    inline for (.{ "protocol", "content", "meter", "dialog", "actions" }) |file| {
+    inline for (.{ "protocol", "content", "attachments", "meter", "dialog", "actions" }) |file| {
         const tree: Ast = try .parse(arena, @embedFile("../" ++ file ++ ".zig"), .{});
         try docs.collect(&tree, tree.rootDecls(), "");
     }

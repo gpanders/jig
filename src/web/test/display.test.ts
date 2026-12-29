@@ -17,7 +17,7 @@ const host = { running: () => false, fetch: () => {} };
 test("incoming agent messages fold independently in live and replayed transcripts", () => {
   const incoming = { origin: "agent", name: "", from_agent: "s/1", text: "another message", time: 3 } as const;
   const messages: TranscriptMessage[] = [
-    { method: "user_message", params: { text: "human prompt", time: 1, images: [] } },
+    { method: "user_message", params: { id: null, queue_ref: null, queued: false, text: "human prompt", time: 1, occurrences: [], payloads: [] } },
     { method: "post", params: { ...incoming, text: "**first**\n\nlast", time: 2 } },
     { method: "post", params: incoming },
     { method: "post", params: { origin: "agent", name: "ci.done", from_agent: "s/1", text: "green", time: 4 } },
@@ -362,7 +362,7 @@ test("Transcript refresh replay keeps items visible, preserves unchanged objects
   };
 
   const base: Parameters<Transcript["handle"]>[0][] = [
-    { method: "user_message", params: { id: 0, text: "hello", time: 1000, images: [] } },
+    { method: "user_message", params: { id: 0, queue_ref: null, queued: false, text: "hello", time: 1000, occurrences: [], payloads: [] } },
     { method: "tool_call", params: { id: 1, call_id: "c1", parent: null, name: "read", summary: empty, body: [] } },
     { method: "tool_result", params: { id: 2, call_id: "c1", is_error: false, summary: empty, body: [], time: 1001, elapsed_ms: 5 } },
     { method: "reply", params: { id: 3, text: "world", thinking: "", time: 1002 } },
@@ -391,7 +391,7 @@ test("Transcript refresh replay keeps items visible, preserves unchanged objects
 test("Transcript refresh replay preserves loaded older pages and appends new output", () => {
   const transcript = new Transcript(host);
   const recent: Parameters<Transcript["handle"]>[0][] = [
-    { method: "user_message", params: { id: 10, text: "recent q", time: 2000, images: [] } },
+    { method: "user_message", params: { id: 10, queue_ref: null, queued: false, text: "recent q", time: 2000, occurrences: [], payloads: [] } },
     { method: "reply", params: { id: 11, text: "recent a", thinking: "", time: 2001 } },
   ];
   transcript.handle({ method: "replay_started", params: { from: 10, to: 60, last: 60 } });
@@ -400,7 +400,7 @@ test("Transcript refresh replay preserves loaded older pages and appends new out
 
   transcript.load({ to: 9 });
   transcript.handle({ method: "replay_started", params: { from: 0, to: 9, last: 60 } });
-  transcript.handle({ method: "user_message", params: { id: 0, text: "older q", time: 1000, images: [] } });
+  transcript.handle({ method: "user_message", params: { id: 0, queue_ref: null, queued: false, text: "older q", time: 1000, occurrences: [], payloads: [] } });
   transcript.handle({ method: "reply", params: { id: 1, text: "older a", thinking: "", time: 1001 } });
   transcript.handle({ method: "replay_ended", params: { from: 0, to: 9, last: 60 } });
 
@@ -410,7 +410,7 @@ test("Transcript refresh replay preserves loaded older pages and appends new out
 
   transcript.handle({ method: "replay_started", params: { from: 10, to: 60, last: 60 } });
   for (const msg of recent) transcript.handle(msg);
-  transcript.handle({ method: "user_message", params: { id: 12, text: "newest q", time: 3000, images: [] } });
+  transcript.handle({ method: "user_message", params: { id: 12, queue_ref: null, queued: false, text: "newest q", time: 3000, occurrences: [], payloads: [] } });
   transcript.handle({ method: "reply", params: { id: 13, text: "newest a", thinking: "", time: 3001 } });
   transcript.handle({ method: "replay_ended", params: { from: 10, to: 60, last: 60 } });
 
@@ -428,7 +428,7 @@ test("Transcript refresh replay carries open state on updated tool calls and swa
   const empty = { text: "", spans: [] };
 
   transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
-  transcript.handle({ method: "user_message", params: { id: 0, text: "run", time: 1000, images: [] } });
+  transcript.handle({ method: "user_message", params: { id: 0, queue_ref: null, queued: false, text: "run", time: 1000, occurrences: [], payloads: [] } });
   transcript.handle({ method: "tool_call", params: { id: 1, call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_started", params: { call_id: "c1", started_ms: 1001, actions: [] } });
   transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
@@ -438,7 +438,7 @@ test("Transcript refresh replay carries open state on updated tool calls and swa
   const resetsBefore = transcript.resets;
 
   transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
-  transcript.handle({ method: "user_message", params: { id: 0, text: "run", time: 1000, images: [] } });
+  transcript.handle({ method: "user_message", params: { id: 0, queue_ref: null, queued: false, text: "run", time: 1000, occurrences: [], payloads: [] } });
   transcript.handle({ method: "tool_call", params: { id: 1, call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_started", params: { call_id: "c1", started_ms: 1001, actions: [] } });
   transcript.handle({ method: "tool_result", params: { id: 2, call_id: "c1", is_error: false, summary: empty, body: [], time: 1005, elapsed_ms: 4 } });
@@ -456,7 +456,7 @@ test("Transcript refresh replay carries open state on updated tool calls and swa
   transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
   assert.equal(transcript.items.length, 3);
   transcript.handle({ method: "compaction", params: { tokens_before: 100000, tokens_after: 20000, elapsed_ms: 1000 } });
-  transcript.handle({ method: "user_message", params: { id: 20, text: "after", time: 2000, images: [] } });
+  transcript.handle({ method: "user_message", params: { id: 20, queue_ref: null, queued: false, text: "after", time: 2000, occurrences: [], payloads: [] } });
   transcript.handle({ method: "replay_ended", params: { from: 0, to: 60, last: 60 } });
 
   assert.equal(transcript.resets, resetsBefore);
@@ -467,7 +467,7 @@ test("Transcript refresh replay carries open state on updated tool calls and swa
 });
 
 test("refresh replay keeps agent messages open among rebuilt items", () => {
-  const prompt: TranscriptMessage = { method: "user_message", params: { id: 0, text: "run", time: 1000, images: [] } };
+  const prompt: TranscriptMessage = { method: "user_message", params: { id: 0, queue_ref: null, queued: false, text: "run", time: 1000, occurrences: [], payloads: [] } };
   const post = { origin: "agent", name: "", from_agent: "s/1", text: "status update", time: 1002 } as const;
   const messages: TranscriptMessage[] = [
     { method: "reply", params: { id: 1, text: "working", thinking: "", time: 1001 } },
@@ -488,7 +488,7 @@ test("refresh replay keeps agent messages open among rebuilt items", () => {
     previous.open = true;
 
     const updated: TranscriptMessage[] = [
-      { method: "user_message", params: { id: 0, text: replaceAll ? "retry" : "run", time: 1000, images: [] } },
+      { method: "user_message", params: { id: 0, queue_ref: null, queued: false, text: replaceAll ? "retry" : "run", time: 1000, occurrences: [], payloads: [] } },
       { method: "reply", params: { id: 1, text: "finished", thinking: "", time: 1001 } },
       { method: "post", params: { ...post, id: 2 } },
       { method: "post", params: { ...post, id: 3 } },
@@ -552,7 +552,7 @@ test("Transcript refresh replay matches live-streamed items against replayed jou
   const empty = { text: "", spans: [] };
   const body = [{ bundle: { "text/plain": "line 1\nline 2\n" } }];
 
-  transcript.handle({ method: "user_message", params: { id: 0, text: "run", time: 1000, images: [] } });
+  transcript.handle({ method: "user_message", params: { id: 0, queue_ref: null, queued: false, text: "run", time: 1000, occurrences: [], payloads: [] } });
   transcript.handle({ method: "tool_call", params: { id: 1, call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_started", params: { call_id: "c1", started_ms: 1001, actions: [] } });
   transcript.handle({ method: "tool_output", params: { call_id: "c1", text: "line 1\nline 2\n" } });
@@ -567,7 +567,7 @@ test("Transcript refresh replay matches live-streamed items against replayed jou
   const placedBefore = transcript.placed;
 
   transcript.handle({ method: "replay_started", params: { from: 0, to: 60, last: 60 } });
-  transcript.handle({ method: "user_message", params: { id: 0, text: "run", time: 1000, images: [] } });
+  transcript.handle({ method: "user_message", params: { id: 0, queue_ref: null, queued: false, text: "run", time: 1000, occurrences: [], payloads: [] } });
   transcript.handle({ method: "tool_call", params: { id: 1, call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
   transcript.handle({ method: "tool_result", params: { id: 2, call_id: "c1", is_error: false, summary: empty, body, time: 1050, elapsed_ms: 49 } });
   transcript.handle({ method: "reply", params: { id: 3, text: "done", thinking: "", time: 1090 } });

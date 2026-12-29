@@ -1323,7 +1323,7 @@ pub const View = struct {
         const base = themes.merge(self.theme.user, .{ .dim = true, .italic = true });
         const md = try transcript_view.promptContentWidget(arena, .{
             .text = prompt.text,
-            .image_count = prompt.images.len,
+            .image_count = prompt.imageCount(),
             .pictures = entry.pictures,
             .theme = &self.theme,
             .languages = self.builder.transcript.languages,

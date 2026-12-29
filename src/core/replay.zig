@@ -345,11 +345,23 @@ fn emitRecord(
                 .from = from,
             });
             const text = try gpa.dupe(u8, user.text);
-            const images = Journal.hydrateUserImages(gpa, io, options.dir, options.session_id, user) catch |err| {
+            const hydrated = Journal.hydrateUserAttachments(
+                gpa,
+                io,
+                options.dir,
+                options.session_id,
+                user,
+            ) catch |err| {
                 gpa.free(text);
                 return err;
             };
-            try sink.send(.{ .user_message = .{ .id = user.id, .text = text, .images = images, .time = user.time } });
+            try sink.send(.{ .user_message = .{
+                .id = user.id,
+                .text = text,
+                .occurrences = hydrated.occurrences,
+                .payloads = hydrated.payloads,
+                .time = user.time,
+            } });
         },
         .assistant => |*assistant| {
             try sink.send(.{ .reply = try wire.own(@FieldType(protocol.Message, "reply"), gpa, .{
@@ -522,10 +534,13 @@ fn artifactWireBytes(mime: []const u8, bytes: u64) usize {
 
 fn recordArtifactWireBytes(arena: Allocator, tag: std.meta.Tag(Journal.Record), line: []const u8) !usize {
     return switch (tag) {
-        .user => if (std.mem.find(u8, line, "\"artifacts\":[") != null) blk: {
+        .user => if (std.mem.find(u8, line, "\"artifacts\":[") != null or
+            std.mem.find(u8, line, "\"payload_artifacts\":[") != null)
+        blk: {
             const rec = try Journal.parseRecord(arena, .user, line);
             var total: usize = 0;
             for (rec.user.artifacts) |art| total +|= artifactWireBytes(art.mime, art.bytes);
+            for (rec.user.payload_artifacts) |art| total +|= artifactWireBytes(art.mime, art.bytes);
             break :blk total;
         } else 0,
         .tool_result => if (std.mem.find(u8, line, "\"artifacts\":[") != null) blk: {

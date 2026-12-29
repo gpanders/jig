@@ -1,7 +1,7 @@
 import type { Connection } from "./connection.svelte.ts";
 import type { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
-import type { Audio, Image } from "$protocol";
+import type { Audio, Image, PromptAttachment } from "$protocol";
 import type { SearchHit } from "./search.svelte.ts";
 import { showToast } from "./toast.svelte.ts";
 
@@ -199,9 +199,10 @@ export class Pane {
     this.#sent = this.#sent.filter((prompt) => prompt.id !== id);
   }
 
-  /** Restores returned prompt text and images into the composer. */
-  restore(text: string, images: Image[] = []) {
+  /** Restores returned prompt text and attachments into the composer. */
+  restore(text: string, returned: PromptAttachment[] = []) {
     if (text) this.prompt = text + (this.prompt ? `\n\n${this.prompt}` : "");
+    const images = returned.flatMap((item) => ("image" in item.kind ? [item.kind.image] : []));
     if (images.length === 0) return;
     const restored: Attachment[] = images.map((image, i) => ({
       id: nextAttachment++,
@@ -248,12 +249,13 @@ export class Pane {
       this.attachments = [];
       this.recording = null;
       if (recording) this.#awaited += 1;
+      const submitted: PromptAttachment[] = images.map((image) => ({ range: null, kind: { image } }));
       request(
         "prompt_send",
         {
           agent,
           text,
-          ...(images.length > 0 && { images }),
+          ...(submitted.length > 0 && { attachments: submitted }),
           ...(recording && { audio: $state.snapshot(recording.audio) }),
           ...(interrupt && { interrupt }),
         },

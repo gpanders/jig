@@ -49,7 +49,7 @@ pub fn estimate(message: Message) u64 {
         .user => |prompt| blk: {
             var sum: usize = 0;
             for (prompt.parts(null)) |part| sum += part.len;
-            break :blk .{ sum, prompt.images.len };
+            break :blk .{ sum, prompt.imageCount() };
         },
         .summary => |text| .{ text.len, 0 },
         .assistant => |assistant| blk: {

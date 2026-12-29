@@ -68,10 +68,15 @@ test("a recording is sent with the typed text and images, and the prompt box is 
   const { pane, prompts } = setup();
   const image = { media_type: "image/png", data: "iVBO" };
   pane.prompt = "In ws.zig:";
-  pane.restore("", [image]);
+  pane.restore("", [{ range: null, kind: { image } }]);
   pane.recording = recording();
   await pane.submit(false);
-  assert.deepEqual(prompts()[0].params, { agent: "s", text: "In ws.zig:", images: [image], audio });
+  assert.deepEqual(prompts()[0].params, {
+    agent: "s",
+    text: "In ws.zig:",
+    attachments: [{ range: null, kind: { image } }],
+    audio,
+  });
   assert.equal(pane.prompt, "");
   assert.equal(pane.recording, null);
   assert.deepEqual(pane.attachments, []);

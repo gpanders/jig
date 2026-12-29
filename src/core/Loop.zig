@@ -9,6 +9,7 @@ const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
 const agents = @import("../prompt/agents.zig");
 const actions = @import("../protocol/actions.zig");
+const attachments = @import("../protocol/attachments.zig");
 const content = @import("../protocol/content.zig");
 const dialogs = @import("../protocol/dialog.zig");
 const meter = @import("../protocol/meter.zig");
@@ -238,27 +239,33 @@ const Clients = struct {
 
     const ReturnedPrompts = struct {
         text: []const u8,
-        images: []const tools.content.Image = &.{},
+        items: []const attachments.PromptAttachment = &.{},
 
         fn deinit(self: ReturnedPrompts, gpa: Allocator) void {
             gpa.free(self.text);
-            deep.deinit(gpa, self.images);
+            attachments.deinitSubmitted(gpa, self.items);
         }
 
-        /// Joins the texts with a blank line and the images in order. Takes
-        /// ownership of both values, except when it returns an error.
+        /// Joins the texts with a blank line and rebases the second prompt's
+        /// attachment ranges. Takes ownership of both values, except when it
+        /// returns an error.
         fn join(gpa: Allocator, first: ReturnedPrompts, second: ReturnedPrompts) Allocator.Error!ReturnedPrompts {
-            const text = if (first.text.len == 0 or second.text.len == 0)
+            const sep_len: usize = if (first.text.len == 0 or second.text.len == 0) 0 else 2;
+            const text = if (sep_len == 0)
                 try std.mem.concat(gpa, u8, &.{ first.text, second.text })
             else
                 try std.mem.join(gpa, "\n\n", &.{ first.text, second.text });
             errdefer gpa.free(text);
-            const images = try std.mem.concat(gpa, tools.content.Image, &.{ first.images, second.images });
+            const items = try gpa.alloc(attachments.PromptAttachment, first.items.len + second.items.len);
+            @memcpy(items[0..first.items.len], first.items);
+            @memcpy(items[first.items.len..], second.items);
+            const offset: u32 = @intCast(@min(first.text.len + sep_len, std.math.maxInt(u32)));
+            attachments.rebaseSubmitted(items[first.items.len..], offset);
             for ([_]ReturnedPrompts{ first, second }) |joined| {
                 gpa.free(joined.text);
-                gpa.free(joined.images);
+                gpa.free(joined.items);
             }
-            return .{ .text = text, .images = images };
+            return .{ .text = text, .items = items };
         }
     };
 
@@ -618,24 +625,24 @@ const Clients = struct {
 
     /// Sends returned prompt text to `to_serial` (if connected) and clears
     /// the queued prompts `refs` on every other subscriber of `agent`. Takes
-    /// ownership of `refs`, `text`, and `images`.
+    /// ownership of `refs`, `text`, and `items`.
     fn sendReturned(
         self: *Clients,
         gpa: Allocator,
         agent: []const u8,
         refs: []const u32,
         text: []const u8,
-        images: []const tools.content.Image,
+        items: []const attachments.PromptAttachment,
         to_serial: ?u32,
     ) void {
         const serial = to_serial orelse {
             return self.sendToAgent(gpa, agent, .{
-                .prompts_returned = .{ .queue_refs = refs, .text = text, .images = images },
+                .prompts_returned = .{ .queue_refs = refs, .text = text, .attachments = items },
             });
         };
         if (self.only != null or !self.selects(serial, agent, .prompts_returned) or !self.isUi(serial)) {
             return self.sendToAgent(gpa, agent, .{
-                .prompts_returned = .{ .queue_refs = refs, .text = text, .images = images },
+                .prompts_returned = .{ .queue_refs = refs, .text = text, .attachments = items },
             });
         }
         {
@@ -647,7 +654,7 @@ const Clients = struct {
                 if (sub.peer.serial == serial) {
                     delivered_to_sender = true;
                     sub.peer.sendFor(agent, .{
-                        .prompts_returned = .{ .queue_refs = refs, .text = text, .images = images },
+                        .prompts_returned = .{ .queue_refs = refs, .text = text, .attachments = items },
                     }, self.budget);
                 } else {
                     const copy = gpa.dupe(u32, refs) catch {
@@ -662,7 +669,7 @@ const Clients = struct {
             if (!delivered_to_sender) {
                 gpa.free(refs);
                 gpa.free(text);
-                deep.deinit(gpa, images);
+                attachments.deinitSubmitted(gpa, items);
             }
         }
     }
@@ -701,7 +708,7 @@ const Clients = struct {
             .notice => |notice| self.keepUnseen(gpa, notice),
             .prompts_returned => |ret| {
                 gpa.free(ret.queue_refs);
-                self.keepReturned(gpa, .{ .text = ret.text, .images = ret.images });
+                self.keepReturned(gpa, .{ .text = ret.text, .items = ret.attachments });
             },
             else => unreachable,
         }
@@ -850,6 +857,16 @@ const Clients = struct {
                 const filtered = try tools.content.negotiateBundle(gpa, notice.content, accept);
                 notice.content.deinit(gpa);
                 notice.content = filtered;
+                return;
+            },
+            .user_message => |*prompt| {
+                const has_body = for (prompt.payloads) |payload| {
+                    if (payload == .reference and payload.reference.body.len > 0) break true;
+                } else false;
+                if (!has_body) return;
+                const filtered = try attachments.negotiatePayloads(gpa, prompt.payloads, accept);
+                attachments.deinitPayloads(gpa, prompt.payloads);
+                prompt.payloads = filtered;
                 return;
             },
             .actions => |*list| {
@@ -4074,7 +4091,8 @@ fn createTranscribePromptTask(
     reply: Reply,
     agent_id_in: []const u8,
     text: []const u8,
-    images: []const tools.content.Image,
+    occurrences: []const attachments.AttachmentOccurrence,
+    payloads: []const attachments.AttachmentPayload,
     audio: content.Audio,
     interrupt_now: bool,
     abort: *Latch,
@@ -4090,7 +4108,8 @@ fn createTranscribePromptTask(
         .reply = reply,
         .agent = agent_id,
         .text = text,
-        .images = images,
+        .occurrences = occurrences,
+        .payloads = payloads,
         .interrupt = interrupt_now,
         .audio_data = audio_bytes,
         .media_type = media_type,
@@ -4104,12 +4123,18 @@ fn startTranscribePrompt(
     reply: Reply,
     agent: *Node,
     text: []const u8,
-    images: []const tools.content.Image,
+    occurrences: []const attachments.AttachmentOccurrence,
+    payloads: []const attachments.AttachmentPayload,
     audio: content.Audio,
     interrupt_now: bool,
 ) void {
     const core = self.core;
-    const queued: provider.Prompt = .{ .text = text, .images = images, .medium = .voice };
+    const queued: provider.Prompt = .{
+        .text = text,
+        .occurrences = occurrences,
+        .payloads = payloads,
+        .medium = .voice,
+    };
     if (self.tree.refusal(null, agent.number, .{ .wakes = true }, self.limits())) |refused| {
         queued.deinit(core.gpa);
         return switch (refused) {
@@ -4139,7 +4164,8 @@ fn startTranscribePrompt(
         reply,
         agent.id,
         text,
-        images,
+        occurrences,
+        payloads,
         audio,
         interrupt_now,
         &self.transcribe_abort,
@@ -4494,21 +4520,39 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         .prompt_send => |prompt| {
             defer self.core.gpa.free(prompt.agent);
             defer if (prompt.audio) |audio| deep.deinit(self.core.gpa, audio);
-            const queued: provider.Prompt = .{
-                .text = prompt.text,
-                .images = prompt.images,
-                .medium = prompt.medium,
-            };
-            if (validatePromptImages(prompt.images)) |reason| {
-                queued.deinit(self.core.gpa);
+            defer attachments.deinitSubmitted(self.core.gpa, prompt.attachments);
+            if (attachments.validateSubmitted(prompt.text, prompt.attachments)) |reason| {
+                self.core.gpa.free(prompt.text);
                 return self.failMessage(reply, .invalid, reason);
             }
+            if (unsupportedAttachmentReason(prompt.attachments)) |reason| {
+                self.core.gpa.free(prompt.text);
+                return self.failMessage(reply, .unsupported, reason);
+            }
             const agent = self.agentWith(prompt.agent) orelse {
-                queued.deinit(self.core.gpa);
+                self.core.gpa.free(prompt.text);
                 return self.fail(reply, .unknown_agent);
             };
+            const converted = convertSubmittedImages(self.core.gpa, prompt.attachments) catch {
+                self.core.gpa.free(prompt.text);
+                return self.fail(reply, .busy);
+            };
+            const queued: provider.Prompt = .{
+                .text = prompt.text,
+                .occurrences = converted.occurrences,
+                .payloads = converted.payloads,
+                .medium = prompt.medium,
+            };
             if (prompt.audio) |audio| {
-                self.startTranscribePrompt(reply, agent, prompt.text, prompt.images, audio, prompt.interrupt);
+                self.startTranscribePrompt(
+                    reply,
+                    agent,
+                    prompt.text,
+                    converted.occurrences,
+                    converted.payloads,
+                    audio,
+                    prompt.interrupt,
+                );
                 return;
             }
             self.submit(reply, agent, queued, prompt.interrupt);
@@ -5479,7 +5523,7 @@ fn sendEvents(self: *Loop, peer: Peer) void {
     if (self.clients.returned) |ret| {
         const returned: @FieldType(protocol.Message, "prompts_returned") = .{
             .text = ret.text,
-            .images = ret.images,
+            .attachments = ret.items,
         };
         if (self.clients.isAttached(peer) and self.clients.onlyGets(.prompts_returned)) {
             self.clients.returned = null;
@@ -6150,7 +6194,8 @@ fn sendQueuedPrompt(self: *Loop, agent: *Node, queued: *const Queued) void {
         .queue_ref = queued.ref,
         .queued = true,
         .text = copy.text,
-        .images = copy.images,
+        .occurrences = copy.occurrences,
+        .payloads = copy.payloads,
     } });
 }
 
@@ -6375,7 +6420,8 @@ fn addPrompt(self: *Loop, agent: *Node, prompt: provider.Prompt, announced_ref: 
     self.received(agent, .{ .user_message = .{
         .id = id,
         .text = shown.text,
-        .images = shown.images,
+        .occurrences = shown.occurrences,
+        .payloads = shown.payloads,
         .time = time,
     } });
 }
@@ -7910,22 +7956,41 @@ fn stop(self: *Loop) void {
     self.interruptStopped(self.tree.stop(null));
 }
 
-fn validatePromptImages(images: []const tools.content.Image) ?[]const u8 {
-    if (images.len > tools.content.max_prompt_images) {
-        return "too many images on one prompt";
-    }
-    for (images) |img| {
-        if (!tools.content.isSupportedImageType(img.media_type)) {
-            return "unsupported image media type";
-        }
-        const decoded = std.base64.standard.Decoder.calcSizeForSlice(img.data) catch {
-            return "invalid base64 image data";
-        };
-        if (decoded > tools.content.max_image_bytes) {
-            return "image exceeds maximum size";
-        }
-    }
+fn unsupportedAttachmentReason(items: []const attachments.PromptAttachment) ?[]const u8 {
+    for (items) |item| switch (item.kind) {
+        .image => {},
+        .paste => return "paste attachments are not supported yet",
+        .reference => return "reference attachments are not supported yet",
+    };
     return null;
+}
+
+fn convertSubmittedImages(
+    gpa: Allocator,
+    items: []const attachments.PromptAttachment,
+) Allocator.Error!struct {
+    occurrences: []const attachments.AttachmentOccurrence,
+    payloads: []const attachments.AttachmentPayload,
+} {
+    if (items.len == 0) return .{ .occurrences = &.{}, .payloads = &.{} };
+    const occurrences = try gpa.alloc(attachments.AttachmentOccurrence, items.len);
+    errdefer gpa.free(occurrences);
+    const payloads = try gpa.alloc(attachments.AttachmentPayload, items.len);
+    var built: usize = 0;
+    errdefer {
+        for (payloads[0..built]) |payload| payload.deinit(gpa);
+        gpa.free(payloads);
+    }
+    for (items, 0..) |item, i| {
+        const img = switch (item.kind) {
+            .image => |image| image,
+            .paste, .reference => continue,
+        };
+        payloads[i] = .{ .image = try deep.dupe(gpa, img) };
+        occurrences[i] = .{ .range = item.range, .payload = @intCast(i) };
+        built += 1;
+    }
+    return .{ .occurrences = occurrences[0..built], .payloads = payloads[0..built] };
 }
 
 /// Sends queued prompts back to the editor.
@@ -7940,58 +8005,68 @@ fn returnQueued(self: *Loop, agent: *Node) void {
     assert(taken.len <= Core.max_queued);
     var parts: [Core.max_queued][]const u8 = undefined;
     var returned: usize = 0;
+    var next_offset: usize = 0;
     {
         agent.queued.lockPointers();
         defer agent.queued.unlockPointers();
-        var returned_images: std.ArrayList(tools.content.Image) = .empty;
-        var image_oom = false;
+        var returned_items: std.ArrayList(attachments.PromptAttachment) = .empty;
+        var item_oom = false;
         for (taken) |queued| {
             const prompt = queued.prompt;
             const has_text = std.mem.trim(u8, prompt.text, &std.ascii.whitespace).len > 0;
-            if (!has_text and prompt.images.len == 0) continue;
+            if (!has_text and prompt.occurrences.len == 0) continue;
+            const base_offset: u32 = @intCast(@min(next_offset, std.math.maxInt(u32)));
             if (has_text) {
+                if (returned > 0) next_offset += 2;
+                const placed_offset: u32 = @intCast(@min(next_offset, std.math.maxInt(u32)));
                 parts[returned] = prompt.text;
                 returned += 1;
-            }
-            if (!image_oom) {
-                for (prompt.images) |img| {
-                    const mt = gpa.dupe(u8, img.media_type) catch {
-                        image_oom = true;
-                        break;
-                    };
-                    const data = gpa.dupe(u8, img.data) catch {
-                        gpa.free(mt);
-                        image_oom = true;
-                        break;
-                    };
-                    returned_images.append(gpa, .{ .media_type = mt, .data = data }) catch {
-                        gpa.free(mt);
-                        gpa.free(data);
-                        image_oom = true;
-                        break;
-                    };
-                }
+                next_offset += prompt.text.len;
+                if (!item_oom) appendRebasedReturned(gpa, &returned_items, prompt, placed_offset) catch {
+                    item_oom = true;
+                };
+            } else if (!item_oom) {
+                appendRebasedReturned(gpa, &returned_items, prompt, base_offset) catch {
+                    item_oom = true;
+                };
             }
         }
         const text = std.mem.join(gpa, "\n\n", parts[0..returned]) catch text: {
             self.sendNoticeTo(agent, .err, "Out of memory; the queued prompts were lost");
             break :text "";
         };
-        const images_slice = returned_images.toOwnedSlice(gpa) catch blk: {
-            for (returned_images.items) |img| deep.deinit(gpa, img);
-            returned_images.deinit(gpa);
+        const items_slice = returned_items.toOwnedSlice(gpa) catch blk: {
+            for (returned_items.items) |item| item.deinit(gpa);
+            returned_items.deinit(gpa);
             break :blk &.{};
         };
         if (queueRefs(gpa, taken)) |refs| {
-            self.clients.sendReturned(gpa, agent.id, refs, text, images_slice, to_serial);
+            self.clients.sendReturned(gpa, agent.id, refs, text, items_slice, to_serial);
         } else |_| {
             gpa.free(text);
-            deep.deinit(gpa, images_slice);
+            attachments.deinitSubmitted(gpa, items_slice);
             self.lose(agent, .prompts_returned);
         }
         for (taken) |queued| queued.prompt.deinit(gpa);
     }
     agent.queued.clearRetainingCapacity();
+}
+
+fn appendRebasedReturned(
+    gpa: Allocator,
+    out: *std.ArrayList(attachments.PromptAttachment),
+    prompt: provider.Prompt,
+    offset: u32,
+) Allocator.Error!void {
+    const converted = try attachments.toSubmitted(gpa, prompt.occurrences, prompt.payloads);
+    defer gpa.free(converted);
+    errdefer for (converted) |item| item.deinit(gpa);
+    try out.ensureUnusedCapacity(gpa, converted.len);
+    for (converted) |item| {
+        var rebased = item;
+        if (rebased.range) |range| rebased.range = attachments.rebaseRange(range, offset);
+        out.appendAssumeCapacity(rebased);
+    }
 }
 
 fn queueRefs(gpa: Allocator, queued: []const Queued) Allocator.Error![]const u32 {
@@ -9174,26 +9249,36 @@ test "a worker counts as working until it tells that it ended" {
 
 test "returned prompts join in order, and an allocation failure leaves both values usable" {
     const Joined = struct {
-        fn prompts(gpa: Allocator, text: []const u8, data: []const u8) !Clients.ReturnedPrompts {
+        fn prompts(
+            gpa: Allocator,
+            text: []const u8,
+            data: []const u8,
+            range: ?attachments.ByteRange,
+        ) !Clients.ReturnedPrompts {
             const owned_text = try gpa.dupe(u8, text);
             errdefer gpa.free(owned_text);
-            const images: []const tools.content.Image = &.{.{ .media_type = "image/png", .data = data }};
-            return .{ .text = owned_text, .images = try deep.dupe(gpa, images) };
+            const items: []const attachments.PromptAttachment = &.{.{
+                .range = range,
+                .kind = .{ .image = .{ .media_type = "image/png", .data = data } },
+            }};
+            return .{ .text = owned_text, .items = try attachments.dupeSubmitted(gpa, items) };
         }
 
         fn check(gpa: Allocator) !void {
             const joined = joined: {
-                const first = try prompts(gpa, "one", "a");
+                const first = try prompts(gpa, "é @x", "a", .{ .start = 3, .end = 5 });
                 errdefer first.deinit(gpa);
-                const second = try prompts(gpa, "two", "b");
+                const second = try prompts(gpa, "two", "b", .{ .start = 0, .end = 3 });
                 errdefer second.deinit(gpa);
                 break :joined try Clients.ReturnedPrompts.join(gpa, first, second);
             };
             defer joined.deinit(gpa);
-            try testing.expectEqualStrings("one\n\ntwo", joined.text);
-            try testing.expectEqual(2, joined.images.len);
-            try testing.expectEqualStrings("a", joined.images[0].data);
-            try testing.expectEqualStrings("b", joined.images[1].data);
+            try testing.expectEqualStrings("é @x\n\ntwo", joined.text);
+            try testing.expectEqual(@as(usize, 2), joined.items.len);
+            try testing.expectEqualStrings("a", joined.items[0].kind.image.data);
+            try testing.expectEqual(attachments.ByteRange{ .start = 3, .end = 5 }, joined.items[0].range.?);
+            try testing.expectEqualStrings("b", joined.items[1].kind.image.data);
+            try testing.expectEqual(attachments.ByteRange{ .start = 7, .end = 10 }, joined.items[1].range.?);
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Joined.check, .{});

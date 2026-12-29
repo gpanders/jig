@@ -1443,11 +1443,12 @@ pub fn addPrompt(self: *Session, prompt: provider.Prompt, time: i64) !?u32 {
         };
     }
     const id = self.recordEntry(if (self.recorder()) |journal| blk: {
-        if (prompt.images.len == 0) break :blk journal.user(prompt, time);
+        if (prompt.imageCount() == 0) break :blk journal.user(prompt, time);
         var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
         defer arena_state.deinit();
-        const artifacts = self.core.externalizePromptImages(arena_state.allocator(), prompt.images) catch &.{};
-        break :blk journal.userWithArtifacts(prompt, artifacts, time);
+        const ext = self.core.externalizePromptPayloads(arena_state.allocator(), prompt.payloads) catch
+            break :blk journal.user(prompt, time);
+        break :blk journal.userWithPayloadArtifacts(prompt, ext.payloads, ext.artifacts, time);
     } else null);
     const history_guard = self.history_state.lock(self.core.io);
     defer history_guard.unlock(self.core.io);

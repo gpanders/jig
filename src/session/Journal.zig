@@ -17,6 +17,7 @@ const deep = @import("../base/owned.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
 const workaround = @import("../base/workaround.zig");
+const attachments = @import("../protocol/attachments.zig");
 const content = @import("../protocol/content.zig");
 const meter = @import("../protocol/meter.zig");
 const protocol = @import("../protocol/protocol.zig");
@@ -209,6 +210,13 @@ pub const Sealed = struct {
     has_message: bool = false,
 };
 
+pub const PayloadArtifact = struct {
+    payload: u32,
+    mime: []const u8,
+    file: []const u8,
+    bytes: u64 = 0,
+};
+
 pub const User = struct {
     type: []const u8 = "user",
     id: u32,
@@ -221,6 +229,9 @@ pub const User = struct {
     medium: protocol.PromptMedium = .text,
     /// Length of the typed text at the start of a voice prompt.
     typed: usize = 0,
+    occurrences: []const attachments.AttachmentOccurrence = &.{},
+    payloads: []const attachments.AttachmentPayload = &.{},
+    payload_artifacts: []const PayloadArtifact = &.{},
     images: []const content.Image = &.{},
     artifacts: []const Display.Artifact = &.{},
 
@@ -241,6 +252,18 @@ pub const User = struct {
         if (self.typed > 0) {
             try json.objectField("typed");
             try json.write(self.typed);
+        }
+        if (self.occurrences.len > 0) {
+            try json.objectField("occurrences");
+            try json.write(self.occurrences);
+        }
+        if (self.payloads.len > 0) {
+            try json.objectField("payloads");
+            try json.write(self.payloads);
+        }
+        if (self.payload_artifacts.len > 0) {
+            try json.objectField("payload_artifacts");
+            try json.write(self.payload_artifacts);
         }
         if (self.images.len > 0) {
             try json.objectField("images");
@@ -1633,11 +1656,13 @@ pub fn read(arena: Allocator, text: []const u8) ParseError!File {
 /// The message of `record`: a post when an agent sent it, or a prompt.
 fn userMessage(arena: Allocator, source: ?ArtifactSource, record: User) Allocator.Error!Message {
     if (record.from) |from| return .{ .post = .{ .from = from, .text = record.text } };
+    const hydrated = try hydrateUserAttachmentsArena(arena, source, &record);
     return .{ .user = .{
         .text = record.text,
         .medium = record.medium,
         .typed = record.typed,
-        .images = try hydrateUserImagesArena(arena, source, record.images, record.artifacts),
+        .occurrences = hydrated.occurrences,
+        .payloads = hydrated.payloads,
     } };
 }
 
@@ -4781,11 +4806,19 @@ fn collectArtifactsFromReader(
         }
         const meta = scanPrefixMeta(line) orelse try scanLineMeta(scratch, line);
         switch (meta.tag) {
-            .user, .tool_result => if (std.mem.find(u8, line, "\"artifacts\":[") != null) {
+            .user, .tool_result => if (std.mem.find(u8, line, "\"artifacts\":[") != null or
+                std.mem.find(u8, line, "\"payload_artifacts\":[") != null)
+            {
                 const Ref = struct { file: []const u8 = "" };
-                const Refs = struct { artifacts: []const Ref = &.{} };
+                const Refs = struct {
+                    artifacts: []const Ref = &.{},
+                    payload_artifacts: []const Ref = &.{},
+                };
                 const record = try parseLine(Refs, scratch, line);
                 for (record.artifacts) |art| {
+                    if (art.file.len > 0) try referenced.put(arena, try arena.dupe(u8, art.file), {});
+                }
+                for (record.payload_artifacts) |art| {
                     if (art.file.len > 0) try referenced.put(arena, try arena.dupe(u8, art.file), {});
                 }
             },
@@ -6041,6 +6074,83 @@ fn projectToolResultParts(
     }
 }
 
+const HydratedAttachments = struct {
+    occurrences: []const attachments.AttachmentOccurrence = &.{},
+    payloads: []const attachments.AttachmentPayload = &.{},
+};
+
+fn hydrateUserAttachmentsArena(
+    arena: Allocator,
+    source: ?ArtifactSource,
+    record: *const User,
+) Allocator.Error!HydratedAttachments {
+    if (record.occurrences.len == 0 and record.payloads.len == 0) {
+        const images = try hydrateUserImagesArena(arena, source, record.images, record.artifacts);
+        const built = try attachments.fromImages(arena, images);
+        return .{ .occurrences = built.occurrences, .payloads = built.payloads };
+    }
+    if (record.payload_artifacts.len == 0 or source == null) {
+        return .{ .occurrences = record.occurrences, .payloads = record.payloads };
+    }
+    const src = source orelse return .{ .occurrences = record.occurrences, .payloads = record.payloads };
+    const payloads = try arena.dupe(attachments.AttachmentPayload, record.payloads);
+    for (record.payload_artifacts) |art| {
+        if (art.payload >= payloads.len) continue;
+        const raw = (try readArtifactOrNull(
+            arena,
+            src.io,
+            src.dir,
+            src.session_id,
+            art.file,
+            content.max_image_bytes,
+        )) orelse continue;
+        const b64 = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+        _ = std.base64.standard.Encoder.encode(b64, raw);
+        switch (payloads[art.payload]) {
+            .image => |*img| {
+                img.media_type = art.mime;
+                img.data = b64;
+            },
+            .reference => |*ref| switch (ref.content) {
+                .image => |*img| {
+                    img.media_type = art.mime;
+                    img.data = b64;
+                },
+                .text => {},
+            },
+            .paste => {},
+        }
+    }
+    return .{ .occurrences = record.occurrences, .payloads = payloads };
+}
+
+/// Hydrates prompt occurrences and payloads on a `User` record into `gpa`.
+/// Reads both new attachment payloads and legacy `images`/`artifacts` fields.
+pub fn hydrateUserAttachments(
+    gpa: Allocator,
+    io: ?Io,
+    dir: ?Io.Dir,
+    session_id: []const u8,
+    record: *const User,
+) Allocator.Error!struct {
+    occurrences: []const attachments.AttachmentOccurrence,
+    payloads: []const attachments.AttachmentPayload,
+} {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const source: ?ArtifactSource = if (io) |i|
+        if (dir) |d| .{ .io = i, .dir = d, .session_id = session_id } else null
+    else
+        null;
+    const hydrated = try hydrateUserAttachmentsArena(arena_state.allocator(), source, record);
+    const occurrences = try attachments.dupeOccurrences(gpa, hydrated.occurrences);
+    errdefer attachments.deinitOccurrences(gpa, occurrences);
+    return .{
+        .occurrences = occurrences,
+        .payloads = try attachments.dupePayloads(gpa, hydrated.payloads),
+    };
+}
+
 /// Hydrates image artifacts on a `User` record into owned base64 `content.Image`s.
 pub fn hydrateUserImages(
     gpa: Allocator,
@@ -6190,7 +6300,7 @@ pub fn user(self: *Journal, prompt: provider.Prompt, time: i64) Error!u32 {
     return self.userWithArtifacts(prompt, &.{}, time);
 }
 
-/// Appends a `user` prompt whose images may be externalized to `<session>/artifacts/`.
+/// Appends a `user` prompt whose legacy images may be externalized to `<session>/artifacts/`.
 pub fn userWithArtifacts(
     self: *Journal,
     prompt: provider.Prompt,
@@ -6204,8 +6314,30 @@ pub fn userWithArtifacts(
         .text = prompt.text,
         .medium = prompt.medium,
         .typed = prompt.typed,
-        .images = if (artifacts.len > 0) &.{} else prompt.images,
+        .occurrences = if (artifacts.len > 0) &.{} else prompt.occurrences,
+        .payloads = if (artifacts.len > 0) &.{} else prompt.payloads,
         .artifacts = artifacts,
+    });
+}
+
+/// Appends a `user` prompt whose image payloads may be externalized to `<session>/artifacts/`.
+pub fn userWithPayloadArtifacts(
+    self: *Journal,
+    prompt: provider.Prompt,
+    payloads_on_disk: []const attachments.AttachmentPayload,
+    payload_artifacts: []const PayloadArtifact,
+    time: i64,
+) Error!u32 {
+    return self.appendRecord(.user, User{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = time,
+        .text = prompt.text,
+        .medium = prompt.medium,
+        .typed = prompt.typed,
+        .occurrences = prompt.occurrences,
+        .payloads = if (payload_artifacts.len > 0) payloads_on_disk else prompt.payloads,
+        .payload_artifacts = payload_artifacts,
     });
 }
 
@@ -7689,7 +7821,14 @@ test "a prompt keeps its images through the session file" {
     const images = [_]content.Image{.{ .media_type = "image/png", .data = "iVBO" }};
     var journal: Journal = undefined;
     try journal.create(io, tmp.dir, test_id, "/work");
-    _ = try journal.user(.{ .text = "what is [image 1]?", .images = &images }, 1);
+    const built = try attachments.fromImages(testing.allocator, &images);
+    defer attachments.deinitOccurrences(testing.allocator, built.occurrences);
+    defer attachments.deinitPayloads(testing.allocator, built.payloads);
+    _ = try journal.user(.{
+        .text = "what is [image 1]?",
+        .occurrences = built.occurrences,
+        .payloads = built.payloads,
+    }, 1);
     _ = try journal.user(.{ .text = "plain" }, 2);
     journal.close();
 
@@ -7700,14 +7839,18 @@ test "a prompt keeps its images through the session file" {
     defer loaded.deinit(testing.allocator);
     journal.close();
     try expectHistory(&.{
-        .{ .user = .{ .text = "what is [image 1]?", .images = &images } },
+        .{ .user = .{
+            .text = "what is [image 1]?",
+            .occurrences = built.occurrences,
+            .payloads = built.payloads,
+        } },
         .{ .user = .{ .text = "plain" } },
     }, loaded.history.items(.message));
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const entries = try branchEntries(arena_state.allocator(), text, null, true);
-    try testing.expectEqualDeep(@as([]const content.Image, &images), entries[0].message.user.images);
+    try testing.expectEqualDeep(built.payloads, entries[0].message.user.payloads);
 }
 
 test "legacy tool_result without parts fails cleanly" {
@@ -8100,6 +8243,30 @@ test "surface part with layout tabs round-trips through journal and hydrateDispl
     try testing.expectEqualStrings("Deep dive", hydrated[0].parts[1].bundle.plain().?);
 }
 
+test "legacy user images field resumes into unified occurrences and payloads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const raw =
+        "{\"type\":\"session\",\"version\":1,\"id\":\"20260102T030405-0123abcd\",\"cwd\":\"/work\",\"time\":1}\n" ++
+        "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2,\"text\":\"look\"," ++
+        "\"images\":[{\"media_type\":\"image/png\",\"data\":\"aGk=\"}]}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = test_id ++ extension, .data = raw });
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    reopened.close();
+    const user_msg = loaded.history.items(.message)[0].user;
+    try testing.expectEqualStrings("look", user_msg.text);
+    try testing.expectEqual(@as(usize, 1), user_msg.occurrences.len);
+    try testing.expectEqual(null, user_msg.occurrences[0].range);
+    try testing.expectEqual(@as(u32, 0), user_msg.occurrences[0].payload);
+    try testing.expectEqual(@as(usize, 1), user_msg.payloads.len);
+    try testing.expectEqualStrings("image/png", user_msg.payloads[0].image.media_type);
+    try testing.expectEqualStrings("aGk=", user_msg.payloads[0].image.data);
+}
+
 test "compressing a session trims state and prunes dead surface artifacts" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8243,9 +8410,9 @@ test "user and tool_result image artifacts hydrate on open and survive pruneArti
     reopened.close();
     const msgs = loaded.history.items(.message);
     try testing.expectEqual(@as(usize, 3), msgs.len);
-    try testing.expectEqual(@as(usize, 1), msgs[0].user.images.len);
-    try testing.expectEqualStrings("image/png", msgs[0].user.images[0].media_type);
-    try testing.expectEqualStrings(png_b64, msgs[0].user.images[0].data);
+    try testing.expectEqual(@as(usize, 1), msgs[0].user.imageCount());
+    try testing.expectEqualStrings("image/png", msgs[0].user.payloads[0].image.media_type);
+    try testing.expectEqualStrings(png_b64, msgs[0].user.payloads[0].image.data);
     try testing.expectEqualStrings("Read photo.png", msgs[2].tool_result.text);
     try testing.expectEqual(@as(usize, 1), msgs[2].tool_result.images.len);
     try testing.expectEqualStrings("image/png", msgs[2].tool_result.images[0].media_type);

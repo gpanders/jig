@@ -2,6 +2,7 @@
 
 const std = @import("std");
 
+const attachments = @import("../protocol/attachments.zig");
 const ui_content = @import("../protocol/content.zig");
 const editors = @import("editor.zig");
 const Feed = @import("Feed.zig");
@@ -37,11 +38,12 @@ pub fn destroy(self: *Pane, gpa: std.mem.Allocator) void {
     gpa.destroy(self);
 }
 
-/// Prepends returned prompt text and images to the editor separated by blank
-/// lines, skipping entries that have neither non-whitespace text nor images.
-pub fn restore(self: *Pane, text: []const u8, images: []const ui_content.Image) !void {
+/// Prepends returned prompt text and attachments to the editor separated by
+/// blank lines, skipping entries that have neither non-whitespace text nor
+/// attachments.
+pub fn restore(self: *Pane, text: []const u8, items: []const attachments.PromptAttachment) !void {
     const has_text = std.mem.trim(u8, text, &std.ascii.whitespace).len > 0;
-    if (!has_text and images.len == 0) {
+    if (!has_text and items.len == 0) {
         return;
     }
     if (has_text) {
@@ -55,6 +57,12 @@ pub fn restore(self: *Pane, text: []const u8, images: []const ui_content.Image) 
         }
         try self.editor.insert(text);
     }
-    try self.editor.restoreImages(images);
+    var images: std.ArrayList(ui_content.Image) = .empty;
+    defer images.deinit(self.editor.gpa);
+    for (items) |item| switch (item.kind) {
+        .image => |img| try images.append(self.editor.gpa, img),
+        .paste, .reference => {},
+    };
+    try self.editor.restoreImages(images.items);
     self.editor.cursor = self.editor.text.items.len;
 }

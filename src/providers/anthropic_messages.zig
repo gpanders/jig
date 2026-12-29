@@ -610,7 +610,7 @@ const ephemeral = .{ .type = "ephemeral" };
 
 fn hasContent(scratch: Allocator, message: provider.Message, model: *const models.Entry, keep_thinking: bool) bool {
     return switch (message) {
-        .user => |prompt| prompt.text.len > 0 or prompt.images.len > 0,
+        .user => |prompt| prompt.text.len > 0 or prompt.imageCount() > 0,
         .assistant => |assistant| !isBlank(assistant.text) or assistant.tool_calls.len > 0 or
             (keep_thinking and thinkingInfo(scratch, assistant, model).has_thinking),
         .tool_result, .post, .summary => true,
@@ -743,11 +743,22 @@ fn writeBlocks(
         .user => |prompt| {
             const sends = prompt.sendsImages(model);
             const has_text = !isBlank(prompt.text);
-            if (sends) for (prompt.images, 0..) |image, index| try writeImage(
-                json,
-                image,
-                cache and !has_text and index == prompt.images.len - 1,
-            );
+            if (sends) {
+                const total = prompt.imageCount();
+                var written_images: usize = 0;
+                for (prompt.payloads) |payload| {
+                    const image = switch (payload) {
+                        .image => |img| img,
+                        .reference => |ref| switch (ref.content) {
+                            .image => |img| img,
+                            .text => continue,
+                        },
+                        .paste => continue,
+                    };
+                    written_images += 1;
+                    try writeImage(json, image, cache and !has_text and written_images == total);
+                }
+            }
             if (has_text or !sends) try writeText(json, &prompt.parts(model), cache);
         },
         .post => |post| try writeText(json, &post.parts(), cache),
@@ -1165,8 +1176,16 @@ test "a prompt's images come before its text for vision models or become a note 
     const arena = arena_state.allocator();
     const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
     const messages = [_]provider.Message{
-        .{ .user = .{ .text = "what is [image 1]?", .images = &images } },
-        .{ .user = .{ .text = "", .images = &images } },
+        .{ .user = .{
+            .text = "what is [image 1]?",
+            .occurrences = &.{.{ .range = null, .payload = 0 }},
+            .payloads = &.{.{ .image = images[0] }},
+        } },
+        .{ .user = .{
+            .text = "",
+            .occurrences = &.{.{ .range = null, .payload = 0 }},
+            .payloads = &.{.{ .image = images[0] }},
+        } },
     };
     var seeing = test_model;
     seeing.images = true;
