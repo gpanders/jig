@@ -463,7 +463,7 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
             for (list.items, 0..) |item, index| {
                 if (!list.tight and index > 0) try items.append(arena, blank());
                 if (!list.ordered) {
-                    if (taskCheckbox(arena, item)) |task| {
+                    if (try taskCheckbox(arena, item)) |task| {
                         const content = if (task.blocks.len == 0)
                             blank()
                         else
@@ -568,7 +568,7 @@ const TaskItem = struct {
     blocks: []const Block,
 };
 
-fn taskCheckbox(arena: Allocator, item: []const Block) ?TaskItem {
+fn taskCheckbox(arena: Allocator, item: []const Block) Allocator.Error!?TaskItem {
     if (item.len == 0 or item[0] != .paragraph) return null;
     const inlines = item[0].paragraph;
     if (inlines.len == 0 or inlines[0] != .text) return null;
@@ -579,9 +579,9 @@ fn taskCheckbox(arena: Allocator, item: []const Block) ?TaskItem {
         true
     else
         return null;
-    const next_inlines = arena.dupe(Inline, inlines) catch return null;
-    next_inlines[0] = .{ .text = .{ .text = head[4..], .pieces = inlines[0].text.pieces } };
-    const next_blocks = arena.dupe(Block, item) catch return null;
+    const next_inlines = try arena.dupe(Inline, inlines);
+    next_inlines[0] = .{ .text = try inlines[0].text.slice(arena, 4, head.len) };
+    const next_blocks = try arena.dupe(Block, item);
     next_blocks[0] = .{ .paragraph = next_inlines };
     return .{ .checked = checked, .blocks = next_blocks };
 }

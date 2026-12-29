@@ -661,6 +661,17 @@ fn markdownWidget(arena: Allocator, text: []const u8) !vxfw.Widget {
     return view_markdown.widget(arena, text, &themes.default, null, .{}, .join, true);
 }
 
+test "a selection of a task list item copies the words that it shows" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var drawn: Drawn = undefined;
+    try drawn.init(arena, try markdownWidget(arena, "- [ ] foo bar"), 1, 20);
+    defer drawn.deinit();
+    const all: Selection = .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 0, .col = 19 } };
+    try testing.expectEqualStrings("foo bar", try drawn.frame.text(arena, all, .source));
+}
+
 test "a table cell that fits is a separate region" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
