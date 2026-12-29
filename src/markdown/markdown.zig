@@ -729,9 +729,9 @@ fn labelEnd(text: []const u8, start: usize) ?usize {
             ']' => return if (blank) null else index,
             '\\' => {
                 blank = false;
-                if (index + 1 < text.len and isPunctuation(text[index + 1])) index += 1;
+                if (index + 1 < text.len and std.ascii.isPunctuation(text[index + 1])) index += 1;
             },
-            else => |char| if (!isSpace(char)) {
+            else => |char| if (!std.ascii.isWhitespace(char)) {
                 blank = false;
             },
         }
@@ -1015,13 +1015,6 @@ const Bracket = struct {
     }
 };
 
-fn isPunctuation(char: u8) bool {
-    return switch (char) {
-        '!'...'/', ':'...'@', '['...'`', '{'...'~' => true,
-        else => false,
-    };
-}
-
 const Class = enum { space, punctuation, other };
 
 /// The class of the character that starts at `index`; the end of the text is space.
@@ -1047,7 +1040,8 @@ fn classBefore(text: []const u8, index: usize) Class {
 fn classOf(code: u21) Class {
     if (code < 0x80) {
         const char: u8 = @intCast(code);
-        return if (isSpace(char)) .space else if (isPunctuation(char)) .punctuation else .other;
+        if (std.ascii.isWhitespace(char)) return .space;
+        return if (std.ascii.isPunctuation(char)) .punctuation else .other;
     }
     return switch (code) {
         0xa0, 0x1680, 0x2000...0x200a, 0x202f, 0x205f, 0x3000 => .space,
@@ -1073,11 +1067,6 @@ fn classOf(code: u21) Class {
     };
 }
 
-fn isSpace(char: u8) bool {
-    return char == ' ' or char == '\t' or char == '\n' or char == '\r' or char == 0x0b or char == 0x0c;
-}
-
-/// Parses inline elements within one block.
 /// The bytes that can start inline syntax.
 const special_bytes = blk: {
     var table: [256]bool = @splat(false);
@@ -1150,7 +1139,7 @@ const Inlines = struct {
             const char = text[index];
             switch (char) {
                 '\\' => {
-                    if (index + 1 < text.len and isPunctuation(text[index + 1])) {
+                    if (index + 1 < text.len and std.ascii.isPunctuation(text[index + 1])) {
                         try self.flush(plain_start, index);
                         try self.tokens.append(
                             arena,
@@ -1776,7 +1765,7 @@ fn linkUrl(text: []const u8, start: usize) ?Part {
     var depth: usize = 0;
     while (index < text.len) : (index += 1) {
         const char = text[index];
-        if (char == '\\' and index + 1 < text.len and isPunctuation(text[index + 1])) {
+        if (char == '\\' and index + 1 < text.len and std.ascii.isPunctuation(text[index + 1])) {
             index += 1;
         } else if (char == '(') {
             depth += 1;
@@ -1784,7 +1773,7 @@ fn linkUrl(text: []const u8, start: usize) ?Part {
         } else if (char == ')') {
             if (depth == 0) break;
             depth -= 1;
-        } else if (isSpace(char) or char < 0x20) break;
+        } else if (std.ascii.isWhitespace(char) or char < 0x20) break;
     }
     if (depth != 0) return null;
     return .{ .text = text[start..index], .end = index };
@@ -1813,7 +1802,7 @@ fn encodeUrl(arena: Allocator, url: []const u8) Allocator.Error![]const u8 {
     const safe = ";/?:@&=+$,-_.!~*'()#";
     var out: std.ArrayList(u8) = .empty;
     for (url, 0..) |char, index| {
-        const escaped = char == '%' and index + 2 < url.len + 0 and std.ascii.isHex(
+        const escaped = char == '%' and index + 2 < url.len and std.ascii.isHex(
             url[index + 1],
         ) and std.ascii.isHex(url[index + 2]);
         if (std.ascii.isAlphanumeric(char) or std.mem.findScalar(u8, safe, char) != null or escaped) {
@@ -1827,7 +1816,7 @@ fn encodeUrl(arena: Allocator, url: []const u8) Allocator.Error![]const u8 {
 
 fn skipSpace(text: []const u8, from: usize) usize {
     var index = from;
-    while (index < text.len and isSpace(text[index])) index += 1;
+    while (index < text.len and std.ascii.isWhitespace(text[index])) index += 1;
     return index;
 }
 
@@ -1837,7 +1826,7 @@ fn unescape(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var index: usize = 0;
     while (index < text.len) {
-        if (text[index] == '\\' and index + 1 < text.len and isPunctuation(text[index + 1])) {
+        if (text[index] == '\\' and index + 1 < text.len and std.ascii.isPunctuation(text[index + 1])) {
             try out.append(arena, text[index + 1]);
             index += 2;
         } else if (text[index] == '&') {

@@ -102,9 +102,7 @@ pub fn consumeKeyword(line: []const u8, keyword: []const u8) ?[]const u8 {
 }
 
 pub fn firstWord(text: []const u8) []const u8 {
-    var i: usize = 0;
-    while (i < text.len and text[i] != ' ' and text[i] != '\t' and text[i] != '\r') : (i += 1) {}
-    return text[0..i];
+    return text[0 .. std.mem.findAny(u8, text, " \t\r") orelse text.len];
 }
 
 pub fn trimSpace(text: []const u8) []const u8 {
@@ -124,6 +122,10 @@ pub fn roleFromName(name: []const u8) ?Role {
         std.ascii.eqlIgnoreCase(name, "subtle")) return .muted;
     if (std.ascii.eqlIgnoreCase(name, "normal")) return .normal;
     return null;
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    return std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
 pub fn inferRoleFromStyle(style: []const u8) ?Role {
@@ -179,13 +181,4 @@ fn matchHtmlEntity(s: []const u8, pos: usize) ?EntityMatch {
         if (std.mem.startsWith(u8, tail, entry.seq)) return .{ .ch = entry.ch, .len = entry.seq.len };
     }
     return null;
-}
-
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
 }
