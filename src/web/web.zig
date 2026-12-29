@@ -14,6 +14,8 @@ const handover = @import("../base/handover.zig");
 const Locked = @import("../base/locked.zig").Locked;
 const workaround = @import("../base/workaround.zig");
 const net_http = @import("../net/http.zig");
+const ws = @import("../net/ws.zig");
+const wire = @import("../protocol/wire.zig");
 const runtime = @import("../runtime/runtime.zig");
 const session_dirs = @import("../session/dirs.zig");
 const helpers = @import("../testing.zig");
@@ -24,6 +26,7 @@ const Subscribers = @import("Subscribers.zig");
 const Watcher = @import("Watcher.zig");
 
 const heartbeat_ms: u64 = 15_000;
+const close_wait: Io.Duration = .fromSeconds(1);
 const max_rpc_body_bytes: usize = 64 << 20;
 const private_dir: Io.File.Permissions = .fromMode(0o700);
 const private_file: Io.File.Permissions = .fromMode(0o600);
@@ -49,9 +52,19 @@ const asset_cache_control = "private, no-cache";
 pub const Route = struct {
     method: http.Method,
     path: []const u8,
-    respond: *const fn (self: *App, arena: Allocator, req: *http.Server.Request, query_raw: []const u8) void,
-    /// The response takes over the connection, which closes after it.
-    takes_connection: bool = false,
+    handler: Handler,
+
+    const Handler = union(enum) {
+        respond: *const fn (self: *App, arena: Allocator, req: *http.Server.Request, query_raw: []const u8) void,
+        /// Takes over the connection, which closes when the handler returns.
+        take: *const fn (
+            self: *App,
+            arena: Allocator,
+            req: *http.Server.Request,
+            query_raw: []const u8,
+            stream: Io.net.Stream,
+        ) void,
+    };
 
     fn find(method: http.Method, path: []const u8) ?Route {
         for (routes) |route| {
@@ -62,19 +75,20 @@ pub const Route = struct {
 };
 
 pub const routes = [_]Route{
-    .{ .method = .GET, .path = "/events", .respond = App.handleEvents, .takes_connection = true },
-    .{ .method = .GET, .path = "/sessions", .respond = App.handleSessions },
-    .{ .method = .GET, .path = "/status", .respond = App.handleStatus },
-    .{ .method = .GET, .path = "/push", .respond = App.handlePushKey },
-    .{ .method = .GET, .path = "/dirs", .respond = App.handleDirs },
-    .{ .method = .GET, .path = "/search", .respond = App.handleSearch },
-    .{ .method = .POST, .path = "/rpc", .respond = App.handleRpc },
-    .{ .method = .POST, .path = "/open", .respond = App.handleOpen },
-    .{ .method = .POST, .path = "/unload", .respond = App.handleUnload },
-    .{ .method = .POST, .path = "/push", .respond = App.handlePushAdd },
-    .{ .method = .POST, .path = "/push/remove", .respond = App.handlePushRemove },
-    .{ .method = .POST, .path = "/reload", .respond = App.handleReload },
-    .{ .method = .DELETE, .path = "/sessions", .respond = App.handleDelete },
+    .{ .method = .GET, .path = "/connect", .handler = .{ .take = App.handleConnect } },
+    .{ .method = .GET, .path = "/events", .handler = .{ .take = App.handleEvents } },
+    .{ .method = .GET, .path = "/sessions", .handler = .{ .respond = App.handleSessions } },
+    .{ .method = .GET, .path = "/status", .handler = .{ .respond = App.handleStatus } },
+    .{ .method = .GET, .path = "/push", .handler = .{ .respond = App.handlePushKey } },
+    .{ .method = .GET, .path = "/dirs", .handler = .{ .respond = App.handleDirs } },
+    .{ .method = .GET, .path = "/search", .handler = .{ .respond = App.handleSearch } },
+    .{ .method = .POST, .path = "/rpc", .handler = .{ .respond = App.handleRpc } },
+    .{ .method = .POST, .path = "/open", .handler = .{ .respond = App.handleOpen } },
+    .{ .method = .POST, .path = "/unload", .handler = .{ .respond = App.handleUnload } },
+    .{ .method = .POST, .path = "/push", .handler = .{ .respond = App.handlePushAdd } },
+    .{ .method = .POST, .path = "/push/remove", .handler = .{ .respond = App.handlePushRemove } },
+    .{ .method = .POST, .path = "/reload", .handler = .{ .respond = App.handleReload } },
+    .{ .method = .DELETE, .path = "/sessions", .handler = .{ .respond = App.handleDelete } },
 };
 
 fn comptimeEtag(comptime data: []const u8, comptime suffix: []const u8) []const u8 {
@@ -824,12 +838,12 @@ pub const App = struct {
 
         while (!self.stop_requested.load(.acquire)) {
             var req = server.receiveHead() catch return;
-            const keep_going = self.handleRequest(&req);
+            const keep_going = self.handleRequest(&req, stream);
             if (!keep_going) return;
         }
     }
 
-    fn handleRequest(self: *App, req: *http.Server.Request) bool {
+    fn handleRequest(self: *App, req: *http.Server.Request, stream: Io.net.Stream) bool {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -854,8 +868,14 @@ pub const App = struct {
         }
 
         if (route) |found| {
-            found.respond(self, arena, req, query_raw);
-            return keep_alive and !found.takes_connection and !self.stop_requested.load(.acquire);
+            switch (found.handler) {
+                .respond => |respond| respond(self, arena, req, query_raw),
+                .take => |take| {
+                    take(self, arena, req, query_raw, stream);
+                    return false;
+                },
+            }
+            return keep_alive and !self.stop_requested.load(.acquire);
         }
         switch (method) {
             .GET => self.handleFile(arena, req, path),
@@ -1120,7 +1140,129 @@ pub const App = struct {
         return out.written();
     }
 
-    fn handleEvents(self: *App, arena: Allocator, req: *http.Server.Request, query_raw: []const u8) void {
+    /// Connects a page to a core over a WebSocket. Each text message holds one
+    /// protocol message, or one `{"event":...}` object from this server.
+    fn handleConnect(
+        self: *App,
+        arena: Allocator,
+        req: *http.Server.Request,
+        query_raw: []const u8,
+        stream: Io.net.Stream,
+    ) void {
+        const conn = ws.Conn.accept(self.gpa, self.io, stream, req, wire.max_line_bytes) catch |err| {
+            if (err == error.InvalidHandshake) respondText(req, .bad_request, "not a WebSocket request\n");
+            return;
+        };
+        defer conn.deinit();
+
+        const sid = (queryParam(arena, query_raw, "session") catch null) orelse "";
+        const client = self.connectEventsClient(arena, sid) catch |err| return self.servePage(conn, .{
+            .refused = switch (err) {
+                error.NotFound, error.NoActiveSession => .unknown_session,
+                error.Unavailable => .unavailable,
+            },
+        });
+        defer self.bridge.disconnect(client);
+        self.status.add(client);
+
+        const attach = (queryParam(arena, query_raw, "attach") catch null) orelse "";
+        if (sid.len > 0 and attach.len > 0) {
+            const raw_limit = (queryParam(arena, query_raw, "limit") catch null) orelse "";
+            const limit = std.fmt.parseInt(u32, raw_limit, 10) catch 0;
+            self.bootstrapClient(
+                arena,
+                client.tokenSlice(),
+                sid,
+                attach,
+                if (limit > 0) limit else null,
+            ) catch |err| return self.servePage(conn, .{ .refused = switch (err) {
+                error.InvalidAttach => .invalid_attach,
+                error.Unavailable => .unavailable,
+            } });
+        }
+        self.servePage(conn, .{ .client = client });
+    }
+
+    const Refusal = enum(u16) {
+        invalid_attach = 4400,
+        unknown_session = 4404,
+        unavailable = 4503,
+    };
+
+    const Served = union(enum) {
+        client: *Bridge.Client,
+        refused: Refusal,
+    };
+
+    /// Serves `conn` until a side closes it. A refused page only receives the
+    /// close code.
+    fn servePage(self: *App, conn: *ws.Conn, served: Served) void {
+        var left: Io.Event = .unset;
+        const maybe_client = switch (served) {
+            .client => |client| client,
+            .refused => null,
+        };
+        var reader = self.io.concurrent(readPage, .{ self.io, conn, maybe_client, &left }) catch return;
+        defer reader.cancel(self.io);
+        defer conn.shutdown();
+
+        switch (served) {
+            .client => |client| {
+                self.writePage(conn, client) catch return;
+                conn.writeClose(.going_away, "") catch return;
+            },
+            .refused => |refusal| conn.writeClose(@fromBackingInt(@backingInt(refusal)), "") catch return,
+        }
+        left.waitTimeout(self.io, .{ .duration = .{ .raw = close_wait, .clock = .awake } }) catch return;
+    }
+
+    /// Sends each message from the page to the core of `maybe_client`, in order.
+    fn readPage(io: Io, conn: *ws.Conn, maybe_client: ?*Bridge.Client, left: *Io.Event) void {
+        defer left.set(io);
+        defer if (maybe_client) |client| client.closeQueue();
+        while (true) {
+            var message = conn.readMessage() catch return;
+            defer message.deinit(conn.gpa);
+            switch (message) {
+                .text => |text| {
+                    std.mem.replaceScalar(u8, text, '\n', ' ');
+                    if (maybe_client) |client| _ = client.writeLine(text);
+                },
+                .binary => {},
+                .close, .closed => return,
+            }
+        }
+    }
+
+    /// Sends the events of `client` to the page until its queue closes.
+    fn writePage(self: *App, conn: *ws.Conn, client: *Bridge.Client) !void {
+        while (true) switch (client.popTimeout(heartbeat_ms)) {
+            .timeout => try conn.writePing(""),
+            .closed => return,
+            .event => |event| {
+                defer event.deinit(self.gpa);
+                switch (event) {
+                    .hello => {},
+                    .message => |line| try conn.writeText(line),
+                    .status => |status| {
+                        const text = try self.gpa.print("{{\"event\":\"status\",\"data\":{s}}}", .{status});
+                        defer self.gpa.free(text);
+                        try conn.writeText(text);
+                    },
+                    .reload => try conn.writeText("{\"event\":\"reload\"}"),
+                    .end => try conn.writeText("{\"event\":\"end\"}"),
+                }
+            },
+        };
+    }
+
+    fn handleEvents(
+        self: *App,
+        arena: Allocator,
+        req: *http.Server.Request,
+        query_raw: []const u8,
+        _: Io.net.Stream,
+    ) void {
         const sid = (queryParam(arena, query_raw, "session") catch null) orelse "";
         const attach = (queryParam(arena, query_raw, "attach") catch null) orelse "";
         const do_bootstrap = sid.len > 0 and attach.len > 0;
@@ -2350,6 +2492,126 @@ fn stopFakeCore(
     stopping.store(true, .release);
     if (addr.connect(io)) |conn| conn.close(io) else |_| {}
     task.cancel(io);
+}
+
+/// Echoes each line of each connection until `stop` holds.
+fn echoCore(io: Io, server: *Io.net.Server, stop: *std.atomic.Value(bool)) void {
+    while (!stop.load(.acquire)) {
+        const conn = server.accept(io) catch return;
+        defer conn.close(io);
+        if (stop.load(.acquire)) return;
+        var read_buf: [1024]u8 = undefined;
+        var write_buf: [1024]u8 = undefined;
+        var reader = conn.reader(io, &read_buf);
+        var writer = conn.writer(io, &write_buf);
+        while (reader.interface.takeDelimiterInclusive('\n') catch null) |line| {
+            writer.interface.writeAll(line) catch break;
+            writer.interface.flush() catch break;
+        }
+    }
+}
+
+/// Returns the next message that is not a status.
+fn nextPageMessage(arena: Allocator, conn: *ws.Conn) !ws.Message {
+    while (true) {
+        var message = try conn.readMessage();
+        if (message == .text and std.mem.startsWith(u8, message.text, "{\"event\":\"status\"")) {
+            message.deinit(arena);
+            continue;
+        }
+        return message;
+    }
+}
+
+test "web: a WebSocket carries a page's requests in order, the core's messages, and the server's events" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
+    const unix_addr = try runtime.unixAddress(sock_path);
+    var unix_server = try unix_addr.listen(io, .{});
+    defer unix_server.deinit(io);
+    var stopping: std.atomic.Value(bool) = .init(false);
+    var core_task = try io.concurrent(echoCore, .{ io, &unix_server, &stopping });
+    defer stopFakeCore(io, &stopping, &unix_addr, &core_task);
+
+    const addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env: std.process.Environ.Map = .init(arena);
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = null,
+        .assets_dir = null,
+    });
+    app.cores.setFirst(.{ .live = sock_path });
+    app.bridge.disconnect_grace_ms = 0;
+    var run_task = try io.concurrent(App.run, .{&app});
+    defer _ = app.close();
+    var stopped = false;
+    defer if (!stopped) {
+        app.requestStop();
+        _ = run_task.await(io);
+    };
+
+    var http_client: net_http.Client = .{ .allocator = testing.allocator, .io = io };
+    defer http_client.deinit();
+    const base = try arena.print("ws://127.0.0.1:{d}/connect", .{port});
+
+    try testing.expectError(error.HandshakeRejected, ws.Conn.connect(arena, &http_client, try .parse(base), .{}, null));
+    const plain = try rawHttp(
+        arena,
+        io,
+        port,
+        "GET",
+        "/connect?token=tok123",
+        try arena.print("127.0.0.1:{d}", .{port}),
+        "",
+    );
+    try testing.expectEqual(400, plain.status);
+
+    const missing = try ws.Conn.connect(
+        arena,
+        &http_client,
+        try .parse(try arena.print("{s}?token=tok123&session=missing", .{base})),
+        .{},
+        null,
+    );
+    defer missing.deinit();
+    const refused = try missing.readMessage();
+    try testing.expectEqual(4404, refused.close.code);
+
+    const page = try ws.Conn.connect(
+        arena,
+        &http_client,
+        try .parse(try arena.print("{s}?token=tok123", .{base})),
+        .{},
+        null,
+    );
+    defer page.deinit();
+    try page.writeText("{\"id\":1,\n\"method\":\"status\"}");
+    for (2..20) |id| try page.writeText(try arena.print("{{\"id\":{d},\"method\":\"status\"}}", .{id}));
+    try testing.expectEqualStrings("{\"id\":1, \"method\":\"status\"}", (try nextPageMessage(arena, page)).text);
+    for (2..20) |id| {
+        const expected = try arena.print("{{\"id\":{d},\"method\":\"status\"}}", .{id});
+        try testing.expectEqualStrings(expected, (try nextPageMessage(arena, page)).text);
+    }
+
+    app.requestReload();
+    try testing.expectEqualStrings("{\"event\":\"reload\"}", (try nextPageMessage(arena, page)).text);
+    const closed = try nextPageMessage(arena, page);
+    try testing.expectEqual(1001, closed.close.code);
+    try testing.expectEqual(RunOutcome.reload, run_task.await(io));
+    stopped = true;
 }
 
 test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" {

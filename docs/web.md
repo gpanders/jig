@@ -224,6 +224,7 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 
 | Request | Does |
 | --- | --- |
+| `GET /connect` | Connects one UI client to a core over a WebSocket. |
 | `GET /events` | Streams core messages to one UI client. |
 | `POST /rpc` | Sends one protocol request from a UI client to its core. |
 | `POST /open` | Makes sure that a core runs a session. |

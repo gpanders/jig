@@ -162,7 +162,8 @@ pub const Client = struct {
         }
     }
 
-    fn writeLine(self: *Client, json_line: []const u8) bool {
+    /// Sends one line to the core. Returns false if the core cannot receive it.
+    pub fn writeLine(self: *Client, json_line: []const u8) bool {
         const guard = self.write_lock.lock(self.io);
         defer guard.unlock(self.io);
         if (self.closed.load(.acquire)) return false;
