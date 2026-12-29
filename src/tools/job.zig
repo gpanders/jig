@@ -977,6 +977,7 @@ pub const Jobs = struct {
 
     pub const Summary = struct {
         id: u32,
+        agent_id: []const u8 = "",
         tool: []const u8,
         label: []const u8,
         progress: []const u8 = "",
@@ -1674,6 +1675,33 @@ pub const Jobs = struct {
             try items.append(arena, try job.summary(arena, self.io));
         }
         return items.items;
+    }
+
+    /// Lists all jobs started by any agent in `agent_ids`, in creation order.
+    pub fn listForAgents(self: *Jobs, arena: Allocator, agent_ids: []const []const u8) Allocator.Error![]Summary {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        var items: std.ArrayList(Summary) = .empty;
+        for (guard.value.entries.values()) |job| {
+            const matched = for (agent_ids) |id| {
+                if (std.mem.eql(u8, job.agent_id, id)) break true;
+            } else false;
+            if (!matched) continue;
+            try items.append(arena, try job.summary(arena, self.io));
+        }
+        return items.items;
+    }
+
+    /// Returns a non-destructive snapshot of job `id`, or null if unknown.
+    pub fn inspectById(self: *Jobs, arena: Allocator, id: u32) Allocator.Error!?Inspect {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        const job = guard.value.entries.get(id) orelse return null;
+        const output = try job.snapshotOutput(arena);
+        return .{
+            .summary = try job.summary(arena, self.io),
+            .output = output,
+        };
     }
 
     /// Status summary for job `id` if it belongs to `agent_id`.
@@ -2733,6 +2761,7 @@ const Job = struct {
     fn summary(self: *const Job, arena: Allocator, io: Io) Allocator.Error!Jobs.Summary {
         return .{
             .id = self.id,
+            .agent_id = try arena.dupe(u8, self.agent_id),
             .tool = try arena.dupe(u8, self.tool),
             .label = try arena.dupe(u8, self.label),
             .progress = try arena.dupe(u8, self.progress),

@@ -638,11 +638,21 @@ pub fn pushJsonText(state: State, arena: Allocator, text: []const u8) void {
     pushJson(state, value);
 }
 
-/// Whether the optional table at `index` has `persist = true`.
-pub fn parseVarOptions(state: State, arena: Allocator, index: c_int, who: []const u8) bool {
-    const Options = struct { persist: bool = false };
-    const options = read(state, ?Options, arena, index, .{ .call = who }) orelse return false;
-    return options.persist;
+pub const VarOptions = struct {
+    agent: ?[]const u8 = null,
+    persist: bool = false,
+};
+
+/// Parses the optional options table of `jig.vars.set(name, value, opts?)`.
+pub fn parseVarOptions(state: State, arena: Allocator, index: c_int, who: []const u8) VarOptions {
+    return read(state, ?VarOptions, arena, index, .{ .call = who }) orelse .{};
+}
+
+/// Parses the optional `{ agent?: string }` table of `jig.vars.get` and `jig.vars.list`.
+pub fn parseVarReadOptions(state: State, arena: Allocator, index: c_int, who: []const u8) ?[]const u8 {
+    const Options = struct { agent: ?[]const u8 = null };
+    const options = read(state, ?Options, arena, index, .{ .call = who }) orelse return null;
+    return options.agent;
 }
 
 /// Pushes `result, err` for a tool call or message. `result` is the decoded

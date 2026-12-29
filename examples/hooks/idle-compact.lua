@@ -24,7 +24,7 @@ local function tail_entry(ctx)
 end
 
 local function over_threshold(ctx)
-  local usage = ctx.usage()
+  local usage = jig.usage({ agent = ctx.agent.id })
   local context = usage and usage.context
   if not context or not context.window or context.window <= 0 then
     return false

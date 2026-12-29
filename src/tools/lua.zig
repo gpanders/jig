@@ -164,9 +164,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "Built-ins: `jig.json` (encode, decode, array, null), `jig.time` (now, monotonic, " ++
             "sleep, date), `jig.crypto` (randomuuid, randombytes, sha256), `jig.platform` (os, arch), " ++
             "`jig.store` (get, set, delete, keys, clear; JSON values), " ++
-            "`jig.vars` (get, set(name, value, opts?), list; {{ persist = true }}), " ++
             "`jig.ui.surfaces` (set, get, list), `jig.ui.dialog`, `jig.models.list()`.\n" ++
-            "`jig.agent`, `jig.agents.list()`, `jig.agents.definitions()`, `jig.jobs()`, " ++
+            "`jig.agent`, `jig.agents.list()`, `jig.agents.definitions()`, `jig.jobs` (list, get), " ++
             "`jig.history(opts?)`, `jig.usage(opts?)`, `jig.limits`.\n" ++
             "Limits: {s} mem, {d} tool calls, {d} model calls, {s} store, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
@@ -1658,18 +1657,6 @@ const Runner = struct {
         lua_store.pushRuntimeTable(state, &self.ctx.runtime);
         lua.c.lua_setfield(state, -2, "store");
 
-        lua.c.lua_createtable(state, 0, 3);
-        lua.c.lua_pushlightuserdata(state, self);
-        lua.c.lua_pushcclosure(state, luaVarsGet, 1);
-        lua.c.lua_setfield(state, -2, "get");
-        lua.c.lua_pushlightuserdata(state, self);
-        lua.c.lua_pushcclosure(state, luaVarsSet, 1);
-        lua.c.lua_setfield(state, -2, "set");
-        lua.c.lua_pushlightuserdata(state, self);
-        lua.c.lua_pushcclosure(state, luaVarsList, 1);
-        lua.c.lua_setfield(state, -2, "list");
-        lua.c.lua_setfield(state, -2, "vars");
-
         installUiTable(state, self);
 
         lua.c.lua_createtable(state, 0, 3);
@@ -1699,8 +1686,13 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "definitions");
         lua.c.lua_setfield(state, -2, "agents");
 
+        lua.c.lua_createtable(state, 0, 2);
         lua.c.lua_pushlightuserdata(state, self);
-        lua.c.lua_pushcclosure(state, luaJobs, 1);
+        lua.c.lua_pushcclosure(state, luaJobsList, 1);
+        lua.c.lua_setfield(state, -2, "list");
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaJobsGet, 1);
+        lua.c.lua_setfield(state, -2, "get");
         lua.c.lua_setfield(state, -2, "jobs");
 
         lua.c.lua_pushlightuserdata(state, self);
@@ -2348,68 +2340,6 @@ const Runner = struct {
         return 1;
     }
 
-    fn luaVarsGet(raw: ?lua.State) callconv(.c) c_int {
-        const state = raw.?;
-        const self = fromUpvalue(state);
-        if (lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) lua.raise(state, "jig.vars.get: name must be a string", .{});
-        const name = lua.string(state, 1).?;
-        if (!std.unicode.utf8ValidateSlice(name)) lua.raise(state, "jig.vars.get: name must be valid UTF-8", .{});
-        const rt = self.ctx.runtime orelse {
-            lua.c.lua_pushnil(state);
-            return 1;
-        };
-        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-        const arena = self.scratch.allocator();
-        const text = (rt.varsGet(arena, name) catch return lua.outOfMemory(state)) orelse {
-            lua.c.lua_pushnil(state);
-            return 1;
-        };
-        lua.pushJsonText(state, arena, text);
-        return 1;
-    }
-
-    fn luaVarsSet(raw: ?lua.State) callconv(.c) c_int {
-        const state = raw.?;
-        const self = fromUpvalue(state);
-        if (lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) lua.raise(state, "jig.vars.set: name must be a string", .{});
-        const name = lua.string(state, 1).?;
-        if (!std.unicode.utf8ValidateSlice(name)) lua.raise(state, "jig.vars.set: name must be valid UTF-8", .{});
-        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-        const arena = self.scratch.allocator();
-        const val_kind = lua.c.lua_type(state, 2);
-        const json: ?[]const u8 = if (val_kind == lua.c.LUA_TNIL or val_kind == lua.c.LUA_TNONE or lua.isNull(state, 2))
-            null
-        else blk: {
-            var problem: []const u8 = "";
-            break :blk lua.toJson(arena, state, 2, &problem) catch |err| switch (err) {
-                error.OutOfMemory => lua.outOfMemory(state),
-                error.Unsupported => lua.raise(state, "jig.vars.set: {s}", .{problem}),
-            };
-        };
-        const persist = lua.parseVarOptions(state, self.scratch.allocator(), 3, "jig.vars.set");
-        const rt = self.ctx.runtime orelse return 0;
-        rt.varsSet(name, json, persist) catch return lua.outOfMemory(state);
-        return 0;
-    }
-
-    fn luaVarsList(raw: ?lua.State) callconv(.c) c_int {
-        const state = raw.?;
-        const self = fromUpvalue(state);
-        const rt = self.ctx.runtime orelse {
-            lua.c.lua_createtable(state, 0, 0);
-            return 1;
-        };
-        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-        const arena = self.scratch.allocator();
-        const text = rt.varsList(arena) catch return lua.outOfMemory(state);
-        if (text.len == 0) {
-            lua.c.lua_createtable(state, 0, 0);
-            return 1;
-        }
-        lua.pushJsonText(state, arena, text);
-        return 1;
-    }
-
     fn installUiTable(state: lua.State, self: *Runner) void {
         lua.c.lua_createtable(state, 0, 0);
         self.open_dialogs_ref = lua.c.luaL_ref(state, lua.c.LUA_REGISTRYINDEX);
@@ -2672,27 +2602,74 @@ const Runner = struct {
         return 1;
     }
 
-    fn luaJobs(raw: ?lua.State) callconv(.c) c_int {
+    fn pushMissingAgent(state: lua.State, arena: Allocator, agent: ?[]const u8) c_int {
+        lua.c.lua_pushnil(state);
+        if (agent) |id| {
+            if (id.len > 0) {
+                const msg = arena.print("unknown agent {s}", .{id}) catch return lua.outOfMemory(state);
+                lua.pushString(state, msg);
+                return 2;
+            }
+        }
+        lua.pushString(state, "unknown agent");
+        return 2;
+    }
+
+    fn luaJobsList(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        const lease = (if (self.ctx.runtime) |rt| rt.acquireJobs() else null) orelse {
-            lua.createArray(state, 0);
-            return 1;
-        };
-        const agent_id = self.ctx.env.metadata.agent_id orelse {
-            lease.release();
-            lua.createArray(state, 0);
-            return 1;
-        };
         _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-        const listed_res = lease.jobs.list(self.scratch.allocator(), agent_id);
-        lease.release();
-        const listed = listed_res catch return lua.outOfMemory(state);
+        const arena = self.scratch.allocator();
+        const opts = library.parseJobsListOptions(state, "jig.jobs.list", arena);
+        const rt = self.ctx.runtime orelse {
+            lua.c.lua_pushnil(state);
+            lua.pushString(state, "no active session");
+            return 2;
+        };
+        if (!rt.hasJobsApi()) {
+            lua.c.lua_pushnil(state);
+            lua.pushString(state, "no active session");
+            return 2;
+        }
+        const target = opts.agent orelse self.ctx.env.metadata.agent_id;
+        const listed = (rt.listJobs(arena, target, opts.include_children) catch return lua.outOfMemory(state)) orelse {
+            return pushMissingAgent(state, arena, target);
+        };
         lua.createArray(state, listed.len);
         for (listed, 1..) |summary, idx| {
-            library.pushJobInfo(state, self.scratch.allocator(), summary, null);
+            library.pushJobInfo(state, arena, summary, null);
             lua.c.lua_rawseti(state, -2, @intCast(idx));
         }
+        return 1;
+    }
+
+    fn luaJobsGet(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        var is_int: c_int = 0;
+        const id = lua.c.lua_tointegerx(state, 1, &is_int);
+        if (is_int == 0) lua.raise(state, "jig.jobs.get: id must be an integer", .{});
+        const rt = self.ctx.runtime orelse {
+            lua.c.lua_pushnil(state);
+            lua.pushString(state, "no active session");
+            return 2;
+        };
+        if (!rt.hasJobsApi()) {
+            lua.c.lua_pushnil(state);
+            lua.pushString(state, "no active session");
+            return 2;
+        }
+        if (id < 1 or id > std.math.maxInt(u32)) {
+            lua.c.lua_pushnil(state);
+            return 1;
+        }
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        const arena = self.scratch.allocator();
+        const found = (rt.getJob(arena, @intCast(id)) catch return lua.outOfMemory(state)) orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        library.pushJobInfo(state, arena, found.summary, found.output);
         return 1;
     }
 
@@ -2734,23 +2711,24 @@ const Runner = struct {
     fn luaUsage(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        const only = library.parseUsageOptions(state, "jig.usage", self.scratch.allocator());
-        if (self.ctx.env.metadata.agent_id == null) {
-            lua.c.lua_pushnil(state);
-            return 1;
-        }
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        const arena = self.scratch.allocator();
+        const opts = library.parseUsageOptions(state, "jig.usage", arena);
         const rt = self.ctx.runtime orelse {
             lua.c.lua_pushnil(state);
-            return 1;
+            lua.pushString(state, "no active session");
+            return 2;
         };
-        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-        var status: ui_status.Status = .{ .model = "", .cwd = "" };
-        const found = rt.fillUsage(self.scratch.allocator(), &status, only) catch
-            return lua.outOfMemory(state);
-        if (!found) {
+        if (!rt.hasFillUsage()) {
             lua.c.lua_pushnil(state);
-            return 1;
+            lua.pushString(state, "no active session");
+            return 2;
         }
+        const target = opts.agent orelse self.ctx.env.metadata.agent_id;
+        var status: ui_status.Status = .{ .model = "", .cwd = "" };
+        const found = rt.fillUsage(arena, target, &status, !opts.include_children) catch
+            return lua.outOfMemory(state);
+        if (!found) return pushMissingAgent(state, arena, target);
         library.pushUsage(state, status);
         return 1;
     }
@@ -7952,10 +7930,14 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         fn fillUsage(
             _: *anyopaque,
             _: []const u8,
+            target_agent: ?[]const u8,
             _: Allocator,
             status: *ui_status.Status,
             agent_only: bool,
         ) Allocator.Error!bool {
+            if (target_agent) |id| {
+                if (std.mem.eql(u8, id, "missing") or id.len == 0) return false;
+            }
             status.usage = if (agent_only)
                 .{ .input = 40, .output = 10, .cache_read = 5 }
             else
@@ -8007,7 +7989,7 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         \\-- Security invariants: host globals and extension APIs are absent.
         \\assert(io == nil and os == nil and debug == nil)
         \\assert(require == nil and dofile == nil and loadfile == nil)
-        \\assert(jig.fs == nil and jig.exec == nil and jig.auth == nil)
+        \\assert(jig.fs == nil and jig.exec == nil and jig.auth == nil and jig.vars == nil)
         \\assert(jig.on == nil and jig.tool == nil and jig.model == nil)
         \\assert(jig.ui.action == nil and jig.ui.list == nil)
         \\-- jig.agent
@@ -8024,7 +8006,8 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         \\local defs = jig.agents.definitions()
         \\assert(#defs == 1 and defs[1].name == "reviewer" and #defs[1].tools == 2)
         \\-- jig.jobs & empty-array JSON encoding
-        \\assert(#jig.jobs() == 0 and jig.json.encode(jig.jobs()) == "[]")
+        \\assert(#jig.jobs.list() == 0 and jig.json.encode(jig.jobs.list()) == "[]")
+        \\assert(jig.jobs.get(99) == nil)
         \\assert(jig.json.encode(jig.models.list()) == "[]")
         \\-- jig.history
         \\local entries, total = jig.history({ kind = "user" })
@@ -8040,6 +8023,10 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         \\assert(u.input == 100 and u.output == 40 and u.context.window == 100000)
         \\local self_u = jig.usage({ include_children = false })
         \\assert(self_u.input == 40 and self_u.output == 10)
+        \\local mu, merr = jig.usage({ agent = "missing" })
+        \\assert(mu == nil and merr == "unknown agent missing")
+        \\local eu, eerr = jig.usage({ agent = "" })
+        \\assert(eu == nil and eerr == "unknown agent")
         \\assert(not pcall(jig.usage, "agent"))
         \\assert(not pcall(jig.usage, { include_children = "no" }))
         \\assert(not pcall(jig.usage, { bogus = true }))
@@ -8051,110 +8038,6 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
     });
     try testing.expect(!out.is_error);
     try testing.expectEqualStrings("ok", out.text);
-}
-
-test "lua script reads, writes, persists, and lists session vars via jig.vars" {
-    const FakeVars = struct {
-        const Self = @This();
-        map: std.array_hash_map.String(struct { json: []u8, persist: bool }) = .empty,
-        gpa: Allocator,
-
-        fn deinit(self: *Self) void {
-            for (self.map.keys(), self.map.values()) |k, v| {
-                self.gpa.free(k);
-                self.gpa.free(v.json);
-            }
-            self.map.deinit(self.gpa);
-            self.* = undefined;
-        }
-
-        fn get(ctx: *anyopaque, arena: Allocator, name: []const u8) Allocator.Error!?[]u8 {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            const entry = self.map.get(name) orelse return null;
-            return try arena.dupe(u8, entry.json);
-        }
-
-        fn set(ctx: *anyopaque, name: []const u8, json: ?[]const u8, persist: bool) Allocator.Error!void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            if (json) |text| {
-                const copy = try self.gpa.dupe(u8, text);
-                errdefer self.gpa.free(copy);
-                const gop = try self.map.getOrPut(self.gpa, name);
-                if (gop.found_existing) {
-                    self.gpa.free(gop.value_ptr.json);
-                } else {
-                    gop.key_ptr.* = try self.gpa.dupe(u8, name);
-                }
-                gop.value_ptr.* = .{ .json = copy, .persist = persist };
-            } else if (self.map.fetchOrderedRemove(name)) |removed| {
-                self.gpa.free(removed.key);
-                self.gpa.free(removed.value.json);
-            }
-        }
-
-        fn list(ctx: *anyopaque, arena: Allocator) Allocator.Error![]u8 {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            if (self.map.count() == 0) return arena.alloc(u8, 0);
-            var out: std.Io.Writer.Allocating = .init(arena);
-            var jw: std.json.Stringify = .{ .writer = &out.writer };
-            jw.beginObject() catch return error.OutOfMemory;
-            for (self.map.keys(), self.map.values()) |k, v| {
-                jw.objectField(k) catch return error.OutOfMemory;
-                jw.beginWriteRaw() catch return error.OutOfMemory;
-                out.writer.writeAll(v.json) catch return error.OutOfMemory;
-                jw.endWriteRaw();
-            }
-            jw.endObject() catch return error.OutOfMemory;
-            return out.written();
-        }
-    };
-
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var dir: tools.TestDir = try .init(testing.io);
-    defer dir.deinit();
-    var fake: FakeVars = .{ .gpa = testing.allocator };
-    defer fake.deinit();
-
-    var ctx = dir.context();
-    ctx.env.gpa = testing.allocator;
-    ctx.runtime = .{
-        .ptr = &fake,
-        .vtable = &.{
-            .vars_get = FakeVars.get,
-            .vars_set = FakeVars.set,
-            .vars_list = FakeVars.list,
-        },
-    };
-
-    const out = try execute(ctx, arena, .{
-        .script = .{ .value =
-        \\assert(jig.vars.get("ticket") == nil)
-        \\assert(next(jig.vars.list()) == nil)
-        \\jig.vars.set("ticket", "CC-42", { persist = true })
-        \\jig.vars.set("step", 2)
-        \\assert(jig.vars.get("ticket") == "CC-42")
-        \\local all = jig.vars.list()
-        \\assert(all.ticket == "CC-42" and all.step == 2)
-        \\jig.vars.set("step", nil)
-        \\assert(jig.vars.get("step") == nil)
-        \\jig.vars.set("nulled", 1)
-        \\jig.vars.set("nulled", jig.json.null)
-        \\assert(jig.vars.get("nulled") == nil)
-        \\local ok = pcall(jig.vars.set, "bad", 1, { unknown = true })
-        \\assert(not ok)
-        \\assert(not pcall(jig.vars.set, "\xff", 1))
-        \\assert(not pcall(jig.vars.get, "\xff"))
-        \\return "ok"
-        },
-    });
-    try testing.expect(!out.is_error);
-    try testing.expectEqualStrings("ok", out.text);
-    try testing.expectEqualStrings("\"CC-42\"", fake.map.get("ticket").?.json);
-    try testing.expect(fake.map.get("ticket").?.persist);
-    try testing.expectEqual(@as(?@TypeOf(fake.map.get("step").?), null), fake.map.get("step"));
 }
 
 test "lua script manages surfaces via jig.ui.surfaces and opens dialogs via jig.ui.dialog" {

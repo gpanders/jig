@@ -162,10 +162,8 @@ test "every name of the Lua API in the docs is in its types" {
         "jig.catalog.refresh",
         "jig.catalog.search",
         "jig.history",
-        "jig.jobs",
         "jig.progress",
         "jig.post",
-        "jig.usage",
     };
 
     var docs = try Io.Dir.cwd().openDir(io, "docs", .{ .iterate = true });

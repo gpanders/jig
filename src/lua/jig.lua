@@ -49,8 +49,13 @@ jig = {}
 ---@field visibility? "both"|"user"|"agent" Who receives `text`. Defaults to `"both"`. Requires `text`. Data is always retained in history.
 ---@field delivery? "interrupt"|"queue"|"defer" How the model receives `text`. `"queue"` (default) delivers it before the recipient's next request and starts an idle recipient. `"defer"` waits for the recipient's next turn. `"interrupt"` ends the recipient's current step. Only an entry whose text the model receives may set it. An agent may interrupt only itself or agents below it.
 
----@class jig.UsageOptions Options passed to `ctx.usage`.
+---@class jig.UsageOptions Options passed to `jig.usage`.
+---@field agent? string Agent ID or `/N` shorthand (`/0` for root). Defaults to the calling agent in `lua` tool scripts, or the root agent in extensions.
 ---@field include_children? boolean Whether to include descendant agents in token and cost totals. Defaults to `true`.
+
+---@class jig.JobsListOptions Options passed to `jig.jobs.list`.
+---@field agent? string Agent ID or `/N` shorthand (`/0` for root). Defaults to the calling agent in `lua` tool scripts, or the root agent in extensions.
+---@field include_children? boolean Whether to include jobs started by descendant agents. Defaults to `false`.
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
 ---@field now number Unix time in seconds (with fraction).
@@ -65,40 +70,42 @@ jig = {}
 ---@field set (fun(key: "title", value: string?)) | (fun(key: "activity", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"activity"`, `"model"`, or `"thinking"` for this context's agent. Raises an error when the context has no agent. `ctx.title` returns the new title at once. `ctx.model` and `ctx.thinking` do not change in the current callback.
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
 ---@field post fun(options: jig.PostOptions): boolean?, string? Posts a session entry to one or more agents. Raises on invalid options; returns `true` on delivery or `nil` and an error string when delivery is refused.
----@field usage fun(options?: jig.UsageOptions): jig.Usage? Returns token, cost, and context usage for this agent (including descendants by default; pass `{ include_children = false }` to exclude them), or nil outside an agent.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
 ---@field spawn fun(options: jig.SpawnOptions): jig.Spawned?, string? Spawns a child agent under this context's agent with its initial prompt and returns `{ agent }`, or nil and an error string. It opens no job. Use `ctx.wait` to wait for the agent.
 ---@field wait fun(agent: string): jig.WorkResult?, string? Waits until `agent` (agent ID or `/N` shorthand) becomes quiescent and returns how its work ended, or nil and an error string when it cannot wait. Raises an error outside a yieldable callback.
 ---@field interrupt fun(options?: jig.InterruptOptions): string?, string? Ends the current turn of `options.agent` (defaulting to this context's agent) and returns the result text (including any returned queued prompts), or nil and an error string.
 ---@field stop fun(options?: jig.StopOptions): string?, string? Stops `options.agent` (defaulting to this context's agent), every busy agent below it, and their jobs, returning the result text (including any returned queued prompts), or nil and an error string.
----@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set.
 ---@field async jig.Async Runs functions concurrently and starts tasks that continue after the callback returns.
----@field vars? jig.AgentVars This context's agent variables. Nil when the context has no agent.
 ---@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core and extension actions available to this agent: `interrupt` while a turn is active, `stop` while the agent or an agent below it runs or has running jobs, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active turn, `compact` while idle with a usable model, `mcp_refresh` while MCP servers are configured, `set_transcription_model` while another transcription model can be selected, `convert` (only UIs can run it) while a converter for a code block language is registered, and actions registered with `jig.action`. Nil when the context has no agent.
 ---@field calls? jig.RunningCall[] Read-only list of this agent's running calls, in the order they started. Nil when the context has no agent.
 ---@field emit fun(namespace: string, name: string, event?: table): table Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`.
 
----@class jig.AgentVars One agent's variables. UIs show them in place of session variables with the same name.
----@field get fun(name: string): any Returns the agent's value of `name`, or nil when unset. Does not return session variables.
----@field set fun(name: string, value: any, opts?: jig.VarOptions) Sets `name` to a JSON-encodable `value`, or removes it when `value` is nil. Pass `{ persist = true }` in `opts` to save the value in the agent's journal.
----@field list fun(): table<string, any> Returns all of the agent's variables keyed by name.
-
 ---@alias jig.JobStatus "running"|"completed"|"failed"|"stopped"
 
----@class jig.JobInfo Snapshot of a background job belonging to the calling agent.
----@field id integer Job number.
+---@class jig.JobInfo Snapshot of a background job.
+---@field id integer Job number, unique across the core.
+---@field agent? string Canonical agent ID of the job's owner.
 ---@field tool string Tool name that started the job.
 ---@field label string Short label for the job (the command for `bash`, or the tool name).
 ---@field progress string Live one-line progress text while running, or `""` when unset or ended.
 ---@field status jig.JobStatus Current or terminal state of the job.
 ---@field elapsed number Elapsed time in seconds.
 ---@field active_ago? number Seconds since the last output or progress update while running, or nil before any activity and once ended.
----@field output? string Buffered output or result text (present on `ctx.jobs.get(id)`).
+---@field output? string Buffered output or result text (present on `jig.jobs.get(id)`).
 
----@class jig.Jobs
----@field list fun(): jig.JobInfo[] Returns all background jobs belonging to the calling agent.
----@field get fun(id: integer): jig.JobInfo? Returns one background job belonging to the calling agent, including its buffered `output`, or nil if unknown.
+---Background jobs in the active session.
+jig.jobs = {}
+
+---Returns background jobs for `opts.agent` (and optionally its descendants), or nil and an error string for an unknown agent or when no session is active.
+---@param opts? jig.JobsListOptions
+---@return jig.JobInfo[]?, string?
+function jig.jobs.list(opts) end
+
+---Returns one background job by its core-wide unique `id`, including its buffered `output`, or nil if unknown. Returns nil and an error string when no session is active.
+---@param id integer
+---@return jig.JobInfo?, string?
+function jig.jobs.get(id) end
 
 ---@alias jig.HistoryKind "user"|"assistant"|"tool_result"|"summary"|"post"
 
@@ -690,28 +697,32 @@ jig.providers = {}
 ---@type table<string, jig.Auth>
 jig.auth = { ["workers-ai"] = { env = "CLOUDFLARE_API_TOKEN" }, ["cloudflare-ai-gateway"] = { env = "CLOUDFLARE_API_TOKEN" } }
 
----@class jig.VarOptions
+---@class jig.VarReadOptions
+---@field agent? string Target agent ID or `/N` shorthand (`/0` for root). When omitted, accesses session variables. Beware passing `agent = ctx.agent and ctx.agent.id` outside an agent callback, which silently falls back to session variables.
+
+---@class jig.VarOptions: jig.VarReadOptions
 ---@field persist? boolean When true, save this variable in the journal so it survives restarts. Session listings include persisted session variables.
 
----Session variables shared across extensions, agent Lua scripts, and UIs.
+---Session and agent variables (extensions only). UIs fall back to session variables for every agent.
 jig.vars = {}
 
----Returns the current value of the session variable `name`, or nil when unset.
+---Returns the value of `name` for the session or for `opts.agent`, or nil when unset. Agent reads do not fall back to session variables. Returns nil and an error string for an unknown agent or when `opts.agent` is given before a session starts.
 ---@param name string
----@return any
-function jig.vars.get(name) end
+---@param opts? jig.VarReadOptions
+---@return any, string?
+function jig.vars.get(name, opts) end
 
----Sets session variable `name` to a JSON-encodable `value`, or removes it when
----`value` is nil. Pass `{ persist = true }` in `opts` to save the value in the
----session journal.
+---Sets `name` to a JSON-encodable `value`, or removes it when `value` is nil. Pass `{ persist = true }` to save the value in the journal. Returns `true` on success, or nil and an error string for an unknown agent or when `opts.agent` is given before a session starts.
 ---@param name string
 ---@param value any
 ---@param opts? jig.VarOptions
+---@return boolean?, string?
 function jig.vars.set(name, value, opts) end
 
----Returns a table of all current session variables keyed by name.
----@return table<string, any>
-function jig.vars.list() end
+---Returns a table of variables for the session or for `opts.agent`, keyed by name. Returns nil and an error string for an unknown agent or when `opts.agent` is given before a session starts.
+---@param opts? jig.VarReadOptions
+---@return table<string, any>?, string?
+function jig.vars.list(opts) end
 
 ---Custom system prompt sections added to every request. Naming a section `jig`
 ---is an error because `jig` is reserved for Jig's built-in sections.
@@ -746,9 +757,10 @@ jig.prompt = {}
 ---@field cache_write integer
 ---@field cost? number In USD. Nil when the model has no price.
 
----Cumulative session token and cost usage.
----@return jig.Usage
-function jig.usage() end
+---Token and cost usage for `opts.agent` (default root in extensions, calling agent in `lua` tool scripts) and optionally its descendants. Returns nil and an error string for an unknown agent or when no session is active.
+---@param opts? jig.UsageOptions
+---@return jig.Usage?, string?
+function jig.usage(opts) end
 
 -- Dialogs, surfaces, and UI option helpers.
 jig.ui = {}

@@ -126,10 +126,9 @@ const vtable: tools.Runtime.VTable = .{
     .agents_defs = agentsDefsFn,
     .read_history = readHistoryFn,
     .fill_usage = fillUsageFn,
+    .list_jobs = listJobsFn,
+    .get_job = getJobFn,
     .send = sendFn,
-    .vars_get = varsGetFn,
-    .vars_set = varsSetFn,
-    .vars_list = varsListFn,
     .surfaces_set = surfacesSetFn,
     .surfaces_get = surfacesGetFn,
     .surfaces_list = surfacesListFn,
@@ -262,6 +261,7 @@ fn readHistoryFn(
 fn fillUsageFn(
     ptr: *anyopaque,
     agent_id: []const u8,
+    target_agent: ?[]const u8,
     arena: Allocator,
     status: *ui_status.Status,
     agent_only: bool,
@@ -269,7 +269,33 @@ fn fillUsageFn(
     const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
     const core = self.enter() orelse return false;
     defer self.leave();
-    return core.fillScopedUsage(arena, agent_id, status, agent_only);
+    const target: ?[]const u8 = target_agent orelse if (agent_id.len > 0) agent_id else null;
+    return core.fillUsageFor(arena, target, status, agent_only);
+}
+
+fn listJobsFn(
+    ptr: *anyopaque,
+    agent_id: []const u8,
+    target_agent: ?[]const u8,
+    include_children: bool,
+    arena: Allocator,
+) Allocator.Error!?[]const tools.Jobs.Summary {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return null;
+    defer self.leave();
+    const target: ?[]const u8 = target_agent orelse if (agent_id.len > 0) agent_id else null;
+    return core.listJobs(arena, target, include_children);
+}
+
+fn getJobFn(
+    ptr: *anyopaque,
+    id: u32,
+    arena: Allocator,
+) Allocator.Error!?tools.Jobs.Inspect {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return null;
+    defer self.leave();
+    return core.getJob(arena, id);
 }
 
 fn sendFn(ptr: *anyopaque, agent_id: []const u8, arena: Allocator, post: *const tools.lua.Post) tools.Result {
@@ -287,30 +313,6 @@ fn sendFn(ptr: *anyopaque, agent_id: []const u8, arena: Allocator, post: *const 
     };
     const interrupt = post.delivery == .interrupt;
     return core.sendPayloadFrom(arena, caller, post.to, payload, interrupt, !interrupt);
-}
-
-fn varsGetFn(ptr: *anyopaque, arena: Allocator, name: []const u8) Allocator.Error!?[]u8 {
-    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
-    const core = self.enter() orelse return null;
-    defer self.leave();
-    const vars = core.currentVars() orelse return null;
-    return vars.get(arena, name);
-}
-
-fn varsSetFn(ptr: *anyopaque, name: []const u8, json: ?[]const u8, persist: bool) Allocator.Error!void {
-    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
-    const core = self.enter() orelse return;
-    defer self.leave();
-    const vars = core.currentVars() orelse return;
-    try vars.set(name, json, persist);
-}
-
-fn varsListFn(ptr: *anyopaque, arena: Allocator) Allocator.Error![]u8 {
-    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
-    const core = self.enter() orelse return &.{};
-    defer self.leave();
-    const vars = core.currentVars() orelse return &.{};
-    return vars.snapshot(arena);
 }
 
 fn surfacesSetFn(

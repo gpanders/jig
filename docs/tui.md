@@ -180,7 +180,7 @@ The table lists the template variables. In an editor border, per-agent variables
 | `$keys` | Pending key prefix typed so far (such as `ctrl+s`), or empty when none. |
 | `$mode` | Active mode stack separated by spaces with the top mode last (such as `transcript`), or empty when none. |
 | `$jobs` | Number of running background jobs started by the agent, or empty when zero. |
-| `$var.name` | The agent's value of `name` set with `ctx.vars.set`, or, if unset, the session's value set with `jig.vars.set`. |
+| `$var.name` | The agent's value of `name` set with `jig.vars.set(name, value, { agent = id })`, or, if unset, the session's value set with `jig.vars.set(name, value)`. |
 
 `$var.name` inserts the text of a string, number or boolean. A segment inserts its styled spans. A value that is missing, nil or an empty string inserts nothing. The TUI does not expand templates in the value.
 

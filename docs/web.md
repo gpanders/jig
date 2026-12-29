@@ -183,7 +183,7 @@ An invalid binding emits a notice. The other bindings still apply.
 - `"model"` and `"thinking"`: menus that change the model and the thinking level
 - `"context"`: how full the context is. Use `{ part = "context", as = "ring" }` to choose `"bar"`, `"ring"`, `"percent"`, or `"tokens"`. The default is a ring on a phone and a bar elsewhere.
 - `"usage.cost"`, `"usage.input"`, `"usage.output"`, and `"usage.cache_hit"`: the session's estimated cost, tokens, and cache hit rate
-- `"var.NAME"`: a variable that a script sets with `jig.vars.set` or `ctx.vars.set`
+- `"var.NAME"`: a variable that a script sets with `jig.vars.set`
 - `{ text = "..." }`: fixed text
 
 A part without a value is hidden. On a phone, the default footer leaves out the working directory.

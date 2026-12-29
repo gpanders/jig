@@ -451,19 +451,19 @@ pub const Host = struct {
             arena: Allocator,
             agent: []const u8,
             name: []const u8,
-        ) Allocator.Error!?[]const u8 = null,
+        ) AgentVarError!?[]const u8 = null,
         set_agent_var: ?*const fn (
             ctx: *anyopaque,
             agent: []const u8,
             name: []const u8,
             json: ?[]const u8,
             persist: bool,
-        ) Allocator.Error!void = null,
+        ) AgentVarError!void = null,
         agent_vars: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
             agent: []const u8,
-        ) Allocator.Error![]const u8 = null,
+        ) AgentVarError![]const u8 = null,
         chat: ?*const fn (ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome = null,
         transcribe: ?*const fn (
             ctx: *anyopaque,
@@ -570,15 +570,21 @@ pub const Host = struct {
         fill_usage: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
-            status: *ui_status.Status,
-        ) Allocator.Error!void = null,
-        fill_agent_usage: ?*const fn (
-            ctx: *anyopaque,
-            arena: Allocator,
-            agent: []const u8,
+            target_agent: ?[]const u8,
             status: *ui_status.Status,
             agent_only: bool,
         ) Allocator.Error!bool = null,
+        list_jobs: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            target_agent: ?[]const u8,
+            include_children: bool,
+        ) Allocator.Error!?[]const tools.Jobs.Summary = null,
+        get_job: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            id: u32,
+        ) Allocator.Error!?tools.Jobs.Inspect = null,
         agent_metadata: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
@@ -588,6 +594,7 @@ pub const Host = struct {
 
         pub const SelectionError = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
         pub const TitleError = error{ UnknownAgent, OutOfMemory };
+        pub const AgentVarError = Core.AgentVarError;
         pub const HistoryError = error{ OutOfMemory, ReadFailed };
 
         pub fn from(core: *Core) CoreHooks {
@@ -625,7 +632,8 @@ pub const Host = struct {
                 .surfaces_get = surfacesGet,
                 .surfaces_list = surfacesList,
                 .fill_usage = fillUsage,
-                .fill_agent_usage = fillAgentUsage,
+                .list_jobs = listJobs,
+                .get_job = getJob,
                 .agent_metadata = getAgentMetadata,
                 .store = &core.store,
             };
@@ -661,8 +669,8 @@ pub const Host = struct {
             arena: Allocator,
             agent: []const u8,
             name: []const u8,
-        ) Allocator.Error!?[]const u8 {
-            return coreOf(ctx).agentVar(arena, agent, name);
+        ) AgentVarError!?[]const u8 {
+            return coreOf(ctx).getAgentVar(arena, agent, name);
         }
 
         fn setAgentVar(
@@ -671,12 +679,12 @@ pub const Host = struct {
             name: []const u8,
             json: ?[]const u8,
             persist: bool,
-        ) Allocator.Error!void {
-            return coreOf(ctx).setAgentVar(agent, name, json, persist);
+        ) AgentVarError!void {
+            return coreOf(ctx).setAgentVarChecked(agent, name, json, persist);
         }
 
-        fn getAgentVars(ctx: *anyopaque, arena: Allocator, agent: []const u8) Allocator.Error![]const u8 {
-            return coreOf(ctx).agentVars(arena, agent);
+        fn getAgentVars(ctx: *anyopaque, arena: Allocator, agent: []const u8) AgentVarError![]const u8 {
+            return coreOf(ctx).listAgentVars(arena, agent);
         }
 
         fn runChat(ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
@@ -838,18 +846,31 @@ pub const Host = struct {
             return coreOf(ctx).listSurfaces(arena);
         }
 
-        fn fillUsage(ctx: *anyopaque, arena: Allocator, status: *ui_status.Status) Allocator.Error!void {
-            return coreOf(ctx).fillUsage(arena, status);
-        }
-
-        fn fillAgentUsage(
+        fn fillUsage(
             ctx: *anyopaque,
             arena: Allocator,
-            agent: []const u8,
+            target_agent: ?[]const u8,
             status: *ui_status.Status,
             agent_only: bool,
         ) Allocator.Error!bool {
-            return coreOf(ctx).fillScopedUsage(arena, agent, status, agent_only);
+            return coreOf(ctx).fillUsageFor(arena, target_agent, status, agent_only);
+        }
+
+        fn listJobs(
+            ctx: *anyopaque,
+            arena: Allocator,
+            target_agent: ?[]const u8,
+            include_children: bool,
+        ) Allocator.Error!?[]const tools.Jobs.Summary {
+            return coreOf(ctx).listJobs(arena, target_agent, include_children);
+        }
+
+        fn getJob(
+            ctx: *anyopaque,
+            arena: Allocator,
+            id: u32,
+        ) Allocator.Error!?tools.Jobs.Inspect {
+            return coreOf(ctx).getJob(arena, id);
         }
 
         fn getAgentMetadata(
@@ -1160,6 +1181,14 @@ pub const Host = struct {
         c.lua_setfield(state, -2, "paths");
         library.pushPlatformTable(state);
         c.lua_setfield(state, -2, "platform");
+        c.lua_createtable(state, 0, 2);
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, jobsList, 1);
+        c.lua_setfield(state, -2, "list");
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, jobsGet, 1);
+        c.lua_setfield(state, -2, "get");
+        c.lua_setfield(state, -2, "jobs");
         c.lua_createtable(state, 0, 3);
         c.lua_pushlightuserdata(state, self);
         c.lua_pushcclosure(state, varsGet, 1);
@@ -3631,7 +3660,7 @@ const ctx_meta = "jig.ctx";
 /// The key of the agent id in a ctx table.
 var ctx_agent_key: u8 = 0;
 
-/// `ctx.fs`, `ctx.exec`, `ctx.emit`, `ctx.vars`, `ctx.async`, `ctx.actions`, and
+/// `ctx.fs`, `ctx.exec`, `ctx.emit`, `ctx.async`, `ctx.actions`, and
 /// `ctx.calls`, made on first use, and `ctx.title`, read on each use.
 fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
@@ -3685,19 +3714,6 @@ fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
         c.lua_rawset(state, 1);
         return 1;
     }
-    if (std.mem.eql(u8, key, "vars")) {
-        if (c.lua_rawgetp(state, 1, &ctx_agent_key) != c.LUA_TSTRING) return 0;
-        const agent = lua.string(state, -1) orelse return 0;
-        const host = Host.of(state);
-        c.lua_createtable(state, 0, 3);
-        setAgentClosure(state, host, agent, agentFunction(ctxVarsGet), "get");
-        setAgentClosure(state, host, agent, agentFunction(ctxVarsSet), "set");
-        setAgentClosure(state, host, agent, agentFunction(ctxVarsList), "list");
-        c.lua_pushvalue(state, 2);
-        c.lua_pushvalue(state, -2);
-        c.lua_rawset(state, 1);
-        return 1;
-    }
     const is_fs = std.mem.eql(u8, key, "fs");
     if (!is_fs and !std.mem.eql(u8, key, "exec")) return 0;
     lua.pushString(state, "cwd");
@@ -3735,8 +3751,6 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     pushNow(state, now_ms);
     setString(state, "cwd", run.cwd orelse host.cwd);
     if (run.session) |session| if (session.len > 0) setString(state, "session", session);
-    pushJobs(state, host, run);
-    c.lua_setfield(state, -2, "jobs");
     bindContextMethods(state, host, run);
     const agent_id = run.agent_id orelse return;
     if (host.job()) |work| if (work.agent == null) {
@@ -3761,7 +3775,6 @@ fn bindContextMethods(state: State, host: *const Host, run: tools.Context.Metada
     setAgentClosure(state, host, agent_id, ctxSet, "set");
     setAgentClosure(state, host, agent_id, ctxHistory, "history");
     setAgentClosure(state, host, agent_id, ctxPost, "post");
-    setAgentClosure(state, host, agent_id, ctxUsage, "usage");
     setAgentClosure(state, host, agent_id, ctxCompact, "compact");
     setAgentClosure(state, host, agent_id, ctxSpawn, "spawn");
     setAgentClosure(state, host, agent_id, ctxWait, "wait");
@@ -4428,76 +4441,91 @@ fn renderToolProgress(state_or_null: ?State) callconv(.c) c_int {
     }
 }
 
-fn pushJobs(state: State, host: *const Host, run: tools.Context.Metadata) void {
-    const agent_id = run.agent_id;
-    c.lua_createtable(state, 0, 2);
-    c.lua_pushlightuserdata(state, @constCast(host));
-    if (agent_id) |id| lua.pushString(state, id) else c.lua_pushnil(state);
-    c.lua_pushcclosure(state, ctxJobsList, 2);
-    c.lua_setfield(state, -2, "list");
-    c.lua_pushlightuserdata(state, @constCast(host));
-    if (agent_id) |id| lua.pushString(state, id) else c.lua_pushnil(state);
-    c.lua_pushcclosure(state, ctxJobsGet, 2);
-    c.lua_setfield(state, -2, "get");
-}
-
-fn activeJobs(host: *Host) ?tools.Runtime.JobsLease {
-    if (host.jobs) |jobs| return .{ .jobs = jobs };
-    const work = host.job() orelse return null;
-    const running = work.running orelse return null;
-    return if (running.ctx.runtime) |rt| rt.acquireJobs() else null;
-}
-
-/// `ctx.jobs.list()`: returns a list of background job summaries for the
-/// calling agent, or `{}` outside an agent.
-fn ctxJobsList(state_or_null: ?State) callconv(.c) c_int {
+/// `jig.jobs.list(opts?)`: returns background job summaries for `opts.agent`
+/// (default root) and optionally its descendants.
+fn jobsList(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
-    if (c.lua_isnil(state, c.lua_upvalueindex(2))) {
-        lua.createArray(state, 0);
+    const host = Host.of(state);
+    const arena = host.jobArena();
+    const opts = library.parseJobsListOptions(state, "jig.jobs.list", arena);
+    if (host.core.list_jobs) |list_jobs| {
+        const found = list_jobs(host.core.ctx, arena, opts.agent, opts.include_children) catch outOfMemory(state);
+        const listed = found orelse return pushMissingAgent(state, opts.agent);
+        lua.createArray(state, listed.len);
+        for (listed, 1..) |summary, index| {
+            library.pushJobInfo(state, arena, summary, null);
+            c.lua_rawseti(state, -2, @intCast(index));
+        }
         return 1;
     }
-    const lease = activeJobs(host) orelse {
-        lua.createArray(state, 0);
-        return 1;
+    const jobs = host.jobs orelse {
+        c.lua_pushnil(state);
+        lua.pushString(state, "no active session");
+        return 2;
     };
-    const agent_id = lua.string(state, c.lua_upvalueindex(2)).?;
-    const listed_res = lease.jobs.list(host.jobArena(), agent_id);
-    lease.release();
-    const listed = listed_res catch outOfMemory(state);
+    const agent = opts.agent orelse {
+        c.lua_pushnil(state);
+        lua.pushString(state, "no active session");
+        return 2;
+    };
+    const listed = jobs.list(arena, agent) catch outOfMemory(state);
     lua.createArray(state, listed.len);
     for (listed, 1..) |summary, index| {
-        library.pushJobInfo(state, host.jobArena(), summary, null);
+        library.pushJobInfo(state, arena, summary, null);
         c.lua_rawseti(state, -2, @intCast(index));
     }
     return 1;
 }
 
-/// `ctx.jobs.get(id)`: returns one job belonging to the calling agent, plus
+/// `jig.jobs.get(id)`: returns one job by its core-wide unique `id`, including
 /// its buffered `output`, or `nil` if unknown.
-fn ctxJobsGet(state_or_null: ?State) callconv(.c) c_int {
+fn jobsGet(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
+    const host = Host.of(state);
     var is_int: c_int = 0;
     const raw = c.lua_tointegerx(state, 1, &is_int);
-    if (is_int == 0) lua.raise(state, "ctx.jobs.get: id must be an integer", .{});
-    if (raw < 1 or raw > std.math.maxInt(u32) or c.lua_isnil(state, c.lua_upvalueindex(2))) {
+    if (is_int == 0) lua.raise(state, "jig.jobs.get: id must be an integer", .{});
+    const arena = host.jobArena();
+    if (host.core.get_job) |get_job| {
+        if (raw < 1 or raw > std.math.maxInt(u32)) {
+            c.lua_pushnil(state);
+            return 1;
+        }
+        const found = (get_job(host.core.ctx, arena, @intCast(raw)) catch outOfMemory(state)) orelse {
+            c.lua_pushnil(state);
+            return 1;
+        };
+        library.pushJobInfo(state, arena, found.summary, found.output);
+        return 1;
+    }
+    const jobs = host.jobs orelse {
+        c.lua_pushnil(state);
+        lua.pushString(state, "no active session");
+        return 2;
+    };
+    if (raw < 1 or raw > std.math.maxInt(u32)) {
         c.lua_pushnil(state);
         return 1;
     }
-    const lease = activeJobs(host) orelse {
+    const found = (jobs.inspectById(arena, @intCast(raw)) catch outOfMemory(state)) orelse {
         c.lua_pushnil(state);
         return 1;
     };
-    const agent_id = lua.string(state, c.lua_upvalueindex(2)).?;
-    const found_res = lease.jobs.inspect(host.jobArena(), agent_id, @intCast(raw));
-    lease.release();
-    const found = (found_res catch outOfMemory(state)) orelse {
-        c.lua_pushnil(state);
-        return 1;
-    };
-    library.pushJobInfo(state, host.jobArena(), found.summary, found.output);
+    library.pushJobInfo(state, arena, found.summary, found.output);
     return 1;
+}
+
+fn pushMissingAgent(state: State, agent: ?[]const u8) c_int {
+    c.lua_pushnil(state);
+    if (agent) |id| {
+        if (id.len > 0) {
+            const msg = Host.of(state).jobArena().print("unknown agent {s}", .{id}) catch outOfMemory(state);
+            lua.pushString(state, msg);
+            return 2;
+        }
+    }
+    lua.pushString(state, "unknown agent");
+    return 2;
 }
 
 /// Pushes a new table with the fields of `agent`.
@@ -5434,30 +5462,16 @@ fn buildPrompt(
 fn usage(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    if (host.core.fill_usage) |fill| fill(host.core.ctx, host.jobArena(), &status) catch outOfMemory(state);
-    library.pushUsage(state, status);
-    return 1;
-}
-
-fn ctxUsage(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const host = Host.of(state);
-    const agent = lua.string(state, c.lua_upvalueindex(2)) orelse {
+    const arena = host.jobArena();
+    const opts = library.parseUsageOptions(state, "jig.usage", arena);
+    const fill = host.core.fill_usage orelse {
         c.lua_pushnil(state);
-        return 1;
-    };
-    const fill = host.core.fill_agent_usage orelse {
-        c.lua_pushnil(state);
-        return 1;
+        lua.pushString(state, "no active session");
+        return 2;
     };
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    const only = library.parseUsageOptions(state, "ctx.usage", host.jobArena());
-    const found = fill(host.core.ctx, host.jobArena(), agent, &status, only) catch outOfMemory(state);
-    if (!found) {
-        c.lua_pushnil(state);
-        return 1;
-    }
+    const found = fill(host.core.ctx, arena, opts.agent, &status, !opts.include_children) catch outOfMemory(state);
+    if (!found) return pushMissingAgent(state, opts.agent);
     library.pushUsage(state, status);
     return 1;
 }
@@ -8298,8 +8312,22 @@ fn osGetenv(state_or_null: ?State) callconv(.c) c_int {
 fn varsGet(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
+    const arena = host.jobArena();
     const name = checkVarName(state, "jig.vars.get");
-    return pushVar(state, host, host.vars.get(host.jobArena(), name) catch outOfMemory(state));
+    const agent = lua.parseVarReadOptions(state, arena, 2, "jig.vars.get");
+    if (agent) |id| {
+        const get = host.core.agent_var orelse {
+            c.lua_pushnil(state);
+            lua.pushString(state, "no active session");
+            return 2;
+        };
+        const value = get(host.core.ctx, arena, id, name) catch |err| switch (err) {
+            error.UnknownAgent => return pushMissingAgent(state, id),
+            error.OutOfMemory => outOfMemory(state),
+        };
+        return pushVar(state, host, value);
+    }
+    return pushVar(state, host, host.vars.get(arena, name) catch outOfMemory(state));
 }
 
 fn checkVarName(state: State, who: []const u8) []const u8 {
@@ -8330,52 +8358,46 @@ fn pushVars(state: State, host: *Host, json: []const u8) c_int {
 fn varsSet(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
+    const arena = host.jobArena();
     const name = checkVarName(state, "jig.vars.set");
     const json = checkVarValue(state, host, "jig.vars.set");
-    const persist = lua.parseVarOptions(state, host.jobArena(), 3, "jig.vars.set");
-    host.vars.set(name, json, persist) catch outOfMemory(state);
-    return 0;
+    const opts = lua.parseVarOptions(state, arena, 3, "jig.vars.set");
+    if (opts.agent) |id| {
+        const set = host.core.set_agent_var orelse {
+            c.lua_pushnil(state);
+            lua.pushString(state, "no active session");
+            return 2;
+        };
+        set(host.core.ctx, id, name, json, opts.persist) catch |err| switch (err) {
+            error.UnknownAgent => return pushMissingAgent(state, id),
+            error.OutOfMemory => outOfMemory(state),
+        };
+        c.lua_pushboolean(state, 1);
+        return 1;
+    }
+    host.vars.set(name, json, opts.persist) catch outOfMemory(state);
+    c.lua_pushboolean(state, 1);
+    return 1;
 }
 
 fn varsList(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    return pushVars(state, host, host.vars.snapshot(host.jobArena()) catch outOfMemory(state));
-}
-
-/// Returns a Lua function that passes its host and agent upvalues to `run`.
-fn agentFunction(comptime run: fn (State, *Host, []const u8) c_int) c.lua_CFunction {
-    return struct {
-        fn call(state_or_null: ?State) callconv(.c) c_int {
-            const state = state_or_null.?;
-            const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
-            return run(state, host, lua.string(state, c.lua_upvalueindex(2)) orelse return 0);
-        }
-    }.call;
-}
-
-/// `ctx.vars.get(name)`: the variable of the ctx's agent, or nil.
-fn ctxVarsGet(state: State, host: *Host, agent: []const u8) c_int {
-    const name = checkVarName(state, "ctx.vars.get");
-    const get = host.core.agent_var orelse return pushVar(state, host, null);
-    return pushVar(state, host, get(host.core.ctx, host.jobArena(), agent, name) catch outOfMemory(state));
-}
-
-/// `ctx.vars.set(name, value, options?)`: sets or removes a variable of the
-/// ctx's agent.
-fn ctxVarsSet(state: State, host: *Host, agent: []const u8) c_int {
-    const name = checkVarName(state, "ctx.vars.set");
-    const json = checkVarValue(state, host, "ctx.vars.set");
-    const persist = lua.parseVarOptions(state, host.jobArena(), 3, "ctx.vars.set");
-    const set = host.core.set_agent_var orelse return 0;
-    set(host.core.ctx, agent, name, json, persist) catch outOfMemory(state);
-    return 0;
-}
-
-/// `ctx.vars.list()`: every variable of the ctx's agent, by name.
-fn ctxVarsList(state: State, host: *Host, agent: []const u8) c_int {
-    const list = host.core.agent_vars orelse return pushVars(state, host, "");
-    return pushVars(state, host, list(host.core.ctx, host.jobArena(), agent) catch outOfMemory(state));
+    const arena = host.jobArena();
+    const agent = lua.parseVarReadOptions(state, arena, 1, "jig.vars.list");
+    if (agent) |id| {
+        const list = host.core.agent_vars orelse {
+            c.lua_pushnil(state);
+            lua.pushString(state, "no active session");
+            return 2;
+        };
+        const snapshot = list(host.core.ctx, arena, id) catch |err| switch (err) {
+            error.UnknownAgent => return pushMissingAgent(state, id),
+            error.OutOfMemory => outOfMemory(state),
+        };
+        return pushVars(state, host, snapshot);
+    }
+    return pushVars(state, host, host.vars.snapshot(arena) catch outOfMemory(state));
 }
 
 const TaskHandle = struct {
@@ -13012,8 +13034,8 @@ test "Lua tools declare a background flag, run in background as coroutines, and 
             \\  name = "inspect_jobs",
             \\  background = false,
             \\  advance = function(ctx, args)
-            \\    local listed = ctx.jobs.list()
-            \\    local one = args.id and ctx.jobs.get(args.id) or nil
+            \\    local listed = jig.jobs.list({ agent = ctx.agent.id })
+            \\    local one = args.id and jig.jobs.get(args.id) or nil
             \\    return jig.json.encode({ count = #listed, one = one })
             \\  end,
             \\}
@@ -13131,7 +13153,9 @@ test "Lua tools declare a background flag, run in background as coroutines, and 
         try testing.expect(!other_res.is_error);
         const other_parsed = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), other_res.text, .{});
         try testing.expectEqual(@as(i64, 0), other_parsed.object.get("count").?.integer);
-        try testing.expect(other_parsed.object.get("one") == null or other_parsed.object.get("one").? == .null);
+        const other_one = other_parsed.object.get("one").?.object;
+        try testing.expectEqual(@as(i64, 1), other_one.get("id").?.integer);
+        try testing.expectEqualStrings("agent-a", other_one.get("agent").?.string);
     }
 }
 
@@ -14155,16 +14179,24 @@ test "jig.usage reports session and per-model metrics and zeros before core runs
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\local usage, count = jig.usage(), 0
-            \\for _ in pairs(usage) do count = count + 1 end
-            \\assert(count == 7 and usage.input == 0 and usage.output == 0 and usage.cache_read == 0 and
-            \\  usage.cache_write
-            \\  == 0)
-            \\assert(usage.cost == 0 and usage.unpriced == 0 and next(usage.models) == nil)
+            \\local usage, err = jig.usage()
+            \\assert(usage == nil and err == "no active session")
         );
 
         var fixed: FixedUsage = .{};
-        t.host.core = .{ .ctx = &fixed, .fill_usage = FixedUsage.fill };
+        const Fixed = struct {
+            fn fill(
+                ctx: *anyopaque,
+                arena: Allocator,
+                _: ?[]const u8,
+                status: *ui_status.Status,
+                _: bool,
+            ) Allocator.Error!bool {
+                try FixedUsage.fill(ctx, arena, status);
+                return true;
+            }
+        };
+        t.host.core = .{ .ctx = &fixed, .fill_usage = Fixed.fill };
         try t.loadClean("assert(jig.usage().input == 0 and jig.usage().context == nil)");
         fixed.status.usage = .{ .input = 20, .output = 400, .cache_read = 75, .cache_write = 5 };
         fixed.status.cost = .{ .usd = 0.5, .unpriced = 1 };
@@ -17519,6 +17551,7 @@ test "the type definitions have an entry for every function of jig" {
         try testing.expect(std.mem.find(u8, types, "\njig.time = ") != null);
         try testing.expect(std.mem.find(u8, types, "\njig.async = ") != null);
         try testing.expect(std.mem.find(u8, types, "\njig.store = ") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig.jobs = ") != null);
         try testing.expect(std.mem.find(u8, types, "\njig.models = ") != null);
         try testing.expect(std.mem.find(u8, types, "\njig.json.null") != null);
         try testing.expect(std.mem.find(u8, types, "\njig.paths = ") != null);
@@ -17569,7 +17602,7 @@ test "the type definitions have an entry for every function of jig" {
             \\for _ in pairs(jig.platform) do count = count + 1 end
             \\assert(count == 2, count)
         , .{
-            functions.len + 14 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 2,
+            functions.len + 15 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 2,
             json_functions.len + 1,
             ui_functions.len + 1,
             ui_surfaces_functions.len,
@@ -19633,7 +19666,7 @@ test "timers registered before startBackground do not fire until startBackground
     }
 }
 
-test "ctx.vars reads and writes only the variables of the context's agent" {
+test "jig.vars reads and writes agent variables when agent is specified" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
@@ -19645,13 +19678,20 @@ test "ctx.vars reads and writes only the variables of the context's agent" {
 
         const Self = @This();
 
-        fn of(ctx: *anyopaque, agent: []const u8) *Vars {
+        fn of(ctx: *anyopaque, agent: []const u8) Host.CoreHooks.AgentVarError!*Vars {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            return if (std.mem.eql(u8, agent, "s")) &self.root else &self.child;
+            if (protocol.matchesAgentId("s", agent)) return &self.root;
+            if (protocol.matchesAgentId("s/1", agent)) return &self.child;
+            return error.UnknownAgent;
         }
 
-        fn get(ctx: *anyopaque, arena: Allocator, agent: []const u8, name: []const u8) Allocator.Error!?[]const u8 {
-            return of(ctx, agent).get(arena, name);
+        fn get(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            name: []const u8,
+        ) Host.CoreHooks.AgentVarError!?[]const u8 {
+            return (try of(ctx, agent)).get(arena, name);
         }
 
         fn set(
@@ -19660,14 +19700,15 @@ test "ctx.vars reads and writes only the variables of the context's agent" {
             name: []const u8,
             json: ?[]const u8,
             persist: bool,
-        ) Allocator.Error!void {
+        ) Host.CoreHooks.AgentVarError!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
+            const target = try of(ctx, agent);
             if (persist) self.persisted = true;
-            try of(ctx, agent).set(name, json, persist);
+            try target.set(name, json, persist);
         }
 
-        fn list(ctx: *anyopaque, arena: Allocator, agent: []const u8) Allocator.Error![]const u8 {
-            return of(ctx, agent).snapshot(arena);
+        fn list(ctx: *anyopaque, arena: Allocator, agent: []const u8) Host.CoreHooks.AgentVarError![]const u8 {
+            return (try of(ctx, agent)).snapshot(arena);
         }
     };
     var fake: Agents = .{
@@ -19676,6 +19717,18 @@ test "ctx.vars reads and writes only the variables of the context's agent" {
     };
     defer fake.root.deinit();
     defer fake.child.deinit();
+
+    try t.loadClean(
+        \\assert(jig.vars.set("pre_core", "ok") == true)
+        \\assert(jig.vars.get("pre_core") == "ok")
+        \\local v, err = jig.vars.get("x", { agent = "s" })
+        \\assert(v == nil and err == "no active session")
+        \\local ok, serr = jig.vars.set("x", 1, { agent = "s" })
+        \\assert(ok == nil and serr == "no active session")
+        \\local l, lerr = jig.vars.list({ agent = "s" })
+        \\assert(l == nil and lerr == "no active session")
+    );
+
     t.host.core = .{
         .ctx = &fake,
         .agent_var = Agents.get,
@@ -19684,33 +19737,41 @@ test "ctx.vars reads and writes only the variables of the context's agent" {
     };
 
     try t.loadClean(
-        \\jig.vars.set("shared", "session")
+        \\assert(jig.vars.set("shared", "session") == true)
         \\jig.on("turn_start", function(ctx)
         \\  if not ctx.agent then
-        \\    jig.vars.set("without_agent", ctx.vars == nil)
+        \\    jig.vars.set("without_agent", true)
         \\    return
         \\  end
-        \\  assert(ctx.vars.get("shared") == nil)
-        \\  assert(next(ctx.vars.list()) == nil)
-        \\  ctx.vars.set("phase", { ctx.agent.id, 1 })
-        \\  ctx.vars.set("gone", 1)
-        \\  ctx.vars.set("gone", nil)
-        \\  ctx.vars.set("nulled", 1)
-        \\  ctx.vars.set("nulled", jig.json.null)
-        \\  assert(ctx.vars.get("nulled") == nil)
-        \\  assert(ctx.vars.get("phase")[2] == 1)
-        \\  assert(ctx.vars.list().phase[2] == 1 and ctx.vars.list().gone == nil and ctx.vars.list().nulled == nil)
-        \\  assert(not pcall(ctx.vars.set, "phase", 1, { keep = true }))
-        \\  assert(not pcall(ctx.vars.get, 1))
-        \\  assert(not pcall(ctx.vars.set, "\xff", 1))
-        \\  assert(not pcall(jig.vars.set, "\xff", 1))
-        \\  assert(not pcall(ctx.vars.get, "\xff"))
-        \\  assert(not pcall(jig.vars.get, "\xff"))
-        \\  ctx.vars.set("checked", true)
+        \\  local opts = { agent = ctx.agent.id }
+        \\  assert(jig.vars.get("shared", opts) == nil)
+        \\  assert(next(jig.vars.list(opts)) == nil)
+        \\  assert(jig.vars.set("phase", { ctx.agent.id, 1 }, opts) == true)
+        \\  assert(jig.vars.set("gone", 1, opts) == true)
+        \\  assert(jig.vars.set("gone", nil, opts) == true)
+        \\  assert(jig.vars.set("nulled", 1, opts) == true)
+        \\  assert(jig.vars.set("nulled", jig.json.null, opts) == true)
+        \\  assert(jig.vars.get("nulled", opts) == nil)
+        \\  assert(jig.vars.get("phase", opts)[2] == 1)
+        \\  local listed = jig.vars.list(opts)
+        \\  assert(listed.phase[2] == 1 and listed.gone == nil and listed.nulled == nil)
+        \\  assert(not pcall(jig.vars.set, "phase", 1, { agent = ctx.agent.id, keep = true }))
+        \\  assert(not pcall(jig.vars.get, 1, opts))
+        \\  assert(not pcall(jig.vars.get, "phase", { agent = ctx.agent.id, persist = true }))
+        \\  assert(not pcall(jig.vars.list, { persist = true }))
+        \\  assert(not pcall(jig.vars.set, "\xff", 1, opts))
+        \\  assert(not pcall(jig.vars.get, "\xff", opts))
+        \\  assert(jig.vars.set("checked", true, opts) == true)
+        \\  local mv, merr = jig.vars.get("x", { agent = "missing" })
+        \\  assert(mv == nil and merr == "unknown agent missing")
+        \\  local mo, mserr = jig.vars.set("x", 1, { agent = "" })
+        \\  assert(mo == nil and mserr == "unknown agent")
+        \\  local ml, mlerr = jig.vars.list({ agent = "missing" })
+        \\  assert(ml == nil and mlerr == "unknown agent missing")
         \\end)
         \\jig.on("turn_end", function(ctx)
-        \\  ctx.vars.set("phase", nil)
-        \\  ctx.vars.set("ticket", "T-1", { persist = true })
+        \\  jig.vars.set("phase", nil, { agent = ctx.agent.id })
+        \\  jig.vars.set("ticket", "T-1", { agent = "/1", persist = true })
         \\end)
     );
     const made = t.builder.registry();
@@ -19722,7 +19783,7 @@ test "ctx.vars reads and writes only the variables of the context's agent" {
     made.turnStart(.{ .agent_id = "s", .agent = &agent }, null, null);
     made.turnStart(.{ .agent_id = "s/1", .agent = &agent }, null, null);
     try testing.expect(!fake.persisted);
-    made.turnEnd(.{ .agent_id = "s/1" }, null);
+    made.turnEnd(.{ .agent_id = "s/1", .agent = &agent }, null);
 
     const root = try fake.root.snapshot(testing.allocator);
     defer testing.allocator.free(root);
@@ -20153,11 +20214,12 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
             fn fill(
                 _: *anyopaque,
                 arena: Allocator,
-                agent: []const u8,
+                target_agent: ?[]const u8,
                 status: *ui_status.Status,
                 agent_only: bool,
             ) Allocator.Error!bool {
                 _ = agent_only;
+                const agent = target_agent orelse "tree-a";
                 if (std.mem.eql(u8, agent, "tree-a")) {
                     status.usage = .{ .input = 100, .output = 25, .cache_read = 50, .cache_write = 10 };
                     status.cost = .{ .usd = 0.25, .unpriced = 0 };
@@ -20180,25 +20242,21 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
             }
         };
         var trees: TwoTrees = .{};
-        t.host.core = .{ .ctx = &trees, .send = TwoTrees.send, .fill_agent_usage = TwoTrees.fill };
+        t.host.core = .{ .ctx = &trees, .send = TwoTrees.send, .fill_usage = TwoTrees.fill };
 
         try t.loadClean(
-            \\ui_usage = "unset"
             \\got = {}
-            \\jig.on("ui_attach", function(ctx)
-            \\  ui_usage = ctx.usage()
-            \\end)
             \\jig.on("turn_end", function(ctx)
-            \\  assert(ctx.records == nil and ctx.send == nil)
             \\  assert(not pcall(ctx.post, { name = "x", data = {} }))
             \\  assert(not pcall(ctx.post, { name = "jig.x", data = {} }))
-            \\  assert(not pcall(ctx.usage, "invalid"))
-            \\  assert(not pcall(ctx.usage, "agent"))
-            \\  assert(not pcall(ctx.usage, { include_children = "no" }))
-            \\  assert(not pcall(ctx.usage, { bogus = true }))
-            \\  assert(ctx.usage({ include_children = false }) ~= nil or ctx.agent.id == "gone")
+            \\  assert(not pcall(jig.usage, "invalid"))
+            \\  assert(not pcall(jig.usage, "agent"))
+            \\  assert(not pcall(jig.usage, { include_children = "no" }))
+            \\  assert(not pcall(jig.usage, { bogus = true }))
+            \\  local self_u, self_err = jig.usage({ agent = ctx.agent.id, include_children = false })
+            \\  assert(self_u ~= nil or (ctx.agent.id == "gone" and self_err == "unknown agent gone"))
             \\  ctx.post({ name = "test.sample", data = ctx.agent.id })
-            \\  got[ctx.agent.id] = ctx.usage()
+            \\  got[ctx.agent.id] = jig.usage({ agent = ctx.agent.id })
             \\end)
         );
         _ = try t.uiOptions();
@@ -20209,7 +20267,6 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
 
         try testing.expectEqual(3, trees.count);
         try t.loadClean(
-            \\assert(ui_usage == nil)
             \\assert(got["tree-a"].input == 100 and got["tree-a"].output == 25)
             \\assert(got["tree-a"].context.tokens == 12000 and got["tree-a"].context.window == 20000)
             \\assert(got["tree-a"].models["p/a"].input == 100)
@@ -20679,7 +20736,7 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
                 fn fillUsage(
                     ctx: *anyopaque,
                     _: Allocator,
-                    _: []const u8,
+                    _: ?[]const u8,
                     status: *ui_status.Status,
                     agent_only: bool,
                 ) Allocator.Error!bool {
@@ -20711,7 +20768,7 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
             var fake: FakeCore = .{ .io = io };
             t.host.core = .{
                 .ctx = &fake,
-                .fill_agent_usage = FakeCore.fillUsage,
+                .fill_usage = FakeCore.fillUsage,
                 .agent_metadata = FakeCore.metadata,
                 .compact = FakeCore.compact,
             };

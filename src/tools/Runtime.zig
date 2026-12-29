@@ -128,31 +128,29 @@ pub const VTable = struct {
     fill_usage: ?*const fn (
         ptr: *anyopaque,
         agent_id: []const u8,
+        target_agent: ?[]const u8,
         arena: Allocator,
         status: *ui_status.Status,
         agent_only: bool,
     ) Allocator.Error!bool = null,
+    list_jobs: ?*const fn (
+        ptr: *anyopaque,
+        agent_id: []const u8,
+        target_agent: ?[]const u8,
+        include_children: bool,
+        arena: Allocator,
+    ) Allocator.Error!?[]const tool_mod.Jobs.Summary = null,
+    get_job: ?*const fn (
+        ptr: *anyopaque,
+        id: u32,
+        arena: Allocator,
+    ) Allocator.Error!?tool_mod.Jobs.Inspect = null,
     send: ?*const fn (
         ptr: *anyopaque,
         agent_id: []const u8,
         arena: Allocator,
         post: *const lua.Post,
     ) tool_mod.Result = null,
-    vars_get: ?*const fn (
-        ptr: *anyopaque,
-        arena: Allocator,
-        name: []const u8,
-    ) Allocator.Error!?[]u8 = null,
-    vars_set: ?*const fn (
-        ptr: *anyopaque,
-        name: []const u8,
-        json: ?[]const u8,
-        persist: bool,
-    ) Allocator.Error!void = null,
-    vars_list: ?*const fn (
-        ptr: *anyopaque,
-        arena: Allocator,
-    ) Allocator.Error![]u8 = null,
     surfaces_set: ?*const fn (
         ptr: *anyopaque,
         agent_id: []const u8,
@@ -405,14 +403,53 @@ pub fn readHistory(
     return func(self.ptr, self.agent_id, arena, query);
 }
 
+pub fn hasFillUsage(self: Runtime) bool {
+    return self.vtable.fill_usage != null;
+}
+
 pub fn fillUsage(
     self: Runtime,
     arena: Allocator,
+    target_agent: ?[]const u8,
     status: *ui_status.Status,
     agent_only: bool,
 ) Allocator.Error!bool {
     const func = self.vtable.fill_usage orelse return false;
-    return func(self.ptr, self.agent_id, arena, status, agent_only);
+    return func(self.ptr, self.agent_id, target_agent, arena, status, agent_only);
+}
+
+pub fn hasJobsApi(self: Runtime) bool {
+    return self.vtable.list_jobs != null or self.direct_jobs != null;
+}
+
+pub fn listJobs(
+    self: Runtime,
+    arena: Allocator,
+    target_agent: ?[]const u8,
+    include_children: bool,
+) Allocator.Error!?[]const tool_mod.Jobs.Summary {
+    if (self.vtable.list_jobs) |func| {
+        return func(self.ptr, self.agent_id, target_agent, include_children, arena);
+    }
+    const jobs_ptr = self.direct_jobs orelse return null;
+    const owner = target_agent orelse self.agent_id;
+    if (owner.len == 0) return null;
+    if (target_agent) |requested| {
+        if (!protocol.matchesAgentId(self.agent_id, requested)) return null;
+    }
+    return try jobs_ptr.list(arena, self.agent_id);
+}
+
+pub fn getJob(
+    self: Runtime,
+    arena: Allocator,
+    id: u32,
+) Allocator.Error!?tool_mod.Jobs.Inspect {
+    if (self.vtable.get_job) |func| {
+        return func(self.ptr, id, arena);
+    }
+    const jobs_ptr = self.direct_jobs orelse return null;
+    return jobs_ptr.inspectById(arena, id);
 }
 
 pub fn hasSend(self: Runtime) bool {
@@ -422,21 +459,6 @@ pub fn hasSend(self: Runtime) bool {
 pub fn send(self: Runtime, arena: Allocator, post: *const lua.Post) tool_mod.Result {
     const func = self.vtable.send orelse return tool_mod.plainResult(arena, "not sent: unavailable", true);
     return func(self.ptr, self.agent_id, arena, post);
-}
-
-pub fn varsGet(self: Runtime, arena: Allocator, name: []const u8) Allocator.Error!?[]u8 {
-    const func = self.vtable.vars_get orelse return null;
-    return func(self.ptr, arena, name);
-}
-
-pub fn varsSet(self: Runtime, name: []const u8, json: ?[]const u8, persist: bool) Allocator.Error!void {
-    const func = self.vtable.vars_set orelse return;
-    return func(self.ptr, name, json, persist);
-}
-
-pub fn varsList(self: Runtime, arena: Allocator) Allocator.Error![]u8 {
-    const func = self.vtable.vars_list orelse return &.{};
-    return func(self.ptr, arena);
 }
 
 pub fn surfacesSet(self: Runtime, id: []const u8, spec: ?SurfaceSpec) anyerror!void {

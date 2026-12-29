@@ -2006,6 +2006,7 @@ pub fn pushJobInfo(
         null;
     lua.push(state, .{
         .id = summary.id,
+        .agent = if (summary.agent_id.len > 0) summary.agent_id else null,
         .tool = protocol.dottedToolName(arena, summary.tool) catch outOfMemory(state),
         .label = summary.label,
         .progress = summary.progress,
@@ -2381,10 +2382,22 @@ pub fn pushPostResult(state: State, result: tools.Result) c_int {
 
 /// Reads the optional table `{ include_children?: boolean }` at index 1.
 /// Returns whether to exclude the descendants of the agent.
-pub fn parseUsageOptions(state: State, comptime who: []const u8, arena: std.mem.Allocator) bool {
-    const Fields = struct { include_children: bool = true };
-    const fields = lua.read(state, ?Fields, arena, 1, .{ .call = who }) orelse return false;
-    return !fields.include_children;
+pub const UsageOptions = struct {
+    agent: ?[]const u8 = null,
+    include_children: bool = true,
+};
+
+pub fn parseUsageOptions(state: State, comptime who: []const u8, arena: std.mem.Allocator) UsageOptions {
+    return lua.read(state, ?UsageOptions, arena, 1, .{ .call = who }) orelse .{};
+}
+
+pub const JobsListOptions = struct {
+    agent: ?[]const u8 = null,
+    include_children: bool = false,
+};
+
+pub fn parseJobsListOptions(state: State, comptime who: []const u8, arena: std.mem.Allocator) JobsListOptions {
+    return lua.read(state, ?JobsListOptions, arena, 1, .{ .call = who }) orelse .{};
 }
 
 /// Raises unless `name` is a valid extension/client post name (`namespace.name`,

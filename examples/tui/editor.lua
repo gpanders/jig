@@ -13,7 +13,7 @@ jig.on("turn_start", function(ctx)
   local id = ctx.agent.id
   local started = ctx.now
   local function tick(c)
-    c.vars.set("elapsed", format(math.max(0, math.floor(c.now - started))))
+    jig.vars.set("elapsed", format(math.max(0, math.floor(c.now - started))), { agent = id })
     timers[id] = c.after(1, tick)
   end
   if timers[id] then timers[id]:cancel() end
@@ -24,7 +24,7 @@ local function clear(ctx)
   local id = ctx.agent.id
   if timers[id] then timers[id]:cancel() end
   timers[id] = nil
-  ctx.vars.set("elapsed", nil)
+  jig.vars.set("elapsed", nil, { agent = id })
 end
 
 jig.on("turn_end", clear)

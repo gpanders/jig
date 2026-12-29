@@ -195,6 +195,47 @@ pub const Core = struct {
             }
             return null;
         }
+
+        pub fn resolveAgent(self: *const StatusState, root: *Session, agent: ?[]const u8) ?*Session {
+            const target = agent orelse return root;
+            if (target.len == 0) return null;
+            for (self.sessions.items) |session| {
+                if (protocol.matchesAgentId(session.agentId(), target)) return session;
+            }
+            return null;
+        }
+
+        pub fn isDescendantOf(
+            self: *const StatusState,
+            root: *Session,
+            session: *const Session,
+            ancestor_id: []const u8,
+        ) bool {
+            var current_caller = session.caller;
+            while (current_caller) |caller_id| {
+                if (std.mem.eql(u8, caller_id, ancestor_id)) return true;
+                const parent = self.sessionWith(root, caller_id) orelse return false;
+                current_caller = parent.caller;
+            }
+            return false;
+        }
+
+        pub fn collectSubtreeIds(
+            self: *const StatusState,
+            root: *Session,
+            arena: std.mem.Allocator,
+            target: *const Session,
+        ) std.mem.Allocator.Error![]const []const u8 {
+            const target_id = target.agentId();
+            var ids: std.ArrayList([]const u8) = .empty;
+            try ids.append(arena, try arena.dupe(u8, target_id));
+            for (self.sessions.items) |session| {
+                if (session == target) continue;
+                if (!self.isDescendantOf(root, session, target_id)) continue;
+                try ids.append(arena, try arena.dupe(u8, session.agentId()));
+            }
+            return ids.items;
+        }
     };
 
     pub const PlacesState = struct {
@@ -1475,9 +1516,20 @@ pub const Core = struct {
         status: *ui_status.Status,
         agent_only: bool,
     ) std.mem.Allocator.Error!bool {
+        const target: ?[]const u8 = if (agent.len == 0) null else agent;
+        return self.fillUsageFor(arena, target, status, agent_only);
+    }
+
+    pub fn fillUsageFor(
+        self: *Core,
+        arena: std.mem.Allocator,
+        target_agent: ?[]const u8,
+        status: *ui_status.Status,
+        agent_only: bool,
+    ) std.mem.Allocator.Error!bool {
         const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
-        const session = status_guard.value.sessionWith(&self.root, agent) orelse return false;
+        const session = status_guard.value.resolveAgent(&self.root, target_agent) orelse return false;
         const entries = status_guard.value.models;
         const used = if (agent_only) session.agent_used else session.used;
         status.usage = meter.totalOf(used);
@@ -1495,6 +1547,37 @@ pub const Core = struct {
         const last = session.last orelse return true;
         if (last.context_window > 0) status.context = .{ .tokens = last.context_tokens, .window = last.context_window };
         return true;
+    }
+
+    pub fn listJobs(
+        self: *Core,
+        arena: std.mem.Allocator,
+        target_agent: ?[]const u8,
+        include_children: bool,
+    ) std.mem.Allocator.Error!?[]const Jobs.Summary {
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        const ids = blk: {
+            const status_guard = self.status.lock(self.io);
+            defer status_guard.unlock(self.io);
+            const session = status_guard.value.resolveAgent(&self.root, target_agent) orelse return null;
+            if (include_children) {
+                break :blk try status_guard.value.collectSubtreeIds(&self.root, scratch, session);
+            }
+            const single = try scratch.alloc([]const u8, 1);
+            single[0] = try scratch.dupe(u8, session.agentId());
+            break :blk single;
+        };
+        return try self.jobs.listForAgents(arena, ids);
+    }
+
+    pub fn getJob(
+        self: *Core,
+        arena: std.mem.Allocator,
+        id: u32,
+    ) std.mem.Allocator.Error!?Jobs.Inspect {
+        return self.jobs.inspectById(arena, id);
     }
 
     /// A report of `agent`'s last request and context size, and of the
@@ -1831,6 +1914,8 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .titled = id }) catch unreachable;
     }
 
+    pub const AgentVarError = error{ UnknownAgent, OutOfMemory };
+
     /// Sets the variable `name` of `agent` to the JSON text `json`, or removes
     /// it when `json` is null. `persist` saves the value in the agent's
     /// journal. Does nothing when no agent has that id. Safe from any task.
@@ -1841,16 +1926,52 @@ pub const Core = struct {
         json: ?[]const u8,
         persist: bool,
     ) error{OutOfMemory}!void {
+        self.setAgentVarChecked(agent, name, json, persist) catch |err| switch (err) {
+            error.UnknownAgent => return,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+
+    pub fn setAgentVarChecked(
+        self: *Core,
+        agent: []const u8,
+        name: []const u8,
+        json: ?[]const u8,
+        persist: bool,
+    ) AgentVarError!void {
         const id = blk: {
             const status_guard = self.status.lock(self.io);
             defer status_guard.unlock(self.io);
-            const session = status_guard.value.sessionWith(&self.root, agent) orelse return;
+            const session = status_guard.value.resolveAgent(&self.root, agent) orelse return error.UnknownAgent;
             const id_copy = try self.gpa.dupe(u8, session.agentId());
             errdefer self.gpa.free(id_copy);
             try session.vars.set(name, json, persist);
             break :blk id_copy;
         };
         _ = self.postEvent(.{ .agent_published = id });
+    }
+
+    pub fn getAgentVar(
+        self: *Core,
+        gpa: std.mem.Allocator,
+        agent: []const u8,
+        name: []const u8,
+    ) AgentVarError!?[]u8 {
+        const status_guard = self.status.lock(self.io);
+        defer status_guard.unlock(self.io);
+        const session = status_guard.value.resolveAgent(&self.root, agent) orelse return error.UnknownAgent;
+        return session.vars.get(gpa, name);
+    }
+
+    pub fn listAgentVars(
+        self: *Core,
+        gpa: std.mem.Allocator,
+        agent: []const u8,
+    ) AgentVarError![]u8 {
+        const status_guard = self.status.lock(self.io);
+        defer status_guard.unlock(self.io);
+        const session = status_guard.value.resolveAgent(&self.root, agent) orelse return error.UnknownAgent;
+        return session.vars.snapshot(gpa);
     }
 
     /// Returns a copy of `agent`'s variable `name` as JSON text, or null when
@@ -27040,10 +27161,29 @@ test "an agent's usage counts its child agents' and keeps its own context size" 
         var status: ui_status.Status = .{ .model = "", .cwd = "" };
         try testing.expect(try harness.core.fillAgentUsage(arena, child, &status));
         try testing.expectEqual(7, status.usage.input);
+        try testing.expect(try harness.core.fillUsageFor(arena, "/1", &status, false));
+        try testing.expectEqual(7, status.usage.input);
         try testing.expect(try harness.core.fillAgentUsage(arena, root, &status));
+        try testing.expectEqual(627, status.usage.input);
+        try testing.expect(try harness.core.fillUsageFor(arena, "/0", &status, false));
         try testing.expectEqual(627, status.usage.input);
         try testing.expect(try harness.core.fillScopedUsage(arena, root, &status, true));
         try testing.expectEqual(620, status.usage.input);
+        try testing.expect(!(try harness.core.fillUsageFor(arena, "", &status, false)));
+        try testing.expect(!(try harness.core.fillUsageFor(arena, "missing", &status, false)));
+
+        try harness.core.setAgentVarChecked("/0", "scope", "\"root\"", false);
+        try harness.core.setAgentVarChecked("/1", "scope", "\"child\"", false);
+        try testing.expectEqualStrings("\"root\"", (try harness.core.getAgentVar(arena, "/0", "scope")).?);
+        try testing.expectEqualStrings("\"child\"", (try harness.core.getAgentVar(arena, "/1", "scope")).?);
+        try testing.expectEqualStrings("{\"scope\":\"child\"}", try harness.core.listAgentVars(arena, "/1"));
+        try testing.expectError(error.UnknownAgent, harness.core.getAgentVar(arena, "", "scope"));
+        try testing.expectError(error.UnknownAgent, harness.core.setAgentVarChecked("missing", "scope", "1", false));
+        try testing.expectError(error.UnknownAgent, harness.core.listAgentVars(arena, "missing"));
+
+        try testing.expectEqual(@as(?[]const Jobs.Summary, null), try harness.core.listJobs(arena, "", false));
+        try testing.expectEqual(@as(?[]const Jobs.Summary, null), try harness.core.listJobs(arena, "missing", true));
+        try testing.expect((try harness.core.listJobs(arena, "/0", true)).?.len >= 0);
     }
 }
 
@@ -30964,8 +31104,6 @@ test "retained tools.Runtime gates Lua runtime and Store calls safely after core
         try retained.storeSet("k", "{\"v\":1}");
         try testing.expectEqualStrings("{\"v\":1}", (try retained.storeGet(arena, "k")).?);
         try testing.expectEqual(@as(usize, 1), (try retained.storeKeys(arena, null)).len);
-        try retained.varsSet("flag", "true", false);
-        try testing.expectEqualStrings("true", (try retained.varsGet(arena, "flag")).?);
         try testing.expect((try retained.agentsList(arena)).len >= 1);
     }
     defer retained.release();
@@ -30981,10 +31119,9 @@ test "retained tools.Runtime gates Lua runtime and Store calls safely after core
     try testing.expectEqual(@as(usize, 0), (try retained.agentsDefs(arena)).len);
     try testing.expectEqual(@as(?Journal.HistoryPage, null), try retained.readHistory(arena, .{}));
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    try testing.expect(!(try retained.fillUsage(arena, &status, false)));
-    try testing.expectEqual(@as(?[]u8, null), try retained.varsGet(arena, "flag"));
-    try retained.varsSet("flag", "false", false);
-    try testing.expectEqual(@as(usize, 0), (try retained.varsList(arena)).len);
+    try testing.expect(!(try retained.fillUsage(arena, null, &status, false)));
+    try testing.expectEqual(@as(?[]const Jobs.Summary, null), try retained.listJobs(arena, null, false));
+    try testing.expectEqual(@as(?Jobs.Inspect, null), try retained.getJob(arena, 1));
 
     const chat_out = retained.modelText(arena, .{ .system = "", .messages = &.{} });
     try testing.expect(chat_out == .err);
