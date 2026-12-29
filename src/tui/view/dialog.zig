@@ -697,15 +697,13 @@ fn matches(options: []const Option, filter: []const u8, index: u32) bool {
     if (filter.len == 0) return true;
     const option = options[index];
     var tokens = std.mem.tokenizeAny(u8, filter, " \t");
-    var any_token = false;
     while (tokens.next()) |token| {
-        any_token = true;
         const hit = std.ascii.findIgnoreCase(option.label, token) != null or
             std.ascii.findIgnoreCase(option.detail, token) != null or
             std.ascii.findIgnoreCase(option.hint, token) != null;
         if (!hit) return false;
     }
-    return any_token or true;
+    return true;
 }
 
 fn matchRank(option: Option, trimmed: []const u8) u8 {
