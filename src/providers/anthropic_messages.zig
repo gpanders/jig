@@ -384,6 +384,10 @@ const StateItem = union(enum) {
     const TextRange = struct {
         start: usize,
         len: usize,
+
+        fn of(self: TextRange, text: []const u8) []const u8 {
+            return text[self.start..][0..self.len];
+        }
     };
 };
 
@@ -607,10 +611,15 @@ const ephemeral = .{ .type = "ephemeral" };
 fn hasContent(scratch: Allocator, message: provider.Message, model: *const models.Entry, keep_thinking: bool) bool {
     return switch (message) {
         .user => |prompt| prompt.text.len > 0 or prompt.images.len > 0,
-        .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0 or
+        .assistant => |assistant| !isBlank(assistant.text) or assistant.tool_calls.len > 0 or
             (keep_thinking and thinkingInfo(scratch, assistant, model).has_thinking),
         .tool_result, .post, .summary => true,
     };
+}
+
+/// The API rejects a text block that holds only whitespace.
+fn isBlank(text: []const u8) bool {
+    return std.mem.trim(u8, text, &std.ascii.whitespace).len == 0;
 }
 
 fn validTextRanges(items: []const StateItem, text: []const u8) usize {
@@ -650,7 +659,7 @@ fn writeAssistant(
     cache: bool,
 ) chaining.Error!void {
     if (http.stateItems(assistant, model).len == 0) {
-        if (assistant.text.len > 0) {
+        if (!isBlank(assistant.text)) {
             try writeText(json, &.{assistant.text}, cache and assistant.tool_calls.len == 0);
         }
         for (assistant.tool_calls, 1..) |call, count| {
@@ -664,15 +673,17 @@ fn writeAssistant(
     defer iter.deinit();
     while (iter.next()) |item| try parsed_items.append(scratch, item);
 
-    const text_blocks = validTextRanges(parsed_items.items, assistant.text);
-    const use_text_markers = text_blocks > 0;
-    const total_text_blocks: usize = if (use_text_markers)
-        text_blocks
-    else
-        @intFromBool(assistant.text.len > 0);
+    const use_text_markers = validTextRanges(parsed_items.items, assistant.text) > 0;
+    var total_text_blocks: usize = 0;
+    if (use_text_markers) {
+        for (parsed_items.items) |item| switch (item) {
+            .text => |range| total_text_blocks += @intFromBool(!isBlank(range.of(assistant.text))),
+            else => {},
+        };
+    } else total_text_blocks = @intFromBool(!isBlank(assistant.text));
     const total_cacheable = total_text_blocks + assistant.tool_calls.len;
     var cacheable_written: usize = 0;
-    var text_written = assistant.text.len == 0;
+    var text_written = isBlank(assistant.text);
     var calls_written: usize = 0;
 
     for (parsed_items.items) |item| switch (item) {
@@ -682,10 +693,12 @@ fn writeAssistant(
             json.endWriteRaw();
         },
         .text => |range| if (use_text_markers) {
+            const text = range.of(assistant.text);
+            if (isBlank(text)) continue;
             cacheable_written += 1;
             try writeText(
                 json,
-                &.{assistant.text[range.start..][0..range.len]},
+                &.{text},
                 cache and cacheable_written == total_cacheable,
             );
             text_written = true;
@@ -729,7 +742,7 @@ fn writeBlocks(
     switch (message) {
         .user => |prompt| {
             const sends = prompt.sendsImages(model);
-            const has_text = std.mem.trim(u8, prompt.text, &std.ascii.whitespace).len > 0;
+            const has_text = !isBlank(prompt.text);
             if (sends) for (prompt.images, 0..) |image, index| try writeImage(
                 json,
                 image,
@@ -1341,6 +1354,56 @@ test "the body leaves out an empty system prompt, empty text and a reply without
             "\"cache_control\":{\"type\":\"ephemeral\"}}]}]",
         body.get("messages").?,
     );
+}
+
+test "whitespace-only text of a reply is not sent" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const calls = [_]provider.ToolCall{.{ .id = "t1", .name = "read", .args_json = "{}" }};
+    const tool_use = "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read\",\"input\":{}," ++
+        "\"cache_control\":{\"type\":\"ephemeral\"}}";
+    const thinking = "{\"type\":\"thinking\",\"thinking\":\"hm\",\"signature\":\"sig\"}";
+    const cases = [_]struct { text: []const u8, state: ?[]const u8, sent: []const u8 }{
+        .{ .text = "\n\n", .state = null, .sent = tool_use },
+        .{
+            .text = "\n\n",
+            .state = "[" ++ thinking ++ ",{\"type\":\"text\",\"start\":0,\"len\":2}," ++
+                "{\"type\":\"tool_use\",\"id\":\"t1\"}]",
+            .sent = thinking ++ "," ++ tool_use,
+        },
+        .{
+            .text = "\n\n",
+            .state = "[" ++ thinking ++ "]",
+            .sent = thinking ++ "," ++ tool_use,
+        },
+    };
+    for (cases) |case| {
+        const messages = [_]provider.Message{
+            .{ .user = .{ .text = "a" } },
+            .{ .assistant = .{ .text = " \n", .tool_calls = &.{} } },
+            .{ .user = .{ .text = "b" } },
+            .{ .assistant = .{
+                .text = case.text,
+                .tool_calls = &calls,
+                .state = if (case.state) |json|
+                    .{ .shape = .anthropic_messages, .model = "fake/claude", .json = json }
+                else
+                    null,
+            } },
+            .{ .user = .{ .text = "c" } },
+        };
+        const body = try http.bodyOf(
+            @This(),
+            arena,
+            .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model },
+        );
+        const sent = body.get("messages").?.array.items;
+        try testing.expectEqual(3, sent.len);
+        const expected = try arena.print("{{\"role\":\"assistant\",\"content\":[{s}]}}", .{case.sent});
+        try expectJson(expected, sent[1]);
+    }
 }
 
 test "the state of another shape or another model does not go back" {
