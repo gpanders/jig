@@ -190,7 +190,7 @@ pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.R
                 for (assistant.tool_calls) |call| try json.write(.{
                     .id = call.id,
                     .type = "function",
-                    .function = .{ .name = call.name, .arguments = call.args_json },
+                    .function = .{ .name = call.name, .arguments = http.argsObject(call.args_json) },
                 });
                 try json.endArray();
             }
@@ -648,6 +648,24 @@ test "the body holds the model, the system prompt, each message and the tools" {
         try testing.expectEqualStrings(definition.description, function.get("description").?.string);
         try testing.expectEqualStrings("object", function.get("parameters").?.object.get("type").?.string);
     }
+}
+
+test "tool arguments that are not a JSON object are sent as an empty object" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const calls = [_]provider.ToolCall{.{ .id = "c1", .name = "read", .args_json = "{\"path\":" }};
+    var body: std.Io.Writer.Allocating = .init(arena);
+    try writeBody(arena, &body.writer, .{
+        .system = "",
+        .messages = &.{.{ .assistant = .{ .text = "", .tool_calls = &calls } }},
+        .tools = .empty,
+        .model = &test_model,
+    });
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{});
+    const sent = root.object.get("messages").?.array.items;
+    const call = sent[sent.len - 1].object.get("tool_calls").?.array.items[0];
+    try testing.expectEqualStrings("{}", call.object.get("function").?.object.get("arguments").?.string);
 }
 
 test "a recorded text reply reaches the sink and ends with stop" {
