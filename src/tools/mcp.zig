@@ -10,6 +10,7 @@ const CountingAllocator = @import("../base/CountingAllocator.zig");
 const Latch = @import("../base/Latch.zig");
 const Locked = @import("../base/locked.zig").Locked;
 const owned = @import("../base/owned.zig");
+const paths = @import("../base/paths.zig");
 const Pending = @import("../base/pending.zig").Pending;
 const Signals = @import("../base/Signals.zig");
 const trace = @import("../base/trace.zig");
@@ -145,6 +146,7 @@ pub const Servers = struct {
     io: Io,
     connections: []Connection,
     auth_path: ?[]const u8 = null,
+    listings_dir: ?[]const u8 = null,
     login_timeout: Io.Duration = .fromSeconds(300),
     shutdown_wait: Io.Duration = .fromSeconds(2),
     discover_timeout: Io.Duration = .fromSeconds(10),
@@ -161,6 +163,8 @@ pub const Servers = struct {
 
     pub const Options = struct {
         auth_path: ?[]const u8 = null,
+        /// Directory of the saved tool lists. Null saves none.
+        listings_dir: ?[]const u8 = null,
         login_timeout: Io.Duration = .fromSeconds(300),
         shutdown_wait: Io.Duration = .fromSeconds(2),
         /// Time a server has to reply to `server/discover` before jig sends `initialize`.
@@ -173,6 +177,7 @@ pub const Servers = struct {
 
     const init_tw = tripwire.Module(enum {
         dupe_auth_path,
+        dupe_listings_dir,
         dupe_cwd,
         init_connection,
     }, Allocator.Error);
@@ -200,6 +205,9 @@ pub const Servers = struct {
         try init_tw.check(.dupe_auth_path);
         const auth_path = if (options.auth_path) |p| try gpa.dupe(u8, p) else null;
         errdefer if (auth_path) |p| gpa.free(p);
+        try init_tw.check(.dupe_listings_dir);
+        const listings_dir = if (options.listings_dir) |p| try gpa.dupe(u8, p) else null;
+        errdefer if (listings_dir) |p| gpa.free(p);
         try init_tw.check(.dupe_cwd);
         const cwd = if (options.cwd.len > 0) try gpa.dupe(u8, options.cwd) else "";
         errdefer if (cwd.len > 0) gpa.free(cwd);
@@ -209,6 +217,7 @@ pub const Servers = struct {
             .connections = connections,
             .slots = .init(slots),
             .auth_path = auth_path,
+            .listings_dir = listings_dir,
             .login_timeout = options.login_timeout,
             .shutdown_wait = options.shutdown_wait,
             .discover_timeout = options.discover_timeout,
@@ -274,6 +283,7 @@ pub const Servers = struct {
         self.gpa.free(self.slots.inner);
         self.gpa.free(self.connections);
         if (self.auth_path) |p| self.gpa.free(p);
+        if (self.listings_dir) |p| self.gpa.free(p);
         if (self.cwd.len > 0) self.gpa.free(self.cwd);
         self.gpa.destroy(self);
     }
@@ -1056,6 +1066,70 @@ const StdioClient = struct {
     }
 };
 
+/// The tools and events of a server as the server lists them, before the
+/// settings of the server apply.
+const Listing = struct {
+    stateless: bool,
+    instructions: ?[]const u8 = null,
+    tools: []const std.json.Value,
+    /// Null when the events are not known.
+    events: ?[]const std.json.Value = null,
+
+    fn save(self: Listing, arena: Allocator, io: Io, path: []const u8) !void {
+        const text = try std.json.Stringify.valueAlloc(arena, self, .{});
+        const cwd: Io.Dir = .cwd();
+        _ = try cwd.createDirPathStatus(io, Io.Dir.path.dirname(path) orelse ".", .fromMode(0o700));
+        var file = try cwd.createFileAtomic(io, path, .{ .permissions = .fromMode(0o600), .replace = true });
+        defer file.deinit(io);
+        try file.file.writeStreamingAll(io, text);
+        try file.replace(io);
+    }
+
+    /// The path of the saved listing for a server. It depends on the settings
+    /// that select the server and the account, with `${NAME}` references as written.
+    fn filePath(
+        arena: Allocator,
+        dir: []const u8,
+        transport: Transport,
+        expanded_url: ?[]const u8,
+    ) Allocator.Error![]const u8 {
+        const source = switch (transport) {
+            .http => |http| try std.json.Stringify.valueAlloc(arena, .{
+                .url = expanded_url,
+                .headers = http.headers,
+                .client_id = http.oauth.client_id,
+                .scopes = http.oauth.scopes,
+            }, .{}),
+            .stdio => |stdio| try std.json.Stringify.valueAlloc(arena, .{
+                .command = stdio.command,
+                .env = stdio.env,
+                .cwd = stdio.cwd,
+            }, .{}),
+        };
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
+        const name = try arena.print("{s}.json", .{std.fmt.bytesToHex(digest[0..16], .lower)});
+        return Io.Dir.path.join(arena, &.{ dir, name });
+    }
+};
+
+/// The directory of the saved tool lists.
+pub fn listingsDir(
+    arena: Allocator,
+    env: *const std.process.Environ.Map,
+) error{ OutOfMemory, NoHome }![]const u8 {
+    return Io.Dir.path.join(arena, &.{ try paths.cacheDir(arena, env), "mcp" });
+}
+
+/// Deletes the saved tool list of an HTTP server, if there is one.
+pub fn deleteListing(arena: Allocator, io: Io, dir: []const u8, http: HttpTransport, expanded_url: []const u8) !void {
+    const path = try Listing.filePath(arena, dir, .{ .http = http }, expanded_url);
+    Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+}
+
 const Catalog = struct {
     arena_state: std.heap.ArenaAllocator,
     tools: []Tool = &.{},
@@ -1128,6 +1202,10 @@ const Connection = struct {
     visibility: tools.Visibility = .lua,
     collapse: bool = true,
     description: ?[]const u8 = null,
+    /// The `instructions` that the server returned last.
+    instructions: ?[]const u8 = null,
+    /// The file of the saved listing.
+    listing_path: ?[]const u8 = null,
     icon: ?[]const u8 = null,
     /// Why the config cannot be used, before it connects.
     problem: ?[]const u8 = null,
@@ -1231,6 +1309,9 @@ const Connection = struct {
         switch (server.transport) {
             .http => |http| try self.initHttp(arena, http, env),
             .stdio => |stdio_cfg| try self.initStdio(arena, stdio_cfg, env),
+        }
+        if (owner.listings_dir) |dir| {
+            self.listing_path = try Listing.filePath(arena, dir, server.transport, self.url);
         }
     }
 
@@ -1965,12 +2046,11 @@ const Connection = struct {
             if (err != error.UnsupportedVersion) return err;
             return failHttp(diagnostics, "it supports none of jig's MCP protocol versions", .{});
         };
-        if (self.description == null) {
-            if (started.object.get("instructions")) |inst| if (inst == .string) {
-                const trimmed = std.mem.trim(u8, inst.string, " \t\r\n");
-                if (trimmed.len > 0) self.description = try arena.dupe(u8, trimmed);
-            };
-        }
+        if (started.object.get("instructions")) |inst| if (inst == .string) {
+            const trimmed = std.mem.trim(u8, inst.string, " \t\r\n");
+            const known = self.instructions orelse "";
+            if (!std.mem.eql(u8, known, trimmed)) self.instructions = try arena.dupe(u8, trimmed);
+        };
 
         self.events_supported = self.protocol == .stateless and supportsEvents(started);
         const catalog = try self.fetchCatalog(scratch, .{}, diagnostics, challenge_arena, challenge_out);
@@ -1985,6 +2065,72 @@ const Connection = struct {
         challenge_arena: Allocator,
         challenge_out: *?oauth.Challenge,
     ) !*Catalog {
+        var events_failed = false;
+        const listing = try self.fetchListing(
+            scratch,
+            options,
+            diagnostics,
+            challenge_arena,
+            challenge_out,
+            &events_failed,
+        );
+        if (events_failed) self.notify(
+            .err,
+            "MCP server {s}: its events are not available: {s}",
+            .{ self.name, diagnostics.message() },
+        );
+        return self.buildCatalog(scratch, listing);
+    }
+
+    /// Requests the lists of the server and saves them. A failure to list the
+    /// events sets `events_failed`, and nothing is saved.
+    fn fetchListing(
+        self: *Connection,
+        scratch: Allocator,
+        options: RequestOptions,
+        diagnostics: *Diagnostics,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+        events_failed: *bool,
+    ) !Listing {
+        var listing: Listing = .{
+            .stateless = self.protocol == .stateless,
+            .instructions = self.instructions,
+            .tools = try self.listAll("tools", scratch, options, diagnostics, challenge_arena, challenge_out),
+        };
+        if (!listing.stateless or !self.events_supported) {
+            listing.events = &.{};
+        } else if (self.keepsEvents()) {
+            listing.events = self.listAll(
+                "events",
+                scratch,
+                options,
+                diagnostics,
+                challenge_arena,
+                challenge_out,
+            ) catch |err| switch (err) {
+                error.Http, error.MissingScope => {
+                    events_failed.* = true;
+                    return listing;
+                },
+                else => return err,
+            };
+        }
+        if (self.listing_path) |path| listing.save(scratch, self.owner.io, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => {},
+        };
+        return listing;
+    }
+
+    fn keepsEvents(self: *const Connection) bool {
+        return if (self.keep_events) |kept| kept.len > 0 else true;
+    }
+
+    /// The tools of `listing` that the settings of the server allow. Replaces
+    /// the event types.
+    fn buildCatalog(self: *Connection, scratch: Allocator, listing: Listing) !*Catalog {
         const cat = try self.owner.gpa.create(Catalog);
         cat.* = .{ .arena_state = .init(self.owner.gpa) };
         errdefer cat.deinit(self.owner.gpa);
@@ -1992,24 +2138,15 @@ const Connection = struct {
 
         var found: std.ArrayList(Tool) = .empty;
         var remotes: std.ArrayList(Remote) = .empty;
-        for (try self.listAll("tools", scratch, options, diagnostics, challenge_arena, challenge_out)) |item| {
+        for (listing.tools) |item| {
             const tool = try self.toolOf(arena, item) orelse continue;
             try found.append(arena, tool.tool);
             try remotes.append(arena, tool.remote);
         }
-        const want_events = if (self.keep_events) |kept| kept.len > 0 else true;
-        if (self.protocol == .stateless and self.events_supported and want_events) {
-            if (self.listEvents(scratch, options, diagnostics, challenge_arena, challenge_out)) |listed| {
-                try self.addEventTools(arena, scratch, listed, &found, &remotes);
-            } else |err| switch (err) {
-                error.Http, error.MissingScope => self.notify(
-                    .err,
-                    "MCP server {s}: its events are not available: {s}",
-                    .{ self.name, diagnostics.message() },
-                ),
-                else => return err,
-            }
-        }
+        if (listing.events) |listed| if (self.keepsEvents()) {
+            try self.setEvents(listed);
+            try self.addEventTools(arena, scratch, listed, &found, &remotes);
+        };
         cat.tools = found.items;
         cat.remotes = remotes.items;
         cat.by_name = .empty;
@@ -2304,16 +2441,8 @@ const Connection = struct {
         return value == .object;
     }
 
-    /// Replaces the event types with the ones that the server lists now. Returns the list.
-    fn listEvents(
-        self: *Connection,
-        scratch: Allocator,
-        options: RequestOptions,
-        diagnostics: *Diagnostics,
-        challenge_arena: Allocator,
-        challenge_out: *?oauth.Challenge,
-    ) ![]const std.json.Value {
-        const listed = try self.listAll("events", scratch, options, diagnostics, challenge_arena, challenge_out);
+    /// Replaces the event types with the ones in `listed`, a list of `events/list` items.
+    fn setEvents(self: *Connection, listed: []const std.json.Value) Allocator.Error!void {
         var arena_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -2326,7 +2455,6 @@ const Connection = struct {
         defer guard.unlock(self.owner.io);
         guard.value.deinit();
         guard.value.* = .{ .arena_state = arena_state, .by_name = by_name };
-        return listed;
     }
 
     /// Adds a tool for each event type in `listed` that jig can follow.
@@ -2407,12 +2535,18 @@ const Connection = struct {
             },
             .visibility = self.visibility,
             .background = !tools.schema.declaresBackgroundValue(parameters),
-            .namespace_description = self.description,
+            .namespace_description = self.namespaceText(),
             .collapse = self.collapse,
             .icon = self.icon,
             .callback = true,
             .advance = EventWait.step,
         };
+    }
+
+    fn namespaceText(self: *const Connection) ?[]const u8 {
+        if (self.description) |text| return text;
+        const text = self.instructions orelse return null;
+        return if (text.len > 0) text else null;
     }
 
     fn typeObject(arena: Allocator, name: []const u8) Allocator.Error!std.json.ObjectMap {
@@ -2523,7 +2657,7 @@ const Connection = struct {
                 .annotations = try parseAnnotations(arena, item),
                 .visibility = self.visibility,
                 .background = !tools.schema.declaresBackgroundValue(schema),
-                .namespace_description = self.description,
+                .namespace_description = self.namespaceText(),
                 .collapse = self.collapse,
                 .icon = self.icon,
                 .execute = call,
@@ -4229,9 +4363,15 @@ const EventSource = struct {
         self.connection.ensureRunning(null, &diagnostics) catch |err| {
             return self.failure(Subscription.Refreshed, arena, &diagnostics, err);
         };
-        _ = self.connection.listEvents(arena, options, &diagnostics, arena, &challenge) catch |err| {
-            return self.failure(Subscription.Refreshed, arena, &diagnostics, err);
-        };
+        const listed = self.connection.listAll(
+            "events",
+            arena,
+            options,
+            &diagnostics,
+            arena,
+            &challenge,
+        ) catch |err| return self.failure(Subscription.Refreshed, arena, &diagnostics, err);
+        try self.connection.setEvents(listed);
         return if (self.mode()) |found| .{ .mode = found } else .gone;
     }
 
@@ -5719,6 +5859,43 @@ fn connected(io: Io, fake: *const FakeServer, notify: ?tools.Notify, options: Se
     servers.start(notify);
     settled(servers);
     return servers;
+}
+
+test "the list of an MCP server is saved before the server's settings apply" {
+    const io = testing.io;
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.deinit();
+    fake.versions = .stateless;
+    fake.events = "[{\"name\":\"a\",\"delivery\":[\"push\"]}]";
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try Io.Dir.path.join(arena, &.{ tmp.path(), "mcp" });
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const servers = try Servers.init(testing.allocator, io, &.{.{
+        .name = "work",
+        .transport = .{ .http = .{ .url = fake.url() } },
+        .tools = &.{},
+    }}, &env, .{ .listings_dir = dir });
+    defer servers.deinit();
+    servers.start(null);
+    settled(servers);
+    try testing.expectEqual(1, (try servers.dynamic().list(servers, arena)).len);
+
+    const path = servers.connections[0].listing_path.?;
+    const text = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
+    const saved = try std.json.parseFromSliceLeaky(Listing, arena, text, .{});
+    try testing.expect(saved.stateless);
+    try testing.expectEqual(2, saved.tools.len);
+    try testing.expectEqual(1, saved.events.?.len);
+
+    try deleteListing(arena, io, dir, .{ .url = fake.url() }, fake.url());
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, path, .{}));
+    try deleteListing(arena, io, dir, .{ .url = fake.url() }, fake.url());
 }
 
 test "MCP tools of a 2026-07-28 server are listed and called without a session" {

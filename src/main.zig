@@ -566,6 +566,10 @@ pub fn main(start: std.process.Init) !void {
     const servers: ?*mcp.Servers = if (settings.mcp.len > 0)
         try mcp.Servers.init(gpa, io, settings.mcp, init.environ_map, .{
             .auth_path = auth_path,
+            .listings_dir = mcp.listingsDir(arena, init.environ_map) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NoHome => null,
+            },
             .cwd = cwd,
             .sandbox = if (limits) |*found| found else null,
         })

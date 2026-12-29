@@ -32,6 +32,10 @@ pub fn stateDir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, N
     return xdgDir(arena, env, "XDG_STATE_HOME", &.{ ".local", "state" });
 }
 
+pub fn cacheDir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
+    return xdgDir(arena, env, "XDG_CACHE_HOME", &.{".cache"});
+}
+
 pub fn extensionsDir(
     arena: Allocator,
     env: *const Environ.Map,

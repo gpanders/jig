@@ -121,6 +121,12 @@ fn mcpAuthCommand(
     };
 
     if (std.mem.eql(u8, action, "logout")) {
+        if (mcp.listingsDir(arena, env)) |dir| {
+            try mcp.deleteListing(arena, io, dir, http_cfg, valid_url);
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoHome => {},
+        }
         const removed = try auth.removeEntry(gpa, io, auth_path, resource_key);
         if (!removed) {
             try out.print("no credential stored for MCP server {s}\n", .{server_name});

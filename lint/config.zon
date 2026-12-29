@@ -183,6 +183,7 @@
             .{ .path = "tools/bash.zig", .uses = 4 },
             .{ .path = "tools/cd.zig", .uses = 1 },
             .{ .path = "tools/display.zig", .uses = 1 },
+            .{ .path = "tools/mcp.zig", .uses = 2 },
             .{ .path = "tools/read.zig", .uses = 1 },
             .{ .path = "tools/skill.zig", .uses = 1 },
             .{ .path = "tools/tools.zig", .uses = 2 },

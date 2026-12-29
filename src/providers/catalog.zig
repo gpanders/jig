@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const paths = @import("../base/paths.zig");
 const http_client = @import("../net/http.zig");
 const meter = @import("../protocol/meter.zig");
 const config = @import("config.zig");
@@ -22,11 +23,7 @@ pub fn cachePath(
     provider: []const u8,
 ) error{ OutOfMemory, NoHome }![]const u8 {
     const name = try arena.print("{s}.json", .{provider});
-    if (env.get("XDG_CACHE_HOME")) |home| if (home.len > 0) {
-        return Io.Dir.path.join(arena, &.{ home, "jig", "catalogs", name });
-    };
-    const home = env.get("HOME") orelse return error.NoHome;
-    return Io.Dir.path.join(arena, &.{ home, ".cache", "jig", "catalogs", name });
+    return Io.Dir.path.join(arena, &.{ try paths.cacheDir(arena, env), "catalogs", name });
 }
 
 pub const Cached = struct {
