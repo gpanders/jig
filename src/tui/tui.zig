@@ -8227,7 +8227,7 @@ pub const Tui = struct {
         const query = try owned.dupe(self.gpa, protocol.SearchRequest{
             .agent = if (state.wide) null else self.agentOf(self.pane.feed),
             .kinds = kinds[0..count],
-            .text = text[0..@min(text.len, protocol.SearchRequest.max_text_bytes)],
+            .text = text[0..content.cut(text, protocol.SearchRequest.max_text_bytes)],
             .limit = 200,
             .before = if (more) state.cursor else null,
         });
