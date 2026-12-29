@@ -1357,6 +1357,13 @@ pub fn trim(
                 if (record.scope == .session) try putVarEntry(arena, &var_map, record.name, record.value.text);
             },
             .compaction => node.kept = (try parseLine(struct { kept: u32 }, scratch, line)).kept,
+            .tool_result => {
+                const nested = toolResultHasParentCallId(line) orelse nested: {
+                    const result = try parseLine(struct { parent_call_id: ?[]const u8 = null }, scratch, line);
+                    break :nested result.parent_call_id != null;
+                };
+                node.read = !nested;
+            },
             .post => {
                 const Shown = struct { text: []const u8 = "", visibility: Post.Visibility = .both };
                 const post = try parseLine(Shown, scratch, line);
@@ -1388,8 +1395,8 @@ pub fn trim(
     for (branch.items) |id| {
         const node = nodes.items[id];
         switch (node.tag) {
-            .user, .assistant, .tool_result, .event => try live.append(arena, id),
-            .post => if (node.read) try live.append(arena, id),
+            .user, .assistant, .event => try live.append(arena, id),
+            .tool_result, .post => if (node.read) try live.append(arena, id),
             .compaction => {
                 const kept: usize = @min(node.kept, live.items.len);
                 const dropped = live.items.len - kept;
@@ -7238,6 +7245,46 @@ test "trim preserves active assistant state across multiple compactions and skip
     try testing.expectEqualStrings("real prompt", head.sealed.?.preview.?);
     try testing.expectEqual(null, parsed.path[1].assistant.state);
     try testing.expectEqualDeep(@as(?provider.State, s2), parsed.path[kept_reply].assistant.state);
+}
+
+test "trim keeps the provider state of a reply whose tool call has nested calls" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    const state: provider.State = .{ .shape = .anthropic_messages, .json = "\"s\"" };
+    _ = try journal.user(.{ .text = "run" }, 1);
+    const reply = try journal.assistant("fake", .{
+        .text = "",
+        .tool_calls = &.{.{ .id = "c1", .name = "lua", .args_json = "{}" }},
+        .state = state,
+    }, &.{}, 2);
+    for ([_][]const u8{ "n1", "n2" }) |id| {
+        _ = try journal.toolCallRecord(&.{ .call_id = id, .parent_call_id = "c1", .name = "read", .time = 3 });
+        _ = try journal.toolResultRecord(&.{
+            .call_id = id,
+            .parent_call_id = "c1",
+            .is_error = false,
+            .summary = .{},
+            .parts = &plainParts("nested"),
+            .time = 4,
+        });
+    }
+    _ = try journal.toolResult("c1", false, .{}, &plainParts("done"), 5);
+    _ = try journal.compaction("sum", 2, 10, 5, "fake/m", null);
+    journal.close();
+
+    const file = try tmp.dir.openFile(io, test_id ++ extension, .{});
+    defer file.close(io);
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try trim(testing.allocator, io, file, &out.writer);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const parsed = try read(arena_state.allocator(), out.written());
+    try testing.expectEqualDeep(@as(?provider.State, state), parsed.path[reply].assistant.state);
 }
 
 test "compressSession and open preserve file mtime" {
