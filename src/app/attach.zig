@@ -491,7 +491,7 @@ pub fn runUi(
                     .{ .path = try arena.dupe(u8, active.cwd) }
                 else
                     .inherit;
-                const next_args = try flags.coreArgs(arena, exe, args, "", null);
+                const next_args = try flags.newSessionArgs(arena, exe, args);
                 active = pool.openSlot(own_log, .{ .spawn = .{
                     .argv = next_args,
                     .cwd = next_cwd,

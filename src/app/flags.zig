@@ -193,6 +193,16 @@ pub fn coreArgs(
     return argsOf(arena, &.{ exe, "serve", "--stdio" }, args, id, selected);
 }
 
+/// The arguments of a core that starts a new session, whichever session
+/// `args` select.
+pub fn newSessionArgs(
+    arena: std.mem.Allocator,
+    exe: []const u8,
+    args: []const []const u8,
+) ![]const []const u8 {
+    return (try kept(arena, &.{ exe, "serve", "--stdio" }, args, true, false)).items;
+}
+
 pub fn uiArgs(
     arena: std.mem.Allocator,
     exe: []const u8,
@@ -468,6 +478,12 @@ test "initial core gets UI flags while restarted core resumes session and select
     try testing.expectEqualStrings(
         "/bin/jig serve --stdio --model fake --continue --thinking high --session old --no-session",
         try std.mem.join(arena, " ", first),
+    );
+
+    const new_session = try newSessionArgs(arena, "/bin/jig", &args);
+    try testing.expectEqualStrings(
+        "/bin/jig serve --stdio --model fake --thinking high --no-session",
+        try std.mem.join(arena, " ", new_session),
     );
 
     const from_core = try coreArgs(
