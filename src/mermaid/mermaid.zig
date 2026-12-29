@@ -89,7 +89,8 @@ fn parseOnly(comptime header: []const u8) fn (Allocator, []const u8) anyerror!vo
 test "the cost of parsing a diagram grows with the length of the source" {
     const growth = @import("../testing.zig").growth;
     const flowchart_tokens = [_][]const u8{
-        "A --> B\n", "A", "[", "]", "\"", "&", " --> ", "|", "subgraph g\n", "end\n", "%%", "\n", ";", "(",
+        "A --> B\n",    "A",     "[",  "]",  "\"", "&", " --> ", "|", "@{", "}", "shape: cyl,",
+        "subgraph g\n", "end\n", "%%", "\n", ";",  "(",
     };
     const state_tokens = [_][]const u8{
         "A --> B\n", "state A {\n", "}\n", "--\n", "[*]", " : ", "a", "\n", "note right of A\n",
@@ -124,6 +125,7 @@ test "fuzz: any text parses, lays out, and draws" {
         "flowchart TB\n  A[One] --> B(Two)",
         "graph LR\n  subgraph g[T]\n    A & B -.->|x| C{D}\n  end\n  C --> g\n  A --> A",
         "flowchart TD\n  A[\"a<br/>b\"]:::accent ==> B --> C --> A --> C",
+        "flowchart LR\nA@{ shape: cyl, label: \"a\nb\" } e@o--o B\ne@{ animate: true }",
         "stateDiagram-v2\n[*] --> A\nstate A {\n[*] --> B\nB --> B : again\n--\n[*] --> C\n}\nA --> [*]\nB --> A",
         "stateDiagram\nstate f <<fork>>\nf --> A\nf --> B\nnote right of A : hi",
         "sequenceDiagram\nautonumber\nbox Red T\nactor A\nend\nA->>+B: hi\nalt x\nB--xB: self\nelse y\n" ++

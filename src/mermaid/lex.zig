@@ -32,7 +32,46 @@ pub const Lines = struct {
         }
         return null;
     }
+
+    /// Returns the next line like `next`. The line continues while a double
+    /// quote or the attributes of a node (`@{`) are open.
+    pub fn nextOpen(self: *Lines) ?[]const u8 {
+        while (self.rest.index) |start| {
+            const text = self.rest.buffer[start..];
+            const plain = isAccessibility(std.mem.trimStart(u8, text, " \t"));
+            var in_quote = false;
+            var in_attributes = false;
+            var comment: ?usize = null;
+            const end = for (text, 0..) |byte, i| {
+                if (byte == '\n' and !in_quote and !in_attributes) break i;
+                if (plain) continue;
+                if (comment != null) {
+                    if (byte == '\n') comment = null;
+                } else if (byte == '"') {
+                    in_quote = !in_quote;
+                } else if (in_quote) {
+                    continue;
+                } else if (std.mem.startsWith(u8, text[i..], "%%")) {
+                    comment = i;
+                } else if (std.mem.startsWith(u8, text[i..], "@{")) {
+                    in_attributes = true;
+                } else if (byte == '}') {
+                    in_attributes = false;
+                }
+            } else text.len;
+            self.rest.index = if (end < text.len) start + end + 1 else null;
+            const line = trimSpace(text[0 .. comment orelse end]);
+            if (line.len > 0) return line;
+        }
+        return null;
+    }
 };
+
+/// Reports whether `statement` is an accessible title or description. Its text
+/// ends with the line.
+pub fn isAccessibility(statement: []const u8) bool {
+    return std.mem.startsWith(u8, statement, "accTitle:") or std.mem.startsWith(u8, statement, "accDescr:");
+}
 
 pub fn splitLabelLines(arena: Allocator, raw: []const u8) Allocator.Error![]const []const u8 {
     var inner = trimSpace(raw);
@@ -40,6 +79,7 @@ pub fn splitLabelLines(arena: Allocator, raw: []const u8) Allocator.Error![]cons
         (inner[0] == '\'' and inner[inner.len - 1] == '\'')))
     {
         inner = inner[1 .. inner.len - 1];
+        if (inner.len >= 2 and inner[0] == '`' and inner[inner.len - 1] == '`') inner = inner[1 .. inner.len - 1];
     }
 
     var lines: std.ArrayList([]const u8) = .empty;
@@ -158,6 +198,7 @@ fn pushTrimmedLine(
 
 fn matchLineBreak(s: []const u8, pos: usize) ?usize {
     const tail = s[pos..];
+    if (tail[0] == '\n') return 1;
     if (std.mem.startsWith(u8, tail, "\\n")) return 2;
     if (tail[0] == '<') {
         const candidates = [_][]const u8{ "<br/>", "<br />", "<br>", "<BR/>", "<BR />", "<BR>" };

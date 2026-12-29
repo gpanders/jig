@@ -30,7 +30,7 @@ pub fn parse(arena: Allocator, header: []const u8, lines: *lex.Lines, partial: b
     const direction = lex.trimSpace(header[0..direction_end]);
     if (direction.len > 0) builder.direction = graph.Direction.parse(direction) orelse return null;
     try parseLineStatements(&builder, header[direction_end..]);
-    while (lines.next()) |line| {
+    while (lines.nextOpen()) |line| {
         if (builder.unknown) return null;
         try parseLineStatements(&builder, line);
         if (builder.overflowed) return null;
@@ -76,10 +76,10 @@ fn parseStatement(builder: *Builder, stmt: []const u8) Allocator.Error!void {
         return builder.openGroup(parsed.id, parsed.title);
     }
     if (try builder.commonStatement(stmt)) return;
-    if (std.mem.startsWith(u8, stmt, "accTitle:") or std.mem.startsWith(u8, stmt, "accDescr:")) return;
+    if (lex.isAccessibility(stmt)) return;
     if (findArrow(stmt, 0) != null) return parseEdgeChain(builder, stmt);
     if (try parseNodeToken(builder.arena, stmt)) |token| {
-        _ = try builder.ensureNode(token);
+        if (!token.attributes.edge) _ = try addNode(builder, token);
     } else {
         builder.unknown = true;
     }
@@ -112,7 +112,7 @@ fn parseSubgraphHeader(arena: Allocator, rest: []const u8) Allocator.Error!?Subg
 
 fn parseEdgeChain(builder: *Builder, stmt: []const u8) Allocator.Error!void {
     const maybe_arrow = findArrow(stmt, 0) orelse return;
-    const segment = lex.trimSpace(stmt[0..maybe_arrow.start]);
+    const segment = withoutEdgeId(stmt[0..maybe_arrow.start]);
     var cur_ids: [16]u16 = undefined;
     const cur_len = try parseNodeGroup(builder, segment, &cur_ids);
     if (builder.overflowed or cur_len == 0) return;
@@ -133,7 +133,7 @@ fn parseEdgeRest(
     while (true) {
         const next_arrow = findArrow(stmt, arrow.end);
         const target_end = if (next_arrow) |na| na.start else stmt.len;
-        const target_seg = lex.trimSpace(stmt[arrow.end..target_end]);
+        const target_seg = withoutEdgeId(stmt[arrow.end..target_end]);
         var dst_buf: [16]u16 = undefined;
         const dst_len = try parseNodeGroup(builder, target_seg, &dst_buf);
         if (builder.overflowed) return;
@@ -208,13 +208,105 @@ fn appendGroupPart(
         builder.unknown = true;
         return false;
     };
-    const id = (try builder.ensureNode(token)) orelse return true;
+    const id = (try addNode(builder, token)) orelse return true;
     out[count.*] = id;
     count.* += 1;
     return false;
 }
 
-fn parseNodeToken(arena: Allocator, raw: []const u8) Allocator.Error!?Builder.NodeSpec {
+/// Returns the text before an arrow without the ID of the edge, such as `e1@`.
+fn withoutEdgeId(text: []const u8) []const u8 {
+    const segment = lex.trimSpace(text);
+    if (!std.mem.endsWith(u8, segment, "@")) return segment;
+    var end = segment.len - 1;
+    while (end > 0 and isIdChar(segment[end - 1])) end -= 1;
+    return lex.trimSpace(segment[0..end]);
+}
+
+const Token = struct {
+    node: Builder.NodeSpec,
+    attributes: Attributes = .{},
+};
+
+fn addNode(builder: *Builder, token: Token) Allocator.Error!?u16 {
+    const index = (try builder.ensureNode(token.node)) orelse return null;
+    const node = &builder.nodes.items[index];
+    if (token.attributes.lines) |lines| node.lines = lines;
+    if (token.attributes.shape) |shape| node.shape = shape;
+    return index;
+}
+
+/// The attributes between `@{` and `}` after an ID.
+const Attributes = struct {
+    shape: ?graph.Shape = null,
+    lines: ?[]const []const u8 = null,
+    /// True when the ID is the ID of an edge.
+    edge: bool = false,
+
+    const Key = enum { shape, label, icon, img, form, pos, w, h, constraint, view, animate, animation, step, curve };
+
+    /// Returns null when `text` has a key or a shape that is not known.
+    fn parse(arena: Allocator, text: []const u8) Allocator.Error!?Attributes {
+        var attributes: Attributes = .{};
+        var start: usize = 0;
+        while (start < text.len) {
+            var in_quote = false;
+            const end = for (text[start..], start..) |byte, i| {
+                if (byte == '"') in_quote = !in_quote;
+                if (!in_quote and (byte == ',' or byte == '\n')) break i;
+            } else text.len;
+            const entry = lex.trimSpace(lex.stripComment(text[start..end]));
+            start = end + 1;
+            if (entry.len == 0) continue;
+            const colon = std.mem.findScalar(u8, entry, ':') orelse return null;
+            const value = lex.trimSpace(entry[colon + 1 ..]);
+            switch (std.meta.stringToEnum(Key, lex.trimSpace(entry[0..colon])) orelse return null) {
+                .shape => attributes.shape = shapes.get(std.mem.trim(u8, value, "\"'")) orelse return null,
+                .label => attributes.lines = try lex.splitLabelLines(arena, value),
+                .animate, .animation, .step, .curve => attributes.edge = true,
+                .icon, .img, .form, .pos, .w, .h, .constraint, .view => {},
+            }
+        }
+        return attributes;
+    }
+};
+
+/// The names of shapes in attributes. A shape that Jig does not draw maps to
+/// the closest one.
+const shapes: std.StaticStringMap(graph.Shape) = names: {
+    @setEvalBranchQuota(20_000);
+    const groups = [_]struct { graph.Shape, []const u8 }{
+        .{ .rounded, "rounded event" },
+        .{ .stadium, "stadium pill terminal" },
+        .{ .diamond, "diam decision diamond question" },
+        .{ .circle, "circle circ dbl-circ double-circle cross-circ crossed-circle summary" },
+        .{ .start, "sm-circ small-circle start f-circ filled-circle junction" },
+        .{ .stop, "fr-circ framed-circle stop" },
+        .{ .bar, "fork join" },
+        .{ .subroutine, "fr-rect framed-rectangle subproc subprocess subroutine" },
+        .{ .cylinder, "cyl cylinder database db h-cyl das horizontal-cylinder lin-cyl disk lined-cylinder " ++
+            "datastore data-store bucket" },
+        .{ .rect, "rect proc process rectangle text notch-rect card notched-rectangle hourglass collate " ++
+            "bolt com-link lightning-bolt brace brace-l comment brace-r braces lean-r in-out lean-right " ++
+            "lean-l lean-left out-in delay half-rounded-rectangle curv-trap curved-trapezoid display " ++
+            "div-rect div-proc divided-process divided-rectangle doc document docs documents st-doc " ++
+            "stacked-document tri extract triangle win-pane internal-storage window-pane lin-doc " ++
+            "lined-document lin-rect lin-proc lined-process lined-rectangle shaded-process notch-pent " ++
+            "loop-limit notched-pentagon flip-tri flipped-triangle manual-file sl-rect manual-input " ++
+            "sloped-rectangle trap-t inv-trapezoid manual trapezoid-top st-rect processes procs " ++
+            "stacked-rectangle odd flag paper-tape hex hexagon prepare trap-b priority trapezoid " ++
+            "trapezoid-bottom bow-rect bow-tie-rectangle stored-data tag-doc tagged-document tag-rect " ++
+            "tag-proc tagged-process tagged-rectangle bang browser cloud console folder directory person" },
+    };
+    var entries: []const struct { []const u8, graph.Shape } = &.{};
+    for (groups) |group| {
+        var names = std.mem.tokenizeScalar(u8, group[1], ' ');
+        while (names.next()) |name| entries = entries ++ .{.{ name, group[0] }};
+    }
+    break :names .initComptime(entries);
+};
+
+fn parseNodeToken(arena: Allocator, raw: []const u8) Allocator.Error!?Token {
     var token = lex.trimSpace(raw);
     if (token.len == 0) return null;
 
@@ -230,17 +322,16 @@ fn parseNodeToken(arena: Allocator, raw: []const u8) Allocator.Error!?Builder.No
     const id = token[0..id_end];
     const rest = lex.trimSpace(token[id_end..]);
     if (rest.len == 0) {
-        return .{ .id = id, .class = class };
+        return .{ .node = .{ .id = id, .class = class } };
+    }
+    if (std.mem.startsWith(u8, rest, "@{") and rest[rest.len - 1] == '}') {
+        const attributes = (try Attributes.parse(arena, rest[2 .. rest.len - 1])) orelse return null;
+        return .{ .node = .{ .id = id, .class = class }, .attributes = attributes };
     }
 
     const delimited = matchNodeShape(rest) orelse return null;
     const lines = try lex.splitLabelLines(arena, delimited.inner);
-    return .{
-        .id = id,
-        .lines = lines,
-        .shape = delimited.shape,
-        .class = class,
-    };
+    return .{ .node = .{ .id = id, .lines = lines, .shape = delimited.shape, .class = class } };
 }
 
 const ShapeMatch = struct {
@@ -339,12 +430,12 @@ fn matchArrowAt(stmt: []const u8, from: usize, pos: usize) ?ArrowMatch {
 }
 
 /// Returns the head that `byte` draws at the start of a line. An `o` or an `x`
-/// is a head only after a node and a space, because it can also be an ID.
+/// is a head only after a node that ends before it, because it can also be an ID.
 fn startHead(before: []const u8, byte: u8) Head {
     if (byte == '<') return .arrow;
     const node = lex.trimSpace(before);
     if (node.len == 0 or node[node.len - 1] == '&') return .none;
-    if (before[before.len - 1] != ' ' and before[before.len - 1] != '\t') return .none;
+    if (std.mem.findScalar(u8, " \t@])}", before[before.len - 1]) == null) return .none;
     return switch (byte) {
         'o' => .circle,
         'x' => .cross,
@@ -669,8 +760,8 @@ test "a flowchart has slanted, hexagonal, and flag shapes and IDs in any script"
 
 test "a flowchart with a statement that is not understood has no result" {
     const statements = [_][]const u8{
-        "A@{ shape: cyl }", "A e1@--> B", "A some text", "A --> B[open", "A --> ",          "--> B",
-        "A -->|yes B",      "A & --> B",  "subgraph",    "A <--o B",     "A[\"one\ntwo\"]",
+        "A@{ shape: unknown }", "A@{ size: 3 }", "A@{ shape: cyl", "A some text", "A --> B[open", "A[\"open",
+        "A -->|yes B",          "A & --> B",     "subgraph",       "A <--o B",    "A --> ",       "--> B",
     };
     for (statements) |statement| {
         errdefer std.debug.print("statement: {s}\n", .{statement});
@@ -678,6 +769,79 @@ test "a flowchart with a statement that is not understood has no result" {
         defer arena.deinit();
         const source = try arena.allocator().print("graph TD\nX --> Y\n{s}\nY --> Z", .{statement});
         try testing.expectError(error.TestUnexpectedResult, parseTest(arena.allocator(), source));
+    }
+}
+
+test "a quoted label can contain line ends" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parseTest(arena.allocator(),
+        \\flowchart LR
+        \\  A["one
+        \\  two; 50%% off"] --> B["`three
+        \\  four`"] %% a "comment
+        \\  B --> C[`code`]
+    );
+    try testing.expectEqual(3, parsed.nodes.len);
+    try testing.expectEqual(2, parsed.edges.len);
+    try testing.expectEqualDeep(&[_][]const u8{ "one", "two; 50%% off" }, parsed.nodes[0].lines);
+    try testing.expectEqualDeep(&[_][]const u8{ "three", "four" }, parsed.nodes[1].lines);
+    try testing.expectEqualStrings("`code`", parsed.nodes[2].lines[0]);
+}
+
+test "a node has the shape and the label of its attributes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parseTest(arena.allocator(),
+        \\flowchart LR
+        \\  A@{ shape: cyl, label: "a, b: {c}" } --> B@{ shape: decision }
+        \\  C([Three]) --> D@{
+        \\    shape: doc
+        \\    label: Four
+        \\  }
+        \\  C@{ label: "New" }
+        \\  B@{ shape: "stadium" }
+        \\  E@{ icon: "fa:user", form: "square", pos: "t", h: 60 }
+    );
+    const nodes = [_]struct { []const u8, graph.Shape }{
+        .{ "a, b: {c}", .cylinder }, .{ "B", .stadium }, .{ "New", .stadium }, .{ "Four", .rect }, .{ "E", .rect },
+    };
+    try testing.expectEqual(nodes.len, parsed.nodes.len);
+    for (nodes, parsed.nodes) |expected, node| {
+        try testing.expectEqualStrings(expected[0], node.lines[0]);
+        try testing.expectEqual(expected[1], node.shape);
+    }
+    try testing.expectEqual(2, parsed.edges.len);
+}
+
+test "an edge can have an ID with attributes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parseTest(arena.allocator(),
+        \\flowchart LR
+        \\  A e1@--> B e2@o--o C
+        \\  e1@{ animate: true }
+        \\  e2@{ animation: fast, step: 2 }
+    );
+    try testing.expectEqual(3, parsed.nodes.len);
+    try testing.expectEqual(2, parsed.edges.len);
+    try testing.expectEqualStrings("B", parsed.nodes[1].id);
+    try testing.expectEqual(Head.circle, parsed.edges[1].start);
+}
+
+test "an edge can start directly after a shape" {
+    const statements = [_][]const u8{
+        "A@{ shape: cyl }e1@o--o B", "A[\"x y\"]e1@o--o B", "A@{ shape: cyl }o--o B", "A[x]o--o B", "A(x)o--o B",
+    };
+    for (statements) |statement| {
+        errdefer std.debug.print("statement: {s}\n", .{statement});
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const parsed = try parseTest(arena.allocator(), try arena.allocator().print("flowchart LR\n{s}", .{statement}));
+        try testing.expectEqual(2, parsed.nodes.len);
+        try testing.expectEqualStrings("A", parsed.nodes[0].id);
+        try testing.expectEqual(1, parsed.edges.len);
+        try testing.expectEqual(Head.circle, parsed.edges[0].start);
     }
 }
 
@@ -695,8 +859,8 @@ test "a flowchart ignores styling and accessibility statements" {
     defer arena.deinit();
     const parsed = try parseTest(arena.allocator(),
         \\flowchart LR
-        \\  accTitle: The title
-        \\  accDescr: A description
+        \\  accTitle: A 5" title
+        \\  accDescr: A description of @{
         \\  A --> B
         \\  style A fill:red
         \\  linkStyle 0 stroke:red
@@ -709,6 +873,8 @@ test "only the last line of a partial flowchart may be incomplete" {
     const cases = [_]struct { []const u8, bool }{
         .{ "flowchart LR\nA --> B\nB --> C[op", true },
         .{ "flowchart LR\nA --> B\nB -->", true },
+        .{ "flowchart LR\nA --> B\nB --> C[\"one\ntwo", true },
+        .{ "flowchart LR\nA --> B\nC@{ shape: cyl,\nlabel:", true },
         .{ "flowchart LR\nA --> B\nB --> C[op\nC --> D", false },
     };
     for (cases) |case| {
