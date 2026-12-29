@@ -1885,6 +1885,7 @@ pub const Tui = struct {
                         self.clearTranscript();
                         for (self.workspace.feeds.items) |each| try self.requestReplay(each);
                         self.clearJobs();
+                        self.jobsChanged();
                         self.clearVars();
                         self.clearReportedSurfaceViews();
                     },
@@ -1985,6 +1986,7 @@ pub const Tui = struct {
                 self.outcome = if (self.core_answered) .core_ended else .core_failed;
                 self.clearAgents();
                 self.clearJobs();
+                self.jobsChanged();
                 try self.coreEnded(output);
                 try self.showChrome();
                 return false;
@@ -2353,6 +2355,7 @@ pub const Tui = struct {
         try self.jobs.appendSlice(gpa, rest.jobs);
         gpa.free(rest.jobs);
         rest.jobs = &.{};
+        self.jobsChanged();
         self.clearSurfaces();
         const incoming_surfaces = rest.surfaces;
         rest.surfaces = &.{};
@@ -3116,15 +3119,7 @@ pub const Tui = struct {
         self.pane = pane;
         pane.feed.unseen = false;
         self.done = false;
-        if (self.hasActiveMode("jobs")) {
-            const count = self.feedJobsCount(pane.feed);
-            if (count == 0) {
-                self.jobs_selected = 0;
-                self.popModeNamed("jobs");
-            } else if (self.jobs_selected >= count) {
-                self.jobs_selected = count - 1;
-            }
-        }
+        self.jobsChanged();
         self.dirty = true;
         try self.showChrome();
     }
@@ -4373,6 +4368,7 @@ pub const Tui = struct {
                 self.jobs.orderedRemove(index).deinit(self.gpa);
             } else index += 1;
         }
+        self.jobsChanged();
     }
 
     fn onJobRemove(self: *Tui, id: []const u8) void {
@@ -4382,13 +4378,14 @@ pub const Tui = struct {
             self.jobs.orderedRemove(index).deinit(self.gpa);
             break;
         }
-        const visible_jobs = self.feedJobsCount(self.pane.feed);
-        if (visible_jobs == 0) {
-            self.jobs_selected = 0;
-            if (self.hasActiveMode("jobs")) self.popModeNamed("jobs");
-        } else if (self.jobs_selected >= visible_jobs) {
-            self.jobs_selected = visible_jobs - 1;
-        }
+        self.jobsChanged();
+    }
+
+    /// Keeps the selection within the focused pane's jobs, and leaves jobs mode when it has none.
+    fn jobsChanged(self: *Tui) void {
+        const count = self.feedJobsCount(self.pane.feed);
+        self.jobs_selected = @min(self.jobs_selected, count -| 1);
+        if (count == 0) self.popModeNamed("jobs");
     }
 
     fn popModeNamed(self: *Tui, name: []const u8) void {
@@ -17633,6 +17630,21 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try harness.apply(.{ .job_removed = try testing.allocator.dupe(u8, "s1/1") });
     try harness.apply(.{ .job_removed = try testing.allocator.dupe(u8, "s1/2") });
     try testing.expectEqual(@as(usize, 0), tui.jobs.items.len);
+}
+
+test "jobs mode ends when the jobs of the session are cleared" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    try harness.apply(.{ .job_started = try makeJob(testing.allocator, "s1/1", "c1", "bash", "run server", 0) });
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .text = "b" } }));
+    try testing.expect(tui.hasActiveMode("jobs"));
+
+    try harness.apply(.messages_dropped);
+    try testing.expect(!tui.hasActiveMode("jobs"));
 }
 
 test "job row stop and open buttons work via mouse outside jobs mode" {
