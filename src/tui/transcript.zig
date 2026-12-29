@@ -187,13 +187,13 @@ pub const ToolResult = struct {
         failed,
     };
 
-    /// Returns whether this call displays as running, including while held after completion.
     /// Returns when this call or its running background job started, in Unix milliseconds.
     pub fn runningStartedMs(self: *const ToolResult) ?i64 {
         if (self.job_running) return self.started_ms orelse self.job_started_ms;
         return self.started_ms;
     }
 
+    /// Returns whether this call displays as running, including while held after completion.
     pub fn showsRunning(self: *const ToolResult) bool {
         return self.state == .running or self.held == .running;
     }
@@ -216,12 +216,12 @@ pub const ToolResult = struct {
         return (self.showsRunning() or self.job_running) and self.output.items.len > 0;
     }
 
-    /// An open call's output: the streamed output while it streams, nothing
-    /// while it shows as running, and its result otherwise.
     /// Where the keys of the call's parts and the result's parts start.
     const call_root: folding.Key = 1;
     const result_root: folding.Key = 2;
 
+    /// An open call's output: the streamed output while it streams, nothing
+    /// while it shows as running, and its result otherwise.
     pub fn shownOutput(self: *const ToolResult) []const u8 {
         if (self.streams()) return self.output.items;
         if (self.held == .running) return "";
@@ -1619,9 +1619,6 @@ pub const Transcript = struct {
         }
     }
 
-    /// Appends `prompt`, which it then owns. Decodes PNG images when
-    /// `show_images` is true, and frees raw `prompt.images` immediately so no
-    /// duplicate base64 copy stays in memory.
     /// Decodes PNG entries in `imgs` into `self.images`. Returns an empty slice
     /// when no image decodes as a PNG.
     pub fn decodePictures(
@@ -1648,6 +1645,9 @@ pub const Transcript = struct {
         return found.toOwnedSlice(self.gpa);
     }
 
+    /// Appends `prompt`, which it then owns. Decodes PNG images when
+    /// `show_images` is true, and frees raw `prompt.images` immediately so no
+    /// duplicate base64 copy stays in memory.
     pub fn addUser(self: *Transcript, prompt: Prompt, show_images: bool) std.mem.Allocator.Error!void {
         const decoded = if (show_images)
             self.decodePictures(prompt.images) catch |err| {

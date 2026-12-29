@@ -1,5 +1,5 @@
 //! Transcript items as vxfw widgets. One widget per model item, built on demand
-//! for the rows the ListView draws.
+//! for the rows the ScrollView draws.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -52,7 +52,7 @@ pub const Focus = struct {
     }
 };
 
-/// Builds one widget per transcript item for a ListView.
+/// Builds one widget per transcript item for a ScrollView.
 pub const Builder = struct {
     transcript: *transcripts.Transcript,
     arena: std.mem.Allocator,
@@ -1104,8 +1104,6 @@ const Item = struct {
         };
     }
 
-    /// Builds this item's widget. Returned slices point into the transcript, so
-    /// draw before the transcript changes.
     /// The widget of a markdown text that the item holds.
     fn markdownBody(
         self: *const Item,
@@ -1124,6 +1122,8 @@ const Item = struct {
         return markdownWidget(arena, text, scope, self.theme, self.languages(), base, .join, self.sources, visuals);
     }
 
+    /// Builds this item's widget. Returned slices point into the transcript, so
+    /// draw before the transcript changes.
     fn contentWidget(
         self: *const Item,
         arena: std.mem.Allocator,

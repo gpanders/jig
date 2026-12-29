@@ -49,7 +49,6 @@ pending_open_call: ?[]u8 = null,
 /// True when a turn ended while this feed was not shown in the active tab or the terminal was unfocused.
 unseen: bool = false,
 
-/// Allocates a feed with `gpa`. `destroy` frees it.
 pub const Loading = struct {
     id: protocol.RequestId,
     range: transcripts.Transcript.EntryRange,
@@ -73,6 +72,7 @@ pub fn hasGaps(self: *const Feed) bool {
     return self.transcript.lastGap() != null;
 }
 
+/// Allocates a feed with `gpa`. `destroy` frees it.
 pub fn create(gpa: std.mem.Allocator, languages: *syntax.Languages) std.mem.Allocator.Error!*Feed {
     const self = try gpa.create(Feed);
     self.* = .{ .transcript = .init(gpa) };

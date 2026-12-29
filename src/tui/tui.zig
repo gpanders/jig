@@ -83,7 +83,6 @@ pub const Event = union(enum) {
     focus_out,
 };
 
-/// The action `name` of `tool` when the call runs and offers it.
 /// An agent's turn state, as `running`, `idle`, `activity` and `retry`
 /// report it.
 const AgentTurn = struct {
@@ -574,13 +573,12 @@ pub const Tui = struct {
         }
     };
 
-    /// Frees the TUI, its state and the events nobody read.
     const replay_page_limit: u32 = 100;
     const replay_min_items: usize = 20;
-    /// The most bytes of a transcript that stay loaded, apart from what is on screen.
     const stream_frame_ns: i96 = 16 * std.time.ns_per_ms;
     const scroll_image_settle_ns: i96 = 75 * std.time.ns_per_ms;
 
+    /// Frees the TUI, its state, and the unread events.
     pub fn deinit(self: *Tui) void {
         self.languages.stopAsync();
         self.timers.deinit();
@@ -1170,8 +1168,6 @@ pub const Tui = struct {
         return .{ .state = .working, .msg = activity.text, .progress = activity.progress, .app = app_name };
     }
 
-    /// Takes ownership of `status`. The spinner follows the turn, not the
-    /// submit.
     /// Shows the core's activity when its timing allows. Returns whether the
     /// activity that shows changed.
     fn showActivity(self: *Tui, feed: *Feed) !bool {
@@ -3332,8 +3328,6 @@ pub const Tui = struct {
         }
     }
 
-    /// The bar of a pane on `feed`: the agent's title, then its name, state
-    /// and run time.
     fn agentInfo(self: *const Tui, feed: *const Feed) ?protocol.Agent {
         const id = self.agentOf(feed);
         for (self.agents.items) |agent| {
@@ -3426,6 +3420,8 @@ pub const Tui = struct {
         return .idle;
     }
 
+    /// The bar of a pane on `feed`: the agent's title, then its name, state,
+    /// and run time.
     fn paneBar(
         self: *const Tui,
         arena: std.mem.Allocator,
@@ -4172,8 +4168,6 @@ pub const Tui = struct {
         return null;
     }
 
-    /// Target scrolled by the mouse wheel: an open call or the transcript if
-    /// `call` is null.
     const ReportedSurfaceViews = struct {
         id: []const u8,
         views: []const protocol.SurfaceView,

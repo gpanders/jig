@@ -1,6 +1,5 @@
-//! CommonMark + GFM (tables and strikethrough) parser for model output. Omits
-//! raw HTML; unrecognized syntax stays
-//! as plain text so no content is dropped.
+//! CommonMark + GFM (tables and strikethrough) parser for model output. Raw
+//! HTML and unrecognized syntax stay as plain text so no content is dropped.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -123,7 +122,8 @@ pub fn parse(arena: Allocator, text: []const u8, options: Options) Allocator.Err
 }
 
 /// The length of the part of `text` whose blocks cannot change when more text
-/// is added at its end. `document` is the parse of `text`.
+/// is added at its end, except by a link definition. `document` is the parse of
+/// `text`.
 pub fn finishedLength(arena: Allocator, text: []const u8, document: Document) Allocator.Error!usize {
     if (document.starts.len <= 1 or document.has_definitions) return 0;
     const complete = if (std.mem.findScalarLast(u8, text, '\n')) |nl| nl + 1 else 0;
@@ -199,9 +199,9 @@ fn expandTabs(arena: Allocator, text: []const u8, sources: bool) Allocator.Error
     return builder.finish();
 }
 
-/// Parses blocks from lines slicing into `buffer`.
 const block_depth_max: u8 = 64;
 
+/// Parses blocks from lines slicing into `buffer`.
 const Parser = struct {
     arena: Allocator,
     text_input: []const u8,

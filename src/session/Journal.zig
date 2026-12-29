@@ -673,7 +673,6 @@ pub fn eventPost(record: Event) Post {
     };
 }
 
-/// Parsed contents of a session file.
 /// Maximum surfaces retained per persistence group in a session.
 pub const max_surfaces = 64;
 
@@ -3813,14 +3812,14 @@ pub fn createDeferred(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: [
     };
 }
 
-/// Makes the file of a child agent's turn in `dir`, the directory of the
-/// session `session_id`: `<session id>/agents/<agent id>.jsonl`. Fails
-/// with `error.PathAlreadyExists` when the file exists. Do not move the
-/// journal after this.
 const create_agent_tw = tripwire.Module(enum {
     write_header,
 }, Error);
 
+/// Makes the file of a child agent's turn in `dir`, the directory of the
+/// session `session_id`: `<session id>/agents/<agent id>.jsonl`. Fails
+/// with `error.PathAlreadyExists` when the file exists. Do not move the
+/// journal after this.
 pub fn createAgent(
     self: *Journal,
     io: Io,

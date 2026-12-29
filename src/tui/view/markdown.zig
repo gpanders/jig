@@ -30,8 +30,7 @@ const themes = @import("theme.zig");
 const merge = @import("theme.zig").merge;
 const Theme = @import("theme.zig").Theme;
 
-/// Optional vector rendering context for high-res Markdown rules, quote bars,
-/// and Mermaid Glass Layer diagrams.
+/// Caches for checkboxes and diagrams that are drawn as images.
 pub const Visuals = struct {
     /// Whether no more text follows.
     complete: bool = true,
@@ -55,7 +54,7 @@ pub fn widget(
     return widgetWithVisuals(arena, text, theme, languages, base, breaks, sources, .{});
 }
 
-/// Like `widget`, passing optional vector visuals for rules and blockquote bars.
+/// Like `widget`, passing optional vector visuals for checkboxes and diagrams.
 pub fn widgetWithVisuals(
     arena: Allocator,
     text: []const u8,
@@ -100,7 +99,7 @@ pub fn memoized(
     return memoizedWithVisuals(arena, scope, text, theme, languages, base, breaks, .{});
 }
 
-/// Like `memoized`, passing optional vector visuals for rules and blockquote bars.
+/// Like `memoized`, passing optional vector visuals for checkboxes and diagrams.
 pub fn memoizedWithVisuals(
     arena: Allocator,
     scope: Memo.Scope,
@@ -562,7 +561,6 @@ fn appendInlines(
     };
 }
 
-/// A line across the width.
 const TaskItem = struct {
     checked: bool,
     blocks: []const Block,
@@ -701,6 +699,7 @@ const QuoteBar = struct {
     }
 };
 
+/// A line across the width.
 const Rule = struct {
     style: vaxis.Style,
 
@@ -1899,7 +1898,7 @@ test "fenced lua block highlights keywords and unknown info string stays plain" 
     try testing.expectEqual(default_theme.code_block.fg, plain_cell.style.fg);
 }
 
-test "blockquote bar and horizontal rule emit vector placements when icons are active" {
+test "a quote bar and a rule are drawn as text when icons are active" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

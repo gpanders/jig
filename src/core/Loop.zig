@@ -1330,7 +1330,6 @@ const PendingEvent = struct {
     }
 };
 
-/// One agent of the tree: its session, lifecycle state machine, and display state.
 /// A prompt in an agent's queue.
 const Queued = struct {
     /// Identifies the prompt for clients while it waits.
@@ -1356,6 +1355,7 @@ const Taken = struct {
     }
 };
 
+/// One agent of the tree: its session, lifecycle state machine, and display state.
 pub const Node = struct {
     loop: *Loop,
     /// Owned by the loop except while borrowed by a worker task.
@@ -2376,7 +2376,6 @@ fn anyRuns(self: *const Loop) bool {
     return false;
 }
 
-/// Takes ownership of `text` and displays it instead of "Working".
 fn dispatchRenderProgress(self: *Loop, task: Core.RenderProgress) void {
     const core = self.core;
     self.workers.start(core.io, Core.renderProgressWorker, .{ core, task }) catch {
@@ -2391,6 +2390,7 @@ fn dispatchRenderProgress(self: *Loop, task: Core.RenderProgress) void {
     };
 }
 
+/// Takes ownership of `text` and displays it instead of "Working".
 fn setActivityText(self: *Loop, agent: *Node, text: ?[]const u8) void {
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = text;
@@ -5245,14 +5245,14 @@ fn syncVars(self: *Loop, agent: *Node) void {
     self.flushVars(agent);
 }
 
-/// Writes `agent`'s pending persisted variables, unless a worker holds its
-/// session. `restore` writes them then. Loads an unloaded session to write to
-/// its file.
 fn flushAllVars(self: *Loop) void {
     var all = self.tree.iterate();
     while (all.next()) |agent| self.flushVars(agent);
 }
 
+/// Writes `agent`'s pending persisted variables, unless a worker holds its
+/// session. `restore` writes them then. Loads an unloaded session to write to
+/// its file.
 fn flushVars(self: *Loop, agent: *Node) void {
     const session = switch (agent.session.state) {
         .owned => |session| session,
@@ -5398,7 +5398,6 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
     });
 }
 
-/// Sends the core's state to `ui`, which missed messages.
 fn sendJobs(self: *Loop, peer: Peer) void {
     const gpa = self.core.gpa;
     if (self.describeJobs(self.clients.acceptOf(peer.serial))) |list| {
@@ -5407,6 +5406,7 @@ fn sendJobs(self: *Loop, peer: Peer) void {
     } else |_| self.lose(self.rootAgent(), .job_started);
 }
 
+/// Sends the core's state to `ui`, which missed messages.
 fn greet(self: *Loop, ui: Peer) void {
     self.sendJobs(ui);
     self.catchUpAll(ui);
