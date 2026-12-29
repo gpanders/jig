@@ -130,6 +130,15 @@ pub const Servers = struct {
         state: Connection.State = .connecting,
         catalog: ?*Catalog = null,
         retired_catalogs: ?*Catalog = null,
+
+        /// The catalog whose tools agents can call. A call during a login
+        /// fails with a message about the login.
+        fn offered(self: *const ConnectionSlot) ?*Catalog {
+            return switch (self.state) {
+                .ready, .authorizing => self.catalog,
+                .connecting, .failed => null,
+            };
+        }
     };
 
     gpa: Allocator,
@@ -430,8 +439,7 @@ pub const Servers = struct {
         const guard = self.slots.lock(self.io);
         defer guard.unlock(self.io);
         for (self.connections, guard.value.*) |*connection, *slot| {
-            if (slot.state != .ready) continue;
-            const catalog = slot.catalog orelse continue;
+            const catalog = slot.offered() orelse continue;
             if (catalog.tools.len == 0) continue;
             switch (match) {
                 .exact => if (catalog.by_name.get(name)) |tool| return tool,
@@ -447,8 +455,7 @@ pub const Servers = struct {
         defer guard.unlock(self.io);
         var found: std.ArrayList(*const Tool) = .empty;
         for (guard.value.*) |*slot| {
-            if (slot.state != .ready) continue;
-            const catalog = slot.catalog orelse continue;
+            const catalog = slot.offered() orelse continue;
             for (catalog.tools) |*tool| try found.append(arena, tool);
         }
         return found.items;
@@ -1475,6 +1482,15 @@ const Connection = struct {
             null;
         self.runInteractiveLogin(challenge, &oauth_diag) catch |err| switch (err) {
             error.Canceled => return,
+            error.Timeout => {
+                self.enter(.ready);
+                self.notify(
+                    .err,
+                    "MCP server {s}: login timed out; run `jig auth login mcp:{s}`",
+                    .{ self.name, self.name },
+                );
+                return;
+            },
             else => return self.fail(if (oauth_diag.len > 0) oauth_diag.message() else @errorName(err)),
         };
         // The old session may belong to the old credentials.
@@ -2646,6 +2662,7 @@ const Connection = struct {
         challenge_arena: Allocator,
         challenge_out: *?oauth.Challenge,
     ) !std.json.Value {
+        if (options.mid_session and self.isAuthorizing()) return error.AuthRequired;
         const id = self.next_id.fetchAdd(1, .monotonic);
         const body = try encodeRequest(arena, id, method, params, self.protocol);
         const reply: ?std.json.Value = if (self.stdio) |*st|
@@ -2855,6 +2872,14 @@ const Connection = struct {
             };
         }
         return error.Unauthorized;
+    }
+
+    /// Reports whether a login is pending. The login task then owns the session
+    /// and the protocol.
+    fn isAuthorizing(self: *Connection) bool {
+        const guard = self.owner.slots.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        return guard.value.*[self.index].state == .authorizing;
     }
 
     fn triggerReauthorize(self: *Connection) void {
@@ -4713,6 +4738,8 @@ const FakeServer = struct {
     rotate_session: bool = false,
     session_seq: std.atomic.Value(u32) = .init(1),
     refresh_count: std.atomic.Value(u32) = .init(0),
+    /// Requests that got a 401 response.
+    rejected: std.atomic.Value(u32) = .init(0),
     instructions: ?[]const u8 = null,
     versions: Versions = .{ .session = .unknown_method },
     /// Whether the tools of a stateless server have `x-mcp-header` annotations.
@@ -4837,6 +4864,7 @@ const FakeServer = struct {
                         "Bearer realm=\"OAuth\", resource_metadata=\"{s}/.well-known/custom-prm/mcp\"",
                         .{self.baseUrl()},
                     );
+                    _ = self.rejected.fetchAdd(1, .monotonic);
                     try request.respond("unauthorized", .{
                         .status = .unauthorized,
                         .extra_headers = &.{.{ .name = "www-authenticate", .value = www }},
@@ -6700,10 +6728,18 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
         const failed_call = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"dogs\"}");
         try testing.expect(failed_call.is_error);
         try testing.expect(std.mem.find(u8, failed_call.text, "MCP server work disconnected") != null);
+        try testing.expectEqual(case.tools, (try servers.dynamic().list(servers, arena)).len);
         _ = try notices.waitForSubstring("MCP server work: token refresh failed", notice_count);
 
         const relogin_len = fake.requests().len;
         const relogin = try notices.waitForSubstring("MCP server work requires login: ", notice_count);
+        const rejected = fake.rejected.load(.monotonic);
+        const pending = Servers.lookup(servers, listed[0].name, .exact) orelse
+            return error.TestUnexpectedResult;
+        const pending_call = pending.execute(pending, ctx, arena, "{\"q\":\"dogs\"}");
+        try testing.expect(pending_call.is_error);
+        try testing.expect(std.mem.find(u8, pending_call.text, "disconnected (authentication required)") != null);
+        try testing.expectEqual(rejected, fake.rejected.load(.monotonic));
         const url2 = relogin[std.mem.find(u8, relogin, "http://").?..];
         const redir2 = try extractQueryParam(arena, url2, "redirect_uri");
         const state2 = try extractQueryParam(arena, url2, "state");
@@ -6734,6 +6770,64 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
             refreshed_again.text,
         );
     }
+}
+
+test "an MCP server keeps its tools after a new login times out, and the next call starts another login" {
+    var fake: FakeServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+    fake.state.inner.required_token = "acc-1";
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const auth_path = try Io.Dir.path.join(arena, &.{ root, "auth.json" });
+    const now_ms: i64 = @intCast(Io.Clock.real.now(testing.io).toMilliseconds());
+    try auth.saveEntry(testing.allocator, testing.io, auth_path, fake.url(), .{ .kind = .{ .oauth = .{
+        .access = "acc-1",
+        .expires = now_ms + 3_600_000,
+        .issuer = fake.baseUrl(),
+        .resource = fake.url(),
+    } } });
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const servers = try Servers.init(
+        testing.allocator,
+        testing.io,
+        &.{.{ .name = "work", .transport = .{ .http = .{ .url = fake.url() } } }},
+        &env,
+        .{ .auth_path = auth_path, .login_timeout = .fromMilliseconds(50) },
+    );
+    defer servers.deinit();
+    var notices: Notices = .{ .io = testing.io };
+    defer notices.deinit();
+    servers.start(notices.notify());
+    settled(servers);
+    const listed = try servers.dynamic().list(servers, arena);
+    try testing.expectEqual(3, listed.len);
+
+    {
+        const guard = fake.state.lock(testing.io);
+        defer guard.unlock(testing.io);
+        guard.value.required_token = "acc-2";
+    }
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } };
+    for (0..2) |_| {
+        const start = notices.count();
+        const tool = Servers.lookup(servers, listed[0].name, .exact) orelse
+            return error.TestUnexpectedResult;
+        const failed = tool.execute(tool, ctx, arena, "{\"q\":\"cats\"}");
+        try testing.expect(std.mem.find(u8, failed.text, "disconnected (authentication required)") != null);
+        _ = try notices.waitForSubstring("MCP server work requires login: ", start);
+        _ = try notices.waitForSubstring("login timed out; run `jig auth login mcp:work`", start);
+    }
+    try testing.expectEqual(3, (try servers.dynamic().list(servers, arena)).len);
 }
 
 test "MCP servers that need a login prompt at the same time and stop while a login is pending" {
