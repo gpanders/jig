@@ -144,9 +144,24 @@ pub fn find(arena: Allocator, io: Io, dirs: []const []const u8) Allocator.Error!
         std.sort.heap([]const u8, names.items, {}, lessThan);
         for (names.items) |file_name| {
             const path = try Io.Dir.path.join(arena, &.{ dir_path, file_name });
-            const bytes = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024)) catch |err| switch (err) {
+            const bytes = Io.Dir.cwd().readFileAlloc(
+                io,
+                path,
+                arena,
+                .limited(file_bytes_max + 1),
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
+                error.StreamTooLong => {
+                    try notices.append(arena, try arena.print(
+                        "cannot read the agent file {s}: it is larger than {d} KiB",
+                        .{ path, file_bytes_max / 1024 },
+                    ));
+                    continue;
+                },
+                else => {
+                    try notices.append(arena, try arena.print("cannot read the agent file {s}: {t}", .{ path, err }));
+                    continue;
+                },
             };
             const text = try resources.utf8(arena, bytes);
             var definition = try parse(arena, text, file_name[0 .. file_name.len - ".md".len], path, &notices);
@@ -190,6 +205,8 @@ pub const Settings = struct {
 };
 
 pub const Named = struct { name: []const u8, settings: Settings };
+
+const file_bytes_max = 256 * 1024;
 
 /// The agents of `found` with the fields that `set` names, sorted by name.
 /// A name in `set` that `found` lacks adds an agent. An agent other than
@@ -511,6 +528,34 @@ test "higher-priority agent wins, the default agent is built in unless overridde
     try tmp.dir.writeFile(io, .{ .sub_path = "project/default.md", .data = "Be \xff brief.\n" });
     const invalid = try find(arena, io, dirs);
     try testing.expectEqualStrings("Be \u{fffd} brief.", invalid.definitions[2].prompt);
+}
+
+test "an agent file that is too large or unreadable is left out with a notice" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const large = try arena.alloc(u8, file_bytes_max + 1);
+    @memset(large, 'a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "large.md", .data = large });
+    try tmp.dir.writeFile(io, .{ .sub_path = "full.md", .data = large[0..file_bytes_max] });
+    try tmp.dir.symLink(io, "missing", "link.md", .{});
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    const found = try find(arena, io, &.{root});
+    try testing.expectEqual(2, found.definitions.len);
+    try testing.expectEqualStrings("full", found.definitions[1].name);
+    try testing.expectEqual(2, found.notices.len);
+    try testing.expectEqualStrings(
+        try arena.print("cannot read the agent file {s}/large.md: it is larger than 256 KiB", .{root}),
+        found.notices[0],
+    );
+    try testing.expectEqualStrings(
+        try arena.print("cannot read the agent file {s}/link.md: FileNotFound", .{root}),
+        found.notices[1],
+    );
 }
 
 test "an agent may use the tools that its list allows" {

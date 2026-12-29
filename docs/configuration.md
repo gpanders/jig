@@ -458,7 +458,7 @@ Every agent primitive is exposed across the model tools, Lua `ctx`, and attached
 | Interrupt a turn | `agent__interrupt` or `agent__message` with `interrupt = true` | `ctx.interrupt(options?)` or `ctx.post` with `delivery = "interrupt"` | `interrupt` (`esc`, `ctrl+c`) or `send_now` (`alt+enter`) |
 | Stop an agent and its jobs | `job__stop` on the job of the call | `ctx.stop(options?)` | `stop` action in the command palette |
 
-Define a child agent as a Markdown file (maximum 256 KiB), such as `.agents/agents/reviewer.md`:
+Define a child agent as a Markdown file of at most 256 KiB. Jig shows a notice for a larger or unreadable file. This example is `.agents/agents/reviewer.md`:
 
 ```markdown
 ---
