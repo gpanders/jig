@@ -283,7 +283,15 @@ pub fn build(b: *std.Build) void {
     fix.addArg("--fix");
     fix.has_side_effects = true;
     b.step("lint-fix", "Apply automatic fixes and report remaining findings").dependOn(&fix.step);
-    for ([_][]const u8{ "AGENTS.md", "build.zig", "bench.zig", "eval.zig" }) |path| run_lint.addFileInput(b.path(path));
+    for ([_][]const u8{
+        "AGENTS.md",
+        ".agents/skills/jig-bench/SKILL.md",
+        ".agents/skills/jig-profile/SKILL.md",
+        ".agents/skills/jig-tests/SKILL.md",
+        "build.zig",
+        "bench.zig",
+        "eval.zig",
+    }) |path| run_lint.addFileInput(b.path(path));
     for ([_][]const u8{ "src", "docs", "examples", "site/content", "lint", "bench", "eval", "scripts", "test" }) |dir| {
         addFileInputs(b, run_lint, dir);
     }

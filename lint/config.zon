@@ -101,7 +101,12 @@
         },
     },
     .paths = .{
-        .files = .{"AGENTS.md"},
+        .files = .{
+            "AGENTS.md",
+            ".agents/skills/jig-bench/SKILL.md",
+            ".agents/skills/jig-profile/SKILL.md",
+            ".agents/skills/jig-tests/SKILL.md",
+        },
         .docs = .{ "docs", "examples", "site/content", "eval" },
         .prefixes = .{ "src/", "docs/", "examples/", "lint/", "bench/", "eval/", "scripts/" },
         .allowed = .{
