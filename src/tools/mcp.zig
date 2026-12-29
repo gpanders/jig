@@ -1395,7 +1395,10 @@ const Connection = struct {
             var ignored: ?oauth.Challenge = null;
             _ = self.handshake(&diagnostics, scratch.allocator(), &ignored) catch |err| switch (err) {
                 error.Canceled => return,
-                else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
+                else => {
+                    st.terminateCurrent();
+                    return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err));
+                },
             };
             return self.enter(.ready);
         }
@@ -2143,6 +2146,7 @@ const Connection = struct {
             defer scratch_state.deinit();
             var ignored: ?oauth.Challenge = null;
             const res = self.handshake(&diagnostics, scratch_state.allocator(), &ignored) catch |err| {
+                st.terminateCurrent();
                 if (err != error.Canceled) {
                     const msg = if (diagnostics.len > 0) diagnostics.message() else @errorName(err);
                     self.notify(.err, "MCP server {s}: refresh failed ({s})", .{ self.name, msg });
@@ -7406,7 +7410,24 @@ test "a stdio MCP server that refuses both server/discover and initialize fails 
         try testing.expectEqualStrings("server/discover\ninitialize\n", StdioPlay.log.items);
         try testing.expectEqual(@as(u32, 1), StdioPlay.starts);
         try testing.expectEqual(@as(usize, 1), notices.count());
+        try testing.expect(!hasProcess(servers));
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var abort: Latch = .{};
+        const refreshed = servers.dynamic().refresh.?(servers, arena_state.allocator(), null, &abort);
+        try testing.expect(std.meta.isError(refreshed));
+        try testing.expectEqual(@as(u32, 2), StdioPlay.starts);
+        try testing.expect(!hasProcess(servers));
     }
+}
+
+/// Whether the first server, which uses stdio, has a process.
+fn hasProcess(servers: *Servers) bool {
+    const client = if (servers.connections[0].stdio) |*stdio| stdio else return false;
+    const guard = client.state.lock(servers.io);
+    defer guard.unlock(servers.io);
+    return guard.value.child != null;
 }
 
 test "MCP toolName sanitizes unsupported characters and caps length at 64" {
