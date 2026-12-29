@@ -17,12 +17,12 @@ const helpers = @import("../testing.zig");
 pub const Settle = enum { restart, end };
 
 pub const Target = union(enum) {
-    spawned: *SpawnedCore,
+    spawned: []const u8,
     live: []const u8,
 
-    pub fn socketPath(self: Target, arena: Allocator, io: Io, runtime_parent: []const u8) ![]const u8 {
+    pub fn socketPath(self: Target, io: Io) ![]const u8 {
         return switch (self) {
-            .spawned => |core| core.socketPath(arena, runtime_parent, 10_000),
+            .spawned => |path| path,
             .live => |path| {
                 if (!socketAccepts(io, path)) return error.Unavailable;
                 return path;
@@ -608,16 +608,33 @@ pub fn findSpawned(self: *Cores, sid: []const u8) ?*SpawnedCore {
     return null;
 }
 
-pub fn resolveTarget(self: *Cores, arena: Allocator, sid: []const u8) !?Target {
+pub const ResolveError = error{ NotFound, Unavailable, OutOfMemory };
+
+pub fn resolveTarget(self: *Cores, arena: Allocator, sid: []const u8) ResolveError!?Target {
+    const open_guard = self.open_lock.lock(self.io);
+    defer open_guard.unlock(self.io);
+
     if (sid.len == 0) {
         const first = self.firstSnapshot() orelse return null;
         return switch (first) {
-            .spawned => |core| .{ .spawned = core },
+            .spawned => |core| blk: {
+                const path = core.socketPath(arena, self.runtime_parent, 10_000) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.Unavailable,
+                };
+                break :blk .{ .spawned = path };
+            },
             .live => |path| .{ .live = path },
         };
     }
     if (!session_dirs.validSessionId(sid)) return error.NotFound;
-    if (self.findSpawned(sid)) |core| return .{ .spawned = core };
+    if (self.findSpawned(sid)) |core| {
+        const path = core.socketPath(arena, self.runtime_parent, 10_000) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Unavailable,
+        };
+        return .{ .spawned = path };
+    }
     const path = try Io.Dir.path.join(arena, &.{ self.runtime_parent, sid, "sock" });
     return .{ .live = path };
 }
@@ -1481,4 +1498,81 @@ test "Cores.shouldExit returns false after unloading the first spawned session" 
     }
     try testing.expect(!exiting_core.isRunning());
     try testing.expect(cores.shouldExit(&ctx, noClients));
+}
+
+test "Cores: concurrent unloadSession and resolveTarget on spawned core do not race" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "s1");
+    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "s1", "sock" });
+    var server = try (try runtime.unixAddress(sock_path)).listen(io, .{});
+    var server_owned = true;
+    defer if (server_owned) server.deinit(io);
+
+    const DrainServer = struct {
+        fn run(io_inner: Io, srv_init: Io.net.Server) void {
+            var srv = srv_init;
+            defer srv.deinit(io_inner);
+            while (true) {
+                const stream = srv.accept(io_inner) catch return;
+                stream.close(io_inner);
+            }
+        }
+    };
+    var draining = try io.concurrent(DrainServer.run, .{ io, server });
+    server_owned = false;
+    defer draining.cancel(io);
+
+    const script_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "fake-core.sh" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fake-core.sh",
+        .data = fake_core_script,
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+
+    var env: std.process.Environ.Map = .init(arena);
+    var cores: Cores = undefined;
+    try cores.init(testing.allocator, io, &env, script_path, &.{}, tmp.path(), null);
+    defer _ = cores.close();
+
+    const first_core = try cores.startCore(&.{}, null);
+    cores.setFirst(.{ .spawned = first_core });
+
+    var reader_started: Io.Event = .unset;
+    var done: std.atomic.Value(bool) = .init(false);
+    const Reader = struct {
+        fn run(io_inner: Io, target_cores: *Cores, started: *Io.Event, stop_flag: *const std.atomic.Value(bool)) void {
+            var reader_arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+            defer reader_arena.deinit();
+            started.set(io_inner);
+            while (!stop_flag.load(.acquire)) {
+                for ([_][]const u8{ "", "s1" }) |sid| {
+                    if (target_cores.resolveTarget(reader_arena.allocator(), sid) catch null) |target| {
+                        _ = target.socketPath(io_inner) catch continue;
+                    }
+                }
+                _ = reader_arena.reset(.retain_capacity);
+            }
+        }
+    };
+    var reader = try io.concurrent(Reader.run, .{ io, &cores, &reader_started, &done });
+    var reader_joined = false;
+    defer if (!reader_joined) {
+        done.store(true, .release);
+        reader.await(io);
+    };
+
+    reader_started.waitUncancelable(io);
+    var ctx: u8 = 0;
+    try cores.unloadSession(arena, "s1", &ctx, noopDisconnect);
+    done.store(true, .release);
+    reader.await(io);
+    reader_joined = true;
+
+    try testing.expect((try cores.resolveTarget(arena, "")) == null);
 }

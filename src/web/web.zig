@@ -1238,10 +1238,15 @@ pub const App = struct {
         arena: Allocator,
         sid: []const u8,
     ) error{ NotFound, NoActiveSession, Unavailable }!*Bridge.Client {
-        const target = (self.cores.resolveTarget(arena, sid) catch return error.NotFound) orelse
-            return error.NoActiveSession;
-        if (self.bridge.connect(arena, sid, target)) |client| return client else |err| {
-            if (err == error.Stopping) return error.Unavailable;
+        if (self.cores.resolveTarget(arena, sid)) |maybe_target| {
+            const target = maybe_target orelse return error.NoActiveSession;
+            if (self.bridge.connect(sid, target)) |client| return client else |err| {
+                if (err == error.Stopping) return error.Unavailable;
+            }
+        } else |err| switch (err) {
+            error.NotFound => return error.NotFound,
+            error.OutOfMemory => return error.Unavailable,
+            error.Unavailable => {},
         }
         if (sid.len == 0) return error.Unavailable;
 
@@ -1249,9 +1254,11 @@ pub const App = struct {
             error.NotFound => return error.NotFound,
             error.Unavailable, error.OutOfMemory => return error.Unavailable,
         } orelse return error.NoActiveSession;
-        const retry_target = (self.cores.resolveTarget(arena, opened) catch return error.NotFound) orelse
-            return error.NoActiveSession;
-        return self.bridge.connect(arena, opened, retry_target) catch return error.Unavailable;
+        const retry_target = (self.cores.resolveTarget(arena, opened) catch |err| switch (err) {
+            error.NotFound => return error.NotFound,
+            error.Unavailable, error.OutOfMemory => return error.Unavailable,
+        }) orelse return error.NoActiveSession;
+        return self.bridge.connect(opened, retry_target) catch return error.Unavailable;
     }
 };
 

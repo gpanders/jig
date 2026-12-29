@@ -244,9 +244,9 @@ const connect_tw = tripwire.Module(enum {
     spawn_reader,
 }, error{ OutOfMemory, Stopping, ConcurrencyUnavailable });
 
-pub fn connect(self: *Bridge, arena: Allocator, sid: []const u8, target: Cores.Target) !*Client {
+pub fn connect(self: *Bridge, sid: []const u8, target: Cores.Target) !*Client {
     if (self.stopping.load(.acquire)) return error.Stopping;
-    const sock_path = try target.socketPath(arena, self.io, self.runtime_parent);
+    const sock_path = try target.socketPath(self.io);
     const addr = try runtime.unixAddress(sock_path);
     const stream = try addr.connect(self.io);
 
@@ -500,7 +500,7 @@ test "connect fails cleanly when the bridge is stopping" {
     defer bridge.deinit();
     bridge.closeAll();
 
-    try testing.expectError(error.Stopping, bridge.connect(arena, "", .{ .live = sock_path }));
+    try testing.expectError(error.Stopping, bridge.connect("", .{ .live = sock_path }));
 }
 
 test "connect cleans up across all tripwire failure points" {
@@ -528,7 +528,7 @@ test "connect cleans up across all tripwire failure points" {
         defer bridge.deinit();
 
         connect_tw.errorAlways(point, expected);
-        try testing.expectError(expected, bridge.connect(arena, "", .{ .live = sock_path }));
+        try testing.expectError(expected, bridge.connect("", .{ .live = sock_path }));
         try connect_tw.end(.reset);
         try testing.expect(!bridge.hasClients());
     }
