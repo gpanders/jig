@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Display, Transcript, type TranscriptMessage } from "../src/transcript/model.svelte.ts";
+import type { Job } from "$protocol";
+import { Display, Transcript, liveOutput, type TranscriptMessage } from "../src/transcript/model.svelte.ts";
 
 Object.assign(globalThis, {
   hljs: {
@@ -522,6 +523,27 @@ test("refresh replay treats repeated agent text at a new time as a new message",
   assert.ok(replacement.kind === "user");
   assert.equal(replacement.time, 1001);
   assert.equal(replacement.open, false);
+  transcript.dispose();
+});
+
+test("a call shows its streamed output while it or its job runs, and its result after that", () => {
+  const transcript = new Transcript({ running: () => false });
+  const empty = { text: "", spans: [] };
+  const body = [{ bundle: { "text/plain": "result" } }];
+  transcript.handle({ method: "tool_call", params: { id: 1, call_id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_started", params: { call_id: "c1", started_ms: 1, actions: [] } });
+  transcript.handle({ method: "tool_output", params: { call_id: "c1", text: "streamed" } });
+  const tool = transcript.tools.get("c1")!;
+  tool.sync();
+  assert.equal(liveOutput(new Map(), tool), "streamed");
+
+  transcript.handle({ method: "tool_result", params: { id: 2, call_id: "c1", is_error: false, summary: empty, body, time: 2, elapsed_ms: 1 } });
+  assert.equal(liveOutput(new Map(), tool), "");
+
+  const shown = (job: object) => liveOutput(new Map([["s1/1", { id: "s1/1", call_id: "c1", ...job } as unknown as Job]]), tool);
+  assert.equal(shown({ status: null, result: [] }), "streamed");
+  assert.equal(shown({ status: "ok", result: body }), "");
+  assert.equal(shown({ status: "ok", result: [] }), "streamed");
   transcript.dispose();
 });
 

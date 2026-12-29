@@ -645,6 +645,13 @@ export function shownState(jobs: Map<string, Job>, tool: Tool): Tool["state"] {
   return tool.held === "running" ? "running" : stateOf(jobs, tool);
 }
 
+/** The streamed output, while it shows in place of the result. */
+export function liveOutput(jobs: Map<string, Job>, tool: Tool): string {
+  const job = jobOf(jobs, tool.call.call_id);
+  const result = job ? job.result : tool.body;
+  return shownState(jobs, tool) === "running" || result.length === 0 ? tool.output : "";
+}
+
 /** Elapsed milliseconds for a tool call, using its background job duration when available. */
 export function toolElapsedMs(
   tool: Pick<Tool, "startedMs" | "elapsedMs">,

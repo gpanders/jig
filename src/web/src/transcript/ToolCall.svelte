@@ -11,7 +11,7 @@
   import { workspace } from "../stream.ts";
   import { formatToolElapsed, ticker } from "../time.svelte.ts";
   import Body from "./Body.svelte";
-  import { inputSource, jobOf, partsText, shownState, toolElapsedMs } from "./model.svelte.ts";
+  import { inputSource, jobOf, liveOutput, partsText, shownState, toolElapsedMs } from "./model.svelte.ts";
   import type { Tool } from "./model.svelte.ts";
   import { shows } from "./shown.ts";
   import Region from "./Region.svelte";
@@ -48,9 +48,10 @@
         ? job.result
         : tool.body,
   );
-  const hasOutput = $derived(!!tool.output || output.length > 0);
+  const streamed = $derived(liveOutput(pane.connection.jobs, tool));
+  const hasOutput = $derived(!!streamed || output.length > 0);
   const inputText = $derived(tool.open ? inputSource(tool.call.body) || tool.call.summary.text : "");
-  const outputText = $derived(tool.open ? tool.output.replace(/\n+$/, "") || partsText(output) : "");
+  const outputText = $derived(tool.open ? streamed.replace(/\n+$/, "") || partsText(output) : "");
   const visibleChildren = $derived(tool.children.filter((child) => child.held !== "hidden"));
   const calls = $derived(visibleChildren.length);
   const spawned = $derived.by(() => {
@@ -172,7 +173,7 @@
           <Region kind="input" text={inputText} lines={lineCount(inputText, tool.call.body)} follow={tool.streaming} bind:full={tool.inputFull}>{#if tool.call.body.length > 0}<Body parts={tool.call.body} folds={tool.inputFolds} tabs={tool.inputTabs} />{:else}<Block block={tool.call.summary} />{/if}</Region>
         {/if}
         {#if hasOutput}
-          <Region kind="output" text={outputText} lines={lineCount(outputText, tool.output ? [] : output)} follow={status === "running"} failed={status === "failed"} bind:full={tool.outputFull}>{#if tool.output}{tool.output}{:else}<Body parts={output} folds={tool.outputFolds} tabs={tool.outputTabs} />{/if}</Region>
+          <Region kind="output" text={outputText} lines={lineCount(outputText, streamed ? [] : output)} follow={status === "running"} failed={status === "failed"} bind:full={tool.outputFull}>{#if streamed}{streamed}{:else}<Body parts={output} folds={tool.outputFolds} tabs={tool.outputTabs} />{/if}</Region>
         {/if}
       </div>
       {#if calls > 0}
