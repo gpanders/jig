@@ -4359,7 +4359,7 @@ const ModelChatRun = struct {
 fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
-    const opts = library.parseHistoryOptions(state, "ctx.history");
+    const opts = library.parseHistoryOptions(state, host.jobArena(), "ctx.history");
     if (c.lua_isnil(state, c.lua_upvalueindex(2))) {
         c.lua_pushnil(state);
         return 1;
@@ -5467,7 +5467,7 @@ fn ctxUsage(state_or_null: ?State) callconv(.c) c_int {
         return 1;
     };
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    const only = library.parseUsageOptions(state, "ctx.usage");
+    const only = library.parseUsageOptions(state, "ctx.usage", host.jobArena());
     const found = fill(host.core.ctx, host.jobArena(), agent, &status, only) catch outOfMemory(state);
     if (!found) {
         c.lua_pushnil(state);
@@ -8377,7 +8377,7 @@ fn varsSet(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const name = checkVarName(state, "jig.vars.set");
     const json = checkVarValue(state, host, "jig.vars.set");
-    const persist = lua.parseVarOptions(state, 3, "jig.vars.set");
+    const persist = lua.parseVarOptions(state, host.jobArena(), 3, "jig.vars.set");
     host.vars.set(name, json, persist) catch outOfMemory(state);
     return 0;
 }
@@ -8411,7 +8411,7 @@ fn ctxVarsGet(state: State, host: *Host, agent: []const u8) c_int {
 fn ctxVarsSet(state: State, host: *Host, agent: []const u8) c_int {
     const name = checkVarName(state, "ctx.vars.set");
     const json = checkVarValue(state, host, "ctx.vars.set");
-    const persist = lua.parseVarOptions(state, 3, "ctx.vars.set");
+    const persist = lua.parseVarOptions(state, host.jobArena(), 3, "ctx.vars.set");
     const set = host.core.set_agent_var orelse return 0;
     set(host.core.ctx, agent, name, json, persist) catch outOfMemory(state);
     return 0;
@@ -14993,7 +14993,7 @@ test "jig.vars gets, sets, lists, and marks persisted values" {
             .{ "jig.vars.set('f', print)", "jig.vars.set: a function, a thread or a userdata has no JSON form" },
             .{ "jig.vars.set('a', 1, 'bad')", "jig.vars.set: options must be a table" },
             .{ "jig.vars.set('a', 1, { persist = 'yes' })", "jig.vars.set: persist must be a boolean" },
-            .{ "jig.vars.set('a', 1, { extra = true })", "jig.vars.set: unknown option extra" },
+            .{ "jig.vars.set('a', 1, { extra = true })", "jig.vars.set: unknown field extra" },
         };
         for (wrong) |case| {
             try t.load(case[0]);

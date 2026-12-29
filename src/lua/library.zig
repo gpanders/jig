@@ -71,7 +71,6 @@ const max_model_text_timeout: f64 = 24 * 60 * 60;
 const default_timeout: f64 = 30;
 /// Time between the SIGTERM and the SIGKILL of a command that timed out.
 pub const default_exec_grace: std.Io.Duration = .fromSeconds(2);
-const exec_options = [_][]const u8{ "cwd", "env", "clear_env", "stdin", "timeout", "stdout", "stderr" };
 const max_timeout: f64 = 1e9;
 
 pub const path_functions = .{
@@ -134,32 +133,6 @@ fn failWith(state: State, subject: []const u8, reason: []const u8) c_int {
     const text = Host.of(state).jobArena().print("{s}: {s}", .{ subject, reason });
     lua.pushString(state, text catch outOfMemory(state));
     return 2;
-}
-
-/// The field `name` of the table of options at `index`, when there is one.
-fn option(state: State, index: c_int, name: [:0]const u8) c_int {
-    if (c.lua_type(state, index) <= c.LUA_TNIL) {
-        c.lua_pushnil(state);
-    } else {
-        c.luaL_checktype(state, index, c.LUA_TTABLE);
-        _ = c.lua_getfield(state, index, name);
-    }
-    return c.lua_gettop(state);
-}
-
-fn flag(state: State, index: c_int, name: [:0]const u8) bool {
-    const at = option(state, index, name);
-    defer c.lua_settop(state, at - 1);
-    return c.lua_toboolean(state, at) != 0;
-}
-
-fn checkMode(state: State, value_index: c_int, arg_index: c_int) Permissions {
-    const mode = c.luaL_checkinteger(state, value_index);
-    if (mode < 0 or mode > 0o7777) {
-        _ = c.luaL_argerror(state, arg_index, "mode must be from 0 to 0o7777");
-        unreachable;
-    }
-    return .fromMode(@intCast(mode));
 }
 
 fn readBoundedFile(state: State, path: []const u8, raise_on_error: bool) ?[]u8 {
@@ -355,21 +328,16 @@ fn fsWrite(state_or_null: ?State) callconv(.c) c_int {
     const io = Host.of(state).io;
     const path = checkString(state, 1);
     const text = checkString(state, 2);
-    const append = flag(state, 3, "append");
-    const exclusive = flag(state, 3, "exclusive");
-    const at = option(state, 3, "mode");
-    const permissions: Permissions = if (c.lua_type(state, at) <= c.LUA_TNIL)
-        .default_file
-    else
-        checkMode(state, at, 3);
-    c.lua_settop(state, at - 1);
+    const Options = struct { append: bool = false, exclusive: bool = false, mode: ?u12 = null };
+    const arena = Host.of(state).jobArena();
+    const options = lua.read(state, ?Options, arena, 3, .{ .call = "jig.fs.write" }) orelse Options{};
     const file = Dir.cwd().createFile(io, fromCwd(state, path), .{
-        .truncate = !append,
-        .exclusive = exclusive,
-        .permissions = permissions,
+        .truncate = !options.append,
+        .exclusive = options.exclusive,
+        .permissions = if (options.mode) |mode| .fromMode(mode) else .default_file,
     }) catch |err| return fail(state, path, err);
     const write_err: ?anyerror = write: {
-        const offset = if (append) file.length(io) catch |err| break :write err else 0;
+        const offset = if (options.append) file.length(io) catch |err| break :write err else 0;
         file.writePositionalAll(io, text, offset) catch |err| break :write err;
         break :write null;
     };
@@ -484,7 +452,10 @@ fn fsMkdir(state_or_null: ?State) callconv(.c) c_int {
     const io = Host.of(state).io;
     const path = checkString(state, 1);
     const full = fromCwd(state, path);
-    if (flag(state, 2, "parents")) {
+    const Options = struct { parents: bool = false };
+    const arena = Host.of(state).jobArena();
+    const options = lua.read(state, ?Options, arena, 2, .{ .call = "jig.fs.mkdir" }) orelse Options{};
+    if (options.parents) {
         Dir.cwd().createDirPath(io, full) catch |err| return fail(state, path, err);
     } else {
         Dir.cwd().createDir(io, full, .default_dir) catch |err| return fail(state, path, err);
@@ -499,7 +470,10 @@ fn fsRemove(state_or_null: ?State) callconv(.c) c_int {
     const path = checkString(state, 1);
     if (path.len == 0) return fail(state, path, error.FileNotFound);
     const full = fromCwd(state, path);
-    if (flag(state, 2, "recursive")) {
+    const Options = struct { recursive: bool = false };
+    const arena = Host.of(state).jobArena();
+    const options = lua.read(state, ?Options, arena, 2, .{ .call = "jig.fs.remove" }) orelse Options{};
+    if (options.recursive) {
         Dir.cwd().deleteTree(io, full) catch |err| return fail(state, path, err);
     } else {
         const found = Dir.cwd().statFile(
@@ -558,63 +532,73 @@ fn fsTempdir(state_or_null: ?State) callconv(.c) c_int {
 }
 
 fn argvOf(state: State, arena: std.mem.Allocator) []const []const u8 {
-    c.luaL_checktype(state, 1, c.LUA_TTABLE);
-    const count: usize = @intCast(c.lua_rawlen(state, 1));
-    if (count == 0) _ = c.luaL_argerror(state, 1, "argv must not be empty");
-    const argv = arena.alloc([]const u8, count) catch outOfMemory(state);
-    for (argv, 1..) |*arg, index| {
-        _ = c.lua_rawgeti(state, 1, @intCast(index));
-        if (c.lua_type(state, -1) != c.LUA_TSTRING) {
-            _ = c.luaL_argerror(state, 1, "argv must hold strings");
-            unreachable;
-        }
-        arg.* = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
-        c.lua_settop(state, -2);
-    }
+    const given = lua.read(state, []const lua.Bytes, arena, 1, .{ .setting = "jig.exec: argv" });
+    if (given.len == 0) lua.raise(state, "jig.exec: argv must not be empty", .{});
+    const argv = arena.alloc([]const u8, given.len) catch outOfMemory(state);
+    for (argv, given) |*arg, item| arg.* = item.bytes;
     return argv;
 }
 
-fn warnUnknownOptions(state: State, index: c_int) void {
-    if (c.lua_type(state, index) != c.LUA_TTABLE) return;
-    const host = Host.of(state);
-    c.lua_pushnil(state);
-    while (c.lua_next(state, index) != 0) {
-        c.lua_settop(state, -2);
-        if (c.lua_type(state, -1) != c.LUA_TSTRING) continue;
-        const key = lua.string(state, -1).?;
-        for (exec_options) |known| {
-            if (std.mem.eql(u8, key, known)) break;
-        } else {
-            const text = host.jobArena().print("jig.exec: unknown option {s}", .{key}) catch outOfMemory(state);
-            host.showLine(.err, text);
-        }
-    }
-}
+const ExecFields = struct {
+    cwd: ?lua.Bytes = null,
+    env: ?lua.Named(Variable) = null,
+    clear_env: bool = false,
+    stdin: ?lua.Bytes = null,
+    timeout: f64 = default_timeout,
+    stdout: Output = .kept,
+    stderr: Output = .kept,
 
-fn environOf(state: State, index: c_int) ?*std.process.Environ.Map {
+    const Variable = struct {
+        /// Null removes the variable.
+        value: ?[]const u8,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Variable {
+            return .{ .value = switch (c.lua_type(reader.state, index)) {
+                c.LUA_TSTRING => reader.value(lua.Bytes, path, index).bytes,
+                c.LUA_TBOOLEAN => if (!reader.value(bool, path, index))
+                    null
+                else
+                    reader.mustBe(path, "a string or false"),
+                else => reader.mustBe(path, "a string or false"),
+            } };
+        }
+    };
+
+    const Output = union(enum) {
+        kept,
+        discarded,
+        /// A function receives each chunk.
+        streamed,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Output {
+            const kind = c.lua_type(reader.state, index);
+            if (kind == c.LUA_TFUNCTION) return .streamed;
+            if (kind == c.LUA_TBOOLEAN and !reader.value(bool, path, index)) return .discarded;
+            reader.mustBe(path, "false or a function");
+        }
+    };
+
+    pub fn check(self: ExecFields) ?[]const u8 {
+        if (self.timeout >= 0 and self.timeout <= max_timeout) return null;
+        return std.fmt.comptimePrint("timeout must be from 0 to {d}", .{max_timeout});
+    }
+};
+
+fn environOf(state: State, fields: ExecFields) ?*std.process.Environ.Map {
+    if (fields.env == null and !fields.clear_env) return null;
     const host = Host.of(state);
-    const clear = flag(state, index, "clear_env");
-    const at = option(state, index, "env");
-    defer c.lua_settop(state, at - 1);
-    const changes = c.lua_type(state, at) > c.LUA_TNIL;
-    if (!changes and !clear) return null;
     const arena = host.jobArena();
     const map = arena.create(std.process.Environ.Map) catch outOfMemory(state);
-    map.* = if (host.environ != null and !clear)
+    map.* = if (host.environ != null and !fields.clear_env)
         host.environ.?.clone(arena) catch outOfMemory(state)
     else
         .init(arena);
-    if (!changes) return map;
-    c.luaL_checktype(state, at, c.LUA_TTABLE);
-    c.lua_pushnil(state);
-    while (c.lua_next(state, at) != 0) : (c.lua_settop(state, -2)) {
-        if (c.lua_type(state, -2) != c.LUA_TSTRING) continue;
-        const name = arena.dupe(u8, lua.string(state, -2).?) catch outOfMemory(state);
-        if (c.lua_type(state, -1) == c.LUA_TBOOLEAN and c.lua_toboolean(state, -1) == 0) {
-            _ = map.swapRemove(name);
-        } else if (c.lua_type(state, -1) == c.LUA_TSTRING) {
-            const value = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
-            map.put(name, value) catch outOfMemory(state);
+    const changes = fields.env orelse return map;
+    for (changes.items) |change| {
+        if (change.value.value) |value| {
+            map.put(change.name, value) catch outOfMemory(state);
+        } else {
+            _ = map.swapRemove(change.name);
         }
     }
     return map;
@@ -679,47 +663,28 @@ pub fn exec(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const arena = host.jobArena();
     const argv = argvOf(state, arena);
-    warnUnknownOptions(state, 2);
-    const cwd_at = option(state, 2, "cwd");
-    const cwd = if (c.lua_type(state, cwd_at) <= c.LUA_TNIL)
-        arena.dupe(u8, baseOf(state)) catch outOfMemory(state)
-    else
-        arena.dupe(u8, fromCwd(state, checkString(state, cwd_at))) catch outOfMemory(state);
-    c.lua_settop(state, cwd_at - 1);
-    const input_at = option(state, 2, "stdin");
-    const input: []const u8 = if (c.lua_type(state, input_at) <= c.LUA_TNIL)
-        ""
-    else
-        arena.dupe(u8, checkString(state, input_at)) catch outOfMemory(state);
-    const timeout_at = option(state, 2, "timeout");
-    const seconds = if (c.lua_type(state, timeout_at) <= c.LUA_TNIL)
-        default_timeout
-    else
-        c.luaL_checknumber(state, timeout_at);
-    c.lua_settop(state, input_at - 1);
-    if (!std.math.isFinite(seconds) or seconds < 0 or seconds > max_timeout) {
-        _ = c.luaL_argerror(state, 2, "timeout must be a non-negative finite number");
-        unreachable;
-    }
-    const environ: ?*const std.process.Environ.Map = environOf(state, 2) orelse host.environ;
-    const streams = streamOptionsOf(state);
+    const fields = lua.read(state, ?ExecFields, arena, 2, .{ .call = "jig.exec" }) orelse ExecFields{};
+    const cwd = if (fields.cwd) |given| fromCwd(state, given.bytes) else baseOf(state);
+    const environ: ?*const std.process.Environ.Map = environOf(state, fields) orelse host.environ;
+    pushStreamFunctions(state, fields);
     const command = arena.create(CommandRun) catch outOfMemory(state);
     command.* = .{
         .gpa = host.gpa,
         .arena = arena,
         .argv = argv,
-        .keep = streams.keep,
-        .cwd = cwd,
+        .keep = .{ fields.stdout != .discarded, fields.stderr != .discarded },
+        .cwd = arena.dupe(u8, cwd) catch outOfMemory(state),
         .environ = environ,
-        .input = input,
-        .seconds = seconds,
+        .input = if (fields.stdin) |stdin| stdin.bytes else "",
+        .seconds = fields.timeout,
         .read_limit = host.read_limit,
         .grace = host.exec_grace,
         .abort = host.vm.abort,
         .cancel = host.vm.cancel,
         .wait = .{ .ctx = command, .run = CommandRun.run },
     };
-    if (streams.receives[0] or streams.receives[1]) return Streaming.start(state, host, command, streams.receives);
+    const receives: [2]bool = .{ fields.stdout == .streamed, fields.stderr == .streamed };
+    if (receives[0] or receives[1]) return Streaming.start(state, host, command, receives);
     if (host.lua_actor.canWait(state)) {
         return host.lua_actor.wait(state, &command.wait, ranCommand, @intCast(@intFromPtr(command)));
     }
@@ -732,33 +697,18 @@ fn ranCommand(state: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_i
     return command.push(state.?);
 }
 
-/// Validates `stdout` and `stderr` options and pushes the stream callbacks
-/// (or nil) at `Streaming.functions_at`.
-fn streamOptionsOf(state: State) struct { keep: [2]bool, receives: [2]bool } {
+/// Pushes the functions of `stdout` and `stderr`, or nil, at
+/// `Streaming.functions_at`.
+fn pushStreamFunctions(state: State, fields: ExecFields) void {
     c.lua_settop(state, 2);
-    var keep: [2]bool = .{ true, true };
-    var receives: [2]bool = .{ false, false };
-    inline for (.{ "stdout", "stderr" }, 0..) |name, i| {
-        const at = option(state, 2, name);
-        switch (c.lua_type(state, at)) {
-            c.LUA_TNONE, c.LUA_TNIL => {},
-            c.LUA_TFUNCTION => receives[i] = true,
-            c.LUA_TBOOLEAN => {
-                if (c.lua_toboolean(state, at) != 0) {
-                    _ = c.luaL_argerror(state, 2, name ++ " must be false or a function");
-                    unreachable;
-                }
-                keep[i] = false;
-            },
-            else => {
-                _ = c.luaL_argerror(state, 2, name ++ " must be false or a function");
-                unreachable;
-            },
+    inline for (.{ "stdout", "stderr" }) |name| {
+        if (@field(fields, name) == .streamed) {
+            _ = c.lua_getfield(state, 2, name);
+        } else {
+            c.lua_pushnil(state);
         }
-        c.lua_settop(state, at);
     }
     std.debug.assert(c.lua_gettop(state) == Streaming.functions_at + 1);
-    return .{ .keep = keep, .receives = receives };
 }
 
 /// Output on its way from the command's pipes to Lua functions. The command
@@ -1670,146 +1620,72 @@ fn timeDate(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
-/// Parses and validates a `jig.models.text(req)` input table at `index` into `arena`.
-/// Raises on invalid argument types or values.
-pub fn parseModelTextRequest(state: State, index: c_int, arena: std.mem.Allocator) provider.ChatRequest {
-    const abs = c.lua_absindex(state, index);
-    if (c.lua_type(state, abs) != c.LUA_TTABLE) lua.raise(state, "jig.models.text takes a table", .{});
+/// A problem with the timeout of a model request, or null.
+fn timeoutProblem(seconds: f64) ?[]const u8 {
+    if (seconds > 0 and seconds <= max_model_text_timeout) return null;
+    return std.fmt.comptimePrint("timeout must be more than 0 and at most {d}", .{max_model_text_timeout});
+}
 
-    var model_name: ?[]const u8 = null;
-    switch (c.lua_getfield(state, abs, "model")) {
-        c.LUA_TNIL => {},
-        c.LUA_TSTRING => model_name = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state),
-        else => lua.raise(state, "jig.models.text: model must be a string", .{}),
-    }
-    c.lua_pop(state, 1);
+fn nanosecondsOf(seconds: f64) @FieldType(provider.ChatRequest, "timeout_ns") {
+    return @intFromFloat(seconds * std.time.ns_per_s);
+}
 
-    var system: []const u8 = "";
-    switch (c.lua_getfield(state, abs, "system")) {
-        c.LUA_TNIL => {},
-        c.LUA_TSTRING => system = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state),
-        else => lua.raise(state, "jig.models.text: system must be a string", .{}),
-    }
-    c.lua_pop(state, 1);
+const ModelTextFields = struct {
+    model: ?[]const u8 = null,
+    system: lua.Text = .{},
+    prompt: ?lua.Text = null,
+    messages: ?[]const Message = null,
+    thinking: protocol.Level = .off,
+    max_output: ?u32 = null,
+    timeout: f64 = default_model_text_timeout,
+    schema: ?Schema = null,
 
-    var prompt: ?[]const u8 = null;
-    switch (c.lua_getfield(state, abs, "prompt")) {
-        c.LUA_TNIL => {},
-        c.LUA_TSTRING => prompt = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state),
-        else => lua.raise(state, "jig.models.text: prompt must be a string", .{}),
-    }
-    c.lua_pop(state, 1);
+    const Message = struct { role: enum { user, assistant }, text: lua.Text };
 
-    var messages_list: std.ArrayList(provider.Message) = .empty;
-    switch (c.lua_getfield(state, abs, "messages")) {
-        c.LUA_TNIL => {},
-        c.LUA_TTABLE => {
-            if (prompt != null) lua.raise(state, "jig.models.text: pass either prompt or messages, not both", .{});
-            const len: usize = @intCast(c.luaL_len(state, -1));
-            if (len == 0) lua.raise(state, "jig.models.text: messages must not be empty", .{});
-            messages_list.ensureTotalCapacity(arena, len) catch outOfMemory(state);
-            for (1..len + 1) |i| {
-                if (c.lua_geti(state, -1, @intCast(i)) != c.LUA_TTABLE) {
-                    lua.raise(state, "jig.models.text: messages[{d}] must be a table", .{i});
-                }
-                if (c.lua_getfield(state, -1, "role") != c.LUA_TSTRING) {
-                    lua.raise(state, "jig.models.text: messages[{d}].role must be \"user\" or \"assistant\"", .{i});
-                }
-                const role = lua.string(state, -1).?;
-                c.lua_pop(state, 1);
-                if (c.lua_getfield(state, -1, "text") != c.LUA_TSTRING) {
-                    lua.raise(state, "jig.models.text: messages[{d}].text must be a string", .{i});
-                }
-                const text = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
-                c.lua_pop(state, 1);
-                if (std.mem.eql(u8, role, "user")) {
-                    messages_list.appendAssumeCapacity(.{ .user = .{ .text = text } });
-                } else if (std.mem.eql(u8, role, "assistant")) {
-                    messages_list.appendAssumeCapacity(.{ .assistant = .{ .text = text, .tool_calls = &.{} } });
-                } else {
-                    lua.raise(state, "jig.models.text: messages[{d}].role must be \"user\" or \"assistant\"", .{i});
-                }
-                c.lua_pop(state, 1);
-            }
-        },
-        else => lua.raise(state, "jig.models.text: messages must be a table", .{}),
-    }
-    c.lua_pop(state, 1);
+    const Schema = struct {
+        json: []const u8,
 
-    if (prompt) |text| {
-        messages_list.append(arena, .{ .user = .{ .text = text } }) catch outOfMemory(state);
-    } else if (messages_list.items.len == 0) {
-        lua.raise(state, "jig.models.text: prompt or messages is required", .{});
-    }
-
-    var thinking: protocol.Level = .off;
-    switch (c.lua_getfield(state, abs, "thinking")) {
-        c.LUA_TNIL => {},
-        c.LUA_TSTRING => thinking = std.meta.stringToEnum(protocol.Level, lua.string(state, -1).?) orelse
-            lua.raise(state, "jig.models.text: thinking must be one of off, low, medium, high, max", .{}),
-        else => lua.raise(state, "jig.models.text: thinking must be one of off, low, medium, high, max", .{}),
-    }
-    c.lua_pop(state, 1);
-
-    var max_output: ?u32 = null;
-    switch (c.lua_getfield(state, abs, "max_output")) {
-        c.LUA_TNIL => {},
-        c.LUA_TNUMBER => {
-            var is_int: c_int = 0;
-            const raw = c.lua_tointegerx(state, -1, &is_int);
-            if (is_int == 0 or raw <= 0 or raw > std.math.maxInt(u32)) {
-                lua.raise(state, "jig.models.text: max_output must be a positive integer", .{});
-            }
-            max_output = @intCast(raw);
-        },
-        else => lua.raise(state, "jig.models.text: max_output must be a positive integer", .{}),
-    }
-    c.lua_pop(state, 1);
-
-    var timeout_seconds: f64 = default_model_text_timeout;
-    switch (c.lua_getfield(state, abs, "timeout")) {
-        c.LUA_TNIL => {},
-        c.LUA_TNUMBER => {
-            timeout_seconds = c.lua_tonumberx(state, -1, null);
-            const valid_timeout = std.math.isFinite(timeout_seconds) and
-                timeout_seconds > 0 and timeout_seconds <= max_model_text_timeout;
-            if (!valid_timeout) {
-                lua.raise(state, "jig.models.text: timeout must be a positive finite number", .{});
-            }
-        },
-        else => lua.raise(state, "jig.models.text: timeout must be a positive finite number", .{}),
-    }
-    c.lua_pop(state, 1);
-
-    const schema: ?[]const u8 = switch (c.lua_getfield(state, abs, "schema")) {
-        c.LUA_TNIL => null,
-        c.LUA_TTABLE => blk: {
-            if (c.lua_getfield(state, -1, "type") != c.LUA_TSTRING or
-                !std.mem.eql(u8, lua.string(state, -1) orelse "", "object"))
-            {
-                lua.raise(state, "jig.models.text: schema.type must be \"object\"", .{});
-            }
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Schema {
+            const state = reader.state;
+            if (c.lua_type(state, index) != c.LUA_TTABLE) reader.mustBe(path, "a table");
+            const kind = c.lua_getfield(state, index, "type");
+            const name = if (kind == c.LUA_TSTRING) lua.string(state, -1) orelse "" else "";
+            if (!std.mem.eql(u8, name, "object")) reader.fail("{f}.type must be \"object\"", .{path.*});
             c.lua_pop(state, 1);
-            break :blk json: {
-                var problem: []const u8 = "";
-                break :json lua.toJson(arena, state, c.lua_absindex(state, -1), &problem) catch |err| switch (err) {
-                    error.OutOfMemory => outOfMemory(state),
-                    error.Unsupported => lua.raise(state, "jig.models.text: schema: {s}", .{problem}),
-                };
-            };
-        },
-        else => lua.raise(state, "jig.models.text: schema must be a table", .{}),
+            return .{ .json = reader.value(lua.Json, path, index).text };
+        }
     };
-    c.lua_pop(state, 1);
 
+    pub fn check(self: ModelTextFields) ?[]const u8 {
+        if (self.messages) |messages| {
+            if (self.prompt != null) return "pass either prompt or messages, not both";
+            if (messages.len == 0) return "messages must not be empty";
+        } else if (self.prompt == null) return "prompt or messages is required";
+        if (self.max_output == 0) return "max_output must be at least 1";
+        return timeoutProblem(self.timeout);
+    }
+};
+
+/// Reads the table of `jig.models.text` at `index` into `arena`.
+pub fn parseModelTextRequest(state: State, index: c_int, arena: std.mem.Allocator) provider.ChatRequest {
+    const fields = lua.read(state, ModelTextFields, arena, index, .{ .call = "jig.models.text" });
+    const given: []const ModelTextFields.Message = if (fields.prompt) |prompt|
+        &.{.{ .role = .user, .text = prompt }}
+    else
+        fields.messages orelse &.{};
+    const messages = arena.alloc(provider.Message, given.len) catch outOfMemory(state);
+    for (messages, given) |*message, item| message.* = switch (item.role) {
+        .user => .{ .user = .{ .text = item.text.text } },
+        .assistant => .{ .assistant = .{ .text = item.text.text, .tool_calls = &.{} } },
+    };
     return .{
-        .model = model_name,
-        .system = system,
-        .schema = schema,
-        .messages = messages_list.items,
-        .thinking = thinking,
-        .max_output = max_output,
-        .timeout_ns = @intFromFloat(timeout_seconds * @as(f64, @floatFromInt(std.time.ns_per_s))),
+        .model = fields.model,
+        .system = fields.system.text,
+        .schema = if (fields.schema) |schema| schema.json else null,
+        .messages = messages,
+        .thinking = fields.thinking,
+        .max_output = fields.max_output,
+        .timeout_ns = nanosecondsOf(fields.timeout),
     };
 }
 
@@ -1843,82 +1719,35 @@ pub fn pushChatOutcomePair(state: State, outcome: provider.ChatOutcome) void {
     }
 }
 
-/// Parses and validates a `jig.models.transcribe(req)` input table at `index` into `arena`.
+const ModelTranscribeFields = struct {
+    data: lua.Bytes,
+    media_type: lua.NonEmpty,
+    model: ?lua.NonEmpty = null,
+    language: ?[]const u8 = null,
+    prompt: ?lua.Text = null,
+    timeout: f64 = default_model_text_timeout,
+
+    pub fn check(self: ModelTranscribeFields) ?[]const u8 {
+        if (self.data.bytes.len == 0) return "data must not be empty";
+        if (self.data.bytes.len > 16 * 1024 * 1024) return "data exceeds 16 MiB";
+        return timeoutProblem(self.timeout);
+    }
+};
+
+/// Reads the table of `jig.models.transcribe` at `index` into `arena`.
 pub fn parseModelTranscribeRequest(
     state: State,
     index: c_int,
     arena: std.mem.Allocator,
 ) provider.TranscribeRequest {
-    const abs = c.lua_absindex(state, index);
-    if (c.lua_type(state, abs) != c.LUA_TTABLE) lua.raise(state, "jig.models.transcribe takes a table", .{});
-
-    const data: []const u8 = switch (c.lua_getfield(state, abs, "data")) {
-        c.LUA_TSTRING => blk: {
-            const raw = lua.string(state, -1) orelse "";
-            if (raw.len == 0) lua.raise(state, "jig.models.transcribe: data must not be empty", .{});
-            if (raw.len > 16 * 1024 * 1024) lua.raise(state, "jig.models.transcribe: data exceeds 16 MiB", .{});
-            break :blk arena.dupe(u8, raw) catch outOfMemory(state);
-        },
-        else => lua.raise(state, "jig.models.transcribe: data must be a non-empty string", .{}),
-    };
-    c.lua_pop(state, 1);
-
-    const media_type: []const u8 = switch (c.lua_getfield(state, abs, "media_type")) {
-        c.LUA_TSTRING => blk: {
-            const raw = lua.string(state, -1) orelse "";
-            if (raw.len == 0) lua.raise(state, "jig.models.transcribe: media_type must not be empty", .{});
-            break :blk arena.dupe(u8, raw) catch outOfMemory(state);
-        },
-        else => lua.raise(state, "jig.models.transcribe: media_type must be a non-empty string", .{}),
-    };
-    c.lua_pop(state, 1);
-
-    const model_name: ?[]const u8 = switch (c.lua_getfield(state, abs, "model")) {
-        c.LUA_TNIL => null,
-        c.LUA_TSTRING => blk: {
-            const raw = lua.string(state, -1) orelse "";
-            if (raw.len == 0) lua.raise(state, "jig.models.transcribe: model must not be empty", .{});
-            break :blk arena.dupe(u8, raw) catch outOfMemory(state);
-        },
-        else => lua.raise(state, "jig.models.transcribe: model must be a string", .{}),
-    };
-    c.lua_pop(state, 1);
-
-    const language: ?[]const u8 = switch (c.lua_getfield(state, abs, "language")) {
-        c.LUA_TNIL => null,
-        c.LUA_TSTRING => arena.dupe(u8, lua.string(state, -1) orelse "") catch outOfMemory(state),
-        else => lua.raise(state, "jig.models.transcribe: language must be a string", .{}),
-    };
-    c.lua_pop(state, 1);
-
-    const prompt: ?[]const u8 = switch (c.lua_getfield(state, abs, "prompt")) {
-        c.LUA_TNIL => null,
-        c.LUA_TSTRING => arena.dupe(u8, lua.string(state, -1) orelse "") catch outOfMemory(state),
-        else => lua.raise(state, "jig.models.transcribe: prompt must be a string", .{}),
-    };
-    c.lua_pop(state, 1);
-
-    var timeout_seconds: f64 = default_model_text_timeout;
-    switch (c.lua_getfield(state, abs, "timeout")) {
-        c.LUA_TNIL => {},
-        c.LUA_TNUMBER => {
-            const seconds = c.lua_tonumberx(state, -1, null);
-            if (!std.math.isFinite(seconds) or seconds <= 0 or seconds > max_model_text_timeout) {
-                lua.raise(state, "jig.models.transcribe: timeout must be a positive finite number", .{});
-            }
-            timeout_seconds = seconds;
-        },
-        else => lua.raise(state, "jig.models.transcribe: timeout must be a positive finite number", .{}),
-    }
-    c.lua_pop(state, 1);
-
+    const fields = lua.read(state, ModelTranscribeFields, arena, index, .{ .call = "jig.models.transcribe" });
     return .{
-        .model = model_name,
-        .data = data,
-        .media_type = media_type,
-        .language = language,
-        .prompt = prompt,
-        .timeout_ns = @intFromFloat(timeout_seconds * @as(f64, @floatFromInt(std.time.ns_per_s))),
+        .model = if (fields.model) |model| model.text else null,
+        .data = fields.data.bytes,
+        .media_type = fields.media_type.text,
+        .language = fields.language,
+        .prompt = if (fields.prompt) |prompt| prompt.text else null,
+        .timeout_ns = nanosecondsOf(fields.timeout),
     };
 }
 
@@ -1940,210 +1769,102 @@ pub fn pushTranscribeOutcomePair(state: State, outcome: provider.TranscribeOutco
     }
 }
 
-const who_classify = "jig.models.classify";
+const ModelClassifyFields = struct {
+    model: lua.NonEmpty,
+    input: Input,
+    questions: lua.Named(Question),
+    timeout: f64 = default_model_text_timeout,
 
-/// Parses and validates a `jig.models.classify(req)` input table at `index` into `arena`.
+    const Input = struct {
+        json: []const u8,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Input {
+            const kind = c.lua_type(reader.state, index);
+            if (kind != c.LUA_TSTRING and kind != c.LUA_TTABLE) reader.mustBe(path, "a string or a table");
+            return .{ .json = reader.value(lua.Json, path, index).text };
+        }
+    };
+
+    const Question = struct {
+        prompt: lua.NonEmpty,
+        options: ?Options = null,
+        levels: ?[]const lua.NonEmpty = null,
+        yes: ?lua.NonEmpty = null,
+        no: ?lua.NonEmpty = null,
+
+        pub fn check(self: Question) ?[]const u8 {
+            const given = @as(u8, @intFromBool(self.options != null)) + @intFromBool(self.levels != null) +
+                @intFromBool(self.yes != null or self.no != null);
+            return if (given > 1) "give only one of options, levels, or yes and no" else null;
+        }
+    };
+
+    /// A list of names, or a table of descriptions by name.
+    const Options = struct {
+        items: []const provider.Question.Option,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Options {
+            var items: std.ArrayList(provider.Question.Option) = .empty;
+            if (c.lua_type(reader.state, index) == c.LUA_TTABLE and c.lua_rawlen(reader.state, index) > 0) {
+                for (reader.value([]const lua.NonEmpty, path, index)) |name| {
+                    for (items.items) |earlier| if (std.mem.eql(u8, earlier.name, name.text)) {
+                        reader.fail("{f} has {s} twice", .{ path.*, name.text });
+                    };
+                    items.append(reader.arena, .{ .name = name.text }) catch outOfMemory(reader.state);
+                }
+            } else for (reader.value(lua.Named(lua.Text), path, index).items) |item| {
+                const option: provider.Question.Option = .{ .name = item.name, .description = item.value.text };
+                items.append(reader.arena, option) catch outOfMemory(reader.state);
+            }
+            if (items.items.len < 2) reader.fail("{f} needs at least 2 entries", .{path.*});
+            return .{ .items = items.items };
+        }
+    };
+
+    pub fn check(self: ModelClassifyFields) ?[]const u8 {
+        if (self.questions.items.len == 0) return "questions must not be empty";
+        return timeoutProblem(self.timeout);
+    }
+};
+
+/// Reads the table of `jig.models.classify` at `index` into `arena`.
 pub fn parseModelClassifyRequest(
     state: State,
     index: c_int,
     arena: std.mem.Allocator,
 ) provider.ClassifyRequest.Query {
-    const abs = c.lua_absindex(state, index);
-    if (c.lua_type(state, abs) != c.LUA_TTABLE) lua.raise(state, who_classify ++ " takes a table", .{});
-    checkClassifyFields(state, abs, &.{ "input", "questions", "model", "timeout" }, who_classify);
-    const model = textField(state, arena, abs, "model", "model") orelse
-        lua.raise(state, who_classify ++ ": model must be a non-empty string", .{});
-    const input: []const u8 = switch (c.lua_getfield(state, abs, "input")) {
-        c.LUA_TSTRING, c.LUA_TTABLE => input: {
-            var problem: []const u8 = "";
-            break :input lua.toJson(arena, state, c.lua_absindex(state, -1), &problem) catch |err| switch (err) {
-                error.OutOfMemory => outOfMemory(state),
-                error.Unsupported => lua.raise(state, who_classify ++ ": input: {s}", .{problem}),
-            };
-        },
-        else => lua.raise(state, who_classify ++ ": input must be a string or a table", .{}),
-    };
-    c.lua_pop(state, 1);
-
-    if (c.lua_getfield(state, abs, "questions") != c.LUA_TTABLE) {
-        lua.raise(state, who_classify ++ ": questions must be a table", .{});
+    const fields = lua.read(state, ModelClassifyFields, arena, index, .{ .call = "jig.models.classify" });
+    const questions = arena.alloc(provider.Question, fields.questions.items.len) catch outOfMemory(state);
+    for (questions, fields.questions.items) |*question, item| {
+        question.* = parseQuestion(state, arena, item.name, item.value);
     }
-    const questions = c.lua_absindex(state, -1);
-    var list: std.ArrayList(provider.Question) = .empty;
-    c.lua_pushnil(state);
-    while (c.lua_next(state, questions) != 0) {
-        if (c.lua_type(state, -2) != c.LUA_TSTRING) {
-            lua.raise(state, who_classify ++ ": questions must map names to questions", .{});
-        }
-        const raw_name = lua.string(state, -2) orelse "";
-        if (raw_name.len == 0) lua.raise(state, who_classify ++ ": question name must not be empty", .{});
-        const name = arena.dupe(u8, raw_name) catch outOfMemory(state);
-        list.append(arena, parseQuestion(state, arena, c.lua_absindex(state, -1), name)) catch outOfMemory(state);
-        c.lua_pop(state, 1);
-    }
-    c.lua_pop(state, 1);
-    if (list.items.len == 0) lua.raise(state, who_classify ++ ": questions must not be empty", .{});
-    std.mem.sort(provider.Question, list.items, {}, orderByName(provider.Question));
-
-    var timeout_seconds: f64 = default_model_text_timeout;
-    const timeout_kind = c.lua_getfield(state, abs, "timeout");
-    if (timeout_kind != c.LUA_TNIL) {
-        if (timeout_kind == c.LUA_TNUMBER) timeout_seconds = c.lua_tonumberx(state, -1, null);
-        const valid = timeout_kind == c.LUA_TNUMBER and std.math.isFinite(timeout_seconds) and
-            timeout_seconds > 0 and timeout_seconds <= max_model_text_timeout;
-        if (!valid) lua.raise(state, who_classify ++ ": timeout must be a positive finite number", .{});
-    }
-    c.lua_pop(state, 1);
     return .{
-        .model = model,
-        .input = input,
-        .questions = list.items,
-        .timeout_ns = @intFromFloat(timeout_seconds * @as(f64, @floatFromInt(std.time.ns_per_s))),
+        .model = fields.model.text,
+        .input = fields.input.json,
+        .questions = questions,
+        .timeout_ns = nanosecondsOf(fields.timeout),
     };
 }
 
-fn orderByName(comptime T: type) fn (void, T, T) bool {
-    return struct {
-        fn lessThan(_: void, a: T, b: T) bool {
-            return std.mem.lessThan(u8, a.name, b.name);
-        }
-    }.lessThan;
-}
-
-/// Reads an optional non-empty string field of the table at `abs`. Errors
-/// refer to the field as `label`.
-fn textField(
+fn parseQuestion(
     state: State,
     arena: std.mem.Allocator,
-    abs: c_int,
-    name: [:0]const u8,
-    label: []const u8,
-) ?[]const u8 {
-    const kind = c.lua_getfield(state, abs, name);
-    defer c.lua_settop(state, -2);
-    if (kind == c.LUA_TNIL) return null;
-    const text = if (kind == c.LUA_TSTRING) lua.string(state, -1) orelse "" else "";
-    if (text.len == 0) lua.raise(state, who_classify ++ ": {s} must be a non-empty string", .{label});
-    return arena.dupe(u8, text) catch outOfMemory(state);
-}
-
-fn checkClassifyFields(state: State, abs: c_int, allowed: []const []const u8, label: []const u8) void {
-    c.lua_pushnil(state);
-    while (c.lua_next(state, abs) != 0) {
-        c.lua_pop(state, 1);
-        if (c.lua_type(state, -1) != c.LUA_TSTRING) {
-            lua.raise(state, "{s}: keys must be strings", .{label});
-        }
-        const key = lua.string(state, -1) orelse "";
-        var ok = false;
-        for (allowed) |known| {
-            if (std.mem.eql(u8, key, known)) {
-                ok = true;
-                break;
-            }
-        }
-        if (!ok) lua.raise(state, "{s}: unknown field {s}", .{ label, key });
-    }
-}
-
-fn parseQuestion(state: State, arena: std.mem.Allocator, abs: c_int, name: []const u8) provider.Question {
-    if (c.lua_type(state, abs) != c.LUA_TTABLE) {
-        lua.raise(state, who_classify ++ ": the question {s} must be a table", .{name});
-    }
-    checkClassifyFields(state, abs, &.{ "prompt", "options", "levels", "yes", "no" }, who_classify);
-    const prompt = textField(state, arena, abs, "prompt", "prompt") orelse
-        lua.raise(state, who_classify ++ ": the question {s} needs a prompt", .{name});
-    const yes = textField(state, arena, abs, "yes", "yes");
-    const no = textField(state, arena, abs, "no", "no");
-    const options = parseOptions(state, arena, abs, name);
-    const levels = parseLevels(state, arena, abs, name);
-    const given = @as(u8, @intFromBool(options != null)) + @intFromBool(levels != null) +
-        @intFromBool(yes != null or no != null);
-    if (given > 1) lua.raise(
-        state,
-        who_classify ++ ": the question {s} can have only one of options, levels, or yes and no",
-        .{name},
-    );
-    return .{ .name = name, .prompt = prompt, .kind = if (options) |list|
-        .{ .choice = list }
-    else if (levels) |list|
-        .{ .rating = list }
-    else
-        .{ .yesno = .{ .yes = yes, .no = no } } };
-}
-
-fn parseLevels(state: State, arena: std.mem.Allocator, abs: c_int, name: []const u8) ?[]const []const u8 {
-    const kind = c.lua_getfield(state, abs, "levels");
-    defer c.lua_settop(state, -2);
-    if (kind == c.LUA_TNIL) return null;
-    if (kind != c.LUA_TTABLE) lua.raise(state, who_classify ++ ": levels of {s} must be a list", .{name});
-    return readNames(state, arena, name, "levels");
-}
-
-fn parseOptions(
-    state: State,
-    arena: std.mem.Allocator,
-    abs: c_int,
     name: []const u8,
-) ?[]const provider.Question.Option {
-    const Option = provider.Question.Option;
-    const kind = c.lua_getfield(state, abs, "options");
-    defer c.lua_settop(state, -2);
-    if (kind == c.LUA_TNIL) return null;
-    if (kind != c.LUA_TTABLE) lua.raise(state, who_classify ++ ": options of {s} must be a table", .{name});
-    if (c.lua_rawlen(state, -1) > 0) {
-        const names = readNames(state, arena, name, "options");
-        const list = arena.alloc(Option, names.len) catch outOfMemory(state);
-        for (names, list, 0..) |text, *slot, at| {
-            for (names[0..at]) |earlier| if (std.mem.eql(u8, earlier, text)) {
-                lua.raise(state, who_classify ++ ": options of {s} has {s} twice", .{ name, text });
-            };
-            slot.* = .{ .name = text };
+    given: ModelClassifyFields.Question,
+) provider.Question {
+    return .{ .name = name, .prompt = given.prompt.text, .kind = if (given.options) |options|
+        .{ .choice = options.items }
+    else if (given.levels) |levels| rating: {
+        if (levels.len < 2) {
+            lua.raise(state, "jig.models.classify: questions.{s}.levels needs at least 2 entries", .{name});
         }
-        return list;
-    }
-    const table = c.lua_absindex(state, -1);
-    var list: std.ArrayList(Option) = .empty;
-    c.lua_pushnil(state);
-    while (c.lua_next(state, table) != 0) {
-        if (c.lua_type(state, -2) != c.LUA_TSTRING or c.lua_type(state, -1) != c.LUA_TSTRING) {
-            lua.raise(state, who_classify ++ ": options of {s} must map names to descriptions", .{name});
-        }
-        const option_name = lua.string(state, -2) orelse "";
-        if (option_name.len == 0) {
-            lua.raise(state, who_classify ++ ": options of {s} must have non-empty names", .{name});
-        }
-        list.append(arena, .{
-            .name = arena.dupe(u8, option_name) catch outOfMemory(state),
-            .description = arena.dupe(u8, lua.string(state, -1) orelse "") catch outOfMemory(state),
-        }) catch outOfMemory(state);
-        c.lua_pop(state, 1);
-    }
-    if (list.items.len < 2) lua.raise(state, who_classify ++ ": options of {s} needs at least 2 entries", .{name});
-    std.mem.sort(Option, list.items, {}, orderByName(Option));
-    return list.items;
-}
-
-/// Reads the list of non-empty strings on top of the stack.
-fn readNames(state: State, arena: std.mem.Allocator, name: []const u8, field: []const u8) []const []const u8 {
-    const table = c.lua_absindex(state, -1);
-    const len: usize = @intCast(c.lua_rawlen(state, table));
-    if (len < 2) lua.raise(state, who_classify ++ ": {s} of {s} needs at least 2 entries", .{ field, name });
-    const list = arena.alloc([]const u8, len) catch outOfMemory(state);
-    for (list, 1..) |*slot, at| {
-        const kind = c.lua_rawgeti(state, table, @intCast(at));
-        const text = if (kind == c.LUA_TSTRING) lua.string(state, -1) orelse "" else "";
-        if (text.len == 0) {
-            lua.raise(state, who_classify ++ ": {s} of {s} must hold non-empty strings", .{ field, name });
-        }
-        slot.* = arena.dupe(u8, text) catch outOfMemory(state);
-        c.lua_pop(state, 1);
-    }
-    var entries: usize = 0;
-    c.lua_pushnil(state);
-    while (c.lua_next(state, table) != 0) : (entries += 1) c.lua_pop(state, 1);
-    if (entries != len) lua.raise(state, who_classify ++ ": {s} of {s} mixes a list and names", .{ field, name });
-    return list;
+        const names = arena.alloc([]const u8, levels.len) catch outOfMemory(state);
+        for (names, levels) |*slot, level| slot.* = level.text;
+        break :rating .{ .rating = names };
+    } else .{ .yesno = .{
+        .yes = if (given.yes) |yes| yes.text else null,
+        .no = if (given.no) |no| no.text else null,
+    } } };
 }
 
 /// Pushes a `jig.models.classify` result as `reply, nil` on success or `nil, err` on failure.
@@ -2336,93 +2057,41 @@ pub const HistoryOptions = struct {
     context: bool = false,
 };
 
-/// Parses optional `history(opts?)` table at stack index 1, raising with `fn_name` on invalid arguments.
-pub fn parseHistoryOptions(state: State, fn_name: []const u8) HistoryOptions {
-    var opts: HistoryOptions = .{};
-    const arg_type = c.lua_type(state, 1);
-    if (arg_type == c.LUA_TNONE or arg_type == c.LUA_TNIL) return opts;
-    if (arg_type != c.LUA_TTABLE) lua.raise(state, "{s} takes a table", .{fn_name});
-
-    if (c.lua_getfield(state, 1, "kind") != c.LUA_TNIL) {
-        opts.kinds = parseHistoryKinds(state, -1, fn_name);
-    }
-    c.lua_pop(state, 1);
-
-    switch (c.lua_getfield(state, 1, "tool")) {
-        c.LUA_TNIL => {},
-        c.LUA_TSTRING => opts.tool = lua.string(state, -1).?,
-        else => lua.raise(state, "{s}: tool must be a string", .{fn_name}),
-    }
-    c.lua_pop(state, 1);
-
-    switch (c.lua_getfield(state, 1, "name")) {
-        c.LUA_TNIL => {},
-        c.LUA_TSTRING => opts.name = lua.string(state, -1),
-        else => lua.raise(state, "{s}: name must be a string", .{fn_name}),
-    }
-    c.lua_pop(state, 1);
-
-    opts.from = parseHistoryBound(state, 1, "from", fn_name);
-    opts.to = parseHistoryBound(state, 1, "to", fn_name);
-
-    switch (c.lua_getfield(state, 1, "at")) {
-        c.LUA_TNIL => {},
-        c.LUA_TSTRING => opts.at = lua.string(state, -1).?,
-        else => lua.raise(state, "{s}: at must be an entry id", .{fn_name}),
-    }
-    c.lua_pop(state, 1);
-
-    switch (c.lua_getfield(state, 1, "context")) {
-        c.LUA_TNIL => {},
-        c.LUA_TBOOLEAN => opts.context = c.lua_toboolean(state, -1) != 0,
-        else => lua.raise(state, "{s}: context must be a boolean", .{fn_name}),
-    }
-    c.lua_pop(state, 1);
-    return opts;
+/// Reads the optional table of `history(opts?)` at index 1. Errors start with
+/// `who`.
+pub fn parseHistoryOptions(state: State, arena: std.mem.Allocator, who: []const u8) HistoryOptions {
+    const Fields = struct {
+        kind: ?lua.OneOrMany(HistoryKind) = null,
+        tool: ?[]const u8 = null,
+        name: ?[]const u8 = null,
+        from: ?HistoryBound = null,
+        to: ?HistoryBound = null,
+        at: ?[]const u8 = null,
+        context: bool = false,
+    };
+    const fields = lua.read(state, ?Fields, arena, 1, .{ .call = who }) orelse return .{};
+    return .{
+        .kinds = if (fields.kind) |kinds| .initMany(kinds.items) else .full,
+        .tool = fields.tool,
+        .name = fields.name,
+        .from = if (fields.from) |from| from.bound else null,
+        .to = if (fields.to) |to| to.bound else null,
+        .at = fields.at,
+        .context = fields.context,
+    };
 }
 
-fn parseHistoryKinds(state: State, index: c_int, fn_name: []const u8) HistoryKinds {
-    const abs = c.lua_absindex(state, index);
-    var kinds: HistoryKinds = .empty;
-    if (c.lua_type(state, abs) == c.LUA_TSTRING) {
-        kinds.insert(parseHistoryKind(state, lua.string(state, abs).?, fn_name));
-        return kinds;
-    }
-    if (c.lua_type(state, abs) != c.LUA_TTABLE) {
-        lua.raise(state, "{s}: kind must be a kind name or list of kind names", .{fn_name});
-    }
-    const len = c.lua_rawlen(state, abs);
-    for (1..len + 1) |i| {
-        if (c.lua_rawgeti(state, abs, @intCast(i)) != c.LUA_TSTRING) {
-            lua.raise(state, "{s}: kind must be a kind name or list of kind names", .{fn_name});
-        }
-        kinds.insert(parseHistoryKind(state, lua.string(state, -1).?, fn_name));
-        c.lua_pop(state, 1);
-    }
-    return kinds;
-}
+const HistoryBound = struct {
+    bound: Journal.HistoryBound,
 
-fn parseHistoryKind(state: State, name: []const u8, fn_name: []const u8) HistoryKind {
-    return std.meta.stringToEnum(HistoryKind, name) orelse
-        lua.raise(state, "{s}: kind must be one of user, assistant, tool_result, summary, post", .{fn_name});
-}
-
-fn parseHistoryBound(state: State, table: c_int, field: [*:0]const u8, fn_name: []const u8) ?Journal.HistoryBound {
-    defer c.lua_pop(state, 1);
-    switch (c.lua_getfield(state, table, field)) {
-        c.LUA_TNIL => return null,
-        c.LUA_TSTRING => return .{ .id = std.fmt.parseInt(u32, lua.string(state, -1).?, 10) catch null },
-        c.LUA_TNUMBER => {
-            var is_int: c_int = 0;
-            const value = c.lua_tointegerx(state, -1, &is_int);
-            if (is_int == 0) {
-                lua.raise(state, "{s}: {s} must be an integer or entry id", .{ fn_name, field });
-            }
-            return .{ .position = @intCast(value) };
-        },
-        else => lua.raise(state, "{s}: {s} must be an integer or entry id", .{ fn_name, field }),
+    pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) HistoryBound {
+        return .{ .bound = switch (c.lua_type(reader.state, index)) {
+            c.LUA_TSTRING => .{ .id = std.fmt.parseInt(u32, reader.value([]const u8, path, index), 10) catch null },
+            c.LUA_TNUMBER => .{ .position = reader.value(i64, path, index) },
+            else => reader.mustBe(path, "a whole number or an entry id"),
+        } };
     }
-}
+};
 
 pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snapshot) void {
     var id_buf: [16]u8 = undefined;
@@ -2636,86 +2305,66 @@ pub fn parsePost(
     own: ?[]const u8,
     limits: PostLimits,
 ) Post {
-    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, who ++ ": options must be a table", .{});
+    var reader: lua.Reader = .{ .state = state, .arena = arena, .max_json_bytes = limits.max_data_bytes };
+    const fields = reader.value(PostFields, &.{ .call = who }, 1);
 
-    c.lua_pushnil(state);
-    while (c.lua_next(state, 1) != 0) {
-        c.lua_pop(state, 1);
-        if (c.lua_type(state, -1) != c.LUA_TSTRING) {
-            lua.raise(state, who ++ ": option keys must be strings", .{});
-        }
-        const key = lua.string(state, -1) orelse "";
-        const allowed = std.mem.eql(u8, key, "name") or
-            std.mem.eql(u8, key, "text") or
-            std.mem.eql(u8, key, "data") or
-            std.mem.eql(u8, key, "to") or
-            std.mem.eql(u8, key, "visibility") or
-            std.mem.eql(u8, key, "delivery");
-        if (!allowed) lua.raise(state, who ++ ": unknown option '{s}'", .{key});
-    }
-
-    const name = postString(state, who, "name", arena, protocol.max_post_name_len);
-    if (name) |given| validatePostName(state, given, who);
-
-    const text = postString(state, who, "text", arena, limits.max_text_bytes);
-    if (text) |given| if (given.len == 0) lua.raise(state, who ++ ": text must not be empty", .{});
-
-    var data: ?[]const u8 = null;
-    switch (c.lua_getfield(state, 1, "data")) {
-        c.LUA_TNIL, c.LUA_TNONE => {},
-        else => {
-            var problem: []const u8 = "";
-            data = if (limits.max_data_bytes) |max_bytes|
-                lua.toJsonLimited(arena, state, -1, max_bytes, &problem) catch |err| switch (err) {
-                    error.OutOfMemory => outOfMemory(state),
-                    error.LimitExceeded => lua.raise(state, who ++ ": data exceeds size limit", .{}),
-                    error.Unsupported => lua.raise(state, who ++ ": {s}", .{problem}),
-                }
-            else
-                lua.toJson(arena, state, -1, &problem) catch |err| switch (err) {
-                    error.OutOfMemory => outOfMemory(state),
-                    error.Unsupported => lua.raise(state, who ++ ": {s}", .{problem}),
-                };
-        },
-    }
-    c.lua_pop(state, 1);
-
-    if (name == null and text == null and data == null) {
-        lua.raise(state, who ++ ": name, text, or data is required", .{});
-    }
-
-    const given_visibility: ?Journal.Post.Visibility = switch (c.lua_getfield(state, 1, "visibility")) {
-        c.LUA_TNIL => null,
-        c.LUA_TSTRING => std.meta.stringToEnum(Journal.Post.Visibility, lua.string(state, -1) orelse "") orelse
-            lua.raise(state, who ++ ": visibility must be both, user, or agent", .{}),
-        else => lua.raise(state, who ++ ": visibility must be a string", .{}),
+    if (fields.name) |name| validatePostName(state, name.text, who);
+    if (fields.text) |text| if (limits.max_text_bytes) |limit| if (text.text.len > limit) {
+        lua.raise(state, who ++ ": text exceeds the size limit", .{});
     };
-    c.lua_pop(state, 1);
-    if (given_visibility != null and text == null) {
-        lua.raise(state, who ++ ": visibility requires text", .{});
-    }
-    const visibility = given_visibility orelse .both;
-
-    const given_delivery: ?Post.Delivery = switch (c.lua_getfield(state, 1, "delivery")) {
-        c.LUA_TNIL => null,
-        c.LUA_TSTRING => std.meta.stringToEnum(Post.Delivery, lua.string(state, -1) orelse "") orelse
-            lua.raise(state, who ++ ": delivery must be interrupt, queue, or defer", .{}),
-        else => lua.raise(state, who ++ ": delivery must be a string", .{}),
-    };
-    c.lua_pop(state, 1);
-    const model_receives = text != null and visibility != .user;
-    if (given_delivery != null and !model_receives) {
-        lua.raise(state, who ++ ": delivery applies only to text that the model receives", .{});
-    }
-
+    const model_receives = fields.modelReceives();
     return .{
-        .name = name orelse "",
-        .text = text orelse "",
-        .data = data,
-        .visibility = visibility,
-        .delivery = given_delivery orelse if (model_receives) .queue else .@"defer",
-        .to = postRecipients(state, who, arena, own),
+        .name = if (fields.name) |name| name.text else "",
+        .text = if (fields.text) |text| text.text else "",
+        .data = if (fields.data) |data| data.text else null,
+        .visibility = fields.visibility orelse .both,
+        .delivery = fields.delivery orelse if (model_receives) .queue else .@"defer",
+        .to = recipientsOf(state, who, arena, fields.to, own),
     };
+}
+
+const PostFields = struct {
+    name: ?lua.Text = null,
+    text: ?lua.Text = null,
+    data: ?lua.Json = null,
+    to: ?lua.OneOrMany(AgentId) = null,
+    visibility: ?Journal.Post.Visibility = null,
+    delivery: ?Post.Delivery = null,
+
+    fn modelReceives(self: PostFields) bool {
+        return self.text != null and self.visibility != .user;
+    }
+
+    pub fn check(self: PostFields) ?[]const u8 {
+        if (self.name == null and self.text == null and self.data == null) return "name, text, or data is required";
+        if (self.text) |text| if (text.text.len == 0) return "text must not be empty";
+        if (self.visibility != null and self.text == null) return "visibility requires text";
+        if (self.delivery != null and !self.modelReceives()) {
+            return "delivery applies only to text that the model receives";
+        }
+        return null;
+    }
+};
+
+fn recipientsOf(
+    state: State,
+    comptime who: []const u8,
+    arena: std.mem.Allocator,
+    to: ?lua.OneOrMany(AgentId),
+    own: ?[]const u8,
+) []const []const u8 {
+    const given = to orelse {
+        const id = own orelse return &.{};
+        const copy = arena.dupe(u8, id) catch outOfMemory(state);
+        return arena.dupe([]const u8, &.{copy}) catch outOfMemory(state);
+    };
+    if (given.items.len == 0) lua.raise(state, who ++ ": to must not be empty", .{});
+    if (given.items.len > tools.agent.max_recipients) {
+        lua.raise(state, who ++ ": at most {d} recipients per post", .{tools.agent.max_recipients});
+    }
+    const ids = arena.alloc([]const u8, given.items.len) catch outOfMemory(state);
+    for (ids, given.items) |*id, item| id.* = item.id;
+    return ids;
 }
 
 /// Pushes `true` when `result` succeeded, or `nil, result.text` on delivery
@@ -2730,28 +2379,12 @@ pub fn pushPostResult(state: State, result: tools.Result) c_int {
     return 1;
 }
 
-/// Parses optional `{ include_children?: boolean }` at stack index 1 and
-/// returns whether descendants should be excluded (`agent_only`).
-pub fn parseUsageOptions(state: State, comptime who: []const u8) bool {
-    if (c.lua_isnoneornil(state, 1)) return false;
-    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, who ++ ": options must be a table", .{});
-    c.lua_pushnil(state);
-    while (c.lua_next(state, 1) != 0) {
-        c.lua_pop(state, 1);
-        if (c.lua_type(state, -1) != c.LUA_TSTRING) {
-            lua.raise(state, who ++ ": option keys must be strings", .{});
-        }
-        const key = lua.string(state, -1) orelse "";
-        if (!std.mem.eql(u8, key, "include_children")) {
-            lua.raise(state, who ++ ": unknown option '{s}'", .{key});
-        }
-    }
-    defer c.lua_pop(state, 1);
-    return switch (c.lua_getfield(state, 1, "include_children")) {
-        c.LUA_TNIL => false,
-        c.LUA_TBOOLEAN => c.lua_toboolean(state, -1) == 0,
-        else => lua.raise(state, who ++ ": include_children must be a boolean", .{}),
-    };
+/// Reads the optional table `{ include_children?: boolean }` at index 1.
+/// Returns whether to exclude the descendants of the agent.
+pub fn parseUsageOptions(state: State, comptime who: []const u8, arena: std.mem.Allocator) bool {
+    const Fields = struct { include_children: bool = true };
+    const fields = lua.read(state, ?Fields, arena, 1, .{ .call = who }) orelse return false;
+    return !fields.include_children;
 }
 
 /// Raises unless `name` is a valid extension/client post name (`namespace.name`,
@@ -2764,50 +2397,6 @@ pub fn validatePostName(state: State, name: []const u8, who: []const u8) void {
         lua.raise(state, "{s}: name must be namespace.name", .{who});
     validateNamespace(state, name[0..dot], who);
     validateEventName(state, name[dot + 1 ..], who);
-}
-
-fn postString(
-    state: State,
-    comptime who: []const u8,
-    comptime key: [:0]const u8,
-    arena: std.mem.Allocator,
-    max_bytes: ?usize,
-) ?[]const u8 {
-    defer c.lua_pop(state, 1);
-    switch (c.lua_getfield(state, 1, key)) {
-        c.LUA_TNIL => return null,
-        c.LUA_TSTRING => {},
-        else => lua.raise(state, who ++ ": " ++ key ++ " must be a string", .{}),
-    }
-    const bytes = lua.string(state, -1) orelse "";
-    if (max_bytes) |limit| if (bytes.len > limit) {
-        lua.raise(state, who ++ ": " ++ key ++ " exceeds size limit", .{});
-    };
-    if (std.unicode.utf8ValidateSlice(bytes)) return arena.dupe(u8, bytes) catch outOfMemory(state);
-    return arena.print("{f}", .{std.unicode.fmtUtf8(bytes)}) catch outOfMemory(state);
-}
-
-fn postRecipients(
-    state: State,
-    comptime who: []const u8,
-    arena: std.mem.Allocator,
-    own: ?[]const u8,
-) []const []const u8 {
-    defer c.lua_pop(state, 1);
-    _ = c.lua_getfield(state, 1, "to");
-    const path: lua.Path = .{ .setting = who ++ ": to" };
-    const given = lua.read(state, ?lua.OneOrMany(AgentId), arena, -1, path) orelse {
-        const id = own orelse return &.{};
-        const copy = arena.dupe(u8, id) catch outOfMemory(state);
-        return arena.dupe([]const u8, &.{copy}) catch outOfMemory(state);
-    };
-    if (given.items.len == 0) lua.raise(state, who ++ ": to must not be empty", .{});
-    if (given.items.len > tools.agent.max_recipients) {
-        lua.raise(state, who ++ ": at most {d} recipients per post", .{tools.agent.max_recipients});
-    }
-    const ids = arena.alloc([]const u8, given.items.len) catch outOfMemory(state);
-    for (ids, given.items) |*id, item| id.* = item.id;
-    return ids;
 }
 
 /// The ID of an agent.
@@ -2890,6 +2479,37 @@ test "path helpers join, split and resolve paths relative to cwd" {
             \\assert(path.temp() == "/tmp", path.temp())
         );
     }
+}
+
+test "a wrong option of a library function is an error" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\local path = jig.fs.path.join(jig.fs.tempdir(), "file")
+        \\for _, case in ipairs {
+        \\  { "jig.fs.write: unknown field apend", jig.fs.write, path, "x", { apend = true } },
+        \\  { "jig.fs.write: append must be a boolean", jig.fs.write, path, "x", { append = 1 } },
+        \\  { "jig.fs.write: mode must be a whole number from 0 to 4095", jig.fs.write, path, "x", { mode = 4096 } },
+        \\  { "jig.fs.mkdir: unknown field parent", jig.fs.mkdir, path, { parent = true } },
+        \\  { "jig.fs.remove: unknown field recurse", jig.fs.remove, path, { recurse = true } },
+        \\  { "jig.exec: argv[2] must be a string", jig.exec, { "true", {} } },
+        \\  { "jig.exec: env.N must be a string or false", jig.exec, { "true" }, { env = { N = 1 } } },
+        \\  { "jig.exec: stdout must be false or a function", jig.exec, { "true" }, { stdout = true } },
+        \\  { "jig.models.text: unknown field promt", jig.models.text, { promt = "x" } },
+        \\  { "jig.models.text: messages[1].role must be one of user, assistant", jig.models.text,
+        \\    { messages = { { role = "system", text = "x" } } } },
+        \\  { "jig.models.text: schema.type must be \"object\"", jig.models.text, { prompt = "x", schema = {} } },
+        \\  { "jig.models.transcribe: unknown field lang", jig.models.transcribe,
+        \\    { data = "x", media_type = "audio/wav", lang = "en" } },
+        \\  { "jig.models.classify: questions.q.levels needs at least 2 entries", jig.models.classify,
+        \\    { model = "m", input = "x", questions = { q = { prompt = "?", levels = { "a" } } } } },
+        \\} do
+        \\  local ok, err = pcall(table.unpack(case, 2))
+        \\  assert(not ok and err:find(case[1], 1, true), tostring(err) .. " / " .. case[1])
+        \\end
+        \\assert(not jig.fs.stat(path))
+    );
 }
 
 test "file helpers read, write, list, remove and return errors as values" {
@@ -3046,7 +2666,7 @@ test "exec passes stdin, cwd and env and ends its process group on timeout" {
         \\assert(jig.fs.mkdir("sub"))
         \\assert(exec({ "pwd" }, { cwd = "sub" }).stdout:match("/sub\n$"))
         \\local show = { "/bin/sh", "-c", 'printf "${A-unset}-${HOME-unset}"' }
-        \\r = exec(show, { env = { "ignored", A = "1", HOME = false } })
+        \\r = exec(show, { env = { A = "1", HOME = false } })
         \\assert(r.stdout == "1-unset", r.stdout)
         \\r = exec(show, { clear_env = true, env = { A = "1" } })
         \\assert(r.stdout == "1-unset", r.stdout)
@@ -3064,7 +2684,7 @@ test "exec passes stdin, cwd and env and ends its process group on timeout" {
         \\assert(not pcall(exec, { "true" }, { timeout = 1e30 }))
     );
     try t.load("assert(jig.exec({ 'true' }, { input = 'x' }).ok)");
-    try testing.expectEqualStrings("jig.exec: unknown option input", t.lastNotice());
+    try testing.expectEqualStrings("init.lua:1: jig.exec: unknown field input", t.lastNotice());
 
     t.host.exec_grace = .fromMilliseconds(100);
     const start = std.Io.Clock.awake.now(testing.io);

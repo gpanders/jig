@@ -2386,7 +2386,7 @@ const Runner = struct {
                 error.Unsupported => lua.raise(state, "jig.vars.set: {s}", .{problem}),
             };
         };
-        const persist = lua.parseVarOptions(state, 3, "jig.vars.set");
+        const persist = lua.parseVarOptions(state, self.scratch.allocator(), 3, "jig.vars.set");
         const rt = self.ctx.runtime orelse return 0;
         rt.varsSet(name, json, persist) catch return lua.outOfMemory(state);
         return 0;
@@ -2703,7 +2703,9 @@ const Runner = struct {
     fn luaHistory(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        const opts = library.parseHistoryOptions(state, "jig.history");
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        const scratch_alloc = self.scratch.allocator();
+        const opts = library.parseHistoryOptions(state, scratch_alloc, "jig.history");
         if (self.ctx.env.metadata.agent_id == null) {
             lua.c.lua_pushnil(state);
             return 1;
@@ -2721,8 +2723,6 @@ const Runner = struct {
         else
             null;
 
-        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-        const scratch_alloc = self.scratch.allocator();
         const query = library.historyQuery(scratch_alloc, opts, at_id) catch return lua.outOfMemory(state);
         const page = (rt.readHistory(scratch_alloc, query) catch |err| switch (err) {
             error.OutOfMemory => return lua.outOfMemory(state),
@@ -2738,7 +2738,7 @@ const Runner = struct {
     fn luaUsage(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        const only = library.parseUsageOptions(state, "jig.usage");
+        const only = library.parseUsageOptions(state, "jig.usage", self.scratch.allocator());
         if (self.ctx.env.metadata.agent_id == null) {
             lua.c.lua_pushnil(state);
             return 1;
@@ -3562,32 +3562,13 @@ const Runner = struct {
         }
         const query = lua.string(state, 1).?;
 
-        var limit: usize = default_search_limit;
-        var prefix: []const u8 = "";
-        if (lua.c.lua_gettop(state) >= 2 and lua.c.lua_type(state, 2) != lua.c.LUA_TNIL) {
-            if (lua.c.lua_type(state, 2) != lua.c.LUA_TTABLE) {
-                return lua.raise(state, "jig.catalog.search options must be a table", .{});
-            }
-            const limit_kind = lua.c.lua_getfield(state, 2, "limit");
-            if (limit_kind != lua.c.LUA_TNIL) {
-                var is_int: c_int = 0;
-                const val = lua.c.lua_tointegerx(state, -1, &is_int);
-                if (is_int == 0 or val < 1) {
-                    return lua.raise(state, "jig.catalog.search limit must be a positive integer", .{});
-                }
-                limit = @min(@as(usize, @intCast(val)), max_search_limit);
-            }
-            lua.c.lua_settop(state, -2);
-
-            const prefix_kind = lua.c.lua_getfield(state, 2, "prefix");
-            if (prefix_kind != lua.c.LUA_TNIL) {
-                if (prefix_kind != lua.c.LUA_TSTRING) {
-                    return lua.raise(state, "jig.catalog.search prefix must be a string", .{});
-                }
-                prefix = lua.string(state, -1).?;
-            }
-            lua.c.lua_settop(state, -2);
-        }
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        const Options = struct { limit: u64 = default_search_limit, prefix: []const u8 = "" };
+        const path: lua.Path = .{ .call = "jig.catalog.search" };
+        const options = lua.read(state, ?Options, self.scratch.allocator(), 2, path) orelse Options{};
+        if (options.limit == 0) lua.raise(state, "jig.catalog.search: limit must be at least 1", .{});
+        const limit = @min(options.limit, max_search_limit);
+        const prefix = options.prefix;
 
         const trimmed = std.mem.trim(u8, query, " \t\r\n");
         var tokens_buf: [max_search_tokens][]const u8 = undefined;
@@ -7963,6 +7944,10 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
             query: Journal.HistoryQuery,
         ) HistoryError!?Journal.HistoryPage {
             const entries = try a.alloc(Journal.Snapshot, 2);
+            if (query.name) |name| {
+                entries[0] = .{ .id = 1, .body = .{ .user = .{ .text = try a.dupe(u8, name) } } };
+                return .{ .entries = entries[0..1], .total = 1 };
+            }
             entries[0] = .{ .id = 1, .body = .{ .user = .{ .text = "hello" } } };
             entries[1] = .{ .id = 2, .body = .{ .assistant = .{ .text = "hi there", .thinking = "", .calls = &.{} } } };
             return try Journal.filterAndSliceSnapshots(a, entries, query);
@@ -8050,6 +8035,7 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         \\assert(total == 1 and #entries == 1 and entries[1].text == "hello")
         \\local empty_hist = jig.history({ tool = "no_such_tool" })
         \\assert(jig.json.encode(empty_hist) == "[]")
+        \\assert(jig.history({ name = "ci.done" })[1].text == "ci.done")
         \\local all_entries, all_total = jig.history()
         \\assert(all_total == 2 and all_entries[2].text == "hi there")
         \\assert(jig.json.encode(all_entries[2].calls) == "[]")

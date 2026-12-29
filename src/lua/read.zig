@@ -50,6 +50,8 @@ pub fn read(state: State, comptime T: type, arena: Allocator, index: c_int, path
 pub const Reader = struct {
     state: State,
     arena: Allocator,
+    /// The largest `Json` value in bytes, or null for no limit.
+    max_json_bytes: ?usize = null,
     functions: std.ArrayList(c_int) = .empty,
 
     /// Raises a Lua error and releases the functions that were read.
@@ -304,8 +306,10 @@ pub const Json = struct {
 
     pub fn fromLua(reader: *Reader, path: *const Path, index: c_int) Json {
         var problem: []const u8 = "";
-        const text = lua.toJson(reader.arena, reader.state, index, &problem) catch |err| switch (err) {
+        const limit = reader.max_json_bytes orelse std.math.maxInt(usize);
+        const text = lua.toJsonLimited(reader.arena, reader.state, index, limit, &problem) catch |err| switch (err) {
             error.OutOfMemory => lua.outOfMemory(reader.state),
+            error.LimitExceeded => reader.fail("{f} exceeds the size limit", .{path.*}),
             error.Unsupported => reader.fail("{f}: {s}", .{ path.*, problem }),
         };
         return .{ .text = text };
