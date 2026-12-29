@@ -2026,6 +2026,7 @@ pub fn historyQuery(
     arena: std.mem.Allocator,
     opts: HistoryOptions,
     at: ?u32,
+    script_visible: bool,
 ) std.mem.Allocator.Error!Journal.HistoryQuery {
     return .{
         .at = at,
@@ -2033,6 +2034,11 @@ pub fn historyQuery(
         .kinds = opts.kinds,
         .tool = if (opts.tool) |name| try protocol.internalToolName(arena, name) else null,
         .name = opts.name,
+        .text = opts.text,
+        .since_ms = opts.since_ms,
+        .until_ms = opts.until_ms,
+        .limit = opts.limit,
+        .script_visible = script_visible,
         .from = opts.from,
         .to = opts.to,
     };
@@ -2049,9 +2055,15 @@ pub fn pushHistoryPage(state: State, arena: std.mem.Allocator, page: Journal.His
 }
 
 pub const HistoryOptions = struct {
+    agent: ?[]const u8 = null,
+    include_children: bool = false,
     kinds: HistoryKinds = .full,
     tool: ?[]const u8 = null,
     name: ?[]const u8 = null,
+    text: ?[]const u8 = null,
+    since_ms: ?i64 = null,
+    until_ms: ?i64 = null,
+    limit: ?usize = null,
     from: ?Journal.HistoryBound = null,
     to: ?Journal.HistoryBound = null,
     at: ?[]const u8 = null,
@@ -2062,25 +2074,99 @@ pub const HistoryOptions = struct {
 /// `who`.
 pub fn parseHistoryOptions(state: State, arena: std.mem.Allocator, who: []const u8) HistoryOptions {
     const Fields = struct {
+        agent: ?[]const u8 = null,
+        include_children: bool = false,
         kind: ?lua.OneOrMany(HistoryKind) = null,
         tool: ?[]const u8 = null,
         name: ?[]const u8 = null,
+        text: ?[]const u8 = null,
+        since: ?HistoryTime = null,
+        until: ?HistoryTime = null,
+        limit: ?HistoryLimit = null,
         from: ?HistoryBound = null,
         to: ?HistoryBound = null,
         at: ?[]const u8 = null,
         context: bool = false,
     };
     const fields = lua.read(state, ?Fields, arena, 1, .{ .call = who }) orelse return .{};
+    const from: ?Journal.HistoryBound = if (fields.from) |value| value.bound else null;
+    const to: ?Journal.HistoryBound = if (fields.to) |value| value.bound else null;
+    if (fields.include_children) {
+        if (fields.at != null) lua.raise(state, "{s}: at cannot be used with include_children", .{who});
+        if (fields.context) lua.raise(state, "{s}: context cannot be used with include_children", .{who});
+        if (from) |bound| if (bound == .id) {
+            lua.raise(state, "{s}: from id cannot be used with include_children", .{who});
+        };
+        if (to) |bound| if (bound == .id) {
+            lua.raise(state, "{s}: to id cannot be used with include_children", .{who});
+        };
+    }
+    const limit: ?usize = if (fields.limit) |parsed|
+        parsed.limit
+    else if (fields.include_children)
+        100
+    else
+        null;
     return .{
+        .agent = fields.agent,
+        .include_children = fields.include_children,
         .kinds = if (fields.kind) |kinds| .initMany(kinds.items) else .full,
         .tool = fields.tool,
         .name = fields.name,
-        .from = if (fields.from) |from| from.bound else null,
-        .to = if (fields.to) |to| to.bound else null,
+        .text = fields.text,
+        .since_ms = if (fields.since) |since| since.ms else null,
+        .until_ms = if (fields.until) |until| until.ms else null,
+        .limit = limit,
+        .from = from,
+        .to = to,
         .at = fields.at,
         .context = fields.context,
     };
 }
+
+const HistoryTime = struct {
+    ms: i64,
+
+    pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) HistoryTime {
+        if (c.lua_type(reader.state, index) != c.LUA_TNUMBER) {
+            reader.mustBe(path, "a finite number of seconds");
+        }
+        const secs = c.lua_tonumberx(reader.state, index, null);
+        if (!std.math.isFinite(secs)) reader.mustBe(path, "a finite number of seconds");
+        const scaled = @floor(secs * 1000.0);
+        const min_f: f64 = @floatFromInt(std.math.minInt(i64));
+        const max_exclusive: f64 = 9223372036854775808.0;
+        if (scaled < min_f or scaled >= max_exclusive) {
+            reader.mustBe(path, "a timestamp within range");
+        }
+        return .{ .ms = @intFromFloat(scaled) };
+    }
+};
+
+const HistoryLimit = struct {
+    limit: ?usize,
+
+    pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) HistoryLimit {
+        return switch (c.lua_type(reader.state, index)) {
+            c.LUA_TBOOLEAN => {
+                if (c.lua_toboolean(reader.state, index) != 0) {
+                    reader.mustBe(path, "a positive integer or false");
+                }
+                return .{ .limit = null };
+            },
+            c.LUA_TNUMBER => {
+                if (c.lua_isinteger(reader.state, index) == 0) {
+                    reader.mustBe(path, "a positive integer or false");
+                }
+                const value = c.lua_tointegerx(reader.state, index, null);
+                if (value < 1) reader.mustBe(path, "a positive integer or false");
+                const cast = std.math.cast(usize, value) orelse reader.mustBe(path, "a positive integer or false");
+                return .{ .limit = cast };
+            },
+            else => reader.mustBe(path, "a positive integer or false"),
+        };
+    }
+};
 
 const HistoryBound = struct {
     bound: Journal.HistoryBound,
@@ -2097,11 +2183,15 @@ const HistoryBound = struct {
 pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snapshot) void {
     var id_buf: [16]u8 = undefined;
     const id_text = std.mem.print(&id_buf, "{d}", .{entry.id}) catch unreachable;
-    c.lua_createtable(state, 0, 8);
+    c.lua_createtable(state, 0, 10);
     lua.pushString(state, id_text);
     c.lua_setfield(state, -2, "id");
     lua.pushString(state, @tagName(std.meta.activeTag(entry.body)));
     c.lua_setfield(state, -2, "kind");
+    lua.pushString(state, entry.agent);
+    c.lua_setfield(state, -2, "agent");
+    c.lua_pushnumber(state, @as(f64, @floatFromInt(entry.time)) / 1000.0);
+    c.lua_setfield(state, -2, "time");
     switch (entry.body) {
         .user => |prompt| {
             lua.pushString(state, prompt.text);
@@ -2136,8 +2226,10 @@ pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.S
         .tool_call => |call| {
             lua.pushString(state, call.call_id);
             c.lua_setfield(state, -2, "call_id");
-            lua.pushString(state, call.parent_call_id);
-            c.lua_setfield(state, -2, "parent_call_id");
+            if (call.parent_call_id.len > 0) {
+                lua.pushString(state, call.parent_call_id);
+                c.lua_setfield(state, -2, "parent_call_id");
+            }
             lua.pushString(state, protocol.dottedToolName(arena, call.name) catch outOfMemory(state));
             c.lua_setfield(state, -2, "name");
             if (std.json.parseFromSliceLeaky(std.json.Value, arena, call.args_json, .{})) |args| {
@@ -2150,6 +2242,21 @@ pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.S
             c.lua_setfield(state, -2, "call_id");
             lua.pushString(state, result.text);
             c.lua_setfield(state, -2, "text");
+            if (result.parent_call_id) |parent_id| if (parent_id.len > 0) {
+                lua.pushString(state, parent_id);
+                c.lua_setfield(state, -2, "parent_call_id");
+            };
+            c.lua_pushboolean(state, @intFromBool(result.is_error));
+            c.lua_setfield(state, -2, "is_error");
+            if (result.details.len > 0) {
+                if (std.json.parseFromSliceLeaky(std.json.Value, arena, result.details, .{})) |value| {
+                    lua.pushJson(state, value);
+                    c.lua_setfield(state, -2, "details");
+                } else |err| switch (err) {
+                    error.OutOfMemory => outOfMemory(state),
+                    else => {},
+                }
+            }
             if (result.images.len > 0) {
                 lua.push(state, result.images);
                 c.lua_setfield(state, -2, "images");

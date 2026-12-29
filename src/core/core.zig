@@ -1863,6 +1863,31 @@ pub const Core = struct {
         };
     }
 
+    /// Queries conversation entries of `target` (defaulting to root when null,
+    /// supporting `/0` and `/N` shorthand, and rejecting `""`). Returns null
+    /// when no matching agent exists.
+    pub fn readAgentHistoryQuery(
+        self: *Core,
+        arena: std.mem.Allocator,
+        target: ?[]const u8,
+        query: Journal.HistoryQuery,
+    ) HistoryError!?Journal.HistoryPage {
+        const session = self.beginResolvedHistoryRead(target) orelse return null;
+        defer self.endHistoryRead(session);
+        return session.snapshotHistoryQuery(arena, query) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ReadFailed,
+        };
+    }
+
+    fn beginResolvedHistoryRead(self: *Core, target: ?[]const u8) ?*Session {
+        const status_guard = self.status.lock(self.io);
+        defer status_guard.unlock(self.io);
+        const session = status_guard.value.resolveAgent(&self.root, target) orelse return null;
+        session.history_readers += 1;
+        return session;
+    }
+
     /// The session of `agent`, which stays loaded and allocated until
     /// `endHistoryRead`. Null when `agent` does not exist.
     fn beginHistoryRead(self: *Core, agent: []const u8) ?*Session {
@@ -31158,7 +31183,7 @@ test "retained tools.Runtime gates Lua runtime and Store calls safely after core
     try testing.expectEqual(@as(usize, 0), (try retained.modelList(arena)).len);
     try testing.expectEqual(@as(usize, 0), (try retained.agentsList(arena)).len);
     try testing.expectEqual(@as(usize, 0), (try retained.agentsDefs(arena)).len);
-    try testing.expectEqual(@as(?Journal.HistoryPage, null), try retained.readHistory(arena, .{}));
+    try testing.expectEqual(@as(?Journal.HistoryPage, null), try retained.readHistory(arena, null, .{}));
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
     try testing.expect(!(try retained.fillUsage(arena, null, &status, false)));
     try testing.expectEqual(@as(?[]const Jobs.Summary, null), try retained.listJobs(arena, null, false));

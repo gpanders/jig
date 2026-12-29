@@ -103,8 +103,8 @@ local function build_system_prompt(base_system, eval_ctx)
 end
 
 local function collect_human_messages(ctx)
-  if not ctx or not ctx.history then return {} end
-  local entries = ctx.history({ kind = { "user", "assistant" } })
+  if not ctx or not ctx.agent then return {} end
+  local entries = jig.history({ agent = ctx.agent.id, kind = { "user", "assistant" } })
   if not entries or #entries == 0 then return {} end
   local msgs = {}
   local last_asst = nil
@@ -145,8 +145,8 @@ local function collect_human_messages(ctx)
 end
 
 local function collect_subagent_prompts(ctx)
-  if not ctx or not ctx.history then return nil end
-  local sub_u = ctx.history({ kind = { "user", "post" } })
+  if not ctx or not ctx.agent then return nil end
+  local sub_u = jig.history({ agent = ctx.agent.id, kind = { "user", "post" } })
   if not sub_u or #sub_u == 0 then return nil end
   local msgs = {}
   for _, e in ipairs(sub_u) do

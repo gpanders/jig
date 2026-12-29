@@ -248,14 +248,14 @@ fn agentsDefsFn(
 
 fn readHistoryFn(
     ptr: *anyopaque,
-    agent_id: []const u8,
+    target_agent: ?[]const u8,
     arena: Allocator,
     query: Journal.HistoryQuery,
 ) tools.lua.HistoryError!?Journal.HistoryPage {
     const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
     const core = self.enter() orelse return null;
     defer self.leave();
-    return core.readHistoryQuery(arena, agent_id, query);
+    return core.readAgentHistoryQuery(arena, target_agent, query);
 }
 
 fn fillUsageFn(

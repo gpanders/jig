@@ -1,4 +1,4 @@
-//! Queries of a long session's history through `ctx.history` in a hook.
+//! Queries of a long session's history through `jig.history` in a hook.
 
 const std = @import("std");
 
@@ -16,23 +16,23 @@ const session_bytes = 32 << 20;
 const compact_every_turns = 400;
 
 pub fn compactedTail(h: *Harness) !Result {
-    return run(h, compact_every_turns, "ctx.history({ kind = 'assistant', from = -1 })");
+    return run(h, compact_every_turns, "jig.history({ kind = 'assistant', from = -1 })");
 }
 
 pub fn compactedFromId(h: *Harness) !Result {
-    return run(h, compact_every_turns, "ctx.history({ kind = 'assistant', from = id })");
+    return run(h, compact_every_turns, "jig.history({ kind = 'assistant', from = id })");
 }
 
 pub fn compactedTool(h: *Harness) !Result {
-    return run(h, compact_every_turns, "ctx.history({ tool = 'edit', from = -1 })");
+    return run(h, compact_every_turns, "jig.history({ tool = 'edit', from = -1 })");
 }
 
 pub fn uncompactedTail(h: *Harness) !Result {
-    return run(h, null, "ctx.history({ kind = 'assistant', from = -1 })");
+    return run(h, null, "jig.history({ kind = 'assistant', from = -1 })");
 }
 
 pub fn uncompactedFromId(h: *Harness) !Result {
-    return run(h, null, "ctx.history({ kind = 'assistant', from = id })");
+    return run(h, null, "jig.history({ kind = 'assistant', from = id })");
 }
 
 const Context = struct {
@@ -60,7 +60,7 @@ fn run(h: *Harness, compact_every: ?u32, comptime query: []const u8) !Result {
     try host.loadSource(
         \\local id
         \\jig.on("turn_start", function(ctx)
-        \\  id = id or ctx.history({ kind = "assistant", from = -1 })[1].id
+        \\  id = id or jig.history({ kind = "assistant", from = -1 })[1].id
         \\  assert(#
     ++ query ++
         \\ == 1)

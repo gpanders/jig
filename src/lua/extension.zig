@@ -60,6 +60,7 @@ pub const functions = .{
     .{ "on", on },
     .{ "emit", jigEmit },
     .{ "notify", notify },
+    .{ "history", jigHistory },
     .{ "usage", usage },
     .{ "after", after },
     .{ "every", every },
@@ -479,7 +480,7 @@ pub const Host = struct {
         read_history: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
-            agent: []const u8,
+            agent: ?[]const u8,
             query: Journal.HistoryQuery,
         ) HistoryError!?Journal.HistoryPage = null,
         list_actions: ?*const fn (
@@ -714,10 +715,10 @@ pub const Host = struct {
         fn readHistory(
             ctx: *anyopaque,
             arena: Allocator,
-            agent: []const u8,
+            agent: ?[]const u8,
             query: Journal.HistoryQuery,
         ) HistoryError!?Journal.HistoryPage {
-            return coreOf(ctx).readHistoryQuery(arena, agent, query);
+            return coreOf(ctx).readAgentHistoryQuery(arena, agent, query);
         }
 
         fn listActions(ctx: *anyopaque, arena: Allocator, agent: []const u8) Allocator.Error![]const ui_status.Hint {
@@ -3773,7 +3774,6 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
 fn bindContextMethods(state: State, host: *const Host, run: tools.Context.Metadata) void {
     const agent_id = run.agent_id;
     setAgentClosure(state, host, agent_id, ctxSet, "set");
-    setAgentClosure(state, host, agent_id, ctxHistory, "history");
     setAgentClosure(state, host, agent_id, ctxPost, "post");
     setAgentClosure(state, host, agent_id, ctxCompact, "compact");
     setAgentClosure(state, host, agent_id, ctxSpawn, "spawn");
@@ -4347,20 +4347,20 @@ const HistoryPush = struct {
     }
 };
 
-/// `ctx.history(opts?)`: reads one branch of the agent's history as plain
-/// tables and returns `(entries, count)`, or `nil` outside an agent.
-fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
+/// `jig.history(opts?)`: reads one branch of an agent's history as plain
+/// tables and returns `(entries, count)`, or `(nil, err)` when no session is
+/// active or `opts.agent` is unknown.
+fn jigHistory(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
-    const opts = library.parseHistoryOptions(state, host.jobArena(), "ctx.history");
-    if (c.lua_isnil(state, c.lua_upvalueindex(2))) {
-        c.lua_pushnil(state);
-        return 1;
+    const host = Host.of(state);
+    const opts = library.parseHistoryOptions(state, host.jobArena(), "jig.history");
+    if (opts.include_children) {
+        lua.raise(state, "jig.history: include_children is not supported yet", .{});
     }
-    const agent = lua.string(state, c.lua_upvalueindex(2)).?;
     const read_history = host.core.read_history orelse {
         c.lua_pushnil(state);
-        return 1;
+        lua.pushString(state, "no active session");
+        return 2;
     };
     const at_id: ?u32 = if (opts.at) |raw|
         std.fmt.parseInt(u32, raw, 10) catch {
@@ -4376,13 +4376,10 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
         var scratch: std.heap.ArenaAllocator = .init(host.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
-        const query = library.historyQuery(arena, opts, at_id) catch |err| break :blk err;
-        const page = (read_history(host.core.ctx, arena, agent, query) catch |err| {
+        const query = library.historyQuery(arena, opts, at_id, false) catch |err| break :blk err;
+        const page = (read_history(host.core.ctx, arena, opts.agent, query) catch |err| {
             break :blk err;
-        }) orelse {
-            c.lua_pushnil(state);
-            return 1;
-        };
+        }) orelse return pushMissingAgent(state, opts.agent);
         var push: HistoryPush = .{ .arena = arena, .page = page };
         c.lua_pushcclosure(state, HistoryPush.run, 0);
         c.lua_pushlightuserdata(state, &push);
@@ -4392,7 +4389,7 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
     if (!pushed) return c.lua_error(state);
     if (outcome) |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
-        error.ReadFailed => lua.raise(state, "ctx.history: cannot read session history", .{}),
+        error.ReadFailed => lua.raise(state, "jig.history: cannot read session history", .{}),
     };
     return 2;
 }
@@ -18161,14 +18158,18 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
             entries: []const Journal.Snapshot,
             last_at: ?u32 = null,
             last_context: bool = false,
+            last_agent: ?[]const u8 = null,
+            last_script_visible: bool = false,
             fn read(
                 ctx: *anyopaque,
                 arena: Allocator,
-                agent: []const u8,
+                agent: ?[]const u8,
                 query: Journal.HistoryQuery,
             ) Host.CoreHooks.HistoryError!?Journal.HistoryPage {
                 const self: *Self = @ptrCast(@alignCast(ctx));
-                if (!std.mem.eql(u8, agent, "s1")) return null;
+                self.last_agent = agent;
+                self.last_script_visible = query.script_visible;
+                if (agent) |target| if (!std.mem.eql(u8, target, "s1") and !std.mem.eql(u8, target, "/0")) return null;
                 self.last_at = query.at;
                 self.last_context = query.context;
                 var out: std.ArrayList(Journal.Snapshot) = .empty;
@@ -18190,65 +18191,128 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
         const calls_docs = [_]provider.ToolCall{.{ .id = "c2", .name = "docs__list", .args_json = "{}" }};
         const imgs = [_]Journal.Snapshot.Image{.{ .media_type = "image/png", .bytes = 1234 }};
         const entries = [_]Journal.Snapshot{
-            .{ .id = 1, .body = .{ .user = .{ .text = "first" } } },
-            .{ .id = 3, .body = .{ .assistant = .{ .text = "reading", .thinking = "hmm", .calls = &calls_read } } },
-            .{ .id = 4, .body = .{ .tool_result = .{ .call_id = "c1", .text = "a.png: image/png", .images = &imgs } } },
-            .{ .id = 5, .body = .{ .summary = "earlier summary" } },
-            .{ .id = 6, .body = .{ .user = .{ .text = "second" } } },
-            .{ .id = 7, .body = .{ .assistant = .{ .text = "", .thinking = "", .calls = &calls_docs } } },
-            .{ .id = 8, .body = .{ .tool_result = .{ .call_id = "c2", .text = "ok", .images = &.{} } } },
-            .{ .id = 9, .body = .{ .post = .{ .name = "job_end", .text = "done", .origin = .jig } } },
+            .{ .id = 1, .agent = "s1", .time = 1000, .body = .{ .user = .{ .text = "first" } } },
+            .{
+                .id = 3,
+                .agent = "s1",
+                .time = 2000,
+                .body = .{ .assistant = .{ .text = "reading", .thinking = "hmm", .calls = &calls_read } },
+            },
+            .{
+                .id = 4,
+                .agent = "s1",
+                .time = 2500,
+                .body = .{ .tool_result = .{
+                    .call_id = "c1",
+                    .text = "a.png: image/png",
+                    .is_error = true,
+                    .details = "{\"code\":2}",
+                    .images = &imgs,
+                } },
+            },
+            .{ .id = 5, .agent = "s1", .time = 3000, .body = .{ .summary = "earlier summary" } },
+            .{ .id = 6, .agent = "s1", .time = 4000, .body = .{ .user = .{ .text = "Second Prompt" } } },
+            .{
+                .id = 7,
+                .agent = "s1",
+                .time = 5000,
+                .body = .{ .assistant = .{ .text = "", .thinking = "", .calls = &calls_docs } },
+            },
+            .{
+                .id = 8,
+                .agent = "s1",
+                .time = 5500,
+                .body = .{ .tool_result = .{ .call_id = "c2", .text = "ok", .images = &.{} } },
+            },
+            .{
+                .id = 9,
+                .agent = "s1",
+                .time = 6000,
+                .body = .{ .post = .{ .name = "job_end", .text = "done", .origin = .jig } },
+            },
         };
         var source: Source = .{ .entries = &entries };
         t.host.core = .{ .ctx = &source, .read_history = Source.read };
 
         try t.loadClean(
             \\outside = "unset"
-            \\jig.on("ui_attach", function(ctx) outside = ctx.history() end)
+            \\jig.on("ui_attach", function(ctx)
+            \\  outside = jig.history()
+            \\end)
             \\jig.tool { name = "check", advance = function(ctx)
-            \\  local all, n = ctx.history()
+            \\  local all, n = jig.history()
             \\  assert(n == 8 and #all == 8, "all: " .. tostring(n))
             \\  assert(all[1].id == "1" and all[1].kind == "user" and all[1].text == "first")
+            \\  assert(all[1].agent == "s1" and all[1].time == 1.0)
             \\  assert(all[2].kind == "assistant" and all[2].thinking == "hmm" and all[2].calls[1].args.path == "a.png")
             \\  assert(all[3].kind == "tool_result" and all[3].call_id == "c1")
+            \\  assert(all[3].is_error == true and all[3].details.code == 2)
             \\  local img = all[3].images[1]
             \\  assert(#all[3].images == 1 and img.media_type == "image/png" and img.bytes == 1234 and img.data == nil)
             \\  assert(all[4].kind == "summary" and all[4].text == "earlier summary")
             \\  assert(all[6].calls[1].name == "docs.list")
-            \\  assert(#ctx.history({ tool = "docs.list" }) == 2)
-            \\  assert(all[7].images == nil)
+            \\  assert(#jig.history({ tool = "docs.list" }) == 2)
+            \\  assert(all[7].images == nil and all[7].is_error == false and all[7].details == nil)
             \\  assert(all[8].kind == "post" and all[8].name == "job_end" and all[8].origin == "jig")
             \\
             \\  -- Kind filter and positions count after filter (positive and negative).
-            \\  local u, un = ctx.history({ kind = "user", from = -1 })
-            \\  assert(un == 2 and #u == 1 and u[1].id == "6" and u[1].text == "second")
-            \\  local first_u, fun = ctx.history({ kind = "user", from = 1, to = 1 })
+            \\  local u, un = jig.history({ kind = "user", from = -1 })
+            \\  assert(un == 2 and #u == 1 and u[1].id == "6" and u[1].text == "Second Prompt")
+            \\  local first_u, fun = jig.history({ kind = "user", from = 1, to = 1 })
             \\  assert(fun == 2 and #first_u == 1 and first_u[1].id == "1")
             \\
+            \\  -- text, since (inclusive), until (exclusive), and limit.
+            \\  local matched, mn = jig.history({ text = "second prompt" })
+            \\  assert(mn == 1 and #matched == 1 and matched[1].id == "6")
+            \\  local windowed, wn = jig.history({ since = 2.0, ["until"] = 5.0 })
+            \\  assert(wn == 4 and #windowed == 4 and windowed[1].id == "3" and windowed[4].id == "6")
+            \\  local tail2, t2n = jig.history({ limit = 2 })
+            \\  assert(t2n == 8 and #tail2 == 2 and tail2[1].id == "8" and tail2[2].id == "9")
+            \\  local head2, h2n = jig.history({ from = 2, limit = 2 })
+            \\  assert(h2n == 8 and #head2 == 2 and head2[1].id == "3" and head2[2].id == "4")
+            \\  local unlimited, uln = jig.history({ limit = false })
+            \\  assert(uln == 8 and #unlimited == 8)
+            \\
             \\  -- Kind list + tool filter (maps call_id to tool name across the branch).
-            \\  local read_only, rn = ctx.history({ tool = "read" })
+            \\  local read_only, rn = jig.history({ tool = "read" })
             \\  assert(rn == 2 and #read_only == 2 and read_only[1].id == "3" and read_only[2].id == "4")
-            \\  local read_res, rrn = ctx.history({ kind = { "tool_result" }, tool = "read" })
+            \\  local read_res, rrn = jig.history({ kind = { "tool_result" }, tool = "read" })
             \\  assert(rrn == 1 and #read_res == 1 and read_res[1].id == "4")
             \\
             \\  -- from/to by entry id, including when from id is excluded by kind filter.
-            \\  local since_u, sn = ctx.history({ kind = "assistant", from = "6" })
+            \\  local since_u, sn = jig.history({ kind = "assistant", from = "6" })
             \\  assert(sn == 2 and #since_u == 1 and since_u[1].id == "7")
-            \\  local span, spn = ctx.history({ from = "3", to = "6" })
+            \\  local span, spn = jig.history({ from = "3", to = "6" })
             \\  assert(spn == 8 and #span == 4 and span[1].id == "3" and span[4].id == "6")
             \\
             \\  -- at ends the branch at an older entry.
-            \\  local older, on = ctx.history({ at = "4" })
+            \\  local older, on = jig.history({ at = "4" })
             \\  assert(on == 3 and #older == 3 and older[3].id == "4")
             \\
             \\  -- context = true starts at the summary.
-            \\  local view, vn = ctx.history({ context = true })
+            \\  local view, vn = jig.history({ context = true })
             \\  assert(vn == 5 and #view == 5 and view[1].id == "5" and view[1].kind == "summary")
             \\
+            \\  -- Missing / empty agent returns nil, err.
+            \\  local m, merr = jig.history({ agent = "missing" })
+            \\  assert(m == nil and merr == "unknown agent missing")
+            \\  local e, eerr = jig.history({ agent = "" })
+            \\  assert(e == nil and eerr == "unknown agent")
+            \\
             \\  -- Invalid options raise clear errors.
-            \\  assert(not pcall(ctx.history, "bad"))
-            \\  assert(not pcall(ctx.history, { kind = "bogus" }))
-            \\  assert(not pcall(ctx.history, { at = 1 }))
+            \\  assert(not pcall(jig.history, "bad"))
+            \\  assert(not pcall(jig.history, { kind = "bogus" }))
+            \\  assert(not pcall(jig.history, { at = 1 }))
+            \\  assert(not pcall(jig.history, { limit = 0 }))
+            \\  assert(not pcall(jig.history, { limit = -1 }))
+            \\  assert(not pcall(jig.history, { limit = 1.5 }))
+            \\  assert(not pcall(jig.history, { limit = true }))
+            \\  assert(not pcall(jig.history, { since = 0/0 }))
+            \\  assert(not pcall(jig.history, { ["until"] = math.huge }))
+            \\  assert(not pcall(jig.history, { include_children = true, at = "4" }))
+            \\  assert(not pcall(jig.history, { include_children = true, context = true }))
+            \\  assert(not pcall(jig.history, { include_children = true, from = "1" }))
+            \\  assert(not pcall(jig.history, { include_children = true, to = "2" }))
             \\  return "ok"
             \\end }
         );
@@ -18256,12 +18320,13 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
         t.made = t.builder.registry();
         const ui: registry.Ui = .{ .name = "tui", .options_json = "{}" };
         _ = t.made.uiAttach(t.dir.arena(), ui, null);
-        try t.host.vm.run("assert(outside == nil)", "=test");
+        try t.host.vm.run("assert(#outside == 8)", "=test");
 
         t.dir.metadata = .{ .session = "s1", .agent = &agents.default, .agent_id = "s1", .cwd = "/work" };
         const result = t.call("check", "{}");
         try testing.expect(!result.is_error);
         try testing.expectEqualStrings("ok", result.text);
+        try testing.expect(!source.last_script_visible);
     }
 }
 
@@ -18282,11 +18347,11 @@ test "ctx.history exposes posted entries with name, text and decoded data" {
             fn read(
                 ctx: *anyopaque,
                 arena: Allocator,
-                agent: []const u8,
+                agent: ?[]const u8,
                 query: Journal.HistoryQuery,
             ) Host.CoreHooks.HistoryError!?Journal.HistoryPage {
                 const self: *const Self = @ptrCast(@alignCast(ctx));
-                if (!std.mem.eql(u8, agent, "s1")) return null;
+                if (agent) |target| if (!std.mem.eql(u8, target, "s1")) return null;
                 const copy = try arena.dupe(Journal.Snapshot, self.entries);
                 return try Journal.filterAndSliceSnapshots(arena, copy, query);
             }
@@ -18310,7 +18375,7 @@ test "ctx.history exposes posted entries with name, text and decoded data" {
 
         try t.loadClean(
             \\jig.tool { name = "check", advance = function(ctx)
-            \\  local all, n = ctx.history()
+            \\  local all, n = jig.history()
             \\  assert(n == 3 and #all == 3)
             \\  assert(all[1].kind == "post" and all[1].name == "test.sample")
             \\  assert(all[1].data.n == 1 and all[1].text == nil and all[1].from == nil)
@@ -18321,9 +18386,9 @@ test "ctx.history exposes posted entries with name, text and decoded data" {
             \\  assert(all[2].origin == "extension" and all[2].from_agent == nil)
             \\  assert(all[3].kind == "post" and all[3].text == "note" and all[3].name == nil and all[3].data == nil)
             \\  assert(all[3].visibility == "user" and all[3].origin == "client")
-            \\  local named, nn = ctx.history({ name = "test.sample" })
+            \\  local named, nn = jig.history({ name = "test.sample" })
             \\  assert(nn == 1 and #named == 1 and named[1].id == "1")
-            \\  local posts, pn = ctx.history({ kind = "post", from = 2 })
+            \\  local posts, pn = jig.history({ kind = "post", from = 2 })
             \\  assert(pn == 3 and #posts == 2 and posts[1].id == "2" and posts[2].id == "3")
             \\  return "ok"
             \\end }
@@ -18350,7 +18415,7 @@ test "ctx.history frees snapshot scratch before returning" {
         fn read(
             ctx: *anyopaque,
             arena: Allocator,
-            _: []const u8,
+            _: ?[]const u8,
             query: Journal.HistoryQuery,
         ) Host.CoreHooks.HistoryError!?Journal.HistoryPage {
             const self: *Self = @ptrCast(@alignCast(ctx));
@@ -18370,7 +18435,7 @@ test "ctx.history frees snapshot scratch before returning" {
     try t.loadClean(
         \\jig.tool { name = "repeat", advance = function(ctx)
         \\  for _ = 1, 8 do
-        \\    local items, n = ctx.history()
+        \\    local items, n = jig.history()
         \\    assert(n == 1 and #items == 1 and #items[1].text == 65536)
         \\  end
         \\  return "ok"
@@ -18432,7 +18497,8 @@ test "ctx.history sees the prompt or task in turn_start, pre-compaction entries,
     try t.loadClean(
         \\seen = { starts = {}, sub = {} }
         \\jig.on("turn_start", function(ctx)
-        \\  local last, n = ctx.history({ kind = ctx.agent.parent and "post" or "user", from = -1 })
+        \\  local kind = ctx.agent.parent and "post" or "user"
+        \\  local last, n = jig.history({ agent = ctx.agent.id, kind = kind, from = -1 })
         \\  if ctx.agent.parent then
         \\    table.insert(seen.sub, { count = n, text = last[1] and last[1].text, id = last[1] and last[1].id })
         \\  else
@@ -18441,14 +18507,14 @@ test "ctx.history sees the prompt or task in turn_start, pre-compaction entries,
         \\end)
         \\jig.on("turn_end", function(ctx)
         \\  if ctx.agent.parent then return end
-        \\  local all, n = ctx.history()
+        \\  local all, n = jig.history({ agent = ctx.agent.id })
         \\  seen.last_all = { count = n, first_text = all[1] and all[1].text, first_id = all[1] and all[1].id }
-        \\  local view, vn = ctx.history({ context = true })
+        \\  local view, vn = jig.history({ agent = ctx.agent.id, context = true })
         \\  seen.last_view = { count = vn, first_kind = view[1] and view[1].kind }
         \\  if seen.starts[1] and seen.starts[1].id then
-        \\    local since, sn = ctx.history({ from = seen.starts[1].id })
+        \\    local since, sn = jig.history({ agent = ctx.agent.id, from = seen.starts[1].id })
         \\    seen.since_first = { count = sn, len = #since, first_id = since[1] and since[1].id }
-        \\    local at_first, an = ctx.history({ at = seen.starts[1].id })
+        \\    local at_first, an = jig.history({ agent = ctx.agent.id, at = seen.starts[1].id })
         \\    seen.at_first = { count = an, len = #at_first, text = at_first[1] and at_first[1].text }
         \\  end
         \\end)
@@ -18590,7 +18656,7 @@ test "step_start event.messages appends messages to one request without entering
         \\  end
         \\end)
         \\jig.on("turn_end", function(ctx)
-        \\  local _, n = ctx.history({ kind = "post" })
+        \\  local _, n = jig.history({ agent = ctx.agent.id, kind = "post" })
         \\  posts_in_history = n
         \\end)
     );

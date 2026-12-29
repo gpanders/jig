@@ -21,7 +21,7 @@ end
 
 jig.on("turn_start", function(ctx)
   if not active_for(ctx) then return end
-  local last = ctx.history({ from = -1 })
+  local last = jig.history({ agent = ctx.agent.id, from = -1 })
   runs[ctx.agent.id] = {
     start_id = last and last[1] and last[1].id or nil,
     last_text_id = nil,
@@ -35,7 +35,7 @@ jig.on("step_start", function(ctx, event)
   local state = runs[ctx.agent.id]
   if not state then return end
 
-  local entries = ctx.history({ kind = "assistant", from = state.last_text_id or state.start_id })
+  local entries = jig.history({ agent = ctx.agent.id, kind = "assistant", from = state.last_text_id or state.start_id })
   if not entries then return end
 
   local quiet_calls = 0

@@ -2679,13 +2679,23 @@ const Runner = struct {
         _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const scratch_alloc = self.scratch.allocator();
         const opts = library.parseHistoryOptions(state, scratch_alloc, "jig.history");
-        if (self.ctx.env.metadata.agent_id == null) {
-            lua.c.lua_pushnil(state);
-            return 1;
+        if (opts.include_children) {
+            return lua.raise(state, "jig.history: include_children is not supported yet", .{});
         }
         const rt = self.ctx.runtime orelse {
             lua.c.lua_pushnil(state);
-            return 1;
+            lua.pushString(state, "no active session");
+            return 2;
+        };
+        if (!rt.hasReadHistory()) {
+            lua.c.lua_pushnil(state);
+            lua.pushString(state, "no active session");
+            return 2;
+        }
+        const target = opts.agent orelse self.ctx.env.metadata.agent_id orelse {
+            lua.c.lua_pushnil(state);
+            lua.pushString(state, "no active session");
+            return 2;
         };
         const at_id: ?u32 = if (opts.at) |at_raw|
             std.fmt.parseInt(u32, at_raw, 10) catch {
@@ -2696,14 +2706,11 @@ const Runner = struct {
         else
             null;
 
-        const query = library.historyQuery(scratch_alloc, opts, at_id) catch return lua.outOfMemory(state);
-        const page = (rt.readHistory(scratch_alloc, query) catch |err| switch (err) {
+        const query = library.historyQuery(scratch_alloc, opts, at_id, true) catch return lua.outOfMemory(state);
+        const page = (rt.readHistory(scratch_alloc, target, query) catch |err| switch (err) {
             error.OutOfMemory => return lua.outOfMemory(state),
             error.ReadFailed => return lua.raise(state, "jig.history: cannot read session history", .{}),
-        }) orelse {
-            lua.c.lua_pushnil(state);
-            return 1;
-        };
+        }) orelse return pushMissingAgent(state, scratch_alloc, target);
         library.pushHistoryPage(state, scratch_alloc, page);
         return 2;
     }
@@ -7913,17 +7920,73 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
 
         fn readHistory(
             _: *anyopaque,
-            _: []const u8,
+            target_agent: ?[]const u8,
             a: Allocator,
             query: Journal.HistoryQuery,
         ) HistoryError!?Journal.HistoryPage {
-            const entries = try a.alloc(Journal.Snapshot, 2);
-            if (query.name) |name| {
-                entries[0] = .{ .id = 1, .body = .{ .user = .{ .text = try a.dupe(u8, name) } } };
-                return .{ .entries = entries[0..1], .total = 1 };
-            }
-            entries[0] = .{ .id = 1, .body = .{ .user = .{ .text = "hello" } } };
-            entries[1] = .{ .id = 2, .body = .{ .assistant = .{ .text = "hi there", .thinking = "", .calls = &.{} } } };
+            if (target_agent) |target| if (target.len == 0 or std.mem.eql(u8, target, "missing")) return null;
+            if (query.name) |name| if (std.mem.eql(u8, name, "ci.done")) {
+                const entries = try a.alloc(Journal.Snapshot, 1);
+                entries[0] = .{
+                    .id = 1,
+                    .agent = "sess-1/2",
+                    .time = 1000,
+                    .body = .{ .user = .{ .text = try a.dupe(u8, name) } },
+                };
+                return .{ .entries = entries, .total = 1 };
+            };
+            const entries = try a.alloc(Journal.Snapshot, 6);
+            entries[0] = .{ .id = 1, .agent = "sess-1/2", .time = 1000, .body = .{ .user = .{ .text = "hello" } } };
+            entries[1] = .{
+                .id = 2,
+                .agent = "sess-1/2",
+                .time = 2000,
+                .body = .{ .assistant = .{ .text = "hi there", .thinking = "", .calls = &.{} } },
+            };
+            entries[2] = .{
+                .id = 3,
+                .agent = "sess-1/2",
+                .time = 2100,
+                .body = .{ .tool_call = .{
+                    .call_id = "n1",
+                    .parent_call_id = "p1",
+                    .name = "docs__list",
+                    .args_json = "{\"dir\":\"src\"}",
+                } },
+            };
+            entries[3] = .{
+                .id = 4,
+                .agent = "sess-1/2",
+                .time = 2200,
+                .body = .{ .tool_result = .{
+                    .call_id = "n1",
+                    .parent_call_id = "p1",
+                    .is_error = true,
+                    .text = "nested out",
+                    .details = "{\"code\":3}",
+                    .images = &.{},
+                } },
+            };
+            entries[4] = .{
+                .id = 5,
+                .agent = "sess-1/2",
+                .time = 2300,
+                .body = .{ .post = .{
+                    .name = "secret.user",
+                    .text = "user only",
+                    .visibility = .user,
+                } },
+            };
+            entries[5] = .{
+                .id = 6,
+                .agent = "sess-1/2",
+                .time = 2400,
+                .body = .{ .post = .{
+                    .name = "ci.status",
+                    .text = "passed",
+                    .data = "{\"token\":\"supersecret\"}",
+                } },
+            };
             return try Journal.filterAndSliceSnapshots(a, entries, query);
         }
 
@@ -8009,15 +8072,26 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         \\assert(#jig.jobs.list() == 0 and jig.json.encode(jig.jobs.list()) == "[]")
         \\assert(jig.jobs.get(99) == nil)
         \\assert(jig.json.encode(jig.models.list()) == "[]")
-        \\-- jig.history
+        \\-- jig.history (script visibility strips user-only posts and post.data)
         \\local entries, total = jig.history({ kind = "user" })
-        \\assert(total == 1 and #entries == 1 and entries[1].text == "hello")
+        \\assert(total == 1 and #entries == 1 and entries[1].text == "hello" and entries[1].time == 1.0)
         \\local empty_hist = jig.history({ tool = "no_such_tool" })
         \\assert(jig.json.encode(empty_hist) == "[]")
         \\assert(jig.history({ name = "ci.done" })[1].text == "ci.done")
         \\local all_entries, all_total = jig.history()
-        \\assert(all_total == 2 and all_entries[2].text == "hi there")
+        \\assert(all_total == 5 and all_entries[2].text == "hi there" and all_entries[2].agent == "sess-1/2")
         \\assert(jig.json.encode(all_entries[2].calls) == "[]")
+        \\assert(all_entries[3].kind == "tool_call" and all_entries[3].name == "docs.list")
+        \\assert(all_entries[3].parent_call_id == "p1" and all_entries[3].args.dir == "src")
+        \\assert(all_entries[4].kind == "tool_result" and all_entries[4].is_error == true)
+        \\assert(all_entries[4].parent_call_id == "p1" and all_entries[4].details.code == 3)
+        \\assert(all_entries[5].kind == "post" and all_entries[5].text == "passed" and all_entries[5].data == nil)
+        \\assert(#jig.history({ text = "supersecret" }) == 0)
+        \\assert(#jig.history({ name = "secret.user" }) == 0)
+        \\local mh, mherr = jig.history({ agent = "missing" })
+        \\assert(mh == nil and mherr == "unknown agent missing")
+        \\local eh, eherr = jig.history({ agent = "" })
+        \\assert(eh == nil and eherr == "unknown agent")
         \\-- jig.usage
         \\local u = jig.usage()
         \\assert(u.input == 100 and u.output == 40 and u.context.window == 100000)

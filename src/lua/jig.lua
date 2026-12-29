@@ -68,7 +68,6 @@ jig = {}
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level for `model`, or nil if the model does not support thinking.
 ---@field agent? jig.AgentView The callback's agent, or nil in callbacks without an agent. Changes to the table have no effect.
 ---@field set (fun(key: "title", value: string?)) | (fun(key: "activity", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"activity"`, `"model"`, or `"thinking"` for this context's agent. Raises an error when the context has no agent. `ctx.title` returns the new title at once. `ctx.model` and `ctx.thinking` do not change in the current callback.
----@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
 ---@field post fun(options: jig.PostOptions): boolean?, string? Posts a session entry to one or more agents. Raises on invalid options; returns `true` on delivery or `nil` and an error string when delivery is refused.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
 ---@field spawn fun(options: jig.SpawnOptions): jig.Spawned?, string? Spawns a child agent under this context's agent with its initial prompt and returns `{ agent }`, or nil and an error string. It opens no job. Use `ctx.wait` to wait for the agent.
@@ -107,12 +106,23 @@ function jig.jobs.list(opts) end
 ---@return jig.JobInfo?, string?
 function jig.jobs.get(id) end
 
----@alias jig.HistoryKind "user"|"assistant"|"tool_result"|"summary"|"post"
+---Reads conversation history entries as plain tables and returns `(entries, count)`, or nil and an error string for an unknown agent or when no session is active.
+---@param opts? jig.HistoryOptions
+---@return jig.HistoryEntry[]?, string|integer?
+function jig.history(opts) end
+
+---@alias jig.HistoryKind "user"|"assistant"|"tool_call"|"tool_result"|"summary"|"post"
 
 ---@class jig.HistoryOptions
+---@field agent? string Agent ID or `/N` shorthand. Defaults to the root agent in extensions and the calling agent in `lua` tool scripts.
+---@field include_children? boolean Include descendant agents, sorted by timestamp, agent number, and branch order. Default false. Cannot be combined with `at`, `context = true`, or entry id bounds.
 ---@field kind? jig.HistoryKind|jig.HistoryKind[] Keep only entries with this kind or one of these kinds.
----@field tool? string Keep only assistant entries that call this tool and its tool results.
+---@field tool? string Keep only assistant entries that call this tool, nested `tool_call` entries for it, and its tool results.
 ---@field name? string Keep only posted entries with this name.
+---@field text? string Keep only entries whose searchable fields contain this phrase (ASCII case-insensitive).
+---@field since? number Keep only entries with `time >= since` (Unix seconds, inclusive).
+---@field until? number Keep only entries with `time < until` (Unix seconds, exclusive).
+---@field limit? integer|false Maximum entries returned after `[from, to]` slicing (first `limit` if `from` is set, else last `limit`). `false` disables the limit. Defaults to 100 when `include_children` is true and unlimited otherwise.
 ---@field from? integer|string Start position (1-based, negative from the end, counted over kept entries) or entry id.
 ---@field to? integer|string End position (1-based, negative from the end, counted over kept entries) or entry id.
 ---@field at? string Entry id that ends the branch. Defaults to the agent's current position.
@@ -130,15 +140,21 @@ function jig.jobs.get(id) end
 ---@class jig.HistoryEntry
 ---@field id string Stable entry id from the session journal.
 ---@field kind jig.HistoryKind
+---@field agent string Canonical agent ID that owns the entry.
+---@field time number Entry timestamp in fractional Unix seconds.
 ---@field text? string Presentation text, when the entry has one.
 ---@field thinking? string Present on `assistant` entries when non-empty.
 ---@field calls? jig.HistoryCall[] Present on `assistant` entries.
 ---@field origin? "agent"|"extension"|"client"|"jig" Present on posted entries: the kind of sender.
 ---@field from_agent? string Present on posted entries from an agent: the sender's agent ID.
----@field call_id? string Present on `tool_result` entries.
+---@field call_id? string Present on `tool_call` and `tool_result` entries.
+---@field parent_call_id? string Present on nested `tool_call` and `tool_result` entries.
+---@field args? any Decoded JSON arguments on `tool_call` entries, or nil if invalid JSON.
+---@field is_error? boolean Present on `tool_result` entries.
+---@field details? any Decoded JSON details on `tool_result` entries when present.
 ---@field images? jig.HistoryImage[] Present on `tool_result` entries that carry images.
----@field name? string Present on posted entries with a name.
----@field data? any Present on posted entries with data.
+---@field name? string Present on `tool_call` and posted entries with a name.
+---@field data? any Present on posted entries with data in extensions (omitted in `lua` tool scripts).
 ---@field visibility? "user"|"agent" Present on posted entries whose text is not visible to both audiences.
 
 ---@class jig.AgentView

@@ -1131,28 +1131,69 @@ fn queryMemory(
     const posts = self.posts.items;
 
     const branch = try self.memoryBranch(history, nested, scratch, query.at, query.context);
+    const has_text = if (query.text) |needle| needle.len > 0 else false;
     var selection: Journal.HistorySelection = try .init(scratch, query, branch.len);
-    for (branch) |entry| try selection.add(entry.id, switch (entry.source) {
-        .post => |index| .{ .post = posts[index].name },
-        .nested => |index| switch (nested[index].body) {
-            .tool_call => |call| .{ .tool_call = .{ .call_id = call.call_id, .name = call.name } },
-            .tool_result => |result| .{ .tool_result = result.call_id },
-            else => unreachable,
-        },
-        .message => |index| switch (messages[index]) {
-            .user => .user,
-            .assistant => |reply| .{ .assistant = reply.tool_calls },
-            .tool_result => |result| .{ .tool_result = result.call_id },
-            .summary => .summary,
-            .post => |post| .{ .post = post.name },
-        },
-    });
+    for (branch) |entry| {
+        const fields: Journal.HistorySelection.Fields = switch (entry.source) {
+            .post => |index| .{ .post = posts[index].name },
+            .nested => |index| switch (nested[index].body) {
+                .tool_call => |call| .{ .tool_call = .{ .call_id = call.call_id, .name = call.name } },
+                .tool_result => |result| .{ .tool_result = result.call_id },
+                else => unreachable,
+            },
+            .message => |index| switch (messages[index]) {
+                .user => .user,
+                .assistant => |reply| .{ .assistant = reply.tool_calls },
+                .tool_result => |result| .{ .tool_result = result.call_id },
+                .summary => .summary,
+                .post => |post| .{ .post = post.name },
+            },
+        };
+        const extra_ok = blk: {
+            if (query.script_visible) switch (entry.source) {
+                .post => |index| {
+                    const post = posts[index];
+                    if (post.visibility == .user or post.text.len == 0) break :blk false;
+                },
+                .message => |index| switch (messages[index]) {
+                    .post => |post| if (post.text.len == 0) break :blk false,
+                    else => {},
+                },
+                .nested => {},
+            };
+            const entry_time: i64 = switch (entry.source) {
+                .post => |index| posts[index].time,
+                .nested => |index| nested[index].time,
+                .message => |index| times[index],
+            };
+            if (!Journal.matchesHistoryTime(entry_time, query)) break :blk false;
+            if (!has_text) break :blk true;
+            const snap: Journal.Snapshot = switch (entry.source) {
+                .post => |index| .{
+                    .id = entry.id,
+                    .time = entry_time,
+                    .body = try postBody(scratch, posts[index]),
+                },
+                .nested => |index| nested[index],
+                .message => |index| msg_blk: {
+                    var body = try Journal.Snapshot.fromMessage(scratch, messages[index]);
+                    if (body == .tool_result) {
+                        body.tool_result.is_error = errors[index];
+                        body.tool_result.details = details[index];
+                    }
+                    break :msg_blk .{ .id = entry.id, .time = entry_time, .body = body };
+                },
+            };
+            break :blk Journal.matchesSnapshotExtras(snap, query);
+        };
+        try selection.addFiltered(entry.id, fields, extra_ok);
+    }
     const selected = selection.selected();
     const entries = try arena.alloc(Journal.Snapshot, selected.len);
     const agent = try arena.dupe(u8, self.agentId());
     for (entries, selected) |*snap, position| {
         const entry = branch[position];
-        snap.* = switch (entry.source) {
+        const raw: Journal.Snapshot = switch (entry.source) {
             .post => |index| .{
                 .id = entry.id,
                 .agent = agent,
@@ -1181,6 +1222,7 @@ fn queryMemory(
                 };
             },
         };
+        snap.* = Journal.sanitizeHistorySnapshot(raw, query.script_visible);
     }
     return .{ .entries = entries, .total = selection.total() };
 }

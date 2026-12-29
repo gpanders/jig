@@ -19,7 +19,7 @@ local function cancel(id)
 end
 
 local function tail_entry(ctx)
-  local entries = ctx.history({ from = -1, to = -1 })
+  local entries = jig.history({ agent = ctx.agent.id, from = -1, to = -1 })
   return entries and entries[1] or nil
 end
 

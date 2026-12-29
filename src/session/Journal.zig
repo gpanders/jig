@@ -1832,6 +1832,16 @@ pub const HistoryQuery = struct {
     tool: ?[]const u8 = null,
     /// Keeps only posts with this name.
     name: ?[]const u8 = null,
+    /// Keeps only entries whose searchable fields contain this phrase (ASCII case-insensitive).
+    text: ?[]const u8 = null,
+    /// Keeps only entries with `time >= since_ms` (Unix milliseconds).
+    since_ms: ?i64 = null,
+    /// Keeps only entries with `time < until_ms` (Unix milliseconds).
+    until_ms: ?i64 = null,
+    /// Maximum number of entries returned after `[from, to]` slicing.
+    limit: ?usize = null,
+    /// Omits user-only and data-only posts, strips `post.data`, and excludes `post.data` from `text` search.
+    script_visible: bool = false,
     from: ?HistoryBound = null,
     to: ?HistoryBound = null,
 };
@@ -1871,6 +1881,17 @@ pub const HistorySelection = struct {
 
     /// `fields` can be freed after the call.
     pub fn add(self: *HistorySelection, id: u32, fields: Fields) Allocator.Error!void {
+        return self.addFiltered(id, fields, true);
+    }
+
+    /// Matches an entry only when both `extra_match` and the query filters pass,
+    /// while still updating tool call tracking for later `tool_result` entries.
+    pub fn addFiltered(
+        self: *HistorySelection,
+        id: u32,
+        fields: Fields,
+        extra_match: bool,
+    ) Allocator.Error!void {
         const index: u32 = @intCast(self.ids.items.len);
         self.ids.appendAssumeCapacity(id);
         switch (fields) {
@@ -1878,14 +1899,16 @@ pub const HistorySelection = struct {
             .tool_call => |call| try self.trackSingleCall(call.call_id, call.name),
             else => {},
         }
-        if (self.isMatch(fields)) self.matches.appendAssumeCapacity(index);
+        if (extra_match and self.isMatch(fields)) self.matches.appendAssumeCapacity(index);
     }
 
     /// The indexes of the entries to return, in the order they were added.
     pub fn selected(self: *const HistorySelection) []const u32 {
         const first = self.firstMatch() orelse return &.{};
         const last = self.lastMatch() orelse return &.{};
-        return if (first <= last) self.matches.items[first .. last + 1] else &.{};
+        if (first > last) return &.{};
+        const slice = self.matches.items[first .. last + 1];
+        return applyHistoryLimit(u32, slice, self.query.from != null, self.query.limit);
     }
 
     /// How many entries match the filters, inside and outside the range.
@@ -2032,25 +2055,127 @@ pub const HistoryIndex = struct {
     }
 };
 
-/// Selects the entries of `query` from an already-materialized branch. The
-/// returned entries borrow the strings of `branch`.
+/// Whether `time` falls inside `[query.since_ms, query.until_ms)`.
+pub fn matchesHistoryTime(time: i64, query: HistoryQuery) bool {
+    if (query.since_ms) |since| if (time < since) return false;
+    if (query.until_ms) |until| if (time >= until) return false;
+    return true;
+}
+
+/// Whether `post` is visible to `lua` tool scripts.
+pub fn isScriptVisiblePost(post: Snapshot.Posted) bool {
+    return post.visibility != .user and post.text.len > 0;
+}
+
+/// Strips script-hidden fields from `snap` when `script_visible` is set.
+pub fn sanitizeHistorySnapshot(snap: Snapshot, script_visible: bool) Snapshot {
+    if (!script_visible) return snap;
+    var out = snap;
+    if (out.body == .post) out.body.post.data = null;
+    return out;
+}
+
+/// Applies `query.limit` to an already sliced range (first `limit` when `has_from`
+/// is true, else last `limit`).
+fn applyHistoryLimit(comptime T: type, slice: []const T, has_from: bool, maybe_limit: ?usize) []const T {
+    const limit = maybe_limit orelse return slice;
+    if (limit >= slice.len) return slice;
+    return if (has_from) slice[0..limit] else slice[slice.len - limit ..];
+}
+
+/// Computes the half-open `[start, end)` range for integer position bounds and `limit`.
+pub fn historyPositionRange(
+    len: usize,
+    query: HistoryQuery,
+) struct { start: usize, end: usize } {
+    if (len == 0) return .{ .start = 0, .end = 0 };
+    const first: usize = if (query.from) |bound| switch (bound) {
+        .position => |pos| if (pos <= 0)
+            (if (pos == 0) 0 else len -| @abs(pos))
+        else
+            std.math.cast(usize, pos - 1) orelse return .{ .start = 0, .end = 0 },
+        .id => return .{ .start = 0, .end = 0 },
+    } else 0;
+    const last: usize = if (query.to) |bound| switch (bound) {
+        .position => |pos| if (pos == 0)
+            return .{ .start = 0, .end = 0 }
+        else if (pos > 0)
+            @min(std.math.cast(usize, pos - 1) orelse len - 1, len - 1)
+        else
+            std.math.sub(usize, len, @abs(pos)) catch return .{ .start = 0, .end = 0 },
+        .id => return .{ .start = 0, .end = 0 },
+    } else len - 1;
+    if (first > last or first >= len) return .{ .start = 0, .end = 0 };
+    const count = last + 1 - first;
+    const limit = query.limit orelse return .{ .start = first, .end = last + 1 };
+    if (limit >= count) return .{ .start = first, .end = last + 1 };
+    return if (query.from != null)
+        .{ .start = first, .end = first + limit }
+    else
+        .{ .start = last + 1 - limit, .end = last + 1 };
+}
+
+fn matchesToolNameText(name: []const u8, needle: []const u8) bool {
+    var buf: [256]u8 = undefined;
+    const dotted = protocol.dottedToolNameBuf(&buf, name);
+    return session_dirs.findIgnoreCase(dotted, needle) != null;
+}
+
+/// Whether `snap` contains `needle` (ASCII case-insensitive) in any searchable field.
+pub fn matchesHistoryText(snap: Snapshot, needle: []const u8, script_visible: bool) bool {
+    if (needle.len == 0) return true;
+    const has = session_dirs.findIgnoreCase;
+    return switch (snap.body) {
+        .user => |prompt| has(prompt.text, needle) != null,
+        .assistant => |reply| blk: {
+            if (has(reply.text, needle) != null or has(reply.thinking, needle) != null) break :blk true;
+            for (reply.calls) |call| {
+                if (matchesToolNameText(call.name, needle) or has(call.args_json, needle) != null) break :blk true;
+            }
+            break :blk false;
+        },
+        .tool_call => |call| matchesToolNameText(call.name, needle) or has(call.args_json, needle) != null,
+        .tool_result => |result| has(result.text, needle) != null or has(result.details, needle) != null,
+        .summary => |text| has(text, needle) != null,
+        .post => |post| blk: {
+            if (has(post.name, needle) != null or has(post.text, needle) != null) break :blk true;
+            if (!script_visible) {
+                if (post.data) |data| if (has(data, needle) != null) break :blk true;
+            }
+            break :blk false;
+        },
+    };
+}
+
+/// Whether `snap` passes the time, script visibility, and text filters of `query`.
+pub fn matchesSnapshotExtras(snap: Snapshot, query: HistoryQuery) bool {
+    if (query.script_visible and snap.body == .post and !isScriptVisiblePost(snap.body.post)) return false;
+    if (!matchesHistoryTime(snap.time, query)) return false;
+    if (query.text) |needle| if (!matchesHistoryText(snap, needle, query.script_visible)) return false;
+    return true;
+}
+
+/// Whether `snap` matches all non-slice filters (`kinds`, `tool`, `name`, `time`, `text`, `script_visible`).
 pub fn filterAndSliceSnapshots(
     arena: Allocator,
     branch: []const Snapshot,
     query: HistoryQuery,
 ) Allocator.Error!HistoryPage {
     var filtered: HistorySelection = try .init(arena, query, branch.len);
-    for (branch) |snap| try filtered.add(snap.id, switch (snap.body) {
-        .user => .user,
-        .assistant => |reply| .{ .assistant = reply.calls },
-        .tool_call => |call| .{ .tool_call = .{ .call_id = call.call_id, .name = call.name } },
-        .tool_result => |result| .{ .tool_result = result.call_id },
-        .summary => .summary,
-        .post => |post| .{ .post = post.name },
-    });
+    for (branch) |snap| {
+        const extra_ok = matchesSnapshotExtras(snap, query);
+        try filtered.addFiltered(snap.id, switch (snap.body) {
+            .user => .user,
+            .assistant => |reply| .{ .assistant = reply.calls },
+            .tool_call => |call| .{ .tool_call = .{ .call_id = call.call_id, .name = call.name } },
+            .tool_result => |result| .{ .tool_result = result.call_id },
+            .summary => .summary,
+            .post => |post| .{ .post = post.name },
+        }, extra_ok);
+    }
     const selected = filtered.selected();
     const entries = try arena.alloc(Snapshot, selected.len);
-    for (entries, selected) |*entry, index| entry.* = branch[index];
+    for (entries, selected) |*entry, index| entry.* = sanitizeHistorySnapshot(branch[index], query.script_visible);
     return .{ .entries = entries, .total = filtered.total() };
 }
 
@@ -2189,10 +2314,14 @@ fn indexJournalLine(
         .user => {
             const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
             full_line = line;
-            const parsed = try parseLine(struct { from: ?[]const u8 = null, time: i64 = 0 }, scratch, line);
+            const parsed = try parseLine(struct {
+                from: ?[]const u8 = null,
+                text: []const u8 = "",
+                time: i64 = 0,
+            }, scratch, line);
             time = parsed.time;
             snapshot_kind = if (parsed.from != null) .post else .user;
-            model_visible = true;
+            model_visible = parsed.from == null or parsed.text.len > 0;
         },
         .compaction => {
             const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
@@ -2460,7 +2589,7 @@ fn parseSnapshotLine(
             return try dupeSnapshot(arena, snap);
         },
         .tool_call => {
-            const raw = try parseLine(ToolCall, scratch, line);
+            const raw = try parseLine(HistoryToolCall, scratch, line);
             const snap: Snapshot = .{
                 .id = raw.id,
                 .time = raw.time,
@@ -2638,12 +2767,39 @@ fn queryIndexedSnapshots(
     const line_scratch = line_state.allocator();
 
     const branch = try indexedBranch(scratch, nodes, query);
-    const reads_records = query.tool != null or query.name != null;
+    const has_text = if (query.text) |needle| needle.len > 0 else false;
+    const escaped_text: []const u8 = if (has_text) blk: {
+        var out: Io.Writer.Allocating = .init(scratch);
+        std.json.Stringify.encodeJsonStringChars(query.text orelse "", .{}, &out.writer) catch
+            return error.OutOfMemory;
+        break :blk out.written();
+    } else "";
+    const reads_records = query.tool != null or query.name != null or has_text;
     var filtered: HistorySelection = try .init(scratch, query, branch.len);
     for (branch) |id| {
-        const kind = nodes[id].snapshot_kind orelse unreachable;
+        const node = &nodes[id];
+        const kind = node.snapshot_kind orelse unreachable;
         if (reads_records) _ = line_state.reset(.{ .retain_with_limit = 64 * 1024 });
-        try filtered.add(id, try indexedFields(line_scratch, src, index, &nodes[id], kind, query));
+        const time_ok = matchesHistoryTime(node.time, query);
+        const visible_ok = !(query.script_visible and kind == .post and !node.model_visible);
+        const fields = try indexedFields(line_scratch, src, index, node, kind, query);
+        var extra_ok = time_ok and visible_ok;
+        if (extra_ok and has_text and filtered.isMatch(fields)) {
+            const needle = query.text orelse "";
+            const line = try src.readSlice(line_scratch, index, node.offset, node.len);
+            const skip_prefilter = kind == .tool_result or
+                ((kind == .assistant or kind == .tool_call) and std.mem.findScalar(u8, needle, '.') != null);
+            const raw_hit = skip_prefilter or
+                session_dirs.findIgnoreCase(line, needle) != null or
+                session_dirs.findIgnoreCase(line, escaped_text) != null;
+            if (!raw_hit) {
+                extra_ok = false;
+            } else {
+                const snap = try parseSnapshotLine(line_scratch, line_scratch, line, node.tag, source);
+                extra_ok = if (snap) |parsed| matchesSnapshotExtras(parsed, query) else false;
+            }
+        }
+        try filtered.addFiltered(id, fields, extra_ok);
     }
 
     const selected = filtered.selected();
@@ -2652,8 +2808,8 @@ fn queryIndexedSnapshots(
         const node = nodes[filtered.ids.items[position]];
         _ = line_state.reset(.{ .retain_with_limit = 64 * 1024 });
         const line = try src.readSlice(line_scratch, index, node.offset, node.len);
-        const snap = try parseSnapshotLine(line_scratch, arena, line, node.tag, source) orelse continue;
-        entries.appendAssumeCapacity(snap);
+        const parsed = try parseSnapshotLine(line_scratch, arena, line, node.tag, source) orelse continue;
+        entries.appendAssumeCapacity(sanitizeHistorySnapshot(parsed, query.script_visible));
     }
     return .{ .entries = entries.items, .total = filtered.total() };
 }
@@ -9465,6 +9621,154 @@ test "history snapshots keep timestamps, nested calls, result metadata, and top-
         try testing.expect(entry.body != .tool_call);
         if (entry.body == .tool_result) try testing.expect(entry.body.tool_result.parent_call_id == null);
     }
+}
+
+test "history filters match text, time bounds, limit, and script visibility identically" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, "20260105T060000-abcdef10", "/work");
+    defer journal.close();
+
+    const calls = [_]provider.ToolCall{
+        .{ .id = "c1", .name = "read", .args_json = "{\"path\":\"Readme.MD\"}" },
+    };
+    _ = try journal.user(.{ .text = "First Prompt" }, 1000);
+    _ = try journal.assistant("m", .{ .text = "Checking", .thinking = "Plan", .tool_calls = &calls }, &.{}, 2000);
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "c1",
+        .is_error = true,
+        .parts = &.{.{
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "missing" } }} },
+        }},
+        .time = 3000,
+        .details = "{\"reason\":\"No File\"}",
+    });
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 0,
+        .name = "ci.data",
+        .data = "{\"secret\":\"HiddenVal\"}",
+    }, 4000);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 0,
+        .name = "ui.note",
+        .text = "user only",
+        .visibility = .user,
+    }, 5000);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 0,
+        .name = "ci.done",
+        .text = "all green",
+        .data = "{\"token\":\"TopSecret\"}",
+    }, 6000);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const raw = try journal.snapshot(arena);
+    const branch = try branchSnapshots(arena, raw, null, false, null);
+    var index: HistoryIndex = .{};
+    defer index.deinit(testing.allocator);
+
+    const queries = [_]HistoryQuery{
+        .{ .text = "first prompt" },
+        .{ .text = "readme.md" },
+        .{ .text = "\"reason\":\"no file\"" },
+        .{ .text = "topsecret", .script_visible = false },
+        .{ .text = "topsecret", .script_visible = true },
+        .{ .text = "hiddenval", .script_visible = true },
+        .{ .since_ms = 2000, .until_ms = 5000 },
+        .{ .tool = "read", .since_ms = 3000 },
+        .{ .limit = 2 },
+        .{ .from = .{ .position = 2 }, .limit = 2 },
+        .{ .script_visible = true },
+    };
+    for (queries) |query| {
+        const expected = try filterAndSliceSnapshots(arena, branch, query);
+        const actual = try journal.querySnapshots(testing.allocator, arena, &index, query, null);
+        try testing.expectEqual(expected.total, actual.total);
+        try testing.expectEqualDeep(expected.entries, actual.entries);
+    }
+
+    const script_all = try journal.querySnapshots(testing.allocator, arena, &index, .{ .script_visible = true }, null);
+    try testing.expectEqual(@as(usize, 4), script_all.total);
+    try testing.expect(script_all.entries[3].body.post.data == null);
+
+    const tracked = try journal.querySnapshots(testing.allocator, arena, &index, .{
+        .tool = "read",
+        .since_ms = 3000,
+    }, null);
+    try testing.expectEqual(@as(usize, 1), tracked.total);
+    try testing.expectEqualStrings("c1", tracked.entries[0].body.tool_result.call_id);
+
+    const extra_sid = "20260105T060000-abcdef11";
+    const extra_header =
+        "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ extra_sid ++ "\",\"time\":1,\"cwd\":\"/work\"}\n" ++
+        "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":10,\"text\":\"\",\"from\":\"s/1\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = extra_sid ++ extension, .data = extra_header });
+    var extra_journal: Journal = undefined;
+    var extra_loaded = try extra_journal.open(testing.allocator, io, tmp.dir, extra_sid, null);
+    defer extra_loaded.deinit(testing.allocator);
+    defer extra_journal.close();
+    const docs_calls = [_]provider.ToolCall{.{ .id = "c1", .name = "docs__list", .args_json = "{}" }};
+    _ = try extra_journal.assistant("m", .{ .text = "", .tool_calls = &docs_calls }, &.{}, 20);
+    _ = try extra_journal.toolResultRecord(&.{
+        .call_id = "c1",
+        .is_error = false,
+        .parts = &.{
+            .{ .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "foo" } }} } },
+            .{ .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "bar" } }} } },
+        },
+        .time = 30,
+    });
+    _ = try extra_journal.toolResultRecord(&.{
+        .call_id = "c1",
+        .is_error = false,
+        .parts = &.{.{
+            .file = .{ .path = "/work/a.txt", .start = 1 },
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "line" } }} },
+        }},
+        .time = 40,
+    });
+    const extra_raw = try extra_journal.snapshot(arena);
+    const extra_branch = try branchSnapshots(arena, extra_raw, null, false, null);
+    var extra_index: HistoryIndex = .{};
+    defer extra_index.deinit(testing.allocator);
+    for ([_]HistoryQuery{
+        .{ .script_visible = true },
+        .{ .text = "docs.list" },
+        .{ .text = "foobar" },
+        .{ .text = "1│ line" },
+    }) |q| {
+        const expected = try filterAndSliceSnapshots(arena, extra_branch, q);
+        const actual = try extra_journal.querySnapshots(testing.allocator, arena, &extra_index, q, null);
+        try testing.expectEqual(expected.total, actual.total);
+        try testing.expectEqualDeep(expected.entries, actual.entries);
+    }
+    const dotted = try extra_journal.querySnapshots(testing.allocator, arena, &extra_index, .{
+        .text = "docs.list",
+    }, null);
+    try testing.expectEqual(@as(usize, 1), dotted.total);
+    const joined = try extra_journal.querySnapshots(testing.allocator, arena, &extra_index, .{
+        .text = "foobar",
+    }, null);
+    try testing.expectEqual(@as(usize, 1), joined.total);
+    const numbered = try extra_journal.querySnapshots(testing.allocator, arena, &extra_index, .{
+        .text = "1│ line",
+    }, null);
+    try testing.expectEqual(@as(usize, 1), numbered.total);
+    const legacy_vis = try extra_journal.querySnapshots(testing.allocator, arena, &extra_index, .{
+        .kinds = .initOne(.post),
+        .script_visible = true,
+    }, null);
+    try testing.expectEqual(@as(usize, 0), legacy_vis.total);
 }
 
 test "an indexed query from an entry id reads only the records it returns" {
