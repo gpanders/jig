@@ -1504,7 +1504,10 @@ pub const Tui = struct {
                 self.done = false;
                 self.clearCurrentTabUnseen();
             },
-            .focus_out => self.focused = false,
+            .focus_out => {
+                self.focused = false;
+                self.stopTabDrag();
+            },
             .key_press => |key| {
                 if (isModifierOrLockKey(key)) return true;
                 self.done = false;
@@ -2820,7 +2823,7 @@ pub const Tui = struct {
         var drag = self.tab_drag orelse return false;
         const col: u16 = if (mouse.col < 0) 0 else @intCast(mouse.col);
         switch (mouse.type) {
-            .motion, .drag => {
+            .drag => {
                 if (!drag.dragging) {
                     const delta = if (col >= drag.start_col) col - drag.start_col else drag.start_col - col;
                     if (delta >= tab_drag_threshold) {
@@ -2852,12 +2855,16 @@ pub const Tui = struct {
                     drag.index != self.workspace.tab;
                 if (switch_tab) try self.showTab(drag.index);
             },
-            .press => {
-                self.tab_drag = null;
-                self.screen.dragging_tab = null;
-            },
+            .motion, .press => self.stopTabDrag(),
         }
         return true;
+    }
+
+    fn stopTabDrag(self: *Tui) void {
+        if (self.tab_drag == null) return;
+        self.tab_drag = null;
+        self.screen.dragging_tab = null;
+        self.dirty = true;
     }
 
     fn pressTabBar(self: *Tui, button: vaxis.Mouse.Button, col: u16, hit: ?Screen.TabHit) !bool {
@@ -10934,6 +10941,29 @@ test "the tab bar handles hover cursor, click switch, drag reorder, close button
     } });
     try testing.expectEqual(@as(u16, 1), tui.workspace.tab);
     try testing.expectEqual(root, tui.workspace.tabs.items[1].pane);
+
+    try tui.draw(screen.win);
+    for ([_]vaxis.Mouse.Type{ .motion, .drag }) |after| {
+        const first = tui.workspace.tabs.items[0].pane;
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(tui.screen.tab_layout.rects[0].col + 2),
+            .row = 0,
+            .button = .left,
+            .mods = .{},
+            .type = .press,
+        } });
+        if (after == .drag) _ = try tui.handle(.focus_out);
+        const over = tui.screen.tab_layout.rects[1];
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(over.col + over.width - 2),
+            .row = 0,
+            .button = if (after == .drag) .left else .none,
+            .mods = .{},
+            .type = after,
+        } });
+        try testing.expectEqual(null, tui.tab_drag);
+        try testing.expectEqual(first, tui.workspace.tabs.items[0].pane);
+    }
 
     try tui.draw(screen.win);
     const plus_col = tui.screen.tab_layout.new_btn_col.?;
