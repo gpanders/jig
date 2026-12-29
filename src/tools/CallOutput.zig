@@ -61,7 +61,8 @@ pub fn isEmpty(self: *const CallOutput) bool {
 /// Returns up to the last `tools.max_output_bytes` kept in memory.
 pub fn tail(self: *const CallOutput) []const u8 {
     const items = self.kept.items;
-    return items[items.len -| tools.max_output_bytes..];
+    if (self.total <= tools.max_output_bytes) return items;
+    return utf8AlignedTail(items[items.len -| tools.max_output_bytes..]);
 }
 
 /// Forces spilling of buffered bytes when `self.file` has not been created yet.
@@ -257,11 +258,8 @@ pub fn unshownWithNotes(self: *const CallOutput, arena: Allocator, notes: []cons
 pub fn save(self: *CallOutput, arena: Allocator) Allocator.Error!?[]const u8 {
     if (self.isEmpty()) return null;
     try self.flush();
-    const raw_tail = self.tail();
-    const aligned = utf8AlignedTail(raw_tail);
-    const valid_text = try sanitizeUtf8(arena, aligned);
     const saved: Saved = .{
-        .text = valid_text,
+        .text = try sanitizeUtf8(arena, self.tail()),
         .total = self.total,
         .file_suffix = if (self.file) |file| file.suffix else 0,
         .file_bytes = if (self.file) |file| file.bytes else 0,
@@ -303,29 +301,13 @@ fn utf8AlignedTail(slice: []const u8) []const u8 {
 
 fn sanitizeUtf8(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     if (std.unicode.utf8ValidateSlice(text)) return text;
-    var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
-    var i: usize = 0;
-    while (i < text.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
-            try out.appendSlice(arena, "\u{FFFD}");
-            i += 1;
-            continue;
-        };
-        if (i + seq_len <= text.len and std.unicode.utf8ValidateSlice(text[i .. i + seq_len])) {
-            try out.appendSlice(arena, text[i .. i + seq_len]);
-            i += seq_len;
-        } else {
-            try out.appendSlice(arena, "\u{FFFD}");
-            i += 1;
-        }
-    }
-    return out.items;
+    return arena.print("{f}", .{std.unicode.fmtUtf8(text)});
 }
 
 /// Returns `text` as a terminal renders it, without escape sequences or
-/// carriage-return overwrites.
+/// carriage-return overwrites. Invalid UTF-8 becomes U+FFFD.
 pub fn clean(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    return dropOverwritten(arena, try stripEscapes(arena, text));
+    return sanitizeUtf8(arena, try dropOverwritten(arena, try stripEscapes(arena, text)));
 }
 
 fn stripEscapes(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
@@ -552,6 +534,25 @@ test "CallOutput save aligns multibyte UTF-8 and sanitizes invalid bytes across 
     try second.restore(arena, saved);
     try testing.expectEqual(first.total, second.total);
     try testing.expectStringEndsWith(second.kept.items, "\u{FFFD}ok\n");
+}
+
+test "the tail of a long output starts at a character and its cleaned text is UTF-8" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var abort: Latch = .{};
+    var output: CallOutput = try .init(testing.allocator, arena, .{
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort, .call_id = "u1" },
+    });
+    defer output.deinit();
+    for (0..tools.max_output_bytes / 3 + 1) |_| try output.write("\u{20ac}");
+    const tail_text = output.tail();
+    try testing.expect(std.unicode.utf8ValidateSlice(tail_text));
+    try testing.expect(tail_text.len > tools.max_output_bytes - 3);
+
+    const shaped = try shape(arena, "caf\xe9\n", 5, &.{}, "", null);
+    try testing.expectEqualStrings("caf\u{FFFD}\n", shaped.output);
 }
 
 test "CallOutput finish keeps exact max_output_lines newline-terminated lines without spilling" {

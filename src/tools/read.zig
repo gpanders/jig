@@ -151,6 +151,7 @@ pub fn execute(
         const next = (peekLine(in) catch break) orelse break;
         const room = reserve(line);
         var text = next.text;
+        if (!std.unicode.utf8ValidateSlice(text)) text = try arena.print("{f}", .{std.unicode.fmtUtf8(text)});
         if (out.items.len + room + text.len > tools.max_output_bytes) {
             if (out.items.len > 0) {
                 break;
@@ -435,6 +436,14 @@ test "read cuts a line longer than the output cap at a character boundary" {
     try testing.expectEqual(@as(usize, 2), result.body.len);
     try testing.expectStringEndsWith(std.mem.trimEnd(u8, result.body[0].bundle.plain().?, "\n"), "\u{e9}");
     try testing.expectEqualStrings(std.mem.trim(u8, note, "\n"), result.body[1].bundle.segments().?.text);
+}
+
+test "the data of a read file that is not UTF-8 holds its lines as text" {
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const path = try dir.write("latin1.txt", "caf\xe9\n");
+    const result = dir.call("read", .{ .path = path });
+    try testing.expect(std.mem.find(u8, result.details_json, "\"content\":\"caf\u{FFFD}\\n\"") != null);
 }
 
 test "read cuts a last line without a line to continue from" {
