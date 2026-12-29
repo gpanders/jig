@@ -7,6 +7,7 @@ const vxfw = vaxis.vxfw;
 
 const Locked = @import("../base/locked.zig").Locked;
 const owned = @import("../base/owned.zig");
+const paths = @import("../base/paths.zig");
 const termios = @import("../base/termios.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
@@ -287,7 +288,6 @@ pub const Tui = struct {
     /// The user's home directory, which shortens the paths that the TUI shows.
     home: ?[]const u8 = null,
     /// Optional XDG_DATA_HOME directory used for default grammar lookup.
-    data_home: ?[]const u8 = null,
     /// Arena owning `view.look` strings.
     look_arena: std.heap.ArenaAllocator,
     /// Arena owning `options` strings and slices.
@@ -478,12 +478,13 @@ pub const Tui = struct {
                 }
                 try dirs.append(arena, raw);
             }
-        } else if (self.data_home) |data_home| {
-            if (data_home.len > 0) {
-                try dirs.append(arena, try std.Io.Dir.path.join(arena, &.{ data_home, "jig", "grammars" }));
+        } else if (self.env_map) |env_map| {
+            if (paths.dataDir(arena, env_map)) |data| {
+                try dirs.append(arena, try std.Io.Dir.path.join(arena, &.{ data, "grammars" }));
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NoHome => {},
             }
-        } else if (self.home) |home| {
-            try dirs.append(arena, try std.Io.Dir.path.join(arena, &.{ home, ".local", "share", "jig", "grammars" }));
         }
 
         var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -655,7 +656,6 @@ pub const Tui = struct {
         self.vx.setPasteAllocator(self.gpa);
         self.env_map = env_map;
         self.home = env_map.get("HOME");
-        self.data_home = env_map.get("XDG_DATA_HOME");
         try self.reloadLanguages(self.options.syntax.grammars);
 
         self.loop.tty = &self.tty;
