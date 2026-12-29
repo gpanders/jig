@@ -7699,6 +7699,7 @@ const HookRun = struct {
                 result.details_json = new_details;
             } else {
                 result.details_json = new_details;
+                result.binaries = &.{};
                 result.is_error = is_error;
             }
         } else if (output_changed) {

@@ -718,10 +718,90 @@ pub const EncodeError = error{
     WriteFailed,
 };
 
+/// Binary data held outside the memory of the VM. A script passes it on but
+/// does not read it.
+pub const Binary = struct {
+    media_type: []const u8,
+    /// The bytes in Base64.
+    data: []const u8,
+
+    const meta = "jig.binary";
+
+    const Box = struct {
+        gpa: Allocator,
+        room: *usize,
+        value: ?Binary,
+    };
+
+    /// Pushes a copy of `value` that counts against `room` until it is
+    /// collected. `gpa` and `room` must outlive the VM. Raises when `room` is used up.
+    pub fn push(state: State, gpa: Allocator, room: *usize, value: Binary) void {
+        if (value.data.len > room.*) _ = c.lua_gc(state, c.LUA_GCCOLLECT);
+        if (value.data.len > room.*) raise(state, "the script holds too much binary data", .{});
+        const raw = c.lua_newuserdatauv(state, @sizeOf(Box), 0) orelse outOfMemory(state);
+        const box: *Box = @ptrCast(@alignCast(raw));
+        box.* = .{ .gpa = gpa, .room = room, .value = null };
+        if (c.luaL_newmetatable(state, meta) != 0) {
+            c.lua_pushcclosure(state, release, 0);
+            c.lua_setfield(state, -2, "__gc");
+            c.lua_pushcclosure(state, toString, 0);
+            c.lua_setfield(state, -2, "__tostring");
+            c.lua_pushboolean(state, 0);
+            c.lua_setfield(state, -2, "__metatable");
+        }
+        _ = c.lua_setmetatable(state, -2);
+        const media_type = gpa.dupe(u8, value.media_type) catch outOfMemory(state);
+        const data = gpa.dupe(u8, value.data) catch {
+            gpa.free(media_type);
+            outOfMemory(state);
+        };
+        box.value = .{ .media_type = media_type, .data = data };
+        room.* -= data.len;
+    }
+
+    pub fn at(state: State, index: c_int) ?Binary {
+        const raw = c.luaL_testudata(state, index, meta) orelse return null;
+        const box: *Box = @ptrCast(@alignCast(raw));
+        return box.value;
+    }
+
+    /// The type and size, such as `[image/png, 14 bytes]`.
+    pub fn describe(self: Binary, buffer: []u8) []const u8 {
+        const size = std.base64.standard.Decoder.calcSizeForSlice(self.data) catch self.data.len;
+        return std.mem.print(buffer, "[{s}, {d} bytes]", .{ self.media_type, size }) catch "[binary data]";
+    }
+
+    fn release(state: ?State) callconv(.c) c_int {
+        const box: *Box = @ptrCast(@alignCast(c.lua_touserdata(state, 1) orelse return 0));
+        const value = box.value orelse return 0;
+        box.value = null;
+        box.room.* += value.data.len;
+        box.gpa.free(value.media_type);
+        box.gpa.free(value.data);
+        return 0;
+    }
+
+    fn toString(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        var buffer: [128]u8 = undefined;
+        const value = at(state, 1) orelse return 0;
+        pushString(state, value.describe(&buffer));
+        return 1;
+    }
+};
+
 /// Writes Lua values as JSON.
 pub const Encoder = struct {
     json: std.json.Stringify,
     problem: []const u8 = "",
+    /// Writes binary data as text. Null rejects it.
+    binary: ?BinaryText = null,
+
+    pub const BinaryText = struct {
+        ctx: *anyopaque,
+        text: *const fn (ctx: *anyopaque, value: Binary) Allocator.Error![]const u8,
+    };
+
     const max_depth = 64;
 
     pub fn init(writer: *Io.Writer) Encoder {
@@ -764,7 +844,7 @@ pub const Encoder = struct {
                 if (depth == max_depth) {
                     return self.fail("the table is nested too deep, or holds itself");
                 }
-                if (c.lua_checkstack(state, 4) == 0) {
+                if (c.lua_checkstack(state, 6) == 0) {
                     return self.fail("the table is nested too deep");
                 }
                 const length = c.lua_rawlen(state, index);
@@ -804,6 +884,11 @@ pub const Encoder = struct {
                     };
                 }
                 try self.json.endObject();
+            },
+            c.LUA_TUSERDATA => {
+                const held = Binary.at(state, index) orelse return self.fail("a userdata has no JSON form");
+                const form = self.binary orelse return self.fail("binary data has no JSON form");
+                try self.json.write(form.text(form.ctx, held) catch return error.WriteFailed);
             },
             else => return self.fail("a function, a thread or a userdata has no JSON form"),
         }
@@ -929,6 +1014,13 @@ fn jsonEncode(state_or_null: ?State) callconv(.c) c_int {
     const vm = Vm.of(state);
     var out: Io.Writer.Allocating = .init(vm.allocator());
     var encoder: Encoder = .init(&out.writer);
+    var buffer: [128]u8 = undefined;
+    encoder.binary = .{ .ctx = &buffer, .text = struct {
+        fn text(ctx: *anyopaque, value: Binary) Allocator.Error![]const u8 {
+            const space: *[128]u8 = @ptrCast(ctx);
+            return value.describe(space);
+        }
+    }.text };
     encoder.write(state, 1) catch |err| {
         out.deinit();
         switch (err) {

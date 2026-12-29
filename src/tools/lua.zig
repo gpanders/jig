@@ -19,6 +19,7 @@ const provider = @import("../providers/provider.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const Journal = @import("../session/Journal.zig");
 const Store = @import("../session/Store.zig");
+const mcp = @import("mcp.zig");
 const registry_mod = @import("registry.zig");
 const schema = @import("schema.zig");
 const tools = @import("tools.zig");
@@ -119,6 +120,8 @@ pub const Output = struct {
     /// Error text without preceding script output.
     problem: ?[]const u8 = null,
     is_error: bool = false,
+    /// The images that the script printed or returned.
+    images: []const tools.Image = &.{},
 };
 
 pub const Data = struct {};
@@ -158,6 +161,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "callback(value) receives text or events until it returns non-nil. " ++
             "background = true returns {{job=id}}. background = false waits. " ++
             "Omit the flag for {{job=id,result=initial}} when a stage returns a result and state. " ++
+            "Print or return a result's image data to see the image. " ++
             "Jobs outlive scripts. `jig.async` cancels tasks on exit (16 concurrent tools, sleeps or model calls). " ++
             "`jig.post` defaults to self without interrupting; `/N` is shorthand for " ++
             "`<session>/N` (`/0` for root).\n" ++
@@ -1530,6 +1534,12 @@ const Runner = struct {
     vm: *lua.Vm,
     limits: Limits,
     output: std.ArrayList(u8) = .empty,
+    images: std.ArrayList(tools.Image) = .empty,
+    /// The bytes of binary data that the script can still hold.
+    binary_room: usize,
+    received_binary: bool = false,
+    binary_text: [128]u8 = undefined,
+    printed_table: std.Io.Writer.Allocating,
     total_bytes: usize = 0,
     kept_lines: usize = 0,
     truncated: bool = false,
@@ -3254,7 +3264,8 @@ const Runner = struct {
         }
         var index: c_int = 1;
         while (index <= count) : (index += 1) {
-            _ = lua.c.luaL_tolstring(state, index, null);
+            const shown = self.binaryText(state, index) catch lua.raise(state, "out of memory", .{});
+            if (shown) |text| lua.pushString(state, text) else _ = lua.c.luaL_tolstring(state, index, null);
         }
         var stream: StreamBuffer = .{ .runner = self };
         index = 1;
@@ -3272,6 +3283,87 @@ const Runner = struct {
         stream.flush();
         lua.c.lua_settop(state, count);
         return 0;
+    }
+
+    const max_binary_search = 10_000;
+
+    /// The text of a value that is or contains binary data, or null for
+    /// another value. Adds its images to the output.
+    fn binaryText(self: *Runner, state: lua.State, index: c_int) Allocator.Error!?[]const u8 {
+        if (lua.Binary.at(state, index)) |held| return try showBinary(self, held);
+        if (!self.received_binary) return null;
+        var left: usize = max_binary_search;
+        if (!containsBinary(state, index, 0, &left)) return null;
+        const out = &self.printed_table;
+        out.clearRetainingCapacity();
+        var encoder: lua.Encoder = .init(&out.writer);
+        encoder.binary = self.binaryForm();
+        encoder.write(state, index) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            error.Unsupported => return null,
+        };
+        return out.written();
+    }
+
+    fn containsBinary(state: lua.State, raw_index: c_int, depth: usize, left: *usize) bool {
+        const index = lua.c.lua_absindex(state, raw_index);
+        if (lua.c.lua_type(state, index) != lua.c.LUA_TTABLE) return lua.Binary.at(state, index) != null;
+        if (depth == 8 or lua.c.lua_checkstack(state, 6) == 0) return false;
+        lua.c.lua_pushnil(state);
+        while (lua.c.lua_next(state, index) != 0) {
+            if (left.* == 0 or containsBinary(state, -1, depth + 1, left)) {
+                lua.c.lua_settop(state, -3);
+                return left.* > 0;
+            }
+            left.* -= 1;
+            lua.c.lua_settop(state, -2);
+        }
+        return false;
+    }
+
+    fn binaryForm(self: *Runner) lua.Encoder.BinaryText {
+        return .{ .ctx = self, .text = showBinary };
+    }
+
+    fn showBinary(ctx: *anyopaque, held: lua.Binary) Allocator.Error![]const u8 {
+        const self: *Runner = @ptrCast(@alignCast(ctx));
+        if (!std.mem.startsWith(u8, held.media_type, "image/")) return held.describe(&self.binary_text);
+        const count = self.images.items.len;
+        if (count == content.max_prompt_images) return tools.too_many_images;
+        errdefer self.images.shrinkRetainingCapacity(count);
+        const text = try tools.imageText(self.arena, held.data, &self.images);
+        for (self.images.items[count..]) |*image| image.data = try self.arena.dupe(u8, image.data);
+        return text;
+    }
+
+    /// Puts `binaries` into the value at `index`.
+    fn placeBinaries(self: *Runner, state: lua.State, raw_index: c_int, binaries: []const tools.Binary) void {
+        const index = lua.c.lua_absindex(state, raw_index);
+        for (binaries) |binary| {
+            const top = lua.c.lua_gettop(state);
+            defer lua.c.lua_settop(state, top);
+            if (lua.c.lua_checkstack(state, 8) == 0) lua.raise(state, "not enough stack space", .{});
+            lua.c.lua_pushvalue(state, index);
+            for (binary.path, 1..) |step, position| {
+                if (lua.c.lua_type(state, -1) != lua.c.LUA_TTABLE) break;
+                switch (step) {
+                    .index => |item| lua.c.lua_pushinteger(state, @intCast(item + 1)),
+                    .field => |name| lua.pushString(state, name),
+                }
+                if (position < binary.path.len) {
+                    _ = lua.c.lua_rawget(state, -2);
+                    lua.c.lua_copy(state, -1, -2);
+                    lua.c.lua_settop(state, -2);
+                } else {
+                    lua.Binary.push(state, self.backing_gpa, &self.binary_room, .{
+                        .media_type = binary.media_type,
+                        .data = binary.data,
+                    });
+                    lua.c.lua_rawset(state, -3);
+                    self.received_binary = true;
+                }
+            }
+        }
     }
 
     fn emitStream(self: *Runner, bytes: []const u8) void {
@@ -3788,16 +3880,19 @@ fn executeNestedCall(
     return result;
 }
 
-fn pushResult(state: lua.State, arena: Allocator, result: tools.Result) void {
+fn pushResult(runner: *Runner, state: lua.State, arena: Allocator, result: tools.Result) void {
     const text = if (result.is_error) result.failure() else result.text;
     if (!result.has_result and !result.is_error) {
         lua.c.lua_pushnil(state);
         lua.c.lua_pushnil(state);
-    } else lua.pushToolResult(state, arena, text, result.details_json, result.is_error);
+    } else {
+        lua.pushToolResult(state, arena, text, result.details_json, result.is_error);
+        if (!result.is_error) runner.placeBinaries(state, -2, result.binaries);
+    }
 }
 
 /// Pushes the results of `next_step` for `step` and returns how many.
-fn pushWatchStep(state: lua.State, arena: Allocator, step: WatchedCall.Step) c_int {
+fn pushWatchStep(runner: *Runner, state: lua.State, arena: Allocator, step: WatchedCall.Step) c_int {
     switch (step) {
         .value => |json| {
             lua.c.lua_pushboolean(state, 0);
@@ -3808,12 +3903,12 @@ fn pushWatchStep(state: lua.State, arena: Allocator, step: WatchedCall.Step) c_i
         },
         .ended => |result| {
             lua.c.lua_pushboolean(state, 1);
-            pushResult(state, arena, result);
+            pushResult(runner, state, arena, result);
             return 3;
         },
         .restarting, .aborted => {
             lua.c.lua_pushboolean(state, 1);
-            pushResult(state, arena, .{ .text = "interrupted", .is_error = true });
+            pushResult(runner, state, arena, .{ .text = "interrupted", .is_error = true });
             return 3;
         },
     }
@@ -3839,7 +3934,7 @@ fn pushPoolReplies(vm: *lua.Vm, payload: *PushPoolReplies) void {
                 lua.c.lua_rawseti(state, -2, 1);
                 lua.c.lua_pushinteger(state, 2);
                 lua.c.lua_rawseti(state, -2, 2);
-                pushResult(state, payload.arena, result);
+                pushResult(payload.runner, state, payload.arena, result);
                 lua.c.lua_rawseti(state, -3, 4);
                 lua.c.lua_rawseti(state, -2, 3);
             },
@@ -3887,7 +3982,7 @@ fn pushPoolReplies(vm: *lua.Vm, payload: *PushPoolReplies) void {
                 const table = lua.c.lua_gettop(state);
                 lua.c.lua_pushinteger(state, @intCast(reply.token));
                 lua.c.lua_rawseti(state, table, 1);
-                const count = pushWatchStep(state, payload.arena, step);
+                const count = pushWatchStep(payload.runner, state, payload.arena, step);
                 var index_in = count;
                 while (index_in > 0) : (index_in -= 1) lua.c.lua_rawseti(state, table, index_in + 2);
                 lua.c.lua_pushinteger(state, count);
@@ -4225,6 +4320,8 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
         .scratch = .init(backing_gpa),
         .vm = vm,
         .limits = limits,
+        .binary_room = limits.memory,
+        .printed_table = .init(arena),
         .script = args.script.value,
         .offered_tools = try collectOfferedTools(arena, backing_gpa, run_ctx),
     };
@@ -4261,7 +4358,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
             .finished => |count| {
                 var ret_buf: std.ArrayList(u8) = .empty;
                 const budget = limits.output_bytes +| 1;
-                const fmt_truncated = try appendReturnValues(arena, thread.state, count, &ret_buf, budget);
+                const fmt_truncated = try appendReturnValues(&runner, thread.state, count, &ret_buf, budget);
                 if (ret_buf.items.len > 0) {
                     if (runner.output.items.len > 0 and runner.output.items[runner.output.items.len - 1] != '\n') {
                         try runner.appendBounded("\n");
@@ -4280,7 +4377,11 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                         try written.write(ret_buf.items);
                     }
                 }
-                return .{ .text = try runner.finishOutput(), .rest = try runner.unshown(ret_buf.items) };
+                return .{
+                    .text = try runner.finishOutput(),
+                    .rest = try runner.unshown(ret_buf.items),
+                    .images = runner.images.items,
+                };
             },
             .yielded => |yielded| {
                 const is_batch_call = yielded == 2 and
@@ -4563,7 +4664,7 @@ fn yieldScriptForRestart(runner: *Runner) Allocator.Error!Output {
         try std.mem.concat(runner.arena, u8, &.{ prefix, "\n", note })
     else
         note;
-    return .{ .text = text, .is_error = false };
+    return .{ .text = text, .is_error = false, .images = runner.images.items };
 }
 
 fn failScript(vm: *lua.Vm, runner: *Runner, thread: lua.State, message: []const u8) Allocator.Error!Output {
@@ -4663,12 +4764,13 @@ fn formatError(
 }
 
 fn appendReturnValues(
-    arena: Allocator,
+    runner: *Runner,
     state: lua.State,
     count: c_int,
     out: *std.ArrayList(u8),
     budget: usize,
 ) Allocator.Error!bool {
+    const arena = runner.arena;
     const top = lua.c.lua_gettop(state);
     if (count <= 0 or top < count) return false;
     const first = top - count + 1;
@@ -4692,6 +4794,7 @@ fn appendReturnValues(
             };
             var writer: std.Io.Writer = .fixed(buf[0..room]);
             var encoder: lua.Encoder = .init(&writer);
+            encoder.binary = runner.binaryForm();
             if (encoder.write(state, index)) |_| {
                 try out.appendSlice(arena, writer.buffered());
                 wrote_any = true;
@@ -4704,7 +4807,10 @@ fn appendReturnValues(
                 error.Unsupported => {},
             }
         }
-        const text = try formatScalar(arena, state, index);
+        const text = if (lua.Binary.at(state, index)) |held|
+            try Runner.showBinary(runner, held)
+        else
+            try formatScalar(arena, state, index);
         if (text.len > room) {
             try out.appendSlice(arena, text[0..content.cut(text, room)]);
             return true;
@@ -4866,6 +4972,109 @@ test "lua tool error includes prior output and script-only traceback without C f
     try testing.expect(std.mem.find(u8, failed.text, "script:9:") != null);
     try testing.expect(std.mem.find(u8, failed.text, "[C]") == null);
     try testing.expect(std.mem.find(u8, failed.text, "jig:") == null);
+}
+
+test "a lua script receives binary data and sends the images it prints or returns" {
+    const png = "iVBORw0KGgo=";
+    const Shot = struct {
+        const at: []const tools.Binary.Step = &.{ .{ .index = 1 }, .{ .field = "data" } };
+        fn exec(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            var result = tools.plainResult(arena, "shot", false);
+            result.details_json = "[{\"type\":\"text\",\"text\":\"done\"},{}," ++
+                "{\"type\":\"audio\"}]";
+            result.binaries = &.{
+                .{ .path = at, .media_type = "image/png", .data = png },
+                .{ .path = &.{ .{ .index = 2 }, .{ .field = "data" } }, .media_type = "audio/wav", .data = "AAAA" },
+                .{ .path = &.{ .{ .index = 9 }, .{ .field = "data" } }, .media_type = "image/png", .data = png },
+            };
+            return result;
+        }
+    };
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "shot",
+        .description = "Takes a picture.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .execute = Shot.exec,
+    });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.env.gpa = testing.allocator;
+    ctx.env.lua.memory = 512 * 1024;
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
+
+    const cases = [_]struct { script: []const u8, text: []const u8, images: usize }{
+        .{
+            .script = "print(r[1].text, r[2])",
+            .text = "done\t{\"data\":\"[image/png, 8 bytes]\"}\n",
+            .images = 1,
+        },
+        .{ .script = "print(r[2].data)", .text = "[image/png, 8 bytes]\n", .images = 1 },
+        .{ .script = "return r[2].data", .text = "[image/png, 8 bytes]", .images = 1 },
+        .{ .script = "return { shot = r[2].data }", .text = "{\"shot\":\"[image/png, 8 bytes]\"}", .images = 1 },
+        .{ .script = "return r[3].data", .text = "[audio/wav, 3 bytes]", .images = 0 },
+        .{ .script = "return jig.json.encode({ r[2].data })", .text = "[\"[image/png, 8 bytes]\"]", .images = 0 },
+        .{
+            .script = "local ok, err = pcall(jig.tools.shot, { data = r[2].data }) return err",
+            .text = "binary data has no JSON form",
+            .images = 0,
+        },
+        .{ .script = "return getmetatable(r[2].data)", .text = "false", .images = 0 },
+        .{ .script = "return r[1].text", .text = "done", .images = 0 },
+        .{ .script = "for _ = 1, 9 do print(r[2].data) end", .text = "more than 8 images]\n", .images = 8 },
+    };
+    for (cases) |case| {
+        const script = try dir.arena().print("local r = jig.tools.shot({{}})\n{s}", .{case.script});
+        const args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script }, .{});
+        const result = registry.call(ctx, dir.arena(), "lua", args);
+        try testing.expect(!result.is_error);
+        try testing.expectStringEndsWith(result.text, case.text);
+        try testing.expectEqual(case.images, result.images.len);
+        for (result.images) |image| try testing.expectEqualStrings(png, image.data);
+    }
+}
+
+test "binary data that a script drops makes room for more" {
+    const Big = struct {
+        fn exec(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            const data = arena.alloc(u8, 200 * 1024) catch return tools.fail(arena, "out of memory", .{});
+            @memset(data, 'A');
+            var result = tools.plainResult(arena, "big", false);
+            result.details_json = "[{}]";
+            result.binaries = arena.dupe(tools.Binary, &.{.{
+                .path = &.{ .{ .index = 0 }, .{ .field = "data" } },
+                .media_type = "audio/wav",
+                .data = data,
+            }}) catch return tools.fail(arena, "out of memory", .{});
+            return result;
+        }
+    };
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "big",
+        .description = "Returns much data.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .execute = Big.exec,
+    });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.env.gpa = testing.allocator;
+    ctx.env.lua.memory = 512 * 1024;
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
+
+    const dropped = registry.call(ctx, dir.arena(), "lua",
+        \\{"script":"for _ = 1, 6 do jig.tools.big({}) end return 'ok'"}
+    );
+    try testing.expectEqualStrings("ok", dropped.text);
+    const kept = registry.call(ctx, dir.arena(), "lua",
+        \\{"script":"local all = {} for i = 1, 6 do all[i] = jig.tools.big({}) end"}
+    );
+    try testing.expect(kept.is_error);
+    try testing.expect(std.mem.find(u8, kept.text, "the script holds too much binary data") != null);
 }
 
 test "lua tool reports syntax error with line number and marks error" {
@@ -6212,6 +6421,17 @@ test "jig.catalog.refresh updates offered tools and jig.tools within the same sc
     try testing.expectEqualStrings("beta-ok", res.text);
     try testing.expect(dyn.last_has_name);
     try testing.expectEqualStrings("gw", dyn.last_name_buf[0..dyn.last_name_len]);
+}
+
+test "a lua signature shows the result type of an MCP tool without an output schema" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings(
+        "({ type: \"text\"|\"image\"|\"audio\"|\"resource_link\"|\"resource\", text?: string, data?: any, " ++
+            "mimeType?: string, uri?: string, name?: string, " ++
+            "resource?: { uri: string, mimeType?: string, text?: string, blob?: any } })[]|table",
+        try formatResultType(arena_state.allocator(), mcp.undeclared_schema),
+    );
 }
 
 test "lua signatures show nullable types, unions, nested objects, and large objects" {

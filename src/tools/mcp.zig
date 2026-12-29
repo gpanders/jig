@@ -2507,15 +2507,19 @@ const Connection = struct {
             },
         };
         const parameters_json = try std.json.Stringify.valueAlloc(arena, schema, .{});
+        const output_schema: ?std.json.Value = if (item.object.get("outputSchema")) |output|
+            if (output == .object) output else null
+        else
+            null;
         return .{
             .tool = .{
                 .name = try toolName(arena, self.name, name.string),
                 .description = try arena.dupe(u8, description),
                 .parameters_json = parameters_json,
-                .result_json = if (item.object.get("outputSchema")) |output|
-                    if (output == .object) try std.json.Stringify.valueAlloc(arena, output, .{}) else ""
+                .result_json = if (output_schema) |output|
+                    try std.json.Stringify.valueAlloc(arena, output, .{})
                 else
-                    "",
+                    undeclared_schema,
                 .annotations = try parseAnnotations(arena, item),
                 .visibility = self.visibility,
                 .background = !tools.schema.declaresBackgroundValue(schema),
@@ -4621,7 +4625,19 @@ fn call(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []co
     return callResult(arena, result) catch tools.fail(arena, "out of memory", .{});
 }
 
-/// The result of a `tools/call` request for a model and the UIs.
+/// The JSON schema of the result of a tool without an output schema: a
+/// `content` list, or structured data of an unknown shape.
+pub const undeclared_schema =
+    \\{"anyOf":[{"type":"array","items":{"type":"object","required":["type"],"properties":{
+    \\"type":{"enum":["text","image","audio","resource_link","resource"]},
+    \\"text":{"type":"string"},"data":{},"mimeType":{"type":"string"},
+    \\"uri":{"type":"string"},"name":{"type":"string"},
+    \\"resource":{"type":"object","required":["uri"],"properties":{
+    \\"uri":{"type":"string"},"mimeType":{"type":"string"},"text":{"type":"string"},"blob":{}}}}}},{"type":"object"}]}
+;
+
+/// The result of a `tools/call` request. The structured value is the
+/// `structuredContent` if the server sent it, otherwise the `content` list.
 fn callResult(arena: Allocator, result: std.json.Value) Allocator.Error!tools.Result {
     var text: std.ArrayList(u8) = .empty;
     var images: std.ArrayList(tools.Image) = .empty;
@@ -4634,15 +4650,62 @@ fn callResult(arena: Allocator, result: std.json.Value) Allocator.Error!tools.Re
         if (value == .null) null else value
     else
         null;
-    const details_json = if (structured) |value| try std.json.Stringify.valueAlloc(arena, value, .{}) else "";
-    if (text.items.len == 0) try text.appendSlice(arena, details_json);
+    var binaries: std.ArrayList(tools.Binary) = .empty;
+    const details_json = blk: {
+        if (structured) |value| {
+            const json = try std.json.Stringify.valueAlloc(arena, value, .{});
+            if (text.items.len == 0) try text.appendSlice(arena, json);
+            break :blk json;
+        }
+        break :blk try contentJson(arena, result.object.get("content"), &binaries);
+    };
 
     const failed = if (result.object.get("isError")) |flag| flag == .bool and flag.bool else false;
     var output = tools.plainResult(arena, text.items, failed);
     output.details_json = details_json;
+    output.binaries = binaries.items;
     output.images = images.items;
     output.body = try tools.withImages(arena, output.body, output.images, output.text);
     return output;
+}
+
+/// The JSON of a `content` list without its Base64 data, which is added to `binaries`.
+fn contentJson(
+    arena: Allocator,
+    given: ?std.json.Value,
+    binaries: *std.ArrayList(tools.Binary),
+) Allocator.Error![]const u8 {
+    const list = given orelse return "[]";
+    if (list != .array) return "[]";
+    const items = try arena.dupe(std.json.Value, list.array.items);
+    for (items, 0..) |*item, index| {
+        if (item.* != .object) continue;
+        item.object = try item.object.clone(arena);
+        try takeBinary(arena, item, "data", &.{ .{ .index = index }, .{ .field = "data" } }, binaries);
+        if (item.object.getPtr("resource")) |resource| if (resource.* == .object) {
+            resource.object = try resource.object.clone(arena);
+            const path: []const tools.Binary.Step =
+                &.{ .{ .index = index }, .{ .field = "resource" }, .{ .field = "blob" } };
+            try takeBinary(arena, resource, "blob", path, binaries);
+        };
+    }
+    return std.json.Stringify.valueAlloc(arena, items, .{});
+}
+
+fn takeBinary(
+    arena: Allocator,
+    holder: *std.json.Value,
+    field: []const u8,
+    path: []const tools.Binary.Step,
+    binaries: *std.ArrayList(tools.Binary),
+) Allocator.Error!void {
+    const data = stringField(holder.*, field) orelse return;
+    try binaries.append(arena, .{
+        .path = try arena.dupe(tools.Binary.Step, path),
+        .media_type = stringField(holder.*, "mimeType") orelse "application/octet-stream",
+        .data = data,
+    });
+    _ = holder.object.orderedRemove(field);
 }
 
 /// The text of one content item, or null if the item has none. An image that
@@ -4651,7 +4714,7 @@ fn itemText(arena: Allocator, item: std.json.Value, images: *std.ArrayList(tools
     if (item != .object) return null;
     const kind = stringField(item, "type") orelse "";
     if (std.mem.eql(u8, kind, "text")) return stringField(item, "text");
-    if (std.mem.eql(u8, kind, "image")) return try imageText(arena, stringField(item, "data") orelse "", images);
+    if (std.mem.eql(u8, kind, "image")) return try tools.imageText(arena, stringField(item, "data") orelse "", images);
     if (std.mem.eql(u8, kind, "resource_link")) {
         const uri = stringField(item, "uri") orelse return null;
         return try arena.print("[resource {s}]", .{uri});
@@ -4663,7 +4726,7 @@ fn itemText(arena: Allocator, item: std.json.Value, images: *std.ArrayList(tools
         if (stringField(resource, "blob")) |blob| {
             const media_type = stringField(resource, "mimeType") orelse "";
             if (tools.content.isSupportedImageType(media_type)) {
-                const described = try imageText(arena, blob, images);
+                const described = try tools.imageText(arena, blob, images);
                 const uri = stringField(resource, "uri") orelse return described;
                 return try arena.print("[resource {s}] {s}", .{ uri, described });
             }
@@ -4672,28 +4735,6 @@ fn itemText(arena: Allocator, item: std.json.Value, images: *std.ArrayList(tools
         return try arena.print("[resource {s}]", .{uri});
     }
     return try arena.print("[{s} left out]", .{kind});
-}
-
-/// Adds the Base64 image `data` to `images` if a model accepts it, and returns
-/// a description. The bytes determine the type, as in `read`.
-fn imageText(arena: Allocator, data: []const u8, images: *std.ArrayList(tools.Image)) Allocator.Error![]const u8 {
-    const unsupported = "[image left out: not a PNG, JPEG, GIF, or WebP image]";
-    const decoder = std.base64.standard.Decoder;
-    const size = decoder.calcSizeForSlice(data) catch return unsupported;
-    if (size > tools.content.max_image_bytes) {
-        return arena.print("[image left out: larger than {d} MB]", .{tools.content.max_image_bytes / (1024 * 1024)});
-    }
-    const media_type = blk: {
-        const bytes = try arena.alloc(u8, size);
-        defer arena.free(bytes);
-        decoder.decode(bytes, data) catch return unsupported;
-        break :blk tools.content.imageType(bytes) orelse return unsupported;
-    };
-    if (images.items.len == tools.content.max_prompt_images) {
-        return arena.print("[image left out: more than {d} images]", .{tools.content.max_prompt_images});
-    }
-    try images.append(arena, .{ .media_type = media_type, .data = data });
-    return arena.print("[{s}, {s}]", .{ media_type, try tools.sizeText(arena, size) });
 }
 
 fn stringField(value: std.json.Value, name: []const u8) ?[]const u8 {
@@ -4747,11 +4788,38 @@ test "a tool result keeps the images that a model accepts and describes the othe
         \\[audio left out]
     , result.text);
     try testing.expectEqual(3, result.body.len);
+    try testing.expectEqualStrings(
+        "[{\"type\":\"text\",\"text\":\"found\"},{\"type\":\"image\",\"mimeType\":\"image/jpeg\"}," ++
+            "{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///a.png\",\"mimeType\":\"image/png\"}}," ++
+            "{\"type\":\"image\",\"mimeType\":\"image/png\"}," ++
+            "{\"type\":\"image\",\"mimeType\":\"image/svg+xml\"}," ++
+            "{\"type\":\"image\",\"mimeType\":\"image/png\"}," ++
+            "{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///a.pdf\",\"mimeType\":\"application/pdf\"}}," ++
+            "{\"type\":\"audio\",\"mimeType\":\"audio/wav\"}]",
+        result.details_json,
+    );
+    try testing.expectEqual(7, result.binaries.len);
+    try testing.expectEqualStrings("blob", result.binaries[1].path[2].field);
+    try testing.expectEqualStrings("audio/wav", result.binaries[6].media_type);
+    try testing.expectEqualStrings("AAAA", result.binaries[6].data);
+
+    const structured_json = try std.json.Stringify.valueAlloc(arena, .{
+        .content = items,
+        .structuredContent = .{ .n = 1 },
+    }, .{});
+    const structured = try callResult(
+        arena,
+        try std.json.parseFromSliceLeaky(std.json.Value, arena, structured_json, .{}),
+    );
+    try testing.expectEqualStrings("{\"n\":1}", structured.details_json);
+    try testing.expectEqual(0, structured.binaries.len);
+    try testing.expectEqual(2, structured.images.len);
 
     const many: [tools.content.max_prompt_images + 1]struct { type: []const u8, data: []const u8 } =
         @splat(.{ .type = "image", .data = png });
     const many_json = try std.json.Stringify.valueAlloc(arena, .{ .content = many }, .{});
-    const limited = try callResult(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, many_json, .{}));
+    const many_value = try std.json.parseFromSliceLeaky(std.json.Value, arena, many_json, .{});
+    const limited = try callResult(arena, many_value);
     try testing.expectEqual(tools.content.max_prompt_images, limited.images.len);
     try testing.expectStringEndsWith(limited.text, "\n[image left out: more than 8 images]");
 }
@@ -5528,7 +5596,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
         "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
         listed[0].result_json,
     );
-    try testing.expectEqualStrings("", listed[1].result_json);
+    try testing.expectEqualStrings(undeclared_schema, listed[1].result_json);
     try testing.expectEqual(tools.Visibility.lua, listed[0].visibility);
     try testing.expect(listed[0].collapse);
     try testing.expectEqualStrings(
@@ -5560,7 +5628,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     const plain = listed[0].execute(listed[0], context, arena, "{\"q\":\"plain\"}");
     try testing.expect(!plain.is_error);
     try testing.expectEqualStrings("plain only", plain.text);
-    try testing.expectEqualStrings("", plain.details_json);
+    try testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"plain only\"}]", plain.details_json);
     try testing.expectEqualStrings("found cats\n[image/png, 8 bytes]", found.text);
     try testing.expectEqualStrings("{\"q\":\"cats\"}", found.details_json);
     try testing.expectEqual(1, found.images.len);

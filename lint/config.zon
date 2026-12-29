@@ -217,7 +217,7 @@
             .{ .path = "lua/parts.zig", .uses = 1 },
             .{ .path = "lua/read.zig", .uses = 4 },
             .{ .path = "lua/ui.zig", .uses = 8 },
-            .{ .path = "tools/lua.zig", .uses = 3 },
+            .{ .path = "tools/lua.zig", .uses = 4 },
         },
     },
     .temp_dirs = .{

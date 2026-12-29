@@ -661,6 +661,18 @@ pub const Notify = struct {
 /// An image payload for a model.
 pub const Image = content.Image;
 
+/// Binary data that belongs in a result's structured value. The JSON of the
+/// value leaves it out, so the journal and the UIs do not receive it.
+pub const Binary = struct {
+    /// Where the data belongs in the value.
+    path: []const Step,
+    media_type: []const u8,
+    /// The bytes in Base64.
+    data: []const u8,
+
+    pub const Step = union(enum) { index: usize, field: []const u8 };
+};
+
 /// A tool call emitted while a parent tool runs, for UI display and journaling.
 pub const CallEvent = struct {
     call_id: []const u8,
@@ -724,6 +736,8 @@ pub const Result = struct {
     images: []const Image = &.{},
     is_error: bool = false,
     details_json: []const u8 = "",
+    /// Data left out of `details_json`. A script receives it with the value.
+    binaries: []const Binary = &.{},
     summary: content.Content = &.{},
     body: content.Body = &.{},
     /// The JSON state of the call's next stage. A call whose advance returns it
@@ -1555,6 +1569,32 @@ pub fn withImages(
         parts.appendAssumeCapacity(try content.imagePart(arena, img.media_type, img.data, caption));
     }
     return parts.items;
+}
+
+/// Describes an image past the number that a model accepts.
+pub const too_many_images =
+    std.fmt.comptimePrint("[image left out: more than {d} images]", .{content.max_prompt_images});
+
+/// Adds the Base64 image `data` to `images` if a model accepts it, and returns
+/// a description. The bytes determine the type.
+pub fn imageText(arena: Allocator, data: []const u8, images: *std.ArrayList(Image)) Allocator.Error![]const u8 {
+    const unsupported = "[image left out: not a PNG, JPEG, GIF, or WebP image]";
+    const decoder = std.base64.standard.Decoder;
+    const size = decoder.calcSizeForSlice(data) catch return unsupported;
+    if (size > content.max_image_bytes) {
+        return arena.print("[image left out: larger than {d} MB]", .{content.max_image_bytes / (1024 * 1024)});
+    }
+    const media_type = blk: {
+        const bytes = try arena.alloc(u8, size);
+        defer arena.free(bytes);
+        decoder.decode(bytes, data) catch return unsupported;
+        break :blk content.imageType(bytes) orelse return unsupported;
+    };
+    if (images.items.len == content.max_prompt_images) {
+        return too_many_images;
+    }
+    try images.append(arena, .{ .media_type = media_type, .data = data });
+    return arena.print("[{s}, {s}]", .{ media_type, try sizeText(arena, size) });
 }
 
 /// Atomic file replacement or creation. A failed write leaves the original
