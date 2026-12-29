@@ -42,6 +42,8 @@ next_id: u32,
 leaf: ?u32,
 last_transcript_id: ?u32 = null,
 storage: Locked(Storage) = .init(.closed),
+/// Changes when the open file is replaced by another. Guarded by `storage`.
+file_generation: u32 = 0,
 write_active: if (write_guard_enabled) std.atomic.Value(bool) else void = if (write_guard_enabled) .init(false) else {},
 
 const Storage = union(enum) {
@@ -1805,7 +1807,8 @@ pub const HistoryPage = struct {
 /// without rereading or reparsing earlier journal bytes.
 pub const HistoryIndex = struct {
     source_kind: SourceKind = .none,
-    inode: Io.File.INode = 0,
+    /// The journal's `file_generation` when its file was read.
+    generation: u32 = 0,
     synced_bytes: u64 = 0,
     header_checked: bool = false,
     nodes: std.ArrayList(IndexedNode) = .empty,
@@ -1842,7 +1845,7 @@ pub const HistoryIndex = struct {
 
     pub fn clear(self: *HistoryIndex) void {
         self.source_kind = .none;
-        self.inode = 0;
+        self.generation = 0;
         self.synced_bytes = 0;
         self.header_checked = false;
         self.reply = null;
@@ -1856,7 +1859,7 @@ pub const HistoryIndex = struct {
         self.nodes.deinit(gpa);
         self.nodes = .empty;
         self.source_kind = .none;
-        self.inode = 0;
+        self.generation = 0;
         self.synced_bytes = 0;
         self.header_checked = false;
     }
@@ -2121,16 +2124,16 @@ fn syncHistoryIndexFromFile(
     gpa: Allocator,
     io: Io,
     file: Io.File,
+    generation: u32,
     index: *HistoryIndex,
 ) !void {
     const span = trace.begin("history.index");
     defer span.end();
-    const stat = try file.stat(io);
-    const file_size = stat.size;
-    if (index.source_kind != .open or index.inode != stat.inode or file_size < index.synced_bytes) {
+    const file_size = (try file.stat(io)).size;
+    if (index.source_kind != .open or index.generation != generation or file_size < index.synced_bytes) {
         index.clear();
         index.source_kind = .open;
-        index.inode = stat.inode;
+        index.generation = generation;
     }
     if (file_size == index.synced_bytes) {
         if (!index.header_checked) return error.Invalid;
@@ -4733,7 +4736,7 @@ pub fn querySnapshots(
     defer guard.unlock(self.io);
     switch (guard.value.*) {
         .open => |file| {
-            try syncHistoryIndexFromFile(gpa, self.io, file, index);
+            try syncHistoryIndexFromFile(gpa, self.io, file, self.file_generation, index);
             return queryIndexedSnapshots(
                 gpa,
                 arena,
@@ -4818,15 +4821,15 @@ pub const OpenBranch = struct { file: Io.File, lines: []const FileLineRef };
 /// `arena`. The caller must keep the session pinned against unload, close, and
 /// idle compression (for example via `history_readers`) while reading `file`.
 pub fn openBranch(self: *Journal, gpa: Allocator, arena: Allocator, index: *HistoryIndex) !?OpenBranch {
-    const file = blk: {
+    const file, const generation = blk: {
         const guard = self.storage.lock(self.io);
         defer guard.unlock(self.io);
         break :blk switch (guard.value.*) {
-            .open => |file| file,
+            .open => |file| .{ file, self.file_generation },
             else => return null,
         };
     };
-    try syncHistoryIndexFromFile(gpa, self.io, file, index);
+    try syncHistoryIndexFromFile(gpa, self.io, file, generation, index);
     const nodes = index.nodes.items;
     if (nodes.len == 0) return .{ .file = file, .lines = &.{} };
 
@@ -5024,6 +5027,7 @@ fn inflateCompressed(self: *Journal) Error!void {
         const guard = self.storage.lock(self.io);
         defer guard.unlock(self.io);
         guard.value.* = .{ .open = plain.file };
+        self.file_generation +%= 1;
         self.file_writer = plain.file.writer(self.io, &self.buffer);
         self.file_writer.pos = plain.len;
         // ziglint-ignore: Z026 -- best-effort old gz cleanup after locked plain rename
@@ -8984,6 +8988,32 @@ test "an indexed query returns the same entries as a query of the whole branch" 
             try testing.expectEqualDeep(expected.entries, actual.entries);
         };
     }
+}
+
+test "a history index is read again after the session file is compressed and restored" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "20260105T060000-abcdef05";
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, id, "/work");
+    defer journal.close();
+    _ = try journal.user(.{ .text = "one" }, 1);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var index: HistoryIndex = .{};
+    defer index.deinit(testing.allocator);
+    _ = try journal.querySnapshots(testing.allocator, arena, &index, .{}, null);
+
+    try testing.expect(try journal.compressInPlace(testing.allocator, tmp.dir, id ++ ".jsonl"));
+    _ = try journal.user(.{ .text = "two" }, 2);
+
+    const page = try journal.querySnapshots(testing.allocator, arena, &index, .{}, null);
+    try testing.expectEqual(2, page.entries.len);
+    try testing.expectEqualStrings("one", page.entries[0].body.user.text);
+    try testing.expectEqualStrings("two", page.entries[1].body.user.text);
 }
 
 test "an indexed query from an entry id reads only the records it returns" {
