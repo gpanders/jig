@@ -289,8 +289,12 @@ async function waitForReload() {
   setAllLines("Reload timed out");
 }
 
-function reloadProxy() {
-  fetch(`/reload?token=${encodeURIComponent(token)}`, { method: "POST" }).catch(() => null);
+async function reloadProxy() {
+  const response = await fetch(`/reload?token=${encodeURIComponent(token)}`, { method: "POST" }).catch(() => null);
+  if (response && !response.ok) {
+    showToast("err", (await response.text()).trim());
+    return;
+  }
   waitForReload();
 }
 

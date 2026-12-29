@@ -25,7 +25,7 @@ jig web --attach unix:///path/to/sock --port 0
 - `--token-file PATH` reads the token from a private (`0600`) file, or writes a new token to it. The URL then stays the same across restarts.
 - `--assets-dir DIR` serves the files in `DIR` instead of the bundled UI.
 
-Send `SIGHUP` to `jig web` to restart it in place with the same port and token. Connected pages then reload.
+Send `SIGHUP` to `jig web` to restart it in place with the same port and token. Connected pages then reload. If the `jig` file is missing or cannot run, `jig web` prints an error and keeps running.
 
 ## Use
 
@@ -237,7 +237,7 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 | `POST /push/remove` | Removes a push subscription. |
 | `GET /doc/PATH` | Gets a file of the installed docs, such as `/doc/index.md`. |
 | `GET /dirs` | Lists local subdirectories matching a path prefix. |
-| `POST /reload` | Restarts `jig web` in place with the same port and token. |
+| `POST /reload` | Restarts `jig web` in place with the same port and token. Returns 503 if the `jig` file is missing or cannot run. |
 
 ### Events
 

@@ -472,6 +472,7 @@ fn serve(
         .port = bound_port,
         .token = token,
         .jig_exe = opts.jig orelse own_exe,
+        .own_exe = own_exe,
         .core_args = opts.core_args,
         .runtime_parent = runtime_parent,
         .sessions_root = sessions_root,
@@ -574,6 +575,8 @@ pub const AppConfig = struct {
     port: u16,
     token: []const u8,
     jig_exe: []const u8,
+    /// The file that replaces this server on a reload.
+    own_exe: ?[]const u8 = null,
     core_args: []const []const u8,
     runtime_parent: []const u8,
     sessions_root: ?[]const u8,
@@ -593,6 +596,7 @@ pub const App = struct {
     listener: Io.net.Server,
     port: u16,
     token: []const u8,
+    own_exe: ?[]const u8,
     host_ip: []const u8,
     host_local: []const u8,
     assets_dir: ?[]const u8,
@@ -652,6 +656,7 @@ pub const App = struct {
             .listener = cfg.listener,
             .port = cfg.port,
             .token = cfg.token,
+            .own_exe = cfg.own_exe,
             .host_ip = try arena.print("127.0.0.1:{d}", .{cfg.port}),
             .host_local = try arena.print("localhost:{d}", .{cfg.port}),
             .assets_dir = cfg.assets_dir,
@@ -699,6 +704,13 @@ pub const App = struct {
         self.stop_requested.store(true, .release);
         self.wake.set(self.io);
         self.cores.changed.set(self.io);
+    }
+
+    /// Reports whether the file that replaces this server exists and can run.
+    fn canReload(self: *const App) bool {
+        const exe = self.own_exe orelse return true;
+        Io.Dir.cwd().access(self.io, exe, .{ .execute = true }) catch return false;
+        return true;
     }
 
     pub fn requestReload(self: *App) void {
@@ -762,8 +774,11 @@ pub const App = struct {
 
     fn watchLoop(self: *App) void {
         while (true) {
-            if (self.stop_requested.load(.acquire) or sig_stop.load(.acquire) or sig_reload.load(.acquire)) {
-                return;
+            if (self.stop_requested.load(.acquire) or sig_stop.load(.acquire)) return;
+            if (sig_reload.load(.acquire)) {
+                if (self.canReload()) return;
+                sig_reload.store(false, .release);
+                reportErr("jig web: cannot restart: {s} cannot run\n", self.io, .{self.own_exe orelse ""});
             }
             if (self.shouldExit()) return;
             self.cores.changed.waitTimeout(self.io, .{ .duration = .{
@@ -949,6 +964,9 @@ pub const App = struct {
     }
 
     fn handleReload(self: *App, _: Allocator, req: *http.Server.Request, _: []const u8) void {
+        if (!self.canReload()) {
+            return respondText(req, .service_unavailable, "cannot restart: the jig file is missing or cannot run\n");
+        }
         respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
         self.requestReload();
     }
@@ -2439,6 +2457,67 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
 
     const outcome = run_task.await(io);
     try testing.expectEqual(RunOutcome.reload, outcome);
+}
+
+test "web: a server keeps running when the file that would replace it cannot run" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env = try tmp.env(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .own_exe = try Io.Dir.path.join(arena, &.{ tmp.path(), "jig" }),
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = null,
+        .assets_dir = null,
+    });
+    app.bridge.disconnect_grace_ms = 0;
+    var run_task = try io.concurrent(App.run, .{&app});
+    defer _ = app.close();
+    var stopped = false;
+    defer if (!stopped) {
+        app.requestStop();
+        _ = run_task.await(io);
+    };
+
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+    const missing = try rawHttp(arena, io, port, "POST", "/reload?token=tok123", host, "");
+    try testing.expectEqual(503, missing.status);
+    try testing.expect(std.mem.find(u8, missing.body, "cannot restart") != null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "jig", .data = "" });
+    const plain = try rawHttp(arena, io, port, "POST", "/reload?token=tok123", host, "");
+    try testing.expectEqual(503, plain.status);
+
+    sig_reload.store(true, .release);
+    const deadline = (Io.Timeout{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }).toDeadline(io);
+    while (sig_reload.load(.acquire)) {
+        if (deadline.toDurationFromNow(io).?.raw.nanoseconds <= 0) {
+            sig_reload.store(false, .release);
+            return error.TestTimedOut;
+        }
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    const status = try rawHttp(arena, io, port, "GET", "/status?token=tok123", host, "");
+    try testing.expectEqual(200, status.status);
+
+    try tmp.dir.setFilePermissions(io, "jig", .executable_file, .{});
+    const ready = try rawHttp(arena, io, port, "POST", "/reload?token=tok123", host, "");
+    try testing.expectEqual(204, ready.status);
+    stopped = true;
+    try testing.expectEqual(RunOutcome.reload, run_task.await(io));
 }
 
 test "web: only the page itself can call the API from a browser" {
