@@ -7,7 +7,6 @@ const Ast = std.zig.Ast;
 
 const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
-const Source = @import("Source.zig");
 
 pub const name = "locks";
 
@@ -30,7 +29,7 @@ const Span = struct {
 pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
     const arena = ctx.arena;
     const io = ctx.io;
-    const sources = try Source.all(arena, io, config.root);
+    const sources = try ctx.sources.get(arena, io, config.root);
     for (sources) |source| {
         if (isSkipped(config, source.path)) continue;
         try checkFile(arena, config, source.path, source.ast, findings);

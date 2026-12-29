@@ -19,7 +19,7 @@ pub const Config = struct {
 
 pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
     const arena = ctx.arena;
-    for (try Source.all(arena, ctx.io, config.root)) |source| {
+    for (try ctx.sources.get(arena, ctx.io, config.root)) |source| {
         const path = try arena.print("{s}/{s}", .{ config.root, source.path });
         try checkFile(arena, path, config, source.ast, findings);
     }

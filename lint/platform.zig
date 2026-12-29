@@ -5,7 +5,6 @@ const Ast = std.zig.Ast;
 const Baseline = @import("Baseline.zig");
 const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
-const Source = @import("Source.zig");
 
 pub const name = "platform";
 
@@ -25,7 +24,7 @@ pub const Config = struct {
 pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
     const arena = ctx.arena;
     const io = ctx.io;
-    const sources = try Source.all(arena, io, config.root);
+    const sources = try ctx.sources.get(arena, io, config.root);
     var table: Baseline.Table = .{ .ctx = ctx, .path = ctx.config_path, .section = name, .key = "uses" };
     for (sources) |source| {
         if (try checkFile(arena, config, source.path, source.ast, findings)) |count| {

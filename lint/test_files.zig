@@ -18,7 +18,7 @@ pub const Config = struct {
 };
 
 pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
-    try checkSources(ctx.arena, config, try Source.all(ctx.arena, ctx.io, config.root), findings);
+    try checkSources(ctx.arena, config, try ctx.sources.get(ctx.arena, ctx.io, config.root), findings);
 }
 
 fn checkSources(

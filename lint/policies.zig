@@ -24,7 +24,7 @@ pub const Config = struct {
 pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
     const arena = ctx.arena;
     const io = ctx.io;
-    const sources = try Source.all(arena, io, config.root);
+    const sources = try ctx.sources.get(arena, io, config.root);
     const tags = for (sources) |source| {
         if (std.mem.eql(u8, source.path, config.path)) break try tagsOf(arena, source.ast, config.@"union");
     } else return error.FileNotFound;

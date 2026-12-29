@@ -30,6 +30,21 @@ pub fn all(arena: Allocator, io: Io, root: []const u8) ![]const Source {
     return sources.items;
 }
 
+/// Parsed sources by root directory, so that checkers share one parse.
+pub const Cache = struct {
+    roots: std.array_hash_map.String([]const Source),
+
+    pub const empty: Cache = .{ .roots = .empty };
+
+    /// Returns the Zig files under `root`, parsed on the first call for `root`.
+    pub fn get(cache: *Cache, arena: Allocator, io: Io, root: []const u8) ![]const Source {
+        if (cache.roots.get(root)) |sources| return sources;
+        const sources = try all(arena, io, root);
+        try cache.roots.put(arena, root, sources);
+        return sources;
+    }
+};
+
 pub const Span = struct {
     first: Ast.TokenIndex,
     last: Ast.TokenIndex,

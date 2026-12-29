@@ -18,6 +18,7 @@ const locks = @import("locks.zig");
 const paths = @import("paths.zig");
 const platform = @import("platform.zig");
 const policies = @import("policies.zig");
+const Source = @import("Source.zig");
 const table_reads = @import("table_reads.zig");
 const temp_dirs = @import("temp_dirs.zig");
 const test_files = @import("test_files.zig");
@@ -93,16 +94,21 @@ pub fn main(init: std.process.Init) !void {
         return stdout.interface.flush();
     }
     const config_path = args.positionals[0];
+    var sources: Source.Cache = .empty;
     const ctx: Context = .{
         .arena = arena,
         .gpa = init.gpa,
         .io = io,
+        .sources = &sources,
         .environ_map = init.environ_map,
         .zig_lib_path = args.positionals[1],
         .config_path = config_path,
     };
     var findings = try check(ctx);
-    if (args.options.fix and try applyFixes(arena, io, findings)) findings = try check(ctx);
+    if (args.options.fix and try applyFixes(arena, io, findings)) {
+        sources = .empty;
+        findings = try check(ctx);
+    }
 
     for (findings) |finding| try stderr.interface.print("{f}\n", .{finding});
     try stderr.interface.flush();
@@ -272,10 +278,12 @@ test "lint lowers baseline counts without approving new uses" {
     try tmp.dir.writeFile(io, .{ .sub_path = "more.zig", .data = use ++ use });
     try tmp.dir.writeFile(io, .{ .sub_path = "none.zig", .data = "" });
     var env: std.process.Environ.Map = .init(arena);
+    var sources: Source.Cache = .empty;
     const ctx: Context = .{
         .arena = arena,
         .gpa = std.testing.allocator,
         .io = io,
+        .sources = &sources,
         .environ_map = &env,
         .zig_lib_path = "",
         .config_path = try Io.Dir.path.join(arena, &.{ root, "config.zon" }),

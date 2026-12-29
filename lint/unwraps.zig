@@ -8,7 +8,6 @@ const Ast = std.zig.Ast;
 const Baseline = @import("Baseline.zig");
 const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
-const Source = @import("Source.zig");
 
 pub const name = "unwraps";
 
@@ -42,7 +41,7 @@ pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !v
     const arena = ctx.arena;
     const io = ctx.io;
     const data = try readData(arena, io, config.data);
-    const sources = try Source.all(arena, io, config.root);
+    const sources = try ctx.sources.get(arena, io, config.root);
     var table: Baseline.Table = .{ .ctx = ctx, .path = config.data, .key = "unwraps" };
     for (sources) |source| {
         if (isSkipped(config, source.path)) continue;

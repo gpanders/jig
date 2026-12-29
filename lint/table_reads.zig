@@ -25,7 +25,7 @@ pub const Config = struct {
 };
 
 pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
-    const sources = try Source.all(ctx.arena, ctx.io, config.root);
+    const sources = try ctx.sources.get(ctx.arena, ctx.io, config.root);
     var table: Baseline.Table = .{ .ctx = ctx, .path = ctx.config_path, .section = name, .key = "uses" };
     for (sources) |source| {
         if (try checkFile(ctx.arena, config, source.path, source.ast, findings)) |count| {

@@ -30,7 +30,7 @@ pub const Config = struct {
 pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
     const arena = ctx.arena;
     const io = ctx.io;
-    const sources = try Source.all(arena, io, config.root);
+    const sources = try ctx.sources.get(arena, io, config.root);
     var table: Baseline.Table = .{ .ctx = ctx, .path = ctx.config_path, .section = name, .key = "uses" };
     for (sources) |source| {
         if (isSkipped(config, source.path)) continue;

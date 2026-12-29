@@ -6,7 +6,6 @@ const Ast = std.zig.Ast;
 const Baseline = @import("Baseline.zig");
 const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
-const Source = @import("Source.zig");
 
 pub const name = "ignores";
 
@@ -30,7 +29,7 @@ pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !v
     const arena = ctx.arena;
     const io = ctx.io;
     const data = try readData(arena, io, config.data);
-    const sources = try Source.all(arena, io, config.root);
+    const sources = try ctx.sources.get(arena, io, config.root);
     var table: Baseline.Table = .{ .ctx = ctx, .path = config.data, .key = "bare" };
     for (sources) |source| {
         if (try checkFile(arena, config, data, source.path, source.ast, findings)) |count| {

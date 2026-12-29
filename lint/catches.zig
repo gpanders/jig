@@ -4,7 +4,6 @@ const Ast = std.zig.Ast;
 
 const Context = @import("Context.zig");
 const Finding = @import("Finding.zig");
-const Source = @import("Source.zig");
 
 pub const name = "catches";
 
@@ -15,7 +14,7 @@ pub const Config = struct {
 pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
     const arena = ctx.arena;
     const io = ctx.io;
-    for (try Source.all(arena, io, config.root)) |source| {
+    for (try ctx.sources.get(arena, io, config.root)) |source| {
         const path = try arena.print("{s}/{s}", .{ config.root, source.path });
         try checkFile(arena, path, source.ast, findings);
     }
