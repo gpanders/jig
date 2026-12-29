@@ -1739,7 +1739,6 @@ pub const Jobs = struct {
         var on_abort: Latch.Listener = .{ .event = &wake };
         var on_restart: Latch.Listener = .{ .event = &wake };
         job.done.listen(self.io, &on_done);
-        defer job.done.unlisten(self.io, &on_done);
         abort.listen(self.io, &on_abort);
         defer abort.unlisten(self.io, &on_abort);
         const restart_latch = if (restart) |rp| rp.pending else null;
@@ -1755,6 +1754,7 @@ pub const Jobs = struct {
             error.Timeout => true,
             error.Canceled => false,
         };
+        job.done.unlisten(self.io, &on_done);
 
         var settled_listener: ?Ended = null;
         const result: WaitOutcome = blk: {
@@ -3648,6 +3648,76 @@ test "an agent keeps at most max_ended_jobs ended jobs and removes read ones fir
     try testing.expectEqual(3, seen.removed.items[3]);
     try testing.expectEqual(100, jobs.runningFor("a"));
     try testing.expect((try jobs.statusOf(arena_state.allocator(), "a", last)) != null);
+}
+
+test "a job can be removed as soon as the last wait on it ends" {
+    const testing = std.testing;
+    const Owner = struct {
+        jobs: *Jobs,
+        release: Io.Event = .unset,
+        settled: bool = false,
+        removed: bool = false,
+
+        const Self = @This();
+
+        fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.release.waitUncancelable(handle.io());
+            return .{ .status = .completed, .text = "ok" };
+        }
+
+        fn deinit(_: Allocator, _: Io, _: *anyopaque) void {}
+
+        fn send(_: *anyopaque, _: []const u8, _: []const u8, _: u32, _: []const u8, _: tools.content.Body) void {}
+
+        /// Ends the job and holds the wait until the job is settled.
+        fn endJob(raw: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const io = self.jobs.io;
+            self.release.set(io);
+            for (0..10_000) |_| {
+                {
+                    const guard = self.jobs.state.lock(io);
+                    defer guard.unlock(io);
+                    if (guard.value.entries.values()[0].settled) self.settled = true;
+                }
+                if (self.settled) break;
+                io.sleep(.fromMilliseconds(1), .awake) catch return;
+            }
+            _ = self.jobs.hasBusy("a");
+        }
+
+        fn remove(raw: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.removed = self.jobs.tryRemoveFor("a");
+        }
+    };
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var owner: Owner = .{ .jobs = &jobs };
+    defer owner.release.set(testing.io);
+    jobs.listen(.{ .ctx = &owner, .send = Owner.send, .on_settle = Owner.remove });
+    const id = try jobs.startTask("a", .{
+        .tool = "t",
+        .label = "t",
+        .started = Io.Clock.awake.now(testing.io),
+        .state = &owner,
+        .run = Owner.run,
+        .deinit = Owner.deinit,
+    });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var abort: Latch = .{};
+    var pending: Latch = .{};
+    var restart: tools.Context.RestartPoint = .{
+        .pending = &pending,
+        .on_safe_wait = .{ .ctx = &owner, .notify = Owner.endJob },
+    };
+    const waited = (try jobs.wait(arena_state.allocator(), "a", id, 5000, &abort, &restart)).?;
+    try testing.expect(owner.settled);
+    try testing.expect(owner.removed);
+    try testing.expectEqual(.completed, waited.report.status.?);
 }
 
 test "tailPreview keeps the end of kept output on UTF-8 and line boundaries" {
