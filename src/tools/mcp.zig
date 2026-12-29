@@ -228,9 +228,16 @@ pub const Servers = struct {
 
     /// Stops background tasks and terminates stdio child processes.
     pub fn stop(self: *Servers) void {
+        var stopping: Io.Group = .init;
         for (self.connections) |*connection| {
-            if (connection.stdio) |*st| st.stop();
+            if (connection.stdio) |*st| stopping.async(self.io, StdioClient.stop, .{st});
         }
+        stopping.await(self.io) catch |err| switch (err) {
+            error.Canceled => {
+                stopping.cancel(self.io);
+                self.io.recancel();
+            },
+        };
         self.connecting.cancel(self.io);
         {
             const guard = self.slots.lock(self.io);
@@ -7083,7 +7090,7 @@ fn stubbornServe(context: *helpers.Sim.Program.Context) !void {
     }
 }
 
-test "MCP stdio shutdown waits, sends SIGTERM to the server's group, then SIGKILL" {
+test "MCP stdio shutdown waits for all servers at once, sends SIGTERM to the server's group, then SIGKILL" {
     const stubborn: helpers.Sim.Program = .{ .name = "stubborn", .main = stubbornMain, .ends_on_term = false };
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
@@ -7094,17 +7101,20 @@ test "MCP stdio shutdown waits, sends SIGTERM to the server's group, then SIGKIL
         var env: std.process.Environ.Map = .init(testing.allocator);
         defer env.deinit();
 
-        const servers = try Servers.init(testing.allocator, io, &.{.{
-            .name = "stubborn",
+        var configs: [2]Server = undefined;
+        for (&configs, [_][]const u8{ "one", "two" }) |*server, name| server.* = .{
+            .name = name,
             .transport = .{ .stdio = .{ .command = &.{"stubborn"}, .sandbox = .disabled } },
-        }}, &env, .{ .signals = signals });
+        };
+        const servers = try Servers.init(testing.allocator, io, &configs, &env, .{ .signals = signals });
         servers.start(null);
         settled(servers);
-        const pid = servers.connections[0].stdio.?.state.inner.child.?.id.?;
+        var pids: [2]std.process.Child.Id = undefined;
+        for (&pids, servers.connections) |*pid, *connection| pid.* = connection.stdio.?.state.inner.child.?.id.?;
         const started = Io.Clock.awake.now(io);
         servers.deinit();
         try testing.expectEqual(4, started.untilNow(io, .awake).toSeconds());
-        try testing.expectError(error.ProcessNotFound, signals.send(.{ .process = pid }, .term));
+        for (pids) |pid| try testing.expectError(error.ProcessNotFound, signals.send(.{ .process = pid }, .term));
     }
 }
 
