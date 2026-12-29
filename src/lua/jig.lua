@@ -898,9 +898,8 @@ function jig.ui.list() end
 ---@field name string Key in the `args` table passed to `execute`.
 ---@field label? string Prompt heading. Defaults to `name`.
 ---@field description? string Optional prompt description.
----@field kind? "text"|"choice" Prompt kind. Defaults to `"choice"` when `options` is provided, otherwise `"text"`.
 ---@field required? boolean Whether callers must supply a value (default `true`).
----@field prompt? boolean Whether interactive callers prompt for this parameter when absent (default `true`).
+---@field prompt? boolean Whether interactive callers prompt for this parameter when absent (defaults to the value of `required`).
 ---@field placeholder? string Placeholder text for text or custom input.
 ---@field value? string Initial text value.
 ---@field options? (string|jig.ActionOption)[]|fun(ctx: jig.Context, args: table): ((string|jig.ActionOption)[]|jig.ActionOptionsResult)? Static choices or an asynchronous resolver invoked via `action_options` with earlier parameter values in `args`.

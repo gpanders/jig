@@ -804,9 +804,8 @@ jig.action({
   params = {
     {
       name = "mode",
-      type = "string",
       label = "Mode",
-      choices = { "shadow", "enforce", "off" },
+      options = { "shadow", "enforce", "off" },
     },
   },
   execute = function(_, args)

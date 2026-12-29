@@ -1,7 +1,6 @@
 jig.tool {
   name = "celsius",
   description = "Convert a temperature from Fahrenheit to Celsius.",
-  read_only = true,
   parameters = {
     type = "object",
     properties = { fahrenheit = { type = "number" } },

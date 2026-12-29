@@ -2111,18 +2111,6 @@ pub const Host = struct {
         return arena.dupe(u8, lua.string(state, index).?) catch outOfMemory(state);
     }
 
-    fn readList(state: State, arena: Allocator, index: c_int, kind: c_int) ?[]const []const u8 {
-        if (kind == c.LUA_TNIL) return &.{};
-        if (kind != c.LUA_TTABLE) return null;
-        const items = arena.alloc([]const u8, c.lua_rawlen(state, index)) catch outOfMemory(state);
-        for (items, 1..) |*item, position| {
-            if (c.lua_rawgeti(state, index, @intCast(position)) != c.LUA_TSTRING) return null;
-            item.* = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
-            c.lua_settop(state, index);
-        }
-        return items;
-    }
-
     /// Makes `require` look for modules in each of `dirs`, the first one winning.
     pub fn setModuleDirs(self: *Host, dirs: []const []const u8) error{OutOfMemory}!void {
         var request: PathRequest = .{ .dirs = dirs };
@@ -2402,8 +2390,6 @@ pub const Host = struct {
                 .key => |key_run| {
                     const outcome: actions.Caller.Outcome = if (request.failure != null)
                         .{ .err = work.message() }
-                    else if (key_run.encode_error) |msg|
-                        .{ .err = msg }
                     else
                         .{ .ok = key_run.result_json };
                     const done = key_run.done;
@@ -2909,32 +2895,6 @@ fn stringField(
     return arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
 }
 
-/// `stringField` for human-readable text: bytes that are not UTF-8 become U+FFFD.
-fn textField(
-    state: State,
-    arena: Allocator,
-    index: c_int,
-    comptime who: []const u8, // ziglint-ignore: Z023
-    comptime key: [:0]const u8, // ziglint-ignore: Z023
-    required: bool,
-) ?[]const u8 {
-    const bytes = stringField(state, arena, index, who, key, required) orelse return null;
-    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
-    return arena.print("{f}", .{std.unicode.fmtUtf8(bytes)}) catch outOfMemory(state);
-}
-
-/// Reads optional boolean field `key` from the table at `index`. Raises a Lua
-/// error when present and not a boolean.
-fn boolField(state: State, index: c_int, comptime who: []const u8, comptime key: [:0]const u8) ?bool {
-    const kind = c.lua_getfield(state, index, key);
-    defer c.lua_settop(state, -2);
-    if (kind == c.LUA_TNIL) return null;
-    if (kind != c.LUA_TBOOLEAN) {
-        lua.raise(state, who ++ ": " ++ key ++ " must be a boolean", .{});
-    }
-    return c.lua_toboolean(state, -1) != 0;
-}
-
 /// The first problem with the `background` and `visibility` properties of
 /// `parameters_json`, or null.
 fn parameterProblem(arena: Allocator, parameters_json: []const u8, background: bool) Allocator.Error!?[]const u8 {
@@ -2945,26 +2905,6 @@ fn parameterProblem(arena: Allocator, parameters_json: []const u8, background: b
         if (!bg.is_boolean) return "the background parameter must be a boolean";
     }
     return null;
-}
-
-/// A reference to the function in the field `key` of the table at `index`,
-/// or null for nil when the field is not required.
-fn functionField(
-    state: State,
-    index: c_int,
-    comptime who: []const u8,
-    comptime key: [:0]const u8,
-    required: bool,
-) ?c_int {
-    const kind = c.lua_getfield(state, index, key);
-    if (kind == c.LUA_TNIL and !required) {
-        c.lua_settop(state, -2);
-        return null;
-    }
-    if (kind != c.LUA_TFUNCTION) {
-        lua.raise(state, who ++ ": " ++ key ++ " must be a function", .{});
-    }
-    return c.luaL_ref(state, c.LUA_REGISTRYINDEX);
 }
 
 /// The JSON value of `text`, or null when `text` is not JSON. Raises when
@@ -2995,10 +2935,10 @@ const LuaTool = struct {
 };
 
 const Namespace = struct {
-    description: ?[]const u8 = null,
+    description: ?lua.Text = null,
     visibility: ?tools.Visibility = null,
     collapse: bool = false,
-    icon: ?[]const u8 = null,
+    icon: ?lua.Text = null,
 };
 
 const PendingTool = struct {
@@ -3019,9 +2959,13 @@ const PendingTool = struct {
                 return;
             }
         }
-        member.namespace_description = ns.description;
+        member.namespace_description = if (ns.description) |description| description.text else null;
         member.collapse = ns.collapse;
-        if (!self.explicit_icon) member.icon = ns.icon orelse member.icon;
+        if (!self.explicit_icon) {
+            if (ns.icon) |icon| if (icon.text.len > 0) {
+                member.icon = icon.text;
+            };
+        }
         if (!self.explicit_visibility) member.visibility = ns.visibility orelse member.visibility;
     }
 };
@@ -3078,14 +3022,9 @@ const NamespaceConfig = struct {
         checkNamespace(state, name);
         if (self.registered.find(name) != null)
             lua.raise(state, who ++ ": '{s}' is a standalone tool", .{name});
-        checkFields(state, 3, Namespace, who);
-        const icon = stringField(state, arena, 3, who, "icon", false) orelse "";
-        self.settings.put(scratch, name, .{
-            .description = stringField(state, arena, 3, who, "description", false),
-            .visibility = toolVisibility(who, state, arena, 3),
-            .collapse = boolField(state, 3, who, "collapse") orelse false,
-            .icon = if (icon.len > 0) icon else null,
-        }) catch outOfMemory(state);
+        const path: lua.Path = .{ .field = .{ .of = &.{ .setting = who }, .name = name } };
+        const settings = lua.read(state, Namespace, arena, 3, path);
+        self.settings.put(scratch, name, settings) catch outOfMemory(state);
         return 0;
     }
 };
@@ -3106,10 +3045,70 @@ fn checkNamespace(state: State, name: []const u8) void {
     if (name[name.len - 1] == '_') lua.raise(state, "jig.tool: namespace cannot end in underscore", .{});
 }
 
-fn toolVisibility(comptime who: []const u8, state: State, arena: Allocator, index: c_int) ?tools.Visibility {
-    const raw = stringField(state, arena, index, who, "visibility", false) orelse return null;
-    return std.meta.stringToEnum(tools.Visibility, raw) orelse
-        lua.raise(state, who ++ ": visibility must be one of both, direct, lua, deferred", .{});
+const ToolFields = struct {
+    extends: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    description: ?lua.Text = null,
+    icon: ?Icon = null,
+    prompt: ?Prompt = null,
+    parameters: ?Schema = null,
+    result: ?Schema = null,
+    visibility: ?tools.Visibility = null,
+    background: ?bool = null,
+    advance: ?lua.Function = null,
+    rendercall: ?lua.Function = null,
+    renderresult: ?lua.Function = null,
+    renderprogress: ?lua.Function = null,
+
+    const Icon = struct {
+        /// Null when the tool has no icon.
+        name: ?[]const u8,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Icon {
+            switch (c.lua_type(reader.state, index)) {
+                c.LUA_TSTRING => {
+                    const text = reader.value(lua.Text, path, index).text;
+                    return .{ .name = if (text.len > 0) text else null };
+                },
+                c.LUA_TBOOLEAN => if (!reader.value(bool, path, index)) return .{ .name = null },
+                else => {},
+            }
+            reader.mustBe(path, "a string or false");
+        }
+    };
+
+    const Prompt = union(enum) {
+        lines: []const []const u8,
+        function: lua.Function,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Prompt {
+            return switch (c.lua_type(reader.state, index)) {
+                c.LUA_TFUNCTION => .{ .function = reader.value(lua.Function, path, index) },
+                c.LUA_TTABLE => .{ .lines = reader.value([]const []const u8, path, index) },
+                else => reader.mustBe(path, "a list of strings or a function"),
+            };
+        }
+    };
+
+    const Schema = struct {
+        json: []const u8,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Schema {
+            if (c.lua_type(reader.state, index) != c.LUA_TTABLE) reader.mustBe(path, "a table");
+            const raw = reader.value(lua.Json, path, index).text;
+            return .{ .json = tools.schema.orderProperties(reader.arena, raw) catch outOfMemory(reader.state) };
+        }
+    };
+
+    pub fn check(self: ToolFields) ?[]const u8 {
+        if (self.extends != null) return null;
+        if (self.name == null) return "name is required";
+        return if (self.advance == null) "advance is required" else null;
+    }
+};
+
+fn refOf(function: ?lua.Function) ?c_int {
+    return if (function) |given| given.ref else null;
 }
 
 fn tool(state_or_null: ?State) callconv(.c) c_int {
@@ -3119,14 +3118,14 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
     const builder = host.builder orelse lua.raise(state, "jig.tool: only available during init", .{});
     const who = "jig.tool";
     const arena = host.kept.allocator();
-    c.luaL_checktype(state, 1, c.LUA_TTABLE);
+    const fields = lua.read(state, ToolFields, arena, 1, .{ .call = who });
 
-    const base: ?*const tools.Tool = if (stringField(state, arena, 1, who, "extends", false)) |extends_name|
+    const base: ?*const tools.Tool = if (fields.extends) |extends_name|
         host.registered(protocol.internalToolName(arena, extends_name) catch outOfMemory(state)) orelse
             lua.raise(state, who ++ ": unknown tool '{s}'", .{extends_name})
     else
         null;
-    const local = stringField(state, arena, 1, who, "name", base == null);
+    const local = fields.name;
     const name = if (local) |member| blk: {
         if (std.mem.findScalar(u8, member, '.')) |dot| {
             const prefix = member[0..dot];
@@ -3141,82 +3140,37 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         break :blk member;
     } else (base orelse unreachable).name;
     const inherited = if (local == null) base else null;
-    const description = stringField(state, arena, 1, who, "description", false) orelse
-        if (base) |b| b.description else "";
-    var prompt_ref: ?c_int = null;
-    var prompt_inherited = false;
-    const guidelines = guidelines: {
-        const kind = c.lua_getfield(state, 1, "prompt");
-        if (kind == c.LUA_TNIL) {
-            c.lua_settop(state, -2);
-            if (base) |b| {
-                prompt_inherited = true;
-                break :guidelines b.prompt;
-            }
-            break :guidelines &.{};
-        }
-        if (kind == c.LUA_TFUNCTION) {
-            prompt_ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
-            break :guidelines &.{};
-        }
-        defer c.lua_settop(state, -2);
-        break :guidelines Host.readList(state, arena, c.lua_gettop(state), kind) orelse
-            lua.raise(state, who ++ ": prompt must be a list of strings or a function", .{});
-    };
-    var parameters_given = false;
-    const parameters = parameters: {
-        const kind = c.lua_getfield(state, 1, "parameters");
-        defer c.lua_settop(state, -2);
-        parameters_given = kind != c.LUA_TNIL;
-        if (kind == c.LUA_TNIL) {
-            break :parameters if (base) |b| b.parameters_json else "{\"type\":\"object\",\"properties\":{}}";
-        }
-        if (kind != c.LUA_TTABLE) {
-            lua.raise(state, who ++ ": parameters must be a table", .{});
-        }
-        const raw = encode(state, arena, -1, who);
-        break :parameters tools.schema.orderProperties(arena, raw) catch outOfMemory(state);
-    };
-    const result_schema = result_schema: {
-        const kind = c.lua_getfield(state, 1, "result");
-        defer c.lua_settop(state, -2);
-        if (kind == c.LUA_TNIL) break :result_schema if (base) |b| b.result_json else "";
-        if (kind != c.LUA_TTABLE) lua.raise(state, who ++ ": result must be a table", .{});
-        const raw = encode(state, arena, -1, who);
-        break :result_schema tools.schema.orderProperties(arena, raw) catch outOfMemory(state);
-    };
-    const icon_kind = c.lua_getfield(state, 1, "icon");
-    const icon: ?[]const u8 = icon: {
-        const kind = icon_kind;
-        defer c.lua_settop(state, -2);
-        if (kind == c.LUA_TNIL) {
-            break :icon if (base) |b| b.icon else null;
-        }
-        if (kind == c.LUA_TBOOLEAN and c.lua_toboolean(state, -1) == 0) break :icon null;
-        if (kind != c.LUA_TSTRING) lua.raise(state, who ++ ": icon must be a string or false", .{});
-        const raw = lua.string(state, -1) orelse lua.raise(state, who ++ ": icon must be a string or false", .{});
-        const text = utf8Text(state, arena, raw);
-        break :icon if (text.len > 0) text else null;
-    };
+    const description = if (fields.description) |given| given.text else if (base) |b| b.description else "";
+    const prompt_ref: ?c_int = if (fields.prompt) |given| switch (given) {
+        .function => |function| function.ref,
+        .lines => null,
+    } else null;
+    const prompt_inherited = fields.prompt == null and base != null;
+    const guidelines: []const []const u8 = if (fields.prompt) |given| switch (given) {
+        .function => &.{},
+        .lines => |lines| lines,
+    } else if (base) |b| b.prompt else &.{};
+    const parameters = if (fields.parameters) |given|
+        given.json
+    else if (base) |b| b.parameters_json else "{\"type\":\"object\",\"properties\":{}}";
+    const result_schema = if (fields.result) |given| given.json else if (base) |b| b.result_json else "";
+    const icon = if (fields.icon) |given| given.name else if (base) |b| b.icon else null;
     const annotations: tools.Annotations = if (base) |b| b.annotations else .{};
-    const visibility = toolVisibility(who, state, arena, 1);
-    const background_field = boolField(state, 1, who, "background");
-    const background = background_field orelse if (base) |b| b.background else true;
-    if (base == null or parameters_given or background != base.?.background) {
+    const background = fields.background orelse if (base) |b| b.background else true;
+    if (base == null or fields.parameters != null or background != base.?.background) {
         if (parameterProblem(host.jobArena(), parameters, background) catch outOfMemory(state)) |problem| {
             lua.raise(state, "{s}: {s}", .{ who, problem });
         }
     }
     const kept = arena.create(LuaTool) catch outOfMemory(state);
-    const render_progress = functionField(state, 1, who, "renderprogress", false);
     kept.* = .{
         .host = host,
         .base = base,
-        .advance = functionField(state, 1, who, "advance", base == null),
+        .advance = refOf(fields.advance),
         .prompt = prompt_ref,
-        .render_call = functionField(state, 1, who, "rendercall", false),
-        .render_result = functionField(state, 1, who, "renderresult", false),
-        .render_progress = render_progress,
+        .render_call = refOf(fields.rendercall),
+        .render_result = refOf(fields.renderresult),
+        .render_progress = refOf(fields.renderprogress),
     };
     const pending = base != null or std.mem.find(u8, name, "__") != null;
     if (pending) host.pending_tools.ensureUnusedCapacity(host.gpa, 1) catch outOfMemory(state);
@@ -3231,7 +3185,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         else
             null,
         .annotations = annotations,
-        .visibility = visibility orelse if (base) |b| b.visibility else .both,
+        .visibility = fields.visibility orelse if (base) |b| b.visibility else .both,
         .background = background,
         .namespace_description = if (inherited) |b| b.namespace_description else null,
         .collapse = if (inherited) |b| b.collapse else false,
@@ -3239,7 +3193,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .ctx = kept,
         .advance = runTool,
         .render_call = showCall,
-        .render_progress = if (render_progress != null or (base != null and base.?.render_progress != null))
+        .render_progress = if (fields.renderprogress != null or (base != null and base.?.render_progress != null))
             showProgress
         else
             null,
@@ -3249,8 +3203,8 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
             .registered = registered,
             .base = base,
             .inherit_name = local == null,
-            .explicit_icon = icon_kind != c.LUA_TNIL,
-            .explicit_visibility = visibility != null,
+            .explicit_icon = fields.icon != null,
+            .explicit_visibility = fields.visibility != null,
         });
     }
     return 0;
@@ -3866,11 +3820,9 @@ fn setAgentClosure(
 fn ctxCompact(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
-    const instructions: []const u8 = switch (c.lua_type(state, 1)) {
-        c.LUA_TNIL, c.LUA_TNONE => "",
-        c.LUA_TTABLE => parseCompactInstructions(state, host.jobArena()),
-        else => lua.raise(state, "ctx.compact: options must be a table or nil", .{}),
-    };
+    const CompactFields = struct { instructions: lua.Text = .{} };
+    const fields = lua.read(state, ?CompactFields, host.jobArena(), 1, .{ .call = "ctx.compact" }) orelse
+        CompactFields{};
     const agent = lua.string(state, c.lua_upvalueindex(2)) orelse {
         c.lua_pushboolean(state, 0);
         return 1;
@@ -3879,29 +3831,9 @@ fn ctxCompact(state_or_null: ?State) callconv(.c) c_int {
         c.lua_pushboolean(state, 0);
         return 1;
     };
-    const ok = compact(host.core.ctx, agent, instructions);
+    const ok = compact(host.core.ctx, agent, fields.instructions.text);
     c.lua_pushboolean(state, if (ok) 1 else 0);
     return 1;
-}
-
-fn parseCompactInstructions(state: State, arena: Allocator) []const u8 {
-    var instructions: []const u8 = "";
-    c.lua_pushnil(state);
-    while (c.lua_next(state, 1) != 0) {
-        defer c.lua_settop(state, -2);
-        if (c.lua_type(state, -2) != c.LUA_TSTRING) {
-            lua.raise(state, "ctx.compact: option key must be a string", .{});
-        }
-        const key = lua.string(state, -2).?;
-        if (!std.mem.eql(u8, key, "instructions")) {
-            lua.raise(state, "ctx.compact: unknown option {s}", .{key});
-        }
-        if (c.lua_type(state, -1) != c.LUA_TSTRING) {
-            lua.raise(state, "ctx.compact: instructions must be a string", .{});
-        }
-        instructions = readUtf8Text(state, arena, -1);
-    }
-    return instructions;
 }
 
 /// Keeps an agent in the tree until the callback that spawned it ends.
@@ -3922,9 +3854,8 @@ const SpawnHold = struct {
 fn ctxSpawn(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
-    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, "ctx.spawn: options must be a table", .{});
     const arena = host.jobArena();
-    const request = parseSpawn(state, arena);
+    const request = lua.read(state, SpawnFields, arena, 1, .{ .call = "ctx.spawn" }).request(state, arena);
     const caller = lua.string(state, c.lua_upvalueindex(2));
     const spawn_fn = host.core.spawn orelse return pushFailure(state, "not spawned: no agent runs");
     const hold = arena.create(SpawnHold) catch outOfMemory(state);
@@ -3941,92 +3872,53 @@ fn ctxSpawn(state_or_null: ?State) callconv(.c) c_int {
     };
 }
 
-/// The options of `ctx.spawn` from the table at index 1.
-fn parseSpawn(state: State, arena: Allocator) Core.SpawnRequest {
-    const Option = std.meta.FieldEnum(Core.SpawnRequest);
-    c.lua_pushnil(state);
-    while (c.lua_next(state, 1) != 0) {
-        if (c.lua_type(state, -2) != c.LUA_TSTRING) lua.raise(state, "ctx.spawn: option key must be a string", .{});
-        const key = lua.string(state, -2).?;
-        if (std.meta.stringToEnum(Option, key) == null) lua.raise(state, "ctx.spawn: unknown option {s}", .{key});
-        c.lua_pop(state, 1);
-    }
-    return .{
-        .title = spawnText(state, arena, "title") orelse lua.raise(state, "ctx.spawn: title must be a string", .{}),
-        .prompt = spawnText(state, arena, "prompt") orelse
-            lua.raise(state, "ctx.spawn: prompt must be a string", .{}),
-        .agent = spawnText(state, arena, "agent"),
-        .cwd = spawnText(state, arena, "cwd"),
-        .vars = spawnVars(state, arena),
-        .model = spawnText(state, arena, "model"),
-        .thinking = if (spawnText(state, arena, "thinking")) |name|
-            std.meta.stringToEnum(protocol.Level, name) orelse
-                lua.raise(state, "ctx.spawn: thinking must be one of off, low, medium, high, max", .{})
-        else
-            null,
-        .limits = spawnLimits(state, arena),
-        .ephemeral = spawnFlag(state, "ephemeral"),
-        .hidden = spawnFlag(state, "hidden"),
-    };
-}
+const SpawnFields = struct {
+    title: lua.Text,
+    prompt: lua.Text,
+    agent: ?lua.NonEmpty = null,
+    cwd: ?lua.NonEmpty = null,
+    vars: lua.Named(Variable) = .{},
+    model: ?lua.NonEmpty = null,
+    thinking: ?protocol.Level = null,
+    limits: agents.WorkLimits = .{},
+    ephemeral: bool = false,
+    hidden: bool = false,
 
-fn spawnFlag(state: State, name: [:0]const u8) bool {
-    defer c.lua_pop(state, 1);
-    return switch (c.lua_getfield(state, 1, name)) {
-        c.LUA_TNIL => false,
-        c.LUA_TBOOLEAN => c.lua_toboolean(state, -1) != 0,
-        else => lua.raise(state, "ctx.spawn: {s} must be a boolean", .{name}),
-    };
-}
+    const Variable = struct {
+        /// Null for `jig.json.null`, which sets no variable.
+        json: ?[]const u8,
 
-fn spawnLimits(state: State, arena: Allocator) agents.WorkLimits {
-    defer c.lua_pop(state, 1);
-    return switch (c.lua_getfield(state, 1, "limits")) {
-        c.LUA_TNIL => .{},
-        c.LUA_TTABLE => lua.read(state, agents.WorkLimits, arena, -1, .{ .setting = "ctx.spawn: limits" }),
-        else => lua.raise(state, "ctx.spawn: limits must be a table", .{}),
-    };
-}
-
-fn spawnText(state: State, arena: Allocator, name: [:0]const u8) ?[]const u8 {
-    defer c.lua_pop(state, 1);
-    switch (c.lua_getfield(state, 1, name)) {
-        c.LUA_TNIL => return null,
-        c.LUA_TSTRING => {},
-        else => lua.raise(state, "ctx.spawn: {s} must be a string", .{name}),
-    }
-    const raw = lua.string(state, -1).?;
-    if (raw.len == 0) lua.raise(state, "ctx.spawn: {s} must not be empty", .{name});
-    return arena.dupe(u8, raw) catch outOfMemory(state);
-}
-
-fn spawnVars(state: State, arena: Allocator) []const Core.InitialVar {
-    const invalid = "ctx.spawn: vars must be a table of names and values";
-    defer c.lua_pop(state, 1);
-    switch (c.lua_getfield(state, 1, "vars")) {
-        c.LUA_TNIL => return &.{},
-        c.LUA_TTABLE => {},
-        else => lua.raise(state, "{s}", .{invalid}),
-    }
-    const table = c.lua_absindex(state, -1);
-    var vars: std.ArrayList(Core.InitialVar) = .empty;
-    c.lua_pushnil(state);
-    while (c.lua_next(state, table) != 0) {
-        if (c.lua_type(state, -2) != c.LUA_TSTRING) lua.raise(state, "{s}", .{invalid});
-        const name = lua.string(state, -2).?;
-        if (!std.unicode.utf8ValidateSlice(name)) lua.raise(state, "ctx.spawn: a name in vars is not valid UTF-8", .{});
-        if (lua.isNull(state, -1)) {
-            c.lua_pop(state, 1);
-            continue;
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Variable {
+            if (lua.isNull(reader.state, index)) return .{ .json = null };
+            return .{ .json = reader.value(lua.Json, path, index).text };
         }
-        vars.append(arena, .{
-            .name = arena.dupe(u8, name) catch outOfMemory(state),
-            .json = encode(state, arena, c.lua_absindex(state, -1), "ctx.spawn"),
-        }) catch outOfMemory(state);
-        c.lua_pop(state, 1);
+    };
+
+    pub fn check(self: SpawnFields) ?[]const u8 {
+        if (self.title.text.len == 0) return "title must not be empty";
+        return if (self.prompt.text.len == 0) "prompt must not be empty" else null;
     }
-    return vars.items;
-}
+
+    fn request(self: SpawnFields, state: State, arena: Allocator) Core.SpawnRequest {
+        var vars: std.ArrayList(Core.InitialVar) = .empty;
+        for (self.vars.items) |item| {
+            const json = item.value.json orelse continue;
+            vars.append(arena, .{ .name = item.name, .json = json }) catch outOfMemory(state);
+        }
+        return .{
+            .title = self.title.text,
+            .prompt = self.prompt.text,
+            .agent = if (self.agent) |agent| agent.text else null,
+            .cwd = if (self.cwd) |cwd| cwd.text else null,
+            .vars = vars.items,
+            .model = if (self.model) |model| model.text else null,
+            .thinking = self.thinking,
+            .limits = self.limits,
+            .ephemeral = self.ephemeral,
+            .hidden = self.hidden,
+        };
+    }
+};
 
 /// `ctx.wait(agent)`: waits until `agent` becomes quiescent and
 /// returns how its work ended, or nil and the error. Yields the calling coroutine.
@@ -4034,7 +3926,7 @@ fn ctxWait(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
     const arena = host.jobArena();
-    const target = agentIdAt(state, 1, arena, "ctx.wait: agent must be an agent id");
+    const target = lua.read(state, AgentId, arena, 1, .{ .setting = "ctx.wait: agent" }).id;
     if (!host.lua_actor.canWait(state)) {
         lua.raise(state, "ctx.wait: cannot wait here", .{});
     }
@@ -4132,14 +4024,11 @@ fn ctxInterrupt(state_or_null: ?State) callconv(.c) c_int {
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
     const caller = lua.string(state, c.lua_upvalueindex(2));
     const arena = host.jobArena();
-    const has_opts = switch (c.lua_type(state, 1)) {
-        c.LUA_TNIL, c.LUA_TNONE => false,
-        c.LUA_TTABLE => true,
-        else => lua.raise(state, "ctx.interrupt: options must be a table or nil", .{}),
-    };
-    const target = resolveTargetAgent(state, arena, if (has_opts) 1 else null, caller, "ctx.interrupt") orelse
+    const InterruptFields = struct { agent: ?AgentId = null, reason: lua.Text = .{} };
+    const fields = lua.read(state, ?InterruptFields, arena, 1, .{ .call = "ctx.interrupt" }) orelse InterruptFields{};
+    const target = if (fields.agent) |agent| agent.id else caller orelse
         return pushFailure(state, "not interrupted: no agent");
-    const reason: ?[]const u8 = if (has_opts) parseInterruptReason(state, arena) else null;
+    const reason = if (fields.reason.text.len > 0) fields.reason.text else null;
     const interrupt = host.core.interrupt orelse return pushFailure(state, "not interrupted: no agent runs");
     const result = interrupt(host.core.ctx, arena, caller, target, reason);
     if (result.is_error) return pushFailure(state, result.text);
@@ -4154,12 +4043,9 @@ fn ctxStop(state_or_null: ?State) callconv(.c) c_int {
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
     const caller = lua.string(state, c.lua_upvalueindex(2));
     const arena = host.jobArena();
-    const has_opts = switch (c.lua_type(state, 1)) {
-        c.LUA_TNIL, c.LUA_TNONE => false,
-        c.LUA_TTABLE => true,
-        else => lua.raise(state, "ctx.stop: options must be a table or nil", .{}),
-    };
-    const target = resolveTargetAgent(state, arena, if (has_opts) 1 else null, caller, "ctx.stop") orelse
+    const StopFields = struct { agent: ?AgentId = null };
+    const fields = lua.read(state, ?StopFields, arena, 1, .{ .call = "ctx.stop" }) orelse StopFields{};
+    const target = if (fields.agent) |agent| agent.id else caller orelse
         return pushFailure(state, "not stopped: no agent");
     const stop = host.core.stop orelse return pushFailure(state, "not stopped: no agent runs");
     const result = stop(host.core.ctx, arena, caller, target);
@@ -4168,25 +4054,7 @@ fn ctxStop(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
-fn resolveTargetAgent(
-    state: State,
-    arena: Allocator,
-    opt_idx: ?c_int,
-    caller: ?[]const u8,
-    fn_name: []const u8,
-) ?[]const u8 {
-    if (opt_idx) |idx| {
-        const field_type = c.lua_getfield(state, idx, "agent");
-        defer c.lua_pop(state, 1);
-        if (field_type != c.LUA_TNIL) {
-            var msg_buf: [64]u8 = undefined;
-            const msg = std.mem.print(&msg_buf, "{s}: agent must be an agent id", .{fn_name}) catch
-                "agent must be an agent id";
-            return agentIdAt(state, -1, arena, msg);
-        }
-    }
-    return caller;
-}
+const AgentId = library.AgentId;
 
 /// `ctx.post{ name?, text?, data?, to?, visibility?, delivery? }`:
 /// posts a session entry to one or more agents. Raises on invalid options;
@@ -4225,18 +4093,6 @@ fn pushFailure(state: State, text: []const u8) c_int {
     c.lua_pushnil(state);
     lua.pushString(state, text);
     return 2;
-}
-
-const agentIdAt = library.agentIdAt;
-
-fn parseInterruptReason(state: State, arena: Allocator) ?[]const u8 {
-    defer c.lua_pop(state, 1);
-    const reason_type = c.lua_getfield(state, 1, "reason");
-    if (reason_type == c.LUA_TNIL) return null;
-    if (reason_type != c.LUA_TSTRING) lua.raise(state, "ctx.interrupt: reason must be a string", .{});
-    const raw = lua.string(state, -1).?;
-    if (raw.len == 0) return null;
-    return arena.dupe(u8, raw) catch outOfMemory(state);
 }
 
 /// `ctx.set(key, value)`: updates `"title"`, `"model"`, or `"thinking"` for the agent of the ctx.
@@ -5551,8 +5407,7 @@ const PromptBuild = struct {
         c.lua_setfield(state, -2, "tools");
         c.lua_callk(state, 1, 1, 0, null);
         const top = c.lua_gettop(state);
-        self.lines = Host.readList(state, self.arena, top, c.lua_type(state, top)) orelse
-            lua.raise(state, "prompt must return a list of strings or nil", .{});
+        self.lines = lua.read(state, ?[]const []const u8, self.arena, top, .{ .setting = "prompt()" }) orelse &.{};
     }
 };
 
@@ -5800,7 +5655,6 @@ const BoundRun = struct {
     done: actions.Caller.Done,
     mode: Mode = .execute,
     result_json: []const u8 = "",
-    encode_error: ?[]const u8 = null,
 
     fn start(ctx: *anyopaque, state: State) ?u16 {
         const self: *BoundRun = @ptrCast(@alignCast(ctx));
@@ -5825,348 +5679,205 @@ const BoundRun = struct {
         if (results < 1 or c.lua_isnoneornil(state, -results)) return;
         switch (self.mode) {
             .execute => {
-                var problem: []const u8 = "";
-                self.result_json = lua.toJson(self.arena, state, -results, &problem) catch |err| switch (err) {
-                    error.OutOfMemory => {
-                        self.encode_error = "out of memory";
-                        return;
-                    },
-                    error.Unsupported => {
-                        self.encode_error = self.arena.print(
-                            "action return value cannot be encoded as JSON: {s}",
-                            .{problem},
-                        ) catch "unsupported return value";
-                        return;
-                    },
-                };
+                self.result_json = lua.read(state, lua.Json, self.arena, -results, .{ .setting = "execute()" }).text;
             },
             .options => {
-                var problem: []const u8 = "";
-                const parsed = parseDynamicOptionsResult(self.arena, state, -results, &problem) catch |err| {
-                    self.encode_error = if (problem.len > 0) problem else @errorName(err);
-                    return;
-                };
-                self.result_json = std.json.Stringify.valueAlloc(self.arena, parsed, .{}) catch {
-                    self.encode_error = "out of memory";
-                    return;
-                };
+                const result = readOptionsResult(state, self.arena, c.lua_absindex(state, -results));
+                self.result_json = std.json.Stringify.valueAlloc(self.arena, result, .{}) catch outOfMemory(state);
             },
         }
     }
 };
 
-fn parseParamOptionsList(
-    arena: Allocator,
-    state: State,
-    table_index: c_int,
-    problem: *[]const u8,
-) error{ OutOfMemory, Invalid }![]const actions.ParamOption {
-    const abs = c.lua_absindex(state, table_index);
-    const len = c.lua_rawlen(state, abs);
-    const opts = try arena.alloc(actions.ParamOption, len);
-    for (opts, 1..) |*dst, pos| {
-        const kind = c.lua_rawgeti(state, abs, @intCast(pos));
-        defer c.lua_settop(state, -2);
-        switch (kind) {
-            c.LUA_TSTRING => {
-                const label = lua.string(state, -1) orelse {
-                    problem.* = "option must be a string or table";
-                    return error.Invalid;
-                };
-                if (label.len == 0) {
-                    problem.* = "option label must not be empty";
-                    return error.Invalid;
-                }
-                dst.* = .{ .label = try arena.dupe(u8, label) };
-            },
-            c.LUA_TTABLE => {
-                const lbl_kind = c.lua_getfield(state, -1, "label");
-                if (lbl_kind != c.LUA_TSTRING) {
-                    c.lua_settop(state, -2);
-                    problem.* = "option label must be a non-empty string";
-                    return error.Invalid;
-                }
-                const label = lua.string(state, -1) orelse "";
-                c.lua_settop(state, -2);
-                if (label.len == 0) {
-                    problem.* = "option label must be a non-empty string";
-                    return error.Invalid;
-                }
-                var detail: []const u8 = "";
-                const det_kind = c.lua_getfield(state, -1, "detail");
-                if (det_kind == c.LUA_TSTRING) {
-                    if (lua.string(state, -1)) |s| detail = try arena.dupe(u8, s);
-                } else if (det_kind != c.LUA_TNIL) {
-                    c.lua_settop(state, -2);
-                    problem.* = "option detail must be a string";
-                    return error.Invalid;
-                }
-                c.lua_settop(state, -2);
+const ParamOption = struct {
+    option: actions.ParamOption,
 
-                var value_text: []const u8 = "";
-                const val_kind = c.lua_getfield(state, -1, "value");
-                if (val_kind != c.LUA_TNIL) {
-                    var enc_err: []const u8 = "";
-                    value_text = lua.toJson(arena, state, -1, &enc_err) catch |err| switch (err) {
-                        error.OutOfMemory => {
-                            c.lua_settop(state, -2);
-                            return error.OutOfMemory;
-                        },
-                        error.Unsupported => {
-                            c.lua_settop(state, -2);
-                            problem.* = if (enc_err.len > 0) enc_err else "option value cannot be encoded as JSON";
-                            return error.Invalid;
-                        },
-                    };
-                }
-                c.lua_settop(state, -2);
-                dst.* = .{
-                    .label = try arena.dupe(u8, label),
-                    .detail = detail,
-                    .value = .{ .text = value_text },
-                };
-            },
-            else => {
-                problem.* = "option must be a string or table";
-                return error.Invalid;
-            },
-        }
-    }
-    return opts;
-}
-
-fn parseSelectedIndices(
-    arena: Allocator,
-    state: State,
-    table_index: c_int,
-    option_count: usize,
-    problem: *[]const u8,
-) error{ OutOfMemory, Invalid }![]const u32 {
-    const abs = c.lua_absindex(state, table_index);
-    const kind = c.lua_getfield(state, abs, "selected");
-    defer c.lua_settop(state, -2);
-    switch (kind) {
-        c.LUA_TNIL => return &.{},
-        c.LUA_TNUMBER => {
-            var is_int: c_int = 0;
-            const raw = c.lua_tointegerx(state, -1, &is_int);
-            if (is_int == 0 or raw < 1 or @as(u64, @intCast(raw)) > option_count) {
-                problem.* = "selected index out of range";
-                return error.Invalid;
-            }
-            const out = try arena.alloc(u32, 1);
-            out[0] = @intCast(raw - 1);
-            return out;
-        },
-        c.LUA_TTABLE => {
-            const len = c.lua_rawlen(state, -1);
-            const out = try arena.alloc(u32, len);
-            for (out, 1..) |*dst, pos| {
-                const ek = c.lua_rawgeti(state, -1, @intCast(pos));
-                defer c.lua_settop(state, -2);
-                if (ek != c.LUA_TNUMBER) {
-                    problem.* = "selected entries must be integers";
-                    return error.Invalid;
-                }
-                var is_int: c_int = 0;
-                const raw = c.lua_tointegerx(state, -1, &is_int);
-                if (is_int == 0 or raw < 1 or @as(u64, @intCast(raw)) > option_count) {
-                    problem.* = "selected index out of range";
-                    return error.Invalid;
-                }
-                dst.* = @intCast(raw - 1);
-            }
-            return out;
-        },
-        else => {
-            problem.* = "selected must be an integer or list of integers";
-            return error.Invalid;
-        },
-    }
-}
-
-fn parseDynamicOptionsResult(
-    arena: Allocator,
-    state: State,
-    idx: c_int,
-    problem: *[]const u8,
-) error{ OutOfMemory, Invalid }!actions.OptionsResult {
-    const abs = c.lua_absindex(state, idx);
-    if (c.lua_type(state, abs) != c.LUA_TTABLE) {
-        problem.* = "options callback must return a table";
-        return error.Invalid;
-    }
-    const opts_kind = c.lua_getfield(state, abs, "options");
-    if (opts_kind == c.LUA_TNIL) {
-        c.lua_settop(state, -2);
-        const has_meta = blk: {
-            for ([_][*:0]const u8{ "selected", "value", "placeholder" }) |field| {
-                const fk = c.lua_getfield(state, abs, field);
-                c.lua_settop(state, -2);
-                if (fk != c.LUA_TNIL) break :blk true;
-            }
-            break :blk false;
+    pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) ParamOption {
+        const Fields = struct { label: lua.NonEmpty, detail: lua.Text = .{}, value: ?lua.Json = null };
+        const fields: Fields = switch (c.lua_type(reader.state, index)) {
+            c.LUA_TSTRING => .{ .label = reader.value(lua.NonEmpty, path, index) },
+            c.LUA_TTABLE => reader.value(Fields, path, index),
+            else => reader.mustBe(path, "a string or a table"),
         };
-        if (!has_meta) {
-            const opts = try parseParamOptionsList(arena, state, abs, problem);
-            return .{ .options = opts };
+        return .{ .option = .{
+            .label = fields.label.text,
+            .detail = fields.detail.text,
+            .value = .{ .text = if (fields.value) |given| given.text else "" },
+        } };
+    }
+
+    fn all(state: State, arena: Allocator, given: []const ParamOption) []const actions.ParamOption {
+        const options = arena.alloc(actions.ParamOption, given.len) catch outOfMemory(state);
+        for (options, given) |*option, item| option.* = item.option;
+        return options;
+    }
+};
+
+/// Positions in a list of options, which Lua counts from 1.
+const Selected = struct {
+    positions: lua.OneOrMany(u32) = .{},
+
+    pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Selected {
+        return .{ .positions = reader.value(lua.OneOrMany(u32), path, index) };
+    }
+
+    fn problem(self: Selected, options: usize) ?[]const u8 {
+        for (self.positions.items) |position| {
+            if (position < 1 or position > options) return "selected is out of range";
         }
-    } else if (opts_kind != c.LUA_TTABLE) {
-        c.lua_settop(state, -2);
-        problem.* = "options field must be a list";
-        return error.Invalid;
-    } else {
-        const opts = try parseParamOptionsList(arena, state, -1, problem);
-        c.lua_settop(state, -2);
-        const selected = try parseSelectedIndices(arena, state, abs, opts.len, problem);
-        const value = try readOptionalString(arena, state, abs, "value", problem);
-        const placeholder = try readOptionalString(arena, state, abs, "placeholder", problem);
-        return .{ .options = opts, .selected = selected, .value = value, .placeholder = placeholder };
+        return null;
     }
-    const value = try readOptionalString(arena, state, abs, "value", problem);
-    const placeholder = try readOptionalString(arena, state, abs, "placeholder", problem);
-    return .{ .value = value, .placeholder = placeholder };
+
+    fn indices(self: Selected, state: State, arena: Allocator) []const u32 {
+        const list = arena.alloc(u32, self.positions.items.len) catch outOfMemory(state);
+        for (list, self.positions.items) |*index, position| index.* = position - 1;
+        return list;
+    }
+};
+
+/// Reads the value that an `options` function returned at `index`.
+fn readOptionsResult(state: State, arena: Allocator, index: c_int) actions.OptionsResult {
+    const Fields = struct {
+        options: []const ParamOption = &.{},
+        selected: Selected = .{},
+        value: lua.Text = .{},
+        placeholder: lua.Text = .{},
+
+        const Self = @This();
+
+        pub fn check(self: Self) ?[]const u8 {
+            return self.selected.problem(self.options.len);
+        }
+    };
+    const path: lua.Path = .{ .setting = "options()" };
+    const listed = c.lua_type(state, index) == c.LUA_TTABLE and c.lua_rawlen(state, index) > 0;
+    const fields: Fields = if (listed)
+        .{ .options = lua.read(state, []const ParamOption, arena, index, path) }
+    else
+        lua.read(state, Fields, arena, index, path);
+    return .{
+        .options = ParamOption.all(state, arena, fields.options),
+        .selected = fields.selected.indices(state, arena),
+        .value = fields.value.text,
+        .placeholder = fields.placeholder.text,
+    };
 }
 
-fn readOptionalString(
-    arena: Allocator,
-    state: State,
-    table_index: c_int,
-    field: [*:0]const u8,
-    problem: *[]const u8,
-) error{ OutOfMemory, Invalid }![]const u8 {
-    const kind = c.lua_getfield(state, table_index, field);
-    defer c.lua_settop(state, -2);
-    if (kind == c.LUA_TNIL) return "";
-    if (kind != c.LUA_TSTRING) {
-        problem.* = "field must be a string";
-        return error.Invalid;
-    }
-    const s = lua.string(state, -1) orelse "";
-    return arena.dupe(u8, s);
-}
+const ActionFields = struct {
+    name: Name,
+    label: lua.Text = .{},
+    description: lua.Text = .{},
+    hidden: bool = false,
+    ui: ?lua.OneOrMany(lua.NonEmpty) = null,
+    params: []const Param = &.{},
+    execute: lua.Function,
 
-fn readOptionalBool(state: State, index: c_int, field: [*:0]const u8, default_val: bool) bool {
-    const kind = c.lua_getfield(state, index, field);
-    defer c.lua_settop(state, -2);
-    if (kind == c.LUA_TNIL) return default_val;
-    if (kind != c.LUA_TBOOLEAN) {
-        lua.raise(state, "jig.action: {s} must be a boolean", .{std.mem.span(field)});
-    }
-    return c.lua_toboolean(state, -1) != 0;
-}
+    const Name = struct {
+        text: []const u8,
 
-fn readActionParams(state: State, arena: Allocator, index: c_int) []const Host.CustomActionParam {
-    const kind = c.lua_getfield(state, index, "params");
-    defer c.lua_settop(state, -2);
-    if (kind == c.LUA_TNIL) return &.{};
-    if (kind != c.LUA_TTABLE) lua.raise(state, "jig.action: params must be a list", .{});
-    const len = c.lua_rawlen(state, -1);
-    if (len == 0) return &.{};
-    const out = arena.alloc(Host.CustomActionParam, len) catch outOfMemory(state);
-    for (out, 1..) |*dst, pos| {
-        const elem = c.lua_rawgeti(state, -1, @intCast(pos));
-        defer c.lua_settop(state, -2);
-        if (elem != c.LUA_TTABLE) lua.raise(state, "jig.action: each param must be a table", .{});
-        const p_idx = c.lua_gettop(state);
-        const pname = textField(state, arena, p_idx, "jig.action", "name", true) orelse "";
-        if (pname.len == 0) lua.raise(state, "jig.action: param name must not be empty", .{});
-        for (out[0 .. pos - 1]) |prev| {
-            if (std.mem.eql(u8, prev.param.name, pname)) {
-                lua.raise(state, "jig.action: duplicate param {s}", .{pname});
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Name {
+            const text = reader.value([]const u8, path, index);
+            const dot = std.mem.findScalar(u8, text, '.') orelse
+                reader.fail("jig.action: name must be namespace.name, got '{s}'", .{text});
+            validateNamespace(reader.state, text[0..dot], "jig.action");
+            validateEventName(reader.state, text[dot + 1 ..], "jig.action");
+            return .{ .text = text };
+        }
+    };
+
+    const Param = struct {
+        name: lua.NonEmpty,
+        label: lua.Text = .{},
+        description: lua.Text = .{},
+        required: bool = true,
+        prompt: ?bool = null,
+        placeholder: lua.Text = .{},
+        value: lua.Text = .{},
+        options: ?ParamOptions = null,
+        selected: Selected = .{},
+        multiple: bool = false,
+        custom: bool = false,
+        skipsingle: bool = false,
+
+        pub fn check(self: Param) ?[]const u8 {
+            return switch (self.options orelse return null) {
+                .list => |list| self.selected.problem(list.len),
+                .function => null,
+            };
+        }
+    };
+
+    const ParamOptions = union(enum) {
+        list: []const ParamOption,
+        function: lua.Function,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) ParamOptions {
+            return switch (c.lua_type(reader.state, index)) {
+                c.LUA_TFUNCTION => .{ .function = reader.value(lua.Function, path, index) },
+                c.LUA_TTABLE => .{ .list = reader.value([]const ParamOption, path, index) },
+                else => reader.mustBe(path, "a list or a function"),
+            };
+        }
+    };
+
+    pub fn check(self: ActionFields) ?[]const u8 {
+        if (!self.hidden and self.label.text.len == 0) return "label is required";
+        if (self.ui) |ui| if (ui.items.len == 0) return "ui must not be empty";
+        for (self.params, 0..) |param, count| {
+            for (self.params[0..count]) |earlier| {
+                if (std.mem.eql(u8, earlier.name.text, param.name.text)) return "two params have the same name";
             }
         }
-        const plabel = textField(state, arena, p_idx, "jig.action", "label", false) orelse "";
-        const pdesc = textField(state, arena, p_idx, "jig.action", "description", false) orelse "";
-        const required = readOptionalBool(state, p_idx, "required", true);
-        const prompt = readOptionalBool(state, p_idx, "prompt", required);
-        const placeholder = textField(state, arena, p_idx, "jig.action", "placeholder", false) orelse "";
-        const value = textField(state, arena, p_idx, "jig.action", "value", false) orelse "";
-        const multiple = readOptionalBool(state, p_idx, "multiple", false);
-        const custom = readOptionalBool(state, p_idx, "custom", false);
-        const skip_single = readOptionalBool(state, p_idx, "skipsingle", false);
-
-        var param_kind: actions.Param.Kind = .text;
-        var dynamic = false;
-        var static_opts: []const actions.ParamOption = &.{};
-        var selected: []const u32 = &.{};
-        var options_ref: ?i32 = null;
-
-        const opts_kind = c.lua_getfield(state, p_idx, "options");
-        switch (opts_kind) {
-            c.LUA_TNIL => c.lua_settop(state, -2),
-            c.LUA_TFUNCTION => {
-                param_kind = .choice;
-                dynamic = true;
-                options_ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
-            },
-            c.LUA_TTABLE => {
-                param_kind = .choice;
-                var problem: []const u8 = "";
-                static_opts = parseParamOptionsList(arena, state, -1, &problem) catch |err| {
-                    c.lua_settop(state, -2);
-                    if (err == error.OutOfMemory) outOfMemory(state);
-                    lua.raise(state, "jig.action: {s}", .{problem});
-                };
-                c.lua_settop(state, -2);
-                selected = parseSelectedIndices(arena, state, p_idx, static_opts.len, &problem) catch |err| {
-                    if (err == error.OutOfMemory) outOfMemory(state);
-                    lua.raise(state, "jig.action: {s}", .{problem});
-                };
-            },
-            else => {
-                c.lua_settop(state, -2);
-                lua.raise(state, "jig.action: param options must be a list or function", .{});
-            },
-        }
-
-        dst.* = .{
-            .param = .{
-                .name = pname,
-                .label = plabel,
-                .description = pdesc,
-                .kind = param_kind,
-                .required = required,
-                .prompt = prompt,
-                .placeholder = placeholder,
-                .value = value,
-                .options = static_opts,
-                .selected = selected,
-                .multiple = multiple,
-                .custom = custom,
-                .skip_single = skip_single,
-                .dynamic = dynamic,
-            },
-            .options_ref = options_ref,
-        };
+        return null;
     }
-    return out;
-}
+
+    fn customParams(self: ActionFields, state: State, arena: Allocator) []const Host.CustomActionParam {
+        const params = arena.alloc(Host.CustomActionParam, self.params.len) catch outOfMemory(state);
+        for (params, self.params) |*param, fields| {
+            const list: []const ParamOption, const function: ?c_int = if (fields.options) |options| switch (options) {
+                .list => |list| .{ list, null },
+                .function => |function| .{ &.{}, function.ref },
+            } else .{ &.{}, null };
+            const fixed = fields.options != null and function == null;
+            param.* = .{
+                .param = .{
+                    .name = fields.name.text,
+                    .label = fields.label.text,
+                    .description = fields.description.text,
+                    .kind = if (fields.options == null) .text else .choice,
+                    .required = fields.required,
+                    .prompt = fields.prompt orelse fields.required,
+                    .placeholder = fields.placeholder.text,
+                    .value = fields.value.text,
+                    .options = ParamOption.all(state, arena, list),
+                    .selected = if (fixed) fields.selected.indices(state, arena) else &.{},
+                    .multiple = fields.multiple,
+                    .custom = fields.custom,
+                    .skip_single = fields.skipsingle,
+                    .dynamic = function != null,
+                },
+                .options_ref = function,
+            };
+        }
+        return params;
+    }
+};
 
 fn registerAction(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null orelse return 0;
     const host = Host.of(state);
     const arena = host.jobArena();
-    c.luaL_checktype(state, 1, c.LUA_TTABLE);
-    const name = textField(state, arena, 1, "jig.action", "name", true) orelse "";
-    const dot = std.mem.findScalar(u8, name, '.') orelse
-        lua.raise(state, "jig.action: name must be namespace.name, got '{s}'", .{name});
-    validateNamespace(state, name[0..dot], "jig.action");
-    validateEventName(state, name[dot + 1 ..], "jig.action");
-    const hidden = readOptionalBool(state, 1, "hidden", false);
-    const label = textField(state, arena, 1, "jig.action", "label", !hidden) orelse "";
-    if (!hidden and label.len == 0) {
-        lua.raise(state, "jig.action: label must not be empty", .{});
-    }
-    const description = textField(state, arena, 1, "jig.action", "description", false) orelse "";
-    const ui = readActionUi(state, arena, 1);
-    const params = readActionParams(state, arena, 1);
-    if (c.lua_getfield(state, 1, "execute") != c.LUA_TFUNCTION) {
-        lua.raise(state, "jig.action: execute must be a function", .{});
-    }
-    const ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
-    storeCustomAction(host, name, label, description, ui, hidden, params, ref) catch {
-        c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
+    const fields = lua.read(state, ActionFields, arena, 1, .{ .call = "jig.action" });
+    storeCustomAction(host, .{
+        .name = fields.name.text,
+        .label = fields.label.text,
+        .description = fields.description.text,
+        .ui = textsOf(state, arena, if (fields.ui) |ui| ui.items else &.{}),
+        .hidden = fields.hidden,
+        .params = fields.customParams(state, arena),
+        .function = fields.execute.ref,
+    }) catch {
+        c.luaL_unref(state, c.LUA_REGISTRYINDEX, fields.execute.ref);
         outOfMemory(state);
     };
     const changed = host.custom_actions.load(host.io).changed;
@@ -6174,105 +5885,27 @@ fn registerAction(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
-fn readActionUi(state: State, arena: Allocator, index: c_int) []const []const u8 {
-    const kind = c.lua_getfield(state, index, "ui");
-    defer c.lua_settop(state, -2);
-    switch (kind) {
-        c.LUA_TNIL => return &.{},
-        c.LUA_TSTRING => {
-            const name = lua.string(state, -1).?;
-            if (name.len == 0) lua.raise(state, "jig.action: ui name must not be empty", .{});
-            const list = arena.alloc([]const u8, 1) catch outOfMemory(state);
-            list[0] = arena.dupe(u8, name) catch outOfMemory(state);
-            return list;
-        },
-        c.LUA_TTABLE => {
-            const len = c.lua_rawlen(state, -1);
-            if (len == 0) lua.raise(state, "jig.action: ui list must not be empty", .{});
-            const list = arena.alloc([]const u8, len) catch outOfMemory(state);
-            for (list, 1..) |*dst, pos| {
-                const elem = c.lua_rawgeti(state, -1, @intCast(pos));
-                if (elem != c.LUA_TSTRING) {
-                    c.lua_settop(state, -2);
-                    lua.raise(state, "jig.action: ui entries must be non-empty strings", .{});
-                }
-                const name = lua.string(state, -1).?;
-                c.lua_settop(state, -2);
-                if (name.len == 0) lua.raise(state, "jig.action: ui entries must be non-empty strings", .{});
-                dst.* = arena.dupe(u8, name) catch outOfMemory(state);
-            }
-            return list;
-        },
-        else => lua.raise(state, "jig.action: ui must be a string or list of strings", .{}),
-    }
+/// The `text` of each item.
+fn textsOf(state: State, arena: Allocator, items: anytype) []const []const u8 {
+    const texts = arena.alloc([]const u8, items.len) catch outOfMemory(state);
+    for (texts, items) |*text, item| text.* = item.text;
+    return texts;
 }
 
-fn storeCustomAction(
-    host: *Host,
-    name: []const u8,
-    label: []const u8,
-    description: []const u8,
-    ui: []const []const u8,
-    hidden: bool,
-    params: []const Host.CustomActionParam,
-    ref: i32,
-) Allocator.Error!void {
-    const owned_name = try host.gpa.dupe(u8, name);
-    errdefer host.gpa.free(owned_name);
-    const owned_label = try host.gpa.dupe(u8, label);
-    errdefer host.gpa.free(owned_label);
-    const owned_desc = try host.gpa.dupe(u8, description);
-    errdefer host.gpa.free(owned_desc);
-    const owned_ui = try host.gpa.alloc([]const u8, ui.len);
-    var ui_done: usize = 0;
-    errdefer {
-        for (owned_ui[0..ui_done]) |entry| host.gpa.free(entry);
-        host.gpa.free(owned_ui);
-    }
-    for (ui, owned_ui) |entry, *dst| {
-        dst.* = try host.gpa.dupe(u8, entry);
-        ui_done += 1;
-    }
-    const owned_params = try host.gpa.alloc(Host.CustomActionParam, params.len);
-    var params_done: usize = 0;
-    errdefer {
-        for (owned_params[0..params_done]) |entry| owned.deinit(host.gpa, entry.param);
-        host.gpa.free(owned_params);
-    }
-    for (params, owned_params) |entry, *dst| {
-        dst.* = .{
-            .param = try owned.dupe(host.gpa, entry.param),
-            .options_ref = entry.options_ref,
-        };
-        params_done += 1;
-    }
+fn storeCustomAction(host: *Host, given: Host.CustomAction) Allocator.Error!void {
+    const action = try owned.dupe(host.gpa, given);
+    errdefer owned.deinit(host.gpa, action);
 
     const guard = host.custom_actions.lock(host.io);
     defer guard.unlock(host.io);
     const entries = &guard.value.entries;
     for (entries.items) |*existing| {
-        if (!std.mem.eql(u8, existing.name, owned_name)) continue;
-        existing.deinit(host.gpa);
-        existing.* = .{
-            .name = owned_name,
-            .label = owned_label,
-            .description = owned_desc,
-            .ui = owned_ui,
-            .hidden = hidden,
-            .params = owned_params,
-            .function = ref,
-        };
+        if (!std.mem.eql(u8, existing.name, action.name)) continue;
+        owned.deinit(host.gpa, existing.*);
+        existing.* = action;
         return;
     }
-    try entries.append(host.gpa, .{
-        .name = owned_name,
-        .label = owned_label,
-        .description = owned_desc,
-        .ui = owned_ui,
-        .hidden = hidden,
-        .params = owned_params,
-        .function = ref,
-    });
+    try entries.append(host.gpa, action);
 }
 
 fn pushHint(state: State, hint: ui_status.Hint) void {
@@ -6703,10 +6336,6 @@ fn uiList(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
-fn readUtf8Text(state: State, arena: Allocator, index: c_int) []const u8 {
-    return arena.print("{f}", .{std.unicode.fmtUtf8(lua.string(state, index).?)}) catch outOfMemory(state);
-}
-
 fn dialogClose(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -7058,145 +6687,93 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
-/// Reads the `from` value on the top of the stack.
-fn converterFrom(state: State, arena: Allocator) registry.Converter.From {
-    const index = c.lua_gettop(state);
-    switch (c.lua_type(state, index)) {
-        c.LUA_TSTRING => return .{ .mime = converterSources("from", .mime, state, arena, index) },
-        c.LUA_TTABLE => {},
-        else => lua.raise(state, "jig.converter: from must be a string or a table", .{}),
-    }
+const ConverterFields = struct {
+    from: From,
+    to: Mime,
+    convert: lua.Function,
 
-    var named = false;
-    var listed = false;
-    c.lua_pushnil(state);
-    while (c.lua_next(state, index) != 0) {
-        c.lua_settop(state, index + 1);
-        if (c.lua_type(state, index + 1) != c.LUA_TSTRING) {
-            listed = true;
-            continue;
-        }
-        const key = lua.string(state, index + 1).?;
-        if (!std.mem.eql(u8, key, "mime") and !std.mem.eql(u8, key, "lang")) {
-            lua.raise(state, "jig.converter: from has unknown field {s}", .{key});
-        }
-        named = true;
-    }
-    if (named and listed) {
-        lua.raise(state, "jig.converter: from must be a list or a table with mime or lang, not both", .{});
-    }
-    if (!named) return .{ .mime = converterSources("from", .mime, state, arena, index) };
+    const From = struct {
+        mime: []const Pattern = &.{},
+        lang: []const Language = &.{},
 
-    var from: registry.Converter.From = .{};
-    if (c.lua_getfield(state, index, "mime") != c.LUA_TNIL) {
-        from.mime = converterSources("from.mime", .mime, state, arena, index + 1);
-    }
-    c.lua_settop(state, index);
-    if (c.lua_getfield(state, index, "lang") != c.LUA_TNIL) {
-        from.lang = converterSources("from.lang", .lang, state, arena, index + 1);
-    }
-    c.lua_settop(state, index);
-    return from;
-}
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) From {
+            const Fields = struct {
+                mime: ?lua.OneOrMany(Pattern) = null,
+                lang: ?lua.OneOrMany(Language) = null,
 
-const ConverterSource = std.meta.Tag(registry.Converter.Source);
+                const Self = @This();
 
-/// Reads a string or a list of strings at `index`.
-fn converterSources(
-    comptime label: []const u8,
-    comptime kind: ConverterSource,
-    state: State,
-    arena: Allocator,
-    index: c_int,
-) []const []const u8 {
-    switch (c.lua_type(state, index)) {
-        c.LUA_TSTRING => {
-            const sources = arena.alloc([]const u8, 1) catch outOfMemory(state);
-            sources[0] = converterSource(label, kind, state, arena, index);
-            return sources;
-        },
-        c.LUA_TTABLE => {},
-        else => lua.raise(state, "jig.converter: " ++ label ++ " must be a string or a list of strings", .{}),
-    }
-
-    var entries: usize = 0;
-    c.lua_pushnil(state);
-    while (c.lua_next(state, index) != 0) {
-        entries += 1;
-        c.lua_settop(state, index + 1);
-    }
-    if (entries == 0) lua.raise(state, "jig.converter: " ++ label ++ " must not be empty", .{});
-    if (entries != c.lua_rawlen(state, index)) {
-        lua.raise(state, "jig.converter: " ++ label ++ " must be a list of strings without gaps", .{});
-    }
-
-    const sources = arena.alloc([]const u8, entries) catch outOfMemory(state);
-    for (sources, 1..) |*source, position| {
-        if (c.lua_rawgeti(state, index, @intCast(position)) != c.LUA_TSTRING) {
-            lua.raise(state, "jig.converter: " ++ label ++ " entries must be strings", .{});
-        }
-        source.* = converterSource(label, kind, state, arena, index + 1);
-        c.lua_settop(state, index);
-    }
-    return sources;
-}
-
-fn converterSource(
-    comptime label: []const u8,
-    comptime kind: ConverterSource,
-    state: State,
-    arena: Allocator,
-    index: c_int,
-) []const u8 {
-    const raw = lua.string(state, index).?;
-    switch (kind) {
-        .mime => {
-            if (!tools.display.isValidMimePattern(raw)) {
-                lua.raise(state, "jig.converter: " ++ label ++ ": invalid MIME type or pattern '{s}'", .{raw});
+                pub fn check(self: Self) ?[]const u8 {
+                    if (self.mime == null and self.lang == null) return "mime or lang is required";
+                    if (self.mime) |mime| if (mime.items.len == 0) return "mime must not be empty";
+                    if (self.lang) |lang| if (lang.items.len == 0) return "lang must not be empty";
+                    return null;
+                }
+            };
+            const state = reader.state;
+            const kind = c.lua_type(state, index);
+            if (kind != c.LUA_TSTRING and kind != c.LUA_TTABLE) reader.mustBe(path, "a string or a table");
+            if (kind == c.LUA_TSTRING or c.lua_rawlen(state, index) > 0) {
+                return .{ .mime = reader.value(lua.OneOrMany(Pattern), path, index).items };
             }
-            return arena.dupe(u8, raw) catch outOfMemory(state);
-        },
-        .lang => {
-            if (raw.len == 0 or std.mem.findAny(u8, raw, "/" ++ std.ascii.whitespace) != null) {
-                lua.raise(state, "jig.converter: " ++ label ++ ": invalid language '{s}'", .{raw});
+            const fields = reader.value(Fields, path, index);
+            return .{
+                .mime = if (fields.mime) |mime| mime.items else &.{},
+                .lang = if (fields.lang) |lang| lang.items else &.{},
+            };
+        }
+    };
+
+    const Mime = struct {
+        text: []const u8,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Mime {
+            const text = reader.value([]const u8, path, index);
+            if (!tools.display.isValidMime(text)) reader.mustBe(path, "a valid concrete MIME type");
+            return .{ .text = text };
+        }
+    };
+
+    const Pattern = struct {
+        text: []const u8,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Pattern {
+            const text = reader.value([]const u8, path, index);
+            if (tools.display.isValidMimePattern(text)) return .{ .text = text };
+            reader.fail("{f}: invalid MIME type or pattern '{s}'", .{ path.*, text });
+        }
+    };
+
+    const Language = struct {
+        text: []const u8,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Language {
+            const text = reader.value([]const u8, path, index);
+            if (text.len == 0 or std.mem.findAny(u8, text, "/" ++ std.ascii.whitespace) != null) {
+                reader.fail("{f}: invalid language '{s}'", .{ path.*, text });
             }
-            return std.ascii.allocLowerString(arena, raw) catch outOfMemory(state);
-        },
-    }
-}
+            return .{ .text = std.ascii.allocLowerString(reader.arena, text) catch outOfMemory(reader.state) };
+        }
+    };
+};
 
 fn registerConverter(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const builder = host.builder orelse lua.raise(state, "jig.converter: only available during init", .{});
     const arena = host.kept.allocator();
-    c.luaL_checktype(state, 1, c.LUA_TTABLE);
-
-    _ = c.lua_getfield(state, 1, "from");
-    const from = converterFrom(state, arena);
-    c.lua_settop(state, 1);
-
-    if (c.lua_getfield(state, 1, "to") != c.LUA_TSTRING) {
-        lua.raise(state, "jig.converter: to must be a string", .{});
-    }
-    const raw_to = lua.string(state, -1).?;
-    if (!tools.display.isValidMime(raw_to)) {
-        lua.raise(state, "jig.converter: to must be a valid concrete MIME type", .{});
-    }
-    const to_mime = arena.dupe(u8, raw_to) catch outOfMemory(state);
-    c.lua_settop(state, 1);
-
-    if (c.lua_getfield(state, 1, "convert") != c.LUA_TFUNCTION) {
-        lua.raise(state, "jig.converter: convert must be a function", .{});
-    }
+    const fields = lua.read(state, ConverterFields, arena, 1, .{ .call = "jig.converter" });
     const name = hookLocation(state, arena);
     const kept = arena.create(LuaHook) catch outOfMemory(state);
-    kept.* = .{ .host = host, .name = name, .function = c.luaL_ref(state, c.LUA_REGISTRYINDEX) };
+    kept.* = .{ .host = host, .name = name, .function = fields.convert.ref };
     builder.converter(.{
         .name = name,
         .ctx = kept,
-        .from = from,
-        .to = to_mime,
+        .from = .{
+            .mime = textsOf(state, arena, fields.from.mime),
+            .lang = textsOf(state, arena, fields.from.lang),
+        },
+        .to = fields.to.text,
         .convert = convertWithLua,
     }) catch outOfMemory(state);
     return 0;
@@ -8636,18 +8213,35 @@ fn convertWithLua(
     return run.converter_output;
 }
 
-fn parseNotifyLevel(state: State, index: c_int) tools.Notify.Level {
-    return switch (c.luaL_checkoption(
-        state,
-        index,
-        "info",
-        &[_:null][*c]const u8{ "info", "warning", "error" },
-    )) {
-        0 => .info,
-        1 => .warning,
-        else => .err,
+const NotifyLevel = enum { info, warning, @"error" };
+
+const NotifyFields = struct {
+    level: ?NotifyLevel = null,
+    alert: ?Alert = null,
+
+    const Alert = union(enum) {
+        /// Whether the alert shows the content of the notice.
+        content: bool,
+        given: Given,
+
+        const Given = struct {
+            title: lua.Text = .{},
+            body: lua.Text,
+
+            pub fn check(self: Given) ?[]const u8 {
+                return if (self.body.text.len == 0) "body must not be empty" else null;
+            }
+        };
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Alert {
+            return switch (c.lua_type(reader.state, index)) {
+                c.LUA_TBOOLEAN => .{ .content = reader.value(bool, path, index) },
+                c.LUA_TTABLE => .{ .given = reader.value(Given, path, index) },
+                else => reader.mustBe(path, "a boolean or a table"),
+            };
+        }
     };
-}
+};
 
 fn readNotifyContent(state: State, arena: Allocator) tools.content.Bundle {
     return switch (c.lua_type(state, 1)) {
@@ -8680,93 +8274,39 @@ fn readNotifyContent(state: State, arena: Allocator) tools.content.Bundle {
     };
 }
 
-fn readNotifyAlert(
-    state: State,
-    arena: Allocator,
-    opts_index: c_int,
-    content_bundle: tools.content.Bundle,
-) ?tools.Notify.Alert {
-    defer c.lua_pop(state, 1);
-    return switch (c.lua_getfield(state, opts_index, "alert")) {
-        c.LUA_TNIL => null,
-        c.LUA_TBOOLEAN => blk: {
-            if (c.lua_toboolean(state, -1) == 0) break :blk null;
-            const plain = content_bundle.plainText();
-            if (plain.len == 0) lua.raise(state, "jig.notify: alert = true requires non-empty content", .{});
-            break :blk .{ .body = plain };
-        },
-        c.LUA_TTABLE => blk: {
-            const alert_index = c.lua_gettop(state);
-            const AlertOpts = struct {
-                title: ?[]const u8 = null,
-                body: []const u8,
-            };
-            const parsed = readAt(state, AlertOpts, arena, alert_index, "jig.notify");
-            if (parsed.body.len == 0) lua.raise(state, "jig.notify: alert.body must not be empty", .{});
-            const title = if (parsed.title) |t| if (t.len > 0) t else null else null;
-            break :blk .{ .title = title, .body = parsed.body };
-        },
-        else => lua.raise(state, "jig.notify: alert must be a boolean or table", .{}),
-    };
-}
-
-fn readNotifyOptions(
-    state: State,
-    arena: Allocator,
-    opts_index: c_int,
-    level_arg: bool,
-    content_bundle: tools.content.Bundle,
-    level: *tools.Notify.Level,
-) ?tools.Notify.Alert {
-    c.lua_pushnil(state);
-    while (c.lua_next(state, opts_index) != 0) {
-        c.lua_settop(state, -2);
-        const key = if (c.lua_type(state, -1) == c.LUA_TSTRING)
-            lua.string(state, -1).?
-        else
-            lua.raise(state, "jig.notify: option name must be a string", .{});
-        if (!std.mem.eql(u8, key, "level") and !std.mem.eql(u8, key, "alert")) {
-            lua.raise(state, "jig.notify: unknown option {s}", .{key});
-        }
-    }
-    if (c.lua_getfield(state, opts_index, "level") != c.LUA_TNIL) {
-        if (level_arg) lua.raise(state, "jig.notify: level cannot be passed twice", .{});
-        level.* = parseNotifyLevel(state, -1);
-    }
-    c.lua_pop(state, 1);
-    return readNotifyAlert(state, arena, opts_index, content_bundle);
-}
-
 fn notify(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const arena = host.jobArena();
 
-    var level: tools.Notify.Level = .info;
-    var opts_index: ?c_int = null;
-    var level_arg = false;
-    switch (c.lua_type(state, 2)) {
-        c.LUA_TNONE, c.LUA_TNIL => {},
-        c.LUA_TTABLE => opts_index = 2,
-        else => {
-            level = parseNotifyLevel(state, 2);
-            level_arg = true;
-        },
+    const path: lua.Path = .{ .call = "jig.notify" };
+    const listed = c.lua_type(state, 2) == c.LUA_TTABLE;
+    if (listed and !c.lua_isnoneornil(state, 3)) {
+        lua.raise(state, "jig.notify: expected at most one options table", .{});
     }
-    switch (c.lua_type(state, 3)) {
-        c.LUA_TNONE, c.LUA_TNIL => {},
-        c.LUA_TTABLE => {
-            if (opts_index != null) lua.raise(state, "jig.notify: expected at most one options table", .{});
-            opts_index = 3;
-        },
-        else => lua.raise(state, "jig.notify: options must be a table", .{}),
-    }
+    const level_arg = if (listed)
+        null
+    else
+        lua.read(state, ?NotifyLevel, arena, 2, .{ .setting = "jig.notify: level" });
+    const fields = lua.read(state, ?NotifyFields, arena, if (listed) 2 else 3, path) orelse NotifyFields{};
+    if (level_arg != null and fields.level != null) lua.raise(state, "jig.notify: level cannot be passed twice", .{});
+    const level: tools.Notify.Level = switch (level_arg orelse fields.level orelse .info) {
+        .info => .info,
+        .warning => .warning,
+        .@"error" => .err,
+    };
 
     const content_bundle = readNotifyContent(state, arena);
-    const alert = if (opts_index) |idx|
-        readNotifyOptions(state, arena, idx, level_arg, content_bundle, &level)
-    else
-        null;
+    const alert: ?tools.Notify.Alert = if (fields.alert) |alert| switch (alert) {
+        .content => |shown| if (shown) .{ .body = content_bundle.plainText() } else null,
+        .given => |given| .{
+            .title = if (given.title.text.len > 0) given.title.text else null,
+            .body = given.body.text,
+        },
+    } else null;
+    if (alert) |shown| if (shown.body.len == 0) {
+        lua.raise(state, "jig.notify: alert = true requires non-empty content", .{});
+    };
 
     if (host.sink) |sink| {
         if (content_bundle.entries.len == 0 and alert == null) return 0;
@@ -8782,47 +8322,6 @@ fn notify(state_or_null: ?State) callconv(.c) c_int {
         host.notices.items[host.notices.items.len - 1].sent = true;
     }
     return 0;
-}
-
-/// Raises a Lua error when the table at `index` has a key that is not a
-/// field of `T`, or lacks a field that `T` requires.
-fn checkFields(state: State, index: c_int, comptime T: type, who: []const u8) void {
-    c.luaL_checktype(state, index, c.LUA_TTABLE);
-    const info = @typeInfo(T).@"struct";
-    c.lua_pushnil(state);
-    while (c.lua_next(state, index) != 0) {
-        c.lua_settop(state, -2);
-        const key = if (c.lua_type(
-            state,
-            -1,
-        ) == c.LUA_TSTRING) lua.string(state, -1).? else lua.raise(state, "{s}: a field name must be a string", .{who});
-        const known = inline for (info.field_names) |name| {
-            if (std.mem.eql(u8, key, name)) break true;
-        } else false;
-        if (!known) {
-            lua.raise(state, "{s}: unknown field {s}", .{ who, key });
-        }
-    }
-    inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
-        if (attrs.defaultValue(Field) == null) {
-            if (c.lua_getfield(state, index, name) == c.LUA_TNIL) {
-                lua.raise(state, "{s}: " ++ name ++ " is required", .{who});
-            }
-            c.lua_settop(state, -2);
-        }
-    }
-}
-
-/// The table at `index` as a `T`.
-fn readAt(state: State, comptime T: type, arena: Allocator, index: c_int, who: []const u8) T {
-    checkFields(state, index, T, who);
-    const text = encode(state, arena, index, who);
-    return std.json.parseFromSliceLeaky(T, arena, text, .{}) catch |err| switch (err) {
-        error.OutOfMemory => outOfMemory(state),
-        error.UnknownField => lua.raise(state, "{s}: a table in it has a field that jig does not know", .{who}),
-        error.MissingField => lua.raise(state, "{s}: a table in it lacks a required field", .{who}),
-        else => lua.raise(state, "{s}: a field has a value of the wrong type ({t})", .{ who, err }),
-    };
 }
 
 fn osGetenv(state_or_null: ?State) callconv(.c) c_int {
@@ -9687,11 +9186,11 @@ test "a wrong argument to a jig function is an error that names the function and
         try t.init(io, .{});
         defer t.deinit();
         const cases = [_][2][]const u8{
-            .{ "jig.tool { advance = function() end }", "init.lua:1: jig.tool: name must be a string" },
-            .{ "jig.tool { name = 'x' }", "init.lua:1: jig.tool: advance must be a function" },
+            .{ "jig.tool { advance = function() end }", "init.lua:1: jig.tool: name is required" },
+            .{ "jig.tool { name = 'x' }", "init.lua:1: jig.tool: advance is required" },
             .{
                 "jig.tool { name = 'x', advance = function() end, parameters = { f = print } }",
-                "init.lua:1: jig.tool: a function, a thread or a userdata has no JSON form",
+                "init.lua:1: jig.tool: parameters: a function, a thread or a userdata has no JSON form",
             },
             .{ "jig.json.decode('{')", "init.lua:1: jig.json.decode: the text is not JSON" },
         };
@@ -13374,7 +12873,7 @@ test "a Lua tool can have guidelines for the system prompt" {
         );
         try t.load("jig.tool { name = \"bad\", prompt = { \"fine\", 5 }, advance = function() return \"\" end }");
         try testing.expectEqualStrings(
-            "init.lua:1: jig.tool: prompt must be a list of strings or a function",
+            "init.lua:1: jig.tool: prompt[2] must be a string",
             t.lastNotice(),
         );
         try testing.expectEqual(null, t.builder.registry().find("bad"));
@@ -15228,6 +14727,39 @@ test "a converter fails with a notice when the options are invalid JSON" {
     }
 }
 
+test "an unknown field in a tool, an action, a converter or a notice is an error" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\local function nothing() end
+            \\local function action(param)
+            \\  return { name = "demo.x", label = "x", params = { param }, execute = nothing }
+            \\end
+            \\for _, case in ipairs {
+            \\  { jig.tool, { name = "x", descripton = "d", advance = nothing }, "jig.tool: unknown field descripton" },
+            \\  { jig.action, { name = "demo.x", lable = "x", execute = nothing }, "jig.action: unknown field lable" },
+            \\  { jig.action, action { name = "a", kind = "text" }, "jig.action: params[1]: unknown field kind" },
+            \\  { jig.action, action { name = "a", options = { { label = "x", detial = "d" } } },
+            \\    "jig.action: params[1].options[1]: unknown field detial" },
+            \\  { jig.action, action { name = "a", options = { "x" }, selected = 2 },
+            \\    "jig.action: params[1]: selected is out of range" },
+            \\  { jig.converter, { from = "a/b", to = "c/d", convert = nothing, form = 1 },
+            \\    "jig.converter: unknown field form" },
+            \\  { function(options) jig.notify("x", options) end, { alert = { body = "x", titel = "y" } },
+            \\    "jig.notify: alert: unknown field titel" },
+            \\} do
+            \\  local ok, err = pcall(case[1], case[2])
+            \\  assert(not ok and err:find(case[3], 1, true), tostring(err) .. " / " .. case[3])
+            \\end
+        );
+    }
+}
+
 test "jig.converter validates from" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
@@ -15249,23 +14781,23 @@ test "jig.converter validates from" {
             \\  assert(ok, err)
             \\end
             \\for _, case in ipairs {
-            \\  { nil, "from must be a string or a table" },
+            \\  { nil, "from is required" },
             \\  { 1, "from must be a string or a table" },
-            \\  { {}, "from must not be empty" },
+            \\  { {}, "from: mime or lang is required" },
             \\  { "", "from: invalid MIME type or pattern ''" },
             \\  { "html", "from: invalid MIME type or pattern 'html'" },
             \\  { "*/png", "from: invalid MIME type or pattern '*/png'" },
-            \\  { { "text/html", "html" }, "from: invalid MIME type or pattern 'html'" },
-            \\  { { "text/html", 1 }, "from entries must be strings" },
-            \\  { { "text/html", nil, "image/png" }, "from must be a list of strings without gaps" },
-            \\  { { "text/html", lang = "dot" }, "from must be a list or a table with mime or lang, not both" },
-            \\  { { language = "dot" }, "from has unknown field language" },
+            \\  { { "text/html", "html" }, "from[2]: invalid MIME type or pattern 'html'" },
+            \\  { { "text/html", 1 }, "from[2] must be a string" },
+            \\  { { "text/html", nil, "image/png" }, "from must be a list without names or gaps" },
+            \\  { { "text/html", lang = "dot" }, "from must be a list without names or gaps" },
+            \\  { { language = "dot" }, "from: unknown field language" },
             \\  { { mime = "html" }, "from.mime: invalid MIME type or pattern 'html'" },
-            \\  { { mime = {} }, "from.mime must not be empty" },
-            \\  { { lang = {} }, "from.lang must not be empty" },
-            \\  { { lang = 1 }, "from.lang must be a string or a list of strings" },
-            \\  { { lang = { "dot", 1 } }, "from.lang entries must be strings" },
-            \\  { { lang = { name = "dot" } }, "from.lang must be a list of strings without gaps" },
+            \\  { { mime = {} }, "from: mime must not be empty" },
+            \\  { { lang = {} }, "from: lang must not be empty" },
+            \\  { { lang = 1 }, "from.lang must be a string" },
+            \\  { { lang = { "dot", 1 } }, "from.lang[2] must be a string" },
+            \\  { { lang = { name = "dot" } }, "from.lang must be a list without names or gaps" },
             \\  { { lang = "" }, "from.lang: invalid language ''" },
             \\  { { lang = "a/b" }, "from.lang: invalid language 'a/b'" },
             \\  { { lang = "a b" }, "from.lang: invalid language 'a b'" },
@@ -15975,6 +15507,11 @@ test "jig.action returns JSON-encoded value and reports Lua errors to caller" {
             \\  label = "Boom",
             \\  execute = function() error("bad input") end,
             \\}
+            \\jig.action {
+            \\  name = "demo.odd",
+            \\  label = "Odd",
+            \\  execute = function() return print end,
+            \\}
         );
 
         const Capture = struct {
@@ -16035,6 +15572,21 @@ test "jig.action returns JSON-encoded value and reports Lua errors to caller" {
             try cap.done.wait(io);
             try testing.expect(cap.is_err);
             try testing.expect(std.mem.find(u8, cap.text, "bad input") != null);
+        }
+        {
+            var cap: Capture = .{ .io = io, .gpa = testing.allocator };
+            defer cap.deinit();
+            try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "demo.odd").?, "", null, "", cap.callback());
+            try cap.done.wait(io);
+            try testing.expect(cap.is_err);
+            try testing.expect(std.mem.find(u8, cap.text, "has no JSON form") != null);
+        }
+        {
+            var cap: Capture = .{ .io = io, .gpa = testing.allocator };
+            defer cap.deinit();
+            try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "demo.double").?, "", null, "", cap.callback());
+            try cap.done.wait(io);
+            try testing.expectEqualStrings("{\"doubled\":0}", cap.text);
         }
     }
 }
@@ -20856,7 +20408,7 @@ test "ctx.compact validates options, returns false without an agent, and forward
             \\  assert(not pcall(ctx.compact, { instructions = 123 }))
             \\  assert(not pcall(ctx.compact, { unknown = true }))
             \\  local ok_num, err_num = pcall(ctx.compact, { "positional" })
-            \\  assert(not ok_num and err_num:find("option key must be a string", 1, true))
+            \\  assert(not ok_num and err_num:find("ctx.compact: a name must be a string", 1, true))
             \\  if res_default == nil then
             \\    res_default = ctx.compact()
             \\  elseif res_custom == nil then

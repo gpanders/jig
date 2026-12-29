@@ -12,7 +12,7 @@
         .{ .path = "core/Loop.zig", .bare = 4 },
         .{ .path = "core/Session.zig", .bare = 4 },
         .{ .path = "core/core.zig", .bare = 10 },
-        .{ .path = "lua/extension.zig", .bare = 15 },
+        .{ .path = "lua/extension.zig", .bare = 13 },
         .{ .path = "lua/library.zig", .bare = 2 },
         .{ .path = "main.zig", .bare = 2 },
         .{ .path = "net/http.zig", .bare = 4 },

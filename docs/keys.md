@@ -172,7 +172,7 @@ end)
 - `hidden` is optional (`false` by default). Set `hidden = true` to omit the action from direct user pickers such as command palettes while still exposing it to UIs, `ctx.actions`, and allowlisted surfaces.
 - `ui` is optional: a UI name (such as `"tui"`) or a list of UI names. When set, only attached UIs whose name matches receive or run the action. Omit `ui` to expose the action to every UI.
 - `params` is an optional ordered list of parameter specs. Before running the action from a palette or keybinding, the UI collects missing parameters in order and passes them in `args`. The core rejects `action_run` calls that omit a `required` parameter.
-  - Each parameter has `name` (the key in `args`), optional `label`, `description`, `kind` (`"text"` or `"choice"`; defaults to `"choice"` when `options` is set), `required` (default `true`), `prompt` (default `true`), `placeholder`, `value`, `selected` (1-based index or list), `multiple`, `custom`, and `skipsingle`.
+  - Each parameter has `name` (the key in `args`), optional `label`, `description`, `required` (default `true`), `prompt` (defaults to the value of `required`), `placeholder`, `value`, `selected` (1-based index or list), `multiple`, `custom`, and `skipsingle`.
   - `options` accepts a static list of strings or `{ label, detail?, value? }` tables, or a function `function(ctx, args)` that runs asynchronously on `action_options` and returns either a choice list or `{ options?, selected?, value?, placeholder? }`. Earlier parameters are already populated in `args`.
   - When `skipsingle = true` and a non-custom choice parameter resolves to one option, the UI selects it automatically without prompting.
   - Keybindings with `args` prefill matching parameters and skip prompting for them.

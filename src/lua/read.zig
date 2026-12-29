@@ -271,6 +271,33 @@ pub const Text = struct {
     }
 };
 
+/// A string with at least one character.
+pub const NonEmpty = struct {
+    text: []const u8,
+
+    pub fn fromLua(reader: *Reader, path: *const Path, index: c_int) NonEmpty {
+        const bytes = if (c.lua_type(reader.state, index) == c.LUA_TSTRING) reader.bytesAt(path, index) else "";
+        if (bytes.len == 0) reader.mustBe(path, "a non-empty string");
+        return .{ .text = reader.value([]const u8, path, index) };
+    }
+};
+
+/// One value or a list of values. `T` must not be a table.
+pub fn OneOrMany(comptime T: type) type {
+    return struct {
+        items: []const T = &.{},
+
+        const Self = @This();
+
+        pub fn fromLua(reader: *Reader, path: *const Path, index: c_int) Self {
+            if (c.lua_type(reader.state, index) == c.LUA_TTABLE) return .{ .items = reader.list(T, path, index) };
+            const items = reader.arena.alloc(T, 1) catch lua.outOfMemory(reader.state);
+            items[0] = reader.value(T, path, index);
+            return .{ .items = items };
+        }
+    };
+}
+
 /// Any value with a JSON form, as JSON text.
 pub const Json = struct {
     text: []const u8,

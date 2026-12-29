@@ -2793,43 +2793,33 @@ fn postRecipients(
     arena: std.mem.Allocator,
     own: ?[]const u8,
 ) []const []const u8 {
-    const invalid = who ++ ": to must be an agent id or a list of them";
     defer c.lua_pop(state, 1);
-    switch (c.lua_getfield(state, 1, "to")) {
-        c.LUA_TNIL => {
-            const id = own orelse return &.{};
-            const copy = arena.dupe(u8, id) catch outOfMemory(state);
-            return arena.dupe([]const u8, &.{copy}) catch outOfMemory(state);
-        },
-        c.LUA_TSTRING => {
-            const id = agentIdAt(state, -1, arena, invalid);
-            return arena.dupe([]const u8, &.{id}) catch outOfMemory(state);
-        },
-        c.LUA_TTABLE => {
-            const count: usize = @intCast(c.lua_rawlen(state, -1));
-            if (count == 0) lua.raise(state, invalid, .{});
-            if (count > tools.agent.max_recipients) {
-                lua.raise(state, who ++ ": at most {d} recipients per post", .{tools.agent.max_recipients});
-            }
-            const ids = arena.alloc([]const u8, count) catch outOfMemory(state);
-            for (ids, 1..) |*id, index| {
-                if (c.lua_rawgeti(state, -1, @intCast(index)) != c.LUA_TSTRING) lua.raise(state, invalid, .{});
-                id.* = agentIdAt(state, -1, arena, invalid);
-                c.lua_pop(state, 1);
-            }
-            return ids;
-        },
-        else => lua.raise(state, invalid, .{}),
+    _ = c.lua_getfield(state, 1, "to");
+    const path: lua.Path = .{ .setting = who ++ ": to" };
+    const given = lua.read(state, ?lua.OneOrMany(AgentId), arena, -1, path) orelse {
+        const id = own orelse return &.{};
+        const copy = arena.dupe(u8, id) catch outOfMemory(state);
+        return arena.dupe([]const u8, &.{copy}) catch outOfMemory(state);
+    };
+    if (given.items.len == 0) lua.raise(state, who ++ ": to must not be empty", .{});
+    if (given.items.len > tools.agent.max_recipients) {
+        lua.raise(state, who ++ ": at most {d} recipients per post", .{tools.agent.max_recipients});
     }
+    const ids = arena.alloc([]const u8, given.items.len) catch outOfMemory(state);
+    for (ids, given.items) |*id, item| id.* = item.id;
+    return ids;
 }
 
-/// The non-empty agent id at `index`. Raises `invalid` when it is not one.
-pub fn agentIdAt(state: State, index: c_int, arena: std.mem.Allocator, invalid: []const u8) []const u8 {
-    if (c.lua_type(state, index) != c.LUA_TSTRING) lua.raise(state, "{s}", .{invalid});
-    const raw = lua.string(state, index) orelse lua.raise(state, "{s}", .{invalid});
-    if (raw.len == 0) lua.raise(state, "{s}", .{invalid});
-    return arena.dupe(u8, raw) catch outOfMemory(state);
-}
+/// The ID of an agent.
+pub const AgentId = struct {
+    id: []const u8,
+
+    pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) AgentId {
+        const id = if (c.lua_type(reader.state, index) == c.LUA_TSTRING) reader.value([]const u8, path, index) else "";
+        if (id.len == 0) reader.mustBe(path, "an agent id");
+        return .{ .id = id };
+    }
+};
 
 pub const isValidEventSegment = protocol.isNameSegment;
 
