@@ -11,11 +11,14 @@ const Journal = @import("Journal.zig");
 
 const Store = @This();
 
+const log = std.log.scoped(.store);
+
 pub const max_key_bytes: usize = 256;
 pub const file_name = "store.json";
-const temp_file_name = "store.json.tmp";
 
 pub const SetError = error{
+    /// The store file exists but could not be read.
+    Unreadable,
     QuotaExceeded,
     OutOfMemory,
     PersistFailed,
@@ -31,6 +34,8 @@ const State = struct {
     entries: std.StringHashMapUnmanaged([]u8) = .empty,
     used_bytes: usize = 0,
     max_bytes: usize,
+    /// The store file exists but could not be read, so it must not be replaced.
+    unreadable: bool = false,
 };
 
 /// Initializes a store with `max_bytes` total key+value JSON capacity.
@@ -58,7 +63,11 @@ pub fn init(
     if (self.session_dir != null) {
         self.loadExisting(&self.state.inner) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => self.clearInMemory(&self.state.inner),
+            else => {
+                log.warn("cannot read {s}/{s}: {t}", .{ self.session_id, file_name, err });
+                self.clearInMemory(&self.state.inner);
+                self.state.inner.unreadable = true;
+            },
         };
     }
     return self;
@@ -89,17 +98,19 @@ pub fn get(self: *Store, arena: Allocator, key: []const u8) Allocator.Error!?[]c
     return try arena.dupe(u8, value);
 }
 
-/// Inserts or replaces `key` with canonical JSON `value_json`, enforcing `max_bytes`.
+/// Inserts or replaces `key` with canonical JSON `value_json`. Fails when the
+/// store grows above `max_bytes`.
 pub fn set(self: *Store, key: []const u8, value_json: []const u8) SetError!void {
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     const state = guard.value;
+    if (state.unreadable) return error.Unreadable;
 
     const existing = state.entries.getEntry(key);
     const old_cost: usize = if (existing) |entry| entry.key_ptr.*.len + entry.value_ptr.*.len else 0;
     const new_cost: usize = key.len + value_json.len;
     const next_used = state.used_bytes - old_cost + new_cost;
-    if (next_used > state.max_bytes) return error.QuotaExceeded;
+    if (next_used > state.max_bytes and next_used > state.used_bytes) return error.QuotaExceeded;
 
     const dup_value = try self.gpa.dupe(u8, value_json);
     errdefer self.gpa.free(dup_value);
@@ -138,6 +149,7 @@ pub fn delete(self: *Store, key: []const u8) SetError!bool {
     defer guard.unlock(self.io);
     const state = guard.value;
 
+    if (state.unreadable) return error.Unreadable;
     const kv = state.entries.fetchRemove(key) orelse return false;
     const cost = kv.key.len + kv.value.len;
     state.used_bytes -= cost;
@@ -157,16 +169,17 @@ pub fn delete(self: *Store, key: []const u8) SetError!bool {
     return true;
 }
 
-/// Removes every key in the store.
+/// Removes every key in the store, and a store file that could not be read.
 pub fn clear(self: *Store) SetError!void {
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     const state = guard.value;
 
-    if (state.entries.count() == 0) return;
+    if (state.entries.count() == 0 and !state.unreadable) return;
     if (self.session_dir != null) {
         self.removeFileLocked() catch return error.PersistFailed;
     }
+    state.unreadable = false;
     self.clearInMemory(state);
 }
 
@@ -206,7 +219,7 @@ fn loadExisting(self: *Store, state: *State) !void {
     const dir = self.session_dir orelse return;
     var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const rel = try std.mem.print(&path_buf, "{s}/{s}", .{ self.session_id, file_name });
-    const raw = dir.readFileAlloc(self.io, rel, self.gpa, .limited(state.max_bytes *| 2 +| 64 * 1024)) catch |err| {
+    const raw = dir.readFileAlloc(self.io, rel, self.gpa, .unlimited) catch |err| {
         if (err == error.FileNotFound) return;
         return err;
     };
@@ -227,7 +240,6 @@ fn loadExisting(self: *Store, state: *State) !void {
         if (key.len == 0 or key.len > max_key_bytes) return error.InvalidStore;
         const encoded = try std.json.Stringify.valueAlloc(arena, entry.value_ptr.*, .{});
         const cost = key.len + encoded.len;
-        if (state.used_bytes + cost > state.max_bytes) continue;
         const dup_key = try self.gpa.dupe(u8, key);
         errdefer self.gpa.free(dup_key);
         const dup_val = try self.gpa.dupe(u8, encoded);
@@ -268,24 +280,13 @@ fn persistLocked(self: *Store, state: *const State) !void {
     }
     try w.writeByte('}');
 
-    var tmp_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    var final_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path = try std.mem.print(&tmp_buf, "{s}/{s}", .{ self.session_id, temp_file_name });
-    const final_path = try std.mem.print(&final_buf, "{s}/{s}", .{ self.session_id, file_name });
-
-    const file = try dir.createFile(self.io, tmp_path, .{
-        .truncate = true,
-        .permissions = Journal.private_file,
-    });
-    var file_closed = false;
-    errdefer {
-        if (!file_closed) file.close(self.io);
-        dir.deleteFile(self.io, tmp_path) catch {};
-    }
-    try file.writeStreamingAll(self.io, buf.written());
-    file.close(self.io);
-    file_closed = true;
-    try dir.rename(tmp_path, dir, final_path, self.io);
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.mem.print(&path_buffer, "{s}/{s}", .{ self.session_id, file_name });
+    var file = try dir.createFileAtomic(self.io, path, .{ .permissions = Journal.private_file, .replace = true });
+    defer file.deinit(self.io);
+    try file.file.writeStreamingAll(self.io, buf.written());
+    try file.file.sync(self.io);
+    try file.replace(self.io);
 }
 
 fn removeFileLocked(self: *Store) !void {
@@ -367,6 +368,47 @@ test "a set that fails to persist keeps the previous values and frees the new on
     try testing.expectEqualStrings("1", (try store.get(arena, "kept")).?);
     try testing.expectEqual(null, try store.get(arena, "added"));
     try testing.expectEqual(5, store.usedBytes());
+}
+
+test "a store file that cannot be read is kept until the store is cleared" {
+    var tmp: TempDir = try .init(testing.io);
+    defer tmp.cleanup();
+    const path = "sess-1/" ++ file_name;
+    try tmp.dir.createDirPath(testing.io, "sess-1");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "{\"kept\":1" });
+    var store: Store = try .init(testing.allocator, testing.io, 128, tmp.dir, "sess-1");
+    defer store.deinit();
+
+    try testing.expectError(error.Unreadable, store.set("new", "2"));
+    try testing.expectError(error.Unreadable, store.delete("kept"));
+    const kept = try tmp.dir.readFileAlloc(testing.io, path, testing.allocator, .unlimited);
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("{\"kept\":1", kept);
+
+    try store.clear();
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, path, .{}));
+    try store.set("new", "2");
+}
+
+test "a store above a lowered byte limit keeps its values and accepts only smaller ones" {
+    var tmp: TempDir = try .init(testing.io);
+    defer tmp.cleanup();
+    {
+        var store: Store = try .init(testing.allocator, testing.io, 128, tmp.dir, "sess-1");
+        defer store.deinit();
+        try store.set("a", "\"0123456789\"");
+        try store.set("b", "\"0123456789\"");
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store: Store = try .init(testing.allocator, testing.io, 16, tmp.dir, "sess-1");
+    defer store.deinit();
+    try testing.expectEqualStrings("\"0123456789\"", (try store.get(arena, "a")).?);
+    try testing.expectEqualStrings("\"0123456789\"", (try store.get(arena, "b")).?);
+    try testing.expectError(error.QuotaExceeded, store.set("c", "1"));
+    try testing.expectError(error.QuotaExceeded, store.set("a", "\"0123456789a\""));
+    try store.set("a", "\"01234\"");
 }
 
 test "Store handles concurrent readers and writers safely under TSan" {

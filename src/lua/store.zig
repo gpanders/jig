@@ -216,6 +216,11 @@ fn raiseStoreError(state: lua.State, fn_name: []const u8, err: StoreError) c_int
     return switch (err) {
         error.Unavailable => lua.raise(state, "jig.store: session store is not available", .{}),
         error.OutOfMemory => lua.outOfMemory(state),
+        error.Unreadable => lua.raise(
+            state,
+            "jig.store.{s}: cannot read store.json of this session. jig.store.clear() deletes it",
+            .{fn_name},
+        ),
         error.QuotaExceeded => lua.raise(state, "jig.store.{s}: store byte limit exceeded", .{fn_name}),
         error.PersistFailed => lua.raise(state, "jig.store.{s}: failed to persist session store", .{fn_name}),
     };

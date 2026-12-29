@@ -551,7 +551,7 @@ When session saving is active, Jig writes each child agent's conversation to `<s
 | `output_lines` | `2000` | Maximum lines captured from `print` and return values. |
 | `calls` | `200` | Maximum nested tool calls allowed in one `lua` script. |
 | `model_calls` | `50` | Maximum `jig.models.*` calls allowed in one `lua` script. |
-| `store_bytes` | `8388608` | Maximum total bytes kept in the session `jig.store` (8 MiB). |
+| `store_bytes` | `8388608` | Maximum total bytes that `jig.store` accepts in a session (8 MiB). |
 
 ## Paths and editor support
 

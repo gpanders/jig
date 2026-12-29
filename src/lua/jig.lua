@@ -612,7 +612,7 @@ jig.limits = { depth = 2, agents = 64, jobs = 64 }
 ---@field output_lines integer Maximum output lines captured from `print` and return values. Defaults to `2000`.
 ---@field calls integer Maximum nested tool calls per `lua` script. Defaults to `200`.
 ---@field model_calls integer Maximum `jig.models.*` calls per `lua` script. Defaults to `50`.
----@field store_bytes integer Maximum total bytes kept in the session `jig.store`. Defaults to `8388608` (8 MiB).
+---@field store_bytes integer Maximum total bytes that `jig.store` accepts in a session. Defaults to `8388608` (8 MiB).
 
 ---Resource limits for the built-in `lua` tool.
 ---@type jig.LuaLimits
@@ -1124,13 +1124,15 @@ jig.store = {}
 function jig.store.get(key) end
 
 ---Stores a JSON-serializable `value` under `key`. Passing `nil` deletes `key`.
----Raises if the value cannot be encoded as JSON or if `jig.lua.store_bytes` would be exceeded.
+---Raises if the value cannot be encoded as JSON, if `jig.lua.store_bytes` would be exceeded,
+---or if the session's `store.json` cannot be read.
 ---@param key string
 ---@param value any
 ---@return boolean
 function jig.store.set(key, value) end
 
 ---Removes `key`. Returns `true` if `key` existed, `false` otherwise.
+---Raises if the session's `store.json` cannot be read.
 ---@param key string
 ---@return boolean
 function jig.store.delete(key) end
@@ -1140,7 +1142,7 @@ function jig.store.delete(key) end
 ---@return string[]
 function jig.store.keys(prefix) end
 
----Removes all entries from the session store.
+---Removes all entries from the session store. Deletes a `store.json` that cannot be read.
 function jig.store.clear() end
 
 ---@class jig.ExecResult
