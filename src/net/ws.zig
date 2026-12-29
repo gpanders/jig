@@ -133,6 +133,7 @@ pub const Error = error{
     MessageTooBig,
     InvalidUtf8,
     UnexpectedEof,
+    ConnectionClosed,
 };
 
 pub const Conn = struct {
@@ -154,9 +155,8 @@ pub const Conn = struct {
     extra_rx: []u8,
     extra_rx_head: usize,
     // lint-ignore: J012 -- serializes WebSocket frame writes to the stream
-    write_lock: Locked(void),
+    writes: Locked(struct { closed: bool = false }),
     peer_closed: bool,
-    local_closed: std.atomic.Value(bool),
     shutdown_called: std.atomic.Value(bool),
     deflate: ?*Deflate,
 
@@ -337,7 +337,6 @@ pub const Conn = struct {
         } else if (reason.len > 0) {
             return error.ProtocolError;
         }
-        self.local_closed.store(true, .release);
         try self.writeFrame(.close, payload[0..len]);
     }
 
@@ -429,9 +428,8 @@ pub const Conn = struct {
         self.rx_tail = 0;
         self.extra_rx = &.{};
         self.extra_rx_head = 0;
-        self.write_lock = .init({});
+        self.writes = .init(.{});
         self.peer_closed = false;
-        self.local_closed = .init(false);
         self.shutdown_called = .init(false);
         self.deflate = null;
     }
@@ -641,10 +639,8 @@ pub const Conn = struct {
                     info.code = code;
                     if (reason.len > 0) info.reason = try self.gpa.dupe(u8, reason);
                 }
-                if (!self.local_closed.swap(true, .acq_rel)) {
-                    // ziglint-ignore: Z026 -- close echo is best-effort before returning peer close
-                    self.writeFrame(.close, if (slice.len >= 2) slice[0..2] else &.{}) catch {};
-                }
+                // ziglint-ignore: Z026 -- close echo is best-effort before returning peer close
+                self.writeFrame(.close, if (slice.len >= 2) slice[0..2] else &.{}) catch {};
                 return .{ .close = info };
             },
             else => unreachable,
@@ -670,9 +666,13 @@ pub const Conn = struct {
         if (header.masked) applyMask(dest, header.mask, 0);
     }
 
+    /// After a close frame, further close frames are left out and other frames
+    /// return `error.ConnectionClosed`.
     fn writeFrame(self: *Conn, opcode: Opcode, data: []const u8) WriteError!void {
-        const guard = try self.write_lock.lockCancelable(self.io);
+        const guard = try self.writes.lockCancelable(self.io);
         defer guard.unlock(self.io);
+        if (guard.value.closed) return if (opcode == .close) {} else error.ConnectionClosed;
+        if (opcode == .close) guard.value.closed = true;
 
         var header_buf: [14]u8 = undefined;
         var h_len: usize = 2;
@@ -1298,7 +1298,7 @@ test "ws client and server exchange small, 126-byte, and 64KiB+ frames over ws a
     try runCase.exec(io, true);
 }
 
-test "ws reassembles fragments, handles interleaved ping/pong, and preserves coalesced post-101 frames" {
+test "ws reassembles fragments, answers a ping, keeps frames that follow the 101, and sends nothing after its close" {
     const io = testing.io;
     var listener = try listenLoopback(io);
     defer listener.deinit(io);
@@ -1347,6 +1347,10 @@ test "ws reassembles fragments, handles interleaved ping/pong, and preserves coa
 
             try sw.interface.writeAll(close_f);
             try sw.interface.flush();
+
+            const echo = try sr.interface.takeArray(8);
+            try testing.expectEqualSlices(u8, &.{ 0x88, 0x82 }, echo[0..2]);
+            try testing.expectError(error.EndOfStream, sr.interface.takeByte());
         }
     };
 
@@ -1373,6 +1377,9 @@ test "ws reassembles fragments, handles interleaved ping/pong, and preserves coa
     var after = try conn.readMessage();
     defer after.deinit(testing.allocator);
     try testing.expect(after == .closed);
+    try conn.writeClose(.normal, "");
+    try testing.expectError(error.ConnectionClosed, conn.writeText("late"));
+    conn.shutdown();
     try srv_task.await(io);
 }
 
