@@ -1,46 +1,19 @@
 import type { Block, File, FileHighlight } from "$protocol";
+import { languages } from "../generated/proxy.ts";
 import "./diagram.ts";
 import { Markdown, type Rendered } from "./markdown.ts";
 
-const LANGUAGE_ALIASES: Record<string, string> = {
-  sh: "bash", shell: "bash", zsh: "bash", bash: "bash",
-  ".bashrc": "bash", ".zshrc": "bash", ".profile": "bash",
-  js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "javascript",
-  ts: "typescript", mts: "typescript", cts: "typescript", tsx: "typescript",
-  py: "python", rb: "ruby", rs: "rust", yml: "yaml", md: "markdown",
-  h: "c", hpp: "cpp", cc: "cpp", cxx: "cpp",
-  makefile: "makefile", gnumakefile: "makefile", dockerfile: "dockerfile",
-  "text/javascript": "javascript", "application/javascript": "javascript",
-  "application/x-javascript": "javascript", "application/ecmascript": "javascript",
-  "text/typescript": "typescript", "application/typescript": "typescript",
-  "application/json": "json", "text/json": "json",
-  "text/x-sh": "bash", "application/x-sh": "bash",
-  "text/x-shellscript": "bash", "application/x-shellscript": "bash",
-  "text/x-lua": "lua", "application/x-lua": "lua",
-  "text/x-zig": "zig", "text/x-python": "python", "application/x-python": "python",
-  "text/x-ruby": "ruby", "application/x-ruby": "ruby",
-  "text/x-rust": "rust", "text/x-go": "go", "text/x-c": "c", "text/x-c++": "cpp",
-  "text/yaml": "yaml", "application/yaml": "yaml", "application/x-yaml": "yaml",
-  "text/toml": "ini", "application/toml": "ini",
-  "text/html": "xml", "text/xml": "xml", "application/xml": "xml",
-  "text/css": "css", "text/x-sql": "sql", "application/sql": "sql",
-  "text/markdown": "markdown",
-};
+function languageKey(hint: string): string {
+  return hint.split(";", 1)[0].trim().toLowerCase();
+}
 
 function languageAlias(hint: string): string | null {
-  if (!hint) return null;
-  let key = hint.trim().toLowerCase();
-  const semi = key.indexOf(";");
-  if (semi !== -1) key = key.slice(0, semi).trim();
-  return LANGUAGE_ALIASES[key] ?? null;
+  return languages.get(languageKey(hint)) ?? null;
 }
 
 function resolveLanguage(hint: string): string | null {
   if (!hint || typeof hljs === "undefined") return null;
-  let key = hint.trim().toLowerCase();
-  const semi = key.indexOf(";");
-  if (semi !== -1) key = key.slice(0, semi).trim();
-  const name = LANGUAGE_ALIASES[key] || key;
+  const name = languageAlias(hint) ?? languageKey(hint);
   return hljs.getLanguage(name) ? name : null;
 }
 
@@ -178,7 +151,7 @@ function codeHtml(code: Code): string | null {
     return parts.join("");
   }
 
-  const bashPrompt = !hasNumbers && (languageAlias(language) ?? resolveLanguage(language)) === "bash";
+  const bashPrompt = !hasNumbers && languageAlias(language) === "bash";
   const allHtml = highlightLines(lines.map((l) => l.text).join("\n"), language);
   const highlights = code.highlights ?? [];
   const hasHighlights = highlights.length > 0;
@@ -416,7 +389,7 @@ export function bundleView(bundle: Record<string, unknown>, interactive = false,
   }
   for (const [mime, value] of Object.entries(bundle)) {
     if (mime === "text/plain" || typeof value !== "string") continue;
-    const lang = languageAlias(mime) ?? resolveLanguage(mime);
+    const lang = languageAlias(mime);
     if (!lang) continue;
     const html = codeHtml({ language: lang, start: file?.start, highlights: file?.highlights, text: value });
     if (html) return { html };

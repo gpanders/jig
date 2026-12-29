@@ -2,6 +2,7 @@ const std = @import("std");
 
 const codegen = @import("../protocol/codegen/reader.zig");
 const typescript = @import("../protocol/codegen/typescript.zig");
+const languages = @import("../protocol/languages.zig");
 const Cores = @import("Cores.zig");
 
 pub fn main(init: std.process.Init) !void {
@@ -23,6 +24,16 @@ fn write(arena: std.mem.Allocator, writer: *std.Io.Writer) !void {
         .{ Cores.Live.State, "LiveState" },
     }, arena);
     try typescript.writeDeclarations(writer, declarations);
+    try writer.writeAll(
+        \\
+        \\/** The language for each known name, file extension, file name, and MIME type, in lowercase. */
+        \\export const languages: ReadonlyMap<string, string> = new Map([
+        \\
+    );
+    for (languages.by_hint.keys(), languages.by_hint.values()) |hint, language| {
+        try writer.print("  [\"{s}\", \"{s}\"],\n", .{ hint, language });
+    }
+    try writer.writeAll("]);\n");
 }
 
 test "proxy declarations propagate writer errors" {

@@ -14,6 +14,7 @@ const Locked = @import("../../base/locked.zig").Locked;
 const tripwire = @import("../../base/tripwire.zig");
 const markdown = @import("../../markdown/markdown.zig");
 const md_source = @import("../../markdown/source.zig");
+const by_hint = @import("../../protocol/languages.zig").by_hint;
 const helpers = @import("../../testing.zig");
 
 const below_prefix = "share/jig/grammars";
@@ -139,142 +140,6 @@ const capture_kind_map: std.StaticStringMap(Kind) = .initComptime(.{
     .{ "operator", .operator },
     .{ "punctuation", .punctuation },
     .{ "delimiter", .punctuation },
-});
-
-const mime_map: std.StaticStringMap([]const u8) = .initComptime(.{
-    .{ "text/x-shellscript", "bash" },
-    .{ "application/x-sh", "bash" },
-    .{ "application/x-shellscript", "bash" },
-    .{ "text/x-sh", "bash" },
-    .{ "text/x-bash", "bash" },
-    .{ "application/json", "json" },
-    .{ "text/json", "json" },
-    .{ "text/javascript", "javascript" },
-    .{ "application/javascript", "javascript" },
-    .{ "application/x-javascript", "javascript" },
-    .{ "text/ecmascript", "javascript" },
-    .{ "application/ecmascript", "javascript" },
-    .{ "text/x-lua", "lua" },
-    .{ "application/x-lua", "lua" },
-    .{ "text/x-python", "python" },
-    .{ "application/x-python", "python" },
-    .{ "text/x-ruby", "ruby" },
-    .{ "application/x-ruby", "ruby" },
-    .{ "text/typescript", "typescript" },
-    .{ "application/typescript", "typescript" },
-    .{ "text/x-typescript", "typescript" },
-    .{ "text/x-c", "c" },
-    .{ "text/x-csrc", "c" },
-    .{ "text/x-chdr", "c" },
-    .{ "text/x-c++", "cpp" },
-    .{ "text/x-c++src", "cpp" },
-    .{ "text/x-c++hdr", "cpp" },
-    .{ "text/x-go", "go" },
-    .{ "text/x-rust", "rust" },
-    .{ "text/x-zig", "zig" },
-    .{ "text/html", "html" },
-    .{ "text/css", "css" },
-    .{ "text/x-yaml", "yaml" },
-    .{ "application/yaml", "yaml" },
-    .{ "application/x-yaml", "yaml" },
-    .{ "application/toml", "toml" },
-    .{ "text/x-toml", "toml" },
-    .{ "application/xml", "xml" },
-    .{ "text/xml", "xml" },
-    .{ "application/sql", "sql" },
-    .{ "text/x-sql", "sql" },
-    .{ "text/markdown", "markdown" },
-    .{ "text/x-markdown", "markdown" },
-    .{ "text/x-diff", "diff" },
-});
-
-const alias_map: std.StaticStringMap([]const u8) = .initComptime(.{
-    .{ "bash", "bash" },
-    .{ "sh", "bash" },
-    .{ "shell", "bash" },
-    .{ "zsh", "bash" },
-    .{ ".bashrc", "bash" },
-    .{ ".zshrc", "bash" },
-    .{ ".bash_profile", "bash" },
-    .{ "json", "json" },
-    .{ "jsonc", "json" },
-    .{ "javascript", "javascript" },
-    .{ "js", "javascript" },
-    .{ "mjs", "javascript" },
-    .{ "cjs", "javascript" },
-    .{ "jsx", "javascript" },
-    .{ "lua", "lua" },
-    .{ "ruby", "ruby" },
-    .{ "rb", "ruby" },
-    .{ "python", "python" },
-    .{ "py", "python" },
-    .{ "pyi", "python" },
-    .{ "typescript", "typescript" },
-    .{ "ts", "typescript" },
-    .{ "mts", "typescript" },
-    .{ "cts", "typescript" },
-    .{ "tsx", "tsx" },
-    .{ "c", "c" },
-    .{ "h", "c" },
-    .{ "cpp", "cpp" },
-    .{ "cc", "cpp" },
-    .{ "cxx", "cpp" },
-    .{ "hpp", "cpp" },
-    .{ "hh", "cpp" },
-    .{ "hxx", "cpp" },
-    .{ "rust", "rust" },
-    .{ "rs", "rust" },
-    .{ "go", "go" },
-    .{ "zig", "zig" },
-    .{ "zon", "zig" },
-    .{ "yaml", "yaml" },
-    .{ "yml", "yaml" },
-    .{ "toml", "toml" },
-    .{ "xml", "xml" },
-    .{ "html", "html" },
-    .{ "htm", "html" },
-    .{ "css", "css" },
-    .{ "scss", "scss" },
-    .{ "sql", "sql" },
-    .{ "markdown", "markdown" },
-    .{ "md", "markdown" },
-    .{ "make", "make" },
-    .{ "makefile", "make" },
-    .{ "gnumakefile", "make" },
-    .{ "mk", "make" },
-    .{ "dockerfile", "dockerfile" },
-    .{ "cmake", "cmake" },
-    .{ "cmakelists.txt", "cmake" },
-    .{ "diff", "diff" },
-    .{ "patch", "diff" },
-    .{ "java", "java" },
-    .{ "kotlin", "kotlin" },
-    .{ "kt", "kotlin" },
-    .{ "swift", "swift" },
-    .{ "csharp", "csharp" },
-    .{ "cs", "csharp" },
-    .{ "php", "php" },
-    .{ "nix", "nix" },
-    .{ "ocaml", "ocaml" },
-    .{ "ml", "ocaml" },
-    .{ "haskell", "haskell" },
-    .{ "hs", "haskell" },
-    .{ "elixir", "elixir" },
-    .{ "ex", "elixir" },
-    .{ "exs", "elixir" },
-    .{ "erlang", "erlang" },
-    .{ "erl", "erlang" },
-    .{ "clojure", "clojure" },
-    .{ "clj", "clojure" },
-    .{ "scala", "scala" },
-    .{ "perl", "perl" },
-    .{ "pl", "perl" },
-    .{ "fish", "fish" },
-    .{ "vim", "vim" },
-    .{ "ini", "ini" },
-    .{ "hcl", "hcl" },
-    .{ "tf", "hcl" },
-    .{ "proto", "proto" },
 });
 
 const plain_names: std.StaticStringMap(void) = .initComptime(.{
@@ -674,14 +539,14 @@ pub fn resolve(hint: []const u8) ?[]const u8 {
     var lower_buf: [64]u8 = undefined;
     if (isMimeHint(token)) {
         const lower = toLowerBuf(token, &lower_buf) orelse return null;
-        return mime_map.get(lower);
+        return by_hint.get(lower);
     }
 
     const base = basenameOf(token);
     if (base.len == 0) return null;
     if (toLowerBuf(base, &lower_buf)) |lower| {
         if (plain_names.has(lower)) return null;
-        if (alias_map.get(lower)) |canonical| return canonical;
+        if (by_hint.get(lower)) |canonical| return canonical;
     }
 
     if (mem.findScalarLast(u8, base, '.')) |dot| {
@@ -689,7 +554,7 @@ pub fn resolve(hint: []const u8) ?[]const u8 {
         if (ext.len == 0) return null;
         if (toLowerBuf(ext, &lower_buf)) |lower| {
             if (plain_names.has(lower)) return null;
-            if (alias_map.get(lower)) |canonical| return canonical;
+            if (by_hint.get(lower)) |canonical| return canonical;
         }
         return if (isLowerIdent(ext)) ext else null;
     }
@@ -1513,6 +1378,7 @@ test "syntax: resolve maps aliases, filenames, and MIME types" {
     try testing.expectEqualStrings("bash", resolve("sh").?);
     try testing.expectEqualStrings("bash", resolve("shell").?);
     try testing.expectEqualStrings("bash", resolve("zsh").?);
+    try testing.expectEqualStrings("bash", resolve("~/.profile").?);
     try testing.expectEqualStrings("bash", resolve("text/x-shellscript").?);
     try testing.expectEqualStrings("bash", resolve("application/x-sh").?);
     try testing.expectEqualStrings("bash", resolve("scripts/deploy.sh").?);
@@ -1546,6 +1412,8 @@ test "syntax: resolve maps aliases, filenames, and MIME types" {
     try testing.expectEqualStrings("go", resolve("go").?);
     try testing.expectEqualStrings("zig", resolve("zig").?);
     try testing.expectEqualStrings("yaml", resolve("yml").?);
+    try testing.expectEqualStrings("yaml", resolve("text/yaml").?);
+    try testing.expectEqualStrings("toml", resolve("text/toml").?);
     try testing.expectEqualStrings("make", resolve("Makefile").?);
     try testing.expectEqualStrings("make", resolve("dir/makefile").?);
     try testing.expectEqualStrings("dockerfile", resolve("Dockerfile").?);
