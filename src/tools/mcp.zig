@@ -34,6 +34,8 @@ const refresh_skew_ms: i64 = 60_000;
 const max_stdio_line: usize = 64 * 1024 * 1024;
 const max_stderr_tail: usize = 4096;
 const max_restart_failures: u32 = 3;
+const max_listing_bytes: usize = 16 * 1024 * 1024;
+const listing_timeout: Io.Duration = .fromSeconds(60);
 
 const Diagnostics = oauth.Diagnostics;
 
@@ -119,6 +121,8 @@ pub const Server = struct {
     /// Where this server's tools are offered to the model.
     visibility: tools.Visibility = .lua,
     collapse: bool = true,
+    /// Whether to connect on the first call when the tool list is saved.
+    @"defer": bool = true,
     /// Short summary of what this server provides. Overrides the server's `instructions`.
     description: ?[]const u8 = null,
     /// Opaque UI icon name inherited by every tool registered from this server.
@@ -136,7 +140,7 @@ pub const Servers = struct {
         /// fails with a message about the login.
         fn offered(self: *const ConnectionSlot) ?*Catalog {
             return switch (self.state) {
-                .ready, .authorizing => self.catalog,
+                .ready, .authorizing, .deferred => self.catalog,
                 .connecting, .failed => null,
             };
         }
@@ -150,6 +154,7 @@ pub const Servers = struct {
     login_timeout: Io.Duration = .fromSeconds(300),
     shutdown_wait: Io.Duration = .fromSeconds(2),
     discover_timeout: Io.Duration = .fromSeconds(10),
+    connect_timeout: Io.Duration = .fromSeconds(60),
     cwd: []const u8 = "",
     sandbox: ?*const sandbox.Sandbox = null,
     signals: Signals = .os,
@@ -169,6 +174,8 @@ pub const Servers = struct {
         shutdown_wait: Io.Duration = .fromSeconds(2),
         /// Time a server has to reply to `server/discover` before jig sends `initialize`.
         discover_timeout: Io.Duration = .fromSeconds(10),
+        /// Time an HTTP server has to reply to each request that connects to it.
+        connect_timeout: Io.Duration = .fromSeconds(60),
         cwd: []const u8 = "",
         sandbox: ?*const sandbox.Sandbox = null,
         /// Stops stdio servers.
@@ -221,6 +228,7 @@ pub const Servers = struct {
             .login_timeout = options.login_timeout,
             .shutdown_wait = options.shutdown_wait,
             .discover_timeout = options.discover_timeout,
+            .connect_timeout = options.connect_timeout,
             .cwd = cwd,
             .sandbox = options.sandbox,
             .signals = options.signals,
@@ -233,8 +241,9 @@ pub const Servers = struct {
         return self;
     }
 
-    /// Connects to each server in the background. `notify` receives errors and
-    /// login prompts.
+    /// Connects to each server in the background, except those with a saved
+    /// tool list, which connect on the first call. `notify` receives errors
+    /// and login prompts.
     pub fn start(self: *Servers, notify: ?tools.Notify) void {
         self.notify = notify;
         for (self.connections) |*connection| {
@@ -296,20 +305,47 @@ pub const Servers = struct {
             .settle = settle,
             .lookup = lookup,
             .refresh = refreshDynamic,
+            .connect = connectDynamic,
             .refresh_async = refreshAsyncDynamic,
             .sources = sourcesDynamic,
             .reclaim = reclaimDynamic,
         };
     }
 
-    /// Triggers a non-blocking background refresh for every configured server.
+    /// Refreshes connected servers and connects failed ones in the background.
     pub fn refreshAllAsync(self: *Servers) void {
-        for (self.connections) |*connection| {
-            connection.scheduleRefresh();
-        }
+        for (self.connections) |*connection| switch (connection.currentState()) {
+            .ready => connection.scheduleRefresh(),
+            // ziglint-ignore: Z026 -- the server stays failed
+            .failed => self.connecting.concurrent(self.io, Connection.runConnect, .{connection}) catch {},
+            .connecting, .authorizing, .deferred => {},
+        };
     }
 
-    /// Refreshes one named server, or every server in parallel when `name` is null.
+    fn find(self: *Servers, name: []const u8) ?*Connection {
+        for (self.connections) |*connection| {
+            if (std.mem.eql(u8, connection.name, name) or std.mem.eql(u8, connection.prefix, name)) return connection;
+        }
+        return null;
+    }
+
+    /// Connects one named server, or every server that is not connected when
+    /// `name` is null or empty.
+    pub fn connect(self: *Servers, name: ?[]const u8) !void {
+        if (name) |wanted| if (wanted.len > 0) {
+            const connection = self.find(wanted) orelse return error.UnknownServer;
+            return connection.connectNow();
+        };
+        var group: Io.Group = .init;
+        defer group.cancel(self.io);
+        for (self.connections) |*connection| {
+            if (connection.currentState() == .ready) continue;
+            group.concurrent(self.io, Connection.runConnect, .{connection}) catch connection.runConnect();
+        }
+        try group.await(self.io);
+    }
+
+    /// Refreshes one named server, or every connected server in parallel when `name` is null.
     pub fn refresh(
         self: *Servers,
         arena: Allocator,
@@ -319,18 +355,11 @@ pub const Servers = struct {
         if (name) |target_name| {
             const trimmed = std.mem.trimEnd(u8, target_name, "._");
             if (trimmed.len > 0) {
-                for (self.connections) |*connection| {
-                    if (std.mem.eql(u8, connection.name, trimmed) or std.mem.eql(u8, connection.prefix, trimmed)) {
-                        return connection.refresh(abort, true);
-                    }
-                }
-                return error.UnknownServer;
+                const connection = self.find(trimmed) orelse return error.UnknownServer;
+                return connection.refresh(abort, true);
             }
         }
         if (self.connections.len == 0) return .{};
-        if (self.connections.len == 1) {
-            return self.connections[0].refresh(abort, true);
-        }
         const Slot = struct {
             result: registry.Dynamic.RefreshResult = .{},
             err: ?anyerror = null,
@@ -361,6 +390,7 @@ pub const Servers = struct {
         for (slots) |slot| {
             if (slot.err) |err| {
                 if (err == error.OutOfMemory or err == error.Canceled or err == error.Aborted) return err;
+                if (err == error.NotConnected) continue;
                 if (first_err == null) first_err = err;
                 continue;
             }
@@ -410,6 +440,11 @@ pub const Servers = struct {
         return self.refresh(arena, name, abort);
     }
 
+    fn connectDynamic(ctx: *anyopaque, name: ?[]const u8) anyerror!void {
+        const self: *Servers = @ptrCast(@alignCast(ctx));
+        return self.connect(name);
+    }
+
     fn refreshAsyncDynamic(ctx: *anyopaque) void {
         const self: *Servers = @ptrCast(@alignCast(ctx));
         self.refreshAllAsync();
@@ -430,6 +465,7 @@ pub const Servers = struct {
                 .connecting => "connecting",
                 .authorizing => "authorizing",
                 .failed => "failed",
+                .deferred => "not connected",
             };
             dst.* = .{
                 .name = try arena.dupe(u8, connection.name),
@@ -1075,6 +1111,18 @@ const Listing = struct {
     /// Null when the events are not known.
     events: ?[]const std.json.Value = null,
 
+    /// The listing saved at `path`. Null when there is none or it cannot be read.
+    fn load(arena: Allocator, io: Io, path: []const u8) error{OutOfMemory}!?Listing {
+        const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_listing_bytes)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        return std.json.parseFromSliceLeaky(Listing, arena, text, .{}) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => null,
+        };
+    }
+
     fn save(self: Listing, arena: Allocator, io: Io, path: []const u8) !void {
         const text = try std.json.Stringify.valueAlloc(arena, self, .{});
         const cwd: Io.Dir = .cwd();
@@ -1201,6 +1249,7 @@ const Connection = struct {
     keep_events: ?[]const []const u8 = null,
     visibility: tools.Visibility = .lua,
     collapse: bool = true,
+    defer_connection: bool = true,
     description: ?[]const u8 = null,
     /// The `instructions` that the server returned last.
     instructions: ?[]const u8 = null,
@@ -1215,9 +1264,13 @@ const Connection = struct {
     /// Held while a new session starts after the server lost the old one.
     // lint-ignore: J012 -- serializes HTTP session renewal
     renew_lock: Locked(void) = .init({}),
-    /// Serializes catalog refreshes and reconnect attempts on this connection.
-    // lint-ignore: J012 -- serializes catalog refreshes and reconnects
+    /// Serializes catalog refreshes and connection attempts.
+    // lint-ignore: J012 -- serializes catalog refreshes and connection attempts
     refresh_lock: Locked(void) = .init({}),
+    /// The connection attempts of `connectOnce` that failed. Changes under `refresh_lock`.
+    failed_attempts: std.atomic.Value(u32) = .init(0),
+    /// The last failed attempt. Guarded by `refresh_lock`.
+    last_failure: struct { err: anyerror, diagnostics: Diagnostics } = .{ .err = error.Http, .diagnostics = .{} },
     pending_refresh: std.atomic.Value(bool) = .init(false),
     refresh_running: std.atomic.Value(bool) = .init(false),
     /// Backed by its own arena.
@@ -1228,7 +1281,14 @@ const Connection = struct {
     events: Locked(EventTypes) = .init(.{}),
     next_id: std.atomic.Value(u64) = .init(1),
 
-    const State = enum { connecting, authorizing, ready, failed };
+    const State = enum {
+        connecting,
+        authorizing,
+        ready,
+        failed,
+        /// Not connected. The next call connects.
+        deferred,
+    };
 
     const Protocol = union(enum) {
         /// `initialize` starts a session. Holds the version that the server chose.
@@ -1287,6 +1347,7 @@ const Connection = struct {
             .prefix = undefined,
             .visibility = server.visibility,
             .collapse = server.collapse,
+            .defer_connection = server.@"defer",
             .client = .{ .allocator = owner.gpa, .io = owner.io },
         };
         errdefer self.arena_state.deinit();
@@ -1455,7 +1516,13 @@ const Connection = struct {
 
     fn fail(self: *Connection, why: []const u8) void {
         self.notify(.err, "the MCP server {s} cannot be used: {s}", .{ self.name, why });
-        self.enter(.failed);
+        self.enter(if (self.hasCatalog()) .deferred else .failed);
+    }
+
+    fn hasCatalog(self: *Connection) bool {
+        const guard = self.owner.slots.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        return guard.value.*[self.index].catalog != null;
     }
 
     /// Wakes `settle` when the last server stops connecting.
@@ -1472,6 +1539,7 @@ const Connection = struct {
 
     fn connect(self: *Connection) void {
         if (self.problem) |why| return self.fail(why);
+        if (self.defer_connection and self.installSaved()) return self.enter(.deferred);
         var diagnostics: Diagnostics = .{};
         if (self.stdio) |*st| {
             st.spawn(&diagnostics) catch |err| switch (err) {
@@ -1503,6 +1571,28 @@ const Connection = struct {
             else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
         };
         self.enter(.ready);
+    }
+
+    /// Offers the tools of the saved listing. Returns false when there is none
+    /// that covers the settings.
+    fn installSaved(self: *Connection) bool {
+        const path = self.listing_path orelse return false;
+        var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        const listing = (Listing.load(scratch, self.owner.io, path) catch return false) orelse return false;
+        if (listing.events == null and self.keepsEvents()) return false;
+        self.protocol = if (listing.stateless) .stateless else .{ .session = session_version };
+        if (listing.instructions) |text| {
+            self.instructions = self.arena_state.allocator().dupe(u8, text) catch return false;
+        }
+        const catalog = self.buildCatalog(scratch, listing) catch return false;
+        if (catalog.tools.len == 0) {
+            catalog.deinit(self.owner.gpa);
+            return false;
+        }
+        _ = self.installCatalog(catalog);
+        return true;
     }
 
     fn loadStoredToken(self: *Connection) void {
@@ -1545,7 +1635,9 @@ const Connection = struct {
         var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer scratch.deinit();
         var ignored: ?oauth.Challenge = null;
-        _ = self.handshake(&diagnostics, scratch.allocator(), &ignored) catch |err| switch (err) {
+        const guard = self.refresh_lock.lockCancelable(self.owner.io) catch return;
+        defer guard.unlock(self.owner.io);
+        self.greet(&diagnostics, scratch.allocator(), &ignored) catch |err| switch (err) {
             error.Canceled => return,
             else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
         };
@@ -1557,11 +1649,7 @@ const Connection = struct {
         var oauth_diag: Diagnostics = .{};
         var probe_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer probe_arena.deinit();
-        const challenge = if (self.url) |u|
-            oauth.probeChallenge(probe_arena.allocator(), &self.client, u) catch null
-        else
-            null;
-        self.runInteractiveLogin(challenge, &oauth_diag) catch |err| switch (err) {
+        self.runInteractiveLogin(null, &oauth_diag) catch |err| switch (err) {
             error.Canceled => return,
             error.Timeout => {
                 self.enter(.ready);
@@ -1574,14 +1662,25 @@ const Connection = struct {
             },
             else => return self.fail(if (oauth_diag.len > 0) oauth_diag.message() else @errorName(err)),
         };
+        const guard = self.refresh_lock.lockCancelable(self.owner.io) catch return;
+        defer guard.unlock(self.owner.io);
         // The old session may belong to the old credentials.
         self.clearSession();
         var diagnostics: Diagnostics = .{};
         var ignored: ?oauth.Challenge = null;
         const scratch = probe_arena.allocator();
+        const connecting = self.connectOptions();
         const opened = switch (self.protocol) {
-            .session => self.initializeSession(scratch, null, &diagnostics, scratch, &ignored),
-            .stateless => self.rpcInner(scratch, "server/discover", Empty{}, .{}, &diagnostics, scratch, &ignored),
+            .session => self.initializeSession(scratch, connecting, &diagnostics, scratch, &ignored),
+            .stateless => self.rpcInner(
+                scratch,
+                "server/discover",
+                Empty{},
+                connecting,
+                &diagnostics,
+                scratch,
+                &ignored,
+            ),
         };
         const started = opened catch |err| switch (err) {
             error.Canceled => return,
@@ -1590,7 +1689,13 @@ const Connection = struct {
         if (self.protocol == .stateless) {
             self.events_supported = supportsEvents(started);
         }
-        const catalog = self.fetchCatalog(scratch, .{}, &diagnostics, scratch, &ignored) catch |err| switch (err) {
+        const catalog = self.fetchCatalog(
+            scratch,
+            connecting,
+            &diagnostics,
+            scratch,
+            &ignored,
+        ) catch |err| switch (err) {
             error.Canceled => return,
             else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
         };
@@ -1599,12 +1704,17 @@ const Connection = struct {
         self.notify(.info, "MCP server {s} reconnected", .{self.name});
     }
 
+    /// Requests the challenge of the server when `known` is null.
     fn runInteractiveLogin(
         self: *Connection,
-        challenge: ?oauth.Challenge,
+        known: ?oauth.Challenge,
         diagnostics: *Diagnostics,
     ) oauth.Error!void {
         const url = self.url orelse return diagnostics.failWith(error.OAuth, "missing server URL", .{});
+        var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const challenge = known orelse oauth.probeChallenge(arena, &self.client, url) catch null;
         var flow = try oauth.startLogin(
             self.owner.gpa,
             self.owner.io,
@@ -1615,9 +1725,6 @@ const Connection = struct {
             diagnostics,
         );
         defer flow.deinit();
-        var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
-        defer scratch.deinit();
-        const arena = scratch.allocator();
         const plain = try arena.print("MCP server {s} requires login: {s}", .{ self.name, flow.authorization_url });
         const md = try arena.print(
             "MCP server {s} requires login: [Sign in]({s})",
@@ -1657,10 +1764,15 @@ const Connection = struct {
         };
     }
 
+    /// A stdio server has no limit, because its command can install packages first.
+    fn connectOptions(self: *const Connection) RequestOptions {
+        return .{ .timeout = if (self.url != null) self.owner.connect_timeout else null };
+    }
+
     fn initializeSession(
         self: *Connection,
         scratch: Allocator,
-        abort: ?*Latch,
+        options: RequestOptions,
         diagnostics: *Diagnostics,
         challenge_arena: Allocator,
         challenge_out: *?oauth.Challenge,
@@ -1669,7 +1781,7 @@ const Connection = struct {
             .protocolVersion = session_version,
             .capabilities = Empty{},
             .clientInfo = client_info,
-        }, .{ .abort = abort }, diagnostics, challenge_arena, challenge_out);
+        }, options, diagnostics, challenge_arena, challenge_out);
         try self.notifyServer(scratch, "notifications/initialized", diagnostics, challenge_arena, challenge_out);
         return started;
     }
@@ -1692,7 +1804,8 @@ const Connection = struct {
         if (try self.discover(scratch, diagnostics, challenge_arena, challenge_out)) |found| return found;
         self.protocol = .{ .session = session_version };
         diagnostics.* = .{};
-        const started = try self.initializeSession(scratch, null, diagnostics, challenge_arena, challenge_out);
+        const options = self.connectOptions();
+        const started = try self.initializeSession(scratch, options, diagnostics, challenge_arena, challenge_out);
         if (started.object.get("protocolVersion")) |version| if (version == .string) {
             self.protocol = .{ .session = try arena.dupe(u8, version.string) };
         };
@@ -1753,7 +1866,7 @@ const Connection = struct {
         self.protocol = .{ .session = session_version };
         diagnostics.* = .{};
         try client.spawn(diagnostics);
-        const started = try self.initializeSession(scratch, null, diagnostics, challenge_arena, challenge_out);
+        const started = try self.initializeSession(scratch, .{}, diagnostics, challenge_arena, challenge_out);
         if (started.object.get("protocolVersion")) |version| if (version == .string) {
             self.protocol = .{ .session = try arena.dupe(u8, version.string) };
         };
@@ -2037,11 +2150,29 @@ const Connection = struct {
     ) !registry.Dynamic.RefreshResult {
         const span = trace.beginWith("mcp.handshake", self.name);
         defer span.end();
-        const arena = self.arena_state.allocator();
         var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
+        try self.open(diagnostics, scratch, challenge_arena, challenge_out);
+        const catalog = try self.fetchCatalog(
+            scratch,
+            self.connectOptions(),
+            diagnostics,
+            challenge_arena,
+            challenge_out,
+        );
+        return self.installCatalog(catalog);
+    }
 
+    /// Agrees on the protocol with the server. Does not request its lists.
+    fn open(
+        self: *Connection,
+        diagnostics: *Diagnostics,
+        scratch: Allocator,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !void {
+        const arena = self.arena_state.allocator();
         const started = self.negotiate(arena, scratch, diagnostics, challenge_arena, challenge_out) catch |err| {
             if (err != error.UnsupportedVersion) return err;
             return failHttp(diagnostics, "it supports none of jig's MCP protocol versions", .{});
@@ -2053,8 +2184,6 @@ const Connection = struct {
         };
 
         self.events_supported = self.protocol == .stateless and supportsEvents(started);
-        const catalog = try self.fetchCatalog(scratch, .{}, diagnostics, challenge_arena, challenge_out);
-        return self.installCatalog(catalog);
     }
 
     fn fetchCatalog(
@@ -2244,19 +2373,19 @@ const Connection = struct {
         var combined: registry.Dynamic.RefreshResult = .{};
         while (true) {
             self.pending_refresh.store(false, .release);
-            const status: union(enum) { pending: usize, failed, ready } = blk: {
+            const status: union(enum) { pending: usize, disconnected, ready } = blk: {
                 const guard = self.owner.slots.lock(io);
                 defer guard.unlock(io);
                 const slot = &guard.value.*[self.index];
                 break :blk switch (slot.state) {
                     .connecting, .authorizing => .{ .pending = if (slot.catalog) |cat| cat.tools.len else 0 },
-                    .failed => .failed,
+                    .failed, .deferred => .disconnected,
                     .ready => .ready,
                 };
             };
             const step: registry.Dynamic.RefreshResult = switch (status) {
                 .pending => |total| .{ .total = total, .changed = false },
-                .failed => try self.reconnectFailed(abort),
+                .disconnected => return error.NotConnected,
                 .ready => try self.refreshReady(abort),
             };
             combined.added += step.added;
@@ -2275,12 +2404,14 @@ const Connection = struct {
         return combined;
     }
 
-    fn reconnectFailed(self: *Connection, abort: ?*Latch) !registry.Dynamic.RefreshResult {
-        if (self.problem) |why| {
-            self.notify(.err, "the MCP server {s} cannot be used: {s}", .{ self.name, why });
-            return error.Unavailable;
-        }
-        var diagnostics: Diagnostics = .{};
+    /// Starts or contacts the server and installs its tools, unless tools are
+    /// already offered. Starts a login and returns `error.AuthRequired` when
+    /// the server requires one.
+    fn establish(self: *Connection, diagnostics: *Diagnostics) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var challenge: ?oauth.Challenge = null;
         if (self.stdio) |*st| {
             {
                 const guard = st.state.lock(self.owner.io);
@@ -2288,67 +2419,134 @@ const Connection = struct {
                 guard.value.consecutive_failures = 0;
             }
             st.terminateCurrent();
-            st.spawn(&diagnostics) catch |err| {
-                if (err != error.Canceled) {
-                    const msg = if (diagnostics.len > 0) diagnostics.message() else @errorName(err);
-                    self.notify(.err, "MCP server {s}: refresh failed ({s})", .{ self.name, msg });
-                }
-                return err;
-            };
-            var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
-            defer scratch_state.deinit();
-            var ignored: ?oauth.Challenge = null;
-            const res = self.handshake(&diagnostics, scratch_state.allocator(), &ignored) catch |err| {
-                st.terminateCurrent();
-                if (err != error.Canceled) {
-                    const msg = if (diagnostics.len > 0) diagnostics.message() else @errorName(err);
-                    self.notify(.err, "MCP server {s}: refresh failed ({s})", .{ self.name, msg });
-                }
-                return err;
-            };
-            self.enter(.ready);
-            return res;
+            try st.spawn(diagnostics);
+            errdefer st.terminateCurrent();
+            return self.greet(diagnostics, arena, &challenge);
         }
-        _ = abort;
         if (!self.has_static_auth) self.loadStoredToken();
-        var challenge_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
-        defer challenge_arena.deinit();
-        var challenge: ?oauth.Challenge = null;
-        const res = self.handshake(&diagnostics, challenge_arena.allocator(), &challenge) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            error.Unauthorized => {
-                if (!self.has_static_auth) {
-                    const should_start = blk: {
-                        const guard = self.owner.slots.lock(self.owner.io);
-                        defer guard.unlock(self.owner.io);
-                        const slot = &guard.value.*[self.index];
-                        if (slot.state == .authorizing) break :blk false;
-                        slot.state = .authorizing;
-                        break :blk true;
-                    };
-                    if (should_start) {
-                        self.owner.connecting.concurrent(
-                            self.owner.io,
-                            Connection.authorizeAndConnect,
-                            .{ self, null },
-                        ) catch {
-                            self.fail("cannot start login task");
-                        };
-                    }
-                    return error.AuthRequired;
-                }
-                const msg = if (diagnostics.len > 0) diagnostics.message() else "unauthorized";
-                self.notify(.err, "MCP server {s}: refresh failed ({s})", .{ self.name, msg });
-                return err;
-            },
-            else => {
+        self.greet(diagnostics, arena, &challenge) catch |err| {
+            if (err != error.Unauthorized or self.has_static_auth) return err;
+            self.startLogin(authorizeAndConnect, .{ self, null });
+            return error.AuthRequired;
+        };
+    }
+
+    /// Offered tools stay, so that the prompt does not change. The new list is
+    /// saved for later sessions.
+    fn greet(self: *Connection, diagnostics: *Diagnostics, arena: Allocator, challenge_out: *?oauth.Challenge) !void {
+        if (self.hasCatalog()) {
+            try self.open(diagnostics, arena, arena, challenge_out);
+            self.scheduleSave();
+        } else {
+            _ = try self.handshake(diagnostics, arena, challenge_out);
+        }
+    }
+
+    fn currentState(self: *Connection) State {
+        const guard = self.owner.slots.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        return guard.value.*[self.index].state;
+    }
+
+    /// Connects when the user requests it, and reports the outcome.
+    fn connectNow(self: *Connection) !void {
+        if (self.problem) |why| {
+            self.notify(.err, "the MCP server {s} cannot be used: {s}", .{ self.name, why });
+            return error.Unavailable;
+        }
+        switch (self.currentState()) {
+            .ready => return self.notify(.info, "MCP server {s} is already connected", .{self.name}),
+            .connecting => return,
+            .authorizing => return error.AuthRequired,
+            .deferred, .failed => {},
+        }
+        var diagnostics: Diagnostics = .{};
+        self.connectOnce(&diagnostics) catch |err| {
+            if (err != error.Canceled and err != error.AuthRequired) {
                 const msg = if (diagnostics.len > 0) diagnostics.message() else @errorName(err);
-                self.notify(.err, "MCP server {s}: refresh failed ({s})", .{ self.name, msg });
-                return err;
-            },
+                self.notify(.err, "MCP server {s}: cannot connect ({s})", .{ self.name, msg });
+            }
+            return err;
+        };
+        self.notify(.info, "MCP server {s} connected", .{self.name});
+    }
+
+    fn runConnect(self: *Connection) void {
+        // ziglint-ignore: Z026 -- `connectNow` reports the failure
+        self.connectNow() catch {};
+    }
+
+    fn isDeferred(self: *Connection) bool {
+        return self.currentState() == .deferred;
+    }
+
+    /// Connects a deferred server and restarts a stdio server that has exited.
+    fn ensureReady(self: *Connection, abort: ?*Latch, diagnostics: *Diagnostics) !void {
+        if (self.isDeferred()) try self.connectAbortable(abort, diagnostics);
+        try self.ensureRunning(abort, diagnostics);
+    }
+
+    fn connectAbortable(self: *Connection, abort: ?*Latch, diagnostics: *Diagnostics) !void {
+        const stop = abort orelse return self.connectOnce(diagnostics);
+        const Done = union(enum) {
+            connected: anyerror!void,
+            stop: bool,
+        };
+        var buffer: [2]Done = undefined;
+        var select: Io.Select(Done) = .init(self.owner.io, &buffer);
+        defer select.cancelDiscard();
+        try select.concurrent(.stop, Latch.wait, .{ stop, self.owner.io, .none });
+        try select.concurrent(.connected, connectOnce, .{ self, diagnostics });
+        while (true) switch (try select.await()) {
+            .connected => |result| return result,
+            .stop => |set| if (set) return error.Aborted,
+        };
+    }
+
+    /// Callers that wait during an attempt share its outcome.
+    fn connectOnce(self: *Connection, diagnostics: *Diagnostics) anyerror!void {
+        const io = self.owner.io;
+        const attempts = self.failed_attempts.load(.acquire);
+        const guard = try self.refresh_lock.lockCancelable(io);
+        defer guard.unlock(io);
+        switch (self.currentState()) {
+            .deferred, .failed => {},
+            .connecting, .authorizing, .ready => return,
+        }
+        if (self.failed_attempts.load(.acquire) != attempts) {
+            diagnostics.* = self.last_failure.diagnostics;
+            return self.last_failure.err;
+        }
+        self.establish(diagnostics) catch |err| {
+            if (err != error.Canceled and err != error.AuthRequired) {
+                self.last_failure = .{ .err = err, .diagnostics = diagnostics.* };
+                _ = self.failed_attempts.fetchAdd(1, .acq_rel);
+            }
+            return err;
         };
         self.enter(.ready);
-        return res;
+    }
+
+    /// Saves the current lists of the server for later sessions.
+    fn scheduleSave(self: *Connection) void {
+        if (self.listing_path == null) return;
+        // ziglint-ignore: Z026 -- a stale saved list only delays new tools
+        self.owner.connecting.concurrent(self.owner.io, runSave, .{self}) catch {};
+    }
+
+    fn runSave(self: *Connection) void {
+        const io = self.owner.io;
+        const guard = self.refresh_lock.lockCancelable(io) catch return;
+        defer guard.unlock(io);
+        var arena_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var diagnostics: Diagnostics = .{};
+        var challenge: ?oauth.Challenge = null;
+        var events_failed = false;
+        const options: RequestOptions = .{ .timeout = listing_timeout };
+        // ziglint-ignore: Z026 -- a stale saved list only delays new tools
+        _ = self.fetchListing(arena, options, &diagnostics, arena, &challenge, &events_failed) catch {};
     }
 
     fn refreshReady(self: *Connection, abort: ?*Latch) !registry.Dynamic.RefreshResult {
@@ -2700,7 +2898,7 @@ const Connection = struct {
         abort: ?*Latch,
         diagnostics: *Diagnostics,
     ) !std.json.Value {
-        try self.ensureRunning(abort, diagnostics);
+        try self.ensureReady(abort, diagnostics);
         var challenge: ?oauth.Challenge = null;
         const options: RequestOptions = .{ .abort = abort, .headers = headers, .mid_session = true };
         return self.rpcInner(arena, method, params, options, diagnostics, arena, &challenge);
@@ -2746,7 +2944,7 @@ const Connection = struct {
         const scratch = scratch_state.allocator();
         var ignored: ?oauth.Challenge = null;
         const started = switch (self.protocol) {
-            .session => self.initializeSession(scratch, abort, diagnostics, scratch, &ignored),
+            .session => self.initializeSession(scratch, .{ .abort = abort }, diagnostics, scratch, &ignored),
             .stateless => self.rpcInner(
                 scratch,
                 "server/discover",
@@ -2965,7 +3163,13 @@ const Connection = struct {
         defer guard.unlock(self.owner.io);
         if (try self.currentSession(arena) != null) return;
         var ignored: ?oauth.Challenge = null;
-        _ = self.initializeSession(arena, abort, diagnostics, arena, &ignored) catch |err| return switch (err) {
+        _ = self.initializeSession(
+            arena,
+            .{ .abort = abort },
+            diagnostics,
+            arena,
+            &ignored,
+        ) catch |err| return switch (err) {
             error.OutOfMemory, error.Canceled, error.Aborted => |e| e,
             else => error.Http,
         };
@@ -3001,7 +3205,7 @@ const Connection = struct {
                         }
                     }
                     if (mid_session and !self.has_static_auth) {
-                        self.triggerReauthorize();
+                        self.startLogin(reauthorize, .{self});
                         return error.AuthRequired;
                     }
                     return error.Unauthorized;
@@ -3015,12 +3219,11 @@ const Connection = struct {
     /// Reports whether a login is pending. The login task then owns the session
     /// and the protocol.
     fn isAuthorizing(self: *Connection) bool {
-        const guard = self.owner.slots.lock(self.owner.io);
-        defer guard.unlock(self.owner.io);
-        return guard.value.*[self.index].state == .authorizing;
+        return self.currentState() == .authorizing;
     }
 
-    fn triggerReauthorize(self: *Connection) void {
+    /// Runs `login` in the background unless a login is pending.
+    fn startLogin(self: *Connection, comptime login: anytype, args: anytype) void {
         const should_start = blk: {
             const guard = self.owner.slots.lock(self.owner.io);
             defer guard.unlock(self.owner.io);
@@ -3030,8 +3233,8 @@ const Connection = struct {
             break :blk true;
         };
         if (!should_start) return;
-        self.owner.connecting.concurrent(self.owner.io, Connection.reauthorize, .{self}) catch {
-            self.fail("cannot start re-authentication task");
+        self.owner.connecting.concurrent(self.owner.io, login, args) catch {
+            self.fail("cannot start login task");
         };
     }
 
@@ -3048,7 +3251,7 @@ const Connection = struct {
             st.writeLine(body) catch return failHttp(diagnostics, "stdio server disconnected", .{});
             return;
         }
-        const message: Message = .{ .body = body };
+        const message: Message = .{ .body = body, .timeout = self.owner.connect_timeout };
         _ = try self.sendWithAuthRetry(arena, message, null, diagnostics, false, challenge_arena, challenge_out);
     }
 
@@ -4360,7 +4563,7 @@ const EventSource = struct {
         var diagnostics: Diagnostics = .{};
         var challenge: ?oauth.Challenge = null;
         const options: Connection.RequestOptions = .{ .mid_session = true, .timeout = poll_timeout };
-        self.connection.ensureRunning(null, &diagnostics) catch |err| {
+        self.connection.ensureReady(null, &diagnostics) catch |err| {
             return self.failure(Subscription.Refreshed, arena, &diagnostics, err);
         };
         const listed = self.connection.listAll(
@@ -4372,6 +4575,7 @@ const EventSource = struct {
             &challenge,
         ) catch |err| return self.failure(Subscription.Refreshed, arena, &diagnostics, err);
         try self.connection.setEvents(listed);
+        self.connection.scheduleSave();
         return if (self.mode()) |found| .{ .mode = found } else .gone;
     }
 
@@ -4387,7 +4591,7 @@ const EventSource = struct {
         with_headers.headers = try self.paramHeaders(arena);
         var diagnostics: Diagnostics = .{};
         var challenge: ?oauth.Challenge = null;
-        connection.ensureRunning(null, &diagnostics) catch |err| {
+        connection.ensureReady(null, &diagnostics) catch |err| {
             return self.failure(Reply, arena, &diagnostics, err);
         };
         const reply = connection.request(arena, method, .{
@@ -5898,6 +6102,355 @@ test "the list of an MCP server is saved before the server's settings apply" {
     try deleteListing(arena, io, dir, .{ .url = fake.url() }, fake.url());
 }
 
+const TestCall = struct {
+    abort: Latch = .{},
+
+    fn run(self: *TestCall, arena: Allocator, servers: *Servers, name: []const u8, args: []const u8) !tools.Result {
+        const tool = Servers.lookup(servers, name, .exact) orelse return error.TestUnexpectedResult;
+        const ctx: tools.Context = .{
+            .env = .{ .io = servers.io, .environ = .empty },
+            .call = .{ .abort = &self.abort },
+        };
+        return tool.execute(tool, ctx, arena, args);
+    }
+};
+
+fn savedTools(arena: Allocator, io: Io, servers: *Servers) !usize {
+    const path = servers.connections[0].listing_path orelse return error.TestUnexpectedResult;
+    const listing = try Listing.load(arena, io, path) orelse return 0;
+    return listing.tools.len;
+}
+
+fn expectSavedTools(arena: Allocator, io: Io, servers: *Servers, count: usize) !void {
+    const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(10));
+    while (try savedTools(arena, io, servers) != count) {
+        if (Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) return error.Timeout;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+}
+
+test "an MCP server with a saved tool list connects on the first call and keeps the offered tools" {
+    const io = testing.io;
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.deinit();
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        const first = try connected(io, &fake, null, .{ .listings_dir = tmp.path() });
+        defer first.deinit();
+        try testing.expect(fake.requests().len > 0);
+    }
+    const before = fake.requests().len;
+    var notices: Notices = .{ .io = io };
+    defer notices.deinit();
+    const servers = try connected(io, &fake, notices.notify(), .{ .listings_dir = tmp.path() });
+    defer servers.deinit();
+    try testing.expectEqual(3, (try servers.dynamic().list(servers, arena)).len);
+    try testing.expectEqualStrings("not connected", (try Servers.sourcesDynamic(servers, arena))[0].detail);
+    servers.refreshAllAsync();
+    try testing.expectEqual(before, fake.requests().len);
+
+    {
+        const guard = fake.state.lock(io);
+        defer guard.unlock(io);
+        guard.value.tools_json = "[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}]";
+    }
+    const Search = struct {
+        fn run(gpa: Allocator, target: *Servers) !void {
+            var local: std.heap.ArenaAllocator = .init(gpa);
+            defer local.deinit();
+            var call_state: TestCall = .{};
+            const found = try call_state.run(local.allocator(), target, "work__search", "{\"q\":\"cats\"}");
+            try testing.expect(!found.is_error);
+        }
+    };
+    var other = try io.concurrent(Search.run, .{ testing.allocator, servers });
+    const mine = Search.run(testing.allocator, servers);
+    try other.await(io);
+    try mine;
+    try expectSavedTools(arena, io, servers, 1);
+    try testing.expectEqual(1, std.mem.countScalar(
+        u8,
+        try std.mem.replaceOwned(u8, arena, fake.requests()[before..], "initialize ", "\x00"),
+        0,
+    ));
+    try testing.expectEqual(3, (try servers.dynamic().list(servers, arena)).len);
+    try testing.expectEqual(0, notices.count());
+
+    {
+        const guard = fake.state.lock(io);
+        defer guard.unlock(io);
+        guard.value.tools_json = "[]";
+    }
+    const refreshed = try servers.refresh(arena, "work", null);
+    try testing.expectEqual(3, refreshed.removed);
+    try testing.expectEqual(0, (try servers.dynamic().list(servers, arena)).len);
+    try testing.expectEqual(0, try savedTools(arena, io, servers));
+}
+
+test "a refresh leaves a deferred MCP server alone, and connect connects it" {
+    const io = testing.io;
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.deinit();
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    (try connected(io, &fake, null, .{ .listings_dir = tmp.path() })).deinit();
+    const servers = try connected(io, &fake, null, .{ .listings_dir = tmp.path() });
+    defer servers.deinit();
+    {
+        const guard = fake.state.lock(io);
+        defer guard.unlock(io);
+        guard.value.tools_json = "[{\"name\":\"other\",\"inputSchema\":{\"type\":\"object\"}}]";
+    }
+    const before = fake.requests().len;
+    try testing.expectError(error.NotConnected, servers.refresh(arena, "work", null));
+    try testing.expect(!(try servers.refresh(arena, null, null)).changed);
+    try testing.expectEqual(before, fake.requests().len);
+    try testing.expectError(error.UnknownServer, servers.connect("other"));
+    try servers.connect("work");
+    try testing.expectEqualStrings("3 tools", (try Servers.sourcesDynamic(servers, arena))[0].detail);
+    try expectSavedTools(arena, io, servers, 1);
+}
+
+test "an MCP server connects at startup when defer is false or its events are not saved" {
+    const io = testing.io;
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.deinit();
+    fake.versions = .stateless;
+    fake.events = "[]";
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var server: Server = .{
+        .name = "work",
+        .transport = .{ .http = .{ .url = fake.url() } },
+        .events = &.{},
+    };
+    for ([_]struct { eager: bool = false, events: ?[]const []const u8 = null, connects: bool }{
+        .{ .events = &.{}, .connects = true },
+        .{ .events = &.{}, .connects = false },
+        .{ .connects = true },
+        .{ .connects = false },
+        .{ .eager = true, .connects = true },
+    }) |case| {
+        server.@"defer" = !case.eager;
+        server.events = case.events;
+        const before = fake.requests().len;
+        const servers = try Servers.init(testing.allocator, io, &.{server}, &env, .{ .listings_dir = tmp.path() });
+        defer servers.deinit();
+        servers.start(null);
+        settled(servers);
+        try testing.expectEqual(case.connects, fake.requests().len > before);
+    }
+}
+
+test "an MCP server connects at startup when its settings allow no saved tool" {
+    const io = testing.io;
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.deinit();
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    (try connected(io, &fake, null, .{ .listings_dir = tmp.path() })).deinit();
+    const before = fake.requests().len;
+    const servers = try Servers.init(testing.allocator, io, &.{.{
+        .name = "work",
+        .transport = .{ .http = .{ .url = fake.url() } },
+        .tools = &.{"new"},
+    }}, &env, .{ .listings_dir = tmp.path() });
+    defer servers.deinit();
+    servers.start(null);
+    settled(servers);
+    try testing.expect(fake.requests().len > before);
+}
+
+test "connecting to an MCP server that never replies ends with an error" {
+    const io = testing.io;
+    const address: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var listener = address.listen(io, .{}) catch |err| switch (err) {
+        error.Unexpected => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    defer listener.deinit(io);
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/mcp", .{listener.socket.address.getPort()});
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const servers = try Servers.init(testing.allocator, io, &.{.{
+        .name = "work",
+        .transport = .{ .http = .{ .url = url } },
+    }}, &env, .{ .discover_timeout = .fromMilliseconds(50), .connect_timeout = .fromMilliseconds(50) });
+    defer servers.deinit();
+    servers.start(null);
+    settled(servers);
+    try testing.expectError(error.Http, servers.connect("work"));
+}
+
+test "a failed connection to a deferred MCP server is tried again on the next call" {
+    const io = testing.io;
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.deinit();
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    (try connected(io, &fake, null, .{ .listings_dir = tmp.path() })).deinit();
+    const servers = try connected(io, &fake, null, .{ .listings_dir = tmp.path() });
+    defer servers.deinit();
+    var call_state: TestCall = .{};
+    for ([_]bool{ true, false }) |down| {
+        {
+            const guard = fake.state.lock(io);
+            defer guard.unlock(io);
+            guard.value.down = down;
+        }
+        const result = try call_state.run(arena, servers, "work__search", "{\"q\":\"cats\"}");
+        try testing.expectEqual(down, result.is_error);
+    }
+}
+
+test "an interrupt ends a call that connects a deferred MCP server" {
+    const io = testing.io;
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.deinit();
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    (try connected(io, &fake, null, .{ .listings_dir = tmp.path() })).deinit();
+    fake.versions = .{ .session = .silent };
+    const servers = try connected(io, &fake, null, .{
+        .listings_dir = tmp.path(),
+        .discover_timeout = .fromSeconds(600),
+    });
+    defer servers.deinit();
+    var call_state: TestCall = .{};
+    var task = try io.concurrent(interrupt, .{ io, &call_state.abort });
+    defer task.cancel(io);
+    const result = try call_state.run(arena_state.allocator(), servers, "work__search", "{}");
+    try testing.expectEqualStrings("aborted by user", result.text);
+    try testing.expect(servers.connections[0].isDeferred());
+}
+
+test "a deferred MCP server prompts for a login on a call, not at startup" {
+    const io = testing.io;
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.deinit();
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    (try connected(io, &fake, null, .{ .listings_dir = tmp.path() })).deinit();
+    fake.state.inner.required_token = "acc-1";
+    var notices: Notices = .{ .io = io };
+    defer notices.deinit();
+    const servers = try connected(io, &fake, notices.notify(), .{
+        .listings_dir = tmp.path(),
+        .login_timeout = .fromMilliseconds(50),
+    });
+    defer servers.deinit();
+    try testing.expectEqual(0, notices.count());
+    var call_state: TestCall = .{};
+    for (0..2) |_| {
+        const start = notices.count();
+        const result = try call_state.run(arena, servers, "work__search", "{}");
+        try testing.expect(std.mem.find(u8, result.text, "disconnected (authentication required)") != null);
+        _ = try notices.waitForSubstring("MCP server work requires login: ", start);
+        _ = try notices.waitForSubstring("login timed out; run `jig auth login mcp:work`", start);
+        while (!servers.connections[0].isDeferred()) try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqual(3, (try servers.dynamic().list(servers, arena)).len);
+}
+
+test "an event tool connects a deferred MCP server" {
+    const io = testing.io;
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.deinit();
+    fake.versions = .stateless;
+    fake.events = described_event;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    (try connected(io, &fake, null, .{ .listings_dir = tmp.path() })).deinit();
+    const servers = try connected(io, &fake, null, .{ .listings_dir = tmp.path() });
+    defer servers.deinit();
+    var dir: tools.TestDir = try .init(io);
+    defer dir.deinit();
+    var jobs: tools.Jobs = .init(testing.allocator, io);
+    defer jobs.deinit();
+    dir.jobs = &jobs;
+    dir.registry.dynamic = servers.dynamic();
+    const result = dir.registry.call(dir.context(), dir.arena(), "work__watch_work_done", "{\"q\":\"cats\"}");
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.find(u8, result.details_json, "\"type\":\"event\"") != null);
+}
+
+test "a stdio MCP server with a saved tool list starts on the first call" {
+    const io = testing.io;
+    const script =
+        "echo started >> \"$LOG\"\n" ++
+        "while IFS= read -r line; do\n" ++
+        "  id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n" ++
+        "  case \"$line\" in\n" ++
+        "    *'\"method\":\"initialize\"'*) body='{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}' ;;\n" ++
+        "    *'\"method\":\"tools/list\"'*)\n" ++
+        "      body='{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}' ;;\n" ++
+        "    *'\"method\":\"tools/call\"'*) body='{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}' ;;\n" ++
+        "    *) continue ;;\n" ++
+        "  esac\n" ++
+        "  printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}\\n' \"$id\" \"$body\"\n" ++
+        "done\n";
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const log = try Io.Dir.path.join(arena, &.{ tmp.path(), "log" });
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    for ([_][]const u8{ "started\n", "started\nstarted\n" }, 0..) |started, run| {
+        const servers = try Servers.init(testing.allocator, io, &.{.{
+            .name = "local",
+            .transport = .{ .stdio = .{
+                .command = &.{ "/bin/sh", "-c", script },
+                .env = &.{.{ .name = "LOG", .value = log }},
+            } },
+        }}, &env, .{
+            .listings_dir = tmp.path(),
+            .shutdown_wait = .fromMilliseconds(200),
+            .discover_timeout = .fromMilliseconds(100),
+        });
+        defer servers.deinit();
+        servers.start(null);
+        settled(servers);
+        try testing.expectEqual(1, (try servers.dynamic().list(servers, arena)).len);
+        try testing.expectEqualStrings("started\n", try Io.Dir.cwd().readFileAlloc(io, log, arena, .limited(64)));
+        if (run == 0) continue;
+        var call_state: TestCall = .{};
+        const result = try call_state.run(arena, servers, "local__echo", "{}");
+        try testing.expectEqualStrings("hi", result.text);
+        try testing.expectEqualStrings(started, try Io.Dir.cwd().readFileAlloc(io, log, arena, .limited(64)));
+    }
+}
+
 test "MCP tools of a 2026-07-28 server are listed and called without a session" {
     var fake: FakeServer = undefined;
     try fake.start(testing.io);
@@ -6554,6 +7107,36 @@ test "a changed MCP event list replaces the delivery mode of a type" {
     fake.events = "[]";
     try testing.expectEqual(.gone, try source.refresh(source.ctx, arena));
     try testing.expectEqual(null, event.mode());
+}
+
+test "a changed MCP event list is saved for later sessions" {
+    const io = testing.io;
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.deinit();
+    fake.versions = .stateless;
+    fake.events = "[{\"name\":\"a\",\"delivery\":[\"push\"]}]";
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const servers = try connected(io, &fake, null, .{ .listings_dir = tmp.path() });
+    defer servers.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const connection = &servers.connections[0];
+    const path = connection.listing_path orelse return error.TestUnexpectedResult;
+    fake.events = "[]";
+    var event: EventSource = .{ .connection = connection, .name = "a", .arguments = .null };
+    const source = event.source();
+    try testing.expectEqual(.gone, try source.refresh(source.ctx, arena));
+    const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(5));
+    while (true) {
+        const listing = try Listing.load(arena, io, path) orelse return error.TestUnexpectedResult;
+        const events = listing.events orelse return error.TestUnexpectedResult;
+        if (events.len == 0) break;
+        if (Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) return error.Timeout;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
 }
 
 test "an interrupted call to a 2026-07-28 MCP server closes its request without a cancel notification" {
@@ -7847,11 +8430,7 @@ test "a stdio MCP server that refuses both server/discover and initialize fails 
         try testing.expectEqual(@as(usize, 1), notices.count());
         try testing.expect(!hasProcess(servers));
 
-        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena_state.deinit();
-        var abort: Latch = .{};
-        const refreshed = servers.dynamic().refresh.?(servers, arena_state.allocator(), null, &abort);
-        try testing.expect(std.meta.isError(refreshed));
+        try testing.expect(std.meta.isError(servers.connect(servers.connections[0].name)));
         try testing.expectEqual(@as(u32, 2), StdioPlay.starts);
         try testing.expect(!hasProcess(servers));
     }
@@ -8867,7 +9446,7 @@ test "MCP refresh updates tools live, deduplicates unchanged catalogs, and recla
     try testing.expect(!servers.has_retired.load(.acquire));
 }
 
-test "MCP refresh reconnects a failed server and exposes its tools" {
+test "connect reconnects a failed MCP server and exposes its tools" {
     const io = testing.io;
     var server: FakeServer = undefined;
     try server.start(io);
@@ -8904,10 +9483,8 @@ test "MCP refresh reconnects a failed server and exposes its tools" {
         guard.value.down = false;
     }
 
-    const res = try servers.dynamic().refresh.?(servers, arena, null, &abort);
-    try testing.expect(res.changed);
-    try testing.expectEqual(@as(usize, 1), res.added);
-    try testing.expectEqual(@as(usize, 1), res.total);
+    try testing.expectError(error.NotConnected, servers.refresh(arena, "gw", &abort));
+    try servers.connect(null);
     try testing.expect(servers.dynamic().lookup.?(servers, "gw__recovered", .exact) != null);
 }
 

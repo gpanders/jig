@@ -622,18 +622,15 @@ pub const Core = struct {
         outcome: ActionOutcome = .{ .ok = "" },
     };
 
-    pub const McpRefreshTask = struct {
-        dyn_ctx: *anyopaque,
-        refresh_fn: *const fn (
-            ctx: *anyopaque,
-            arena: std.mem.Allocator,
-            name: ?[]const u8,
-            abort: ?*Latch,
-        ) anyerror!Dynamic.RefreshResult,
+    pub const McpTask = struct {
+        pub const Kind = enum { refresh, connect };
+
+        kind: Kind,
+        dyn: Dynamic,
         server: ?[]u8 = null,
         done: actions.Caller.Done,
 
-        pub fn deinit(self: *McpRefreshTask, gpa: std.mem.Allocator) void {
+        pub fn deinit(self: *McpTask, gpa: std.mem.Allocator) void {
             if (self.server) |name| gpa.free(name);
             gpa.destroy(self);
         }
@@ -4238,15 +4235,28 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .action_ended = .{ .from_worker = true } }) catch unreachable;
     }
 
-    /// Runs `mcp_refresh` on a worker task and posts the outcome back to the loop.
-    pub fn runMcpRefresh(self: *Core, task: *McpRefreshTask) void {
+    /// Runs `mcp_refresh` or `mcp_connect` on a worker task and posts the
+    /// outcome back to the loop.
+    pub fn runMcpTask(self: *Core, task: *McpTask) void {
         defer task.deinit(self.gpa);
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const res = task.refresh_fn(task.dyn_ctx, arena, task.server, null) catch |err| {
+        const outcome: anyerror![]const u8 = switch (task.kind) {
+            .refresh => if (task.dyn.refresh) |refresh|
+                self.refreshServers(arena, task, refresh)
+            else
+                error.Unavailable,
+            .connect => connected: {
+                const run = task.dyn.connect orelse break :connected error.Unavailable;
+                run(task.dyn.ctx, task.server) catch |err| break :connected err;
+                break :connected "";
+            },
+        };
+        const json = outcome catch |err| {
             const msg: []const u8 = switch (err) {
                 error.UnknownServer => "unknown MCP server",
+                error.NotConnected => "MCP server is not connected",
                 error.AuthRequired => "MCP server requires login",
                 error.Canceled, error.Aborted => "cancelled",
                 else => @errorName(err),
@@ -4254,6 +4264,17 @@ pub const Core = struct {
             task.done.call(.{ .err = msg });
             return;
         };
+        task.done.call(.{ .ok = json });
+    }
+
+    /// Returns the result as JSON.
+    fn refreshServers(
+        self: *Core,
+        arena: std.mem.Allocator,
+        task: *const McpTask,
+        refresh: @typeInfo(@FieldType(Dynamic, "refresh")).optional.child,
+    ) anyerror![]const u8 {
+        const res = try refresh(task.dyn.ctx, arena, task.server, null);
         if (!res.changed) {
             const notify = self.notifier();
             var buf: [256]u8 = undefined;
@@ -4265,8 +4286,7 @@ pub const Core = struct {
                     "MCP tools up to date";
             notify.send(notify.ctx, .info, text);
         }
-        const json = std.json.Stringify.valueAlloc(arena, res, .{}) catch "";
-        task.done.call(.{ .ok = json });
+        return std.json.Stringify.valueAlloc(arena, res, .{});
     }
 
     /// Runs a search on a worker task and posts its page to the loop.
@@ -17396,13 +17416,14 @@ test "hidden actions, required param validation, and action_options RPC" {
     }
 }
 
-test "mcp_refresh core action exposes dynamic server choices and refreshes asynchronously" {
+test "mcp_refresh and mcp_connect expose dynamic server choices and run asynchronously" {
     const MockDynamic = struct {
         const Self = @This();
         refreshed_buf: [32]u8 = undefined,
         refreshed_len: usize = 0,
         refreshed_any: bool = false,
         refresh_calls: usize = 0,
+        connected_beta: bool = false,
         reclaim_calls: usize = 0,
 
         fn refreshedName(self: *const Self) ?[]const u8 {
@@ -17447,6 +17468,12 @@ test "mcp_refresh core action exposes dynamic server choices and refreshes async
             return .{ .added = 0, .removed = 0, .total = 3, .changed = false };
         }
 
+        fn connect(ctx: *anyopaque, name: ?[]const u8) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (!std.mem.eql(u8, name orelse "", "beta")) return error.UnknownServer;
+            self.connected_beta = true;
+        }
+
         fn reclaim(ctx: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.reclaim_calls += 1;
@@ -17467,6 +17494,7 @@ test "mcp_refresh core action exposes dynamic server choices and refreshes async
             .list = MockDynamic.list,
             .settle = MockDynamic.settle,
             .refresh = MockDynamic.refresh,
+            .connect = MockDynamic.connect,
             .sources = MockDynamic.sources,
             .reclaim = MockDynamic.reclaim,
         };
@@ -17478,7 +17506,7 @@ test "mcp_refresh core action exposes dynamic server choices and refreshes async
 
         const opt_resp = try harness.call(.{ .action_options = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
-            .name = try testing.allocator.dupe(u8, actions.mcp_refresh.name),
+            .name = try testing.allocator.dupe(u8, actions.mcp_connect.name),
             .param = try testing.allocator.dupe(u8, "server"),
         } });
         try testing.expect(opt_resp.outcome == .result);
@@ -17515,6 +17543,17 @@ test "mcp_refresh core action exposes dynamic server choices and refreshes async
             .name = try testing.allocator.dupe(u8, actions.mcp_refresh.name),
             .args = .{ .text = try testing.allocator.dupe(u8, "{\"server\":\"missing\"}") },
         } }));
+        for ([_]struct { args: []const u8, code: Answered }{
+            .{ .args = "{\"server\":\"missing\"}", .code = .action_failed },
+            .{ .args = "{\"server\":\"beta\"}", .code = .ok },
+        }) |case| {
+            try testing.expectEqual(case.code, try harness.roundTrip(.{ .action_run = .{
+                .agent = try testing.allocator.dupe(u8, harness.core.id),
+                .name = try testing.allocator.dupe(u8, actions.mcp_connect.name),
+                .args = .{ .text = try testing.allocator.dupe(u8, case.args) },
+            } }));
+        }
+        try testing.expect(mock.connected_beta);
         try testing.expect(mock.reclaim_calls > 0);
     }
 }

@@ -179,8 +179,8 @@ pub const compact: Available = .{
     .description = "Summarize earlier conversation",
     .params = &compact_params,
 };
-/// Parameters for the built-in `mcp_refresh` action.
-pub const mcp_refresh_params = [_]Param{.{
+/// Parameters for the built-in `mcp_refresh` and `mcp_connect` actions.
+pub const mcp_server_params = [_]Param{.{
     .name = "server",
     .label = "MCP server",
     .kind = .choice,
@@ -189,12 +189,19 @@ pub const mcp_refresh_params = [_]Param{.{
     .skip_single = true,
     .dynamic = true,
 }};
-/// Refreshes tool catalogs and reconnects failed MCP servers.
+/// Refreshes the tool catalogs of connected MCP servers.
 pub const mcp_refresh: Available = .{
     .name = "mcp_refresh",
     .label = "Refresh MCP",
-    .description = "Refresh tools and reconnect MCP servers",
-    .params = &mcp_refresh_params,
+    .description = "Refresh the tools of connected MCP servers",
+    .params = &mcp_server_params,
+};
+/// Connects MCP servers that are not connected.
+pub const mcp_connect: Available = .{
+    .name = "mcp_connect",
+    .label = "Connect MCP",
+    .description = "Connect to MCP servers or start them",
+    .params = &mcp_server_params,
 };
 /// Stops a running foreground tool call without aborting the step.
 pub const tool_stop: Available = .{
@@ -247,7 +254,13 @@ pub const CompactArgs = struct {
 
 /// Arguments for the built-in `mcp_refresh` action.
 pub const McpRefreshArgs = struct {
-    /// Optional MCP server name to refresh. Omit to refresh all servers.
+    /// Optional MCP server name to refresh. Omit to refresh all connected servers.
+    server: ?[]const u8 = null,
+};
+
+/// Arguments for the built-in `mcp_connect` action.
+pub const McpConnectArgs = struct {
+    /// Optional MCP server name to connect. Omit to connect all servers that are not connected.
     server: ?[]const u8 = null,
 };
 
@@ -283,6 +296,8 @@ pub const CoreArgs = union(enum) {
     compact: CompactArgs,
     /// Arguments for `mcp_refresh`.
     mcp_refresh: McpRefreshArgs,
+    /// Arguments for `mcp_connect`.
+    mcp_connect: McpConnectArgs,
     /// Arguments for `set_transcription_model`.
     set_transcription_model: SetTranscriptionModelArgs,
     /// Arguments for `convert`.
@@ -295,6 +310,8 @@ pub const CoreResult = union(enum) {
     compact,
     /// `mcp_refresh` returns null.
     mcp_refresh,
+    /// `mcp_connect` returns null.
+    mcp_connect,
     /// `set_transcription_model` returns null.
     set_transcription_model,
     /// `convert` returns null when no converter returned a type that the UI accepts.

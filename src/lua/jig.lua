@@ -74,7 +74,7 @@ jig = {}
 ---@field stop fun(options?: jig.StopOptions): string?, string? Stops `options.agent` (defaulting to this context's agent), every busy agent below it, and their jobs, returning the result text (including any returned queued prompts), or nil and an error string.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set.
 ---@field async jig.Async Runs functions concurrently and starts tasks that continue after the callback returns.
----@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core and extension actions available to this agent: `interrupt` while a turn is active, `stop` while the agent or an agent below it runs or has running jobs, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active turn, `compact` while idle with a usable model, `mcp_refresh` while MCP servers are configured, `set_transcription_model` while another transcription model can be selected, `convert` (only UIs can run it) while a converter for a code block language is registered, and actions registered with `jig.action`. Nil when the context has no agent.
+---@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core and extension actions available to this agent: `interrupt` while a turn is active, `stop` while the agent or an agent below it runs or has running jobs, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active turn, `compact` while idle with a usable model, `mcp_refresh` and `mcp_connect` while MCP servers are configured, `set_transcription_model` while another transcription model can be selected, `convert` (only UIs can run it) while a converter for a code block language is registered, and actions registered with `jig.action`. Nil when the context has no agent.
 ---@field calls? jig.RunningCall[] Read-only list of this agent's running calls, in the order they started. Nil when the context has no agent.
 ---@field emit fun(namespace: string, name: string, event?: table): table Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`.
 
@@ -675,11 +675,14 @@ jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 ---@field tools? string[] Raw server tool names to expose. Default exposes all tools.
 ---@field events? string[] Raw server event names to expose, independent of `tools`. Default exposes all events.
 ---@field collapse? boolean Summarize the namespace in the Lua tool description. Defaults to true.
+---@field defer? boolean Connect when an agent first calls one of the tools. Applies once the tool list is saved. `false` connects at startup. Defaults to true.
 ---@field visibility? "both"|"direct"|"lua"|"deferred" Where this server's tools are offered. Defaults to `"lua"`.
 ---@field description? string Short summary of what this server provides. Overrides the server's own `instructions`.
 ---@field icon? string Opaque UI icon name inherited by every tool registered from this server.
 
----MCP servers by name. Jig connects in the background on startup. A request
+---MCP servers by name. Jig connects to a server when an agent first calls one
+---of its tools. It connects in the background on startup if the server has no
+---saved tool list or sets `defer = false`. A request
 ---waits up to 5 seconds for pending connections. Later requests include the
 ---tools of slower servers once they connect. Servers waiting on interactive
 ---OAuth login do not block prompts.

@@ -136,7 +136,8 @@ table.insert(event.options.keys, {
 ```
 
 See [Compaction](configuration.md#compaction).
-- `mcp_refresh` (unbound): available when MCP servers are configured. Refreshes tool catalogs and reconnects failed servers without restarting the core. Accepts `{ server = "<name>" }` to target one server, or omits `server` to refresh all configured servers.
+- `mcp_refresh` (unbound): available when MCP servers are configured. Refreshes the tool catalogs of connected servers without restarting the core. Accepts `{ server = "<name>" }` to target one server, or omits `server` to refresh all connected servers.
+- `mcp_connect` (unbound): available when MCP servers are configured. Connects to a server or starts its command. Accepts `{ server = "<name>" }` to target one server, or omits `server` to connect all servers that are not connected.
 - `set_transcription_model` (unbound): available when a [transcription model](configuration.md#transcription-model) other than the active one can be selected. Selects the model that transcribes voice prompts. Accepts `{ model = "provider/name" }`, or `{ model = "auto" }` for automatic selection.
 - `convert` (hidden): available when an extension registered a [converter](tools-and-hooks.md#converters-jigconverter) for a code block language. UIs run it to show a code block as a diagram. See [Convert code blocks](protocol.md#convert-code-blocks).
 

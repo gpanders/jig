@@ -270,12 +270,14 @@ Configure Model Context Protocol (MCP) servers in `jig.mcp`. Jig supports HTTP a
 
 Each MCP server needs a unique tool namespace. After replacing unsupported characters with underscores, the server name must fit in 61 bytes. It cannot end in an underscore or contain two consecutive underscores. If the name conflicts with a registered tool or namespace, Jig skips that server and reports a notice. Rename its key in `jig.mcp` to resolve the conflict. If two server names normalize to the same namespace, the first in alphabetical order wins.
 
-Jig refreshes MCP tool catalogs without restarting the core in four ways:
+Jig refreshes the tool catalogs of connected MCP servers without restarting the core in four ways:
 
 - Servers that emit `notifications/tools/list_changed` on stdio or an active HTTP response stream trigger a background refresh for that server.
-- An in-place reload refreshes all configured MCP servers in the background.
-- The built-in `mcp_refresh` action refreshes all configured servers or one selected server and reconnects failed servers.
+- An in-place reload refreshes the connected MCP servers and reconnects failed servers in the background.
+- The built-in `mcp_refresh` action refreshes all connected servers or one selected server.
 - Lua scripts in the `lua` tool can call `jig.catalog.refresh(prefix?)` to refresh MCP servers and update `jig.catalog` and `jig.tools` within the same script.
+
+The built-in `mcp_connect` action connects to one selected server, or to all servers that are not connected. For a stdio server, it starts the command.
 
 By default, the `lua` tool lists each MCP namespace and its tool count. Set `collapse = false` on an HTTP or stdio server to include each callable tool's Lua signature. This setting leaves visibility unchanged.
 
@@ -301,6 +303,7 @@ jig.mcp["work"] = {
 - `visibility` sets where the server's tools are offered: `"lua"` (default), `"both"`, `"direct"`, or `"deferred"`.
 - `description` is an optional summary of what the server provides. When omitted, Jig falls back to the `instructions` that the server returns when Jig connects. When the server's tools are offered, Jig includes this text (capped at 4 KiB) under `# tools` in the system prompt.
 - `icon` is an optional opaque UI icon name inherited by every tool registered from this server.
+- `defer` sets when Jig connects to the server. With `true` (default), Jig connects when an agent first calls one of its tools. With `false`, Jig connects at startup. See [Startup and hooks](#startup-and-hooks).
 
 Run `jig auth login mcp:<server>` to authenticate a server configured in `init.lua` from the command line. The command prints the login URL and opens it in the browser that `BROWSER` specifies, or in the default browser. You can also start Jig directly. If an HTTP server returns HTTP 401 without a static `Authorization` header, Jig starts a localhost callback listener and emits a notice with the login URL. Jig does not open a browser automatically. Prompts do not wait while login is pending, and tool calls against the server return `disconnected (authentication required)` until login finishes. The login listener times out after 300 seconds. If the server was connected before, the next tool call starts a new login. If a server returns HTTP 403 with `insufficient_scope`, Jig emits a notice prompting you to run `jig auth login mcp:<server>`. After you complete login, Jig stores credentials in `auth.json` under the server's canonical resource URL, connects the server, and refreshes tokens automatically. Remove stored credentials with `jig auth logout mcp:<server>`.
 
@@ -318,7 +321,7 @@ jig.mcp["github"] = {
 - `env` is optional and supports `${NAME}` expansion. When `jig.sandbox` is set, the sandbox policy filters inherited variables. Jig always passes the variables in `env`. Without a sandbox, the full parent environment is inherited.
 - `cwd` sets the server's working directory. Relative paths resolve from the session working directory. Omit it to use the session working directory.
 - `sandbox` configures sandboxing when `jig.sandbox` is enabled. Omit it or set `true` to inherit the agent's sandbox policy. Pass a sandbox rules table to add server-specific rules. Set `sandbox = false` to disable sandboxing for the server. When `jig.sandbox` is `nil`, stdio servers run unsandboxed. On platforms without kernel sandbox support, stdio servers run without a kernel sandbox, while `env` filtering still applies when `jig.sandbox` is set.
-- `tools`, `events`, `visibility`, and `description` work the same way as for HTTP servers.
+- `tools`, `events`, `visibility`, `defer`, and `description` work the same way as for HTTP servers.
 
 If a stdio server exits during a session, Jig shows any buffered standard error to the user as a notice (without sending it to the model) and restarts the server on the next request, such as a tool call (stopping after 3 consecutive startup failures). On shutdown, Jig closes standard input, sends `SIGTERM`, and then sends `SIGKILL` if the process stays alive.
 
@@ -360,7 +363,11 @@ Events are data from the server and can contain text from other people. Do not t
 
 ### Startup and hooks
 
-Jig connects to MCP servers in the background at startup. A request waits up to 5 seconds for pending connections, and the UI shows "Connecting to MCP servers" during the wait. If a server takes longer, Jig sends the request without that server's tools and does not wait again. Later requests include the tools once the server connects. Servers waiting on interactive OAuth login do not block prompts. If a server fails to connect, Jig reports a notice and continues with available tools. Jig uses MCP version 2026-07-28 with servers that support it and starts a session with `initialize` for older servers. To determine which version a server supports, Jig sends `server/discover` first. For HTTP servers, no reply within 10 seconds falls back to `initialize`. For stdio servers, Jig sends `initialize` after 2 seconds while keeping `server/discover` open so slow-starting servers still negotiate 2026-07-28. If an HTTP server answers HTTP 404 to a request with a session ID, Jig starts a new session and sends the request once more. MCP tool calls run through the same [hooks](tools-and-hooks.md#hooks) as built-in and Lua tools.
+Jig saves each server's tool list in `$XDG_CACHE_HOME/jig/mcp` (default: `~/.cache/jig/mcp`). In later sessions, Jig offers the saved tools at startup without connecting to the server or starting its command. The first call to one of the tools connects to the server and then runs. If the server requires a login, Jig shows the login notice at that time. If the connection fails, the call returns the error, and the next call tries again.
+
+After that first connection, Jig updates the saved list in the background. The current session keeps the tools that it already offers, so that the prompt cache stays valid. To use new tools in the current session, run `mcp_refresh` after the server is connected. It also updates the saved list. Jig ignores a saved list after you change the server's `url`, `headers`, `oauth`, `command`, `env`, or `cwd`. `jig auth logout mcp:<server>` deletes it.
+
+Jig connects at startup to servers without a saved list and to servers with `defer = false`. It connects in the background. A request waits up to 5 seconds for pending connections, and the UI shows "Connecting to MCP servers" during the wait. If a server takes longer, Jig sends the request without that server's tools and does not wait again. Later requests include the tools once the server connects. Servers waiting on interactive OAuth login do not block prompts. If a server fails to connect, Jig reports a notice and continues with available tools. Jig uses MCP version 2026-07-28 with servers that support it and starts a session with `initialize` for older servers. To determine which version a server supports, Jig sends `server/discover` first. For HTTP servers, no reply within 10 seconds falls back to `initialize`. For stdio servers, Jig sends `initialize` after 2 seconds while keeping `server/discover` open so slow-starting servers still negotiate 2026-07-28. If an HTTP server answers HTTP 404 to a request with a session ID, Jig starts a new session and sends the request once more. MCP tool calls run through the same [hooks](tools-and-hooks.md#hooks) as built-in and Lua tools.
 
 ## Compaction
 

@@ -23,6 +23,7 @@ const session_dirs = @import("../session/dirs.zig");
 const Journal = @import("../session/Journal.zig");
 const Converter = @import("../tools/registry.zig").Converter;
 const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
+const Dynamic = @import("../tools/registry.zig").Dynamic;
 const SurfaceViewChange = @import("../tools/registry.zig").SurfaceViewChange;
 const tools = @import("../tools/tools.zig");
 const Agent = @import("Agent.zig");
@@ -3417,12 +3418,14 @@ fn refreshCustomActions(self: *Loop) bool {
 }
 
 /// Contextual core actions that `agent` can run now: `recall`, `send_now`,
-/// `interrupt`, `compact`, `mcp_refresh`, `set_transcription_model`, `convert`,
-/// and `stop`.
+/// `interrupt`, `compact`, `mcp_refresh`, `mcp_connect`,
+/// `set_transcription_model`, `convert`, and `stop`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
-    assert(buffer.len >= 8);
+    assert(buffer.len >= 9);
     var count: usize = 0;
-    const has_mcp_refresh = if (self.core.currentRegistry().dynamic) |dyn| dyn.refresh != null else false;
+    const dynamic = self.core.currentRegistry().dynamic;
+    const has_mcp_refresh = if (dynamic) |dyn| dyn.refresh != null else false;
+    const has_mcp_connect = if (dynamic) |dyn| dyn.connect != null else false;
     const has_transcription_models = self.canSwitchTranscriptionModel();
     if (self.selectionOf(agent).isNone()) {
         if (self.functions > 0) {
@@ -3431,6 +3434,10 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         }
         if (has_mcp_refresh) {
             buffer[count] = actions.mcp_refresh;
+            count += 1;
+        }
+        if (has_mcp_connect) {
+            buffer[count] = actions.mcp_connect;
             count += 1;
         }
         if (has_transcription_models) {
@@ -3466,6 +3473,10 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
     }
     if (has_mcp_refresh) {
         buffer[count] = actions.mcp_refresh;
+        count += 1;
+    }
+    if (has_mcp_connect) {
+        buffer[count] = actions.mcp_connect;
         count += 1;
     }
     if (has_transcription_models) {
@@ -3766,7 +3777,10 @@ fn runNamedAction(
     reply: ?Reply,
 ) ActionRun {
     if (std.mem.eql(u8, name, actions.mcp_refresh.name)) {
-        return self.startMcpRefresh(args_json, reply);
+        return self.startMcpAction(.refresh, args_json, reply);
+    }
+    if (std.mem.eql(u8, name, actions.mcp_connect.name)) {
+        return self.startMcpAction(.connect, args_json, reply);
     }
     if (std.mem.eql(u8, name, actions.convert.name)) {
         return self.convertBlock(agent, args_json, reply orelse return .unknown);
@@ -3814,7 +3828,9 @@ fn runActionOptions(
     args_json: []const u8,
     reply: Reply,
 ) ActionRun {
-    if (std.mem.eql(u8, name, actions.mcp_refresh.name) and std.mem.eql(u8, param, "server")) {
+    const takes_server = std.mem.eql(u8, name, actions.mcp_refresh.name) or
+        std.mem.eql(u8, name, actions.mcp_connect.name);
+    if (takes_server and std.mem.eql(u8, param, "server")) {
         return self.answerMcpServerOptions(reply);
     }
     if (std.mem.eql(u8, name, actions.set_transcription_model.name) and std.mem.eql(u8, param, "model")) {
@@ -3929,34 +3945,32 @@ fn reloadContent(self: *Loop) void {
     self.requested.reload(self.core.gpa, self.core.currentRegistry()) catch self.lose(self.rootAgent(), .actions);
 }
 
-fn startMcpRefresh(self: *Loop, args_json: []const u8, reply: ?Reply) ActionRun {
+fn startMcpAction(self: *Loop, kind: Core.McpTask.Kind, args_json: []const u8, reply: ?Reply) ActionRun {
     const core = self.core;
     const dyn = core.currentRegistry().dynamic orelse return .unknown;
-    const refresh_fn = dyn.refresh orelse return .unknown;
+    const offered = switch (kind) {
+        .refresh => dyn.refresh != null,
+        .connect => dyn.connect != null,
+    };
+    if (!offered) return .unknown;
     const server = parseOptionalServerArg(core.gpa, args_json) catch |err| switch (err) {
         error.Invalid => return .invalid,
         error.OutOfMemory => return .busy,
     };
-    self.runMcpRefresh(dyn.ctx, refresh_fn, server, reply) catch return .busy;
+    self.runMcpAction(kind, dyn, server, reply) catch return .busy;
     return .pending;
 }
 
-/// Starts a worker that refreshes `server`. Takes ownership of `server`.
-fn runMcpRefresh(
-    self: *Loop,
-    dyn_ctx: *anyopaque,
-    refresh_fn: @FieldType(Core.McpRefreshTask, "refresh_fn"),
-    server: ?[]u8,
-    reply: ?Reply,
-) !void {
+/// Starts a worker that runs `kind` for `server`. Takes ownership of `server`.
+fn runMcpAction(self: *Loop, kind: Core.McpTask.Kind, dyn: Dynamic, server: ?[]u8, reply: ?Reply) !void {
     const core = self.core;
     errdefer if (server) |name| core.gpa.free(name);
     const done = try core.actionDoneWorker(reply);
     errdefer core.cancelActionDone(done);
-    const task = try core.gpa.create(Core.McpRefreshTask);
+    const task = try core.gpa.create(Core.McpTask);
     errdefer core.gpa.destroy(task);
-    task.* = .{ .dyn_ctx = dyn_ctx, .refresh_fn = refresh_fn, .server = server, .done = done };
-    try self.workers.start(core.io, Core.runMcpRefresh, .{ core, task });
+    task.* = .{ .kind = kind, .dyn = dyn, .server = server, .done = done };
+    try self.workers.start(core.io, Core.runMcpTask, .{ core, task });
 }
 
 const max_transcribe_workers: u32 = 4;

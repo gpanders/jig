@@ -40,13 +40,15 @@ pub const Dynamic = struct {
     /// Waits for pending dynamic tools until ready, `timeout` expires, or `abort` is set.
     /// Returns the state after the wait.
     settle: *const fn (ctx: *anyopaque, abort: *Latch, timeout: std.Io.Duration) Settled,
-    /// Refreshes one named source, or all sources when `name` is null.
+    /// Refreshes one named source, or all connected sources when `name` is null.
     refresh: ?*const fn (
         ctx: *anyopaque,
         arena: Allocator,
         name: ?[]const u8,
         abort: ?*Latch,
     ) anyerror!RefreshResult = null,
+    /// Connects one named source, or all sources that are not connected when `name` is null.
+    connect: ?*const fn (ctx: *anyopaque, name: ?[]const u8) anyerror!void = null,
     /// Triggers a non-blocking background refresh of all dynamic sources.
     refresh_async: ?*const fn (ctx: *anyopaque) void = null,
     /// Lists configured dynamic sources and their current status details.

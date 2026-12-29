@@ -1728,6 +1728,7 @@ pub const Host = struct {
         events: ?[]const []const u8 = null,
         visibility: tools.Visibility = .lua,
         collapse: bool = true,
+        @"defer": bool = true,
         description: ?[]const u8 = null,
         icon: ?[]const u8 = null,
 
@@ -1779,6 +1780,7 @@ pub const Host = struct {
                 .events = fields.events,
                 .visibility = fields.visibility,
                 .collapse = fields.collapse,
+                .@"defer" = fields.@"defer",
                 .description = fields.description,
                 .icon = fields.icon,
             };
@@ -12308,7 +12310,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
             \\assert(next(jig.mcp) == nil)
             \\jig.mcp.work = { url = "http://localhost:8800/mcp", headers = { authorization = "Bearer ${WORK_TOKEN}" },
             \\  tools = { "search" }, events = { "pipeline.finished" }, visibility = "both", collapse = false,
-            \\  description = "Work tools", icon = "cloud" }
+            \\  defer = false, description = "Work tools", icon = "cloud" }
             \\jig.mcp.docs = { url = "https://example.com/mcp", oauth = { client_id = "cid", client_secret = "${SEC}",
             \\  scopes = { "read", "write" } } }
             \\jig.mcp.gh = { command = { "github-mcp-server", "stdio" }, env = { GITHUB_TOKEN = "${GH}" },
@@ -12318,6 +12320,8 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try testing.expectEqual(3, read.mcp.len);
         try testing.expect(read.mcp[0].collapse);
         try testing.expect(!read.mcp[2].collapse);
+        try testing.expect(read.mcp[0].@"defer");
+        try testing.expect(!read.mcp[2].@"defer");
         try testing.expectEqualStrings("docs", read.mcp[0].name);
         try testing.expectEqual(null, read.mcp[0].tools);
         try testing.expectEqual(null, read.mcp[0].events);

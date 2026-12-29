@@ -28,7 +28,9 @@ Compaction runs in three cases: before a request when the conversation is too cl
 
 ## MCP servers
 
-An MCP server provides tools over HTTP or standard input and output. jig connects to all configured servers in parallel when the core starts. A request waits up to 5 seconds for these connections. A new tool list invalidates the provider's prompt cache, so a short wait costs less than adding the tools one request later. The limit prevents a server that does not respond from blocking the agent. After one wait reaches the limit, later requests do not wait. They include the tools of a slower server once it connects.
+An MCP server provides tools over HTTP or standard input and output. jig saves the tool list of each server on disk. A later core offers the saved tools without connecting. The first call to one of the tools connects to the server and then runs, so the agent does not lose a turn. An unused server costs no process and shows no login prompt. The list can be out of date. The first connection saves a new list for later cores, and the current core keeps the tools it offers, because a new tool list invalidates the provider's prompt cache.
+
+A server without a saved list connects when the core starts, in parallel with the others. The `defer = false` setting does the same for a server that must always be ready. A request waits up to 5 seconds for these connections. Adding tools later also invalidates the prompt cache, so a short wait costs less than adding the tools one request later. The limit prevents a server that does not respond from blocking the agent. After one wait reaches the limit, later requests do not wait. They include the tools of a slower server once it connects.
 
 MCP has two generations of its protocol. Older servers keep a session, which begins with a handshake. Since version 2026-07-28, there is no session, and each request carries everything the server needs. jig asks each server which versions it supports and uses the newer protocol when it can.
 
@@ -38,6 +40,6 @@ A server that needs a login does not block prompts. jig shows a notice with the 
 
 MCP tools are visible only through the `lua` tool by default (section 8). A model can use a large server without its schemas in every request.
 
-Tool catalogs can also refresh without restarting the core. A server's `notifications/tools/list_changed` notification on stdio or an active HTTP stream refreshes that server in the background, an in-place reload refreshes all servers in the background, the `mcp_refresh` action refreshes or reconnects servers on demand, and `jig.catalog.refresh` refreshes from inside a `lua` tool script. Each connection swaps in a new catalog snapshot only when the tool list changes, and older snapshots are freed at quiescent core safe points so active turns and scripts keep valid tool pointers.
+Tool catalogs can also refresh without restarting the core. A server's `notifications/tools/list_changed` notification on stdio or an active HTTP stream refreshes that server in the background, an in-place reload refreshes connected servers in the background, the `mcp_refresh` action refreshes them on demand, and `jig.catalog.refresh` refreshes from inside a `lua` tool script. Each connection swaps in a new catalog snapshot only when the tool list changes, and older snapshots are freed at quiescent core safe points so active turns and scripts keep valid tool pointers.
 
 The provider interface is in [provider.zig](providers/provider.zig). The HTTP client is in [http.zig](net/http.zig). MCP is in [mcp.zig](tools/mcp.zig). Compaction is in [compaction.zig](core/compaction.zig).

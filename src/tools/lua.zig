@@ -3518,6 +3518,7 @@ const Runner = struct {
             if (err == error.OutOfMemory) return lua.outOfMemory(state);
             const msg: []const u8 = switch (err) {
                 error.UnknownServer => "unknown MCP server",
+                error.NotConnected => "MCP server is not connected; a call to one of its tools connects it",
                 error.AuthRequired => "MCP server requires login",
                 error.Aborted, error.Canceled => "aborted",
                 else => @errorName(err),
