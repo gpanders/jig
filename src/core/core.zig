@@ -4452,9 +4452,15 @@ pub const Core = struct {
             .clock = .awake,
         } };
         if (cancel.abort.wait(self.io, timeout)) return;
-        self.events.putUncancelable(self.io, .{ .idle_compress_fired = .{
-            .generation = generation,
-        } }) catch unreachable;
+        self.postTimer(.{ .idle_compress_fired = .{ .generation = generation } });
+    }
+
+    /// Posts the event of a timer that fired, unless the timer's task is canceled first.
+    fn postTimer(self: *Core, event: Event) void {
+        self.events.put(self.io, event) catch |err| switch (err) {
+            error.Canceled => {},
+            error.Closed => unreachable,
+        };
     }
 
     pub fn quiescentGraceWorker(self: *Core, generation: u64, wait_ns: u64, cancel: *WarmCancel) void {
@@ -4464,7 +4470,7 @@ pub const Core = struct {
             .clock = .awake,
         } };
         if (cancel.abort.wait(self.io, timeout)) return;
-        self.events.putUncancelable(self.io, .{ .quiescent_grace_expired = generation }) catch unreachable;
+        self.postTimer(.{ .quiescent_grace_expired = generation });
     }
 
     /// Posts `work_time_expired` after `wait_ns` unless `cancel` is set first.
@@ -4475,7 +4481,7 @@ pub const Core = struct {
             .clock = .awake,
         } };
         if (cancel.abort.wait(self.io, timeout)) return;
-        self.events.putUncancelable(self.io, .{ .work_time_expired = generation }) catch unreachable;
+        self.postTimer(.{ .work_time_expired = generation });
     }
 
     const WarmUsageCapture = struct {
@@ -32747,6 +32753,36 @@ test "agent_update cwd succeeds while idle cache warming is waiting and disarms 
 
         try std.Io.sleep(io, .fromSeconds(400), .awake);
         try testing.expectEqual(@as(usize, 1), harness.script.count());
+    }
+}
+
+test "a timer that fired ends on cancel while the event queue is full" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        const core = try Core.init(testing.allocator, io, testOptions(&.{}));
+        defer core.deinit();
+
+        inline for (.{
+            Core.idleCompressWaitWorker,
+            Core.quiescentGraceWorker,
+            Core.workTimeWorker,
+        }) |worker| {
+            var buffer: [1]Core.Event = undefined;
+            const events = core.events;
+            core.events = .init(&core.doorbell, &buffer);
+            defer core.events = events;
+            try core.events.put(io, .published);
+
+            const cancel = try Core.WarmCancel.create(core.gpa);
+            defer cancel.release(core.gpa);
+            var group: std.Io.Group = .init;
+            try group.concurrent(io, worker, .{ core, 1, 1, cancel });
+            try io.sleep(.fromSeconds(1), .awake);
+            cancel.cancel(io);
+            group.cancel(io);
+        }
     }
 }
 

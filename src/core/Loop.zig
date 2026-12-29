@@ -2185,9 +2185,7 @@ pub fn main(core: *Core, root: *Session) void {
     self.disarmWorkTimer();
     self.disarmQuiescentGrace();
     self.warm_workers.await(core.io);
-    self.idle_group.await(core.io) catch |err| switch (err) {
-        error.Canceled => unreachable,
-    };
+    self.idle_group.cancel(core.io);
     self.workers.await(core.io);
     self.quiescent_workers.await(core.io);
     self.flushAllVars();
@@ -4986,12 +4984,13 @@ fn restart(self: *Loop) void {
     self.disarmCacheWarm();
     self.disarmIdleCompress();
     self.disarmWorkTimer();
+    const grace_running = self.quiescent_grace.cancel != null;
+    self.disarmQuiescentGrace();
     self.warm_workers.await(self.core.io);
-    self.idle_group.await(self.core.io) catch |err| switch (err) {
-        error.Canceled => unreachable,
-    };
+    self.idle_group.cancel(self.core.io);
     const err = replace.run(replace.ctx, kept, model, current.wanted, restart_id);
     self.syncWorkTimer();
+    if (grace_running) self.armQuiescentGrace();
     self.clearRestartState();
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
 }
