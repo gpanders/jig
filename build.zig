@@ -664,6 +664,7 @@ const mbedtls_sources = [_][]const u8{
     "psa_util.c",
     "rsa.c",
     "rsa_alt_helpers.c",
+    "sha1.c",
     "sha256.c",
     "sha512.c",
     "ssl_ciphersuites.c",

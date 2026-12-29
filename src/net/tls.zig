@@ -13,6 +13,7 @@ const std = @import("std");
 const c = @import("mbedtls_c");
 
 const Locked = @import("../base/locked.zig").Locked;
+const logging = @import("../base/log.zig");
 const workaround = @import("../base/workaround.zig");
 const helpers = @import("../testing.zig");
 
@@ -25,6 +26,8 @@ const Io = std.Io;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const assert = std.debug.assert;
+
+const log = logging.Scoped(.tls);
 
 const host_name_len_max: usize = 255;
 
@@ -96,6 +99,7 @@ pub const TrustStore = struct {
         const der_bytes = try bundle.bytes.toOwnedSlice(gpa);
         self.der_bytes = der_bytes;
 
+        var skipped: u32 = 0;
         var it = bundle.map.valueIterator();
         while (it.next()) |offset_ptr| {
             const offset = offset_ptr.*;
@@ -106,8 +110,11 @@ pub const TrustStore = struct {
                 self.loaded_count += 1;
             } else if (rc == c.MBEDTLS_ERR_X509_ALLOC_FAILED) {
                 return error.OutOfMemory;
+            } else {
+                skipped += 1;
             }
         }
+        if (skipped > 0) log.warn("{d} system root certificates cannot be read", .{skipped});
 
         if (extra_pem_path) |path| if (path.len > 0) {
             try self.appendPemFile(gpa, io, path);
@@ -1068,6 +1075,49 @@ const test_p521_key_pem: [:0]const u8 =
     \\
 ;
 
+const test_sha1_root_pem: [:0]const u8 =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBfjCCASWgAwIBAgIUDyyqfEbDMR56TL6cyNMOEWA08A8wCQYHKoZIzj0EATAd
+    \\MRswGQYDVQQDDBJUZXN0IFNIQS0xIFJvb3QgQ0EwIBcNMjYxMjI5MTQzMTE2WhgP
+    \\MjEwMDEyMDExNDMxMTZaMB0xGzAZBgNVBAMMElRlc3QgU0hBLTEgUm9vdCBDQTBZ
+    \\MBMGByqGSM49AgEGCCqGSM49AwEHA0IABFFQZ3WIutNtdRf9XuB9LOdJ8l2Fsej4
+    \\owO+0DjGPaCzpo2zxN2ro0Y/o08652c080ThylB7NHZ0LMs3sACwNeajQjBAMA8G
+    \\A1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMB0GA1UdDgQWBBR7GdffEiST
+    \\v8FdRKtOEU3gpwCjtDAJBgcqhkjOPQQBA0gAMEUCIFmA3ovEwp2jHX1xtj2i/7oD
+    \\H8aQCUAkAW+Hi/VVLolKAiEA+N7/0P/IY0MDVq+R8W1v6corn9vbUJ00SWvg2pbc
+    \\hKM=
+    \\-----END CERTIFICATE-----
+    \\
+;
+
+const test_sha1_leaf_pem: [:0]const u8 =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBYTCCAQegAwIBAgIBBzAJBgcqhkjOPQQBMB0xGzAZBgNVBAMMElRlc3QgU0hB
+    \\LTEgUm9vdCBDQTAgFw0yNjEyMjkxNDMxMTZaGA8yMTAwMTIwMTE0MzExNlowFDES
+    \\MBAGA1UEAwwJbG9jYWxob3N0MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEGNTndnAu
+    \\LNAwkYxEy83Xrxq9NlE78pXA41jSLBTz42n48rBnIEGfmZF/FZ+4UTMiv6p2pzNl
+    \\Di/irGEFvprnobVlUjXQ8Fpw0j0uM+c6JWDU5yPjsnZfbIb2DvHSh29noyMwITAJ
+    \\BgNVHRMEAjAAMBQGA1UdEQQNMAuCCWxvY2FsaG9zdDAJBgcqhkjOPQQBA0kAMEYC
+    \\IQCGTB4HkUzKfukv2nkuwL90JJfH6oMAhJhDliLJO7nBdwIhAOfmRlYP+NdRQyQx
+    \\XMPo71TJtDazmVuaHbzsWmPioNRW
+    \\-----END CERTIFICATE-----
+    \\
+;
+
+const test_sha256_leaf_pem: [:0]const u8 =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBYjCCAQigAwIBAgIBBzAKBggqhkjOPQQDAjAdMRswGQYDVQQDDBJUZXN0IFNI
+    \\QS0xIFJvb3QgQ0EwIBcNMjYxMjI5MTQzMTE2WhgPMjEwMDEyMDExNDMxMTZaMBQx
+    \\EjAQBgNVBAMMCWxvY2FsaG9zdDB2MBAGByqGSM49AgEGBSuBBAAiA2IABBjU53Zw
+    \\LizQMJGMRMvN168avTZRO/KVwONY0iwU8+Np+PKwZyBBn5mRfxWfuFEzIr+qdqcz
+    \\ZQ4v4qxhBb6a56G1ZVI10PBacNI9LjPnOiVg1Ocj47J2X2yG9g7x0odvZ6MjMCEw
+    \\CQYDVR0TBAIwADAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwIDSAAw
+    \\RQIhAJ+z9dhy9DTRaqCLcy9r4roupa3Mu0lBKXUH32rOZ3HFAiBXa2R/fP/RQ+KW
+    \\wqsiOIPswnJykhGYd/YqfEzRsvtFVQ==
+    \\-----END CERTIFICATE-----
+    \\
+;
+
 fn testHandshake(
     io: Io,
     trust: *const TrustStore,
@@ -1151,6 +1201,18 @@ test "Stream verifies P-521 root with P-384 and P-521 leaves and rejects bad cer
             testHandshake(testing.io, case.trust, case.host, case.leaf, test_p384_key_pem),
         );
     }
+}
+
+test "a root signed with SHA-1 is trusted, and a leaf signed with SHA-1 is not" {
+    var trust: TrustStore = undefined;
+    try trust.initPem(test_sha1_root_pem);
+    defer trust.deinit(testing.allocator);
+
+    try testHandshake(testing.io, &trust, "localhost", test_sha256_leaf_pem, test_p384_key_pem);
+    try testing.expectError(
+        error.CertificateVerifyFailed,
+        testHandshake(testing.io, &trust, "localhost", test_sha1_leaf_pem, test_p384_key_pem),
+    );
 }
 
 test "TrustStore loads host OS root certificates and extra PEM file" {
