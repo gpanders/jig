@@ -1539,27 +1539,13 @@ pub const Transcript = struct {
                 tool.scroll = 0;
                 self.gpa.free(result.call_id);
                 tool.summary.deinit(self.gpa);
-                tool.expanded.deinit(self.gpa);
-                if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
                 tool.streaming = false;
                 tool.state = if (result.is_error) .failed else .ok;
                 if (!isRunning(tool)) self.removeRunning(tool);
                 tool.ended_ms = result.time;
                 if (tool.job_status == null) tool.elapsed_ms = result.elapsed_ms;
                 tool.summary = result.summary;
-                self.gpa.free(tool.pictures);
-                tool.pictures = self.pictures(result.body) catch &.{};
-                ui_content.deinitBody(self.gpa, tool.source);
-                tool.source = self.keepBody(result.body);
-                tool.highlight_gen = null;
-                body_view.Section.deinitSections(self.gpa, tool.sections);
-                tool.sections = &.{};
-                tool.folds.retain(self.gpa, tool.source, ToolResult.result_root);
-                tool.tabs.retain(self.gpa, tool.source, ToolResult.result_root);
-                tool.expanded = .{};
-                tool.tokens = &.{};
-                tool.markdown = false;
-                self.prunePartInput();
+                self.setResult(tool, result.body);
             },
             .post => |post| self.addPost(.{
                 .name = post.name,
@@ -2360,7 +2346,7 @@ pub const Transcript = struct {
         };
         if (isRunning(tool)) self.addRunning(tool) else self.removeRunning(tool);
         const has_body = status != null and result.len > 0;
-        if (has_body) self.setJobBody(tool, result);
+        if (has_body) self.setResult(tool, ui_content.dupeBody(self.gpa, result) catch &.{});
         tool.revision +%= 1;
         if (has_body) self.drainSyntaxNotice();
     }
@@ -2680,7 +2666,7 @@ pub const Transcript = struct {
         if (elapsed_ms) |ms| tool.elapsed_ms = ms;
         if (!isRunning(tool)) self.removeRunning(tool);
         if (result.len > 0) {
-            self.setJobBody(tool, result);
+            self.setResult(tool, ui_content.dupeBody(self.gpa, result) catch &.{});
         } else if (tool.output.items.len > 0) {
             self.setJobPlain(tool, tool.output.items);
         }
@@ -2690,40 +2676,30 @@ pub const Transcript = struct {
         if (result.len > 0) self.drainSyntaxNotice();
     }
 
-    fn setJobBody(self: *Transcript, tool: *ToolResult, body: ui_content.Body) void {
-        tool.folds.retain(self.gpa, body, ToolResult.result_root);
-        tool.tabs.retain(self.gpa, body, ToolResult.result_root);
-        const rendered = body_view.renderFolded(self.gpa, self.languages, body, .{
-            .folds = &tool.folds,
-            .tabs = &tool.tabs,
-            .root = ToolResult.result_root,
-        }) catch return;
-        tool.expanded.deinit(self.gpa);
-        if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
+    /// Replaces the result that `tool` shows with `body`, and takes ownership of it.
+    fn setResult(self: *Transcript, tool: *ToolResult, body: ui_content.Body) void {
+        self.gpa.free(tool.pictures);
+        tool.pictures = self.pictures(body) catch &.{};
         ui_content.deinitBody(self.gpa, tool.source);
-        tool.source = if (folding.anyInteractive(body)) ui_content.dupeBody(self.gpa, body) catch &.{} else &.{};
+        tool.source = self.keepBody(body);
+        tool.folds.retain(self.gpa, tool.source, ToolResult.result_root);
+        tool.tabs.retain(self.gpa, tool.source, ToolResult.result_root);
+        tool.highlight_gen = null;
         body_view.Section.deinitSections(self.gpa, tool.sections);
-        tool.sections = rendered.sections;
-        tool.expanded = rendered.block;
-        tool.tokens = rendered.tokens;
-        tool.markdown = rendered.markdown;
+        tool.sections = &.{};
+        tool.expanded.deinit(self.gpa);
+        tool.expanded = .{};
+        if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
+        tool.tokens = &.{};
+        tool.markdown = false;
         self.structure_generation +%= 1;
         self.prunePartInput();
     }
 
     fn setJobPlain(self: *Transcript, tool: *ToolResult, text: []const u8) void {
         const block = ui_content.Block.init(self.gpa, &.{.{ .text = text }}) catch return;
-        tool.expanded.deinit(self.gpa);
-        if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
-        ui_content.deinitBody(self.gpa, tool.source);
-        tool.source = &.{};
-        body_view.Section.deinitSections(self.gpa, tool.sections);
-        tool.sections = &.{};
-        tool.tokens = &.{};
+        self.setResult(tool, &.{});
         tool.expanded = block;
-        tool.markdown = false;
-        self.structure_generation +%= 1;
-        self.prunePartInput();
     }
 
     /// Finds the call with `call_id`, opens its enclosing tool group (if any)
@@ -3961,6 +3937,7 @@ test "syntax notice during job updates does not invalidate tool pointer" {
         .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = "job-start-body" } }} },
     }};
     transcript.startJob("call-2", .completed, job_body_1, null, null);
+    transcript.highlight(0);
     try testing.expectEqualStrings("job-start-body", transcript.findToolResult("call-2").?.expanded.text);
 
     transcript.items.shrinkAndFree(gpa, transcript.items.items.len);
@@ -3969,7 +3946,33 @@ test "syntax notice during job updates does not invalidate tool pointer" {
         .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = "job-end-body" } }} },
     }};
     transcript.endJob("call-2", .completed, job_body_2, null);
+    transcript.highlight(0);
     try testing.expectEqualStrings("job-end-body", transcript.findToolResult("call-2").?.expanded.text);
+}
+
+test "the result of a background job replaces the pictures of its call" {
+    const gpa = testing.allocator;
+    const tiny_png =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const body: ui_content.Body = &.{.{ .bundle = .{ .entries = &.{
+        .{ .mime = "image/png", .value = .{ .text = tiny_png } },
+        .{ .mime = ui_content.mime_plain, .value = .{ .text = "a chart" } },
+    } } }};
+    const plain: ui_content.Body = &.{.{
+        .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = "done" } }} },
+    }};
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    transcript.apply(try makeCall(gpa, "call-1"));
+    const tool = transcript.findToolResult("call-1").?;
+
+    transcript.startJob("call-1", null, &.{}, 0, null);
+    transcript.endJob("call-1", .completed, body, null);
+    try testing.expectEqual(1, tool.pictures.len);
+    transcript.startJob("call-1", .completed, plain, null, null);
+    try testing.expectEqual(0, tool.pictures.len);
+    transcript.startJob("call-1", .completed, body, null, null);
+    try testing.expectEqual(1, tool.pictures.len);
 }
 
 test "tool_call OOM at every insertTool tripwire point frees call.body without double-free or leak" {
