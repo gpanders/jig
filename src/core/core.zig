@@ -12027,7 +12027,7 @@ test "latched restart waits for all attached UIs to receive restarting before ex
     }
 }
 
-test "restart during a tool-call step waits for tool results and logs resume in journal" {
+test "restart during a tool-call step waits for its results and resumes the run if it fails" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -12037,7 +12037,8 @@ test "restart during a tool-call step waits for tool results and logs resume in 
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, "20261202T190000-01234567", tmp.path());
 
-        var restart: FailingRestart = .{ .io = io };
+        var exec: std.Io.Event = .unset;
+        var restart: FailingRestart = .{ .io = io, .release = &exec };
         var options = testOptions(&.{});
         options.session_id = "20261202T190000-01234567";
         options.session_dir = tmp.dir;
@@ -12050,9 +12051,10 @@ test "restart during a tool-call step waits for tool results and logs resume in 
                 .finish = .tool_calls,
                 .hold = true,
             },
-            .{ .text = &.{"should not run before restart"} },
+            .{ .text = &.{"continued"} },
         }, options);
         defer harness.deinit();
+        defer exec.set(io);
 
         try harness.submit("go");
         try harness.log.waitFor(.reply_started, 1);
@@ -12067,6 +12069,9 @@ test "restart during a tool-call step waits for tool results and logs resume in 
         try testing.expect(restart.asked);
         try testing.expect(try journalResumeRun(harness.core.root.journal.?));
         try testing.expect(harness.script.answered(1) == null);
+
+        exec.set(io);
+        try harness.script.waitForCount(2);
     }
 }
 

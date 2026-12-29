@@ -2254,7 +2254,7 @@ fn drop(self: *Loop, serial: u32) void {
             self.restarting_marks.clearRetainingCapacity();
             self.restarting_requester = null;
             self.core.restart.?.cancel(self.core.restart.?.ctx);
-            self.clearRestartState(true);
+            self.clearRestartState();
         } else if (self.restarting_marks.items.len == 0) {
             self.restarting_requester = null;
             self.restart();
@@ -4534,7 +4534,7 @@ fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
         .cancel => {
             if (self.restart_forced) return self.fail(reply, .busy);
             if (self.restart_pending) {
-                self.clearRestartState(true);
+                self.clearRestartState();
                 self.broadcastUis(.{ .restart_pending = .none }, null);
             }
             self.answer(reply, .{ .restart = .cancelled });
@@ -4564,7 +4564,7 @@ fn handleRestartExec(self: *Loop, reply: Reply, force: bool) void {
         self.core.jobs.setWatchSafeWait(true);
         self.core.jobs.prepare();
         if (self.core.jobs.preparationFailed()) {
-            self.clearRestartState(true);
+            self.clearRestartState();
             self.sendNotice(.err, "cannot restart: a background job could not save its state");
             return self.fail(reply, .restart_failed);
         }
@@ -4824,7 +4824,7 @@ fn maybeSignalRestartYield(self: *Loop) void {
 fn tryPendingRestart(self: *Loop) void {
     if (!self.restart_pending or self.isRestarting() or self.tree.stopping) return;
     if (!self.restart_forced and self.core.jobs.preparationFailed()) {
-        self.clearRestartState(true);
+        self.clearRestartState();
         self.broadcastUis(.{ .restart_pending = .none }, null);
         return self.sendNotice(.err, "cannot restart: a job failed to save its next step");
     }
@@ -4843,7 +4843,7 @@ fn beginRestart(self: *Loop, reply: ?Reply) void {
     self.core.jobs.setRestartYield(false);
     self.flushPendingForRestart() catch |err| {
         const had_pending = self.restart_broadcast_state != .none;
-        self.clearRestartState(true);
+        self.clearRestartState();
         if (had_pending) self.broadcastUis(.{ .restart_pending = .none }, null);
         if (reply) |direct| self.fail(direct, .restart_failed);
         var buffer: [128]u8 = undefined;
@@ -4971,7 +4971,7 @@ fn restart(self: *Loop) void {
     const replace = self.core.restart.?;
     if (!self.atSafePoint()) {
         replace.cancel(replace.ctx);
-        self.clearRestartState(false);
+        self.clearRestartState();
         return self.sendNotice(.err, "cannot restart: busy");
     }
     const current = self.selection();
@@ -4980,7 +4980,7 @@ fn restart(self: *Loop) void {
     const kept = if (self.core.recorded() and has_file) self.core.id else "";
     const restart_id = if (kept.len > 0) self.recordRestartJournals() catch |err| {
         replace.cancel(replace.ctx);
-        self.clearRestartState(true);
+        self.clearRestartState();
         return self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
     } else null;
     self.disarmCacheWarm();
@@ -4992,7 +4992,7 @@ fn restart(self: *Loop) void {
     };
     const err = replace.run(replace.ctx, kept, model, current.wanted, restart_id);
     self.syncWorkTimer();
-    self.clearRestartState(false);
+    self.clearRestartState();
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
 }
 
@@ -5050,7 +5050,8 @@ fn continuingJobs(self: *Loop, arena: Allocator, agent: *const Node) Allocator.E
     return jobs;
 }
 
-fn clearRestartState(self: *Loop, resume_paused: bool) void {
+/// Ends a restart that does not happen. Agents that paused for it continue.
+fn clearRestartState(self: *Loop) void {
     self.restart_pending = false;
     self.restart_forced = false;
     self.restart_broadcast_state = .none;
@@ -5070,8 +5071,8 @@ fn clearRestartState(self: *Loop, resume_paused: bool) void {
     while (all.next()) |agent| {
         const was_flushed = agent.machine().resume_pending;
         agent.resume_on_restart = false;
-        self.advanceAgent(agent, .{ .unpause = resume_paused });
-        if (was_flushed) self.advanceAgent(agent, .{ .resume_turn = resume_paused });
+        self.advanceAgent(agent, .unpause);
+        if (was_flushed) self.advanceAgent(agent, .{ .resume_turn = true });
     }
     self.syncAllIdleCompress();
 }

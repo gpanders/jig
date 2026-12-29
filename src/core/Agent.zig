@@ -111,7 +111,7 @@ pub const Event = union(enum) {
     /// without a new user prompt.
     resume_turn: bool,
     /// The restart was cancelled. When true, resume a turn that paused for it.
-    unpause: bool,
+    unpause,
     /// `take_input` failed for lack of memory. The loop skipped the commands
     /// after it.
     out_of_memory,
@@ -222,7 +222,7 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
                 self.start(out);
             }
         },
-        .unpause => |resume_paused| self.unpause(resume_paused, out),
+        .unpause => self.unpause(out),
         .out_of_memory => switch (self.state) {
             .starting => {
                 self.out_of_memory = true;
@@ -258,13 +258,13 @@ fn applyHooksRan(self: *Agent, hooks: @FieldType(Event, "hooks_ran"), out: *Comm
     }
 }
 
-fn unpause(self: *Agent, resume_paused: bool, out: *Commands) void {
+fn unpause(self: *Agent, out: *Commands) void {
     const was_paused = self.paused_for_restart;
     self.pausing = false;
     self.paused_for_restart = false;
     if (!self.mayStart()) return;
     if (self.hasInput()) return self.start(out);
-    if (resume_paused and was_paused and self.mayStartAgain()) self.start(out);
+    if (was_paused and self.mayStartAgain()) self.start(out);
 }
 
 fn requestStop(self: *Agent) void {
@@ -795,7 +795,7 @@ test "unpausing starts a turn for the prompts queued during a restart" {
     try expectSteps(&agent, &.{
         .{ .pause_for_restart, &.{} },
         .{ .{ .prompted = 1 }, &.{} },
-        .{ .{ .unpause = false }, &started },
+        .{ .unpause, &started },
     });
     try testing.expect(!agent.pausing);
 
@@ -803,7 +803,7 @@ test "unpausing starts a turn for the prompts queued during a restart" {
     try expectSteps(&waking_event, &.{
         .{ .pause_for_restart, &.{} },
         .{ .event_added, &.{} },
-        .{ .{ .unpause = false }, &started },
+        .{ .unpause, &started },
     });
     try testing.expect(!waking_event.pausing);
 }
