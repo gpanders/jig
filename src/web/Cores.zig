@@ -6,6 +6,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const Locked = @import("../base/locked.zig").Locked;
+const owned = @import("../base/owned.zig");
 const tripwire = @import("../base/tripwire.zig");
 const protocol = @import("../protocol/protocol.zig");
 const wire = @import("../protocol/wire.zig");
@@ -13,6 +14,8 @@ const runtime = @import("../runtime/runtime.zig");
 const session_dirs = @import("../session/dirs.zig");
 const session_list = @import("../session/list.zig");
 const helpers = @import("../testing.zig");
+
+const stop_timeout_ms = 5_000;
 
 pub const Settle = enum { restart, end };
 
@@ -768,52 +771,12 @@ pub fn unloadSession(
 }
 
 fn stopLiveSocket(gpa: Allocator, io: Io, socket_path: []const u8) error{ NotLoaded, Failed }!void {
-    const address = runtime.unixAddress(socket_path) catch return error.NotLoaded;
-    const stream = address.connect(io) catch return error.NotLoaded;
-    defer stream.close(io);
-
-    var write_buf: [256]u8 = undefined;
-    var writer = stream.writer(io, &write_buf);
-    wire.writeRequest(&writer.interface, .{ .id = 1, .method = .{ .attach = .{
-        .version = protocol.version,
-        .name = "web",
-    } } }) catch
-        return error.Failed;
-    writer.interface.flush() catch return error.Failed;
-
-    var read_buf: [4096]u8 = undefined;
-    var reader = stream.reader(io, &read_buf);
-    var line: Io.Writer.Allocating = .init(gpa);
-    defer line.deinit();
-    while (true) {
-        line.clearRetainingCapacity();
-        _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(1024 * 1024)) catch
-            return error.Failed;
-        _ = reader.interface.takeByte() catch return error.Failed;
-        if (responseId(gpa, line.written()) == 1) break;
-    }
-
-    wire.writeRequest(&writer.interface, .{ .id = 2, .method = .stop }) catch return error.Failed;
-    writer.interface.flush() catch return error.Failed;
-    while (true) {
-        line.clearRetainingCapacity();
-        _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(64 * 1024)) catch break;
-        _ = reader.interface.takeByte() catch break;
-        if (responseId(gpa, line.written()) == 2) break;
-    }
-}
-
-fn responseId(gpa: Allocator, raw: []const u8) ?u64 {
-    const Envelope = struct { id: ?u64 = null };
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const parsed = std.json.parseFromSliceLeaky(
-        Envelope,
-        arena_state.allocator(),
-        raw,
-        .{ .ignore_unknown_fields = true },
-    ) catch return null;
-    return parsed.id;
+    const result = runtime.request(gpa, io, socket_path, .stop, stop_timeout_ms) catch |err| return switch (err) {
+        error.Unreachable => error.NotLoaded,
+        error.Disconnected => {},
+        else => error.Failed,
+    };
+    owned.deinit(gpa, result);
 }
 
 pub fn settleSession(self: *Cores, sock_path: []const u8, sid: []const u8, was_spawned: bool) Settle {
@@ -1203,23 +1166,22 @@ test "Cores.startCore cleans up spawned core when started.append fails" {
     try testing.expect(!cores.running());
 }
 
-/// Answers the attach and the stop request of one client on `server`.
-fn serveStop(io: Io, server: *Io.net.Server, stopped: *bool) !void {
+/// Answers the `stop` request of one client on `server`, or holds the
+/// connection without an answer until canceled.
+fn serveStop(io: Io, server: *Io.net.Server, answers: bool) !void {
     const stream = try server.accept(io);
     defer stream.close(io);
     var in_buffer: [256]u8 = undefined;
     var reader = stream.reader(io, &in_buffer);
+    const line = try reader.interface.takeDelimiterInclusive('\n');
+    const request = try wire.readRequest(testing.allocator, line);
+    defer request.deinit(testing.allocator);
+    if (!answers) return io.sleep(.fromSeconds(60), .awake);
+    try testing.expectEqual(.stop, std.meta.activeTag(request.method));
     var out_buffer: [256]u8 = undefined;
     var writer = stream.writer(io, &out_buffer);
-    for ([_]protocol.Response.Outcome{
-        .{ .result = .{ .attach = .{ .snapshot = .{ .session = .{ .model = "", .cwd = "/" } } } } },
-        .{ .result = .stop },
-    }, 1..) |outcome, id| {
-        _ = try reader.interface.takeDelimiterInclusive('\n');
-        try wire.writeMessage(&writer.interface, .{ .response = .{ .id = @intCast(id), .outcome = outcome } });
-        try writer.interface.flush();
-    }
-    stopped.* = true;
+    try wire.writeMessage(&writer.interface, .{ .response = .{ .id = request.id, .outcome = .{ .result = .stop } } });
+    try writer.interface.flush();
 }
 
 fn checkStopLiveSocket(io: Io, dir: []const u8) !void {
@@ -1227,17 +1189,31 @@ fn checkStopLiveSocket(io: Io, dir: []const u8) !void {
     const path = try std.mem.print(&buffer, "{s}/sock", .{dir});
     var server = try (try runtime.unixAddress(path)).listen(io, .{});
     defer server.deinit(io);
-    var stopped = false;
-    var serving = try io.concurrent(serveStop, .{ io, &server, &stopped });
+    var serving = try io.concurrent(serveStop, .{ io, &server, true });
     defer serving.cancel(io) catch {};
 
     try stopLiveSocket(testing.allocator, io, path);
     try serving.await(io);
-    try testing.expect(stopped);
 }
 
-test "stopping a live core sends attach and stop and waits for both responses" {
+test "a live core is stopped without an attach" {
     try helpers.Sim.onRealAndSimulated(testing.io, checkStopLiveSocket);
+}
+
+test "stopping a live core that does not answer fails after a timeout" {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{});
+    defer sim.deinit();
+    const io = try sim.io(0);
+    try Io.Dir.cwd().createDirPath(io, "run");
+    var server = try (try runtime.unixAddress("run/sock")).listen(io, .{});
+    defer server.deinit(io);
+    var serving = try io.concurrent(serveStop, .{ io, &server, false });
+    defer serving.cancel(io) catch {};
+
+    const start = Io.Clock.awake.now(io);
+    try testing.expectError(error.Failed, stopLiveSocket(testing.allocator, io, "run/sock"));
+    try testing.expect(start.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 10_000);
 }
 
 const unsaved_id = "20260102T030405-0123abcd";
@@ -1385,16 +1361,12 @@ test "Cores: concurrent unloadSession and resolveTarget do not race" {
                 var reader = stream.reader(io_inner, &in_buffer);
                 var out_buffer: [256]u8 = undefined;
                 var writer = stream.writer(io_inner, &out_buffer);
-                _ = reader.interface.takeDelimiterInclusive('\n') catch continue;
-                const attach_out: protocol.Response.Outcome = .{
-                    .result = .{ .attach = .{ .snapshot = .{ .session = .{ .model = "", .cwd = "/" } } } },
-                };
-                wire.writeMessage(&writer.interface, .{ .response = .{ .id = 1, .outcome = attach_out } }) catch return;
-                writer.interface.flush() catch return;
-                _ = reader.interface.takeDelimiterInclusive('\n') catch return;
+                const line = reader.interface.takeDelimiterInclusive('\n') catch continue;
+                const request = wire.readRequest(testing.allocator, line) catch return;
+                defer request.deinit(testing.allocator);
                 wire.writeMessage(
                     &writer.interface,
-                    .{ .response = .{ .id = 2, .outcome = .{ .result = .stop } } },
+                    .{ .response = .{ .id = request.id, .outcome = .{ .result = .stop } } },
                 ) catch return;
                 writer.interface.flush() catch return;
                 did_stop.* = true;

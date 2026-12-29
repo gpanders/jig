@@ -227,7 +227,7 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 | `GET /events` | Streams core messages to one UI client. |
 | `POST /rpc` | Sends one protocol request from a UI client to its core. |
 | `POST /open` | Makes sure that a core runs a session. |
-| `POST /unload` | Stops a proxy-started core for a session. |
+| `POST /unload` | Stops the live core for a session. |
 | `GET /sessions` | Lists saved and live sessions. |
 | `DELETE /sessions` | Permanently removes a saved, inactive session. |
 | `GET /search` | Searches saved session transcripts by text. |

@@ -1216,7 +1216,7 @@ fn cmdEvents(ctx: *Context, args: []const []const u8) !u8 {
 
     var timed_out: std.atomic.Value(bool) = .init(false);
     var timer: ?Io.Future(void) = if (wait_timeout) |ms|
-        ctx.io.concurrent(client.hangUpAfter, .{ ctx.io, opened.conn.stream, ms, &timed_out }) catch null
+        ctx.io.concurrent(runtime.hangUpAfter, .{ ctx.io, opened.conn.stream, ms, &timed_out }) catch null
     else
         null;
     defer if (timer) |*t| t.cancel(ctx.io);

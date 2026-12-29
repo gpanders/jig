@@ -104,6 +104,91 @@ pub fn readPid(io: Io, root: []const u8) ?u32 {
     return if (pid == 0) null else pid;
 }
 
+pub const RequestError = Allocator.Error || Io.ConcurrentError || error{
+    /// No core accepts connections on the socket.
+    Unreachable,
+    /// The connection ended before the response.
+    Disconnected,
+    Timeout,
+    /// The core answered with an error.
+    Refused,
+    /// The core sent a line that is not a message.
+    Invalid,
+};
+
+/// Connects to the core that listens on `socket`, sends one request, and
+/// returns its result. The caller owns the result.
+pub fn request(
+    gpa: Allocator,
+    io: Io,
+    socket: []const u8,
+    method: protocol.Request.Method,
+    timeout_ms: u64,
+) RequestError!protocol.Response.Result {
+    const address = unixAddress(socket) catch return error.Unreachable;
+    const stream = address.connect(io) catch return error.Unreachable;
+    defer stream.close(io);
+    var timed_out: std.atomic.Value(bool) = .init(false);
+    var timer = try io.concurrent(hangUpAfter, .{ io, stream, timeout_ms, &timed_out });
+    defer timer.cancel(io);
+    return exchange(gpa, io, stream, method) catch |err| if (timed_out.load(.acquire)) error.Timeout else err;
+}
+
+const only_request: protocol.RequestId = 0;
+
+fn exchange(
+    gpa: Allocator,
+    io: Io,
+    stream: net.Stream,
+    method: protocol.Request.Method,
+) RequestError!protocol.Response.Result {
+    var out_buffer: [256]u8 = undefined;
+    var writer = stream.writer(io, &out_buffer);
+    wire.writeRequest(&writer.interface, .{ .id = only_request, .method = method }) catch return error.Disconnected;
+    writer.interface.flush() catch return error.Disconnected;
+
+    var tag = std.meta.activeTag(method);
+    var in_buffer: [4096]u8 = undefined;
+    var reader = stream.reader(io, &in_buffer);
+    var line: Io.Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    while (wire.readLine(&reader.interface, &line, wire.max_line_bytes) catch |err| return switch (err) {
+        error.ReadFailed => error.Disconnected,
+        error.LineTooLong => error.Invalid,
+        error.OutOfMemory => error.OutOfMemory,
+    }) |text| {
+        const message = try wire.readMessage(gpa, text, .{ .ctx = &tag, .of = methodOf });
+        if (message == .response and message.response.id == only_request) switch (message.response.outcome) {
+            .result => |result| return result,
+            .err => {
+                message.deinit(gpa);
+                return error.Refused;
+            },
+        };
+        message.deinit(gpa);
+    }
+    return error.Disconnected;
+}
+
+fn methodOf(ctx: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(protocol.Request.Method) {
+    const tag: *const std.meta.Tag(protocol.Request.Method) = @ptrCast(@alignCast(ctx orelse return null));
+    return if (id == only_request) tag.* else null;
+}
+
+/// Shuts `stream` down after `timeout_ms`, which ends a read that waits on it.
+/// Sets `timed_out` first.
+pub fn hangUpAfter(
+    io: Io,
+    stream: net.Stream,
+    timeout_ms: u64,
+    timed_out: *std.atomic.Value(bool),
+) void {
+    io.sleep(.fromMilliseconds(@intCast(@min(timeout_ms, std.math.maxInt(i64)))), .awake) catch return;
+    timed_out.store(true, .release);
+    // ziglint-ignore: Z026 -- the connection may have ended already
+    stream.shutdown(io, .both) catch {};
+}
+
 /// Waits until the core that listens on `socket` has exited and released its
 /// session. Returns false if it still runs after `timeout_ms`. Returns true at
 /// once when no process id is stored next to the socket.
@@ -271,10 +356,10 @@ pub const Socket = struct {
         var in_buffer: [4096]u8 = undefined;
         var reader = stream.reader(self.io, &in_buffer);
         const line = readLine(arena, &reader.interface) catch return;
-        const request = wire.readRequest(arena, line) catch return;
-        if (request.method != .sandbox_run) if (self.options.ui) |ui| return ui.serve(ui.ctx, line, stream, &reader);
+        const incoming = wire.readRequest(arena, line) catch return;
+        if (incoming.method != .sandbox_run) if (self.options.ui) |ui| return ui.serve(ui.ctx, line, stream, &reader);
         var abandoned: Abandoned = .{};
-        const outcome: protocol.Response.Outcome = switch (request.method) {
+        const outcome: protocol.Response.Outcome = switch (incoming.method) {
             .sandbox_run => |check| outcome: {
                 const decider = self.options.decider orelse break :outcome .{
                     .err = .{ .code = .unsupported, .message = "no command of the core has rules" },
@@ -294,7 +379,7 @@ pub const Socket = struct {
         if (abandoned.isSet()) return;
         var out_buffer: [4096]u8 = undefined;
         var writer = stream.writer(self.io, &out_buffer);
-        wire.writeMessage(&writer.interface, .{ .response = .{ .id = request.id, .outcome = outcome } }) catch return;
+        wire.writeMessage(&writer.interface, .{ .response = .{ .id = incoming.id, .outcome = outcome } }) catch return;
         writer.interface.flush() catch return;
     }
 

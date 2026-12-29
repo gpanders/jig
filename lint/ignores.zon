@@ -2,7 +2,6 @@
     .baseline = .{
         .{ .path = "app/attach.zig", .bare = 2 },
         .{ .path = "app/child.zig", .bare = 14 },
-        .{ .path = "app/client.zig", .bare = 1 },
         .{ .path = "app/remote.zig", .bare = 5 },
         .{ .path = "app/serve.zig", .bare = 1 },
         .{ .path = "base/Latch.zig", .bare = 1 },
@@ -23,7 +22,6 @@
         .{ .path = "runtime/runtime.zig", .bare = 4 },
         .{ .path = "sandbox/denials.zig", .bare = 3 },
         .{ .path = "sandbox/shims.zig", .bare = 3 },
-        .{ .path = "session/list.zig", .bare = 1 },
         .{ .path = "tools/bash.zig", .bare = 6 },
         .{ .path = "tools/job.zig", .bare = 4 },
         .{ .path = "tools/lua.zig", .bare = 1 },

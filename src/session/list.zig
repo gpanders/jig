@@ -259,12 +259,14 @@ const probe_timeout_ms = 250;
 /// Connects to `socket_path`, sends a single `status` request with `req`, and
 /// returns the parsed `Status`. Returns null if the core is unreachable or slow.
 pub fn probeStatus(gpa: Allocator, io: Io, socket_path: []const u8, req: protocol.StatusRequest) ?protocol.Status {
-    const address = runtime.unixAddress(socket_path) catch return null;
-    const stream = address.connect(io) catch return null;
-    defer stream.close(io);
-    var timer = io.concurrent(hangUpLate, .{ io, stream }) catch return null;
-    defer timer.cancel(io);
-    return askStatus(gpa, io, stream, req);
+    const result = runtime.request(gpa, io, socket_path, .{ .status = req }, probe_timeout_ms) catch return null;
+    switch (result) {
+        .status => |status| return status,
+        else => {
+            owned.deinit(gpa, result);
+            return null;
+        },
+    }
 }
 
 /// Connects to `socket_path`, sends a single `status` request, and returns the
@@ -277,75 +279,20 @@ pub fn probeSocket(gpa: Allocator, io: Io, socket_path: []const u8) ?protocol.Se
     return info;
 }
 
-/// Shuts `stream` down after the probe timeout, which ends a read that waits on it.
-fn hangUpLate(io: Io, stream: Io.net.Stream) void {
-    io.sleep(.fromMilliseconds(probe_timeout_ms), .awake) catch return;
-    // ziglint-ignore: Z026
-    stream.shutdown(io, .both) catch {};
-}
-
-fn askStatus(
-    gpa: Allocator,
-    io: Io,
-    stream: Io.net.Stream,
-    req: protocol.StatusRequest,
-) ?protocol.Status {
-    var write_buf: [256]u8 = undefined;
-    var writer = stream.writer(io, &write_buf);
-    wire.writeRequest(&writer.interface, .{ .id = 0, .method = .{ .status = req } }) catch return null;
-    writer.interface.flush() catch return null;
-
-    var read_buf: [4096]u8 = undefined;
-    var reader = stream.reader(io, &read_buf);
-    var line: Io.Writer.Allocating = .init(gpa);
-    defer line.deinit();
-    _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(64 * 1024)) catch return null;
-    _ = reader.interface.takeByte() catch return null;
-
-    const methods: wire.Methods = .{ .of = probeMethod };
-    const message = wire.readMessage(gpa, line.written(), methods) catch return null;
-    switch (message) {
-        .response => |resp| switch (resp.outcome) {
-            .result => |res| switch (res) {
-                .status => |result| return result,
-                else => {
-                    message.deinit(gpa);
-                    return null;
-                },
-            },
-            .err => {
-                message.deinit(gpa);
-                return null;
-            },
-        },
-        else => {
-            message.deinit(gpa);
-            return null;
-        },
-    }
-}
-
-fn probeMethod(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(protocol.Request.Method) {
-    return if (id == 0) .status else null;
-}
-
 const testing = std.testing;
 
-/// Answers one `status` request on `server` with a session id, or holds the
+/// Answers one `status` request on `server` with `status`, or holds the
 /// connection without an answer until canceled.
-fn serveStatus(io: Io, server: *Io.net.Server, answers: bool) !void {
+fn serveStatus(io: Io, server: *Io.net.Server, status: ?protocol.Status) !void {
     const stream = try server.accept(io);
     defer stream.close(io);
     var in_buffer: [256]u8 = undefined;
     var reader = stream.reader(io, &in_buffer);
     _ = try reader.interface.takeDelimiterInclusive('\n');
-    if (!answers) {
-        try io.sleep(.fromSeconds(60), .awake);
-        return;
-    }
+    const answer = status orelse return io.sleep(.fromSeconds(60), .awake);
     var out_buffer: [256]u8 = undefined;
     var writer = stream.writer(io, &out_buffer);
-    const outcome: protocol.Response.Outcome = .{ .result = .{ .status = .{ .session = .{ .id = "s1" } } } };
+    const outcome: protocol.Response.Outcome = .{ .result = .{ .status = answer } };
     try wire.writeMessage(&writer.interface, .{ .response = .{ .id = 0, .outcome = outcome } });
     try writer.interface.flush();
 }
@@ -355,15 +302,23 @@ fn checkProbe(io: Io, dir: []const u8) !void {
     const path = try std.mem.print(&buffer, "{s}/sock", .{dir});
     var server = try (try runtime.unixAddress(path)).listen(io, .{});
     defer server.deinit(io);
-    var serving = try io.concurrent(serveStatus, .{ io, &server, true });
+    const filler: [70_000]u8 = @splat('x');
+    const vars = "{\"a\":\"" ++ filler ++ "\"}";
+    var serving = try io.concurrent(serveStatus, .{ io, &server, .{
+        .session = .{ .id = "s1" },
+        .vars = .{ .text = vars },
+    } });
     defer serving.cancel(io) catch {};
 
-    const info = probeSocket(testing.allocator, io, path) orelse return error.TestUnexpectedResult;
-    defer info.deinit(testing.allocator);
-    try testing.expectEqualStrings("s1", info.id);
+    const status = probeStatus(testing.allocator, io, path, .{ .vars = true }) orelse
+        return error.TestUnexpectedResult;
+    defer status.deinit(testing.allocator);
+    try testing.expectEqualStrings("s1", status.session.id);
+    const got = status.vars orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(vars, got.text);
 }
 
-test "a probe returns the status of a core that answers" {
+test "a probe returns the status of a core with large variables" {
     try helpers.Sim.onRealAndSimulated(testing.io, checkProbe);
 }
 
@@ -375,7 +330,7 @@ test "a probe of a core that does not answer gives up after its timeout" {
     try Io.Dir.cwd().createDirPath(io, "run");
     var server = try (try runtime.unixAddress("run/sock")).listen(io, .{});
     defer server.deinit(io);
-    var serving = try io.concurrent(serveStatus, .{ io, &server, false });
+    var serving = try io.concurrent(serveStatus, .{ io, &server, null });
     defer serving.cancel(io) catch {};
 
     const start = Io.Clock.awake.now(io);

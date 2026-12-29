@@ -255,7 +255,7 @@ pub const Conn = struct {
         out.clearRetainingCapacity();
         var timed_out: std.atomic.Value(bool) = .init(false);
         var timer: ?Io.Future(void) = if (timeout_ms) |ms|
-            self.io.concurrent(hangUpAfter, .{ self.io, self.stream, ms, &timed_out }) catch null
+            self.io.concurrent(runtime.hangUpAfter, .{ self.io, self.stream, ms, &timed_out }) catch null
         else
             null;
         defer if (timer) |*t| t.cancel(self.io);
@@ -339,7 +339,7 @@ pub const Conn = struct {
 
         var timed_out: std.atomic.Value(bool) = .init(false);
         var timer: ?Io.Future(void) = if (timeout_ms) |ms|
-            self.io.concurrent(hangUpAfter, .{ self.io, self.stream, ms, &timed_out }) catch null
+            self.io.concurrent(runtime.hangUpAfter, .{ self.io, self.stream, ms, &timed_out }) catch null
         else
             null;
         defer if (timer) |*t| t.cancel(self.io);
@@ -444,7 +444,7 @@ pub const Conn = struct {
 
         var timed_out: std.atomic.Value(bool) = .init(false);
         var timer: ?Io.Future(void) = if (timeout_ms) |ms|
-            self.io.concurrent(hangUpAfter, .{ self.io, self.stream, ms, &timed_out }) catch null
+            self.io.concurrent(runtime.hangUpAfter, .{ self.io, self.stream, ms, &timed_out }) catch null
         else
             null;
         defer if (timer) |*t| t.cancel(self.io);
@@ -477,18 +477,6 @@ fn matchesResponseId(arena: Allocator, raw: []const u8, id: protocol.RequestId) 
     const env = std.json.parseFromSliceLeaky(Envelope, arena, raw, .{ .ignore_unknown_fields = true }) catch
         return false;
     return env.id == id;
-}
-
-pub fn hangUpAfter(
-    io: Io,
-    stream: Io.net.Stream,
-    timeout_ms: u64,
-    timed_out: *std.atomic.Value(bool),
-) void {
-    io.sleep(.fromMilliseconds(@intCast(@min(timeout_ms, std.math.maxInt(i64)))), .awake) catch return;
-    timed_out.store(true, .release);
-    // ziglint-ignore: Z026
-    stream.shutdown(io, .both) catch {};
 }
 
 /// Probes one live socket for its `SessionInfo` within `timeout_ms`.
@@ -649,7 +637,7 @@ pub fn replayTurns(
 
     var timed_out: std.atomic.Value(bool) = .init(false);
     var timer: ?Io.Future(void) = if (timeout_ms) |ms|
-        conn.io.concurrent(hangUpAfter, .{ conn.io, conn.stream, ms, &timed_out }) catch null
+        conn.io.concurrent(runtime.hangUpAfter, .{ conn.io, conn.stream, ms, &timed_out }) catch null
     else
         null;
     defer if (timer) |*t| t.cancel(conn.io);
@@ -960,7 +948,7 @@ pub fn waitUntil(
 
     var timed_out: std.atomic.Value(bool) = .init(false);
     var timer: ?Io.Future(void) = if (timeout_ms) |ms|
-        conn.io.concurrent(hangUpAfter, .{ conn.io, conn.stream, ms, &timed_out }) catch null
+        conn.io.concurrent(runtime.hangUpAfter, .{ conn.io, conn.stream, ms, &timed_out }) catch null
     else
         null;
     defer if (timer) |*t| t.cancel(conn.io);
