@@ -202,7 +202,7 @@ function define() {
       if (key === this.#drawn) return;
       this.#drawn = key;
       const cell = { width: type.width, height: parseFloat(lineHeight) };
-      this.#canvas.innerHTML = mermaid.render(this.textContent, cols, cell, type.measure) ?? "";
+      this.#canvas.innerHTML = mermaid.render(this.textContent, cols, cell, type.measure, this.hasAttribute("partial")) ?? "";
     }
   }
   customElements.define("jig-diagram", DiagramElement);

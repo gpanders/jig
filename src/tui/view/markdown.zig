@@ -192,7 +192,7 @@ const Converted = struct {
         var ctx = self.ctx;
         ctx.origin = null;
         if (std.mem.eql(u8, mime, protocol_content.mime_mermaid)) {
-            return view_diagram.parseWidget(arena, text, ctx.theme, .{
+            return view_diagram.parseWidget(arena, text, .{}, ctx.theme, .{
                 .cache = ctx.diagrams,
                 .palette = ctx.palette,
             });
@@ -428,7 +428,9 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
                 return converted.widget();
             };
             if (std.ascii.eqlIgnoreCase(info_trimmed, "mermaid") and end > 0) {
-                if (try view_diagram.parseWidget(arena, text.text, theme, .{
+                if (try view_diagram.parseWidget(arena, text.text, .{
+                    .partial = !code.closed and !ctx.complete,
+                }, theme, .{
                     .cache = ctx.diagrams,
                     .palette = ctx.palette,
                 })) |diagram_widget| {

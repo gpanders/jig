@@ -30,18 +30,25 @@ pub const Diagram = union(enum) {
     }
 };
 
+pub const Options = struct {
+    /// Whether more text can follow, so that the last line may be incomplete.
+    partial: bool = false,
+};
+
 /// Parses a `flowchart`, `graph`, `stateDiagram`, `stateDiagram-v2`, or
 /// `sequenceDiagram`. Returns null for any other type, an empty diagram, or a
-/// diagram that exceeds a limit. Skips statements that it does not support.
-/// The result borrows from `source`.
-pub fn parse(arena: Allocator, source: []const u8) Allocator.Error!?Diagram {
+/// diagram that exceeds a limit. A flowchart with a statement that is not
+/// understood also has no result. The other types skip such statements. The
+/// result borrows from `source`.
+pub fn parse(arena: Allocator, source: []const u8, options: Options) Allocator.Error!?Diagram {
     if (source.len > lex.input_bytes_max) return null;
     var lines: lex.Lines = .init(source);
     const line = lines.next() orelse return null;
     const header = std.mem.trimEnd(u8, line, "; \t");
     const word = lex.firstWord(header);
     if (std.mem.eql(u8, word, "flowchart") or std.mem.eql(u8, word, "graph")) {
-        return .{ .graph = (try flowchart.parse(arena, header[word.len..], &lines)) orelse return null };
+        const parsed = try flowchart.parse(arena, header[word.len..], &lines, options.partial);
+        return .{ .graph = parsed orelse return null };
     }
     if (std.mem.eql(u8, word, "stateDiagram") or std.mem.eql(u8, word, "stateDiagram-v2")) {
         return .{ .graph = (try state.parse(arena, &lines)) orelse return null };
@@ -67,14 +74,14 @@ test "other diagram types, empty diagrams, and large input have no result" {
         "",                "pie title Pets\n  \"Dogs\" : 10",  "flowchart TB\n", "flowchart XX\n  A --> B",
         "stateDiagram-v2", "sequenceDiagram\n  loop x\n  end", large,
     }) |source| {
-        try testing.expectEqual(null, try parse(arena.allocator(), source));
+        try testing.expectEqual(null, try parse(arena.allocator(), source, .{}));
     }
 }
 
 fn parseOnly(comptime header: []const u8) fn (Allocator, []const u8) anyerror!void {
     return struct {
         fn call(arena: Allocator, text: []const u8) anyerror!void {
-            _ = try parse(arena, try std.mem.concat(arena, u8, &.{ header, "\n", text }));
+            _ = try parse(arena, try std.mem.concat(arena, u8, &.{ header, "\n", text }), .{});
         }
     }.call;
 }
@@ -104,7 +111,7 @@ test "fuzz: any text parses, lays out, and draws" {
             const source = buffer[0..smith.slice(&buffer)];
             var arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena.deinit();
-            const diagram = (try parse(arena.allocator(), source)) orelse return;
+            const diagram = (try parse(arena.allocator(), source, .{ .partial = true })) orelse return;
             for ([_]u16{ 20, 80 }) |cols| {
                 const drawn = try diagram.layout(arena.allocator(), cols, &measureBytes);
                 try drawn.check();

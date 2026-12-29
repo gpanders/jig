@@ -433,8 +433,8 @@ const Layout = struct {
                 .points = route.points.items,
                 .axis = route.axis,
                 .stroke = edge.stroke,
-                .start = if (edge.heads == .both) .arrow else .none,
-                .end = if (edge.heads == .none) .none else .arrow,
+                .start = edge.start,
+                .end = edge.end,
                 .reach = if (route.loop == null) 0 else if (route.axis == .horizontal) loop_cols - 1 else loop_rows,
             };
             if (route.loop != null) continue;
@@ -1246,7 +1246,7 @@ fn layoutTest(arena: Allocator, source: []const u8, cols: u16) !drawing.Drawing 
     var lines: lex.Lines = .init(source);
     const header = lines.next() orelse return error.TestUnexpectedResult;
     const value = if (std.mem.startsWith(u8, header, "flowchart"))
-        (try flowchart.parse(arena, header["flowchart".len..], &lines)) orelse return error.TestUnexpectedResult
+        (try flowchart.parse(arena, header["flowchart".len..], &lines, false)) orelse return error.TestUnexpectedResult
     else
         (try state.parse(arena, &lines)) orelse return error.TestUnexpectedResult;
     const drawn = try compute(arena, &value, cols, &measureBytes);

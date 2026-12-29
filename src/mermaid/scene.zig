@@ -278,6 +278,7 @@ const Scene = struct {
         return switch (head) {
             .arrow => head_length * (1 - head_notch) * self.scale,
             .open => 1.2 * self.scale,
+            .circle => 2 * head_half * self.scale,
             .none, .cross => 0,
         };
     }
@@ -385,6 +386,11 @@ const Scene = struct {
                 .steps = try self.arena.dupe(Step, &.{ .{ .move = left }, .{ .line = tip }, .{ .line = right } }),
                 .stroke = stroke,
             }),
+            .circle => {
+                const center = shift(tip, direction, -half);
+                const rect: PixelRect = .{ .x = center.x - half, .y = center.y - half, .w = 2 * half, .h = 2 * half };
+                try self.add(.{ .steps = try self.rounded(rect, half, half), .fill = paint });
+            },
             .cross => {
                 const above: Point = .{ .x = left.x + direction.x * 2 * half, .y = left.y + direction.y * 2 * half };
                 const below: Point = .{ .x = right.x + direction.x * 2 * half, .y = right.y + direction.y * 2 * half };

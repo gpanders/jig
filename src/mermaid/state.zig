@@ -156,7 +156,7 @@ fn parseNote(builder: *Builder, text: []const u8, lines: *lex.Lines) Allocator.E
         .source = .{ .node = state },
         .target = .{ .node = note },
         .stroke = .dashed,
-        .heads = .none,
+        .end = .none,
     });
 }
 
@@ -261,7 +261,7 @@ test "a state diagram has choices, forks, and notes" {
     try testing.expectEqual(graph.Shape.note, parsed.nodes[2].shape);
     try testing.expectEqualStrings("Compares the hash", parsed.nodes[2].lines[0]);
     try testing.expectEqual(2, parsed.nodes[3].lines.len);
-    try testing.expectEqual(graph.Heads.none, parsed.edges[1].heads);
+    try testing.expectEqual(.none, parsed.edges[1].end);
     try testing.expectEqual(5, parsed.nodes.len);
 }
 

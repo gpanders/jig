@@ -28,6 +28,14 @@ test("an unsupported diagram has no SVG", () => {
   assert.equal(render(""), null);
 });
 
+test("an incomplete last line hides a flowchart only when the source is complete", () => {
+  const source = "flowchart LR\n  A --> B\n  B --> C[op";
+  const draw = (partial: boolean) => mermaid.render(source, 80, { width: 8, height: 18 }, (text) => text.length, partial);
+  assert.match(draw(true)!, />A</);
+  assert.equal(draw(false), null);
+  assert.match(renderMarkdownBlocks(`\`\`\`mermaid\n${source}`)[0], /^<jig-diagram partial>/);
+});
+
 test("the text of a diagram cannot add markup", () => {
   const svg = render('flowchart LR\n  A["<img src=x onerror=alert(1)>"] --> B');
   assert.doesNotMatch(svg!, /<img/);

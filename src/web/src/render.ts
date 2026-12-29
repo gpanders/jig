@@ -514,10 +514,9 @@ function codeBlockHtml(language: string, text: string, closed: boolean): string 
     ? `<pre class="block code">${lines.join("\n")}</pre>`
     : `<pre><code>${escapeHtml(text)}</code></pre>`;
   const lang = language.toLowerCase();
-  if (convertible.has(lang)) {
-    return `<jig-diagram lang="${escapeAttr(lang)}"${closed ? "" : " partial"}>${html}</jig-diagram>`;
-  }
-  return lang === "mermaid" ? `<jig-diagram>${html}</jig-diagram>` : html;
+  const partial = closed ? "" : " partial";
+  if (convertible.has(lang)) return `<jig-diagram lang="${escapeAttr(lang)}"${partial}>${html}</jig-diagram>`;
+  return lang === "mermaid" ? `<jig-diagram${partial}>${html}</jig-diagram>` : html;
 }
 
 const NO_LANGUAGES: ReadonlySet<string> = new Set();

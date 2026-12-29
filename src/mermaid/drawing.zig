@@ -99,6 +99,7 @@ pub const Head = enum {
     /// An arrowhead without a fill.
     open,
     cross,
+    circle,
 };
 
 pub const Line = struct {

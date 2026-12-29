@@ -56,6 +56,7 @@ const Cell = struct {
 
     fn glyph(self: Cell) ?[]const u8 {
         if (self.head == .cross) return "✕";
+        if (self.head == .circle) return "●";
         if (self.head != .none) return switch (self.toward) {
             .up => "▲",
             .down => "▼",
@@ -298,7 +299,7 @@ fn expectDrawing(source: []const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const diagram = (try mermaid.parse(arena, source)) orelse return error.TestUnexpectedResult;
+    const diagram = (try mermaid.parse(arena, source, .{})) orelse return error.TestUnexpectedResult;
     const drawn = try diagram.layout(arena, 60, &measureBytes);
     var surface: vxfw.Surface = try .init(arena, undefined, .{ .width = drawn.cols, .height = drawn.rows });
     try draw(arena, &surface, &drawn, &themes.default);
@@ -345,6 +346,14 @@ test "a flowchart draws boxes, bends, and arrowheads" {
         \\ ╭──────╮   ╭──────╮   ╭───────╮
         \\ │ Four │   │ Five │   │  Six  │
         \\ ╰──────╯   ╰──────╯   ╰───────╯
+    );
+}
+
+test "an edge draws a circle or a cross at its ends" {
+    try expectDrawing("flowchart LR\nA o--o B --x C",
+        \\ ╭───────╮    ╭───────╮    ╭───────╮
+        \\ │   A   │●──●│   B   │───✕│   C   │
+        \\ ╰───────╯    ╰───────╯    ╰───────╯
     );
 }
 

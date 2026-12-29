@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const Role = @import("../protocol/content.zig").Role;
+const Head = @import("drawing.zig").Head;
 const graph = @import("graph.zig");
 const Builder = graph.Builder;
 const lex = @import("lex.zig");
@@ -13,22 +14,28 @@ const ArrowMatch = struct {
     end: usize,
     label: []const u8,
     stroke: graph.Stroke,
-    heads: graph.Heads,
+    start_head: Head,
+    end_head: Head,
+    /// False for a link that connects nodes without a line.
+    visible: bool = true,
 };
 
 /// Parses the statements that follow a `flowchart` or `graph` header.
 /// `header` is the text after that keyword. Returns null when the diagram is
-/// empty, exceeds a limit, or has an unknown direction.
-pub fn parse(arena: Allocator, header: []const u8, lines: *lex.Lines) Allocator.Error!?graph.Graph {
+/// empty, exceeds a limit, has an unknown direction, or has a statement that is
+/// not understood. When `partial` is true, the last line may be incomplete.
+pub fn parse(arena: Allocator, header: []const u8, lines: *lex.Lines, partial: bool) Allocator.Error!?graph.Graph {
     var builder: Builder = .{ .arena = arena };
     const direction_end = std.mem.findScalar(u8, header, ';') orelse header.len;
     const direction = lex.trimSpace(header[0..direction_end]);
     if (direction.len > 0) builder.direction = graph.Direction.parse(direction) orelse return null;
     try parseLineStatements(&builder, header[direction_end..]);
     while (lines.next()) |line| {
+        if (builder.unknown) return null;
         try parseLineStatements(&builder, line);
         if (builder.overflowed) return null;
     }
+    if (builder.unknown and !partial) return null;
     return builder.finish();
 }
 
@@ -62,13 +69,19 @@ fn parseLineStatements(builder: *Builder, line: []const u8) Allocator.Error!void
 fn parseStatement(builder: *Builder, stmt: []const u8) Allocator.Error!void {
     if (std.mem.eql(u8, stmt, "end")) return builder.closeGroup();
     if (lex.consumeKeyword(stmt, "subgraph")) |rest| {
-        const parsed = (try parseSubgraphHeader(builder.arena, lex.trimSpace(rest))) orelse return;
+        const parsed = (try parseSubgraphHeader(builder.arena, lex.trimSpace(rest))) orelse {
+            builder.unknown = true;
+            return;
+        };
         return builder.openGroup(parsed.id, parsed.title);
     }
     if (try builder.commonStatement(stmt)) return;
+    if (std.mem.startsWith(u8, stmt, "accTitle:") or std.mem.startsWith(u8, stmt, "accDescr:")) return;
     if (findArrow(stmt, 0) != null) return parseEdgeChain(builder, stmt);
     if (try parseNodeToken(builder.arena, stmt)) |token| {
         _ = try builder.ensureNode(token);
+    } else {
+        builder.unknown = true;
     }
 }
 
@@ -129,18 +142,19 @@ fn parseEdgeRest(
             try lex.unescapeSingleLine(builder.arena, arrow.label)
         else
             "";
-        for (src_buf[0..src_len]) |src| {
+        if (arrow.visible) for (src_buf[0..src_len]) |src| {
             for (dst_buf[0..dst_len]) |dst| {
                 try builder.addEdge(.{
                     .source = .{ .node = src },
                     .target = .{ .node = dst },
                     .label = clean_label,
                     .stroke = arrow.stroke,
-                    .heads = arrow.heads,
+                    .start = arrow.start_head,
+                    .end = arrow.end_head,
                 });
                 if (builder.overflowed) return;
             }
-        }
+        };
 
         const follow = next_arrow orelse break;
         src_len = dst_len;
@@ -190,8 +204,10 @@ fn appendGroupPart(
         return true;
     }
     const part = lex.trimSpace(raw);
-    if (part.len == 0) return false;
-    const token = (try parseNodeToken(builder.arena, part)) orelse return false;
+    const token = (try parseNodeToken(builder.arena, part)) orelse {
+        builder.unknown = true;
+        return false;
+    };
     const id = (try builder.ensureNode(token)) orelse return true;
     out[count.*] = id;
     count.* += 1;
@@ -234,10 +250,17 @@ const ShapeMatch = struct {
 
 fn matchNodeShape(rest: []const u8) ?ShapeMatch {
     const pairs = [_]struct { open: []const u8, close: []const u8, shape: graph.Shape }{
+        .{ .open = "(((", .close = ")))", .shape = .circle },
         .{ .open = "([", .close = "])", .shape = .stadium },
         .{ .open = "((", .close = "))", .shape = .circle },
         .{ .open = "[(", .close = ")]", .shape = .cylinder },
         .{ .open = "[[", .close = "]]", .shape = .subroutine },
+        .{ .open = "[/", .close = "/]", .shape = .rect },
+        .{ .open = "[/", .close = "\\]", .shape = .rect },
+        .{ .open = "[\\", .close = "\\]", .shape = .rect },
+        .{ .open = "[\\", .close = "/]", .shape = .rect },
+        .{ .open = "{{", .close = "}}", .shape = .rect },
+        .{ .open = ">", .close = "]", .shape = .rect },
         .{ .open = "[", .close = "]", .shape = .rect },
         .{ .open = "(", .close = ")", .shape = .rounded },
         .{ .open = "{", .close = "}", .shape = .diamond },
@@ -281,16 +304,26 @@ fn findArrow(stmt: []const u8, from: usize) ?ArrowMatch {
         }
         if (depth > 0) continue;
 
-        if (matchArrowAt(stmt, i)) |matched| return matched;
+        if (matchArrowAt(stmt, from, i)) |matched| return matched;
     }
     return null;
 }
 
-fn matchArrowAt(stmt: []const u8, pos: usize) ?ArrowMatch {
-    const both = stmt[pos] == '<';
-    const line = matchLine(stmt, if (both) pos + 1 else pos) orelse return null;
+fn matchArrowAt(stmt: []const u8, from: usize, pos: usize) ?ArrowMatch {
+    const tildes = runLength(stmt, pos, '~');
+    if (tildes >= 3) return .{
+        .start = pos,
+        .end = pos + tildes,
+        .label = "",
+        .stroke = .solid,
+        .start_head = .none,
+        .end_head = .none,
+        .visible = false,
+    };
+    const start_head = startHead(stmt[from..pos], stmt[pos]);
+    const line = matchLine(stmt, if (start_head == .none) pos else pos + 1) orelse return null;
     const close = if (line.complete) line else findLineClose(stmt, line) orelse return null;
-    if (both and !close.head) return null;
+    if (start_head != .none and close.head != start_head) return null;
     const pipe: PipeLabel = if (line.complete)
         matchPipeLabel(stmt, line.end)
     else
@@ -300,7 +333,35 @@ fn matchArrowAt(stmt: []const u8, pos: usize) ?ArrowMatch {
         .end = pipe.end,
         .label = pipe.label,
         .stroke = line.stroke,
-        .heads = if (both) .both else if (close.head) .target else .none,
+        .start_head = start_head,
+        .end_head = close.head,
+    };
+}
+
+/// Returns the head that `byte` draws at the start of a line. An `o` or an `x`
+/// is a head only after a node and a space, because it can also be an ID.
+fn startHead(before: []const u8, byte: u8) Head {
+    if (byte == '<') return .arrow;
+    const node = lex.trimSpace(before);
+    if (node.len == 0 or node[node.len - 1] == '&') return .none;
+    if (before[before.len - 1] != ' ' and before[before.len - 1] != '\t') return .none;
+    return switch (byte) {
+        'o' => .circle,
+        'x' => .cross,
+        else => .none,
+    };
+}
+
+/// Returns the head at `at`, at the end of a line. An `o` or an `x` is a head
+/// only when no ID or label continues after it.
+fn endHead(stmt: []const u8, at: usize) Head {
+    if (at >= stmt.len) return .none;
+    if (stmt[at] == '>') return .arrow;
+    if (at + 1 < stmt.len and std.mem.findScalar(u8, " \t|", stmt[at + 1]) == null) return .none;
+    return switch (stmt[at]) {
+        'o' => .circle,
+        'x' => .cross,
+        else => .none,
     };
 }
 
@@ -310,7 +371,7 @@ const Line = struct {
     start: usize,
     end: usize,
     stroke: graph.Stroke,
-    head: bool,
+    head: Head,
     /// False for the first part of a line that has its label inside.
     complete: bool,
 };
@@ -324,17 +385,17 @@ fn matchLine(stmt: []const u8, start: usize) ?Line {
         const dots = runLength(stmt, start + 1, '.');
         if (dots == 0) return null;
         return matchDashedClose(stmt, start + 1) orelse
-            .{ .start = start, .end = start + 1 + dots, .stroke = .dashed, .head = false, .complete = false };
+            .{ .start = start, .end = start + 1 + dots, .stroke = .dashed, .head = .none, .complete = false };
     }
     if (length < 2) return null;
     const end = start + length;
-    const head = end < stmt.len and stmt[end] == '>';
+    const head = endHead(stmt, end);
     return .{
         .start = start,
-        .end = if (head) end + 1 else end,
+        .end = if (head == .none) end else end + 1,
         .stroke = if (byte == '=') .thick else .solid,
         .head = head,
-        .complete = head or length > 2,
+        .complete = head != .none or length > 2,
     };
 }
 
@@ -345,10 +406,10 @@ fn matchDashedClose(stmt: []const u8, start: usize) ?Line {
     const dashes = runLength(stmt, start + dots, '-');
     if (dashes == 0) return null;
     const end = start + dots + dashes;
-    const head = end < stmt.len and stmt[end] == '>';
+    const head = endHead(stmt, end);
     return .{
         .start = start,
-        .end = if (head) end + 1 else end,
+        .end = if (head == .none) end else end + 1,
         .stroke = .dashed,
         .head = head,
         .complete = true,
@@ -418,7 +479,7 @@ fn scanIdEnd(token: []const u8) usize {
 }
 
 fn isIdChar(byte: u8) bool {
-    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.';
+    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.' or byte >= 0x80;
 }
 
 const testing = std.testing;
@@ -426,7 +487,7 @@ const testing = std.testing;
 fn parseTest(arena: Allocator, source: []const u8) !graph.Graph {
     var lines: lex.Lines = .init(source);
     const header = lines.next() orelse return error.TestUnexpectedResult;
-    return (try parse(arena, header[lex.firstWord(header).len..], &lines)) orelse error.TestUnexpectedResult;
+    return (try parse(arena, header[lex.firstWord(header).len..], &lines, false)) orelse error.TestUnexpectedResult;
 }
 
 test "a flowchart has subgraphs, shapes, edges, roles, and links" {
@@ -506,7 +567,7 @@ test "a flowchart has chained edges, inline labels, classes, and front matter" {
     try testing.expectEqualStrings("tokens", parsed.edges[0].label);
     try testing.expectEqual(graph.Shape.diamond, parsed.nodes[1].shape);
     try testing.expectEqual(graph.Stroke.thick, parsed.edges[1].stroke);
-    try testing.expectEqual(graph.Heads.none, parsed.edges[2].heads);
+    try testing.expectEqual(Head.none, parsed.edges[2].end);
     try testing.expectEqual(Role.added, parsed.nodes[2].role);
 }
 
@@ -550,22 +611,30 @@ test "an edge to a subgraph connects to the subgraph" {
 }
 
 test "an arrow needs no spaces around it and can be longer" {
-    const cases = [_]struct { []const u8, graph.Stroke, graph.Heads, []const u8 }{
-        .{ "my-node-->B", .solid, .target, "" },
-        .{ "my-node---B", .solid, .none, "" },
-        .{ "my-node<-->B", .solid, .both, "" },
-        .{ "my-node ----> B", .solid, .target, "" },
-        .{ "my-node-->|yes|B", .solid, .target, "yes" },
-        .{ "my-node--no-->B", .solid, .target, "no" },
-        .{ "my-node -- no --- B", .solid, .none, "no" },
-        .{ "my-node-.->B", .dashed, .target, "" },
-        .{ "my-node-..-B", .dashed, .none, "" },
-        .{ "my-node -. v1.2 .-> B", .dashed, .target, "v1.2" },
-        .{ "my-node==>B", .thick, .target, "" },
-        .{ "my-node == go ==> B", .thick, .target, "go" },
+    const cases = [_]struct { []const u8, graph.Stroke, Head, Head, []const u8 }{
+        .{ "my-node-->B", .solid, .none, .arrow, "" },
+        .{ "my-node---B", .solid, .none, .none, "" },
+        .{ "my-node<-->B", .solid, .arrow, .arrow, "" },
+        .{ "my-node ----> B", .solid, .none, .arrow, "" },
+        .{ "my-node-->|yes|B", .solid, .none, .arrow, "yes" },
+        .{ "my-node--no-->B", .solid, .none, .arrow, "no" },
+        .{ "my-node -- no --- B", .solid, .none, .none, "no" },
+        .{ "my-node-.->B", .dashed, .none, .arrow, "" },
+        .{ "my-node-..-B", .dashed, .none, .none, "" },
+        .{ "my-node -. v1.2 .-> B", .dashed, .none, .arrow, "v1.2" },
+        .{ "my-node==>B", .thick, .none, .arrow, "" },
+        .{ "my-node == go ==> B", .thick, .none, .arrow, "go" },
+        .{ "my-node --o B", .solid, .none, .circle, "" },
+        .{ "my-node --x B", .solid, .none, .cross, "" },
+        .{ "my-node -- no --x B", .solid, .none, .cross, "no" },
+        .{ "my-node --x|no| B", .solid, .none, .cross, "no" },
+        .{ "my-node -.-o B", .dashed, .none, .circle, "" },
+        .{ "my-node ==x B", .thick, .none, .cross, "" },
+        .{ "my-node o--o B", .solid, .circle, .circle, "" },
+        .{ "my-node x-- no --x B", .solid, .cross, .cross, "no" },
     };
     for (cases) |case| {
-        const statement, const stroke, const heads, const label = case;
+        const statement, const stroke, const start, const end, const label = case;
         errdefer std.debug.print("statement: {s}\n", .{statement});
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
@@ -576,8 +645,83 @@ test "an arrow needs no spaces around it and can be longer" {
         try testing.expectEqualStrings("B", parsed.nodes[1].id);
         try testing.expectEqual(2, parsed.edges.len);
         try testing.expectEqual(stroke, parsed.edges[0].stroke);
-        try testing.expectEqual(heads, parsed.edges[0].heads);
+        try testing.expectEqual(start, parsed.edges[0].start);
+        try testing.expectEqual(end, parsed.edges[0].end);
         try testing.expectEqualStrings(label, parsed.edges[0].label);
+    }
+}
+
+test "a flowchart has slanted, hexagonal, and flag shapes and IDs in any script" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parseTest(arena.allocator(),
+        \\flowchart LR
+        \\  A[/In/] --> B[\Out\] --> C[/Up\] --> D[\Down/]
+        \\  D --> E{{Hex}} --> F(((End))) --> G>Flag]
+        \\  节点 --> é[/usr/bin]
+    );
+    const labels = [_][]const u8{ "In", "Out", "Up", "Down", "Hex", "End", "Flag", "节点", "/usr/bin" };
+    try testing.expectEqual(labels.len, parsed.nodes.len);
+    for (labels, parsed.nodes) |label, node| try testing.expectEqualStrings(label, node.lines[0]);
+    try testing.expectEqual(graph.Shape.circle, parsed.nodes[5].shape);
+    try testing.expectEqual(7, parsed.edges.len);
+}
+
+test "a flowchart with a statement that is not understood has no result" {
+    const statements = [_][]const u8{
+        "A@{ shape: cyl }", "A e1@--> B", "A some text", "A --> B[open", "A --> ",          "--> B",
+        "A -->|yes B",      "A & --> B",  "subgraph",    "A <--o B",     "A[\"one\ntwo\"]",
+    };
+    for (statements) |statement| {
+        errdefer std.debug.print("statement: {s}\n", .{statement});
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const source = try arena.allocator().print("graph TD\nX --> Y\n{s}\nY --> Z", .{statement});
+        try testing.expectError(error.TestUnexpectedResult, parseTest(arena.allocator(), source));
+    }
+}
+
+test "an invisible link adds its nodes without an edge" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parseTest(arena.allocator(), "flowchart LR\nA --> B ~~~ C[Three]\nC --> D");
+    try testing.expectEqual(4, parsed.nodes.len);
+    try testing.expectEqualStrings("Three", parsed.nodes[2].lines[0]);
+    try testing.expectEqual(2, parsed.edges.len);
+}
+
+test "a flowchart ignores styling and accessibility statements" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parseTest(arena.allocator(),
+        \\flowchart LR
+        \\  accTitle: The title
+        \\  accDescr: A description
+        \\  A --> B
+        \\  style A fill:red
+        \\  linkStyle 0 stroke:red
+    );
+    try testing.expectEqual(2, parsed.nodes.len);
+    try testing.expectEqual(1, parsed.edges.len);
+}
+
+test "only the last line of a partial flowchart may be incomplete" {
+    const cases = [_]struct { []const u8, bool }{
+        .{ "flowchart LR\nA --> B\nB --> C[op", true },
+        .{ "flowchart LR\nA --> B\nB -->", true },
+        .{ "flowchart LR\nA --> B\nB --> C[op\nC --> D", false },
+    };
+    for (cases) |case| {
+        const source, const drawn = case;
+        errdefer std.debug.print("source: {s}\n", .{source});
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        for ([_]bool{ true, false }) |partial| {
+            var lines: lex.Lines = .init(source);
+            const header = lines.next().?;
+            const parsed = try parse(arena.allocator(), header["flowchart".len..], &lines, partial);
+            try testing.expectEqual(partial and drawn, parsed != null);
+        }
     }
 }
 

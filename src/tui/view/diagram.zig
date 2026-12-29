@@ -94,10 +94,11 @@ pub const Diagram = struct {
 pub fn parseWidget(
     arena: Allocator,
     source: []const u8,
+    options: mermaid.Options,
     theme: *const Theme,
     resources: Resources,
 ) Allocator.Error!?vxfw.Widget {
-    const parsed = (try mermaid.parse(arena, source)) orelse return null;
+    const parsed = (try mermaid.parse(arena, source, options)) orelse return null;
     const diag = try arena.create(Diagram);
     diag.* = .{
         .source = source,
@@ -240,7 +241,7 @@ test "Diagram renders Kitty z_index=-1 Glass Layer and isolates per-node selecti
         \\flowchart LR
         \\  A["Alpha Box<br/>line two"]:::accent --> B["Beta Box<br/>other side"]:::added
     ;
-    const widget = (try parseWidget(arena.allocator(), src, &themes.default, .{ .cache = &cache })).?;
+    const widget = (try parseWidget(arena.allocator(), src, .{}, &themes.default, .{ .cache = &cache })).?;
     const surf = try widget.draw(.{
         .arena = arena.allocator(),
         .min = .{},
@@ -280,7 +281,7 @@ test "Diagram falls back to Unicode box drawing when image_placeholders is activ
         \\flowchart LR
         \\  A[One] --> B[Two]
     ;
-    const widget = (try parseWidget(arena.allocator(), src, &themes.default, .{ .cache = &cache })).?;
+    const widget = (try parseWidget(arena.allocator(), src, .{}, &themes.default, .{ .cache = &cache })).?;
     const surf = try widget.draw(.{
         .arena = arena.allocator(),
         .min = .{},
@@ -309,7 +310,7 @@ test "Diagram underlay spans full diagram cells when canvas downscales pixels" {
         \\  A[Alpha] --> B[Beta]
     ;
     const cell_size: vxfw.Size = .{ .width = 200, .height = 400 };
-    const widget = (try parseWidget(arena.allocator(), src, &themes.default, .{ .cache = &cache })).?;
+    const widget = (try parseWidget(arena.allocator(), src, .{}, &themes.default, .{ .cache = &cache })).?;
     const surf = try widget.draw(.{
         .arena = arena.allocator(),
         .min = .{},
@@ -336,7 +337,7 @@ test "each type of diagram has its texts as selection regions" {
         .{ "sequenceDiagram\n  A->>B: hello", &.{ "A", "B", "hello" } },
     }) |case| {
         const source, const expected = case;
-        const widget = (try parseWidget(arena.allocator(), source, &themes.default, .{})).?;
+        const widget = (try parseWidget(arena.allocator(), source, .{}, &themes.default, .{})).?;
         const surf = try widget.draw(.{
             .arena = arena.allocator(),
             .min = .{},

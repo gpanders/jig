@@ -113,7 +113,7 @@ fn sectionWidget(
             options.visuals,
         )
     else if (section.kind == .mermaid and part.runs.len == 1)
-        (try view_diagram.parseWidget(arena, part.slice(part.runs[0]), theme, .{
+        (try view_diagram.parseWidget(arena, part.slice(part.runs[0]), .{}, theme, .{
             .cache = options.visuals.diagrams,
             .palette = options.visuals.palette,
         })) orelse try view_text.layoutStyledWithDiffBg(

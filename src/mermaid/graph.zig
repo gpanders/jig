@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const Role = @import("../protocol/content.zig").Role;
+const Head = @import("drawing.zig").Head;
 const lex = @import("lex.zig");
 
 pub const node_count_max: u16 = 128;
@@ -64,13 +65,6 @@ pub const Stroke = enum {
     thick,
 };
 
-/// The ends of an edge that have an arrowhead.
-pub const Heads = enum {
-    none,
-    target,
-    both,
-};
-
 pub const Node = struct {
     id: []const u8,
     lines: []const []const u8,
@@ -91,7 +85,8 @@ pub const Edge = struct {
     target: End,
     label: []const u8 = "",
     stroke: Stroke = .solid,
-    heads: Heads = .target,
+    start: Head = .none,
+    end: Head = .arrow,
 };
 
 /// A container for nodes and other groups.
@@ -131,6 +126,8 @@ pub const Builder = struct {
     stack: [group_depth_max]Open = undefined,
     depth: u8 = 0,
     overflowed: bool = false,
+    /// Set when a parser does not understand a statement.
+    unknown: bool = false,
 
     const Class = struct { name: []const u8, role: Role };
     const Assignment = struct { id: []const u8, class: []const u8 };

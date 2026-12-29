@@ -438,7 +438,7 @@ test "a diagram has one cached underlay with opaque and transparent pixels" {
         \\    A[Parse]:::accent -->|ok| B(Layout):::added
         \\  end
     ;
-    const diagram = (try mermaid.parse(arena.allocator(), src)).?;
+    const diagram = (try mermaid.parse(arena.allocator(), src, .{})).?;
     const drawn = try diagram.layout(arena.allocator(), 80, &measureBytes);
     const colors: Colors = .fromTheme(&themes.default, &.{});
 
@@ -471,7 +471,7 @@ test "a diagram that the terminal lost is sent again" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const source = "flowchart LR\nA --> B";
-    const diagram = (try mermaid.parse(arena.allocator(), source)).?;
+    const diagram = (try mermaid.parse(arena.allocator(), source, .{})).?;
     const drawn = try diagram.layout(arena.allocator(), 80, &measureBytes);
 
     var cache: Cache = .init(testing.allocator);
