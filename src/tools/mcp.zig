@@ -4618,49 +4618,143 @@ fn call(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []co
             .{if (diagnostics.len > 0) diagnostics.message() else @errorName(err)},
         ),
     };
-    const failed = if (result.object.get("isError")) |flag| flag == .bool and flag.bool else false;
-    const text = resultText(arena, result) catch return tools.fail(arena, "out of memory", .{});
-    var output = tools.plainResult(arena, text, failed);
-    if (result.object.get("structuredContent")) |structured| if (structured != .null) {
-        output.details_json = std.json.Stringify.valueAlloc(arena, structured, .{}) catch "";
+    return callResult(arena, result) catch tools.fail(arena, "out of memory", .{});
+}
+
+/// The result of a `tools/call` request for a model and the UIs.
+fn callResult(arena: Allocator, result: std.json.Value) Allocator.Error!tools.Result {
+    var text: std.ArrayList(u8) = .empty;
+    var images: std.ArrayList(tools.Image) = .empty;
+    if (result.object.get("content")) |items| if (items == .array) for (items.array.items) |item| {
+        const line = try itemText(arena, item, &images) orelse continue;
+        if (text.items.len > 0) try text.append(arena, '\n');
+        try text.appendSlice(arena, line);
     };
+    const structured: ?std.json.Value = if (result.object.get("structuredContent")) |value|
+        if (value == .null) null else value
+    else
+        null;
+    const details_json = if (structured) |value| try std.json.Stringify.valueAlloc(arena, value, .{}) else "";
+    if (text.items.len == 0) try text.appendSlice(arena, details_json);
+
+    const failed = if (result.object.get("isError")) |flag| flag == .bool and flag.bool else false;
+    var output = tools.plainResult(arena, text.items, failed);
+    output.details_json = details_json;
+    output.images = images.items;
+    output.body = try tools.withImages(arena, output.body, output.images, output.text);
     return output;
 }
 
-/// The text of a `tools/call` result for a model.
-fn resultText(arena: Allocator, result: std.json.Value) Allocator.Error![]const u8 {
-    var out: Io.Writer.Allocating = .init(arena);
-    if (result.object.get("content")) |items| if (items == .array) for (items.array.items) |item| {
-        if (item != .object) continue;
-        const kind = if (item.object.get("type")) |found| if (found == .string) found.string else "" else "";
-        if (out.written().len > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
-        if (std.mem.eql(u8, kind, "text")) {
-            const text = item.object.get("text") orelse continue;
-            if (text == .string) out.writer.writeAll(text.string) catch return error.OutOfMemory;
-        } else if (std.mem.eql(u8, kind, "resource_link")) {
-            const uri = item.object.get("uri") orelse continue;
-            if (uri == .string) out.writer.print("[resource {s}]", .{uri.string}) catch return error.OutOfMemory;
-        } else if (std.mem.eql(u8, kind, "resource")) {
-            const resource = item.object.get("resource") orelse continue;
-            if (resource != .object) continue;
-            if (resource.object.get("text")) |text| if (text == .string) {
-                out.writer.writeAll(text.string) catch return error.OutOfMemory;
-                continue;
-            };
-            if (resource.object.get("uri")) |uri| if (uri == .string) {
-                out.writer.print("[resource {s}]", .{uri.string}) catch return error.OutOfMemory;
-            };
-        } else {
-            out.writer.print("[{s} left out]", .{kind}) catch return error.OutOfMemory;
+/// The text of one content item, or null if the item has none. An image that
+/// a model accepts is added to `images`.
+fn itemText(arena: Allocator, item: std.json.Value, images: *std.ArrayList(tools.Image)) Allocator.Error!?[]const u8 {
+    if (item != .object) return null;
+    const kind = stringField(item, "type") orelse "";
+    if (std.mem.eql(u8, kind, "text")) return stringField(item, "text");
+    if (std.mem.eql(u8, kind, "image")) return try imageText(arena, stringField(item, "data") orelse "", images);
+    if (std.mem.eql(u8, kind, "resource_link")) {
+        const uri = stringField(item, "uri") orelse return null;
+        return try arena.print("[resource {s}]", .{uri});
+    }
+    if (std.mem.eql(u8, kind, "resource")) {
+        const resource = item.object.get("resource") orelse return null;
+        if (resource != .object) return null;
+        if (stringField(resource, "text")) |text| return text;
+        if (stringField(resource, "blob")) |blob| {
+            const media_type = stringField(resource, "mimeType") orelse "";
+            if (tools.content.isSupportedImageType(media_type)) {
+                const described = try imageText(arena, blob, images);
+                const uri = stringField(resource, "uri") orelse return described;
+                return try arena.print("[resource {s}] {s}", .{ uri, described });
+            }
         }
+        const uri = stringField(resource, "uri") orelse return null;
+        return try arena.print("[resource {s}]", .{uri});
+    }
+    return try arena.print("[{s} left out]", .{kind});
+}
+
+/// Adds the Base64 image `data` to `images` if a model accepts it, and returns
+/// a description. The bytes determine the type, as in `read`.
+fn imageText(arena: Allocator, data: []const u8, images: *std.ArrayList(tools.Image)) Allocator.Error![]const u8 {
+    const unsupported = "[image left out: not a PNG, JPEG, GIF, or WebP image]";
+    const decoder = std.base64.standard.Decoder;
+    const size = decoder.calcSizeForSlice(data) catch return unsupported;
+    if (size > tools.content.max_image_bytes) {
+        return arena.print("[image left out: larger than {d} MB]", .{tools.content.max_image_bytes / (1024 * 1024)});
+    }
+    const media_type = blk: {
+        const bytes = try arena.alloc(u8, size);
+        defer arena.free(bytes);
+        decoder.decode(bytes, data) catch return unsupported;
+        break :blk tools.content.imageType(bytes) orelse return unsupported;
     };
-    if (out.written().len == 0) if (result.object.get("structuredContent")) |structured| if (structured != .null) {
-        std.json.Stringify.value(structured, .{}, &out.writer) catch return error.OutOfMemory;
-    };
-    return out.written();
+    if (images.items.len == tools.content.max_prompt_images) {
+        return arena.print("[image left out: more than {d} images]", .{tools.content.max_prompt_images});
+    }
+    try images.append(arena, .{ .media_type = media_type, .data = data });
+    return arena.print("[{s}, {s}]", .{ media_type, try tools.sizeText(arena, size) });
+}
+
+fn stringField(value: std.json.Value, name: []const u8) ?[]const u8 {
+    const field = value.object.get(name) orelse return null;
+    return if (field == .string) field.string else null;
 }
 
 const testing = std.testing;
+
+test "a tool result keeps the images that a model accepts and describes the others" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const encoder = std.base64.standard.Encoder;
+    const png_bytes = "\x89PNG\r\n\x1a\n" ++ "pixels";
+    const png = try arena.alloc(u8, encoder.calcSize(png_bytes.len));
+    _ = encoder.encode(png, png_bytes);
+    const big_bytes = try arena.alloc(u8, tools.content.max_image_bytes + 1);
+    @memset(big_bytes, 0);
+    @memcpy(big_bytes[0..png_bytes.len], png_bytes);
+    const big = try arena.alloc(u8, encoder.calcSize(big_bytes.len));
+    _ = encoder.encode(big, big_bytes);
+
+    const items = .{
+        .{ .type = "text", .text = "found" },
+        .{ .type = "image", .data = png, .mimeType = "image/jpeg" },
+        .{ .type = "resource", .resource = .{ .uri = "file:///a.png", .mimeType = "image/png", .blob = png } },
+        .{ .type = "image", .data = big, .mimeType = "image/png" },
+        .{ .type = "image", .data = "PHN2Zz4=", .mimeType = "image/svg+xml" },
+        .{ .type = "image", .data = "%%%", .mimeType = "image/png" },
+        .{ .type = "resource", .resource = .{ .uri = "file:///a.pdf", .mimeType = "application/pdf", .blob = png } },
+        .{ .type = "audio", .data = "AAAA", .mimeType = "audio/wav" },
+    };
+    const json = try std.json.Stringify.valueAlloc(arena, .{ .content = items }, .{});
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+    const result = try callResult(arena, value);
+
+    try testing.expectEqual(2, result.images.len);
+    for (result.images) |image| {
+        try testing.expectEqualStrings("image/png", image.media_type);
+        try testing.expectEqualStrings(png, image.data);
+    }
+    try testing.expectEqualStrings(
+        \\found
+        \\[image/png, 14 bytes]
+        \\[resource file:///a.png] [image/png, 14 bytes]
+        \\[image left out: larger than 5 MB]
+        \\[image left out: not a PNG, JPEG, GIF, or WebP image]
+        \\[image left out: not a PNG, JPEG, GIF, or WebP image]
+        \\[resource file:///a.pdf]
+        \\[audio left out]
+    , result.text);
+    try testing.expectEqual(3, result.body.len);
+
+    const many: [tools.content.max_prompt_images + 1]struct { type: []const u8, data: []const u8 } =
+        @splat(.{ .type = "image", .data = png });
+    const many_json = try std.json.Stringify.valueAlloc(arena, .{ .content = many }, .{});
+    const limited = try callResult(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, many_json, .{}));
+    try testing.expectEqual(tools.content.max_prompt_images, limited.images.len);
+    try testing.expectStringEndsWith(limited.text, "\n[image left out: more than 8 images]");
+}
 
 pub const TestEvents = struct {
     fake: FakeServer,
@@ -4997,7 +5091,7 @@ const FakeServer = struct {
                     try arena.print(
                         "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[" ++
                             "{{\"type\":\"text\",\"text\":\"found {s}\"}}," ++
-                            "{{\"type\":\"image\",\"data\":\"\",\"mimeType\":\"image/png\"}}]," ++
+                            "{{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"}}]," ++
                             "\"structuredContent\":{{\"q\":\"{s}\"}},\"isError\":{}}}}}",
                         .{ id, q, q, std.mem.eql(u8, q, "bad") },
                     );
@@ -5467,8 +5561,10 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expect(!plain.is_error);
     try testing.expectEqualStrings("plain only", plain.text);
     try testing.expectEqualStrings("", plain.details_json);
-    try testing.expectEqualStrings("found cats\n[image left out]", found.text);
+    try testing.expectEqualStrings("found cats\n[image/png, 8 bytes]", found.text);
     try testing.expectEqualStrings("{\"q\":\"cats\"}", found.details_json);
+    try testing.expectEqual(1, found.images.len);
+    try testing.expectEqualStrings("image/png", found.images[0].media_type);
     try testing.expect(listed[0].execute(listed[0], context, arena, "{\"q\":\"bad\"}").is_error);
 
     try testing.expectEqualStrings(
@@ -6569,7 +6665,7 @@ test "MCP starts a new session and retries once when the server answers 404 for 
     fake.expireSession();
     const renewed = tool.execute(tool, ctx, arena, "{\"q\":\"cats\"}");
     try testing.expect(!renewed.is_error);
-    try testing.expectEqualStrings("found cats\n[image left out]", renewed.text);
+    try testing.expectEqualStrings("found cats\n[image/png, 8 bytes]", renewed.text);
     try testing.expectEqualStrings(
         \\tools/call s-1 -
         \\initialize - -
@@ -6645,7 +6741,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
             .versions = .{ .session = .unknown_method },
             .tools = 3,
             .before = "found",
-            .after = "\n[image left out]",
+            .after = "\n[image/png, 8 bytes]",
             .reopened = "initialize - -\n",
         },
         .{
@@ -6998,7 +7094,7 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
             var abort: Latch = .{};
             const ctx: tools.Context = .{ .env = .{ .io = io, .environ = .empty }, .call = .{ .abort = &abort } };
             const res = tool.execute(tool, ctx, local_arena.allocator(), "{\"q\":\"sync\"}");
-            return !res.is_error and std.mem.eql(u8, res.text, "found sync\n[image left out]");
+            return !res.is_error and std.mem.eql(u8, res.text, "found sync\n[image/png, 8 bytes]");
         }
     };
     var fut_a = try testing.io.concurrent(CallRunner.run, .{ testing.io, tools_a[0] });
@@ -7031,7 +7127,7 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
     const ctx: tools.Context = .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } };
     const adopted = tools_a[0].execute(tools_a[0], ctx, arena, "{\"q\":\"disk\"}");
     try testing.expect(!adopted.is_error);
-    try testing.expectEqualStrings("found disk\n[image left out]", adopted.text);
+    try testing.expectEqualStrings("found disk\n[image/png, 8 bytes]", adopted.text);
 }
 
 test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart, and shutdown" {
