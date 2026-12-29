@@ -4118,49 +4118,6 @@ pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8,
     return error.FileNotFound;
 }
 
-/// Trims session `id`'s root and child journals in place and prunes unreferenced
-/// artifact files, without compressing any file. Leaves the session unchanged
-/// when its root journal is in use.
-pub fn trimSession(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !void {
-    var name_buffer: [id_len + extension.len]u8 = undefined;
-    const name = try fileName(&name_buffer, id);
-    const file = dir.openFile(io, name, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
-        error.FileNotFound, error.WouldBlock => return,
-        else => return err,
-    };
-    defer file.close(io);
-    const stat = try file.stat(io);
-    const path_stat = dir.statFile(io, name, .{}) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
-    if (path_stat.inode != stat.inode) return;
-
-    const session = name[0..id_len];
-    var path_buffer: [id_len + "/agents".len]u8 = undefined;
-    try trimDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/agents", .{session}), extension);
-    try trimLockedFile(gpa, io, dir, name, file, stat);
-    _ = try pruneArtifacts(gpa, io, dir, session);
-}
-
-/// Trims a single journal file in place, preserving its timestamps. Returns
-/// false when the file is missing or another process holds its lock.
-pub fn trimFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !bool {
-    const file = dir.openFile(io, path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
-        error.FileNotFound, error.WouldBlock => return false,
-        else => return err,
-    };
-    defer file.close(io);
-    const stat = try file.stat(io);
-    const path_stat = dir.statFile(io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    if (path_stat.inode != stat.inode) return false;
-    try trimLockedFile(gpa, io, dir, path, file, stat);
-    return true;
-}
-
 /// Deletes files under `<id>/artifacts/` that are no longer referenced by any
 /// `display`, `user`, `tool_result`, or surviving `surface` record in session
 /// `id`'s root or child journals. Returns 0 without deleting anything if any
@@ -4368,48 +4325,6 @@ fn addDisplayPartArtifactsDepth(
             try addDisplayPartArtifactsDepth(arena, part.parts, referenced, depth + 1);
         }
     }
-}
-
-fn trimDir(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, suffix: []const u8) !void {
-    var sub = dir.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
-    defer sub.close(io);
-    var names = try collectMatchingNames(gpa, io, sub, suffix);
-    defer {
-        for (names.items) |name| gpa.free(name);
-        names.deinit(gpa);
-    }
-    for (names.items) |name| {
-        _ = trimFile(gpa, io, sub, name) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        };
-    }
-}
-
-fn trimLockedFile(
-    gpa: Allocator,
-    io: Io,
-    dir: Io.Dir,
-    path: []const u8,
-    file: Io.File,
-    stat: Io.File.Stat,
-) !void {
-    var atomic = try dir.createFileAtomic(io, path, .{ .permissions = private_file, .replace = true });
-    defer atomic.deinit(io);
-    var write_buffer: [65536]u8 = undefined;
-    var out = atomic.file.writer(io, &write_buffer);
-    try trim(gpa, io, file, &out.interface);
-    try out.interface.flush();
-    try atomic.file.setTimestamps(io, .{
-        .access_timestamp = .init(stat.atime),
-        .modify_timestamp = .{ .new = stat.mtime },
-    });
-    try atomic.file.sync(io);
-    try atomic.file.lock(io, .exclusive);
-    try atomic.replace(io);
 }
 
 /// Trims and compresses a single closed child agent journal (`<id>/agents/<agent_id>.jsonl`).
@@ -7646,7 +7561,7 @@ test "surface part with layout tabs round-trips through journal and hydrateDispl
     try testing.expectEqualStrings("Deep dive", hydrated[0].parts[1].bundle.plain().?);
 }
 
-test "trimSession trims state and prunes dead surface artifacts without compressing" {
+test "compressing a session trims state and prunes dead surface artifacts" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
@@ -7685,9 +7600,11 @@ test "trimSession trims state and prunes dead surface artifacts without compress
     _ = try child.display(&.{.{ .artifacts = &.{.{ .mime = content.mime_html, .file = "a7.html", .bytes = 17 }} }}, 8);
     child.close();
 
-    try trimSession(testing.allocator, io, tmp.dir, test_id);
+    try compressSession(testing.allocator, io, tmp.dir, test_id);
+    const loaded = try root.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    root.close();
 
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ compressed_extension, .{}));
     _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a1.html", .{});
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ "/artifacts/a2.html", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ "/artifacts/a3.json", .{}));
