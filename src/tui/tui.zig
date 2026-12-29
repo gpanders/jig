@@ -1668,11 +1668,7 @@ pub const Tui = struct {
             .winsize => |size| try self.resize(size),
             .paste => |text| {
                 defer self.gpa.free(text);
-                if (self.search.open and self.dialogs.isEmpty() and !self.info.isOpen()) {
-                    var lines = std.mem.tokenizeAny(u8, text, "\r\n\t");
-                    while (lines.next()) |line| try self.search.editor.insert(line);
-                    try self.runSearch(false);
-                } else try self.applyPaste(text);
+                try self.applyPaste(text);
             },
             .clipboard => |contents| {
                 defer contents.deinit(self.gpa);
@@ -8008,7 +8004,17 @@ pub const Tui = struct {
         try self.pane.editor.insert(out.items);
     }
 
+    /// Whether typed and pasted text goes to the search field.
+    fn searchHasFocus(self: *const Tui) bool {
+        return self.search.open and self.dialogs.isEmpty() and !self.info.isOpen();
+    }
+
     fn applyPaste(self: *Tui, text: []const u8) !void {
+        if (self.searchHasFocus()) {
+            var lines = std.mem.tokenizeAny(u8, text, "\r\n\t");
+            while (lines.next()) |line| try self.search.editor.insert(line);
+            return self.runSearch(false);
+        }
         self.done = false;
         if (!self.dialogs.hasModal() and self.info.isOpen()) return;
         if (!self.dialogs.isEmpty()) return self.dialogs.paste(text);
@@ -8083,8 +8089,10 @@ pub const Tui = struct {
     ) !void {
         if (!self.dialogs.hasModal() and self.info.isOpen()) return;
         const focused_part_input = self.pane.feed.transcript.hasFocusedPartInput();
-        const allow_image = self.dialogs.isEmpty() and !focused_part_input;
-        if (self.dialogs.isEmpty() and self.pane.feed.surface != null and !focused_part_input) return;
+        const search_focused = self.searchHasFocus();
+        const allow_image = self.dialogs.isEmpty() and !focused_part_input and !search_focused;
+        if (self.dialogs.isEmpty() and self.pane.feed.surface != null and
+            !focused_part_input and !search_focused) return;
         const mime = selectClipboardMime(types, allow_image) orelse return;
         try self.vx.requestSystemClipboard(writer, .{ .mime = .{
             .types = mime,
@@ -8105,7 +8113,8 @@ pub const Tui = struct {
         if ((!self.dialogs.hasModal() and self.info.isOpen()) or
             !self.dialogs.isEmpty() or
             self.pane.feed.surface != null or
-            self.pane.feed.transcript.hasFocusedPartInput())
+            self.pane.feed.transcript.hasFocusedPartInput() or
+            self.searchHasFocus())
         {
             return;
         }
@@ -8863,6 +8872,25 @@ test "unread paste events queued on shutdown are freed" {
         .data = try testing.allocator.dupe(u8, "body"),
     };
     try harness.tui.loop.postEvent(.{ .clipboard = .{ .items = items } });
+}
+
+test "a clipboard paste goes to the open search field" {
+    var search: SearchHarness = undefined;
+    try search.init(testing.io);
+    defer search.deinit();
+    const tui = search.harness.tui;
+    try search.openKey();
+    for ([_][2][]const u8{ .{ "text/plain", "entry" }, .{ "image/png", "png" } }) |item| {
+        const items = try testing.allocator.alloc(vaxis.clipboard.Item, 1);
+        items[0] = .{
+            .mime = try testing.allocator.dupe(u8, item[0]),
+            .data = try testing.allocator.dupe(u8, item[1]),
+        };
+        try testing.expect(try tui.handle(.{ .clipboard = .{ .items = items } }));
+    }
+    try testing.expectEqualStrings("entry", search.sent().text);
+    try testing.expect(tui.pane.editor.isEmpty());
+    try testing.expectEqual(null, tui.toast);
 }
 
 test "a clipboard paste reads text before an image jig can send" {
