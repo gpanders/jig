@@ -332,14 +332,15 @@ const Layout = struct {
         for (self.graph.groups, containers, 0..) |group, *box, i| {
             box.* = self.boxOf(.{ .group = @intCast(i) });
             if (group.kind == .region or group.title.len == 0) continue;
+            const lines = try drawing.wrap(arena, &.{group.title}, box.rect.width - 4, 1, self.measure);
             try texts.append(arena, .{
                 .rect = .{
                     .col = box.rect.col + 2,
                     .row = box.rect.row + 1,
-                    .width = @min(@max(1, self.measure(group.title)), box.rect.width - 4),
+                    .width = @max(1, drawing.widest(lines, self.measure)),
                     .height = 1,
                 },
-                .lines = try arena.dupe([]const u8, &.{group.title}),
+                .lines = lines,
                 .source = group.title,
                 .first = if (group.role == .muted) .heading else .{ .strong = group.role },
             });
@@ -1278,6 +1279,22 @@ test "a flowchart with subgraphs fits and keeps its nodes apart" {
     try testing.expectEqual(4, drawn.boxes.len);
     try testing.expect(!drawn.containers[0].rect.overlaps(drawn.containers[1].rect));
     _ = try findText(&drawn, "next");
+}
+
+test "a long subgraph title ends with an ellipsis inside its box" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const drawn = try layoutTest(arena.allocator(),
+        \\flowchart TB
+        \\  subgraph g["A very long subgraph title that does not fit in the width"]
+        \\    A --> B
+        \\  end
+    , 30);
+    const title = for (drawn.texts) |text| {
+        if (std.mem.startsWith(u8, text.source, "A very long")) break text;
+    } else return error.TestExpectedEqual;
+    try testing.expectStringEndsWith(title.lines[0], "…");
+    try testing.expect(measureBytes(title.lines[0]) <= title.rect.width);
 }
 
 test "a graph wraps its text and turns when it is too wide" {
