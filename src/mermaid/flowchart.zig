@@ -94,11 +94,7 @@ fn parseSubgraphHeader(arena: Allocator, rest: []const u8) Allocator.Error!?Subg
             }
         }
     }
-    const id = lex.firstWord(rest);
-    if (id.len == 0) return null;
-    const after_id = lex.trimSpace(rest[id.len..]);
-    const title = if (after_id.len > 0) try lex.unescapeSingleLine(arena, after_id) else id;
-    return .{ .id = id, .title = title };
+    return .{ .id = rest, .title = try lex.unescapeSingleLine(arena, rest) };
 }
 
 fn parseEdgeChain(builder: *Builder, stmt: []const u8) Allocator.Error!void {
@@ -477,6 +473,18 @@ test "a flowchart has subgraphs, shapes, edges, roles, and links" {
     try testing.expectEqual(graph.Stroke.solid, parsed.edges[2].stroke);
     try testing.expectEqualStrings("retry", parsed.edges[3].label);
     try testing.expectEqual(graph.Stroke.dashed, parsed.edges[3].stroke);
+}
+
+test "a subgraph title without quotes keeps all of its words" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parseTest(arena.allocator(),
+        \\flowchart TB
+        \\  subgraph Data Layer
+        \\    cache
+        \\  end
+    );
+    try testing.expectEqualStrings("Data Layer", parsed.groups[0].title);
 }
 
 test "a flowchart has chained edges, inline labels, classes, and front matter" {
