@@ -4483,14 +4483,6 @@ fn busy(self: *Loop) bool {
     return self.anyRuns() or self.rootAgent().queued.items.len > 0 or jobs_run or self.tree.busyChildren() > 0;
 }
 
-fn anyCompacting(self: *const Loop) bool {
-    var all = self.tree.iterate();
-    while (all.next()) |agent| {
-        if (agent.machine().compacting) return true;
-    }
-    return false;
-}
-
 /// Whether the core is at a safe point to exec a replacement core.
 /// Queued prompts and waiting events are flushed to the journal
 /// right before exec and do not block the safe point.
@@ -4517,7 +4509,6 @@ fn unsavedWorkRuns(self: *const Loop) bool {
 fn atSafePointWith(self: *const Loop, all_jobs: bool) bool {
     const busy_jobs = if (all_jobs) self.core.jobs.running() else self.core.jobs.runningUnresumable();
     return !self.anyRuns() and
-        !self.anyCompacting() and
         busy_jobs == 0 and
         self.workers.idle() and
         self.functions == 0 and
@@ -4825,7 +4816,7 @@ fn forceForRestart(self: *Loop) void {
 
 fn maybeSignalRestartYield(self: *Loop) void {
     if (!self.restart_pending or self.restart_forced or self.isRestarting() or self.tree.stopping) return;
-    if (self.anyRuns() or self.anyCompacting() or self.unsavedWorkRuns()) return;
+    if (self.anyRuns() or self.unsavedWorkRuns()) return;
     if (self.core.jobs.runningNonYieldable() > 0) return;
     self.core.jobs.setRestartYield(true);
 }
@@ -4929,7 +4920,7 @@ fn flushPendingForRestart(self: *Loop) !void {
 fn formatRestartReason(self: *const Loop, buf: *[128]u8) []const u8 {
     if (self.restart_forced) return "";
     const blocking_jobs = self.core.jobs.runningUnresumable();
-    const busy_turn = self.anyRuns() or self.anyCompacting();
+    const busy_turn = self.anyRuns();
     if (busy_turn and blocking_jobs == 0) return "end of step";
     if (blocking_jobs > 0) {
         return std.mem.print(buf, "{d} background {s}", .{
