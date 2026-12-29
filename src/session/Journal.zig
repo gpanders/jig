@@ -4347,6 +4347,7 @@ pub fn compressIdleArtifacts(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8
 }
 
 fn compressSessionCompanions(gpa: Allocator, io: Io, dir: Io.Dir, session: []const u8) !void {
+    removeAbandonedFiles(io, dir, session);
     var path_buffer: [id_len + "/artifacts".len]u8 = undefined;
     try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/agents", .{session}), extension, true);
     try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/output", .{session}), ".txt", false);
@@ -4869,12 +4870,14 @@ const LockedStaging = struct {
     path: []const u8,
 };
 
+const staging_infix = ".tmp.";
+
 fn createLockedStaging(io: Io, dir: Io.Dir, base_path: []const u8, buf: []u8) !LockedStaging {
     for (0..16) |_| {
         var bytes: [8]u8 = undefined;
         io.random(&bytes);
         const hex = std.fmt.bytesToHex(bytes, .lower);
-        const tmp_path = try std.mem.print(buf, "{s}.tmp.{s}", .{ base_path, &hex });
+        const tmp_path = try std.mem.print(buf, "{s}" ++ staging_infix ++ "{s}", .{ base_path, &hex });
         const file = dir.createFile(io, tmp_path, .{
             .exclusive = true,
             .read = true,
@@ -4888,6 +4891,41 @@ fn createLockedStaging(io: Io, dir: Io.Dir, base_path: []const u8, buf: []u8) !L
         return .{ .file = file, .path = tmp_path };
     }
     return error.PathAlreadyExists;
+}
+
+/// Deletes temporary files older than one day from `dir` and from the
+/// directories of session `id`. Keeps files that another process has locked.
+fn removeAbandonedFiles(io: Io, dir: Io.Dir, id: []const u8) void {
+    var path_buffer: [id_len + "/agents".len]u8 = undefined;
+    const agents = std.mem.print(&path_buffer, "{s}/agents", .{id}) catch unreachable;
+    var output_buffer: [id_len + "/output".len]u8 = undefined;
+    const output = std.mem.print(&output_buffer, "{s}/output", .{id}) catch unreachable;
+    for ([_][]const u8{ ".", id, agents, output }) |path| {
+        const sub = dir.openDir(io, path, .{ .iterate = true }) catch continue;
+        defer sub.close(io);
+        var entries = sub.iterate();
+        while (entries.next(io) catch null) |entry| {
+            if (!isTemporaryName(entry.name)) continue;
+            const stat = sub.statFile(io, entry.name, .{}) catch continue;
+            const age = stat.ctime.durationTo(Io.Clock.real.now(io));
+            if (age.nanoseconds < std.time.ns_per_day) continue;
+            const file = openLocked(io, sub, entry.name) catch continue orelse continue;
+            defer file.close(io);
+            sub.deleteFile(io, entry.name) catch continue;
+        }
+    }
+}
+
+/// Whether `name` is a temporary name of `createLockedStaging` or
+/// `Io.File.Atomic`.
+fn isTemporaryName(name: []const u8) bool {
+    const start = if (std.mem.findLast(u8, name, staging_infix)) |infix| infix + staging_infix.len else 0;
+    if (name.len - start != 16) return false;
+    for (name[start..]) |byte| switch (byte) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
 }
 
 /// Heap-owned gzip compressor that separates `flate.Compress.init` and error-union
@@ -7807,6 +7845,57 @@ test "a compressed or restored session file is locked when it gets its name" {
     defer loaded.deinit(testing.allocator);
     defer journal.close();
     try testing.expectEqual(2, LockedRenameIo.renames);
+}
+
+/// An Io whose clocks are two days ahead.
+const LaterIo = struct {
+    var inner: *const Io.VTable = undefined;
+    var vtable: Io.VTable = undefined;
+
+    fn io(base: Io) Io {
+        inner = base.vtable;
+        vtable = base.vtable.*;
+        vtable.now = laterNow;
+        return .{ .userdata = base.userdata, .vtable = &vtable };
+    }
+
+    fn laterNow(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+        return inner.now(userdata, clock).addDuration(.fromSeconds(2 * std.time.s_per_day));
+    }
+};
+
+test "compressing a session removes abandoned temporary files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    _ = try journal.user(.{ .text = "question" }, 1);
+    journal.close();
+    try tmp.dir.createDirPath(io, test_id ++ "/agents");
+    const abandoned = test_id ++ ".jsonl.gz.tmp.0123456789abcdef";
+    const abandoned_child = test_id ++ "/agents/1.jsonl.gz.tmp.0123456789abcdef";
+    const abandoned_store = test_id ++ "/0123456789abcdef";
+    const locked = test_id ++ ".jsonl.gz.tmp.fedcba9876543210";
+    const other = "notes.tmp.txt";
+    for ([_][]const u8{ abandoned, abandoned_child, abandoned_store, other }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "partial" });
+    }
+    const held = try tmp.dir.createFile(io, locked, .{ .lock = .exclusive });
+    defer held.close(io);
+
+    try compressSession(testing.allocator, io, tmp.dir, test_id);
+    for ([_][]const u8{ abandoned, abandoned_child, abandoned_store, locked, other }) |path| {
+        _ = try tmp.dir.statFile(io, path, .{});
+    }
+
+    const later = LaterIo.io(io);
+    try compressSession(testing.allocator, later, tmp.dir, test_id);
+    for ([_][]const u8{ abandoned, abandoned_child, abandoned_store }) |path| {
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, path, .{}));
+    }
+    _ = try tmp.dir.statFile(io, locked, .{});
+    _ = try tmp.dir.statFile(io, other, .{});
 }
 
 test "compressSession still compresses companion outputs when root is already gz" {
