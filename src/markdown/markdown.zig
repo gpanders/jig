@@ -924,9 +924,7 @@ fn parseTable(p: *Parser, lines: []const []const u8, begin: usize) Allocator.Err
     var added: usize = 0;
     while (index < lines.len) : (index += 1) {
         const line = lines[index];
-        if (isBlank(
-            line,
-        ) or openFence(line) != null or atxHeading(line) != null or isRule(line) or startsQuote(line)) break;
+        if (interruptsParagraph(line) or listMarker(line) != null) break;
         added += columns -| splitRow(line).count;
         if (added > added_cells_max) break;
         const row = try parseCells(p, line, columns);
@@ -2133,6 +2131,16 @@ const conformance = [_]Case{
         "intro\n| a | b |\n| - | - |\n| 1 | 2 |",
         "<p>intro</p>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<" ++
             "td>2</td>\n</tr>\n</tbody>\n</table>\n",
+    },
+    .{
+        "| a |\n| - |\n| 1 |\n- item",
+        "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n</tr>\n</tbody>\n</table>\n" ++
+            "<ul>\n<li>item</li>\n</ul>\n",
+    },
+    .{
+        "| a |\n| - |\n| 1 |\n2. item",
+        "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n</tr>\n</tbody>\n</table>\n" ++
+            "<ol start=\"2\">\n<li>item</li>\n</ol>\n",
     },
 };
 
