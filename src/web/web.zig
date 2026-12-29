@@ -444,11 +444,7 @@ fn serve(
         },
     };
 
-    const jig_exe = opts.jig orelse blk: {
-        var exe_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-        const len = try std.process.executablePath(io, &exe_buf);
-        break :blk try arena.dupe(u8, exe_buf[0..len]);
-    };
+    const own_exe = try std.process.executablePathAlloc(io, arena);
 
     const last: ?LastServer = taken.as(LastServer, arena);
     const token = if (opts.token_file) |path| loadToken(arena, io, path) catch |err| {
@@ -475,7 +471,7 @@ fn serve(
         .listener = listener,
         .port = bound_port,
         .token = token,
-        .jig_exe = jig_exe,
+        .jig_exe = opts.jig orelse own_exe,
         .core_args = opts.core_args,
         .runtime_parent = runtime_parent,
         .sessions_root = sessions_root,
@@ -519,10 +515,8 @@ fn serve(
     if (result == .reload) {
         const kept = try app.prepareReload(arena);
         defer for (kept.files) |file| file.close(io);
-        var exe_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-        const exe = exe_buf[0..try std.process.executablePath(io, &exe_buf)];
         return handover.replace(arena, io, .{
-            .argv = try std.mem.concat(arena, []const u8, &.{ &.{exe}, args[1..] }),
+            .argv = try std.mem.concat(arena, []const u8, &.{ &.{own_exe}, args[1..] }),
             .environ_map = env,
             .files = kept.files,
         }, LastServer{ .port = bound_port, .token = token, .cores = kept.cores });
