@@ -1372,11 +1372,7 @@ pub const Tui = struct {
     /// The status to send to the terminal, or null when it has not changed.
     fn nextStatus(self: *Tui) ?ProgramStatus {
         var report = self.programStatus();
-        if (report.msg) |msg| if (msg.len > self.reported_msg.len) {
-            var cut = self.reported_msg.len;
-            while (cut > 0 and msg[cut] & 0xc0 == 0x80) cut -= 1;
-            report.msg = msg[0..cut];
-        };
+        if (report.msg) |msg| report.msg = msg[0..content.cut(msg, self.reported_msg.len)];
         if (self.reported) |last| if (sameStatus(last, report)) return null;
         if (report.msg) |msg| {
             @memcpy(self.reported_msg[0..msg.len], msg);
@@ -3795,17 +3791,10 @@ pub const Tui = struct {
     }
 
     fn sanitizeAlertText(out: []u8, text: []const u8, strip_semicolon: bool) []const u8 {
-        var len: usize = 0;
-        for (text) |byte| {
-            if (len >= out.len) break;
-            if (byte < 0x20 or byte == 0x7f or (strip_semicolon and byte == ';')) {
-                out[len] = ' ';
-            } else {
-                out[len] = byte;
-            }
-            len += 1;
+        const len = content.cut(text, out.len);
+        for (out[0..len], text[0..len]) |*shown, byte| {
+            shown.* = if (byte < 0x20 or byte == 0x7f or (strip_semicolon and byte == ';')) ' ' else byte;
         }
-        while (len > 0 and out[len - 1] & 0xc0 == 0x80 and len == out.len) len -= 1;
         return std.mem.trim(u8, out[0..len], " ");
     }
 
@@ -14751,6 +14740,16 @@ test "notices with alerts emit OSC 9 or OSC 777 and empty content skips the tran
     try testing.expectEqual(before + 1, tui.pane.feed.transcript.items.items.len);
     try tui.flushAlerts(&out.writer);
     try testing.expectEqualStrings("\x1b]777;notify;CI job;Passed\x1b\\", out.written());
+
+    const long: [1021]u8 = @splat('x');
+    for ([_][]const u8{ "é€", "€é" }, [_][]const u8{ "é", "€" }) |end, kept| {
+        out.clearRetainingCapacity();
+        const body = try std.mem.concat(testing.allocator, u8, &.{ &long, end });
+        try harness.apply(.{ .notice = .{ .kind = .info, .alert = .{ .body = body } } });
+        try tui.flushAlerts(&out.writer);
+        const shown = std.mem.trimEnd(u8, out.written()["\x1b]9;".len + long.len ..], "\x1b\\");
+        try testing.expectEqualStrings(kept, shown);
+    }
 }
 
 test "a status with a long message goes to the terminal once" {
