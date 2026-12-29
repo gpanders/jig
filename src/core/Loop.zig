@@ -2250,7 +2250,7 @@ fn drop(self: *Loop, serial: u32) void {
     self.syncAttachedUis();
     if ((had_owner_or_ui or self.clients.connections.items.len == 0) and !self.hasOwnerOrUi()) self.endIfAlone();
     if (self.removeRestartMark(serial)) {
-        if (self.restarting_requester == serial) {
+        if (self.restarting_requester == serial or self.tree.stopping) {
             self.restarting_marks.clearRetainingCapacity();
             self.restarting_requester = null;
             self.core.restart.?.cancel(self.core.restart.?.ctx);
@@ -4558,6 +4558,7 @@ fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
 
 fn handleRestartExec(self: *Loop, reply: Reply, force: bool) void {
     if (self.core.restart == null) return self.fail(reply, .restart_failed);
+    if (self.tree.stopping) return self.fail(reply, .busy);
     self.disarmCacheWarm();
     self.disarmIdleCompress();
     if (!force and !self.restart_forced) {
@@ -4603,7 +4604,6 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     };
     const ready = switch (event.outcome) {
         .needs_exec => {
-            if (self.tree.stopping) return self.fail(event.reply, .busy);
             self.handleRestartExec(event.reply, false);
             return;
         },

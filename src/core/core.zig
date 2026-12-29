@@ -14362,6 +14362,36 @@ test "a restart whose answer the UI refused is cancelled when the UI's connectio
     }
 }
 
+test "a restart is busy while the core stops" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var entered: std.Io.Event = .unset;
+        var gate: std.Io.Event = .unset;
+        var hooks: LifecycleHooks = .{ .io = io, .quiescent_entered = &entered, .gate = &gate };
+        defer hooks.deinit();
+        var registry: Registry = try .builtin(arena_state.allocator());
+        registry.hooks = &.{hooks.hook()};
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.restart = restart.hook();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
+        defer harness.deinit();
+        defer gate.set(io);
+
+        try harness.submit("go");
+        try entered.waitTimeout(io, within);
+        try testing.expectEqual(.ok, try harness.roundTrip(.stop));
+        try testing.expectEqual(.busy, try harness.roundTrip(.{ .restart = .{ .mode = .force } }));
+        try testing.expect(!restart.asked);
+    }
+}
+
 test "restart, stop, and attach are busy while a restart waits for its UI" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
