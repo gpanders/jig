@@ -18,6 +18,7 @@ const locks = @import("locks.zig");
 const paths = @import("paths.zig");
 const platform = @import("platform.zig");
 const policies = @import("policies.zig");
+const table_reads = @import("table_reads.zig");
 const temp_dirs = @import("temp_dirs.zig");
 const test_files = @import("test_files.zig");
 const test_io = @import("test_io.zig");
@@ -46,6 +47,7 @@ const checkers = .{
     policies,
     test_files,
     variables,
+    table_reads,
     ziglint,
 };
 
@@ -260,6 +262,7 @@ test "lint lowers baseline counts without approving new uses" {
         \\fn f() void {
         \\    _ = std.posix.x;
         \\    _ = Io.Dir.cwd();
+        \\    _ = c.lua_next;
         \\    _ = value.?;
         \\    std.debug.print("x", .{});
         \\}
@@ -300,7 +303,7 @@ test "lint lowers baseline counts without approving new uses" {
         .{ .path = "gone.zig", .uses = 3 },
     };
     var findings: std.ArrayList(Finding) = .empty;
-    inline for (.{ comments, ignores, unwraps, platform, cwd, debug_prints }) |checker| {
+    inline for (.{ comments, ignores, unwraps, platform, cwd, debug_prints, table_reads }) |checker| {
         const key = switch (checker) {
             comments => "lines",
             ignores => "bare",
