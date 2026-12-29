@@ -1359,7 +1359,7 @@ function jig.models.list() end
 ---@class jig.Task Handle to a concurrent task started with `ctx.async.start` or `jig.async.start`.
 ---Implements `__close`: cancels the task and joins it when yieldable.
 ---@field wait fun(self: jig.Task): boolean, ... Yields until the task completes and returns `true, ...` or `false, err`.
----@field cancel fun(self: jig.Task) Cancels the task and its descendants without yielding.
+---@field cancel fun(self: jig.Task) Cancels the task without yielding. In a `lua` script, also cancels the tasks that it started.
 ---@field done fun(self: jig.Task): boolean Returns whether the task has reached its terminal state.
 
 ---The `ctx.async` functions.

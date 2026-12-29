@@ -8712,7 +8712,8 @@ fn taskDone(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
-/// `task:cancel()`: cancels `task` and its descendants without yielding.
+/// `task:cancel()`: cancels `task` without yielding. In a script, also cancels the
+/// tasks that it started.
 fn taskCancel(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null orelse return 0;
     const task = checkTaskHandle(state, 1, "task:cancel");

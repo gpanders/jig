@@ -252,7 +252,7 @@ Visibility and fallback rules:
 - If `rendercall` returns `nil` as its first value, the UI hides the call, its result, and any child agent calls it starts. The model, hooks, and session file still receive them. Return `args.name or ""` (not `args.name`) to keep a call visible when an argument is absent. To hide every call of a tool, set `rendercall = function() end`.
 - If the second return value is `nil`, the body is empty.
 - If `renderresult` returns `nil` as its first value, the call shows no summary.
-- If a tool omits `rendercall` or `renderresult`, a replacement tool inherits the replaced tool's renderer. Otherwise, if the tool's parameter schema declares `contentMediaType` on any string property (including MCP tool input schemas), Jig renders those arguments as MIME-typed code parts and the remaining arguments as `application/json`. If no `contentMediaType` is present, the call summary is its raw arguments and the result body is its output.
+- If a tool omits `rendercall` or `renderresult` and sets `extends`, it uses the extended tool's renderer. Otherwise, if the tool's parameter schema declares `contentMediaType` on any string property (including MCP tool input schemas), Jig renders those arguments as MIME-typed code parts and the remaining arguments as `application/json`. If no `contentMediaType` is present, the call summary is its raw arguments and the result body is its output.
 - If a render function raises an error, Jig notifies the user and uses the default renderer (raw arguments for `rendercall`, the output for `renderresult`).
 - For slow streaming tool calls (after 1.5 seconds), Jig invokes `rendercall(ctx, args)` periodically with `ctx.partial = true` and a partial `args` table containing decoded top-level scalar fields and live partial string values. During partial rendering, `body` is ignored, returning `nil` keeps the streaming call hidden, and errors fall back silently to an empty summary without emitting a notice.
 
@@ -319,7 +319,7 @@ The [changed-files example](../examples/hooks/changed-files.lua) adds a note for
 
 ## Extend or replace a built-in tool
 
-Set `extends = "<name>"` to extend an existing registered tool. Every omitted field inherits from that tool (`name`, `description`, `icon`, `prompt`, `parameters`, `result`, annotations, `visibility`, `background`, `step`, `rendercall`, `renderresult`, and `renderprogress`). Leaving `name` out replaces the extended tool in place. Setting a different `name` registers a derived tool. Inside the extending tool, `ctx.tools[base_name]` calls the extended tool directly as part of the same call without running hooks again. Both write to the same output. Pass a function to the call to change the extended tool's output.
+Set `extends = "<name>"` to extend an existing registered tool. Every omitted field inherits from that tool (`name`, `description`, `icon`, `prompt`, `parameters`, `result`, annotations, `visibility`, `background`, `advance`, `rendercall`, `renderresult`, and `renderprogress`). Leaving `name` out replaces the extended tool in place. Setting a different `name` registers a derived tool. Inside the extending tool, `ctx.tools[base_name]` calls the extended tool directly as part of the same call without running hooks again. Both write to the same output. Pass a function to the call to change the extended tool's output.
 
 Registering a tool with an existing `name` and no `extends` replaces that tool from scratch without inheriting fields or renderers.
 
@@ -678,6 +678,12 @@ jig.notify({
 ```
 
 `jig.notify(content, level?)` shows a notice to the user. `content` can be a string, a styled segment, or a MIME bundle table keyed by MIME type. The core negotiates a MIME bundle against each client's accepted MIME types. `level` is `"info"` (default), `"warning"`, or `"error"`. Any other value raises an error. An `"info"` notice emitted during `init.lua` reaches the first UI that attaches. A `"warning"` or `"error"` notice emitted then reaches each UI that attaches.
+
+To send a terminal or push notification too, pass a table with `alert` instead of `level`. Set `alert` to `true` to send the plain text of `content`, or to `{ title?, body }` to send other text. The table can also set `level`.
+
+```lua
+jig.notify("Build failed", { level = "error", alert = true })
+```
 
 ## Session usage
 

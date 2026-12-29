@@ -7,7 +7,7 @@
 ```sh
 jig web
 jig web --port 7419 --token-file ~/.local/state/jig/web-token
-jig web -- --model fake --no-session
+jig web -- --no-session
 ```
 
 `jig web` listens on `127.0.0.1` and prints a URL with a token. Open the full URL, because the page cannot show any sessions without the token. Use it to attach to any live core on the machine, resume a saved session, or start a new session. Arguments after `--` go to the cores that `jig web` starts.
@@ -195,7 +195,7 @@ A part without a value is hidden. On a phone, the default footer leaves out the 
 - a session waits for your answer
 - a turn fails
 - a turn of 30 seconds or more finishes, if you turn on `Finished runs`
-- a Lua script calls `jig.notify` with an `alert`
+- a Lua script calls `jig.notify` with an [`alert`](tools-and-hooks.md#notices)
 
 This includes sessions that run in a terminal.
 
