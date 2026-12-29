@@ -214,6 +214,7 @@ const SessionPool = struct {
     fn adoptBackground(self: *SessionPool, own_log: ?[]const u8, saved_slot: KeptSlot) !*SessionSlot {
         if (saved_slot.fd < 3) return error.InvalidFd;
         _ = std.c.fcntl(saved_slot.fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+        try self.slots.ensureUnusedCapacity(self.gpa, 1);
         const slot = try SessionSlot.create(self.gpa, self.io, self.ui, saved_slot.socket);
         errdefer slot.deinitFields();
         if (saved_slot.id.len > 0) {
@@ -231,7 +232,7 @@ const SessionPool = struct {
             slot.endSink(),
         );
         if (saved_slot.pid != 0) slot.child.claim(saved_slot.pid);
-        try self.slots.append(self.gpa, slot);
+        self.slots.appendAssumeCapacity(slot);
         return slot;
     }
 
@@ -275,6 +276,7 @@ const SessionPool = struct {
             .adopt => |a| a.socket,
             .spawn => null,
         };
+        try self.slots.ensureUnusedCapacity(self.gpa, 1);
         const slot = try SessionSlot.create(self.gpa, self.io, self.ui, socket);
         errdefer slot.deinitFields();
         slot.setActive(true);
@@ -307,7 +309,7 @@ const SessionPool = struct {
                 );
             },
         }
-        try self.slots.append(self.gpa, slot);
+        self.slots.appendAssumeCapacity(slot);
         return slot;
     }
 
