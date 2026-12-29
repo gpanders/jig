@@ -972,9 +972,6 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
     return surface;
 }
 
-/// Draws a compact non-modal overlay that ends above row `max_rows` and
-/// lists the next keys of a pending sequence or the bindings of the active
-/// mode.
 const KeyHintsLayout = struct {
     num_cols: usize,
     rows: usize,
@@ -1030,6 +1027,9 @@ fn layoutKeyHints(
     return res;
 }
 
+/// Draws a compact non-modal overlay that ends above row `max_rows` and
+/// lists the next keys of a pending sequence or the bindings of the active
+/// mode.
 fn drawKeyHints(
     self: *Screen,
     ctx: vxfw.DrawContext,

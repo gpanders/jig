@@ -44,7 +44,7 @@ pub const Model = struct {
     cache_ttl: ?u32 = null,
     /// Came from a catalog.
     remote: bool = false,
-    /// Whether the model accepts images in tool results.
+    /// Whether the model accepts images.
     images: bool = false,
 };
 

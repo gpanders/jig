@@ -25,9 +25,6 @@ pub const headers: []const std.http.Header = &.{};
 /// The header that carries the credential by default.
 pub const credential_header = models.defaultCredentialHeader(.chat_completions);
 
-/// Writes the JSON body of a streaming chat completions request. Because tool
-/// messages cannot carry images or be interleaved with other roles, images from
-/// trailing tool results are appended in a follow-up user message.
 fn writeImages(
     json: *std.json.Stringify,
     messages: []const provider.Message,
@@ -77,6 +74,9 @@ pub fn stripsStrictNulls(model: *const models.Entry) bool {
 
 pub const WriteError = std.Io.Writer.Error || Allocator.Error;
 
+/// Writes the JSON body of a streaming chat completions request. Because tool
+/// messages cannot carry images or be interleaved with other roles, images from
+/// trailing tool results are appended in a follow-up user message.
 pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.Request) WriteError!void {
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();

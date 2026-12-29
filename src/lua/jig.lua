@@ -1309,7 +1309,7 @@ function jig.fs.path.temp() end
 ---@field kind "chat"|"transcription"|"classifier" Capability category of the model.
 ---@field context_window integer Context window size in tokens (0 when unknown).
 ---@field max_output integer Maximum output tokens per reply.
----@field images boolean Whether the model accepts images in tool results.
+---@field images boolean Whether the model accepts images.
 ---@field thinking string[] Supported thinking levels.
 ---@field cost? jig.ModelCost Pricing per million tokens, when known.
 

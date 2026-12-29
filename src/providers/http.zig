@@ -1289,7 +1289,6 @@ pub const Http = struct {
         return .{ .finished = finish };
     }
 
-    /// Whether the provider sets a header with this name, which replaces the one of the shape.
     fn formatCredential(
         gpa: Allocator,
         placement: models.CredentialHeader,
@@ -1301,6 +1300,7 @@ pub const Http = struct {
             try gpa.dupe(u8, token);
     }
 
+    /// Whether the provider sets a header with this name, which replaces the one of the shape.
     fn given(self: *const Http, name: []const u8) bool {
         for (self.options.headers) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, name)) return true;

@@ -130,7 +130,7 @@ pub const Entry = struct {
     pending: bool = false,
     /// Came from a catalog.
     remote: bool = false,
-    /// Whether the model accepts images in tool results.
+    /// Whether the model accepts images.
     images: bool = false,
 
     /// Whether `name` is the full name of the model, `provider/name`.

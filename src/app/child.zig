@@ -126,12 +126,12 @@ pub const Child = struct {
         return self;
     }
 
-    /// Makes `stop` reap the core of an adopted child, the process `id`,
-    /// when it is a child of this process.
     pub fn processId(self: *Child) ?std.process.Child.Id {
         return self.process.load(self.io).child.id;
     }
 
+    /// Makes `stop` reap the core of an adopted child, the process `id`,
+    /// when it is a child of this process.
     pub fn claim(self: *Child, id: u32) void {
         if (id == 0) {
             return;
