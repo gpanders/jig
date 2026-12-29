@@ -1553,11 +1553,11 @@ pub const Tui = struct {
                         wheel.pane == pane and now - wheel.at_ms <= Wheel.gap_ms
                     else
                         false;
-                    const call = if (going) self.wheel.?.call else try self.wheelCall(mouse, null);
+                    const rows = pane.view.bars.scroll_view.wheel_scroll.step(button, now_ts);
+                    const call = if (going) self.wheel.?.call else try self.wheelCall(mouse, null, rows);
                     if (call) |index| {
-                        if (going) _ = try self.wheelCall(mouse, index);
+                        if (going) _ = try self.wheelCall(mouse, index, rows);
                     } else {
-                        const rows = pane.view.bars.scroll_view.wheel_scroll.step(button, now_ts);
                         if (button == .wheel_up) {
                             pane.view.scrollUp(rows);
                         } else {
@@ -4161,13 +4161,13 @@ pub const Tui = struct {
         }
     }
 
-    fn wheelCall(self: *Tui, mouse: vaxis.Mouse, only: ?usize) !?usize {
+    fn wheelCall(self: *Tui, mouse: vaxis.Mouse, only: ?usize, rows: u8) !?usize {
         if (mouse.row < 0 or mouse.col < 0) return null;
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
         defer hits.deinit(self.gpa);
         try self.screen.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
         for (hits.items) |hit| {
-            const index = view_tool.callOf(hit.widget) orelse continue;
+            const index = view_tool.callOf(hit.widget, rows) orelse continue;
             if (only != null and only != index) return null;
             self.ctx.consume_event = false;
             try hit.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, hit) });
@@ -15855,16 +15855,19 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     try tui.draw(screen.win);
     try testing.expectStringStartsWith(try screen.row(4, arena), "    \u{2502} 1 ");
 
+    tui.pane.view.bars.scroll_view.wheel_scroll = .{ .amount = 2, .max_multiplier = 1 };
     // Each turn of the wheel is a list of steps that come close together.
     const turns = [_][]const struct { vaxis.Mouse.Button, []const u8, []const u8 }{
         &.{
-            .{ .wheel_down, "  15 ", "    \u{2502} 4 " },
+            .{ .wheel_down, "  15 ", "    \u{2502} 3 " },
+            .{ .wheel_down, "  15 ", "    \u{2502} 5 " },
             .{ .wheel_down, "  15 ", "    \u{2502} 7 " },
             .{ .wheel_down, "  15 ", "    \u{2502} 7 " },
         },
         // The call reaches its top, and the transcript does not move.
         &.{
-            .{ .wheel_up, "  15 ", "    \u{2502} 4 " },
+            .{ .wheel_up, "  15 ", "    \u{2502} 5 " },
+            .{ .wheel_up, "  15 ", "    \u{2502} 3 " },
             .{ .wheel_up, "  15 ", "    \u{2502} 1 " },
             .{ .wheel_up, "  15 ", "    \u{2502} 1 " },
         },
@@ -15874,7 +15877,8 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
             .{ .wheel_up, "  13 ", "" },
         },
     };
-    for (turns) |turn| {
+    for (turns, 0..) |turn, turn_index| {
+        if (turn_index == 2) tui.pane.view.bars.scroll_view.wheel_scroll.amount = 1;
         if (tui.wheel) |*wheel| wheel.at_ms -= Tui.Wheel.gap_ms + 1;
         for (turn) |step| {
             try testing.expect(
@@ -15907,7 +15911,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     try tui.draw(screen.win);
     try testing.expectStringStartsWith(try screen.row(4, arena), "    \u{2502} 7 ");
     for ([_]struct { vaxis.Mouse.Button, []const u8, u32 }{
-        .{ .wheel_up, "    \u{2502} 4 ", 3 },
+        .{ .wheel_up, "    \u{2502} 6 ", 5 },
         .{ .wheel_down, "    \u{2502} 7 ", std.math.maxInt(u32) },
     }) |step| {
         tui.wheel = null;

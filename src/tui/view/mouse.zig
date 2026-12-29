@@ -5,6 +5,8 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
+pub const wheel_scroll: vxfw.WheelScroll = .{ .amount = 1, .max_multiplier = 3 };
+
 /// Clickable widget handlers for state `T`.
 pub fn Handlers(comptime T: type) type {
     return struct {

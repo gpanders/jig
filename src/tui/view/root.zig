@@ -257,7 +257,7 @@ pub const View = struct {
     bars: vxfw.ScrollBars = .{
         .scroll_view = .{
             .children = .{ .slice = &.{} },
-            .wheel_scroll = .{ .amount = 1, .max_multiplier = 3 },
+            .wheel_scroll = mouse_view.wheel_scroll,
         },
         .draw_horizontal_scrollbar = false,
         .vertical_scrollbar_thumb = .{

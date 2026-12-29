@@ -9,7 +9,7 @@ const protocol = @import("../../protocol/protocol.zig");
 const tui_icons = @import("../icons.zig");
 const local_time = @import("../local_time.zig");
 const searching = @import("../search.zig");
-const clickable = @import("mouse.zig").clickable;
+const mouse_view = @import("mouse.zig");
 const row_view = @import("row.zig");
 const themes = @import("theme.zig");
 
@@ -19,7 +19,7 @@ split: vxfw.SplitView,
 bars: vxfw.ScrollBars = .{
     .scroll_view = .{
         .children = .{ .slice = &.{} },
-        .wheel_scroll = .{ .amount = 1, .max_multiplier = 3 },
+        .wheel_scroll = mouse_view.wheel_scroll,
     },
     .draw_horizontal_scrollbar = false,
 },
@@ -206,7 +206,7 @@ fn drawPane(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
             look.pad = 0;
             try children.append(ctx.arena, .{ .origin = .{ .row = 1, .col = col }, .surface = try row_view.row(
                 ctx,
-                clickable(SortButton, button, .{ .click = SortButton.click }),
+                mouse_view.clickable(SortButton, button, .{ .click = SortButton.click }),
                 self.theme,
                 width,
                 &.{&.{.{ .text = label }}},
@@ -268,7 +268,7 @@ const RowView = struct {
     }
 
     fn button(self: *RowView) vxfw.Widget {
-        return clickable(RowView, self, .{ .click = click });
+        return mouse_view.clickable(RowView, self, .{ .click = click });
     }
 
     fn click(self: *RowView, _: *vxfw.EventContext) !void {

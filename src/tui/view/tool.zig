@@ -241,14 +241,13 @@ pub const Place = view_sections.Place;
 
 /// The index of the call when `widget` is its open body, which the wheel
 /// scrolls.
-pub fn callOf(widget_in: vxfw.Widget) ?usize {
+pub fn callOf(widget_in: vxfw.Widget, rows: u8) ?usize {
     if (widget_in.drawFn != Region.typeErasedDrawFn) return null;
-    const region: *const Region = @ptrCast(@alignCast(widget_in.userdata));
+    const region: *Region = @ptrCast(@alignCast(widget_in.userdata));
     const place = region.place orelse return null;
+    region.wheel_rows = rows;
     return place.index;
 }
-
-const wheel_rows = 3;
 
 /// Expanded body of a tool call: full call arguments (when omitted from the
 /// row) and/or result output.
@@ -593,6 +592,7 @@ const Region = struct {
     palette: *const vaxis.Palette,
     /// The largest offset, from the last layout.
     max: u32 = 0,
+    wheel_rows: u8 = mouse_view.wheel_scroll.amount,
     /// Whether the body is taller than `rows`, from the last layout.
     taller: bool = false,
     /// The rows of the box that the body shows in, from the last layout.
@@ -635,12 +635,12 @@ const Region = struct {
         if (self.max == 0) return;
         const now = @min(tool.scroll, self.max);
         const next: u32 = switch (mouse.button) {
-            .wheel_up => now -| wheel_rows,
+            .wheel_up => now -| self.wheel_rows,
             .wheel_down => blk: {
                 if (now == self.max and (tool.state != .running or tool.scroll == std.math.maxInt(u32))) {
                     return;
                 }
-                const stepped = now +| wheel_rows;
+                const stepped = now +| self.wheel_rows;
                 break :blk if (stepped >= self.max and tool.state == .running)
                     std.math.maxInt(u32)
                 else
