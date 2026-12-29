@@ -15,7 +15,7 @@ import {
 import type { Facts } from "../src/lib/map.ts";
 import { splitDigest } from "../src/lib/summary.ts";
 
-const model = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
+const model = "@cf/deepseek-ai/deepseek-v4.1-flash-1214";
 const maxInput = 240_000;
 const maxOutput = 16_000;
 const maxIndex = 400;
