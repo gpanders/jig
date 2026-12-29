@@ -5810,21 +5810,15 @@ pub const Tui = struct {
         if (!needs_flow) return self.runCoreAction(name, args_json);
 
         const owned_name = try self.gpa.dupe(u8, name);
-        errdefer self.gpa.free(owned_name);
-        const owned_params = try owned.dupe(self.gpa, params);
-        errdefer owned.deinit(self.gpa, owned_params);
-
-        var flow: ActionFlow = .{
+        const owned_params = owned.dupe(self.gpa, params) catch |err| {
+            self.gpa.free(owned_name);
+            return err;
+        };
+        try self.setActionFlow(.{
             .target = .{ .core = owned_name },
             .params = owned_params,
             .interactive = interactive,
-        };
-        errdefer flow.deinit(self.gpa);
-        try parseInitialArgs(self.gpa, &flow, args_json);
-
-        self.dialogs.close(.action_param, 0);
-        self.clearActionFlow();
-        self.action_flow = flow;
+        }, args_json);
         try self.advanceActionFlow(null);
     }
 
@@ -5836,19 +5830,22 @@ pub const Tui = struct {
         args_json: []const u8,
         hints: ?[]const []const u8,
     ) !void {
-        const owned_params = try owned.dupe(self.gpa, params);
-        var flow: ActionFlow = .{
+        try self.setActionFlow(.{
             .target = .{ .tui = .{ .action = action, .split = split } },
-            .params = owned_params,
+            .params = try owned.dupe(self.gpa, params),
             .interactive = args_json.len == 0,
-        };
+        }, args_json);
+        try self.advanceActionFlow(hints);
+    }
+
+    /// Replaces the action flow with `new`, and takes ownership of it.
+    fn setActionFlow(self: *Tui, new: ActionFlow, args_json: []const u8) !void {
+        var flow = new;
         errdefer flow.deinit(self.gpa);
         try parseInitialArgs(self.gpa, &flow, args_json);
-
         self.dialogs.close(.action_param, 0);
         self.clearActionFlow();
         self.action_flow = flow;
-        try self.advanceActionFlow(hints);
     }
 
     fn paramOptionJson(arena: std.mem.Allocator, opt: actions.ParamOption) ![]const u8 {
@@ -18012,6 +18009,37 @@ test "Tui.init, submit, and runCoreAction clean up without double free on tripwi
         Tui.run_action_tw.errorAlways(.notify_busy, error.OutOfMemory);
         try testing.expectError(error.OutOfMemory, tui.runCoreAction("demo.action", "{}"));
         try Tui.run_action_tw.end(.reset);
+    }
+}
+
+test "an action flow that runs out of memory at any point is freed once" {
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+    const tui = try Tui.init(failing.allocator(), testing.io);
+    defer tui.deinit();
+    const Refuse = struct {
+        fn send(_: *anyopaque, _: protocol.Request) bool {
+            return false;
+        }
+    };
+    tui.core = .{ .ctx = undefined, .sendFn = Refuse.send };
+    const params = [_]actions.Param{.{ .name = "id" }};
+    tui.pane.feed.available = .{ .actions = try owned.dupe(failing.allocator(), @as([]const protocol.Available, &.{.{
+        .name = "demo.action",
+        .label = "Demo",
+        .params = &params,
+    }})) };
+
+    for ([_]enum { core, tui }{ .core, .tui }) |target| {
+        const finished = for (0..500) |offset| {
+            failing.fail_index = failing.alloc_index + offset;
+            defer failing.fail_index = std.math.maxInt(usize);
+            const started = switch (target) {
+                .core => tui.startCoreAction("demo.action", "{\"other\":1}", true),
+                .tui => tui.startTuiParamFlow(.remove_surface, null, &params, "{\"other\":1}", null),
+            };
+            if (started) |_| break true else |err| try testing.expectEqual(error.OutOfMemory, err);
+        } else false;
+        try testing.expect(finished);
     }
 }
 
