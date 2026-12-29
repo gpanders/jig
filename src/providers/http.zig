@@ -3844,7 +3844,7 @@ test "HTTP 499 retries a WebSocket handshake and leaves provider error codes alo
     var client: Http = try .init(testing.allocator, testing.io, .{ .url = "http://127.0.0.1:1/unused", .token = null });
     defer client.deinit();
     var diagnostics: Diagnostics = .{};
-    const failure: ws.HandshakeFailure = .{ .status = @enumFromInt(499) };
+    const failure: ws.HandshakeFailure = .{ .status = @fromBackingInt(499) };
     const started = std.Io.Clock.awake.now(testing.io);
     try testing.expectEqual(error.Provider, client.handleWsHandshakeFailure("test", &failure, started, &diagnostics));
     try testing.expect(diagnostics.retryable);
