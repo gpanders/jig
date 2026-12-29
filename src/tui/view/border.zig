@@ -45,22 +45,11 @@ pub fn fillBackground(surface: vxfw.Surface, theme: *const Theme, palette: *cons
     setBackground(surface, .{ .rgb = color });
 }
 
-fn setBackground(root: vxfw.Surface, color: vaxis.Color) void {
-    var stack: [64]vxfw.Surface = undefined;
-    var len: usize = 1;
-    stack[0] = root;
-    while (len > 0) {
-        len -= 1;
-        const surface = stack[len];
-        for (surface.buffer) |*cell| {
-            if (!cell.transparent and cell.style.bg == .default) cell.style.bg = color;
-        }
-        for (surface.children) |child| {
-            std.debug.assert(len < stack.len);
-            stack[len] = child.surface;
-            len += 1;
-        }
+fn setBackground(surface: vxfw.Surface, color: vaxis.Color) void {
+    for (surface.buffer) |*cell| {
+        if (!cell.transparent and cell.style.bg == .default) cell.style.bg = color;
     }
+    for (surface.children) |child| setBackground(child.surface, color);
 }
 
 fn background(theme: *const Theme, palette: *const vaxis.Palette) ?[3]u8 {
@@ -252,4 +241,26 @@ test "images cover a minimum 2x2 box and multiple dividers cleanly" {
         .{ 1, 0, 0, 0, 0, 1 },
         .{ 1, 1, 1, 1, 1, 1 },
     }, covered);
+}
+
+test "the background fills a popup with many rows" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const widget = (try testBox(arena)).widget;
+    var rows: [100]vxfw.SubSurface = undefined;
+    for (&rows, 0..) |*row, index| row.* = .{
+        .origin = .{ .row = @intCast(index), .col = 0 },
+        .surface = try .init(arena, widget, .{ .width = 1, .height = 1 }),
+    };
+    const popup: vxfw.Surface = .{
+        .size = .{ .width = 1, .height = rows.len },
+        .widget = widget,
+        .buffer = &.{},
+        .children = &rows,
+    };
+    fillBackground(popup, &themes.default, &.{ .bg = .{ 1, 2, 3 } });
+    for (rows) |row| {
+        try testing.expectEqual(vaxis.Color{ .rgb = .{ 1, 2, 3 } }, row.surface.buffer[0].style.bg);
+    }
 }
