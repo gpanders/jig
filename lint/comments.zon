@@ -15,7 +15,7 @@
         .{ .path = "lua/library.zig", .lines = 6 },
         .{ .path = "lua/lua.zig", .lines = 7 },
         .{ .path = "main.zig", .lines = 6 },
-        .{ .path = "markdown/markdown.zig", .lines = 10 },
+        .{ .path = "markdown/markdown.zig", .lines = 9 },
         .{ .path = "markdown/source.zig", .lines = 4 },
         .{ .path = "net/http.zig", .lines = 16 },
         .{ .path = "net/oauth.zig", .lines = 6 },

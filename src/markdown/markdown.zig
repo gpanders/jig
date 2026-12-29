@@ -395,7 +395,7 @@ fn atxHeading(line: []const u8) ?Atx {
 
 fn setextLevel(line: []const u8) ?u8 {
     if (indentOf(line) > 3) return null;
-    const rest = std.mem.trim(u8, line, " ");
+    const rest = std.mem.trimEnd(u8, line[indentOf(line)..], " \t");
     if (rest.len == 0) return null;
     const char = rest[0];
     if (char != '=' and char != '-') return null;
@@ -410,6 +410,8 @@ const Marker = struct {
     start: u32 = 1,
     /// Where the content of the item starts, in columns.
     content: usize,
+    /// Where the content starts in the marker's line, in bytes.
+    start_byte: usize = 0,
     /// Nothing follows the marker on its line.
     empty: bool,
 };
@@ -433,16 +435,20 @@ fn listMarker(line: []const u8) ?Marker {
         },
         else => return null,
     }
-    if (end < line.len and line[end] != ' ') return null;
+    if (end < line.len and line[end] != ' ' and line[end] != '\t') return null;
     const after = line[end..];
     if (isBlank(after)) {
         marker.empty = true;
         marker.content = end + 1;
+        marker.start_byte = line.len;
         return marker;
     }
-    const spaces = indentOf(after);
-    // Five or more spaces start indented code inside the item.
-    marker.content = if (spaces > 4) end + 1 else end + spaces;
+    const spaces = std.mem.findNone(u8, after, " \t") orelse after.len;
+    var column = end;
+    for (after[0..spaces]) |char| column += if (char == '\t') 4 - column % 4 else 1;
+    const indented_code = column - end > 4;
+    marker.content = if (indented_code) end + 1 else column;
+    marker.start_byte = if (indentOf(after) > 4) end + 1 else end + spaces;
     return marker;
 }
 
@@ -629,7 +635,7 @@ fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(us
         const content = try p.inlines(input);
         const inner: Span = .{ .start = input.startOf(0), .end = input.endOf(input.text.len) };
         if (level) |found| {
-            const outer: Span = .{ .start = inner.start, .end = p.lineEnd(std.mem.trimEnd(u8, lines[end], " ")) };
+            const outer: Span = .{ .start = inner.start, .end = p.lineEnd(std.mem.trimEnd(u8, lines[end], " \t")) };
             try p.node(outer, inner);
             try blocks.append(arena, .{ .heading = .{ .level = found, .content = content } });
             extent = join(extent, outer);
@@ -762,8 +768,7 @@ fn parseList(p: *Parser, lines: []const []const u8, begin: usize, first: Marker)
     while (true) {
         var item: std.ArrayList([]const u8) = .empty;
         const line = lines[index];
-        const content_at = @min(marker.content, line.len);
-        try item.append(arena, if (marker.empty) line[line.len..] else line[content_at..]);
+        try item.append(arena, line[marker.start_byte..]);
         var fence: ?Fence = fenceAfter(null, item.items[0]);
         var end = index + 1;
         var previous_blank = marker.empty;
@@ -850,7 +855,7 @@ fn isDelimiterRow(line: []const u8) bool {
     var dashes = false;
     var iterator = cells;
     while (iterator.next()) |cell| {
-        const trimmed = std.mem.trim(u8, cell, " ");
+        const trimmed = std.mem.trim(u8, cell, " \t");
         const inner = std.mem.trim(u8, trimmed, ":");
         if (inner.len == 0 or std.mem.findNone(u8, inner, "-") != null) return false;
         if (trimmed.len - inner.len > 2) return false;
@@ -885,7 +890,7 @@ const Row = struct {
 };
 
 fn splitRow(line: []const u8) Row {
-    var text = std.mem.trim(u8, line, " ");
+    var text = std.mem.trim(u8, line, " \t");
     if (text.len > 0 and text[0] == '|') text = text[1..];
     if (text.len > 0 and
         text[text.len - 1] == '|' and (text.len < 2 or text[text.len - 2] != '\\')) text = text[0 .. text.len - 1];
@@ -912,13 +917,13 @@ fn parseTable(p: *Parser, lines: []const []const u8, begin: usize) Allocator.Err
     const aligns = try arena.alloc(Align, columns);
     var delimiters = delimiter_row;
     for (aligns) |*alignment| {
-        const cell = std.mem.trim(u8, delimiters.next().?, " ");
+        const cell = std.mem.trim(u8, delimiters.next().?, " \t");
         const left = cell[0] == ':';
         const right = cell[cell.len - 1] == ':';
         alignment.* = if (left and right) .center else if (left) .left else if (right) .right else .none;
     }
     const head = try parseCells(p, lines[begin], columns);
-    var extent: Span = .{ .start = head.outer.start, .end = p.lineEnd(std.mem.trimEnd(u8, lines[begin + 1], " ")) };
+    var extent: Span = .{ .start = head.outer.start, .end = p.lineEnd(std.mem.trimEnd(u8, lines[begin + 1], " \t")) };
     var rows: std.ArrayList([]const []const Inline) = .empty;
     var index = begin + 2;
     var added: usize = 0;
@@ -945,7 +950,7 @@ fn parseCells(p: *Parser, line: []const u8, columns: usize) Allocator.Error!Cell
     var row = splitRow(line);
     var inner: ?Span = null;
     for (cells) |*cell| {
-        const text = if (row.next()) |found| std.mem.trim(u8, found, " ") else "";
+        const text = if (row.next()) |found| std.mem.trim(u8, found, " \t") else "";
         if (text.len == 0) {
             cell.* = &.{};
             continue;
@@ -955,7 +960,7 @@ fn parseCells(p: *Parser, line: []const u8, columns: usize) Allocator.Error!Cell
     }
     const outer: Span = .{
         .start = p.startOf(line.ptr + indentOf(line)),
-        .end = p.lineEnd(std.mem.trimEnd(u8, line, " ")),
+        .end = p.lineEnd(std.mem.trimEnd(u8, line, " \t")),
     };
     if (inner) |found| try p.node(outer, found);
     return .{ .cells = cells, .outer = outer };
@@ -2237,6 +2242,28 @@ test "code keeps the tabs after the indentation of its block" {
         const code = if (blocks[0] == .list) blocks[0].list.items[0][1].code else blocks[0].code;
         try testing.expectEqualStrings(case[1], code.text.text);
     }
+}
+
+test "a tab separates list markers, table cells, and heading underlines like a space" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "-\tfoo\n\n    bar", "- foo\n\n  bar" },
+        .{ "1.\tfoo\n2.\tbar", "1. foo\n2. bar" },
+        .{ "-\t- foo", "- - foo" },
+        .{ "-\t\tfoo", "- foo" },
+        .{ "-\t", "- " },
+        .{ "a\n-\tb", "a\n- b" },
+        .{ "|\ta\t|\tb\t|\n|\t-\t|\t:-:\t|\n|\t1\t|\t2\t|\t", "| a | b |\n| - | :-: |\n| 1 | 2 |" },
+        .{ "Title\n---\t", "Title\n---" },
+    }) |case| {
+        const tabbed = try toHtml(arena, (try parse(arena, case[0], .{})).blocks, .{});
+        const spaced = try toHtml(arena, (try parse(arena, case[1], .{})).blocks, .{});
+        try testing.expectEqualStrings(spaced, tabbed);
+    }
+    const quote = (try parse(arena, "> text\n>\t===", .{})).blocks[0].quote;
+    try testing.expect(quote[0] == .paragraph);
 }
 
 test "text without markup is one paragraph of the same words" {
