@@ -240,7 +240,7 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 
 ### Connections
 
-`GET /connect?token=TOKEN&session=ID` opens a WebSocket that connects a new UI client to the core of session `ID`. If no core runs the session, `jig web` starts one. Without `session`, it connects to the core of the `--attach` target, or else to the newest live session.
+`GET /connect?token=TOKEN&session=ID` opens a WebSocket that connects a new UI client to the core of session `ID`. If no core runs the session, `jig web` starts one. Without `session`, it connects to the core of the `--attach` target, or else to the newest live session. `jig web` compresses its messages if the client offers `permessage-deflate`.
 
 Each text message holds one JSON object. The client sends [protocol](protocol.md) requests, and `jig web` passes them to the core in order. The client receives the core's responses and notifications, and these events from `jig web`:
 

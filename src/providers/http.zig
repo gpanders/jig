@@ -4145,7 +4145,9 @@ test "Responses WebSocket runs full turns over ws and wss with query preservatio
                         var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
                         var req = try http_srv.receiveHead();
                         try testing.expectEqualStrings("/v1/responses?model=gpt-5", req.head.target);
-                        break :blk try ws.Conn.accept(testing.allocator, s_io, stream, &req, 1024 * 1024);
+                        break :blk try ws.Conn.accept(testing.allocator, s_io, stream, &req, .{
+                            .max_message_bytes = 1024 * 1024,
+                        });
                     };
                     defer conn.deinit();
                     if (tls_mode) try testing.expectEqualStrings("/v1/responses?model=gpt-5", target);
@@ -4296,7 +4298,7 @@ test "Responses WebSocket falls back to full history on previous_response_not_fo
             var sw = stream.writer(s_io, &w_buf);
             var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
             var req = try http_srv.receiveHead();
-            var conn = try ws.Conn.accept(testing.allocator, s_io, stream, &req, 1024 * 1024);
+            var conn = try ws.Conn.accept(testing.allocator, s_io, stream, &req, .{ .max_message_bytes = 1024 * 1024 });
             defer conn.deinit();
 
             {
@@ -4452,7 +4454,9 @@ test "Responses WebSocket refreshes command-backed token on 401 handshake" {
                     }
                 }
                 try testing.expect(saw_fresh);
-                var conn = try ws.Conn.accept(testing.allocator, s_io, stream, &req, 1024 * 1024);
+                var conn = try ws.Conn.accept(testing.allocator, s_io, stream, &req, .{
+                    .max_message_bytes = 1024 * 1024,
+                });
                 defer conn.deinit();
                 var m = try conn.readMessage();
                 defer m.deinit(testing.allocator);
@@ -4529,7 +4533,9 @@ test "Responses WebSocket mid-stream abort unblocks promptly and discards dirty 
                 var sw = stream.writer(s_io, &w_buf);
                 var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
                 var req = try http_srv.receiveHead();
-                var conn = try ws.Conn.accept(testing.allocator, s_io, stream, &req, 1024 * 1024);
+                var conn = try ws.Conn.accept(testing.allocator, s_io, stream, &req, .{
+                    .max_message_bytes = 1024 * 1024,
+                });
                 defer conn.deinit();
                 var m = try conn.readMessage();
                 defer m.deinit(testing.allocator);
@@ -4547,7 +4553,9 @@ test "Responses WebSocket mid-stream abort unblocks promptly and discards dirty 
                 var sw = stream.writer(s_io, &w_buf);
                 var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
                 var req = try http_srv.receiveHead();
-                var conn = try ws.Conn.accept(testing.allocator, s_io, stream, &req, 1024 * 1024);
+                var conn = try ws.Conn.accept(testing.allocator, s_io, stream, &req, .{
+                    .max_message_bytes = 1024 * 1024,
+                });
                 defer conn.deinit();
                 var m = try conn.readMessage();
                 defer m.deinit(testing.allocator);

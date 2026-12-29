@@ -1,6 +1,7 @@
 //! Full-duplex RFC 6455 WebSocket client and server over plain TCP and `tls.Duplex`.
 
 const std = @import("std");
+const flate = std.compress.flate;
 const assert = std.debug.assert;
 const Io = std.Io;
 const HostName = Io.net.HostName;
@@ -8,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const Uri = std.Uri;
 
 const Locked = @import("../base/locked.zig").Locked;
+const workaround = @import("../base/workaround.zig");
 const helpers = @import("../testing.zig");
 const http = @import("http.zig");
 const tls = @import("tls.zig");
@@ -21,6 +23,8 @@ const max_failure_body_bytes: usize = 16 * 1024;
 const max_control_payload: usize = 125;
 const max_control_frames_per_message: u32 = 1024;
 const mask_chunk_len: usize = 4096;
+/// The RSV1 bit of a frame, which marks a compressed message.
+const compressed_bit: u8 = 0x40;
 
 pub const Role = enum {
     client,
@@ -76,6 +80,12 @@ pub const ConnectOptions = struct {
     extra_headers: []const http.Header = &.{},
     subprotocol: ?[]const u8 = null,
     max_message_bytes: usize = 16 * 1024 * 1024,
+};
+
+pub const AcceptOptions = struct {
+    max_message_bytes: usize = 16 * 1024 * 1024,
+    /// Compresses messages if the client offers `permessage-deflate`.
+    deflate: bool = false,
 };
 
 pub const HandshakeFailure = struct {
@@ -148,6 +158,7 @@ pub const Conn = struct {
     peer_closed: bool,
     local_closed: std.atomic.Value(bool),
     shutdown_called: std.atomic.Value(bool),
+    deflate: ?*Deflate,
 
     pub const Transport = enum { plain, tls };
 
@@ -214,18 +225,21 @@ pub const Conn = struct {
         io: Io,
         stream: Io.net.Stream,
         req: *std.http.Server.Request,
-        max_message_bytes: usize,
+        options: AcceptOptions,
     ) AcceptError!*Conn {
         const client_key = validateServerUpgradeRequest(req) orelse return error.InvalidHandshake;
         var accept_buf: [28]u8 = undefined;
         const accept_key = computeAcceptKey(client_key, &accept_buf);
 
-        try writeServer101(req.server.out, accept_key);
+        const deflate: ?*Deflate = if (options.deflate and offersDeflate(req)) try .create(gpa) else null;
+        errdefer if (deflate) |found| found.destroy(gpa);
+        try writeServer101(req.server.out, accept_key, deflate != null);
         try req.server.out.flush();
 
         const conn = try gpa.create(Conn);
         errdefer gpa.destroy(conn);
-        conn.initBase(gpa, io, .server, .plain, false, max_message_bytes, stream);
+        conn.initBase(gpa, io, .server, .plain, false, options.max_message_bytes, stream);
+        conn.deflate = deflate;
         errdefer conn.freeExtraRx();
         try conn.seedRx(req.server.reader.in.buffered());
         return conn;
@@ -271,7 +285,7 @@ pub const Conn = struct {
         const accept_key = computeAcceptKey(parsed.key, &accept_buf);
         var resp_buf: [256]u8 = undefined;
         var w: Io.Writer = .fixed(&resp_buf);
-        try writeServer101(&w, accept_key);
+        try writeServer101(&w, accept_key, false);
         try conn.writeTransport(w.buffered());
         conn.rx_head = head_end;
         return conn;
@@ -286,6 +300,7 @@ pub const Conn = struct {
             self.stream.close(self.io);
         }
         const gpa = self.gpa;
+        if (self.deflate) |deflate| deflate.destroy(gpa);
         self.* = undefined;
         gpa.destroy(self);
     }
@@ -334,6 +349,7 @@ pub const Conn = struct {
         var assembled: std.ArrayList(u8) = .empty;
         errdefer assembled.deinit(self.gpa);
         var active_opcode: ?Opcode = null;
+        var compressed = false;
         var control_frames: u32 = 0;
 
         while (true) {
@@ -354,17 +370,9 @@ pub const Conn = struct {
             if (active_opcode == null) {
                 if (header.opcode == .continuation) return error.ProtocolError;
                 if (header.fin) {
-                    const payload = try self.readPayloadAlloc(header);
-                    errdefer self.gpa.free(payload);
-                    if (header.opcode == .text and !std.unicode.utf8ValidateSlice(payload)) {
-                        return error.InvalidUtf8;
-                    }
-                    return switch (header.opcode) {
-                        .text => .{ .text = payload },
-                        .binary => .{ .binary = payload },
-                        else => unreachable,
-                    };
+                    return self.complete(header.opcode, try self.readPayloadAlloc(header), header.compressed);
                 }
+                compressed = header.compressed;
                 active_opcode = header.opcode;
             } else {
                 if (header.opcode != .continuation) return error.ProtocolError;
@@ -377,17 +385,24 @@ pub const Conn = struct {
 
             if (header.fin) {
                 const opcode = active_opcode orelse unreachable;
-                if (opcode == .text and !std.unicode.utf8ValidateSlice(assembled.items)) {
-                    return error.InvalidUtf8;
-                }
-                const payload = try assembled.toOwnedSlice(self.gpa);
-                return switch (opcode) {
-                    .text => .{ .text = payload },
-                    .binary => .{ .binary = payload },
-                    else => unreachable,
-                };
+                return self.complete(opcode, try assembled.toOwnedSlice(self.gpa), compressed);
             }
         }
+    }
+
+    /// Takes ownership of `payload`.
+    fn complete(self: *Conn, opcode: Opcode, payload: []u8, compressed: bool) ReadError!Message {
+        const data = if (compressed) blk: {
+            defer self.gpa.free(payload);
+            break :blk try inflate(self.gpa, payload, self.max_message_bytes);
+        } else payload;
+        errdefer self.gpa.free(data);
+        if (opcode == .text and !std.unicode.utf8ValidateSlice(data)) return error.InvalidUtf8;
+        return switch (opcode) {
+            .text => .{ .text = data },
+            .binary => .{ .binary = data },
+            else => unreachable,
+        };
     }
 
     fn initBase(
@@ -418,6 +433,7 @@ pub const Conn = struct {
         self.peer_closed = false;
         self.local_closed = .init(false);
         self.shutdown_called = .init(false);
+        self.deflate = null;
     }
 
     fn freeExtraRx(self: *Conn) void {
@@ -543,6 +559,7 @@ pub const Conn = struct {
     const FrameHeader = struct {
         fin: bool,
         opcode: Opcode,
+        compressed: bool,
         masked: bool,
         mask: [4]u8,
         payload_len: usize,
@@ -556,8 +573,10 @@ pub const Conn = struct {
         try self.readExact(prefix[1..2]);
 
         const fin = (prefix[0] & 0x80) != 0;
-        if ((prefix[0] & 0x70) != 0) return error.ProtocolError;
         const opcode = Opcode.fromRaw(@truncate(prefix[0] & 0x0f)) orelse return error.ProtocolError;
+        const compressed = prefix[0] & 0x70 == compressed_bit;
+        const may_compress = self.deflate != null and (opcode == .text or opcode == .binary);
+        if (prefix[0] & 0x70 != 0 and !(compressed and may_compress)) return error.ProtocolError;
         const masked = (prefix[1] & 0x80) != 0;
         const len7: u7 = @truncate(prefix[1] & 0x7f);
 
@@ -589,6 +608,7 @@ pub const Conn = struct {
         return .{
             .fin = fin,
             .opcode = opcode,
+            .compressed = compressed,
             .masked = masked,
             .mask = mask,
             .payload_len = payload_len,
@@ -650,13 +670,18 @@ pub const Conn = struct {
         if (header.masked) applyMask(dest, header.mask, 0);
     }
 
-    fn writeFrame(self: *Conn, opcode: Opcode, payload: []const u8) WriteError!void {
+    fn writeFrame(self: *Conn, opcode: Opcode, data: []const u8) WriteError!void {
         const guard = try self.write_lock.lockCancelable(self.io);
         defer guard.unlock(self.io);
 
         var header_buf: [14]u8 = undefined;
         var h_len: usize = 2;
         header_buf[0] = 0x80 | @as(u8, @backingInt(opcode));
+        const payload = if (self.deflate) |deflate| blk: {
+            if (opcode.isControl()) break :blk data;
+            header_buf[0] |= compressed_bit;
+            break :blk try deflate.compress(data);
+        } else data;
         const mask_bit: u8 = if (self.role == .client) 0x80 else 0x00;
 
         if (payload.len <= 125) {
@@ -1006,7 +1031,7 @@ fn parseServerUpgradeHead(bytes: []const u8) ?ParsedServerHead {
     return .{ .target = head.target, .key = key orelse return null };
 }
 
-fn writeServer101(w: *Io.Writer, accept_key: []const u8) Io.Writer.Error!void {
+fn writeServer101(w: *Io.Writer, accept_key: []const u8, deflate: bool) Io.Writer.Error!void {
     try w.writeAll(
         "HTTP/1.1 101 Switching Protocols\r\n" ++
             "Upgrade: websocket\r\n" ++
@@ -1014,7 +1039,109 @@ fn writeServer101(w: *Io.Writer, accept_key: []const u8) Io.Writer.Error!void {
             "Sec-WebSocket-Accept: ",
     );
     try w.writeAll(accept_key);
+    if (deflate) {
+        try w.writeAll("\r\nSec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover");
+    }
     try w.writeAll("\r\n\r\n");
+}
+
+/// Whether the client offers `permessage-deflate` without a limit for the server
+/// or an unknown parameter.
+fn offersDeflate(req: *const std.http.Server.Request) bool {
+    var it = req.iterateHeaders();
+    while (it.next()) |hdr| {
+        if (!std.ascii.eqlIgnoreCase(hdr.name, "sec-websocket-extensions")) continue;
+        var offers = std.mem.splitScalar(u8, hdr.value, ',');
+        while (offers.next()) |offer| {
+            if (isDeflateOffer(offer)) return true;
+        }
+    }
+    return false;
+}
+
+fn isDeflateOffer(offer: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, offer, ';');
+    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, parts.first(), " \t"), "permessage-deflate")) return false;
+    while (parts.next()) |param| {
+        const name = std.mem.trim(u8, std.mem.sliceTo(param, '='), " \t");
+        const allowed = std.ascii.eqlIgnoreCase(name, "client_max_window_bits") or
+            std.ascii.eqlIgnoreCase(name, "client_no_context_takeover");
+        if (!allowed) return false;
+    }
+    return true;
+}
+
+/// Compresses the messages of one connection. Each message can refer to the
+/// text of the ones before it.
+const Deflate = struct {
+    const Slot = Io.Writer.Error!flate.Compress;
+    const kept_capacity = 256 * 1024;
+
+    out: Io.Writer.Allocating,
+    slot: Slot,
+    comp: *flate.Compress,
+    window: [flate.max_window_len]u8,
+
+    /// Separates `flate.Compress.init` and the error union into `noinline`
+    /// frames to keep the caller's stack small.
+    fn create(gpa: Allocator) Allocator.Error!*Deflate {
+        comptime workaround.recheckAfter(
+            "0.17.1",
+            "std.compress.flate.Compress.init copies ~225 KiB through the stack in debug builds",
+        );
+        const self = try gpa.create(Deflate);
+        errdefer gpa.destroy(self);
+        self.out = try .initCapacity(gpa, 1024);
+        errdefer self.out.deinit();
+        initSlot(&self.slot, &self.out.writer, &self.window);
+        self.comp = unwrapSlot(&self.slot) catch return error.OutOfMemory;
+        return self;
+    }
+
+    fn destroy(self: *Deflate, gpa: Allocator) void {
+        self.out.deinit();
+        gpa.destroy(self);
+    }
+
+    noinline fn initSlot(slot: *Slot, target: *Io.Writer, window: []u8) void {
+        slot.* = .init(target, window, .raw, .fastest);
+    }
+
+    noinline fn unwrapSlot(slot: *Slot) Io.Writer.Error!*flate.Compress {
+        return if (slot.*) |*comp| comp else |err| err;
+    }
+
+    /// Returns the compressed message, which is valid until the next call. It
+    /// ends with an empty stored block without its last four bytes (RFC 7692).
+    fn compress(self: *Deflate, data: []const u8) (Allocator.Error || Io.Writer.Error)![]const u8 {
+        if (self.out.writer.buffer.len > kept_capacity) {
+            const gpa = self.out.allocator;
+            self.out.deinit();
+            self.out = .init(gpa);
+            try self.out.ensureUnusedCapacity(1024);
+        } else self.out.clearRetainingCapacity();
+        try self.comp.writer.writeAll(data);
+        try self.comp.writer.flush();
+        try self.out.writer.writeByte(0);
+        return self.out.written();
+    }
+};
+
+/// Decompresses one message that does not refer to an earlier one.
+fn inflate(gpa: Allocator, compressed: []const u8, max_bytes: usize) (Allocator.Error || Error)![]u8 {
+    const stored_block_end = "\x00\x00\xff\xff";
+    const final_block = "\x01\x00\x00\xff\xff";
+    const input = try std.mem.concat(gpa, u8, &.{ compressed, stored_block_end, final_block });
+    defer gpa.free(input);
+    const window = try gpa.alloc(u8, flate.max_window_len);
+    defer gpa.free(window);
+    var reader: Io.Reader = .fixed(input);
+    var decompress: flate.Decompress = .init(&reader, .raw, window);
+    return decompress.reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.StreamTooLong => error.MessageTooBig,
+        error.ReadFailed => error.ProtocolError,
+    };
 }
 
 fn applyMask(data: []u8, mask: [4]u8, start_offset: usize) void {
@@ -1100,7 +1227,9 @@ test "ws client and server exchange small, 126-byte, and 64KiB+ frames over ws a
                         var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
                         var req = try http_srv.receiveHead();
                         try testing.expectEqualStrings("/echo?foo=bar", req.head.target);
-                        break :blk try Conn.accept(testing.allocator, s_io, stream, &req, 256 * 1024);
+                        break :blk try Conn.accept(testing.allocator, s_io, stream, &req, .{
+                            .max_message_bytes = 256 * 1024,
+                        });
                     };
                     defer ws_conn.deinit();
                     if (tls_mode) try testing.expectEqualStrings("/echo?foo=bar", target);
@@ -1199,7 +1328,7 @@ test "ws reassembles fragments, handles interleaved ping/pong, and preserves coa
             const close_f = try buildRawFrame(testing.allocator, true, .close, false, .{ 0, 0, 0, 0 }, "\x03\xe8done");
             defer testing.allocator.free(close_f);
 
-            try writeServer101(&sw.interface, accept_key);
+            try writeServer101(&sw.interface, accept_key, false);
             try sw.interface.writeAll(f1);
             try sw.interface.writeAll(ping);
             try sw.interface.writeAll(f2);
@@ -1247,6 +1376,97 @@ test "ws reassembles fragments, handles interleaved ping/pong, and preserves coa
     try srv_task.await(io);
 }
 
+test "ws compresses messages for a client that offers permessage-deflate, and limits what it decompresses" {
+    const io = testing.io;
+    var listener = try listenLoopback(io);
+    defer listener.deinit(io);
+
+    const Server = struct {
+        fn run(l: *Io.net.Server, s_io: Io) !void {
+            var stream = try l.accept(s_io);
+            defer stream.close(s_io);
+            var r_buf: [4096]u8 = undefined;
+            var w_buf: [4096]u8 = undefined;
+            var sr = stream.reader(s_io, &r_buf);
+            var sw = stream.writer(s_io, &w_buf);
+            var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
+            var req = try http_srv.receiveHead();
+            var conn = try Conn.accept(testing.allocator, s_io, stream, &req, .{
+                .max_message_bytes = 1000,
+                .deflate = true,
+            });
+            defer conn.deinit();
+            while (true) {
+                var message = try conn.readMessage();
+                defer message.deinit(testing.allocator);
+                try conn.writeText(message.text);
+            }
+        }
+    };
+    var srv_task = try io.concurrent(Server.run, .{ &listener, io });
+    var joined = false;
+    defer if (!joined) srv_task.cancel(io) catch {};
+
+    const address = listener.socket.address;
+    const stream = try address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var r_buf: [4096]u8 = undefined;
+    var w_buf: [4096]u8 = undefined;
+    var reader = stream.reader(io, &r_buf);
+    var writer = stream.writer(io, &w_buf);
+    try writer.interface.writeAll("GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+        "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n");
+    try writer.interface.flush();
+    var agreed = false;
+    while (true) {
+        const line = try reader.interface.takeDelimiterInclusive('\n');
+        if (line.len == 2) break;
+        if (std.mem.startsWith(u8, line, "Sec-WebSocket-Extensions: permessage-deflate;")) agreed = true;
+    }
+    try testing.expect(agreed);
+
+    const rfc_7692_hello = "\xc1\x87\x00\x00\x00\x00\xf2\x48\xcd\xc9\xc9\x07\x00";
+    var received: std.ArrayList(u8) = .empty;
+    defer received.deinit(testing.allocator);
+    for (0..3) |_| {
+        try writer.interface.writeAll(rfc_7692_hello);
+        try writer.interface.flush();
+        const head = try reader.interface.takeArray(2);
+        try testing.expectEqual(0xc1, head[0]);
+        if (received.items.len > 0) try received.appendSlice(testing.allocator, "\x00\x00\xff\xff");
+        try received.appendSlice(testing.allocator, try reader.interface.take(head[1]));
+    }
+    const text = try inflate(testing.allocator, received.items, 100);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("HelloHelloHello", text);
+
+    var deflate: *Deflate = try .create(testing.allocator);
+    defer deflate.destroy(testing.allocator);
+    const zeros: [1001]u8 = @splat('0');
+    const largest = try inflate(testing.allocator, try deflate.compress(zeros[0..1000]), 1000);
+    defer testing.allocator.free(largest);
+    try testing.expectEqualStrings(zeros[0..1000], largest);
+    deflate.destroy(testing.allocator);
+    deflate = try .create(testing.allocator);
+    const bomb = try deflate.compress(&zeros);
+    try testing.expect(bomb.len < 126);
+    try writer.interface.writeAll(&.{ 0xc1, 0x80 | @as(u8, @intCast(bomb.len)), 0, 0, 0, 0 });
+    try writer.interface.writeAll(bomb);
+    try writer.interface.flush();
+    joined = true;
+    try testing.expectError(error.MessageTooBig, srv_task.await(io));
+}
+
+test "ws accepts permessage-deflate offers that only have client parameters" {
+    try testing.expect(isDeflateOffer("permessage-deflate"));
+    try testing.expect(isDeflateOffer(" permessage-deflate; client_max_window_bits"));
+    try testing.expect(!isDeflateOffer("permessage-deflate; server_max_window_bits=10"));
+    try testing.expect(!isDeflateOffer("permessage-deflate; server_no_context_takeover"));
+    try testing.expect(!isDeflateOffer("permessage-deflate; unknown=1"));
+    try testing.expect(!isDeflateOffer("x-webkit-deflate-frame"));
+}
+
 test "ws rejects invalid UTF-8, oversized frames, and populates HandshakeFailure on non-101" {
     const io = testing.io;
     var listener = try listenLoopback(io);
@@ -1279,7 +1499,7 @@ test "ws rejects invalid UTF-8, oversized frames, and populates HandshakeFailure
                 var sw = stream.writer(s_io, &w_buf);
                 var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
                 var req = try http_srv.receiveHead();
-                var conn = try Conn.accept(testing.allocator, s_io, stream, &req, 64);
+                var conn = try Conn.accept(testing.allocator, s_io, stream, &req, .{ .max_message_bytes = 64 });
                 defer conn.deinit();
                 try conn.writeText(&.{ 0xff, 0xfe });
             }
@@ -1292,7 +1512,7 @@ test "ws rejects invalid UTF-8, oversized frames, and populates HandshakeFailure
                 var sw = stream.writer(s_io, &w_buf);
                 var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
                 var req = try http_srv.receiveHead();
-                var conn = try Conn.accept(testing.allocator, s_io, stream, &req, 1024);
+                var conn = try Conn.accept(testing.allocator, s_io, stream, &req, .{ .max_message_bytes = 1024 });
                 defer conn.deinit();
                 const big: [100]u8 = @splat('x');
                 try conn.writeText(&big);
@@ -1351,7 +1571,7 @@ test "ws runs full-duplex client and server over Marionette simulated Io" {
                 var sw = stream.writer(s_io, &w_buf);
                 var http_srv: std.http.Server = .init(&sr.interface, &sw.interface);
                 var req = try http_srv.receiveHead();
-                var conn = try Conn.accept(testing.allocator, s_io, stream, &req, 64 * 1024);
+                var conn = try Conn.accept(testing.allocator, s_io, stream, &req, .{ .max_message_bytes = 64 * 1024 });
                 defer conn.deinit();
                 var msg = try conn.readMessage();
                 defer msg.deinit(testing.allocator);

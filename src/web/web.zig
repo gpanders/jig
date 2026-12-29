@@ -1126,7 +1126,10 @@ pub const App = struct {
         query_raw: []const u8,
         stream: Io.net.Stream,
     ) void {
-        const conn = ws.Conn.accept(self.gpa, self.io, stream, req, wire.max_line_bytes) catch |err| {
+        const conn = ws.Conn.accept(self.gpa, self.io, stream, req, .{
+            .max_message_bytes = wire.max_line_bytes,
+            .deflate = true,
+        }) catch |err| {
             if (err == error.InvalidHandshake) respondText(req, .bad_request, "not a WebSocket request\n");
             return;
         };
