@@ -175,7 +175,7 @@ pub const Conn = struct {
         try validateConnectInputs(uri, options);
 
         var host_buf: [HostName.max_len]u8 = undefined;
-        const host_name = HostName.fromUri(uri, &host_buf) catch |err| switch (err) {
+        const host_name = http.hostOf(uri, &host_buf) catch |err| switch (err) {
             error.UriMissingHost => return error.UriMissingHost,
             error.NameTooLong, error.InvalidHostName => return error.InvalidHostName,
         };

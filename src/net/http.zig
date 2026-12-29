@@ -196,7 +196,7 @@ pub const Client = struct {
 
         const protocol = Protocol.fromUri(uri) orelse return error.UnsupportedUriScheme;
         var host_buf: [HostName.max_len]u8 = undefined;
-        const host_name = HostName.fromUri(uri, &host_buf) catch |err| switch (err) {
+        const host_name = hostOf(uri, &host_buf) catch |err| switch (err) {
             error.UriMissingHost => return error.UriMissingHost,
             error.NameTooLong, error.InvalidHostName => return error.InvalidHostName,
         };
@@ -332,6 +332,17 @@ fn setSockOptInt(fd: std.c.fd_t, level: i32, optname: u32, value: c_int) void {
 
 fn setTcpOptInt(fd: std.c.fd_t, optname: u32, value: c_int) void {
     setSockOptInt(fd, std.c.IPPROTO.TCP, optname, value);
+}
+
+/// The host in `uri`. An IPv6 address has no brackets.
+pub fn hostOf(uri: Uri, buffer: *[HostName.max_len]u8) HostName.FromUriError!HostName {
+    const host = uri.host orelse return error.UriMissingHost;
+    const text = host.toRaw(buffer) catch return error.NameTooLong;
+    if (text.len > 2 and text[0] == '[' and text[text.len - 1] == ']') {
+        const literal = text[1 .. text.len - 1];
+        if (Io.net.IpAddress.parseIp6(literal, 0)) |_| return .{ .bytes = literal } else |_| {}
+    }
+    return .fromUri(uri, buffer);
 }
 
 pub fn connectHost(
@@ -1320,6 +1331,37 @@ test "http.Client performs GET and POST over plain HTTP with keep-alive reuse" {
 
     try task.await(io);
     try testing.expectEqual(@as(u32, 1), accepted_count);
+}
+
+test "http.Client connects to an IPv6 address in a URL" {
+    const io = testing.io;
+    const address: Io.net.IpAddress = .{ .ip6 = .loopback(0) };
+    var listener = address.listen(io, .{ .reuse_address = true }) catch return error.SkipZigTest;
+    defer listener.deinit(io);
+
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io) !void {
+            var conn: TestPlainConn = undefined;
+            try conn.accept(l, io_arg);
+            defer conn.deinit();
+            var buffer: [4096]u8 = undefined;
+            const head = try conn.readUntil(&buffer, "\r\n\r\n");
+            const has_host = std.mem.find(u8, head, "ost: [::1]:") != null;
+            const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+            try conn.writeAll(if (has_host) reply ++ "ok" else reply ++ "no");
+        }
+    };
+    var task = try io.concurrent(Server.run, .{ &listener, io });
+    defer task.cancel(io) catch {};
+
+    var client: Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buffer, "http://[::1]:{d}/", .{listener.socket.address.getPort()});
+    const body = try fetchBody(&client, url, null);
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("ok", body);
+    try task.await(io);
 }
 
 test "http.Client pools a connection only after a complete response" {
