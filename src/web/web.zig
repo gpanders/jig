@@ -785,7 +785,11 @@ pub const App = struct {
         while (!self.stop_requested.load(.acquire)) {
             const stream = self.listener.accept(self.io) catch |err| switch (err) {
                 error.Canceled => return,
-                else => continue,
+                error.ConnectionAborted => continue,
+                else => {
+                    self.io.sleep(runtime.accept_retry, .awake) catch return;
+                    continue;
+                },
             };
             self.connections.concurrent(self.io, handleConnection, .{ self, stream }) catch {
                 stream.close(self.io);
@@ -3405,6 +3409,53 @@ fn rawHttpWithHeaders(
     const status = try std.fmt.parseInt(u16, raw[sp1 + 1 .. sp1 + 4], 10);
     const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return .{ .status = status, .body = "" };
     return .{ .status = status, .headers = raw[0..sep], .body = raw[sep + 4 ..] };
+}
+
+test "web: the server pauses before it accepts again after a failure" {
+    const Failing = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        var third: Io.Event = .unset;
+        var waker: Io = undefined;
+
+        fn accept(
+            _: ?*anyopaque,
+            _: Io.net.Socket.Handle,
+            _: Io.net.Server.AcceptOptions,
+        ) Io.net.Server.AcceptError!Io.net.Socket {
+            if (calls.fetchAdd(1, .acq_rel) == 2) third.set(waker);
+            return error.ProcessFdQuotaExceeded;
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.netAccept = Failing.accept;
+    Failing.waker = testing.io;
+    const io: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp: helpers.TempDir = try .init(testing.io);
+    defer tmp.cleanup();
+    const bind_addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    const listener = try bind_addr.listen(io, .{ .reuse_address = true });
+    var env: std.process.Environ.Map = .init(arena);
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = listener.socket.address.getPort(),
+        .token = "tok",
+        .jig_exe = "/nonexistent/jig",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = null,
+        .assets_dir = null,
+    });
+    defer _ = app.close();
+
+    const started = Io.Clock.awake.now(io);
+    var accepting = try io.concurrent(App.acceptLoop, .{&app});
+    defer accepting.cancel(io);
+    try Failing.third.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try testing.expect(started.untilNow(io, .awake).nanoseconds >= 2 * runtime.accept_retry.nanoseconds);
 }
 
 test "web: App.run exits promptly when an HTTP keep-alive client stays connected" {

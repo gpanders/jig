@@ -254,6 +254,10 @@ pub const Ui = struct {
     ) Io.Cancelable!void,
 };
 
+/// How long an accept loop pauses after a failure. Without a free file
+/// descriptor, the connection stays queued and each accept fails at once.
+pub const accept_retry: Io.Duration = .fromMilliseconds(50);
+
 pub const Socket = struct {
     gpa: Allocator,
     io: Io,
@@ -332,7 +336,11 @@ pub const Socket = struct {
         while (!self.stopped.load(.acquire)) {
             const stream = self.server.accept(self.io) catch |err| switch (err) {
                 error.Canceled, error.SocketNotListening => return,
-                else => continue,
+                error.ConnectionAborted => continue,
+                else => {
+                    self.io.sleep(accept_retry, .awake) catch return;
+                    continue;
+                },
             };
             if (self.stopped.load(.acquire)) {
                 stream.close(self.io);
@@ -937,6 +945,34 @@ test "stop ends the accept task while clients keep connecting" {
         const elapsed = started.untilNow(io, .awake);
         try testing.expect(elapsed.nanoseconds < 2 * std.time.ns_per_s);
     }
+}
+
+test "the socket pauses before it accepts again after a failure" {
+    const Failing = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        var third: Io.Event = .unset;
+        var waker: Io = undefined;
+
+        fn accept(
+            _: ?*anyopaque,
+            _: net.Socket.Handle,
+            _: net.Server.AcceptOptions,
+        ) net.Server.AcceptError!net.Socket {
+            if (calls.fetchAdd(1, .acq_rel) == 2) third.set(waker);
+            return error.ProcessFdQuotaExceeded;
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.netAccept = Failing.accept;
+    Failing.waker = testing.io;
+    const io: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    var tmp: helpers.TempDir = try .init(testing.io);
+    defer tmp.cleanup();
+    const started = Io.Clock.awake.now(io);
+    const socket = try Socket.listen(testing.allocator, io, tmp.path(), .{});
+    defer socket.destroy();
+    try Failing.third.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try testing.expect(started.untilNow(io, .awake).nanoseconds >= 2 * accept_retry.nanoseconds);
 }
 
 test "unixAddress rejects paths that exceed the platform sun_path limit" {
