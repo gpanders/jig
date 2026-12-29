@@ -39,10 +39,12 @@ fn hashedName(path: []const u8) [hash_name_len]u8 {
 }
 
 fn dirName(io: Io, buffer: *[max_name_bytes]u8, root_path: []const u8, path: []const u8) ![]const u8 {
+    const cwd: Io.Dir = .cwd();
     const readable = readableName(buffer, path);
     var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     var owner_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const fits = readable.len < max_name_bytes;
+    var unowned = false;
     if (fits) {
         const owner_path = try std.mem.print(&path_buffer, "{s}{c}{s}{c}path", .{
             root_path,
@@ -50,16 +52,25 @@ fn dirName(io: Io, buffer: *[max_name_bytes]u8, root_path: []const u8, path: []c
             readable,
             Io.Dir.path.sep,
         });
-        const owner = Io.Dir.cwd().readFile(io, owner_path, &owner_buffer) catch |err| switch (err) {
+        const owner = cwd.readFile(io, owner_path, &owner_buffer) catch |err| switch (err) {
             error.FileNotFound => return readable,
             else => return err,
         };
         if (std.mem.eql(u8, owner, path)) return readable;
+        unowned = owner.len == 0;
     }
     const kept = @min(readable.len, max_name_bytes - hash_name_len - 1);
     buffer[kept] = '-';
     buffer[kept + 1 ..][0..hash_name_len].* = hashedName(path);
-    return buffer[0 .. kept + 1 + hash_name_len];
+    const hashed = buffer[0 .. kept + 1 + hash_name_len];
+    if (unowned) {
+        const hashed_path = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, hashed });
+        cwd.access(io, hashed_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return readableName(buffer, path),
+            else => return err,
+        };
+    }
+    return hashed;
 }
 
 pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
@@ -78,17 +89,29 @@ pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
 
 const max_path_writes = 10;
 
-/// Writes the project path `real` to the file "path" in `dir`. macOS can
-/// report FileNotFound when other processes change `dir` at the same time, so
-/// it tries again up to `max_path_writes` times.
+/// Writes the project path `real` to the file "path" in `dir`, unless the file
+/// holds it already. macOS can report FileNotFound when other processes change
+/// `dir` at the same time, so it tries again up to `max_path_writes` times.
 fn writePath(io: Io, dir: Io.Dir, real: []const u8) !void {
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    if (dir.readFile(io, "path", &buffer)) |written| {
+        if (std.mem.eql(u8, written, real)) return;
+    } else |err| if (err != error.FileNotFound) return err;
     var writes: usize = 1;
     while (true) : (writes += 1) {
-        return dir.writeFile(io, .{ .sub_path = "path", .data = real }) catch |err| {
+        return replacePath(io, dir, real) catch |err| {
             if (err != error.FileNotFound or writes == max_path_writes) return err;
             continue;
         };
     }
+}
+
+fn replacePath(io: Io, dir: Io.Dir, real: []const u8) !void {
+    var file = try dir.createFileAtomic(io, "path", .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, real);
+    try file.file.sync(io);
+    try file.replace(io);
 }
 
 pub fn openDirExisting(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
@@ -1436,24 +1459,73 @@ const MissingPathIo = struct {
     fn io(base: Io, count: usize) Io {
         inner = base.vtable;
         vtable = base.vtable.*;
-        vtable.dirCreateFile = dirCreateFile;
+        vtable.dirCreateFileAtomic = dirCreateFileAtomic;
         failures = count;
         return .{ .userdata = base.userdata, .vtable = &vtable };
     }
 
-    fn dirCreateFile(
+    fn dirCreateFileAtomic(
         userdata: ?*anyopaque,
         dir: Io.Dir,
         sub_path: []const u8,
-        options: Io.Dir.CreateFileOptions,
-    ) Io.File.OpenError!Io.File {
+        options: Io.Dir.CreateFileAtomicOptions,
+    ) Io.Dir.CreateFileAtomicError!Io.File.Atomic {
         if (failures > 0 and std.mem.eql(u8, sub_path, "path")) {
             failures -= 1;
             return error.FileNotFound;
         }
-        return inner.dirCreateFile(userdata, dir, sub_path, options);
+        return inner.dirCreateFileAtomic(userdata, dir, sub_path, options);
     }
 };
+
+test "opening a session directory writes its path file only when the path differs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    const sessions = try Io.Dir.path.join(arena, &.{ base, "state" });
+
+    const dir = try openDir(io, sessions, base);
+    defer dir.close(io);
+    const written = try dir.statFile(io, "path", .{});
+    (try openDir(io, sessions, base)).close(io);
+    try testing.expectEqual(written.inode, (try dir.statFile(io, "path", .{})).inode);
+
+    try dir.deleteFile(io, "path");
+    try dir.writeFile(io, .{ .sub_path = "path", .data = "" });
+    const again = try openDir(io, sessions, base);
+    defer again.close(io);
+    try testing.expectEqualStrings(base, try dir.readFileAlloc(io, "path", arena, .limited(4096)));
+}
+
+test "a project with an empty path file keeps the hashed directory that it already uses" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    const sessions = try Io.Dir.path.join(arena, &.{ base, "state" });
+
+    const readable = try openDir(io, sessions, base);
+    defer readable.close(io);
+    try readable.writeFile(io, .{ .sub_path = "path", .data = "/other" });
+    {
+        const hashed = try openDir(io, sessions, base);
+        defer hashed.close(io);
+        try hashed.writeFile(io, .{ .sub_path = "marker", .data = "" });
+    }
+    try readable.writeFile(io, .{ .sub_path = "path", .data = "" });
+    const again = try openDir(io, sessions, base);
+    defer again.close(io);
+    _ = try again.statFile(io, "marker", .{});
+}
 
 test "a session directory opens when creating its path file fails at first" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1469,6 +1541,7 @@ test "a session directory opens when creating its path file fails at first" {
     defer dir.close(testing.io);
     try testing.expectEqualStrings(base, try dir.readFileAlloc(testing.io, "path", arena, .limited(4096)));
 
+    try dir.deleteFile(testing.io, "path");
     try testing.expectError(
         error.FileNotFound,
         openDir(MissingPathIo.io(testing.io, std.math.maxInt(usize)), sessions, base),
