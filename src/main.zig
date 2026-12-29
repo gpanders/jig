@@ -13,6 +13,7 @@ const handover = @import("base/handover.zig");
 const logging = @import("base/log.zig");
 const paths = @import("base/paths.zig");
 const trace = @import("base/trace.zig");
+const workaround = @import("base/workaround.zig");
 const compaction = @import("core/compaction.zig");
 const Core = @import("core/core.zig").Core;
 const extension = @import("lua/extension.zig");
@@ -58,11 +59,22 @@ fn panicHandler(message: []const u8, ret_addr: ?usize) noreturn {
     std.debug.defaultPanic(message, ret_addr);
 }
 
-/// Sends the standard error of this process, panics too, to the file at `path`.
-fn logTo(io: std.Io, path: []const u8) !void {
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{ .permissions = .fromMode(0o600) });
+/// Opens the log of the session `id` in the directory `dir`, and creates both
+/// if needed.
+fn openLog(arena: std.mem.Allocator, io: std.Io, dir: []const u8, id: []const u8) !std.Io.File {
+    const cwd: std.Io.Dir = .cwd();
+    _ = try cwd.createDirPathStatus(io, dir, .fromMode(0o700));
+    const path = try logging.sessionPath(arena, dir, id);
+    const file = try cwd.createFile(io, path, .{ .truncate = false, .permissions = .fromMode(0o600) });
+    logging.enableAppend(file.handle);
+    return file;
+}
+
+/// Sends the standard error of this process, panics too, to `file`, and closes
+/// `file`.
+fn logTo(io: std.Io, file: std.Io.File) !void {
     defer if (file.handle != std.posix.STDERR_FILENO) file.close(io);
-    // std.Io has no way to replace a standard stream; use std once it does.
+    comptime workaround.recheckAfter("0.17.1", "std.Io cannot replace a standard stream");
     while (true) {
         switch (std.posix.errno(std.posix.system.dup2(file.handle, std.posix.STDERR_FILENO))) {
             .SUCCESS => return,
@@ -247,10 +259,9 @@ pub fn main(start: std.process.Init) !void {
         return;
     }
     noSigpipe(std.posix.STDOUT_FILENO);
-    if (parsed.log_file) |path| logTo(io, path) catch |err| fail("cannot write to {s}: {t}", .{ path, err });
     logging.configureProcess(arena, io, init.environ_map, .{
         .role = "core",
-        .explicit_log_file = parsed.log_file,
+        .has_log_file = parsed.log_dir != null,
     });
 
     const config_dir: ?[]const u8 = paths.configDir(arena, init.environ_map) catch |err| switch (err) {
@@ -439,6 +450,10 @@ pub fn main(start: std.process.Init) !void {
     }
     logging.setContext(io, "core", session_id);
     logging.writeFileOnly(.info, .core, "start cwd={s}", .{cwd});
+    const session_log: ?std.Io.File = if (parsed.log_dir) |path|
+        openLog(arena, io, path, session_id) catch |err| fail("cannot write a log to {s}: {t}", .{ path, err })
+    else
+        null;
     // The core takes ownership of the file in `runCore`.
     var file_kept = true;
     defer if (file_kept) {
@@ -670,6 +685,10 @@ pub fn main(start: std.process.Init) !void {
     defer reloader.deinit();
 
     if (!catalogs.hasWork()) catalogs.releaseTransient();
+    if (session_log) |file| {
+        logTo(io, file) catch |err| fail("cannot write the log of the session: {t}", .{err});
+        logging.setStderrMode(.all);
+    }
     file_kept = false;
     try serve.runCore(init, .{
         .replacer = &replacer,

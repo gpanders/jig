@@ -12,7 +12,7 @@ pub const FlagError = error{
     MissingLevel,
     UnknownLevel,
     MissingSession,
-    MissingLogFile,
+    MissingLogDir,
     MissingLua,
     UnknownArgument,
 };
@@ -24,7 +24,7 @@ pub const Flags = struct {
     session: Session = .new,
     no_init: bool = false,
     lua: ?[]const u8 = null,
-    log_file: ?[]const u8 = null,
+    log_dir: ?[]const u8 = null,
     help: bool = false,
 
     pub const Session = union(enum) {
@@ -56,7 +56,7 @@ pub const usage =
     \\  --thinking LEVEL   off, low, medium, high or max
     \\  --no-init          do not run init.lua
     \\  -l, --lua FILE     run the Lua FILE after init.lua (jig serve only)
-    \\  --log-file PATH    write the standard error of the core to PATH
+    \\  --log-dir DIR      write the log of each session to a file in DIR
     \\  -h, --help         print this help
     \\
 ;
@@ -74,7 +74,7 @@ const UiRaw = struct {
     @"continue": bool = false,
     no_session: bool = false,
     no_init: bool = false,
-    log_file: ?[]const u8 = null,
+    log_dir: ?[]const u8 = null,
 
     pub const cli_spec = .{
         .flags = .{
@@ -92,7 +92,7 @@ const ServeRaw = struct {
     stdio: bool = false,
     no_init: bool = false,
     lua: ?[]const u8 = null,
-    log_file: ?[]const u8 = null,
+    log_dir: ?[]const u8 = null,
 
     pub const cli_spec = .{
         .flags = .{
@@ -115,7 +115,7 @@ pub fn parseFlagsNaming(args: []const []const u8, command: Command, unknown: *[]
                 .level = raw.thinking,
                 .session = if (raw.no_session) .none else if (raw.@"continue") .last_used else .new,
                 .no_init = raw.no_init,
-                .log_file = raw.log_file,
+                .log_dir = raw.log_dir,
             };
         },
         .serve => blk: {
@@ -137,7 +137,7 @@ pub fn parseFlagsNaming(args: []const []const u8, command: Command, unknown: *[]
                 .session = sess,
                 .no_init = raw.no_init,
                 .lua = raw.lua,
-                .log_file = raw.log_file,
+                .log_dir = raw.log_dir,
             };
         },
     };
@@ -149,7 +149,7 @@ fn mapFlagError(diag: cli.Diagnostic, unknown: *[]const u8) FlagError {
             if (std.mem.eql(u8, diag.field, "model")) return error.MissingModel;
             if (std.mem.eql(u8, diag.field, "thinking")) return error.MissingLevel;
             if (std.mem.eql(u8, diag.field, "session")) return error.MissingSession;
-            if (std.mem.eql(u8, diag.field, "log_file")) return error.MissingLogFile;
+            if (std.mem.eql(u8, diag.field, "log_dir")) return error.MissingLogDir;
             if (std.mem.eql(u8, diag.field, "lua")) return error.MissingLua;
         },
         .invalid_value => {
@@ -175,7 +175,7 @@ pub fn explain(err: FlagError) []const u8 {
         error.MissingLevel => "--thinking needs a LEVEL",
         error.UnknownLevel => "unknown thinking level; known levels: off, low, medium, high, max",
         error.MissingSession => "--session needs an ID",
-        error.MissingLogFile => "--log-file needs a PATH",
+        error.MissingLogDir => "--log-dir needs a DIR",
         error.MissingLua => "--lua needs a FILE",
         error.UnknownArgument => "unknown argument",
     };
@@ -218,6 +218,26 @@ pub fn uiArgs(
     return (try kept(arena, &start, args, true, true)).items;
 }
 
+/// `args` with `dir` in place of any `--log-dir` in them.
+pub fn withLogDir(
+    arena: std.mem.Allocator,
+    args: []const []const u8,
+    dir: []const u8,
+) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        if (std.mem.startsWith(u8, args[index], "--log-dir=")) continue;
+        if (std.mem.eql(u8, args[index], "--log-dir")) {
+            index += 1;
+            continue;
+        }
+        try out.append(arena, args[index]);
+    }
+    try out.appendSlice(arena, &.{ "--log-dir", dir });
+    return out.items;
+}
+
 pub fn argsOf(
     arena: std.mem.Allocator,
     start: []const []const u8,
@@ -255,7 +275,7 @@ fn kept(
         }
         const selection_flag = std.mem.eql(u8, arg, "--model") or std.mem.eql(u8, arg, "--thinking");
         const session_flag = std.mem.eql(u8, arg, "--session");
-        const takes_value = selection_flag or session_flag or std.mem.eql(u8, arg, "--log-file");
+        const takes_value = selection_flag or session_flag or std.mem.eql(u8, arg, "--log-dir");
         if ((drop_selection and selection_flag) or (drop_session and session_flag)) {
             index += 1;
             continue;
@@ -386,10 +406,20 @@ test "the session flags pick a new session, none, the one used last or one by it
     try testing.expectEqual(null, (try parseFlags(&.{"jig"})).level);
 }
 
-test "--log-file names the file of the standard error" {
-    try testing.expectEqual(null, (try parseFlags(&.{"jig"})).log_file);
-    try testing.expectEqualStrings("core.log", (try parseFlags(&.{ "jig", "--log-file", "core.log" })).log_file.?);
-    try testing.expectError(error.MissingLogFile, parseFlags(&.{ "jig", "--log-file" }));
+test "--log-dir selects the directory of the session logs" {
+    try testing.expectEqual(null, (try parseFlags(&.{"jig"})).log_dir);
+    try testing.expectEqualStrings("logs", (try parseFlags(&.{ "jig", "--log-dir", "logs" })).log_dir.?);
+    try testing.expectError(error.MissingLogDir, parseFlags(&.{ "jig", "--log-dir" }));
+}
+
+test "withLogDir replaces the log directory of the arguments" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const once = try withLogDir(arena, &.{ "jig", "--log-dir", "logs", "--no-init" }, "/logs");
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "jig", "--no-init", "--log-dir", "/logs" }), once);
+    try testing.expectEqualDeep(once, try withLogDir(arena, once, "/logs"));
+    try testing.expectEqualDeep(once, try withLogDir(arena, &.{ "jig", "--log-dir=logs", "--no-init" }, "/logs"));
 }
 
 test "--no-init skips init.lua" {
@@ -450,12 +480,12 @@ test "an argument that jig does not know is an error that names it" {
     try testing.expectEqualStrings("-x", (try parseFlags(&.{ "jig", "--model", "-x" })).model.?);
 }
 
-test "kept preserves value tokens of --log-file even when they look like dropped flags" {
+test "kept preserves value tokens of --log-dir even when they look like dropped flags" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const got = try kept(arena, &.{"jig"}, &.{ "jig", "--log-file", "--stdio", "-c", "--model", "m" }, true, true);
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "jig", "--log-file", "--stdio" }), got.items);
+    const got = try kept(arena, &.{"jig"}, &.{ "jig", "--log-dir", "--stdio", "-c", "--model", "m" }, true, true);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "jig", "--log-dir", "--stdio" }), got.items);
 }
 
 test "initial core gets UI flags while restarted core resumes session and selection" {

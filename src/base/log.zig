@@ -50,7 +50,9 @@ pub const StderrMode = enum(u8) {
 
 pub const ProcessOptions = struct {
     role: []const u8,
-    explicit_log_file: ?[]const u8 = null,
+    /// The process writes its log to another file too, so that the level is
+    /// `.info` without the persistent one.
+    has_log_file: bool = false,
     stderr_mode: StderrMode = .errors_only,
 };
 
@@ -125,6 +127,11 @@ pub fn openFile(io: Io, path: []const u8, max_bytes: u64) !void {
     defer guard.unlock(io);
     if (guard.value.file) |prev| prev.close(io);
     guard.value.file = file;
+}
+
+/// The path of the log of the session `id` in the directory `dir`.
+pub fn sessionPath(arena: Allocator, dir: []const u8, id: []const u8) ![]const u8 {
+    return arena.print("{s}/{s}.log", .{ dir, id });
 }
 
 /// Closes the persistent log file if one is open.
@@ -216,20 +223,14 @@ pub fn configureProcess(
 
     var persistent_open = false;
     if (defaultPath(arena, environ)) |path| {
-        const same_as_explicit = if (options.explicit_log_file) |explicit|
-            std.mem.eql(u8, explicit, path)
-        else
-            false;
-        if (!same_as_explicit) {
-            if (openFile(io, path, max_file_bytes)) |_| {
-                persistent_open = true;
-            } else |_| {}
-        }
+        if (openFile(io, path, max_file_bytes)) |_| {
+            persistent_open = true;
+        } else |_| {}
     } else |_| {}
 
-    const has_log_file = persistent_open or options.explicit_log_file != null;
+    const has_log_file = persistent_open or options.has_log_file;
     setLevel(env_level orelse if (has_log_file) .info else .err);
-    setStderrMode(if (options.explicit_log_file != null) .all else options.stderr_mode);
+    setStderrMode(options.stderr_mode);
 }
 
 /// Appends one structured entry only to the persistent log file when open.
@@ -364,7 +365,8 @@ fn rotateIfLarge(io: Io, cwd: Io.Dir, path: []const u8, max_bytes: u64) void {
     cwd.rename(path, cwd, backup, io) catch {};
 }
 
-fn enableAppend(handle: std.posix.fd_t) void {
+/// Makes each write to `handle` go to the end of the file.
+pub fn enableAppend(handle: std.posix.fd_t) void {
     const flags = std.c.fcntl(handle, std.c.F.GETFL, @as(c_int, 0));
     if (flags < 0) return;
     const append_bit: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .APPEND = true })));

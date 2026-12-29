@@ -24,7 +24,7 @@ pub const usage =
     \\  jig session ls [--all] [--cwd DIR] [--limit N] [--json]
     \\  jig session start [--cwd DIR] [--session ID] [--title T] [--model M]
     \\                    [--thinking L] [--no-init] [--lua FILE] [--no-session]
-    \\                    [--log-file PATH] [--timeout SEC] [--json]
+    \\                    [--log-dir DIR] [--timeout SEC] [--json]
     \\  jig session status TARGET [--timeout SEC] [--json]
     \\  jig session inspect TARGET [--agent AGENT] [--full] [--timeout SEC] [--json]
     \\  jig session send TARGET [TEXT] [--stdin] [--agent AGENT] [--name NAME]
@@ -491,7 +491,7 @@ const StartOpts = struct {
     no_init: bool = false,
     lua: ?[]const u8 = null,
     no_session: bool = false,
-    log_file: ?[]const u8 = null,
+    log_dir: ?[]const u8 = null,
     timeout: ?cli.Seconds = null,
     json: bool = false,
 
@@ -505,7 +505,7 @@ const StartOpts = struct {
             .no_init = .{ .help = "skip init.lua" },
             .lua = .{ .short = 'l', .value = "FILE", .help = "run the Lua FILE after init.lua" },
             .no_session = .{ .help = "do not write a session journal to disk" },
-            .log_file = .{ .value = "PATH", .help = "write core stderr to PATH" },
+            .log_dir = .{ .value = "DIR", .help = "write the log of the session to a file in DIR" },
             .timeout = .{ .value = "SEC", .help = "startup timeout in seconds (default: 15)" },
             .json = .{ .help = "output JSON object" },
         },
@@ -525,6 +525,10 @@ fn cmdStart(ctx: *Context, args: []const []const u8) !u8 {
     };
     const opts = parsed.options;
 
+    const log_dir: ?[]const u8 = if (opts.log_dir) |path|
+        try Io.Dir.path.resolve(ctx.arena, &.{ ctx.cwd, path })
+    else
+        null;
     var reason: []const u8 = "";
     const started = client.startDetached(ctx.gpa, ctx.arena, ctx.io, ctx.env, .{
         .cwd = opts.cwd orelse ctx.cwd,
@@ -536,12 +540,12 @@ fn cmdStart(ctx: *Context, args: []const []const u8) !u8 {
         .no_init = opts.no_init,
         .lua = if (opts.lua) |path| try Io.Dir.path.resolve(ctx.arena, &.{ ctx.cwd, path }) else null,
         .no_session = opts.no_session,
-        .log_file = opts.log_file,
+        .log_dir = log_dir,
         .timeout_ms = if (opts.timeout) |t| t.ms else client.default_start_timeout_ms,
     }, &reason) catch |err| switch (err) {
         error.CoreExited => {
-            if (reason.len == 0) reason = if (opts.log_file) |path|
-                try ctx.arena.print("see {s}", .{path})
+            if (reason.len == 0) reason = if (log_dir) |path|
+                try ctx.arena.print("see the logs in {s}", .{path})
             else
                 "it exited without an error message";
             try ctx.stderr.print("jig session start: the core did not start: {s}\n", .{reason});
@@ -1678,7 +1682,7 @@ test "jig session controls a fake-model core end to end and attaches no UI" {
         \\jig.notify("careful", "error")
     });
     const started = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
-        "start", "--cwd", work, "-l", "session.lua", "--title", "demo-session", "--json",
+        "start", "--cwd", work, "-l", "session.lua", "--log-dir", "logs", "--title", "demo-session", "--json",
     });
     try testing.expectEqual(exit_ok, started.code);
     const StartOut = struct { id: []const u8, title: []const u8, socket: []const u8, pid: u32 };
@@ -1690,6 +1694,8 @@ test "jig session controls a fake-model core end to end and attaches no UI" {
     );
     try testing.expect(st.id.len > 0);
     try testing.expectEqualStrings("demo-session", st.title);
+    const log = try arena.print("{s}/logs/{s}.log", .{ work, st.id });
+    try Io.Dir.cwd().access(io, log, .{});
     defer {
         _ = runInMemory(arena, io, &env, work, jig_exe, "", &.{ "stop", st.id }) catch {};
     }

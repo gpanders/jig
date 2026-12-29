@@ -38,6 +38,8 @@ const SessionSlot = struct {
     id: []const u8 = "",
     cwd: []const u8 = "",
     socket: ?[]const u8 = null,
+    /// The directory of the session logs.
+    log_dir: ?[]const u8,
     child: *Child = undefined,
 
     const State = struct {
@@ -46,11 +48,12 @@ const SessionSlot = struct {
         claim_parent: ?[]const u8 = null,
     };
 
-    fn create(gpa: std.mem.Allocator, io: std.Io, ui: *tui.Tui, socket: ?[]const u8) !*SessionSlot {
+    fn create(pool: *const SessionPool, socket: ?[]const u8) !*SessionSlot {
+        const gpa = pool.gpa;
         const slot = try gpa.create(SessionSlot);
         errdefer gpa.destroy(slot);
         const sock: ?[]const u8 = if (socket) |path| try gpa.dupe(u8, path) else null;
-        slot.* = .{ .gpa = gpa, .io = io, .ui = ui, .socket = sock };
+        slot.* = .{ .gpa = gpa, .io = pool.io, .ui = pool.ui, .log_dir = pool.log_dir, .socket = sock };
         return slot;
     }
 
@@ -96,29 +99,37 @@ const SessionSlot = struct {
     fn forwardDelivery(ctx: *anyopaque, delivery: protocol.Delivery) bool {
         const self: *SessionSlot = @ptrCast(@alignCast(ctx));
         const message = delivery.message;
-        const active, const claim_parent = blk: {
-            const guard = self.state.lock(self.io);
-            defer guard.unlock(self.io);
-            const parent = if (message == .response and
-                message.response.outcome == .result and
-                message.response.outcome.result == .attach) guard.value.claim_parent else null;
-            if (parent != null) guard.value.claim_parent = null;
-            break :blk .{ guard.value.active, parent };
-        };
-        if (claim_parent) |parent| {
-            const sid = message.response.outcome.result.attach.snapshot.session.id;
-            if (runtime.isSafeName(sid)) {
-                var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                if (std.mem.print(&buf, "{s}/{s}", .{ parent, sid })) |dir| {
-                    if (runtime.readPid(self.io, dir)) |pid| self.child.claim(pid);
-                } else |_| {}
-            }
+        if (message == .response and
+            message.response.outcome == .result and
+            message.response.outcome.result == .attach)
+        {
+            self.attached(message.response.outcome.result.attach.snapshot.session.id);
         }
+        const active = self.state.load(self.io).active;
         if (!active) {
             message.deinit(self.gpa);
             return true;
         }
         return self.ui.deliveries().send(delivery);
+    }
+
+    /// Finds the process and the log of the core, which runs the session `id`.
+    fn attached(self: *SessionSlot, id: []const u8) void {
+        const claim_parent = parent: {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            defer guard.value.claim_parent = null;
+            break :parent guard.value.claim_parent;
+        };
+        if (!runtime.isSafeName(id)) return;
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        if (claim_parent) |parent| if (std.mem.print(&buffer, "{s}/{s}", .{ parent, id })) |dir| {
+            if (runtime.readPid(self.io, dir)) |pid| self.child.claim(pid);
+        } else |_| {};
+        if (self.log_dir) |dir| {
+            var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+            self.child.followLog(logging.sessionPath(fixed.allocator(), dir, id) catch return);
+        }
     }
 
     fn forwardEnd(ctx: *anyopaque, output: []const u8) bool {
@@ -143,6 +154,8 @@ const SessionPool = struct {
     ui: *tui.Tui,
     sessions_root: ?[]const u8,
     runtime_parent: ?[]const u8,
+    /// The directory of the session logs.
+    log_dir: ?[]const u8,
     slots: std.ArrayList(*SessionSlot) = .empty,
 
     fn provider(self: *SessionPool) tui.Tui.SessionProvider {
@@ -211,11 +224,11 @@ const SessionPool = struct {
         }
     }
 
-    fn adoptBackground(self: *SessionPool, own_log: ?[]const u8, saved_slot: KeptSlot) !*SessionSlot {
+    fn adoptBackground(self: *SessionPool, saved_slot: KeptSlot) !*SessionSlot {
         if (saved_slot.fd < 3) return error.InvalidFd;
         _ = std.c.fcntl(saved_slot.fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
         try self.slots.ensureUnusedCapacity(self.gpa, 1);
-        const slot = try SessionSlot.create(self.gpa, self.io, self.ui, saved_slot.socket);
+        const slot = try SessionSlot.create(self, saved_slot.socket);
         errdefer slot.deinitFields();
         if (saved_slot.id.len > 0) {
             slot.id = try self.gpa.dupe(u8, saved_slot.id);
@@ -227,7 +240,6 @@ const SessionPool = struct {
             self.gpa,
             self.io,
             streamOf(saved_slot.fd),
-            own_log,
             slot.deliverySink(),
             slot.endSink(),
         );
@@ -271,13 +283,13 @@ const SessionPool = struct {
         },
     };
 
-    fn openSlot(self: *SessionPool, own_log: ?[]const u8, source: SlotSource) !*SessionSlot {
+    fn openSlot(self: *SessionPool, source: SlotSource) !*SessionSlot {
         const socket = switch (source) {
             .adopt => |a| a.socket,
             .spawn => null,
         };
         try self.slots.ensureUnusedCapacity(self.gpa, 1);
-        const slot = try SessionSlot.create(self.gpa, self.io, self.ui, socket);
+        const slot = try SessionSlot.create(self, socket);
         errdefer slot.deinitFields();
         slot.setActive(true);
         switch (source) {
@@ -291,7 +303,6 @@ const SessionPool = struct {
                     self.gpa,
                     self.io,
                     a.connection,
-                    own_log,
                     slot.deliverySink(),
                     slot.endSink(),
                 );
@@ -303,7 +314,6 @@ const SessionPool = struct {
                     s.argv,
                     s.cwd,
                     s.environ,
-                    own_log,
                     slot.deliverySink(),
                     slot.endSink(),
                 );
@@ -369,13 +379,15 @@ pub fn runUi(
 
     const kept_slots = taken.as([]const KeptSlot, arena) orelse &.{};
 
-    const own_log = if (parsed.log_file == null) logPath(arena, io, init.environ_map, adopted == null) else null;
-    defer if (own_log) |path| runtime.removeRoot(io, std.Io.Dir.path.dirname(path).?);
-    const args = if (own_log) |path| try std.mem.concat(
-        arena,
-        []const u8,
-        &.{ ui_args, &.{ "--log-file", path } },
-    ) else ui_args;
+    const own_dir = if (parsed.log_dir == null) ownLogDir(arena, io, init.environ_map, adopted == null) else null;
+    defer if (own_dir) |path| runtime.removeRoot(io, path);
+    const given_dir: ?[]const u8 = if (parsed.log_dir) |path|
+        try std.Io.Dir.path.resolve(arena, &.{ try std.process.currentPathAlloc(io, arena), path })
+    else
+        null;
+    const kept_args = if (given_dir) |path| try flags.withLogDir(arena, ui_args, path) else ui_args;
+    const log_dir = given_dir orelse own_dir;
+    const args = if (own_dir) |path| try flags.withLogDir(arena, ui_args, path) else kept_args;
 
     var exe_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
@@ -398,6 +410,7 @@ pub fn runUi(
         .ui = ui,
         .sessions_root = sessions_root,
         .runtime_parent = runtime_parent,
+        .log_dir = log_dir,
     };
     defer pool.disconnectAll();
     ui.sessions = pool.provider();
@@ -409,11 +422,11 @@ pub fn runUi(
     for (kept_slots) |saved_slot| {
         if (active_fd != null and saved_slot.fd == active_fd.?) continue;
         // ziglint-ignore: Z026
-        _ = pool.adoptBackground(own_log, saved_slot) catch {};
+        _ = pool.adoptBackground(saved_slot) catch {};
     }
 
     const initial_conn = adopted orelse try liveCore(arena, io, init.environ_map, parsed.session);
-    var active: *SessionSlot = try pool.openSlot(own_log, if (initial_conn) |found|
+    var active: *SessionSlot = try pool.openSlot(if (initial_conn) |found|
         .{ .adopt = .{
             .connection = found.connection,
             .socket = found.socket,
@@ -463,7 +476,7 @@ pub fn runUi(
                     .{ .unix = path }
                 else
                     .{ .fd = active.child.connection.socket.handle };
-                const argv = try flags.uiArgs(arena, exe, address, ui_args);
+                const argv = try flags.uiArgs(arena, exe, address, kept_args);
                 const next_cwd = try sessionCwd(arena, ui.session);
                 ui.close();
                 if (next_cwd.len > 0) {
@@ -494,7 +507,7 @@ pub fn runUi(
                 else
                     .inherit;
                 const next_args = try flags.newSessionArgs(arena, exe, args);
-                active = pool.openSlot(own_log, .{ .spawn = .{
+                active = pool.openSlot(.{ .spawn = .{
                     .argv = next_args,
                     .cwd = next_cwd,
                     .environ = init.environ_map,
@@ -522,7 +535,7 @@ pub fn runUi(
                 else
                     null;
                 if (live_sock) |path| if (connectUnixSocket(io, path)) |conn| {
-                    active = pool.openSlot(own_log, .{ .adopt = .{ .connection = conn, .socket = path } }) catch {
+                    active = pool.openSlot(.{ .adopt = .{ .connection = conn, .socket = path } }) catch {
                         active.setActive(true);
                         fallback = null;
                         continue;
@@ -543,7 +556,7 @@ pub fn runUi(
                 else
                     .inherit;
                 const next_args = try flags.coreArgs(arena, exe, args, target.id, null);
-                active = pool.openSlot(own_log, .{ .spawn = .{
+                active = pool.openSlot(.{ .spawn = .{
                     .argv = next_args,
                     .cwd = next_cwd,
                     .environ = init.environ_map,
@@ -589,7 +602,7 @@ pub fn runUi(
                     .model = try arena.dupe(u8, session.model),
                     .level = session.level,
                 });
-                active = try pool.openSlot(own_log, .{ .spawn = .{
+                active = try pool.openSlot(.{ .spawn = .{
                     .argv = core_args,
                     .cwd = core_cwd,
                     .environ = init.environ_map,
@@ -608,7 +621,7 @@ pub fn runUi(
                     );
                     unix_retry_deadline = deadline;
                     if (retryUnixSocket(io, path, deadline)) |conn| {
-                        active = try pool.openSlot(own_log, .{ .adopt = .{ .connection = conn, .socket = path } });
+                        active = try pool.openSlot(.{ .adopt = .{ .connection = conn, .socket = path } });
                         continue;
                     }
                     unix_retry_deadline = null;
@@ -629,7 +642,9 @@ pub fn runUi(
     }
 }
 
-fn logPath(
+/// Creates the directory for the session logs of this process, or returns null.
+/// Deletes the files in it if `fresh`.
+fn ownLogDir(
     arena: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
@@ -650,7 +665,7 @@ fn logPath(
         runtime.verifyPrivateDir(io, root) catch return null;
     };
     runtime.writePid(io, root, pid) catch return null;
-    return std.Io.Dir.path.join(arena, &.{ root, "core.log" }) catch null;
+    return root;
 }
 
 pub fn liveCore(
@@ -921,7 +936,7 @@ test "session_list merges saved sessions, live unrecorded cores, and older-core 
     try testing.expectEqual(@as(usize, 4), all_entries.len);
 }
 
-test "logPath wipes the process directory when fresh and keeps it when reused" {
+test "ownLogDir wipes the directory when fresh and keeps it when reused" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -932,16 +947,17 @@ test "logPath wipes the process directory when fresh and keeps it when reused" {
     try env.put("TMPDIR", root);
     try env.put("XDG_RUNTIME_DIR", root);
 
-    const first = logPath(arena, testing.io, &env, true).?;
-    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = first, .data = "old" });
-    const reused = logPath(arena, testing.io, &env, false).?;
+    const first = ownLogDir(arena, testing.io, &env, true).?;
+    const file = try std.Io.Dir.path.join(arena, &.{ first, "session.log" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = file, .data = "old" });
+    const reused = ownLogDir(arena, testing.io, &env, false).?;
     try testing.expectEqualStrings(first, reused);
-    const kept_data = try std.Io.Dir.cwd().readFileAlloc(testing.io, reused, arena, .limited(64));
+    const kept_data = try std.Io.Dir.cwd().readFileAlloc(testing.io, file, arena, .limited(64));
     try testing.expectEqualStrings("old", kept_data);
 
-    const reset = logPath(arena, testing.io, &env, true).?;
+    const reset = ownLogDir(arena, testing.io, &env, true).?;
     try testing.expectEqualStrings(first, reset);
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, reset, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, file, .{}));
 }
 
 test "SessionPool keeps background core alive across adopt and reaps its PID" {
@@ -963,18 +979,28 @@ test "SessionPool keeps background core alive across adopt and reaps its PID" {
         .ui = ui,
         .sessions_root = null,
         .runtime_parent = null,
+        .log_dir = tmp.path(),
     };
     defer pool.disconnectAll();
 
-    const active_slot = try pool.openSlot(null, .{ .spawn = .{
-        .argv = &.{ exe, "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" },
+    const active_slot = try pool.openSlot(.{ .spawn = .{
+        .argv = &.{ exe, "serve", "--stdio", "--no-session", "--no-init", "--model", "fake", "--log-dir", "." },
         .cwd = .{ .dir = tmp.dir },
         .environ = &env,
     } });
+    try testing.expect(active_slot.child.sink().send(.{
+        .id = 0,
+        .method = .{ .attach = .{ .version = protocol.version } },
+    }));
+    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(10));
+    while (active_slot.child.log.load(testing.io) == null) {
+        if (std.Io.Clock.awake.now(testing.io).compare(.gt, deadline)) return error.Timeout;
+        try std.Io.sleep(testing.io, .fromMilliseconds(5), .awake);
+    }
     active_slot.setActive(false);
 
-    const bg_slot = try pool.openSlot(null, .{ .spawn = .{
-        .argv = &.{ exe, "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" },
+    const bg_slot = try pool.openSlot(.{ .spawn = .{
+        .argv = &.{ exe, "serve", "--stdio", "--no-session", "--no-init", "--model", "fake", "--log-dir", "." },
         .cwd = .{ .dir = tmp.dir },
         .environ = &env,
     } });

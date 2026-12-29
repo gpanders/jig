@@ -32,8 +32,7 @@ pub const Child = struct {
     /// The client's end of the connection.
     connection: Io.net.Stream,
     stderr: ?Io.File,
-    /// The file that the core writes its problems to, if any.
-    log: ?[]const u8,
+    log: Locked(?Log),
     in: Io.net.Stream.Reader,
     out: Io.net.Stream.Writer,
     in_buffer: [4096]u8,
@@ -53,6 +52,9 @@ pub const Child = struct {
     /// `read` is done.
     done: Io.Event = .unset,
 
+    /// The part of a core's log that starts at the byte `start`.
+    const Log = struct { file: Io.File, start: u64 };
+
     const ProcessState = struct {
         child: std.process.Child,
         stopping: bool = false,
@@ -60,7 +62,7 @@ pub const Child = struct {
 
     /// Starts the core in `cwd`. Null `environ` inherits the parent environment.
     /// After the last message to `client`, `ended` gets the last lines of stderr
-    /// and of the `log`, or why the client stopped reading the core.
+    /// and of the log (see `followLog`), or why the client stopped reading the core.
     /// The receiver owns the text if it accepts it. `stop` frees the child.
     pub fn start(
         gpa: Allocator,
@@ -68,7 +70,6 @@ pub const Child = struct {
         argv: []const []const u8,
         cwd: std.process.Child.Cwd,
         environ: ?*const std.process.Environ.Map,
-        log: ?[]const u8,
         client: protocol.Sink(protocol.Delivery, .blocking),
         ended: protocol.Sink([]const u8, .blocking),
     ) !*Child {
@@ -94,7 +95,7 @@ pub const Child = struct {
         const stderr = process.stderr.?;
         process.stderr = null;
         errdefer killNow(&process, io);
-        try self.connect(gpa, io, process, streamOf(ours.handle), stderr, log, client, ended);
+        try self.connect(gpa, io, process, streamOf(ours.handle), stderr, client, ended);
         return self;
     }
 
@@ -105,7 +106,6 @@ pub const Child = struct {
         gpa: Allocator,
         io: Io,
         connection: Io.net.Stream,
-        log: ?[]const u8,
         client: protocol.Sink(protocol.Delivery, .blocking),
         ended: protocol.Sink([]const u8, .blocking),
     ) !*Child {
@@ -122,12 +122,31 @@ pub const Child = struct {
             .stderr = null,
             .request_resource_usage_statistics = false,
         };
-        try self.connect(gpa, io, process, connection, null, log, client, ended);
+        try self.connect(gpa, io, process, connection, null, client, ended);
         return self;
     }
 
     pub fn processId(self: *Child) ?std.process.Child.Id {
         return self.process.load(self.io).child.id;
+    }
+
+    /// Adds the end of what the core writes to its log at `path` from now on
+    /// to the text for `ended`. Does nothing if a log is followed already or
+    /// the file cannot be read.
+    pub fn followLog(self: *Child, path: []const u8) void {
+        const guard = self.log.lock(self.io);
+        defer guard.unlock(self.io);
+        if (guard.value.* != null) return;
+        const file = Io.Dir.cwd().openFile(self.io, path, .{}) catch return;
+        const length = file.length(self.io) catch {
+            file.close(self.io);
+            return;
+        };
+        guard.value.* = .{ .file = file, .start = length };
+    }
+
+    fn closeLog(self: *Child) void {
+        if (self.log.load(self.io)) |log| log.file.close(self.io);
     }
 
     /// Makes `stop` reap the core of an adopted child, the process `id`,
@@ -161,7 +180,6 @@ pub const Child = struct {
         process: std.process.Child,
         connection: Io.net.Stream,
         stderr: ?Io.File,
-        log: ?[]const u8,
         client: protocol.Sink(protocol.Delivery, .blocking),
         ended: protocol.Sink([]const u8, .blocking),
     ) !void {
@@ -171,7 +189,7 @@ pub const Child = struct {
             .process = .init(.{ .child = process }),
             .connection = connection,
             .stderr = stderr,
-            .log = log,
+            .log = .init(null),
             .in = undefined,
             .out = undefined,
             .in_buffer = undefined,
@@ -230,6 +248,7 @@ pub const Child = struct {
         self.reading.cancel(io);
         self.connection.close(io);
         if (self.stderr) |file| file.close(io);
+        self.closeLog();
         self.end.deinit();
         self.gpa.destroy(self);
     }
@@ -244,6 +263,7 @@ pub const Child = struct {
         self.listening.cancel(io);
         self.connection.close(io);
         if (self.stderr) |file| file.close(io);
+        self.closeLog();
         if (self.process.inner.child.id) |pid| {
             _ = std.c.waitpid(pid, null, std.c.W.NOHANG);
         }
@@ -335,7 +355,7 @@ pub const Child = struct {
     /// Reports `reason` along with trailing stderr and log lines to `ended`.
     fn report(self: *Child, reason: []const u8) void {
         var logged: Tail = .{};
-        if (self.log) |path| readTail(self.io, &logged, path);
+        if (self.log.load(self.io)) |log| logged.fillFrom(self.io, log.file, log.start);
         const full_stderr = self.errors.full();
         if (full_stderr.len > 0) logging.writeFileOnly(.err, .child, "core stderr:\n{s}", .{full_stderr});
         const full_log = logged.full();
@@ -389,14 +409,6 @@ fn socketPair() ![2]Io.File {
     };
 }
 
-/// Reads the end of the file at `path` into `tail`, or nothing.
-fn readTail(io: Io, tail: *Tail, path: []const u8) void {
-    const file = Io.Dir.cwd().openFile(io, path, .{}) catch return;
-    defer file.close(io);
-    // ziglint-ignore: Z026
-    tail.fill(io, file) catch {};
-}
-
 /// Immediately kills and reaps `process` (including processes ignoring SIGTERM).
 pub fn killNow(process: *std.process.Child, io: Io) void {
     const protection = io.swapCancelProtection(.blocked);
@@ -427,6 +439,13 @@ pub const Tail = struct {
             };
             tail.length += size;
         }
+    }
+
+    /// Reads the end of `file`, but nothing before the byte `start`.
+    fn fillFrom(tail: *Tail, io: Io, file: Io.File, start: u64) void {
+        const length = file.length(io) catch return;
+        const from = @max(start, length -| tail.buffer.len);
+        tail.length = file.readPositionalAll(io, &tail.buffer, from) catch 0;
     }
 
     fn full(tail: *const Tail) []const u8 {
@@ -598,7 +617,6 @@ test "a core that does not end after its input closed is killed and reaped once 
         &.{ "/bin/sh", "-c", "trap '' TERM; exec sleep 20" },
         .inherit,
         null,
-        null,
         messages.deliveries(),
         ending.sink(),
     );
@@ -651,7 +669,6 @@ test "a core whose stop cannot start a timer is killed and reaped at once" {
         &.{ "/bin/sh", "-c", "trap '' TERM; exec sleep 20" },
         .inherit,
         null,
-        null,
         messages.deliveries(),
         ending.sink(),
     );
@@ -685,7 +702,6 @@ test "exited core reports stderr even while child keeps stderr open" {
         &.{ "/bin/sh", "-c", "echo boom >&2; sleep 30 >/dev/null & echo $! > pid; read -r _; exit 0" },
         .{ .dir = tmp.dir },
         null,
-        null,
         messages.deliveries(),
         ending.sink(),
     );
@@ -709,7 +725,6 @@ test "stop gives up on held stdout without reporting an unexpected end" {
         testing.io,
         &.{ "/bin/sh", "-c", "sleep 30 2>/dev/null & echo $! > pid; exit 0" },
         .{ .dir = tmp.dir },
-        null,
         null,
         messages.deliveries(),
         ending.sink(),
@@ -768,7 +783,6 @@ const TestCore = struct {
             argv,
             .{ .dir = self.tmp.dir },
             &self.environ,
-            null,
             self.messages.deliveries(),
             self.ending.sink(),
         );
@@ -987,7 +1001,6 @@ test "Child.disconnect leaves a core running for another attached client" {
         &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
         .{ .dir = tmp.dir },
         &environ,
-        null,
         messages.deliveries(),
         ending.sink(),
     );
@@ -1050,7 +1063,6 @@ test "the built jig serve runs without a client until a stop" {
         &.{ exe, "serve", "--no-init", "--model", "fake" },
         .{ .dir = tmp.dir },
         &environ,
-        null,
         messages.deliveries(),
         ending.sink(),
     );
@@ -1092,7 +1104,7 @@ test "a core with an unknown --model reports the known models and exits" {
     try testing.expectStringStartsWith(try tc.ending.wait(), "unknown model nosuch; known models: ");
 }
 
-test "the built jig with --log-file writes its problems to the file, but not a bad flag" {
+test "the built jig with --log-dir writes one file for each session and keeps startup errors on stderr" {
     var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1103,17 +1115,39 @@ test "the built jig with --log-file writes its problems to the file, but not a b
     defer testing.allocator.free(exe);
 
     const failed = try std.process.run(arena, testing.io, .{
-        .argv = &.{ exe, "serve", "--stdio", "--no-init", "--log-file", "core.log", "--session", "nope" },
+        .argv = &.{ exe, "serve", "--stdio", "--no-init", "--log-dir", "logs", "--session", "nope" },
         .cwd = .{ .dir = tmp.dir },
         .environ_map = &environ,
     });
     try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, failed.term);
-    try testing.expectEqualStrings("", failed.stderr);
-    const log = try tmp.dir.readFileAlloc(testing.io, "core.log", arena, .limited(4096));
-    try testing.expectStringStartsWith(log, "cannot continue session nope");
+    try testing.expectStringStartsWith(failed.stderr, "cannot continue session nope");
+
+    var names: [2][]const u8 = undefined;
+    for (&names) |*name| {
+        var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
+        defer messages.deinit();
+        var ending: Ending = .{ .io = testing.io };
+        defer ending.deinit();
+        const child = try Child.start(
+            testing.allocator,
+            testing.io,
+            &.{ exe, "serve", "--stdio", "--no-session", "--no-init", "--model", "fake", "--log-dir", "logs" },
+            .{ .dir = tmp.dir },
+            &environ,
+            messages.deliveries(),
+            ending.sink(),
+        );
+        defer child.stop();
+        try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
+        try messages.waitFor(.response, 1);
+        const session = messages.events.items[0].response.outcome.result.attach.snapshot.session;
+        name.* = try arena.print("logs/{s}.log", .{session.id});
+        try tmp.dir.access(testing.io, name.*, .{});
+    }
+    try testing.expect(!std.mem.eql(u8, names[0], names[1]));
 
     const bad = try std.process.run(arena, testing.io, .{
-        .argv = &.{ exe, "serve", "--stdio", "--log-file", "other.log", "--bogus" },
+        .argv = &.{ exe, "serve", "--stdio", "--log-dir", "logs", "--bogus" },
         .cwd = .{ .dir = tmp.dir },
         .environ_map = &environ,
     });
@@ -1147,7 +1181,6 @@ test "the built jig ends when the client hangs up" {
         &.{ exe, "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" },
         .{ .dir = tmp.dir },
         &environ,
-        null,
         messages.deliveries(),
         ending.sink(),
     );
@@ -1191,7 +1224,6 @@ test "resuming a saved session with title and usage exits with no allocator leak
         &.{ exe, "serve", "--stdio", "--no-init", "--session", sid, "--model", "fake" },
         .{ .dir = tmp.dir },
         &environ,
-        null,
         messages.deliveries(),
         ending.sink(),
     );
@@ -1244,7 +1276,6 @@ test "serve resumes automatically when journal ends with a restart record" {
         &.{ exe, "serve", "--stdio", "--no-init", "--session", sid, "--model", "fake" },
         .{ .dir = tmp.dir },
         &environ,
-        null,
         messages.deliveries(),
         ending.sink(),
     );
@@ -1306,7 +1337,6 @@ test "adopted core answers requests and stop reaps its PID" {
         testing.allocator,
         testing.io,
         streamOf(ours.handle),
-        null,
         messages.deliveries(),
         ending.sink(),
     );
@@ -1360,7 +1390,7 @@ fn checkAdopt(io: Io, dir: []const u8) !void {
     defer ending.deinit();
 
     const stream = try address.connect(io);
-    const child = try Child.adopt(testing.allocator, io, stream, null, messages.deliveries(), ending.sink());
+    const child = try Child.adopt(testing.allocator, io, stream, messages.deliveries(), ending.sink());
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     try testing.expectEqualStrings("s1", try rootId(&messages));
     child.stop();
@@ -1371,17 +1401,13 @@ test "an adopted core on a Unix socket answers and sees the client hang up on st
     try helpers.Sim.onRealAndSimulated(testing.io, checkAdopt);
 }
 
-test "a core that writes its problems to a log file reports them when it ends" {
+test "a core that ends reports only what it added to its log since the client followed it" {
     var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const environ = try tmp.env(arena);
-    const exe = try builtJig(testing.io);
-    defer testing.allocator.free(exe);
-    const log = try Io.Dir.path.join(arena, &.{ tmp.path(), "core.log" });
-    var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
+    const log = try Io.Dir.path.join(testing.allocator, &.{ tmp.path(), "core.log" });
+    defer testing.allocator.free(log);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "core.log", .data = "panic: of an earlier core\n" });
+    var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
     var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
@@ -1389,16 +1415,17 @@ test "a core that writes its problems to a log file reports them when it ends" {
     const child = try Child.start(
         testing.allocator,
         testing.io,
-        &.{ exe, "serve", "--stdio", "--no-init", "--session", "nope", "--log-file", log },
+        &.{ "/bin/sh", "-c", "read -r _; echo 'panic: of this core' >> core.log" },
         .{ .dir = tmp.dir },
-        &environ,
-        log,
+        null,
         messages.deliveries(),
         ending.sink(),
     );
     defer child.stop();
+    child.followLog(log);
+    child.hangUp();
 
-    try testing.expect(std.mem.find(u8, try ending.wait(), "cannot continue session nope") != null);
+    try testing.expectEqualStrings("panic: of this core", try ending.wait());
 }
 
 test "built jig starts without key, reports notice and refuses prompts" {
@@ -1425,7 +1452,6 @@ test "built jig starts without key, reports notice and refuses prompts" {
         &.{ exe, "serve", "--stdio", "--no-session", "--model", "hosted/big" },
         .{ .dir = tmp.dir },
         &environ,
-        null,
         messages.deliveries(),
         ending.sink(),
     );
@@ -1522,7 +1548,6 @@ test "a child whose reader cannot start is stopped before start fails" {
             &.{ "/bin/sh", "-c", "trap '' TERM; sleep 10 & echo $! > \"$0\"; wait", ready },
             .inherit,
             null,
-            null,
             messages.deliveries(),
             ending.sink(),
         ),
@@ -1563,7 +1588,6 @@ test "a core compresses its session file when it ends and a new core goes on wit
             argv,
             .{ .dir = tmp.dir },
             &environ,
-            null,
             messages.deliveries(),
             ending.sink(),
         );
@@ -1693,7 +1717,6 @@ test "a core that restarts before the first prompt keeps the model that it start
             argv,
             .{ .dir = tmp.dir },
             &environ,
-            null,
             messages.deliveries(),
             ending.sink(),
         );
@@ -1884,7 +1907,6 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
             case[0],
             .{ .dir = tmp.dir },
             &environ,
-            null,
             messages.deliveries(),
             ending.sink(),
         );
@@ -2085,7 +2107,6 @@ test "built jig falls back to exec restart when binary on disk is replaced" {
         &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
         .{ .dir = dir },
         &environ,
-        null,
         messages.deliveries(),
         ending.sink(),
     );
@@ -2147,7 +2168,6 @@ test "the built jig pins the signed launcher without shims and replaces it on re
         &.{ exe, "serve", "--stdio", "--model", "fake" },
         .{ .dir = dir },
         &environ,
-        null,
         messages.deliveries(),
         ending.sink(),
     );
@@ -2271,7 +2291,6 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
         &.{ exe, "serve", "--stdio", "--no-session" },
         .{ .dir = tmp.dir },
         &environ,
-        null,
         messages.deliveries(),
         ending.sink(),
     );
@@ -2541,7 +2560,7 @@ test "built jig includes context files and skills in prompt and warns on duplica
     try testing.expect(duplicate);
 }
 
-test "built jig with --log-file writes structured HTTP and retry logs" {
+test "built jig with --log-dir writes structured HTTP and retry logs" {
     var tc: TestCore = undefined;
     try tc.init(testing.io);
     defer tc.deinit();
@@ -2608,12 +2627,14 @@ test "built jig with --log-file writes structured HTTP and retry logs" {
         \\}}
         \\jig.agents.default = {{ model = "demo/fast" }}
     , .{port}));
-    try tc.start(&.{ "serve", "--stdio", "--no-session", "--log-file", "core.log" });
+    try tc.start(&.{ "serve", "--stdio", "--no-session", "--log-dir", "." });
     try tc.attachAndRun("ping");
     try testing.expectEqualStrings("ok", try tc.messages.text(arena));
     try task.await(io);
 
-    const logged = try tc.tmp.dir.readFileAlloc(io, "core.log", arena, .limited(16 * 1024));
+    const session = tc.messages.events.items[0].response.outcome.result.attach.snapshot.session;
+    const log_name = try arena.print("{s}.log", .{session.id});
+    const logged = try tc.tmp.dir.readFileAlloc(io, log_name, arena, .limited(16 * 1024));
     try testing.expect(std.mem.find(u8, logged, "Z warn http: request_http_error model=fast status=503") != null);
     try testing.expect(std.mem.find(u8, logged, "Z warn session: retry model=demo/fast attempt=1/") != null);
     try testing.expect(std.mem.find(u8, logged, "Z info http: request_done model=fast status=200") != null);

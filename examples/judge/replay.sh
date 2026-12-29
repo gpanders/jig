@@ -32,18 +32,16 @@ done
 [[ -n "$path" ]] || usage
 
 jig_bin="${JIG_BIN:-jig}"
-log_file="$(mktemp "${TMPDIR:-/tmp}/judge-replay.XXXXXX")"
 sid=""
 
 cleanup() {
   if [[ -n "$sid" ]]; then
     "$jig_bin" session stop "$sid" >/dev/null 2>&1 || true
   fi
-  rm -f "$log_file"
 }
 trap cleanup EXIT
 
-started="$("$jig_bin" session start --no-session --cwd "$cwd" --log-file "$log_file" --json)"
+started="$("$jig_bin" session start --no-session --cwd "$cwd" --json)"
 sid="$(printf '%s' "$started" | jq -r '.id')"
 
 params="$(jq -n \

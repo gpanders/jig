@@ -975,7 +975,8 @@ pub const StartOptions = struct {
     /// An absolute path.
     lua: ?[]const u8 = null,
     no_session: bool = false,
-    log_file: ?[]const u8 = null,
+    /// An absolute path.
+    log_dir: ?[]const u8 = null,
     timeout_ms: u64 = default_start_timeout_ms,
 };
 
@@ -1014,7 +1015,7 @@ pub fn startDetached(
     if (opts.no_init) try argv.append(arena, "--no-init");
     if (opts.lua) |path| try argv.appendSlice(arena, &.{ "--lua", path });
     if (opts.no_session) try argv.append(arena, "--no-session");
-    if (opts.log_file) |path| try argv.appendSlice(arena, &.{ "--log-file", path });
+    if (opts.log_dir) |path| try argv.appendSlice(arena, &.{ "--log-dir", path });
 
     var child = try std.process.spawn(io, .{
         .argv = argv.items,

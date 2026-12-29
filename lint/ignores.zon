@@ -1,7 +1,7 @@
 .{
     .baseline = .{
         .{ .path = "app/attach.zig", .bare = 2 },
-        .{ .path = "app/child.zig", .bare = 14 },
+        .{ .path = "app/child.zig", .bare = 13 },
         .{ .path = "app/remote.zig", .bare = 5 },
         .{ .path = "app/serve.zig", .bare = 1 },
         .{ .path = "base/Latch.zig", .bare = 1 },
