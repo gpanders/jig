@@ -72,6 +72,8 @@ const Message = provider.Message;
 const ToolCall = provider.ToolCall;
 
 pub const Core = struct {
+    const unknown_ui_option = "Invalid UI options set in ui_attach hooks: the UI '{s}' has no option {s}";
+
     /// The value of `owner` when no owner is connected.
     pub const no_owner = std.math.maxInt(u32);
 
@@ -4385,7 +4387,7 @@ pub const Core = struct {
         const unknown = ui_options.unknown(notes.arena, attach.options, options, attach.option_maps) catch &.{};
         for (unknown) |path| notes.add(
             .err,
-            notes.arena.print("the UI {s} has no option {s}", .{ name, path }) catch continue,
+            notes.arena.print(unknown_ui_option, .{ name, path }) catch continue,
         );
         return .{
             .seq = seq,
@@ -4646,7 +4648,7 @@ pub const Core = struct {
         ) catch &.{};
         for (unknown) |path| notes.add(
             .err,
-            notes.arena.print("the UI {s} has no option {s}", .{ work.name, path }) catch continue,
+            notes.arena.print(unknown_ui_option, .{ work.name, path }) catch continue,
         );
         return owned_mem.dupe(self.gpa, UiReloaded{
             .serial = work.serial,
@@ -7888,8 +7890,14 @@ test "attach applies ui_attach hooks and warns on unknown options" {
             "{\"cursor\":{\"blink\":false,\"shape\":1},\"color\":2}",
             next.events.items[0].response.outcome.result.attach.options.text,
         );
-        try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[2].notice.text());
-        try testing.expectEqualStrings("the UI tui has no option color", next.events.items[3].notice.text());
+        try testing.expectEqualStrings(
+            "Invalid UI options set in ui_attach hooks: the UI 'tui' has no option cursor.shape",
+            next.events.items[2].notice.text(),
+        );
+        try testing.expectEqualStrings(
+            "Invalid UI options set in ui_attach hooks: the UI 'tui' has no option color",
+            next.events.items[3].notice.text(),
+        );
     }
 }
 
