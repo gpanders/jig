@@ -60,8 +60,6 @@ jig = {}
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
 ---@field now number Unix time in seconds (with fraction).
 ---@field cwd string The agent's working directory, or Jig's startup directory when the context has no agent.
----@field fs table The `jig.fs` functions with relative paths resolved from `cwd`.
----@field exec fun(argv: string[], options?: jig.ExecOptions): jig.ExecResult?, string? `jig.exec` running in `cwd` by default and resolving relative `options.cwd` from `cwd`.
 ---@field session? string The agent's session ID, or nil without an agent or with `--no-session`.
 ---@field title? string The agent's current title, or `""` when unset. Each read returns the title at that time. Nil when the context has no agent.
 ---@field model? string The agent's model as `provider/name`, or nil without an agent or when no model is usable.

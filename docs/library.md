@@ -4,8 +4,7 @@ Extensions access files, paths, commands, hashes, and random values through tabl
 
 ## Paths and errors
 
-- A relative path starts at the directory where Jig started. This directory does not change while Jig runs.
-- For paths that start at an agent's working directory, use `ctx.fs` and `ctx.exec` (see [Callback context](tools-and-hooks.md#callback-context)). They have the same functions and options as `jig.fs` and `jig.exec`.
+- A relative path starts at the directory where Jig started. This directory does not change while Jig runs. To target an agent's working directory, pass `jig.fs.path.resolve(ctx.cwd, path)` or `{ cwd = ctx.cwd }` to `jig.exec`.
 - I/O and command failures return `nil` and an error such as `"notes.txt: file not found"` instead of raising. Invalid argument types or values raise. `jig.fs.lines` also raises during iteration if a line exceeds 64 MiB or reading fails. `jig.crypto.randomuuid` and `jig.crypto.randombytes` raise if the system random source fails.
 - The library runs outside the sandbox. The sandbox limits the agent, not user extensions.
 - `loadfile` and `dofile` resolve relative paths against the same directory, enforce the 64 MiB read limit, require a non-empty path (never reading standard input), and accept text chunks only (mode `"t"`).

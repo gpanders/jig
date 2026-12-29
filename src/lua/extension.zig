@@ -3681,8 +3681,8 @@ const ctx_meta = "jig.ctx";
 /// The key of the agent id in a ctx table.
 var ctx_agent_key: u8 = 0;
 
-/// `ctx.fs`, `ctx.exec`, `ctx.emit`, `ctx.async`, `ctx.actions`, and
-/// `ctx.calls`, made on first use, and `ctx.title`, read on each use.
+/// `ctx.emit`, `ctx.async`, `ctx.actions`, and `ctx.calls`, made on first use,
+/// and `ctx.title`, read on each use.
 fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     if (c.lua_type(state, 2) != c.LUA_TSTRING) return 0;
@@ -3735,29 +3735,7 @@ fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
         c.lua_rawset(state, 1);
         return 1;
     }
-    const is_fs = std.mem.eql(u8, key, "fs");
-    if (!is_fs and !std.mem.eql(u8, key, "exec")) return 0;
-    lua.pushString(state, "cwd");
-    if (c.lua_rawget(state, 1) != c.LUA_TSTRING) return 0;
-    const cwd = c.lua_gettop(state);
-    const host = Host.of(state);
-    if (is_fs) {
-        c.lua_createtable(state, 0, library.fs_functions.len);
-        inline for (library.fs_functions) |entry| {
-            c.lua_pushlightuserdata(state, host);
-            c.lua_pushvalue(state, cwd);
-            c.lua_pushcclosure(state, entry[1], 2);
-            c.lua_setfield(state, -2, entry[0]);
-        }
-    } else {
-        c.lua_pushlightuserdata(state, host);
-        c.lua_pushvalue(state, cwd);
-        c.lua_pushcclosure(state, library.exec, 2);
-    }
-    c.lua_pushvalue(state, 2);
-    c.lua_pushvalue(state, -2);
-    c.lua_rawset(state, 1);
-    return 1;
+    return 0;
 }
 
 /// Pushes the common hook context to the top of the stack.
@@ -13116,7 +13094,7 @@ test "example extensions load and run their tools and hooks" {
     try testing.expectStringStartsWith(t.lastNotice(), "the turn took ");
 }
 
-test "Lua tools declare a background flag, run in background as coroutines, and read ctx.jobs" {
+test "Lua tools declare a background flag, run in background as coroutines, and read jig.jobs" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -14381,7 +14359,7 @@ test "callbacks receive context with time, cwd, session and model" {
     , "=test");
 }
 
-test "ctx.fs and ctx.exec start at ctx.cwd while jig.fs starts at the core's directory" {
+test "jig.fs and jig.exec start at the core directory while explicit cwd uses ctx.cwd" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
@@ -14392,11 +14370,12 @@ test "ctx.fs and ctx.exec start at ctx.cwd while jig.fs starts at the core's dir
         \\assert(jig.fs.write("agent/x", "agent"))
         \\assert(jig.fs.write("x", "core"))
         \\jig.tool { name = "look", advance = function(ctx)
-        \\  local dir = ctx.exec({ "pwd" }).stdout:match("([^/]*)\n$")
-        \\  return table.concat({ ctx.fs.read("x"), jig.fs.read("x"), dir }, " ")
+        \\  local dir = jig.exec({ "pwd" }, { cwd = ctx.cwd }).stdout:match("([^/]*)\n$")
+        \\  local agent_x = jig.fs.read(jig.fs.path.join(ctx.cwd, "x"))
+        \\  return table.concat({ agent_x, jig.fs.read("x"), dir }, " ")
         \\end }
         \\jig.action { name = "demo.look", label = "Look", execute = function(ctx)
-        \\  seen = ctx.fs.read("x")
+        \\  seen = jig.fs.read("x")
         \\end }
     );
     t.dir.metadata = .{ .cwd = try Io.Dir.path.join(arena, &.{ t.dir.root, "agent" }) };
@@ -18260,7 +18239,7 @@ test "sandbox command function can return a dialog with or without rules and clo
     }
 }
 
-test "ctx.history filters by kind and tool, slices by position or id, omits image bytes" {
+test "jig.history filters by kind and tool, slices by position or id, omits image bytes" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -18446,7 +18425,7 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
     }
 }
 
-test "ctx.history exposes posted entries with name, text and decoded data" {
+test "jig.history exposes posted entries with name, text and decoded data" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -18518,7 +18497,7 @@ test "ctx.history exposes posted entries with name, text and decoded data" {
     }
 }
 
-test "ctx.history frees snapshot scratch before returning" {
+test "jig.history frees snapshot scratch before returning" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
@@ -18688,7 +18667,7 @@ test "jig.history include_children uses default limit 100, yields, and reports c
     try testing.expect(deep_err.is_error);
 }
 
-test "ctx.history sees the prompt or task in turn_start, pre-compaction entries, and child agent's own history" {
+test "jig.history sees the prompt or task in turn_start, pre-compaction entries, and child agent's own history" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
@@ -19303,7 +19282,8 @@ test "examples/hooks/changed-files.lua notes files that changed since the model 
             \\  name = "change",
             \\  advance = function(ctx, args)
             \\    for _, path in ipairs(args.paths) do
-            \\      if args.remove then ctx.fs.remove(path) else ctx.fs.write(path, "changed text\n") end
+            \\      local target = jig.fs.path.join(ctx.cwd, path)
+            \\      if args.remove then jig.fs.remove(target) else jig.fs.write(target, "changed text\n") end
             \\    end
             \\    return "ok"
             \\  end,
@@ -20447,7 +20427,7 @@ test "ctx.async works without an agent" {
     }
 }
 
-test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
+test "jig.usage returns usage for the agent's tree and nil outside an agent" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {

@@ -13,7 +13,7 @@ jig.tool {
       },
     }):wait()
     local answer = answers and tostring(answers[1]) or "canceled"
-    assert(ctx.fs.write("answer.txt", answer))
+    assert(jig.fs.write(jig.fs.path.join(ctx.cwd, "answer.txt"), answer))
     return answer
   end,
 }

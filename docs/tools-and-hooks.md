@@ -112,11 +112,11 @@ end,
 
 Because a Lua `renderresult` also runs when `advance` returns `nil, err`, check the type of `result.result` before indexing it.
 
-Pass `ctx.output` to `ctx.exec` to add a command's output as it arrives:
+Pass `ctx.output` to `jig.exec` to add a command's output as it arrives:
 
 ```lua
 advance = function(ctx, args)
-  local res, err = ctx.exec({ "make", args.target }, { stdout = ctx.output, stderr = ctx.output })
+  local res, err = jig.exec({ "make", args.target }, { cwd = ctx.cwd, stdout = ctx.output, stderr = ctx.output })
   if not res then return nil, err end
   return { code = res.code }
 end,
@@ -198,8 +198,6 @@ Most callbacks belong to an agent: agent lifecycle and tool hooks, tool calls, a
 | --- | --- | --- |
 | `ctx.now` | All callbacks | Current Unix time in seconds (with fraction). |
 | `ctx.cwd` | All callbacks | The agent's working directory, or Jig's startup directory without an agent. |
-| `ctx.fs` | All callbacks | The `jig.fs` functions with relative paths resolved from `ctx.cwd`. `jig.fs.path` lives only on `jig.fs`. |
-| `ctx.exec(argv, options)` | All callbacks | `jig.exec` running in `ctx.cwd` by default, resolving relative `options.cwd` from `ctx.cwd`. |
 | `ctx.actions` | Callbacks with an agent | Actions the agent can run now, each with `trigger()`. See [Trigger actions from Lua](keys.md#trigger-actions-from-lua). |
 | `ctx.calls` | Callbacks with an agent | The agent's running calls, each with its actions. See [Trigger actions from Lua](keys.md#trigger-actions-from-lua). |
 | `ctx.emit(namespace, name, event?)` | All callbacks | Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`. |
@@ -541,7 +539,7 @@ Runs when a UI attaches with options. `event.name` holds the UI's name. `event.a
 
 ### `change_directory`
 
-Runs after an agent moves to another directory. The `cd` tool moves an agent. A UI can move an agent while nothing runs. `event.old` and `event.new` hold the absolute paths of the two directories. `ctx.agent` names the agent that moved. `ctx.cwd` and `ctx.fs` already use the new directory. The hook does not run when Jig starts, when a session resumes, or when a child agent starts in its parent's directory.
+Runs after an agent moves to another directory. The `cd` tool moves an agent. A UI can move an agent while nothing runs. `event.old` and `event.new` hold the absolute paths of the two directories. `ctx.agent` names the agent that moved. `ctx.cwd` already uses the new directory. The hook does not run when Jig starts, when a session resumes, or when a child agent starts in its parent's directory.
 
 ```lua
 jig.on("change_directory", function(ctx, event)

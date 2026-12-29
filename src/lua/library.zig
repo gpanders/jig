@@ -101,15 +101,8 @@ fn checkStrings(state: State, arena: std.mem.Allocator, first: c_int) [][]const 
 const Dir = std.Io.Dir;
 const Permissions = std.Io.File.Permissions;
 
-/// The directory where relative paths start: the second upvalue when the
-/// function has one, such as a function of `ctx.fs`, or else the core's.
-fn baseOf(state: State) []const u8 {
-    const at = c.lua_upvalueindex(2);
-    return if (c.lua_type(state, at) == c.LUA_TSTRING) lua.string(state, at).? else Host.of(state).cwd;
-}
-
 fn fromCwd(state: State, path: []const u8) []const u8 {
-    const base = baseOf(state);
+    const base = Host.of(state).cwd;
     if (path.len == 0 or Dir.path.isAbsolute(path) or base.len == 0) {
         return path;
     }
@@ -664,7 +657,7 @@ pub fn exec(state_or_null: ?State) callconv(.c) c_int {
     const arena = host.jobArena();
     const argv = argvOf(state, arena);
     const fields = lua.read(state, ?ExecFields, arena, 2, .{ .call = "jig.exec" }) orelse ExecFields{};
-    const cwd = if (fields.cwd) |given| fromCwd(state, given.bytes) else baseOf(state);
+    const cwd = if (fields.cwd) |given| fromCwd(state, given.bytes) else Host.of(state).cwd;
     const environ: ?*const std.process.Environ.Map = environOf(state, fields) orelse host.environ;
     pushStreamFunctions(state, fields);
     const command = arena.create(CommandRun) catch outOfMemory(state);

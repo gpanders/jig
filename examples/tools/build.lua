@@ -9,7 +9,7 @@ jig.tool {
     required = { "target" },
   },
   advance = function(ctx, args)
-    local res, err = ctx.exec({ "make", args.target })
+    local res, err = jig.exec({ "make", args.target }, { cwd = ctx.cwd })
     if not res then return nil, err end
     if res.code ~= 0 then return nil, res.stdout .. res.stderr end
     return res.stdout ~= "" and res.stdout or ("built " .. args.target)

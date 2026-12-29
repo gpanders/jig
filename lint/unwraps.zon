@@ -20,7 +20,7 @@
         .{ .path = "core/tree.zig", .unwraps = 4 },
         .{ .path = "lua/LuaActor.zig", .unwraps = 9 },
         .{ .path = "lua/extension.zig", .unwraps = 175 },
-        .{ .path = "lua/library.zig", .unwraps = 42 },
+        .{ .path = "lua/library.zig", .unwraps = 41 },
         .{ .path = "lua/lua.zig", .unwraps = 21 },
         .{ .path = "lua/store.zig", .unwraps = 15 },
         .{ .path = "lua/ui.zig", .unwraps = 1 },
