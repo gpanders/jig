@@ -317,12 +317,21 @@ pub const Pending = struct {
     /// Waits until the current command run finishes and returns an owned copy of its result.
     pub fn wait(self: *Pending, gpa: Allocator, io: Io) error{ OutOfMemory, Canceled }!OwnedResult {
         while (true) {
-            try self.done.event.wait(io);
-            const guard = self.state.lock(io);
-            defer guard.unlock(io);
-            if (guard.value.running or !self.done.isSet()) continue;
-            return guard.value.clone(gpa);
+            if (try self.finished(gpa, io)) |owned| return owned;
+            var woke: Io.Event = .unset;
+            var on_done: Latch.Listener = .{ .event = &woke };
+            self.done.listen(io, &on_done);
+            defer self.done.unlisten(io, &on_done);
+            try woke.wait(io);
         }
+    }
+
+    /// Returns an owned copy of the result, or null while the command runs.
+    fn finished(self: *Pending, gpa: Allocator, io: Io) Allocator.Error!?OwnedResult {
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        if (guard.value.running or !self.done.isSet()) return null;
+        return try guard.value.clone(gpa);
     }
 
     /// Waits until the command finishes or `abort` is set. If the last attempt failed and a
@@ -367,13 +376,7 @@ pub const Pending = struct {
     ) error{ OutOfMemory, Aborted }!OwnedResult {
         while (true) {
             if (abort.isSet()) return error.Aborted;
-            {
-                const guard = self.state.lock(io);
-                defer guard.unlock(io);
-                if (!guard.value.running and self.done.isSet()) {
-                    return guard.value.clone(gpa);
-                }
-            }
+            if (try self.finished(gpa, io)) |owned| return owned;
 
             var woke: Io.Event = .unset;
             var on_done: Latch.Listener = .{ .event = &woke };
@@ -382,22 +385,17 @@ pub const Pending = struct {
             defer self.done.unlisten(io, &on_done);
             abort.listen(io, &on_abort);
             defer abort.unlisten(io, &on_abort);
-            while (!self.done.isSet() and !abort.isSet()) {
-                woke.wait(io) catch return error.Aborted;
-            }
-            if (abort.isSet()) return error.Aborted;
+            woke.wait(io) catch return error.Aborted;
         }
     }
 
     /// Sets the result and wakes waiters.
     pub fn resolveNow(self: *Pending, io: Io, result: Result) void {
-        {
-            const guard = self.state.lock(io);
-            defer guard.unlock(io);
-            guard.value.result = result;
-            guard.value.running = false;
-            guard.value.generation += 1;
-        }
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        guard.value.result = result;
+        guard.value.running = false;
+        guard.value.generation += 1;
         self.done.set(io);
     }
 };
@@ -535,8 +533,8 @@ pub const Commands = struct {
                 entry_guard.value.result = .{ .problem = reason };
                 entry_guard.value.running = false;
                 entry_guard.value.generation += 1;
+                entry.done.set(self.io);
             }
-            entry.done.set(self.io);
             if (guard.value.on_failure) |f| f.report(f.ctx, entry.provider, reason);
         };
     }
@@ -554,12 +552,10 @@ pub const Commands = struct {
         defer guard.unlock(self.io);
         guard.value.on_failure = null;
         for (self.entries) |*entry| {
-            {
-                const entry_guard = entry.state.lock(self.io);
-                defer entry_guard.unlock(self.io);
-                entry_guard.value.runner = null;
-                entry_guard.value.running = false;
-            }
+            const entry_guard = entry.state.lock(self.io);
+            defer entry_guard.unlock(self.io);
+            entry_guard.value.runner = null;
+            entry_guard.value.running = false;
             entry.done.set(self.io);
         }
     }
@@ -582,8 +578,8 @@ pub const Commands = struct {
             };
             entry_guard.value.running = false;
             entry_guard.value.generation += 1;
+            entry.done.set(self.io);
         }
-        entry.done.set(self.io);
         if (report_reason) |reason| {
             const failure = self.state.load(self.io).on_failure;
             if (failure) |f| f.report(f.ctx, entry.provider, reason);
@@ -604,11 +600,9 @@ pub const Commands = struct {
             &self.stopped,
         ) catch |err| switch (err) {
             error.Canceled => {
-                {
-                    const entry_guard = entry.state.lock(self.io);
-                    defer entry_guard.unlock(self.io);
-                    entry_guard.value.running = false;
-                }
+                const entry_guard = entry.state.lock(self.io);
+                defer entry_guard.unlock(self.io);
+                entry_guard.value.running = false;
                 entry.done.set(self.io);
                 return;
             },
@@ -1421,6 +1415,39 @@ test "async auth commands retry after failure and refresh tokens on demand" {
     const reloaded = try pending.wait(testing.allocator, testing.io);
     defer reloaded.deinit(testing.allocator);
     try testing.expectEqualStrings("fresh-3", reloaded.result.token);
+}
+
+test "a wait for an auth command lasts until a new run of the command ends" {
+    const Sim = @import("../testing/Sim.zig");
+    var seeds = Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var pending: Pending = .{ .provider = "gw", .argv = &.{}, .state = .init(.{
+            .arena = .init(testing.allocator),
+            .running = true,
+        }) };
+        defer pending.state.inner.arena.deinit();
+        var abort: Latch = .{};
+        var with_abort = try io.concurrent(Pending.awaitOwned, .{ &pending, testing.allocator, io, &abort });
+        defer if (with_abort.cancel(io)) |owned| owned.deinit(testing.allocator) else |_| {};
+        var plain = try io.concurrent(Pending.wait, .{ &pending, testing.allocator, io });
+        defer if (plain.cancel(io)) |owned| owned.deinit(testing.allocator) else |_| {};
+        try io.sleep(.fromMilliseconds(1), .awake);
+
+        pending.resolveNow(io, .{ .problem = "failed" });
+        {
+            const guard = pending.state.lock(io);
+            defer guard.unlock(io);
+            guard.value.running = true;
+            pending.done.clear(io);
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+        pending.resolveNow(io, .{ .token = "fresh" });
+
+        try testing.expectEqualStrings("fresh", (try with_abort.await(io)).result.token);
+        try testing.expectEqualStrings("fresh", (try plain.await(io)).result.token);
+    }
 }
 
 test "credential file entries are flat objects with a type field" {
