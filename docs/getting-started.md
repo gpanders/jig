@@ -46,7 +46,7 @@ See [Command line](cli.md) for all commands and options.
 
 ## Sessions and restarts
 
-Each Jig core runs one session. Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/state/jig/sessions`), in one directory for each project. The directory name is the project path with each run of other characters than letters, digits, `_`, `.` and `-` replaced by `-`. For example, `/home/me/src/app` becomes `-home-me-src-app`. When that name is too long or another project has it, a hash of the path ends the name. Only one core writes to a session file at a time. Jig syncs each record to disk before it writes the next, so a power loss or a system crash loses at most the record that was being written. When a core ends, Jig compresses the session's files with gzip. Jig decompresses them when the session resumes.
+Each Jig core runs one session. Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/state/jig/sessions`), in one directory for each working directory. The directory name is the working directory's path with each run of other characters than letters, digits, `_`, `.` and `-` replaced by `-`. For example, `/home/me/src/app` becomes `-home-me-src-app`. When that name is too long or another working directory has it, a hash of the path ends the name. Only one core writes to a session file at a time. Jig syncs each record to disk before it writes the next, so a power loss or a system crash loses at most the record that was being written. When a core ends, Jig compresses the session's files with gzip. Jig decompresses them when the session resumes.
 
 Changing directories with the `cd` tool moves the root agent inside its current core.
 

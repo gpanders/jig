@@ -1,4 +1,4 @@
-//! The directories that hold the journals of each project's sessions, and
+//! The directories that hold the journals of each working directory's sessions, and
 //! the listing of the sessions in them.
 
 const std = @import("std");
@@ -9,7 +9,7 @@ const paths = @import("../base/paths.zig");
 const Journal = @import("Journal.zig");
 const journal_search = @import("search.zig");
 
-/// The directory that holds the session directories of all projects.
+/// The directory that holds the session directories of all working directories.
 pub fn root(arena: Allocator, env: *const std.process.Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
     return Io.Dir.path.join(arena, &.{ try paths.stateDir(arena, env), "sessions" });
 }
@@ -89,9 +89,10 @@ pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
 
 const max_path_writes = 10;
 
-/// Writes the project path `real` to the file "path" in `dir`, unless the file
-/// holds it already. macOS can report FileNotFound when other processes change
-/// `dir` at the same time, so it tries again up to `max_path_writes` times.
+/// Writes the working directory's path `real` to the file "path" in `dir`,
+/// unless the file holds it already. macOS can report FileNotFound when other
+/// processes change `dir` at the same time, so it tries again up to
+/// `max_path_writes` times.
 fn writePath(io: Io, dir: Io.Dir, real: []const u8) !void {
     var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     if (dir.readFile(io, "path", &buffer)) |written| {
@@ -323,7 +324,7 @@ pub fn validSessionId(id: []const u8) bool {
     return true;
 }
 
-/// Finds the saved session `id` across all project directories under `root_path`
+/// Finds the saved session `id` across all session directories under `root_path`
 /// and returns its working directory, or null if no saved session matches.
 pub fn findSessionCwd(arena: Allocator, io: Io, root_path: []const u8, id: []const u8) !?[]const u8 {
     if (!validSessionId(id)) return null;
@@ -666,10 +667,10 @@ pub fn search(
     defer root_dir.close(io);
 
     var results: std.ArrayList(SearchMatch) = .empty;
-    var proj_entries = root_dir.iterate();
-    while (try proj_entries.next(io)) |proj_entry| {
-        if (proj_entry.kind != .directory) continue;
-        const sub = root_dir.openDir(io, proj_entry.name, .{ .iterate = true }) catch continue;
+    var cwd_entries = root_dir.iterate();
+    while (try cwd_entries.next(io)) |cwd_entry| {
+        if (cwd_entry.kind != .directory) continue;
+        const sub = root_dir.openDir(io, cwd_entry.name, .{ .iterate = true }) catch continue;
         defer sub.close(io);
         var entries = sub.iterate();
         while (try entries.next(io)) |entry| {
@@ -875,7 +876,7 @@ fn formatSnippet(arena: Allocator, text: []const u8, match_pos: usize) Allocator
 }
 
 /// Lists non-empty saved sessions under `root_path`, newest first.
-/// When `cwd` is non-null, lists only that project's directory.
+/// When `cwd` is non-null, lists only that working directory's sessions.
 /// Returns an empty slice when the target directory does not exist.
 pub fn list(gpa: Allocator, io: Io, root_path: []const u8, cwd: ?[]const u8) ![]Summary {
     return listWithOptions(gpa, io, root_path, cwd, .{});
@@ -900,13 +901,13 @@ pub fn listWithOptions(
 
     if (options.cache) |cache| cache.generation += 1;
 
-    if (cwd) |project| {
-        const dir = openDirExisting(io, root_path, project) catch |err| switch (err) {
+    if (cwd) |working_dir| {
+        const dir = openDirExisting(io, root_path, working_dir) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return try results.toOwnedSlice(gpa),
             else => return err,
         };
         defer dir.close(io);
-        try scanDir(gpa, io, dir, project, &results, read_buf, options);
+        try scanDir(gpa, io, dir, working_dir, &results, read_buf, options);
     } else {
         const root_dir = Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => {
@@ -1284,15 +1285,15 @@ test "equivalent cwd paths map to same session directory while distinct paths di
     defer tmp.cleanup();
     var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    try tmp.dir.createDirPath(io, "project");
+    try tmp.dir.createDirPath(io, "work");
     try tmp.dir.createDirPath(io, "other");
-    try tmp.dir.symLink(io, "project", "link", .{});
+    try tmp.dir.symLink(io, "work", "link", .{});
     const sessions = try Io.Dir.path.join(arena, &.{ base, "state" });
-    const project = try Io.Dir.path.join(arena, &.{ base, "project" });
+    const cwd = try Io.Dir.path.join(arena, &.{ base, "work" });
 
     var journal: Journal = undefined;
     {
-        const dir = try openDir(io, sessions, project);
+        const dir = try openDir(io, sessions, cwd);
         defer dir.close(io);
         try testing.expectEqual(null, try lastUsed(testing.allocator, io, dir));
         // Files written one after the other can have the same time, so each one gets its own.
@@ -1301,7 +1302,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
             "20260102T030406-00000000",
             "20260101T235959-ffffffff",
         }, 1..) |id, second| {
-            try journal.create(io, dir, id, project);
+            try journal.create(io, dir, id, cwd);
             _ = try journal.user(.{ .text = "hi" }, 0);
             journal.close();
             try setModified(io, dir, id, @intCast(second));
@@ -1324,10 +1325,10 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         defer dir.close(io);
         try testing.expectEqual(null, try lastUsed(testing.allocator, io, dir));
 
-        try journal.create(io, dir, "20260103T000000-00000000", project);
+        try journal.create(io, dir, "20260103T000000-00000000", cwd);
         journal.close();
         try testing.expectEqual(null, try lastUsed(testing.allocator, io, dir));
-        try journal.create(io, dir, "20260102T000000-00000000", project);
+        try journal.create(io, dir, "20260102T000000-00000000", cwd);
         _ = try journal.user(.{ .text = "hi" }, 0);
         journal.close();
         try setModified(io, dir, "20260102T000000-00000000", 1);
@@ -1367,7 +1368,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         // A session that another core writes is not skipped, so that opening it reports that.
         for ([_]bool{ false, true }) |has_record| {
             var held: Journal = undefined;
-            try held.create(io, dir, newer, project);
+            try held.create(io, dir, newer, cwd);
             defer dir.deleteFile(io, newer ++ Journal.extension) catch {};
             defer held.close();
             if (has_record) _ = try held.user(.{ .text = "hi" }, 0);
@@ -1377,14 +1378,14 @@ test "equivalent cwd paths map to same session directory while distinct paths di
     }
 
     var name_buffer: [max_name_bytes]u8 = undefined;
-    const name = readableName(&name_buffer, project);
+    const name = readableName(&name_buffer, cwd);
     try testing.expectEqualStrings(
-        project,
+        cwd,
         try tmp.dir.readFileAlloc(io, try Io.Dir.path.join(arena, &.{ "state", name, "path" }), arena, .limited(4096)),
     );
 }
 
-test "a session directory is named after its project's path" {
+test "a session directory is named after the working directory" {
     var name_buffer: [max_name_bytes]u8 = undefined;
     try testing.expectEqualStrings(
         "-home-user-src-jig",
@@ -1502,7 +1503,7 @@ test "opening a session directory writes its path file only when the path differ
     try testing.expectEqualStrings(base, try dir.readFileAlloc(io, "path", arena, .limited(4096)));
 }
 
-test "a project with an empty path file keeps the hashed directory that it already uses" {
+test "a working directory with an empty path file keeps the hashed directory that it already uses" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1548,7 +1549,7 @@ test "a session directory opens when creating its path file fails at first" {
     );
 }
 
-test "list scans cwd or all project dirs with previews, counts, lock state and sort order" {
+test "list scans cwd or all session dirs with previews, counts, lock state and sort order" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1651,15 +1652,15 @@ test "list reads the latest title record and clears it on an empty title" {
     defer tmp.cleanup();
     var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.createDirPath(io, "work");
     const state = try Io.Dir.path.join(arena, &.{ base, "state" });
-    const proj = try Io.Dir.path.join(arena, &.{ base, "proj" });
-    const dir = try openDir(io, state, proj);
+    const cwd = try Io.Dir.path.join(arena, &.{ base, "work" });
+    const dir = try openDir(io, state, cwd);
     defer dir.close(io);
 
     var j: Journal = undefined;
     const s1 = "20260102T010000-00000001";
-    try j.create(io, dir, s1, proj);
+    try j.create(io, dir, s1, cwd);
     _ = try j.user(.{ .text = "first prompt" }, 0);
     try j.setTitle("initial title");
     try j.setTitle("final title");
@@ -1667,7 +1668,7 @@ test "list reads the latest title record and clears it on an empty title" {
     try setModified(io, dir, s1, 300);
 
     const s2 = "20260102T020000-00000002";
-    try j.create(io, dir, s2, proj);
+    try j.create(io, dir, s2, cwd);
     _ = try j.user(.{ .text = "second prompt" }, 0);
     try j.setTitle("temporary");
     try j.setTitle("");
@@ -1675,12 +1676,12 @@ test "list reads the latest title record and clears it on an empty title" {
     try setModified(io, dir, s2, 200);
 
     const s3 = "20260102T030000-00000003";
-    try j.create(io, dir, s3, proj);
+    try j.create(io, dir, s3, cwd);
     _ = try j.user(.{ .text = "untitled prompt" }, 0);
     j.close();
     try setModified(io, dir, s3, 100);
 
-    const items = try list(testing.allocator, io, state, proj);
+    const items = try list(testing.allocator, io, state, cwd);
     defer freeSummaries(testing.allocator, items);
     try testing.expectEqual(@as(usize, 3), items.len);
     try testing.expectEqualStrings("final title", items[0].title);
@@ -1699,10 +1700,10 @@ test "list reads records with their fields in another order" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.createDirPath(io, "work");
     const state = try Io.Dir.path.join(arena, &.{ base, "state" });
-    const proj = try Io.Dir.path.join(arena, &.{ base, "proj" });
-    const dir = try openDir(io, state, proj);
+    const cwd = try Io.Dir.path.join(arena, &.{ base, "work" });
+    const dir = try openDir(io, state, cwd);
     defer dir.close(io);
     const sid = "20260102T010000-00000001";
     try dir.writeFile(io, .{ .sub_path = sid ++ Journal.extension, .data = "{\"id\":\"" ++ sid ++
@@ -1710,14 +1711,14 @@ test "list reads records with their fields in another order" {
         "{\"text\":\"a prompt\",\"time\":1,\"parent\":null,\"id\":0,\"type\":\"user\"}\n" ++
         "{\"id\":1,\"parent\":0,\"time\":2,\"title\":\"a title\",\"type\":\"title\"}\n" });
 
-    const items = try list(testing.allocator, io, state, proj);
+    const items = try list(testing.allocator, io, state, cwd);
     defer freeSummaries(testing.allocator, items);
     try testing.expectEqual(1, items.len);
     try testing.expectEqualStrings("a title", items[0].title);
     try testing.expectEqualStrings("a prompt", items[0].preview);
 }
 
-test "findSessionCwd locates a saved session across project directories" {
+test "findSessionCwd locates a saved session across session directories" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1727,20 +1728,20 @@ test "findSessionCwd locates a saved session across project directories" {
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
-    const proj = try Io.Dir.path.join(arena, &.{ base, "my-project" });
-    try Io.Dir.cwd().createDirPath(io, proj);
+    const cwd = try Io.Dir.path.join(arena, &.{ base, "work" });
+    try Io.Dir.cwd().createDirPath(io, cwd);
 
-    const dir = try openDir(io, state, proj);
+    const dir = try openDir(io, state, cwd);
     defer dir.close(io);
 
     var j: Journal = undefined;
     const sid = "20260102T040000-abcdef01";
-    try j.create(io, dir, sid, proj);
+    try j.create(io, dir, sid, cwd);
     _ = try j.user(.{ .text = "hello" }, 0);
     j.close();
 
     const found = try findSessionCwd(arena, io, state, sid);
-    try testing.expectEqualStrings(proj, found.?);
+    try testing.expectEqualStrings(cwd, found.?);
     try testing.expectEqual(@as(?[]const u8, null), try findSessionCwd(arena, io, state, "missing"));
     try testing.expectEqual(@as(?[]const u8, null), try findSessionCwd(arena, io, state, "../escape"));
 }
@@ -1755,15 +1756,15 @@ test "deleteSession removes journal and companion directory, and refuses locked 
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
-    const proj = try Io.Dir.path.join(arena, &.{ base, "my-project" });
-    try Io.Dir.cwd().createDirPath(io, proj);
+    const cwd = try Io.Dir.path.join(arena, &.{ base, "work" });
+    try Io.Dir.cwd().createDirPath(io, cwd);
 
-    const dir = try openDir(io, state, proj);
+    const dir = try openDir(io, state, cwd);
     defer dir.close(io);
 
     var j: Journal = undefined;
     const sid = "20260102T050000-abcdef02";
-    try j.create(io, dir, sid, proj);
+    try j.create(io, dir, sid, cwd);
     _ = try j.user(.{ .text = "hello" }, 0);
     try dir.createDirPath(io, sid ++ "/output");
     try dir.writeFile(io, .{ .sub_path = sid ++ "/output/call.txt", .data = "out" });
@@ -1793,15 +1794,15 @@ test "search matches multi-word queries across user, assistant, title, and tool_
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
-    const proj = try Io.Dir.path.join(arena, &.{ base, "proj" });
-    try Io.Dir.cwd().createDirPath(io, proj);
+    const cwd = try Io.Dir.path.join(arena, &.{ base, "work" });
+    try Io.Dir.cwd().createDirPath(io, cwd);
 
-    const dir = try openDir(io, state, proj);
+    const dir = try openDir(io, state, cwd);
     defer dir.close(io);
 
     var j: Journal = undefined;
     const s1 = "20260102T070000-abcdef11";
-    try j.create(io, dir, s1, proj);
+    try j.create(io, dir, s1, cwd);
     _ = try j.user(.{ .text = "Investigate flaky quartz timer in scheduler" }, 0);
     _ = try j.assistant("fake", .{
         .text = "Found the root cause in backoff retry loop.",
@@ -1810,7 +1811,7 @@ test "search matches multi-word queries across user, assistant, title, and tool_
     j.close();
 
     const s2 = "20260102T080000-abcdef22";
-    try j.create(io, dir, s2, proj);
+    try j.create(io, dir, s2, cwd);
     _ = try j.user(.{ .text = "Unrelated billing cleanup" }, 0);
     _ = try j.appendPost(.{
         .id = 0,
@@ -1930,19 +1931,19 @@ test "a compressed session is listed, searched, found, continued and deleted" {
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
-    const proj = try Io.Dir.path.join(arena, &.{ base, "proj" });
-    try Io.Dir.cwd().createDirPath(io, proj);
-    const dir = try openDir(io, state, proj);
+    const cwd = try Io.Dir.path.join(arena, &.{ base, "work" });
+    try Io.Dir.cwd().createDirPath(io, cwd);
+    const dir = try openDir(io, state, cwd);
     defer dir.close(io);
 
     var j: Journal = undefined;
     const old = "20260102T070000-abcdef11";
-    try j.create(io, dir, old, proj);
+    try j.create(io, dir, old, cwd);
     _ = try j.user(.{ .text = "an older prompt" }, 0);
     j.close();
     try setModified(io, dir, old, 100);
     const cold = "20260102T080000-abcdef22";
-    try j.create(io, dir, cold, proj);
+    try j.create(io, dir, cold, cwd);
     _ = try j.user(.{ .text = "Investigate the quartz   timer" }, 0);
     try j.setTitle("Quartz audit");
     j.close();
@@ -1952,7 +1953,7 @@ test "a compressed session is listed, searched, found, continued and deleted" {
     defer freeSummaries(testing.allocator, items);
     try testing.expectEqual(2, items.len);
     try testing.expectEqualStrings(cold, items[0].id);
-    try testing.expectEqualStrings(proj, items[0].cwd);
+    try testing.expectEqualStrings(cwd, items[0].cwd);
     try testing.expectEqualStrings("Quartz audit", items[0].title);
     try testing.expectEqualStrings("Investigate the quartz timer", items[0].preview);
     try testing.expect(!items[0].locked);
@@ -1960,13 +1961,13 @@ test "a compressed session is listed, searched, found, continued and deleted" {
     const found = try search(testing.allocator, arena, io, state, "quartz timer", 10);
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings(cold, found[0].id);
-    try testing.expectEqualStrings(proj, (try findSessionCwd(arena, io, state, cold)).?);
+    try testing.expectEqualStrings(cwd, (try findSessionCwd(arena, io, state, cold)).?);
     try testing.expectEqualStrings(cold, &(try lastUsed(testing.allocator, io, dir)).?);
 
-    try j.create(io, dir, cold, proj);
+    try j.create(io, dir, cold, cwd);
     _ = try j.user(.{ .text = "a newer copy" }, 0);
     j.close();
-    const both = try list(testing.allocator, io, state, proj);
+    const both = try list(testing.allocator, io, state, cwd);
     defer freeSummaries(testing.allocator, both);
     try testing.expectEqual(2, both.len);
     try testing.expectEqualStrings("a newer copy", both[0].preview);
@@ -1987,14 +1988,14 @@ test "resumed compressed sessions ignore stale sealed headers and corrupt gz sta
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
-    const proj = try Io.Dir.path.join(arena, &.{ base, "proj" });
-    try Io.Dir.cwd().createDirPath(io, proj);
-    const dir = try openDir(io, state, proj);
+    const cwd = try Io.Dir.path.join(arena, &.{ base, "work" });
+    try Io.Dir.cwd().createDirPath(io, cwd);
+    const dir = try openDir(io, state, cwd);
     defer dir.close(io);
 
     const sid = "20260102T090000-abcdef33";
     var j: Journal = undefined;
-    try j.create(io, dir, sid, proj);
+    try j.create(io, dir, sid, cwd);
     _ = try j.user(.{ .text = "first prompt" }, 0);
     try j.setTitle("Old title");
     j.close();
@@ -2006,7 +2007,7 @@ test "resumed compressed sessions ignore stale sealed headers and corrupt gz sta
     try j.setTitle("Updated title");
     j.close();
 
-    const items = try list(testing.allocator, io, state, proj);
+    const items = try list(testing.allocator, io, state, cwd);
     defer freeSummaries(testing.allocator, items);
     try testing.expectEqual(1, items.len);
     try testing.expectEqualStrings("Updated title", items[0].title);
@@ -2034,23 +2035,23 @@ test "user prompts with large inline images remain previewable and searchable" {
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
-    const proj = try Io.Dir.path.join(arena, &.{ base, "proj" });
-    try Io.Dir.cwd().createDirPath(io, proj);
-    const dir = try openDir(io, state, proj);
+    const cwd = try Io.Dir.path.join(arena, &.{ base, "work" });
+    try Io.Dir.cwd().createDirPath(io, cwd);
+    const dir = try openDir(io, state, cwd);
     defer dir.close(io);
 
     const big_img = try arena.alloc(u8, 512 * 1024);
     @memset(big_img, 'A');
     const sid = "20260102T110000-abcdef55";
     var j: Journal = undefined;
-    try j.create(io, dir, sid, proj);
+    try j.create(io, dir, sid, cwd);
     _ = try j.user(.{
         .text = "Check this sapphire diagram",
         .images = &.{.{ .media_type = "image/png", .data = big_img }},
     }, 0);
     j.close();
 
-    const items = try list(testing.allocator, io, state, proj);
+    const items = try list(testing.allocator, io, state, cwd);
     defer freeSummaries(testing.allocator, items);
     try testing.expectEqual(1, items.len);
     try testing.expectEqualStrings("Check this sapphire diagram", items[0].preview);
@@ -2165,15 +2166,15 @@ test "list returns persisted session vars from plain and sealed journals" {
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
-    const proj = try Io.Dir.path.join(arena, &.{ base, "ws" });
-    try Io.Dir.cwd().createDirPath(io, proj);
+    const cwd = try Io.Dir.path.join(arena, &.{ base, "ws" });
+    try Io.Dir.cwd().createDirPath(io, cwd);
 
-    const dir = try openDir(io, state, proj);
+    const dir = try openDir(io, state, cwd);
     defer dir.close(io);
 
     var j: Journal = undefined;
     const sid = "20260102T060000-abcdef03";
-    try j.create(io, dir, sid, proj);
+    try j.create(io, dir, sid, cwd);
     _ = try j.user(.{ .text = "hi" }, 10);
     try j.setVar(.session, "project", "\"/repo\"");
     try j.setVar(.session, "ephemeral", "true");
@@ -2181,7 +2182,7 @@ test "list returns persisted session vars from plain and sealed journals" {
     try j.setVar(.agent, "phase", "1");
     j.close();
 
-    const plain_items = try list(testing.allocator, io, state, proj);
+    const plain_items = try list(testing.allocator, io, state, cwd);
     defer freeSummaries(testing.allocator, plain_items);
     try testing.expectEqual(@as(usize, 1), plain_items.len);
     try testing.expectEqualStrings("{\"project\":\"/repo\"}", plain_items[0].vars);
@@ -2197,10 +2198,10 @@ test "SummaryCache reuses unchanged files, refreshes lock state, invalidates on 
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
-    const proj = try Io.Dir.path.join(arena, &.{ base, "ws" });
-    try Io.Dir.cwd().createDirPath(io, proj);
+    const cwd = try Io.Dir.path.join(arena, &.{ base, "ws" });
+    try Io.Dir.cwd().createDirPath(io, cwd);
 
-    const dir = try openDir(io, state, proj);
+    const dir = try openDir(io, state, cwd);
     defer dir.close(io);
 
     const sid1 = "20260103T060000-abcdef01";
@@ -2208,15 +2209,15 @@ test "SummaryCache reuses unchanged files, refreshes lock state, invalidates on 
     const sid_empty = "20260103T080000-abcdef03";
     {
         var j1: Journal = undefined;
-        try j1.create(io, dir, sid1, proj);
+        try j1.create(io, dir, sid1, cwd);
         _ = try j1.user(.{ .text = "first" }, 10);
         j1.close();
         var j2: Journal = undefined;
-        try j2.create(io, dir, sid2, proj);
+        try j2.create(io, dir, sid2, cwd);
         _ = try j2.user(.{ .text = "second" }, 20);
         j2.close();
         var j3: Journal = undefined;
-        try j3.create(io, dir, sid_empty, proj);
+        try j3.create(io, dir, sid_empty, cwd);
         j3.close();
     }
 
@@ -2289,21 +2290,21 @@ test "listWithOptions skips disk reads for skip_ids and records their file mtime
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
-    const proj = try Io.Dir.path.join(arena, &.{ base, "ws" });
-    try Io.Dir.cwd().createDirPath(io, proj);
+    const cwd = try Io.Dir.path.join(arena, &.{ base, "ws" });
+    try Io.Dir.cwd().createDirPath(io, cwd);
 
-    const dir = try openDir(io, state, proj);
+    const dir = try openDir(io, state, cwd);
     defer dir.close(io);
 
     const sid1 = "20260104T060000-abcdef01";
     const sid2 = "20260104T070000-abcdef02";
     {
         var j1: Journal = undefined;
-        try j1.create(io, dir, sid1, proj);
+        try j1.create(io, dir, sid1, cwd);
         _ = try j1.user(.{ .text = "live session" }, 10);
         j1.close();
         var j2: Journal = undefined;
-        try j2.create(io, dir, sid2, proj);
+        try j2.create(io, dir, sid2, cwd);
         _ = try j2.user(.{ .text = "saved session" }, 20);
         j2.close();
     }
