@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
-  import type { PartInput } from "./render.ts";
+  import type { PartInput } from "$protocol";
 
   let { input, onSubmit }: {
     input: PartInput;

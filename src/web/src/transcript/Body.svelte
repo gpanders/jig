@@ -3,9 +3,9 @@
   import { usePane } from "../context.ts";
   import PartInputBar from "../PartInputBar.svelte";
   import Parts from "../Parts.svelte";
-  import type { Part, PartAction } from "$protocol";
+  import type { Part, PartAction, PartInput } from "$protocol";
   import { type Folds, type Tabs, partTree } from "../parts.svelte.ts";
-  import { type PartInput, bundleView } from "../render.ts";
+  import { bundleView, inputArgs } from "../render.ts";
   import ArtifactFrame from "./ArtifactFrame.svelte";
   import Markdown from "./Markdown.svelte";
 
@@ -25,8 +25,7 @@
   }
 
   function submitInput(input: PartInput, value: string) {
-    const field = input.field || "text";
-    return pane.runPartAction(input.action, { ...(input.args ?? {}), [field]: value });
+    return pane.runPartAction(input.action, inputArgs(input, value));
   }
 </script>
 

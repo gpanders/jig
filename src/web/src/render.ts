@@ -1,4 +1,4 @@
-import type { Block, File, FileHighlight } from "$protocol";
+import type { Block, File, FileHighlight, PartInput } from "$protocol";
 import { languages } from "../generated/proxy.ts";
 import "./diagram.ts";
 import { Markdown, type Rendered } from "./markdown.ts";
@@ -259,16 +259,6 @@ function diffHtml(diff: string, file: File | undefined) {
   return parts.join("");
 }
 
-export type PartInput = {
-  action: string;
-  placeholder?: string;
-  label?: string;
-  icon?: string;
-  value?: string;
-  field?: string;
-  args?: Record<string, unknown>;
-};
-
 export type BundleView =
   | { html: string }
   | { markdown: string }
@@ -278,34 +268,9 @@ export type BundleView =
   | { frame: string; caption: string; kind: "html" | "svg" }
   | { text: string };
 
-/** Parses and validates an `application/vnd.jig.input+json` bundle payload, or returns null. */
-export function parsePartInput(raw: unknown): PartInput | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const record = raw as Record<string, unknown>;
-  if (typeof record.action !== "string") return null;
-  const action = record.action.trim();
-  if (!action) return null;
-  const result: PartInput = { action };
-  if (typeof record.placeholder === "string" && record.placeholder.length > 0) {
-    result.placeholder = record.placeholder;
-  }
-  if (typeof record.label === "string" && record.label.length > 0) {
-    result.label = record.label;
-  }
-  if (typeof record.icon === "string" && record.icon.length > 0) {
-    result.icon = record.icon;
-  }
-  if (typeof record.value === "string") {
-    result.value = record.value;
-  }
-  if (typeof record.field === "string") {
-    const field = record.field.trim();
-    if (field.length > 0) result.field = field;
-  }
-  if (record.args && typeof record.args === "object" && !Array.isArray(record.args)) {
-    result.args = record.args as Record<string, unknown>;
-  }
-  return result;
+/** The arguments of the action that a text input submits with `value`. */
+export function inputArgs(input: PartInput, value: string): Record<string, unknown> {
+  return { ...(input.args as Record<string, unknown> | undefined), [input.field || "text"]: value };
 }
 
 export type SurfaceFillNode = {
@@ -373,8 +338,8 @@ export function bundleView(bundle: Record<string, unknown>, interactive = false,
   }
   const segments = bundle["application/vnd.jig.segments+json"] as Block | undefined;
   if (segments) return { block: segments };
-  const input = parsePartInput(bundle["application/vnd.jig.input+json"]);
-  if (input) return { input };
+  const input = bundle["application/vnd.jig.input+json"] as PartInput | undefined;
+  if (input?.action) return { input };
   for (const [mime, value] of Object.entries(bundle)) {
     if (mime === "image/svg+xml" && typeof value === "string") {
       return { image: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(value)}`, alt: plain };

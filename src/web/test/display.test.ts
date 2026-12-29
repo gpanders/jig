@@ -9,7 +9,7 @@ Object.assign(globalThis, {
   },
 });
 
-const { bundleView, isFrameFillSurface, parsePartInput, wrapArtifactDocument, wrapStandaloneTabDocument } = await import("../src/render.ts");
+const { bundleView, inputArgs, isFrameFillSurface, wrapArtifactDocument, wrapStandaloneTabDocument } = await import("../src/render.ts");
 
 const host = { running: () => false, fetch: () => {} };
 
@@ -94,42 +94,13 @@ test("bundleView renders text/html as sandboxed frame only when interactive is t
   assert.ok(diffView && "html" in diffView);
 });
 
-test("parsePartInput and bundleView parse application/vnd.jig.input+json and reject invalid payloads", () => {
-  assert.equal(parsePartInput(null), null);
-  assert.equal(parsePartInput("nope"), null);
-  assert.equal(parsePartInput([]), null);
-  assert.equal(parsePartInput({}), null);
-  assert.equal(parsePartInput({ action: "   " }), null);
+test("the typed text joins the arguments of an input's action", () => {
+  assert.deepEqual(inputArgs({ action: "review.ask" }, "hi"), { text: "hi" });
+  const input = { action: "review.ask", field: "question", args: { rev: 3, question: "old" } };
+  assert.deepEqual(inputArgs(input, "hi"), { rev: 3, question: "hi" });
+});
 
-  assert.deepEqual(parsePartInput({
-    action: "review.ask",
-    placeholder: "Ask...",
-    label: "Ask",
-    icon: "send",
-    value: "draft\nline 2",
-    field: "question",
-    args: { surface_id: "mr:1", rev: 3 },
-  }), {
-    action: "review.ask",
-    placeholder: "Ask...",
-    label: "Ask",
-    icon: "send",
-    value: "draft\nline 2",
-    field: "question",
-    args: { surface_id: "mr:1", rev: 3 },
-  });
-
-  assert.deepEqual(parsePartInput({
-    action: "review.ping",
-    placeholder: "",
-    label: "",
-    icon: "",
-    field: "   ",
-    args: [1, 2],
-  }), {
-    action: "review.ping",
-  });
-
+test("bundleView shows an input and falls back to text when it has no action", () => {
   const view = bundleView({
     "application/vnd.jig.input+json": {
       action: "review.ask",

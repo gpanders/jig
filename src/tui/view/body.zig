@@ -363,7 +363,7 @@ fn renderOpenPart(
     const part_input: ?content.PartInput = if (part.file == null and
         part.bundle.diff() == null and
         part.bundle.segments() == null)
-        if (part.bundle.input()) |raw| parsePartInput(arena, raw) else null
+        if (part.bundle.input()) |raw| try parsePartInput(arena, raw) else null
     else
         null;
     if (part_input) |input| {
@@ -432,37 +432,12 @@ fn renderOpenPart(
     }
 }
 
-fn parsePartInput(arena: Allocator, raw: []const u8) ?content.PartInput {
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, raw, .{}) catch return null;
-    if (parsed.value != .object) return null;
-    const obj = parsed.value.object;
-    const action_val = obj.get("action") orelse return null;
-    if (action_val != .string) return null;
-    const action = std.mem.trim(u8, action_val.string, &std.ascii.whitespace);
-    if (action.len == 0) return null;
-
-    var spec: content.PartInput = .{ .action = action };
-    if (obj.get("placeholder")) |v| if (v == .string and v.string.len > 0) {
-        spec.placeholder = v.string;
-    };
-    if (obj.get("label")) |v| if (v == .string and v.string.len > 0) {
-        spec.label = v.string;
-    };
-    if (obj.get("icon")) |v| if (v == .string and v.string.len > 0) {
-        spec.icon = v.string;
-    };
-    if (obj.get("value")) |v| if (v == .string) {
-        spec.value = v.string;
-    };
-    if (obj.get("field")) |v| if (v == .string) {
-        const trimmed = std.mem.trim(u8, v.string, &std.ascii.whitespace);
-        if (trimmed.len > 0) spec.field = trimmed;
-    };
-    if (obj.get("args")) |v| if (v == .object) {
-        const text = std.json.Stringify.valueAlloc(arena, v, .{}) catch return null;
-        spec.args = .{ .text = text };
-    };
-    return spec;
+fn parsePartInput(arena: Allocator, raw: []const u8) Allocator.Error!?content.PartInput {
+    const input = std.json.parseFromSliceLeaky(content.PartInput, arena, raw, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    return if (input.action.len > 0) input else null;
 }
 
 /// The titles and unrendered text of `body`, for a copy.
@@ -1455,7 +1430,7 @@ test "body.render parses application/vnd.jig.input+json into an input section an
         .bundle = .{ .entries = &.{
             .{
                 .mime = content.mime_input,
-                .value = .{ .json = "{\"action\":\"review.ask\",\"field\":\"   \"}" },
+                .value = .{ .json = "{\"action\":\"review.ask\"}" },
             },
             .{ .mime = content.mime_markdown, .value = .{ .text = "**markdown fallback**" } },
         } },

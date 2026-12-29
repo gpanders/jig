@@ -3,11 +3,11 @@
   import Block from "./Block.svelte";
   import { usePane } from "./context.ts";
   import { Renders } from "./conversions.svelte.ts";
-  import type { Part, PartAction, SurfaceView as SurfaceViewport } from "$protocol";
+  import type { Part, PartAction, PartInput, SurfaceView as SurfaceViewport } from "$protocol";
   import PartInputBar from "./PartInputBar.svelte";
   import Parts from "./Parts.svelte";
   import { type PartNode, partTree } from "./parts.svelte.ts";
-  import { type PartInput, bundleView, isFrameFillSurface } from "./render.ts";
+  import { bundleView, inputArgs, isFrameFillSurface } from "./render.ts";
   import ArtifactFrame from "./transcript/ArtifactFrame.svelte";
   import Markdown from "./transcript/Markdown.svelte";
 
@@ -173,8 +173,7 @@
 
   function submitPartInput(input: PartInput, value: string) {
     const agent = surface?.agent || pane.connection.root;
-    const field = input.field || "text";
-    return pane.runPartAction(input.action, { ...(input.args ?? {}), [field]: value }, agent);
+    return pane.runPartAction(input.action, inputArgs(input, value), agent);
   }
 </script>
 

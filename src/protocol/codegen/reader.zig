@@ -19,6 +19,7 @@ const omit_defaults = [_]type{
     content.File.Highlight,
     content.Part,
     content.Part.Action,
+    content.PartInput,
 };
 
 const incoming = reachable(&.{ protocol.Message, protocol.Response.Result, actions.CoreResult });
@@ -30,7 +31,7 @@ const declared = namedTypes(
         protocol.Response.Result,
         actions.CoreArgs,
         actions.CoreResult,
-    }),
+    }) ++ .{content.PartInput},
 );
 
 fn isNamed(comptime T: type) bool {
