@@ -9424,6 +9424,29 @@ fn indexOf(log: *const EventLog, tag: Tag, nth: usize) ?usize {
     return null;
 }
 
+test "a subscriber without stream gets a reply that is larger than the outbox limit" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var options = testOptions(&.{});
+        options.outbox_bytes = 1024;
+        const long: [4000]u8 = @splat('a');
+        var sub: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer sub.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{.{ .text = &.{&long} }}, options);
+        defer harness.deinit();
+        _ = try harness.link(sub.deliveries());
+        try subscribeFinished(&harness, &sub);
+        try harness.send(try harness.rootPrompt("go"));
+        try sub.waitFor(.reply, 1);
+        for (sub.events.items) |event| {
+            if (event == .reply) try testing.expectEqualStrings(&long, event.reply.text);
+        }
+    }
+}
+
 test "a subscriber without stream gets each reply whole after its calls are recorded" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();

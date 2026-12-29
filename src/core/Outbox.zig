@@ -51,7 +51,8 @@ const State = struct {
 /// Whether a message counts toward `limit_bytes`.
 pub const Budget = enum {
     limited,
-    /// State snapshots after an attach or dropped messages, already bounded by the session.
+    /// State snapshots after an attach or dropped messages, and whole replies.
+    /// The session and the output limit of the model already bound them.
     exempt,
 };
 

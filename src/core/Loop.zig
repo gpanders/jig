@@ -897,7 +897,7 @@ const Clients = struct {
                 subscription.peer.lose(message);
                 continue;
             };
-            subscription.peer.sendFor(agent, copy, self.budget);
+            subscription.peer.sendFor(agent, copy, .exempt);
         }
     }
 
