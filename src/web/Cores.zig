@@ -1557,6 +1557,7 @@ test "Cores: concurrent unloadSession and resolveTarget on spawned core do not r
                     }
                 }
                 _ = reader_arena.reset(.retain_capacity);
+                io_inner.sleep(.fromMilliseconds(1), .awake) catch return;
             }
         }
     };
