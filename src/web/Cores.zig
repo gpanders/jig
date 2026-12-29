@@ -686,7 +686,7 @@ pub fn openSession(self: *Cores, arena: Allocator, sid: []const u8, cwd: ?[]cons
         if (entry.live != null) return sid;
         if (entry.older_core) {
             if (settleLive(self.io, sock, 2_000) == .restart) return sid;
-            return error.NotFound;
+            return error.Unavailable;
         }
     }
     if (socketAccepts(self.io, sock)) return sid;
@@ -1320,6 +1320,35 @@ test "web: openSession waits for a restarting core holding the journal lock" {
     const opened = try cores.openSession(arena, sid, null);
     try testing.expectEqualStrings(sid, opened.?);
     try testing.expect(bound.isSet());
+}
+
+test "a session that is locked while its core does not answer is unavailable" {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{});
+    defer sim.deinit();
+    const io = try sim.io(0);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const sid = "20261207T145141-a7558ba6";
+    try Io.Dir.cwd().createDirPath(io, "rt");
+    try Io.Dir.cwd().createDirPath(io, "work");
+    const sdir = try session_dirs.openDir(io, "sessions", "work");
+    defer sdir.close(io);
+    try sdir.writeFile(io, .{
+        .sub_path = sid ++ ".jsonl",
+        .data = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ sid ++ "\",\"cwd\":\"work\",\"time\":10}\n" ++
+            "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":10,\"text\":\"hi\"}\n",
+    });
+    const locked = try sdir.openFile(io, sid ++ ".jsonl", .{ .mode = .read_write, .lock = .exclusive });
+    defer locked.close(io);
+
+    var env: std.process.Environ.Map = .init(arena);
+    var cores: Cores = undefined;
+    try cores.init(testing.allocator, io, &env, "/nonexistent/jig", &.{}, "rt", "sessions");
+    defer _ = cores.close();
+    try testing.expectError(error.Unavailable, cores.openSession(arena, sid, null));
 }
 
 fn noopDisconnect(_: *anyopaque, _: []const u8) void {}

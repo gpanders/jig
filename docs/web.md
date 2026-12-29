@@ -257,7 +257,7 @@ The client must attach before the core sends it messages. To skip a round trip, 
 
 ### Sessions
 
-`POST /open?token=TOKEN` with the body `{"session":"ID"}` starts a core for session `ID` if none runs. Use `{"session":"new","cwd":"DIR"}` to start a new session in directory `DIR` (leading `~` expands to `HOME`; omit `cwd` to inherit `jig web`'s working directory). The body `{}` opens the session of the `--attach` core, or else the newest live session. The response is `{"session":"ID"}`, or `{"session":null}` when there is no session to open.
+`POST /open?token=TOKEN` with the body `{"session":"ID"}` starts a core for session `ID` if none runs. Use `{"session":"new","cwd":"DIR"}` to start a new session in directory `DIR` (leading `~` expands to `HOME`; omit `cwd` to inherit `jig web`'s working directory). The body `{}` opens the session of the `--attach` core, or else the newest live session. The response is `{"session":"ID"}`, or `{"session":null}` when there is no session to open. The status is 503 when the session's core does not answer.
 
 `POST /unload?token=TOKEN` with the body `{"session":"ID"}` stops the live core for session `ID`, ends any browser streams attached to it, releases its lock and socket, and returns `204 No Content`. It returns `404 Not Found` when no live core is running for `ID`.
 
