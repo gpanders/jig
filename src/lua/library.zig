@@ -2133,6 +2133,18 @@ pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.S
             }
             c.lua_setfield(state, -2, "calls");
         },
+        .tool_call => |call| {
+            lua.pushString(state, call.call_id);
+            c.lua_setfield(state, -2, "call_id");
+            lua.pushString(state, call.parent_call_id);
+            c.lua_setfield(state, -2, "parent_call_id");
+            lua.pushString(state, protocol.dottedToolName(arena, call.name) catch outOfMemory(state));
+            c.lua_setfield(state, -2, "name");
+            if (std.json.parseFromSliceLeaky(std.json.Value, arena, call.args_json, .{})) |args| {
+                lua.pushJson(state, args);
+                c.lua_setfield(state, -2, "args");
+            } else |_| {}
+        },
         .tool_result => |result| {
             lua.pushString(state, result.call_id);
             c.lua_setfield(state, -2, "call_id");

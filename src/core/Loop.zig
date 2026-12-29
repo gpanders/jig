@@ -3073,6 +3073,7 @@ fn callFinished(self: *Loop, finished: Session.Batch.Finished) void {
     if (target.journalRecorder()) |journal| {
         if (session.writeResult(journal, call_id, result, outcome.elapsed_ms, time)) |written| {
             id = written;
+            session.noteRecordedId(written);
         } else |_| {
             target.unrecorded.store(true, .release);
             self.sendNoticeTo(
@@ -3082,7 +3083,7 @@ fn callFinished(self: *Loop, finished: Session.Batch.Finished) void {
             );
         }
     }
-    outcome.settled = .{ .id = id };
+    outcome.settled = .{ .id = id, .time = time };
     const message = session.resultMessage(batch.stream, call_id, result, outcome.elapsed_ms, time, id) catch
         return self.lose(target, .tool_result);
     if (message) |made| self.received(target, made);
@@ -3098,6 +3099,7 @@ fn recordDisplay(self: *Loop, shown: Core.DisplayEvent) void {
     if (target.journalRecorder()) |journal| {
         if (journal.display(shown.parts, message.display.time)) |id| {
             message.display.id = id;
+            if (self.core.sessionWith(target.id)) |session| session.noteRecordedId(id);
         } else |_| {
             target.unrecorded.store(true, .release);
             self.sendNoticeTo(
@@ -3118,12 +3120,12 @@ fn recordToolCall(self: *Loop, call: Core.ToolCallEvent) void {
         return;
     };
     var id: ?u32 = null;
+    const unscoped_id = self.core.unscopeCallId(target.id, call.call_id);
+    const unscoped_parent = if (call.parent_call_id) |p|
+        self.core.unscopeCallId(target.id, p)
+    else
+        null;
     if (target.journalRecorder()) |journal| {
-        const unscoped_id = self.core.unscopeCallId(target.id, call.call_id);
-        const unscoped_parent = if (call.parent_call_id) |p|
-            self.core.unscopeCallId(target.id, p)
-        else
-            null;
         if (journal.toolCallRecord(&.{
             .call_id = unscoped_id,
             .parent_call_id = unscoped_parent,
@@ -3141,6 +3143,9 @@ fn recordToolCall(self: *Loop, call: Core.ToolCallEvent) void {
                 "cannot write the session file; the session is not recorded from here on",
             );
         }
+    }
+    if (self.core.sessionWith(target.id)) |session| {
+        session.recordNestedCall(unscoped_id, unscoped_parent, call.name, call.args, call.time, id);
     }
     switch (call.shown) {
         .nothing => call.deinit(gpa),
@@ -3171,12 +3176,12 @@ fn recordToolResult(self: *Loop, result: Core.ToolResultEvent) void {
         return;
     };
     var id: ?u32 = null;
+    const unscoped_id = self.core.unscopeCallId(target.id, result.call_id);
+    const unscoped_parent = if (result.parent_call_id) |p|
+        self.core.unscopeCallId(target.id, p)
+    else
+        null;
     if (target.journalRecorder()) |journal| {
-        const unscoped_id = self.core.unscopeCallId(target.id, result.call_id);
-        const unscoped_parent = if (result.parent_call_id) |p|
-            self.core.unscopeCallId(target.id, p)
-        else
-            null;
         if (journal.toolResultRecord(&.{
             .call_id = unscoped_id,
             .parent_call_id = unscoped_parent,
@@ -3196,6 +3201,17 @@ fn recordToolResult(self: *Loop, result: Core.ToolResultEvent) void {
                 "cannot write the session file; the session is not recorded from here on",
             );
         }
+    }
+    if (self.core.sessionWith(target.id)) |session| {
+        session.recordNestedResult(
+            unscoped_id,
+            unscoped_parent,
+            result.is_error,
+            result.body,
+            result.details,
+            result.time,
+            id,
+        );
     }
     gpa.free(result.agent);
     if (result.parent_call_id) |p| gpa.free(p);

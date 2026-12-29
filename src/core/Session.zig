@@ -98,12 +98,18 @@ pub const LastPrompt = struct {
 
 pub const HistoryState = struct {
     history: Journal.History = .empty,
+    /// Nested tool_call and tool_result entries held in memory when no journal
+    /// records them (`--no-session`, live ephemeral agents, or write failure).
+    nested: std.ArrayList(Journal.Snapshot) = .empty,
+    has_nested: bool = false,
+    /// Next entry id when no journal records the session (or after a write error).
+    next_id: u32 = 0,
     /// Whether `history` holds the history.
     loaded: bool = true,
 };
 
 core: *Core,
-/// Guards mutations and cross-task snapshots of `history` and `loaded`.
+/// Guards mutations and cross-task snapshots of `history`, `nested`, `next_id`, and `loaded`.
 history_state: Locked(HistoryState) = .init(.{}),
 /// Running history queries. While it is above zero, the history stays loaded
 /// and the session is not freed. Guarded by `Core.status`.
@@ -112,8 +118,6 @@ history_readers: u32 = 0,
 unload_deferred: bool = false,
 /// Append-only line index of `journal` for incremental history queries.
 history_index: Locked(Journal.HistoryIndex) = .init(.{}),
-/// Next entry id when no journal records the session (or after a write error).
-next_id: u32 = 0,
 /// The file that records the session, which the session owns. It is
 /// allocated with the core's `gpa`. Null when the session is not recorded.
 journal: ?*Journal = null,
@@ -305,6 +309,7 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
     }
     self.number = options.number;
     self.history_state.inner.loaded = false;
+    self.history_state.inner.has_nested = options.loaded.has_nested;
     self.last_active_ms = options.loaded.last_time_ms;
     self.used = try meter.cloneUsed(gpa, options.loaded.used);
     self.agent_used = try meter.cloneUsed(gpa, options.loaded.used);
@@ -416,6 +421,9 @@ pub fn unload(self: *Session) void {
     defer history_guard.unlock(io);
     Journal.deinitHistory(self.core.gpa, &history_guard.value.history);
     history_guard.value.history = .empty;
+    for (history_guard.value.nested.items) |snap| Journal.deinitSnapshot(self.core.gpa, snap);
+    history_guard.value.nested.clearRetainingCapacity();
+    history_guard.value.has_nested = false;
     Journal.freePostItems(self.core.gpa, self.posts.items);
     self.posts.clearRetainingCapacity();
     {
@@ -452,7 +460,10 @@ pub fn load(self: *Session) !void {
         self.posts = cloned;
         history_guard.value.history = loaded.history.toMultiArrayList();
         loaded.history = .empty;
-        self.next_id = nextId(history_guard.value.history.slice(), journal);
+        for (history_guard.value.nested.items) |snap| Journal.deinitSnapshot(core.gpa, snap);
+        history_guard.value.nested.clearRetainingCapacity();
+        history_guard.value.has_nested = loaded.has_nested;
+        history_guard.value.next_id = nextId(history_guard.value.history.slice(), journal);
         history_guard.value.loaded = true;
     }
     self.flushTitle();
@@ -478,6 +489,8 @@ pub fn deinit(self: *Session) void {
     const gpa = self.core.gpa;
     self.call_controls.clear(gpa, self.core.io, &self.abort);
     Journal.deinitHistory(gpa, &self.history_state.inner.history);
+    for (self.history_state.inner.nested.items) |snap| Journal.deinitSnapshot(gpa, snap);
+    self.history_state.inner.nested.deinit(gpa);
     deep.deinit(gpa, self.available);
     deep.deinit(gpa, self.running_calls);
     self.problem.deinit(gpa);
@@ -567,7 +580,11 @@ pub fn useFile(self: *Session, file: ?*Journal) void {
         self.core.gpa.destroy(old);
     };
     self.journal = file;
-    if (file) |opened| self.next_id = @max(self.next_id, opened.next_id);
+    if (file) |opened| {
+        const history_guard = self.history_state.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
+        history_guard.value.next_id = @max(history_guard.value.next_id, opened.next_id);
+    }
     self.unrecorded.store(false, .release);
 }
 
@@ -769,16 +786,21 @@ pub fn keep(self: *Session, written: Journal.Error!void) void {
 fn recordEntry(self: *Session, written: ?Journal.Error!u32) u32 {
     if (written) |result| {
         if (result) |id| {
-            self.next_id = @max(self.next_id, id + 1);
+            const history_guard = self.history_state.lock(self.core.io);
+            defer history_guard.unlock(self.core.io);
+            history_guard.value.next_id = @max(history_guard.value.next_id, id + 1);
             return id;
         } else |_| {
             self.unrecorded.store(true, .release);
             self.sendNotice(.err, "cannot write the session file; the session is not recorded from here on");
         }
     }
-    if (self.journal) |journal| self.next_id = @max(self.next_id, journal.next_id);
-    const id = self.next_id;
-    self.next_id += 1;
+    const journal_next: u32 = if (self.journal) |journal| journal.publishedNextId() else 0;
+    const history_guard = self.history_state.lock(self.core.io);
+    defer history_guard.unlock(self.core.io);
+    history_guard.value.next_id = @max(history_guard.value.next_id, journal_next);
+    const id = history_guard.value.next_id;
+    history_guard.value.next_id += 1;
     return id;
 }
 
@@ -827,7 +849,11 @@ pub fn addPost(self: *Session, post: Core.Post, time: i64, recorded: ?u32) !?u32
     var at = self.posts.items.len;
     while (at > 0 and self.posts.items[at - 1].id > id) at -= 1;
     self.posts.insertAssumeCapacity(at, stored);
-    if (message) |made| history_guard.value.history.appendAssumeCapacity(.{ .id = id, .message = made });
+    if (message) |made| history_guard.value.history.appendAssumeCapacity(.{
+        .id = id,
+        .time = time,
+        .message = made,
+    });
     return self.sharedId(id);
 }
 
@@ -891,6 +917,9 @@ fn mergeHistoryAndPosts(
     arena: std.mem.Allocator,
     out: *std.ArrayList(Journal.Snapshot),
     ids: []const u32,
+    times: []const i64,
+    errors: []const bool,
+    details: []const []const u8,
     messages: []const Message,
     posts: []const Journal.Post,
     at: ?u32,
@@ -907,9 +936,15 @@ fn mergeHistoryAndPosts(
             pi += 1;
             if (next_history == id) hi += 1;
             if (context and (post.visibility == .user or post.text.len == 0)) continue;
-            try out.append(arena, .{ .id = id, .body = try postBody(arena, post) });
+            try out.append(arena, .{ .id = id, .time = post.time, .body = try postBody(arena, post) });
         } else {
-            try out.append(arena, try Journal.Snapshot.fromEntry(arena, .{ .id = id, .message = messages[hi] }));
+            try out.append(arena, try Journal.Snapshot.fromEntry(arena, .{
+                .id = id,
+                .time = times[hi],
+                .is_error = errors[hi],
+                .details = details[hi],
+                .message = messages[hi],
+            }));
             hi += 1;
         }
         if (at) |target| if (id == target) return true;
@@ -917,10 +952,108 @@ fn mergeHistoryAndPosts(
     return at == null;
 }
 
+/// Records that the loop wrote journal record `id` so fallback ids stay above it.
+/// Safe on the loop while a worker holds the session.
+pub fn noteRecordedId(self: *Session, id: u32) void {
+    const history_guard = self.history_state.lock(self.core.io);
+    defer history_guard.unlock(self.core.io);
+    history_guard.value.next_id = @max(history_guard.value.next_id, id + 1);
+}
+
+/// Records a nested `tool_call` in memory when no journal records it.
+/// Safe on the loop while a worker holds the session.
+pub fn recordNestedCall(
+    self: *Session,
+    call_id: []const u8,
+    parent_call_id: ?[]const u8,
+    name: []const u8,
+    args: []const u8,
+    time: i64,
+    recorded_id: ?u32,
+) void {
+    const gpa = self.core.gpa;
+    const journal_next: u32 = if (recorded_id == null)
+        if (self.journal) |journal| journal.publishedNextId() else 0
+    else
+        0;
+    const history_guard = self.history_state.lock(self.core.io);
+    defer history_guard.unlock(self.core.io);
+    history_guard.value.has_nested = true;
+    if (recorded_id) |rid| {
+        history_guard.value.next_id = @max(history_guard.value.next_id, rid + 1);
+        return;
+    }
+    history_guard.value.next_id = @max(history_guard.value.next_id, journal_next);
+    const id = history_guard.value.next_id;
+    history_guard.value.next_id += 1;
+    const snap = Journal.dupeSnapshot(gpa, .{
+        .id = id,
+        .time = time,
+        .body = .{ .tool_call = .{
+            .call_id = call_id,
+            .parent_call_id = parent_call_id orelse "",
+            .name = name,
+            .args_json = args,
+        } },
+    }) catch return;
+    history_guard.value.nested.append(gpa, snap) catch Journal.deinitSnapshot(gpa, snap);
+}
+
+/// Records a nested `tool_result` in memory when no journal records it.
+/// Safe on the loop while a worker holds the session.
+pub fn recordNestedResult(
+    self: *Session,
+    call_id: []const u8,
+    parent_call_id: ?[]const u8,
+    is_error: bool,
+    body: tools.content.Body,
+    details: []const u8,
+    time: i64,
+    recorded_id: ?u32,
+) void {
+    if (recorded_id) |rid| {
+        const history_guard = self.history_state.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
+        history_guard.value.has_nested = true;
+        history_guard.value.next_id = @max(history_guard.value.next_id, rid + 1);
+        return;
+    }
+    const gpa = self.core.gpa;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const model = tools.content.projectForModel(arena, body) catch return;
+    const images = arena.alloc(Journal.Snapshot.Image, model.images.len) catch return;
+    for (images, model.images) |*dst, src| dst.* = .{
+        .media_type = src.media_type,
+        .bytes = std.base64.standard.Decoder.calcSizeForSlice(src.data) catch src.data.len,
+    };
+    const journal_next: u32 = if (self.journal) |journal| journal.publishedNextId() else 0;
+    const history_guard = self.history_state.lock(self.core.io);
+    defer history_guard.unlock(self.core.io);
+    history_guard.value.has_nested = true;
+    history_guard.value.next_id = @max(history_guard.value.next_id, journal_next);
+    const id = history_guard.value.next_id;
+    history_guard.value.next_id += 1;
+    const snap = Journal.dupeSnapshot(gpa, .{
+        .id = id,
+        .time = time,
+        .body = .{ .tool_result = .{
+            .call_id = call_id,
+            .parent_call_id = parent_call_id,
+            .is_error = is_error,
+            .text = model.text,
+            .details = details,
+            .images = images,
+        } },
+    }) catch return;
+    history_guard.value.nested.append(gpa, snap) catch Journal.deinitSnapshot(gpa, snap);
+}
+
 /// Where the session's memory holds an entry of the conversation.
 const MemoryEntry = struct {
     id: u32,
-    source: union(enum) { message: usize, post: usize },
+    source: union(enum) { message: usize, post: usize, nested: usize },
 };
 
 /// The entries on the branch ending at `at` (or the current position when
@@ -928,6 +1061,7 @@ const MemoryEntry = struct {
 fn memoryBranch(
     self: *const Session,
     history: *const Journal.History,
+    nested: []const Journal.Snapshot,
     scratch: std.mem.Allocator,
     at: ?u32,
     context: bool,
@@ -938,7 +1072,8 @@ fn memoryBranch(
     try post_indexes.ensureTotalCapacity(scratch, @intCast(posts.len));
     for (posts, 0..) |post, index| post_indexes.putAssumeCapacity(post.id, index);
 
-    var entries: std.ArrayList(MemoryEntry) = try .initCapacity(scratch, ids.len + posts.len);
+    const extra = if (context) 0 else nested.len;
+    var entries: std.ArrayList(MemoryEntry) = try .initCapacity(scratch, ids.len + posts.len + extra);
     for (ids, 0..) |id, index| {
         if (post_indexes.get(id)) |post| {
             if (context) entries.appendAssumeCapacity(.{ .id = id, .source = .{ .post = post } });
@@ -949,6 +1084,9 @@ fn memoryBranch(
     if (!context) {
         for (posts, 0..) |post, index| {
             entries.appendAssumeCapacity(.{ .id = post.id, .source = .{ .post = index } });
+        }
+        for (nested, 0..) |snap, index| {
+            entries.appendAssumeCapacity(.{ .id = snap.id, .source = .{ .nested = index } });
         }
         std.mem.sort(MemoryEntry, entries.items, {}, struct {
             fn less(_: void, a: MemoryEntry, b: MemoryEntry) bool {
@@ -979,6 +1117,7 @@ fn memoryBranch(
 fn queryMemory(
     self: *const Session,
     history: *const Journal.History,
+    nested: []const Journal.Snapshot,
     arena: std.mem.Allocator,
     query: Journal.HistoryQuery,
 ) !Journal.HistoryPage {
@@ -986,12 +1125,20 @@ fn queryMemory(
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
     const messages = history.items(.message);
+    const times = history.items(.time);
+    const errors = history.items(.is_error);
+    const details = history.items(.details);
     const posts = self.posts.items;
 
-    const branch = try self.memoryBranch(history, scratch, query.at, query.context);
+    const branch = try self.memoryBranch(history, nested, scratch, query.at, query.context);
     var selection: Journal.HistorySelection = try .init(scratch, query, branch.len);
     for (branch) |entry| try selection.add(entry.id, switch (entry.source) {
         .post => |index| .{ .post = posts[index].name },
+        .nested => |index| switch (nested[index].body) {
+            .tool_call => |call| .{ .tool_call = .{ .call_id = call.call_id, .name = call.name } },
+            .tool_result => |result| .{ .tool_result = result.call_id },
+            else => unreachable,
+        },
         .message => |index| switch (messages[index]) {
             .user => .user,
             .assistant => |reply| .{ .assistant = reply.tool_calls },
@@ -1002,12 +1149,38 @@ fn queryMemory(
     });
     const selected = selection.selected();
     const entries = try arena.alloc(Journal.Snapshot, selected.len);
+    const agent = try arena.dupe(u8, self.agentId());
     for (entries, selected) |*snap, position| {
         const entry = branch[position];
-        snap.* = .{ .id = entry.id, .body = switch (entry.source) {
-            .post => |index| try postBody(arena, posts[index]),
-            .message => |index| try Journal.Snapshot.fromMessage(arena, messages[index]),
-        } };
+        snap.* = switch (entry.source) {
+            .post => |index| .{
+                .id = entry.id,
+                .agent = agent,
+                .time = posts[index].time,
+                .body = try postBody(arena, posts[index]),
+            },
+            .nested => |index| blk: {
+                var copy = try Journal.dupeSnapshot(arena, nested[index]);
+                copy.agent = agent;
+                break :blk copy;
+            },
+            .message => |index| blk: {
+                var body = try Journal.Snapshot.fromMessage(arena, messages[index]);
+                if (body == .tool_result) {
+                    body.tool_result.is_error = errors[index];
+                    body.tool_result.details = if (details[index].len > 0)
+                        try arena.dupe(u8, details[index])
+                    else
+                        "";
+                }
+                break :blk .{
+                    .id = entry.id,
+                    .agent = agent,
+                    .time = times[index],
+                    .body = body,
+                };
+            },
+        };
     }
     return .{ .entries = entries, .total = selection.total() };
 }
@@ -1016,6 +1189,7 @@ fn queryMemory(
 fn readUnrecorded(
     self: *const Session,
     history: *const Journal.History,
+    nested: []const Journal.Snapshot,
     scratch: std.mem.Allocator,
     journal: *Journal,
     at: ?u32,
@@ -1033,15 +1207,51 @@ fn readUnrecorded(
     try out.appendSlice(scratch, base);
     const posts = self.posts.items;
     var ids: std.ArrayList(u32) = try .initCapacity(scratch, history.len);
+    var times_list: std.ArrayList(i64) = try .initCapacity(scratch, history.len);
+    var errors_list: std.ArrayList(bool) = try .initCapacity(scratch, history.len);
+    var details_list: std.ArrayList([]const u8) = try .initCapacity(scratch, history.len);
     var messages: std.ArrayList(Message) = try .initCapacity(scratch, history.len);
-    for (history.items(.id), history.items(.message)) |id, message| if (id > cutoff) {
+    for (
+        history.items(.id),
+        history.items(.time),
+        history.items(.is_error),
+        history.items(.details),
+        history.items(.message),
+    ) |id, time, is_error, detail, message| if (id > cutoff) {
         ids.appendAssumeCapacity(id);
+        times_list.appendAssumeCapacity(time);
+        errors_list.appendAssumeCapacity(is_error);
+        details_list.appendAssumeCapacity(detail);
         messages.appendAssumeCapacity(message);
     };
     var pi: usize = 0;
     while (pi < posts.len and @as(i64, posts[pi].id) <= cutoff) pi += 1;
-    const found = try mergeHistoryAndPosts(scratch, &out, ids.items, messages.items, posts[pi..], at, context);
+    const found = try mergeHistoryAndPosts(
+        scratch,
+        &out,
+        ids.items,
+        times_list.items,
+        errors_list.items,
+        details_list.items,
+        messages.items,
+        posts[pi..],
+        at,
+        context,
+    );
     if (!found) return &.{};
+    if (!context) {
+        for (nested) |snap| {
+            if (@as(i64, snap.id) > cutoff) {
+                if (at) |target| if (snap.id > target) continue;
+                try out.append(scratch, try Journal.dupeSnapshot(scratch, snap));
+            }
+        }
+        std.mem.sort(Journal.Snapshot, out.items, {}, struct {
+            fn less(_: void, a: Journal.Snapshot, b: Journal.Snapshot) bool {
+                return a.id < b.id;
+            }
+        }.less);
+    }
     try Journal.orderSnapshots(scratch, out.items);
     return out.items;
 }
@@ -1075,21 +1285,32 @@ pub fn snapshotHistoryQuery(
         defer history_guard.unlock(self.core.io);
         loaded = history_guard.value.loaded;
         const history = &history_guard.value.history;
-        if (loaded and ((query.context and query.at == null) or !hasCompacted(history) or self.journal == null)) {
-            return self.queryMemory(history, arena, query);
+        const use_memory = loaded and
+            ((query.context and query.at == null) or
+                (!hasCompacted(history) and (!history_guard.value.has_nested or self.journal == null)) or
+                self.journal == null);
+        if (use_memory) {
+            return self.queryMemory(history, history_guard.value.nested.items, arena, query);
         }
     }
+    const agent = try arena.dupe(u8, self.agentId());
     if (loaded and !self.unrecorded.load(.acquire)) {
         if (self.journal) |journal| {
             const index_guard = self.history_index.lock(self.core.io);
             defer index_guard.unlock(self.core.io);
-            return journal.querySnapshots(
+            const page = try journal.querySnapshots(
                 self.core.gpa,
                 arena,
                 index_guard.value,
                 query,
                 self.artifactSource(),
             );
+            const entries = try arena.alloc(Journal.Snapshot, page.entries.len);
+            for (entries, page.entries) |*dst, snap| {
+                dst.* = snap;
+                dst.agent = agent;
+            }
+            return .{ .entries = entries, .total = page.total };
         }
     }
     var scratch: std.heap.ArenaAllocator = .init(self.core.gpa);
@@ -1100,7 +1321,10 @@ pub fn snapshotHistoryQuery(
         try self.snapshotUnloadedEntries(scratch.allocator(), query.at, query.context);
     const filtered = try Journal.filterAndSliceSnapshots(scratch.allocator(), raw, query);
     const out = try arena.alloc(Journal.Snapshot, filtered.entries.len);
-    for (out, filtered.entries) |*dst, snap| dst.* = try Journal.dupeSnapshot(arena, snap);
+    for (out, filtered.entries) |*dst, snap| {
+        dst.* = try Journal.dupeSnapshot(arena, snap);
+        dst.agent = agent;
+    }
     return .{ .entries = out, .total = filtered.total };
 }
 
@@ -1150,7 +1374,14 @@ fn snapshotJournalEntries(
     }
     const history_guard = self.history_state.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
-    return self.readUnrecorded(&history_guard.value.history, scratch, journal, at, context);
+    return self.readUnrecorded(
+        &history_guard.value.history,
+        history_guard.value.nested.items,
+        scratch,
+        journal,
+        at,
+        context,
+    );
 }
 
 /// Adds a prompt of the user and takes ownership of it. `time` is in Unix
@@ -1173,7 +1404,11 @@ pub fn addPrompt(self: *Session, prompt: provider.Prompt, time: i64) !?u32 {
     } else null);
     const history_guard = self.history_state.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
-    history_guard.value.history.appendAssumeCapacity(.{ .id = id, .message = .{ .user = prompt } });
+    history_guard.value.history.appendAssumeCapacity(.{
+        .id = id,
+        .time = time,
+        .message = .{ .user = prompt },
+    });
     return self.sharedId(id);
 }
 
@@ -1627,14 +1862,19 @@ fn keepReply(self: *Session, ctx: *TurnContext) !void {
         .state = stream.state,
     };
     stream.state = null;
+    const reply_time = stream.time orelse self.clock();
     const id = self.recordEntry(if (self.recorder()) |journal|
-        journal.assistant(ctx.now.name, answer, stream.shown.items, stream.time orelse self.clock())
+        journal.assistant(ctx.now.name, answer, stream.shown.items, reply_time)
     else
         null);
     {
         const history_guard = self.history_state.lock(self.core.io);
         defer history_guard.unlock(self.core.io);
-        history_guard.value.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
+        history_guard.value.history.appendAssumeCapacity(.{
+            .id = id,
+            .time = reply_time,
+            .message = .{ .assistant = answer },
+        });
     }
     stream.id = self.sharedId(id);
     stream.kept_calls = calls;
@@ -1661,14 +1901,19 @@ fn keepText(self: *Session, ctx: *TurnContext) !void {
         try history_guard.value.history.ensureUnusedCapacity(gpa, 1);
     }
     const answer: provider.Assistant = .{ .text = try stream.text.toOwnedSlice(gpa), .tool_calls = &.{} };
+    const reply_time = stream.time orelse self.clock();
     const id = self.recordEntry(if (self.recorder()) |journal|
-        journal.assistant(ctx.now.name, answer, &.{}, stream.time orelse self.clock())
+        journal.assistant(ctx.now.name, answer, &.{}, reply_time)
     else
         null);
     stream.id = self.sharedId(id);
     const history_guard = self.history_state.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
-    history_guard.value.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
+    history_guard.value.history.appendAssumeCapacity(.{
+        .id = id,
+        .time = reply_time,
+        .message = .{ .assistant = answer },
+    });
 }
 
 pub fn recordInterrupted(self: *Session, reason: ?[]const u8) !void {
@@ -2205,7 +2450,7 @@ pub const Batch = struct {
 
     /// A result that the loop recorded and sent. `id` is null when the journal
     /// does not hold it.
-    pub const Settled = struct { id: ?u32 };
+    pub const Settled = struct { id: ?u32, time: i64 = 0 };
 
     /// The call at `index` in `batch` has its result.
     pub const Finished = struct { batch: *Batch, index: u32 };
@@ -2731,6 +2976,7 @@ fn keepSummary(self: *Session, ctx: *TurnContext) void {
     const text = summarized.text orelse return;
     assert(summarized.at >= 1);
     const kept = self.history_state.inner.history.len - summarized.at;
+    const summary_time = self.clock();
     const id = self.recordEntry(if (self.recorder()) |journal|
         journal.compaction(text, kept, before, after, summarized.writer.name, summarized.elapsed_ms)
     else
@@ -2742,7 +2988,7 @@ fn keepSummary(self: *Session, ctx: *TurnContext) void {
             gpa,
             &history_guard.value.history,
             summarized.at,
-            .{ .id = id, .message = .{ .summary = text } },
+            .{ .id = id, .time = summary_time, .message = .{ .summary = text } },
         ) catch unreachable;
         const kept_ids = history_guard.value.history.items(.id);
         var write: usize = 0;
@@ -2800,16 +3046,19 @@ fn recordResult(
     const text = try validText(gpa, result.text);
     errdefer gpa.free(text);
     const images = try provider.dupeImages(gpa, result.images);
+    const raw_details = result.journalDetails();
+    const details_copy = if (raw_details.len > 0) try gpa.dupe(u8, raw_details) else "";
+    errdefer if (details_copy.len > 0) gpa.free(details_copy);
+    const result_time: i64 = if (settled) |known| known.time else self.clock();
     const entry_id = if (settled) |known|
         self.recordEntry(if (known.id) |recorded| recorded else null)
     else blk: {
-        const time = self.clock();
         const recorded = self.recordEntry(if (self.recorder()) |journal|
-            self.writeResult(journal, call_id, result, elapsed_ms, time)
+            self.writeResult(journal, call_id, result, elapsed_ms, result_time)
         else
             null);
         const shared = self.sharedId(recorded);
-        const message = self.resultMessage(stream, call_id, result, elapsed_ms, time, shared) catch null;
+        const message = self.resultMessage(stream, call_id, result, elapsed_ms, result_time, shared) catch null;
         if (message) |made| self.send(made);
         break :blk recorded;
     };
@@ -2817,6 +3066,9 @@ fn recordResult(
     defer history_guard.unlock(self.core.io);
     history_guard.value.history.appendAssumeCapacity(.{
         .id = entry_id,
+        .time = result_time,
+        .is_error = result.is_error,
+        .details = details_copy,
         .message = .{
             .tool_result = .{
                 .call_id = id,

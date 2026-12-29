@@ -3191,6 +3191,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
     testing.allocator.free(loaded.id);
     testing.allocator.free(loaded.selection.?.model);
     options.history = loaded.history;
+    options.has_nested = loaded.has_nested;
     options.posts = loaded.posts;
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();

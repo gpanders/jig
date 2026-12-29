@@ -983,6 +983,7 @@ pub const Core = struct {
         /// An earlier conversation to go on with. `init` takes ownership of
         /// the slice and its messages; the core's allocator must own them.
         history: Journal.History.Slice = .empty,
+        has_nested: bool = false,
         /// Posted entries of the earlier conversation. The core keeps copies.
         posts: []const Journal.Post = &.{},
         /// The root's jobs to resume from the earlier core's restart record.
@@ -1394,8 +1395,11 @@ pub const Core = struct {
             .title = root_title,
             .last_active_ms = options.last_active_ms,
             .place = &self.first_place,
-            .history_state = .init(.{ .history = options.history.toMultiArrayList() }),
-            .next_id = Session.nextId(options.history, options.journal),
+            .history_state = .init(.{
+                .history = options.history.toMultiArrayList(),
+                .has_nested = options.has_nested,
+                .next_id = Session.nextId(options.history, options.journal),
+            }),
             .journal = options.journal,
             .vars = .init(gpa, io),
             .memory = .init(gpa),
@@ -7705,6 +7709,42 @@ fn expectQueriesMatchBranch(core: *Core, arena: std.mem.Allocator) !void {
             try testing.expectEqual(expected.total, actual.total);
             try testing.expectEqualDeep(expected.entries, actual.entries);
         };
+    }
+}
+
+test "nested calls and results appear in history snapshots for unrecorded and recorded sessions" {
+    const nested_body = [_]tools.content.Part{.{
+        .bundle = .{ .entries = &.{.{ .mime = tools.content.mime_plain, .value = .{ .text = "hidden output" } }} },
+    }};
+    var mem: Harness = undefined;
+    try mem.initOptions(testing.io, &.{.{ .text = &.{"ok"} }}, testOptions(&.{}));
+    defer mem.deinit();
+    try mem.run("start");
+    try testing.expect(mem.core.root.journal == null);
+    mem.core.root.recordNestedCall("n1", "p1", "docs__list", "{\"a\":1}", 5000, null);
+    mem.core.root.recordNestedResult("n1", "p1", true, &nested_body, "{\"d\":2}", 5100, null);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const mem_page = (try mem.core.readHistoryQuery(arena, mem.core.id, .{
+        .tool = "docs__list",
+    })).?;
+    try testing.expectEqual(@as(usize, 2), mem_page.total);
+    try testing.expectEqualStrings(mem.core.root.agentId(), mem_page.entries[0].agent);
+    try testing.expectEqual(@as(i64, 5000), mem_page.entries[0].time);
+    try testing.expectEqualStrings("p1", mem_page.entries[0].body.tool_call.parent_call_id);
+    try testing.expectEqualStrings("{\"a\":1}", mem_page.entries[0].body.tool_call.args_json);
+    try testing.expectEqual(@as(i64, 5100), mem_page.entries[1].time);
+    try testing.expectEqualStrings("p1", mem_page.entries[1].body.tool_result.parent_call_id.?);
+    try testing.expect(mem_page.entries[1].body.tool_result.is_error);
+    try testing.expectEqualStrings("hidden output", mem_page.entries[1].body.tool_result.text);
+    try testing.expectEqualStrings("{\"d\":2}", mem_page.entries[1].body.tool_result.details);
+
+    const mem_ctx = (try mem.core.readHistoryQuery(arena, mem.core.id, .{ .context = true })).?;
+    for (mem_ctx.entries) |entry| {
+        try testing.expect(entry.body != .tool_call);
+        if (entry.body == .tool_result) try testing.expect(entry.body.tool_result.parent_call_id == null);
     }
 }
 
@@ -15639,6 +15679,7 @@ test "history entries keep journal record ids across compaction and resume" {
         var resumed_options = compactingOptions();
         resumed_options.journal = reopened;
         resumed_options.history = loaded.history;
+        resumed_options.has_nested = loaded.has_nested;
         resumed_options.posts = loaded.posts;
         var resumed: Harness = undefined;
         try resumed.initOptions(io, &.{.{ .text = &.{"after"} }}, resumed_options);
@@ -35112,6 +35153,7 @@ pub fn checkWrappedRestart(
         options.journal = journal;
         options.registry = registry;
         options.history = loaded.history;
+        options.has_nested = loaded.has_nested;
         loaded.history = .empty;
         options.posts = loaded.posts;
         options.restart_jobs = loaded.jobsForRestart(token);

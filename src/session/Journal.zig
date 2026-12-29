@@ -39,6 +39,7 @@ buffer: [4096]u8 = undefined,
 /// Writes to the `open` file. Only the task that appends records uses it.
 file_writer: Io.File.Writer = undefined,
 next_id: u32,
+next_id_atomic: std.atomic.Value(u32) = .init(0),
 leaf: ?u32,
 last_transcript_id: ?u32 = null,
 storage: Locked(Storage) = .init(.closed),
@@ -466,16 +467,21 @@ pub const Damage = struct {
     line: usize = 0,
 };
 
-/// One conversation message paired with its journal record id.
+/// One conversation message paired with its journal record id and metadata.
 pub const Entry = struct {
     id: u32,
     message: Message,
+    time: i64 = 0,
+    is_error: bool = false,
+    details: []const u8 = "",
 };
 
 /// One conversation entry copied for read-only inspection, omitting raw image
 /// bytes and provider-internal state.
 pub const Snapshot = struct {
     id: u32,
+    agent: []const u8 = "",
+    time: i64 = 0,
     body: Body,
 
     pub const Image = struct {
@@ -499,9 +505,18 @@ pub const Snapshot = struct {
             thinking: []const u8,
             calls: []const provider.ToolCall,
         },
+        tool_call: struct {
+            call_id: []const u8,
+            parent_call_id: []const u8,
+            name: []const u8,
+            args_json: []const u8,
+        },
         tool_result: struct {
             call_id: []const u8,
+            parent_call_id: ?[]const u8 = null,
+            is_error: bool = false,
             text: []const u8,
+            details: []const u8 = "",
             images: []const Image,
         },
         summary: []const u8,
@@ -509,7 +524,12 @@ pub const Snapshot = struct {
     };
 
     pub fn fromEntry(arena: Allocator, entry: Entry) Allocator.Error!Snapshot {
-        return .{ .id = entry.id, .body = try fromMessage(arena, entry.message) };
+        var body = try fromMessage(arena, entry.message);
+        if (body == .tool_result) {
+            body.tool_result.is_error = entry.is_error;
+            body.tool_result.details = if (entry.details.len > 0) try arena.dupe(u8, entry.details) else "";
+        }
+        return .{ .id = entry.id, .time = entry.time, .body = body };
     }
 
     pub fn fromMessage(arena: Allocator, message: Message) Allocator.Error!Body {
@@ -553,62 +573,117 @@ pub const Snapshot = struct {
 
 /// A copy of `snap` whose strings `arena` owns.
 pub fn dupeSnapshot(arena: Allocator, snap: Snapshot) Allocator.Error!Snapshot {
-    return .{ .id = snap.id, .body = switch (snap.body) {
-        .user => |prompt| .{ .user = try prompt.dupe(arena) },
-        .assistant => |reply| blk: {
-            const calls = try arena.alloc(provider.ToolCall, reply.calls.len);
-            for (calls, reply.calls) |*dst, src| dst.* = .{
-                .id = try arena.dupe(u8, src.id),
-                .name = try arena.dupe(u8, src.name),
-                .args_json = try arena.dupe(u8, src.args_json),
-            };
-            break :blk .{ .assistant = .{
-                .text = try arena.dupe(u8, reply.text),
-                .thinking = try arena.dupe(u8, reply.thinking),
-                .calls = calls,
-            } };
+    return .{
+        .id = snap.id,
+        .agent = if (snap.agent.len > 0) try arena.dupe(u8, snap.agent) else "",
+        .time = snap.time,
+        .body = switch (snap.body) {
+            .user => |prompt| .{ .user = try prompt.dupe(arena) },
+            .assistant => |reply| blk: {
+                const calls = try arena.alloc(provider.ToolCall, reply.calls.len);
+                for (calls, reply.calls) |*dst, src| dst.* = .{
+                    .id = try arena.dupe(u8, src.id),
+                    .name = try arena.dupe(u8, src.name),
+                    .args_json = try arena.dupe(u8, src.args_json),
+                };
+                break :blk .{ .assistant = .{
+                    .text = try arena.dupe(u8, reply.text),
+                    .thinking = try arena.dupe(u8, reply.thinking),
+                    .calls = calls,
+                } };
+            },
+            .tool_call => |call| .{ .tool_call = .{
+                .call_id = try arena.dupe(u8, call.call_id),
+                .parent_call_id = try arena.dupe(u8, call.parent_call_id),
+                .name = try arena.dupe(u8, call.name),
+                .args_json = if (call.args_json.len > 0) try arena.dupe(u8, call.args_json) else "",
+            } },
+            .tool_result => |result| blk: {
+                const images = try arena.alloc(Snapshot.Image, result.images.len);
+                for (images, result.images) |*dst, src| dst.* = .{
+                    .media_type = try arena.dupe(u8, src.media_type),
+                    .bytes = src.bytes,
+                };
+                break :blk .{ .tool_result = .{
+                    .call_id = try arena.dupe(u8, result.call_id),
+                    .parent_call_id = if (result.parent_call_id) |p| try arena.dupe(u8, p) else null,
+                    .is_error = result.is_error,
+                    .text = try arena.dupe(u8, result.text),
+                    .details = if (result.details.len > 0) try arena.dupe(u8, result.details) else "",
+                    .images = images,
+                } };
+            },
+            .summary => |text| .{ .summary = try arena.dupe(u8, text) },
+            .post => |post| .{ .post = .{
+                .name = if (post.name.len > 0) try arena.dupe(u8, post.name) else "",
+                .text = if (post.text.len > 0) try arena.dupe(u8, post.text) else "",
+                .data = if (post.data) |data| try arena.dupe(u8, data) else null,
+                .origin = post.origin,
+                .from = if (post.from.len > 0) try arena.dupe(u8, post.from) else "",
+                .visibility = post.visibility,
+            } },
         },
-        .tool_result => |result| blk: {
-            const images = try arena.alloc(Snapshot.Image, result.images.len);
-            for (images, result.images) |*dst, src| dst.* = .{
-                .media_type = try arena.dupe(u8, src.media_type),
-                .bytes = src.bytes,
-            };
-            break :blk .{ .tool_result = .{
-                .call_id = try arena.dupe(u8, result.call_id),
-                .text = try arena.dupe(u8, result.text),
-                .images = images,
-            } };
-        },
-        .summary => |text| .{ .summary = try arena.dupe(u8, text) },
-        .post => |post| .{ .post = .{
-            .name = if (post.name.len > 0) try arena.dupe(u8, post.name) else "",
-            .text = if (post.text.len > 0) try arena.dupe(u8, post.text) else "",
-            .data = if (post.data) |data| try arena.dupe(u8, data) else null,
-            .origin = post.origin,
-            .from = if (post.from.len > 0) try arena.dupe(u8, post.from) else "",
-            .visibility = post.visibility,
-        } },
-    } };
+    };
 }
 
-/// Conversation entries stored as parallel `id` and `message` arrays so
-/// `items(.message)` passes directly to providers without copying.
+/// Frees a snapshot created with `dupeSnapshot` using `gpa`.
+pub fn deinitSnapshot(gpa: Allocator, snap: Snapshot) void {
+    if (snap.agent.len > 0) gpa.free(snap.agent);
+    switch (snap.body) {
+        .user => |prompt| prompt.deinit(gpa),
+        .assistant => |reply| {
+            gpa.free(reply.text);
+            gpa.free(reply.thinking);
+            for (reply.calls) |call| call.deinit(gpa);
+            gpa.free(reply.calls);
+        },
+        .tool_call => |call| {
+            gpa.free(call.call_id);
+            gpa.free(call.parent_call_id);
+            gpa.free(call.name);
+            if (call.args_json.len > 0) gpa.free(call.args_json);
+        },
+        .tool_result => |result| {
+            gpa.free(result.call_id);
+            if (result.parent_call_id) |p| gpa.free(p);
+            gpa.free(result.text);
+            if (result.details.len > 0) gpa.free(result.details);
+            for (result.images) |image| gpa.free(image.media_type);
+            gpa.free(result.images);
+        },
+        .summary => |text| gpa.free(text),
+        .post => |post| {
+            if (post.name.len > 0) gpa.free(post.name);
+            if (post.text.len > 0) gpa.free(post.text);
+            if (post.data) |data| gpa.free(data);
+            if (post.from.len > 0) gpa.free(post.from);
+        },
+    }
+}
+
+/// Conversation entries stored as parallel arrays so `items(.message)` passes
+/// directly to providers without copying.
 pub const History = std.MultiArrayList(Entry);
 
 pub fn deinitHistory(gpa: Allocator, history: *History) void {
-    for (history.items(.message)) |message| message.deinit(gpa);
+    for (history.items(.message), history.items(.details)) |message, details| {
+        message.deinit(gpa);
+        if (details.len > 0) gpa.free(details);
+    }
     history.deinit(gpa);
 }
 
 pub fn deinitHistorySlice(gpa: Allocator, slice: History.Slice) void {
     var owned = slice;
-    for (owned.items(.message)) |message| message.deinit(gpa);
+    for (owned.items(.message), owned.items(.details)) |message, details| {
+        message.deinit(gpa);
+        if (details.len > 0) gpa.free(details);
+    }
     owned.deinit(gpa);
 }
 
 /// Replaces the oldest `dropped` entries of `history` with `summary`,
-/// preserving the ids of the kept tail entries.
+/// preserving the ids and metadata of the kept tail entries.
 pub fn compactHistory(
     gpa: Allocator,
     history: *History,
@@ -622,14 +697,26 @@ pub fn compactHistory(
     }
     const messages = history.items(.message);
     const ids = history.items(.id);
-    for (messages[0..dropped]) |message| message.deinit(gpa);
+    const times = history.items(.time);
+    const errors = history.items(.is_error);
+    const details = history.items(.details);
+    for (messages[0..dropped], details[0..dropped]) |message, detail| {
+        message.deinit(gpa);
+        if (detail.len > 0) gpa.free(detail);
+    }
     const kept = history.len - dropped;
     if (kept > 0 and dropped > 1) {
         @memmove(messages[1 .. 1 + kept], messages[dropped .. dropped + kept]);
         @memmove(ids[1 .. 1 + kept], ids[dropped .. dropped + kept]);
+        @memmove(times[1 .. 1 + kept], times[dropped .. dropped + kept]);
+        @memmove(errors[1 .. 1 + kept], errors[dropped .. dropped + kept]);
+        @memmove(details[1 .. 1 + kept], details[dropped .. dropped + kept]);
     }
     messages[0] = summary.message;
     ids[0] = summary.id;
+    times[0] = summary.time;
+    errors[0] = summary.is_error;
+    details[0] = summary.details;
     history.len = 1 + kept;
 }
 
@@ -737,6 +824,8 @@ pub const Loaded = struct {
     leaf: ?u32,
     /// The newest record timestamp in Unix milliseconds, or 0 when unknown.
     last_time_ms: i64 = 0,
+    /// Whether the journal contains any nested tool_call or tool_result records.
+    has_nested: bool = false,
     /// Whether the latest restart record asked the next core to resume the turn.
     resume_turn: bool = false,
     restart_id: ?u64 = null,
@@ -1519,6 +1608,14 @@ fn stringField(line: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
+fn intField(line: []const u8, name: []const u8) ?i64 {
+    var fields: JsonFields = JsonFields.init(line) catch return null;
+    while (fields.next() catch return null) |field| {
+        if (std.mem.eql(u8, field.name, name)) return std.fmt.parseInt(i64, field.value, 10) catch null;
+    }
+    return null;
+}
+
 /// Returns the content of a JSON string without escapes, or null for another value.
 fn plainString(value: []const u8) ?[]const u8 {
     if (value.len < 2 or value[0] != '"' or std.mem.findScalar(u8, value, '\\') != null) return null;
@@ -1542,11 +1639,21 @@ fn userMessage(arena: Allocator, source: ?ArtifactSource, record: User) Allocato
     } };
 }
 
-const Projected = struct { id: u32, message: Message };
+const Projected = struct {
+    id: u32,
+    message: Message,
+    time: i64 = 0,
+    is_error: bool = false,
+    details: []const u8 = "",
+};
 
 fn postMessage(post: Post) ?Projected {
     if (post.visibility == .user or post.text.len == 0) return null;
-    return .{ .id = post.id, .message = .{ .post = .{ .name = post.name, .from = post.from, .text = post.text } } };
+    return .{
+        .id = post.id,
+        .time = post.time,
+        .message = .{ .post = .{ .name = post.name, .from = post.from, .text = post.text } },
+    };
 }
 
 fn recordToMessage(
@@ -1555,7 +1662,7 @@ fn recordToMessage(
     source: ?ArtifactSource,
 ) Allocator.Error!?Projected {
     return switch (record) {
-        .user => |r| .{ .id = r.id, .message = try userMessage(arena, source, r) },
+        .user => |r| .{ .id = r.id, .time = r.time, .message = try userMessage(arena, source, r) },
         .assistant => |r| blk: {
             const calls = try arena.alloc(provider.ToolCall, r.calls.len);
             for (calls, r.calls) |*call, stored| call.* = .{
@@ -1563,7 +1670,7 @@ fn recordToMessage(
                 .name = stored.name,
                 .args_json = stored.args,
             };
-            break :blk .{ .id = r.id, .message = .{ .assistant = .{
+            break :blk .{ .id = r.id, .time = r.time, .message = .{ .assistant = .{
                 .text = r.text,
                 .thinking = r.thinking,
                 .tool_calls = calls,
@@ -1572,11 +1679,17 @@ fn recordToMessage(
         },
         .tool_result => |r| if (r.parent_call_id != null) null else blk: {
             const model = try projectToolResultForModel(arena, source, r.parts, r.artifacts);
-            break :blk .{ .id = r.id, .message = .{ .tool_result = .{
-                .call_id = r.call_id,
-                .text = model.text,
-                .images = model.images,
-            } } };
+            break :blk .{
+                .id = r.id,
+                .time = r.time,
+                .is_error = r.is_error,
+                .details = r.details.text,
+                .message = .{ .tool_result = .{
+                    .call_id = r.call_id,
+                    .text = model.text,
+                    .images = model.images,
+                } },
+            };
         },
         .event => |r| postMessage(eventPost(r)),
         .post => |r| postMessage(r),
@@ -1622,7 +1735,7 @@ pub fn branchSnapshots(
         if (posted) |post| {
             const model = post.visibility != .user and post.text.len > 0;
             if (context and !model) continue;
-            try entries.append(arena, .{ .id = post.id, .body = .{ .post = .{
+            try entries.append(arena, .{ .id = post.id, .time = post.time, .body = .{ .post = .{
                 .name = post.name,
                 .text = post.text,
                 .data = post.data,
@@ -1632,14 +1745,58 @@ pub fn branchSnapshots(
             } } });
             continue;
         }
+        if (record == .tool_call) {
+            if (context) continue;
+            const call = record.tool_call;
+            try entries.append(arena, .{
+                .id = call.id,
+                .time = call.time,
+                .body = .{ .tool_call = .{
+                    .call_id = call.call_id,
+                    .parent_call_id = call.parent_call_id orelse "",
+                    .name = call.name,
+                    .args_json = call.args,
+                } },
+            });
+            continue;
+        }
+        if (record == .tool_result and record.tool_result.parent_call_id != null) {
+            if (context) continue;
+            const r = record.tool_result;
+            const model = try projectToolResultForModel(arena, source, r.parts, r.artifacts);
+            const images = try arena.alloc(Snapshot.Image, model.images.len);
+            for (images, model.images) |*dst, src| dst.* = .{
+                .media_type = try arena.dupe(u8, src.media_type),
+                .bytes = std.base64.standard.Decoder.calcSizeForSlice(src.data) catch src.data.len,
+            };
+            try entries.append(arena, .{
+                .id = r.id,
+                .time = r.time,
+                .body = .{ .tool_result = .{
+                    .call_id = r.call_id,
+                    .parent_call_id = r.parent_call_id,
+                    .is_error = r.is_error,
+                    .text = model.text,
+                    .details = r.details.text,
+                    .images = images,
+                } },
+            });
+            continue;
+        }
         if (try recordToMessage(arena, record, source)) |item| {
+            var body = try Snapshot.fromMessage(arena, item.message);
+            if (body == .tool_result) {
+                body.tool_result.is_error = item.is_error;
+                body.tool_result.details = item.details;
+            }
             try entries.append(arena, .{
                 .id = item.id,
-                .body = try Snapshot.fromMessage(arena, item.message),
+                .time = item.time,
+                .body = body,
             });
         } else if (record == .compaction) {
             const r = record.compaction;
-            const summary: Snapshot = .{ .id = r.id, .body = .{ .summary = r.summary } };
+            const summary: Snapshot = .{ .id = r.id, .time = r.time, .body = .{ .summary = r.summary } };
             if (!context) {
                 try entries.append(arena, summary);
                 continue;
@@ -1694,6 +1851,7 @@ pub const HistorySelection = struct {
     pub const Fields = union(SnapshotKind) {
         user,
         assistant: []const provider.ToolCall,
+        tool_call: struct { call_id: []const u8, name: []const u8 },
         /// The id of the call.
         tool_result: []const u8,
         summary,
@@ -1715,7 +1873,11 @@ pub const HistorySelection = struct {
     pub fn add(self: *HistorySelection, id: u32, fields: Fields) Allocator.Error!void {
         const index: u32 = @intCast(self.ids.items.len);
         self.ids.appendAssumeCapacity(id);
-        if (fields == .assistant) try self.trackCalls(fields.assistant);
+        switch (fields) {
+            .assistant => |calls| try self.trackCalls(calls),
+            .tool_call => |call| try self.trackSingleCall(call.call_id, call.name),
+            else => {},
+        }
         if (self.isMatch(fields)) self.matches.appendAssumeCapacity(index);
     }
 
@@ -1732,13 +1894,15 @@ pub const HistorySelection = struct {
     }
 
     fn trackCalls(self: *HistorySelection, calls: []const provider.ToolCall) Allocator.Error!void {
+        for (calls) |call| try self.trackSingleCall(call.id, call.name);
+    }
+
+    fn trackSingleCall(self: *HistorySelection, call_id: []const u8, name: []const u8) Allocator.Error!void {
         const tool = self.query.tool orelse return;
-        for (calls) |call| {
-            if (std.mem.eql(u8, call.name, tool)) {
-                try self.tool_calls.put(self.arena, try self.arena.dupe(u8, call.id), {});
-            } else {
-                _ = self.tool_calls.remove(call.id);
-            }
+        if (std.mem.eql(u8, name, tool)) {
+            try self.tool_calls.put(self.arena, try self.arena.dupe(u8, call_id), {});
+        } else {
+            _ = self.tool_calls.remove(call_id);
         }
     }
 
@@ -1752,6 +1916,7 @@ pub const HistorySelection = struct {
             .assistant => |calls| for (calls) |call| {
                 if (std.mem.eql(u8, call.name, tool)) break true;
             } else false,
+            .tool_call => |call| std.mem.eql(u8, call.name, tool),
             .tool_result => |call_id| self.tool_calls.contains(call_id),
             .user, .summary, .post => false,
         };
@@ -1824,11 +1989,13 @@ pub const HistoryIndex = struct {
         parent: ?u32,
         offset: u64,
         len: u32,
+        time: i64 = 0,
         tag: std.meta.Tag(Record),
         snapshot_kind: ?SnapshotKind,
         model_visible: bool,
         /// False for a post that UIs do not display.
         shown: bool,
+        nested: bool = false,
         kept: u32 = 0,
         /// Hash of the id of the call that a result answers.
         call_hash: u64 = 0,
@@ -1876,6 +2043,7 @@ pub fn filterAndSliceSnapshots(
     for (branch) |snap| try filtered.add(snap.id, switch (snap.body) {
         .user => .user,
         .assistant => |reply| .{ .assistant = reply.calls },
+        .tool_call => |call| .{ .tool_call = .{ .call_id = call.call_id, .name = call.name } },
         .tool_result => |result| .{ .tool_result = result.call_id },
         .summary => .summary,
         .post => |post| .{ .post = post.name },
@@ -1967,13 +2135,30 @@ fn indexJournalLine(
     var snapshot_kind: ?SnapshotKind = null;
     var model_visible = false;
     var shown = true;
+    var nested = false;
     var kept: u32 = 0;
+    var time: i64 = 0;
     var call_hash: u64 = 0;
 
     switch (meta.tag) {
         .assistant => {
             snapshot_kind = .assistant;
             model_visible = true;
+            time = intField(prefix, "time") orelse blk: {
+                const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
+                full_line = line;
+                break :blk (try parseLine(struct { time: i64 = 0 }, scratch, line)).time;
+            };
+        },
+        .tool_call => {
+            snapshot_kind = .tool_call;
+            model_visible = false;
+            nested = true;
+            time = intField(prefix, "time") orelse blk: {
+                const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
+                full_line = line;
+                break :blk (try parseLine(struct { time: i64 = 0 }, scratch, line)).time;
+            };
         },
         .tool_result => {
             const has_parent = toolResultHasParentCallId(prefix) orelse blk: {
@@ -1982,8 +2167,13 @@ fn indexJournalLine(
                 const parsed = try parseLine(struct { parent_call_id: ?[]const u8 = null }, scratch, line);
                 break :blk parsed.parent_call_id != null;
             };
+            snapshot_kind = .tool_result;
+            time = intField(prefix, "time") orelse blk: {
+                const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
+                full_line = line;
+                break :blk (try parseLine(struct { time: i64 = 0 }, scratch, line)).time;
+            };
             if (!has_parent) {
-                snapshot_kind = .tool_result;
                 model_visible = true;
                 const call_id = stringField(prefix, "call_id") orelse blk: {
                     const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
@@ -1991,24 +2181,24 @@ fn indexJournalLine(
                     break :blk (try parseLine(struct { call_id: []const u8 }, scratch, line)).call_id;
                 };
                 call_hash = std.hash.Wyhash.hash(0, call_id);
+            } else {
+                model_visible = false;
+                nested = true;
             }
         },
         .user => {
             const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
             full_line = line;
-            const has_from = if (std.mem.find(u8, line, "\"from\":") == null)
-                false
-            else blk: {
-                const parsed = try parseLine(struct { from: ?[]const u8 = null }, scratch, line);
-                break :blk parsed.from != null;
-            };
-            snapshot_kind = if (has_from) .post else .user;
+            const parsed = try parseLine(struct { from: ?[]const u8 = null, time: i64 = 0 }, scratch, line);
+            time = parsed.time;
+            snapshot_kind = if (parsed.from != null) .post else .user;
             model_visible = true;
         },
         .compaction => {
             const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
             full_line = line;
-            const parsed = try parseLine(struct { kept: u32 }, scratch, line);
+            const parsed = try parseLine(struct { kept: u32, time: i64 = 0 }, scratch, line);
+            time = parsed.time;
             snapshot_kind = .summary;
             model_visible = true;
             kept = parsed.kept;
@@ -2019,7 +2209,9 @@ fn indexJournalLine(
             const parsed = try parseLine(struct {
                 visibility: Post.Visibility = .both,
                 text: []const u8 = "",
+                time: i64 = 0,
             }, scratch, line);
+            time = parsed.time;
             snapshot_kind = .post;
             model_visible = parsed.visibility != .user and parsed.text.len > 0;
             shown = parsed.visibility != .agent and parsed.text.len > 0;
@@ -2027,7 +2219,12 @@ fn indexJournalLine(
         .event => {
             const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
             full_line = line;
-            const parsed = try parseLine(struct { text: []const u8 = "", visible: bool = false }, scratch, line);
+            const parsed = try parseLine(struct {
+                text: []const u8 = "",
+                visible: bool = false,
+                time: i64 = 0,
+            }, scratch, line);
+            time = parsed.time;
             snapshot_kind = .post;
             model_visible = parsed.text.len > 0;
             shown = parsed.visible and parsed.text.len > 0;
@@ -2038,7 +2235,6 @@ fn indexJournalLine(
         .@"var",
         .transcription_model,
         .usage,
-        .tool_call,
         .display,
         .surface,
         .surface_remove,
@@ -2051,14 +2247,16 @@ fn indexJournalLine(
         .parent = meta.parent,
         .offset = line_start,
         .len = len_u32,
+        .time = time,
         .tag = meta.tag,
         .snapshot_kind = snapshot_kind,
         .model_visible = model_visible,
         .shown = shown,
+        .nested = nested,
         .kept = kept,
         .call_hash = call_hash,
     });
-    if (snapshot_kind == .tool_result) try indexCallPosition(gpa, scratch, src, index, meta.id);
+    if (snapshot_kind == .tool_result and !nested) try indexCallPosition(gpa, scratch, src, index, meta.id);
 }
 
 /// Sets the call position of the result `id`, and of the results before it in
@@ -2071,8 +2269,8 @@ fn indexCallPosition(gpa: Allocator, scratch: Allocator, src: IndexSource, index
     const reply = while (next) |above| : (next = nodes[above].parent) {
         switch (nodes[above].snapshot_kind orelse continue) {
             .assistant => break above,
-            .tool_result => try results.append(scratch, above),
-            .post => {},
+            .tool_result => if (!nodes[above].nested) try results.append(scratch, above),
+            .tool_call, .post => {},
             .user, .summary => return,
         }
     } else return;
@@ -2217,7 +2415,7 @@ fn parseSnapshotLine(
     switch (tag) {
         .post => {
             const post = try parseLine(Post, scratch, line);
-            const snap: Snapshot = .{ .id = post.id, .body = .{ .post = .{
+            const snap: Snapshot = .{ .id = post.id, .time = post.time, .body = .{ .post = .{
                 .name = post.name,
                 .text = post.text,
                 .data = post.data,
@@ -2230,7 +2428,7 @@ fn parseSnapshotLine(
         .event => {
             const event = try parseLine(Event, scratch, line);
             const post = eventPost(event);
-            const snap: Snapshot = .{ .id = post.id, .body = .{ .post = .{
+            const snap: Snapshot = .{ .id = post.id, .time = post.time, .body = .{ .post = .{
                 .name = post.name,
                 .text = post.text,
                 .data = post.data,
@@ -2245,6 +2443,7 @@ fn parseSnapshotLine(
             const item = (try recordToMessage(scratch, .{ .user = record }, source)) orelse return null;
             const snap: Snapshot = .{
                 .id = item.id,
+                .time = item.time,
                 .body = try Snapshot.fromMessage(scratch, item.message),
             };
             return try dupeSnapshot(arena, snap);
@@ -2255,26 +2454,57 @@ fn parseSnapshotLine(
             const item = (try recordToMessage(scratch, .{ .assistant = record }, source)) orelse return null;
             const snap: Snapshot = .{
                 .id = item.id,
+                .time = item.time,
                 .body = try Snapshot.fromMessage(scratch, item.message),
+            };
+            return try dupeSnapshot(arena, snap);
+        },
+        .tool_call => {
+            const raw = try parseLine(ToolCall, scratch, line);
+            const snap: Snapshot = .{
+                .id = raw.id,
+                .time = raw.time,
+                .body = .{ .tool_call = .{
+                    .call_id = raw.call_id,
+                    .parent_call_id = raw.parent_call_id orelse "",
+                    .name = raw.name,
+                    .args_json = raw.args,
+                } },
             };
             return try dupeSnapshot(arena, snap);
         },
         .tool_result => {
             const raw = try parseLine(HistoryToolResult, scratch, line);
-            const item = (try recordToMessage(
-                scratch,
-                .{ .tool_result = raw.toToolResult() },
-                source,
-            )) orelse return null;
-            const snap: Snapshot = .{
-                .id = item.id,
-                .body = try Snapshot.fromMessage(scratch, item.message),
+            const model = try projectToolResultForModel(scratch, source, raw.parts, raw.artifacts);
+            const images = try arena.alloc(Snapshot.Image, model.images.len);
+            var made: usize = 0;
+            errdefer {
+                for (images[0..made]) |image| arena.free(image.media_type);
+                arena.free(images);
+            }
+            for (images, model.images) |*dst, src| {
+                dst.* = .{
+                    .media_type = try arena.dupe(u8, src.media_type),
+                    .bytes = std.base64.standard.Decoder.calcSizeForSlice(src.data) catch src.data.len,
+                };
+                made += 1;
+            }
+            return .{
+                .id = raw.id,
+                .time = raw.time,
+                .body = .{ .tool_result = .{
+                    .call_id = try arena.dupe(u8, raw.call_id),
+                    .parent_call_id = if (raw.parent_call_id) |p| try arena.dupe(u8, p) else null,
+                    .is_error = raw.is_error,
+                    .text = try arena.dupe(u8, model.text),
+                    .details = if (raw.details.text.len > 0) try arena.dupe(u8, raw.details.text) else "",
+                    .images = images,
+                } },
             };
-            return try dupeSnapshot(arena, snap);
         },
         .compaction => {
             const r = try parseLine(Compaction, scratch, line);
-            return .{ .id = r.id, .body = .{ .summary = try arena.dupe(u8, r.summary) } };
+            return .{ .id = r.id, .time = r.time, .body = .{ .summary = try arena.dupe(u8, r.summary) } };
         },
         else => return null,
     }
@@ -2330,7 +2560,7 @@ fn orderIndexedResults(scratch: Allocator, nodes: []const HistoryIndex.IndexedNo
     };
     var places: std.ArrayList(usize) = .empty;
     for (path, 0..) |id, place| switch (nodes[id].snapshot_kind orelse continue) {
-        .tool_result => try places.append(scratch, place),
+        .tool_result => if (!nodes[id].nested) try places.append(scratch, place),
         .assistant => {
             std.sort.insertionContext(0, places.items.len, Results{
                 .nodes = nodes,
@@ -2369,6 +2599,12 @@ fn indexedFields(
                 .args_json = "",
             };
             return .{ .assistant = calls };
+        },
+        .tool_call => {
+            if (query.tool == null) return .{ .tool_call = .{ .call_id = "", .name = "" } };
+            const line = try src.readSlice(scratch, index, node.offset, node.len);
+            const head = try parseLine(struct { call_id: []const u8, name: []const u8 }, scratch, line);
+            return .{ .tool_call = .{ .call_id = head.call_id, .name = head.name } };
         },
         .tool_result => {
             if (query.tool == null) return .{ .tool_result = "" };
@@ -2433,10 +2669,16 @@ pub fn branchEntriesWithArtifacts(
     var entries: std.ArrayList(Entry) = .empty;
     for (try inCallOrder(arena, file.path)) |record| {
         if (try recordToMessage(arena, record, source)) |item| {
-            try entries.append(arena, .{ .id = item.id, .message = item.message });
+            try entries.append(arena, .{
+                .id = item.id,
+                .time = item.time,
+                .is_error = item.is_error,
+                .details = item.details,
+                .message = item.message,
+            });
         } else if (record == .compaction) {
             const r = record.compaction;
-            const summary: Entry = .{ .id = r.id, .message = .{ .summary = r.summary } };
+            const summary: Entry = .{ .id = r.id, .time = r.time, .message = .{ .summary = r.summary } };
             if (!context) {
                 try entries.append(arena, summary);
                 continue;
@@ -2481,6 +2723,28 @@ const HistoryAssistant = struct {
     }
 };
 
+const HistoryToolCall = struct {
+    id: u32,
+    parent: ?u32,
+    time: i64 = 0,
+    call_id: []const u8,
+    parent_call_id: ?[]const u8 = null,
+    name: []const u8,
+    args: []const u8 = "",
+
+    fn toToolCall(self: HistoryToolCall) ToolCall {
+        return .{
+            .id = self.id,
+            .parent = self.parent,
+            .time = self.time,
+            .call_id = self.call_id,
+            .parent_call_id = self.parent_call_id,
+            .name = self.name,
+            .args = self.args,
+        };
+    }
+};
+
 const HistoryToolResult = struct {
     id: u32,
     parent: ?u32,
@@ -2490,6 +2754,7 @@ const HistoryToolResult = struct {
     is_error: bool = false,
     parts: content.Body,
     artifacts: []const ToolResult.PartArtifact = &.{},
+    details: protocol.Json = .{},
 
     fn toToolResult(self: HistoryToolResult) ToolResult {
         return .{
@@ -2501,6 +2766,7 @@ const HistoryToolResult = struct {
             .is_error = self.is_error,
             .parts = self.parts,
             .artifacts = self.artifacts,
+            .details = self.details,
         };
     }
 };
@@ -2585,16 +2851,33 @@ const UnparsedMessages = struct {
     ) (ParseError || error{ReadFailed})!void {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
-        for (history.items(.id), history.items(.message)) |id, *message| {
+        for (
+            history.items(.id),
+            history.items(.message),
+            history.items(.time),
+            history.items(.is_error),
+            history.items(.details),
+        ) |id, *message, *time, *is_error, *details| {
             const span = self.spans.get(id) orelse continue;
             defer _ = arena_state.reset(.retain_capacity);
             errdefer if (damage) |found| {
                 found.line = lineOf(id);
             };
             const arena = arena_state.allocator();
-            message.* = try parseMessage(gpa, arena, source, message.*, try lines.read(arena, span));
+            const parsed = try parseMessage(gpa, arena, source, message.*, try lines.read(arena, span));
+            message.* = parsed.message;
+            time.* = parsed.time;
+            is_error.* = parsed.is_error;
+            details.* = parsed.details;
         }
     }
+
+    const Parsed = struct {
+        message: Message,
+        time: i64 = 0,
+        is_error: bool = false,
+        details: []const u8 = "",
+    };
 
     fn parseMessage(
         gpa: Allocator,
@@ -2602,27 +2885,37 @@ const UnparsedMessages = struct {
         source: ?ArtifactSource,
         placeholder: Message,
         line: []const u8,
-    ) ParseError!Message {
+    ) ParseError!Parsed {
         switch (placeholder) {
             .assistant => {
                 const raw = try parseLine(HistoryAssistant, arena, line);
                 const calls = try arena.alloc(provider.ToolCall, raw.calls.len);
                 for (calls, raw.calls) |*dst, src| dst.* = .{ .id = src.id, .name = src.name, .args_json = src.args };
-                return deep.dupe(gpa, Message{ .assistant = .{
-                    .text = raw.text,
-                    .thinking = raw.thinking,
-                    .tool_calls = calls,
-                    .state = raw.state,
-                } });
+                return .{
+                    .time = raw.time,
+                    .message = try deep.dupe(gpa, Message{ .assistant = .{
+                        .text = raw.text,
+                        .thinking = raw.thinking,
+                        .tool_calls = calls,
+                        .state = raw.state,
+                    } }),
+                };
             },
             .tool_result => {
                 const raw = try parseLine(HistoryToolResult, arena, line);
                 const model = try projectToolResultForModel(arena, source, raw.parts, raw.artifacts);
-                return deep.dupe(gpa, Message{ .tool_result = .{
-                    .call_id = raw.call_id,
-                    .text = model.text,
-                    .images = model.images,
-                } });
+                const details = if (raw.details.text.len > 0) try gpa.dupe(u8, raw.details.text) else "";
+                errdefer if (details.len > 0) gpa.free(details);
+                return .{
+                    .time = raw.time,
+                    .is_error = raw.is_error,
+                    .details = details,
+                    .message = try deep.dupe(gpa, Message{ .tool_result = .{
+                        .call_id = raw.call_id,
+                        .text = model.text,
+                        .images = model.images,
+                    } }),
+                };
             },
             else => unreachable,
         }
@@ -2679,16 +2972,10 @@ fn readLines(
                 break :blk .{ .parent = record.parent, .record = .{ .tool_result = record } };
             },
             .tool_call => if (!include_views) blk: {
-                const raw = try parseLine(HistoryStub, arena, line);
+                const raw = try parseLine(HistoryToolCall, arena, line);
                 if (raw.id != nodes.items.len) return error.Invalid;
                 if (raw.parent) |parent| if (parent >= raw.id) return error.Invalid;
-                break :blk .{ .parent = raw.parent, .record = .{ .tool_call = .{
-                    .id = raw.id,
-                    .parent = raw.parent,
-                    .time = 0,
-                    .call_id = "",
-                    .name = "",
-                } } };
+                break :blk .{ .parent = raw.parent, .record = .{ .tool_call = raw.toToolCall() } };
             } else blk: {
                 const record = try parseLine(ToolCall, arena, line);
                 if (record.id != nodes.items.len) return error.Invalid;
@@ -2906,7 +3193,7 @@ pub fn orderSnapshots(scratch: Allocator, snapshots: []Snapshot) Allocator.Error
     defer places.deinit(scratch);
     var calls: []const provider.ToolCall = &.{};
     for (snapshots, 0..) |snap, place| switch (snap.body) {
-        .tool_result => try places.append(scratch, place),
+        .tool_result => |result| if (result.parent_call_id == null) try places.append(scratch, place),
         .assistant => |reply| {
             const results: Results = .{ .snapshots = snapshots, .places = places.items, .calls = calls };
             std.sort.insertionContext(0, places.items.len, results);
@@ -2924,6 +3211,9 @@ fn orderResults(history: *History) void {
     const Results = struct {
         messages: []Message,
         ids: []u32,
+        times: []i64,
+        errors: []bool,
+        details: [][]const u8,
         calls: []const provider.ToolCall,
 
         const Self = @This();
@@ -2936,10 +3226,16 @@ fn orderResults(history: *History) void {
         pub fn swap(self: Self, a: usize, b: usize) void {
             std.mem.swap(Message, &self.messages[a], &self.messages[b]);
             std.mem.swap(u32, &self.ids[a], &self.ids[b]);
+            std.mem.swap(i64, &self.times[a], &self.times[b]);
+            std.mem.swap(bool, &self.errors[a], &self.errors[b]);
+            std.mem.swap([]const u8, &self.details[a], &self.details[b]);
         }
     };
     const messages = history.items(.message);
     const ids = history.items(.id);
+    const times = history.items(.time);
+    const errors = history.items(.is_error);
+    const details = history.items(.details);
     for (messages, 1..) |message, start| {
         if (message != .assistant) continue;
         var end = start;
@@ -2947,6 +3243,9 @@ fn orderResults(history: *History) void {
         std.sort.insertionContext(0, end - start, Results{
             .messages = messages[start..end],
             .ids = ids[start..end],
+            .times = times[start..end],
+            .errors = errors[start..end],
+            .details = details[start..end],
             .calls = message.assistant.tool_calls,
         });
     }
@@ -3096,6 +3395,7 @@ fn parseLinearReader(
     var last_request_usage: provider.Usage = .{};
     var last_time_ms: i64 = 0;
     var resume_turn = false;
+    var has_nested = false;
     var restart_id: ?u64 = null;
     var restart_jobs: []const Restart.Job = &.{};
     errdefer deep.deinit(gpa, restart_jobs);
@@ -3175,7 +3475,8 @@ fn parseLinearReader(
                     };
                     return err;
                 };
-                try appendOwned(gpa, &history, record.id, try userMessage(arena, source, record));
+                const user_msg = try userMessage(arena, source, record);
+                try appendOwned(gpa, &history, record.id, record.time, false, "", user_msg);
                 last_time_ms = @max(last_time_ms, record.time);
                 resume_turn = false;
                 restart_id = null;
@@ -3224,9 +3525,24 @@ fn parseLinearReader(
                     restart_id = null;
                     deep.deinit(gpa, restart_jobs);
                     restart_jobs = &.{};
+                } else {
+                    has_nested = true;
                 }
             },
-            .tool_call, .display, .unknown => {
+            .tool_call => {
+                has_nested = true;
+                const raw = parseLine(HistoryStub, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, raw.id, raw.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+            },
+            .display, .unknown => {
                 const raw = parseLine(HistoryStub, arena, line) catch |err| {
                     if (damage) |found| found.line = line_number;
                     return err;
@@ -3387,7 +3703,7 @@ fn parseLinearReader(
                         .from = record.from,
                         .text = record.text,
                     } };
-                    try appendOwned(gpa, &history, record.id, message);
+                    try appendOwned(gpa, &history, record.id, record.time, false, "", message);
                     resume_turn = false;
                     restart_id = null;
                     deep.deinit(gpa, restart_jobs);
@@ -3472,6 +3788,7 @@ fn parseLinearReader(
             .used = used,
             .leaf = leaf,
             .last_time_ms = last_time_ms,
+            .has_nested = has_nested,
             .resume_turn = resume_turn,
             .restart_id = restart_id,
             .restart_jobs = restart_jobs,
@@ -3510,6 +3827,7 @@ fn parseBranched(
         posts.deinit(gpa);
     }
     var resume_turn = false;
+    var has_nested = false;
     var restart_id: ?u64 = null;
     var jobs_view: []const Restart.Job = &.{};
     var last_time_ms: i64 = 0;
@@ -3544,8 +3862,11 @@ fn parseBranched(
             },
             else => {},
         }
+        if (entry == .tool_call or (entry == .tool_result and entry.tool_result.parent_call_id != null)) {
+            has_nested = true;
+        }
         if (try recordToMessage(arena, entry, source)) |item| {
-            try appendOwned(gpa, &history, item.id, item.message);
+            try appendOwned(gpa, &history, item.id, item.time, item.is_error, item.details, item.message);
             resume_turn = false;
             restart_id = null;
             jobs_view = &.{};
@@ -3631,6 +3952,7 @@ fn parseBranched(
         .used = used,
         .leaf = file.leaf,
         .last_time_ms = last_time_ms,
+        .has_nested = has_nested,
         .resume_turn = resume_turn,
         .restart_id = restart_id,
         .restart_jobs = restart_jobs,
@@ -3649,10 +3971,26 @@ pub fn parseLine(comptime T: type, arena: Allocator, line: []const u8) ParseErro
     };
 }
 
-/// Appends a copy of `message` with `id` that `gpa` owns.
-fn appendOwned(gpa: Allocator, history: *History, id: u32, message: Message) Allocator.Error!void {
+/// Appends a copy of `message` with `id` and metadata that `gpa` owns.
+fn appendOwned(
+    gpa: Allocator,
+    history: *History,
+    id: u32,
+    time: i64,
+    is_error: bool,
+    details: []const u8,
+    message: Message,
+) Allocator.Error!void {
     try history.ensureUnusedCapacity(gpa, 1);
-    history.appendAssumeCapacity(.{ .id = id, .message = try deep.dupe(gpa, message) });
+    const details_copy = if (details.len > 0) try gpa.dupe(u8, details) else "";
+    errdefer if (details_copy.len > 0) gpa.free(details_copy);
+    history.appendAssumeCapacity(.{
+        .id = id,
+        .time = time,
+        .is_error = is_error,
+        .details = details_copy,
+        .message = try deep.dupe(gpa, message),
+    });
 }
 
 /// Puts the summary of `record` in the place of all but the last messages of `history`.
@@ -3662,6 +4000,7 @@ fn compact(gpa: Allocator, history: *History, record: Compaction) ParseError!voi
     errdefer gpa.free(summary);
     try compactHistory(gpa, history, history.len - record.kept, .{
         .id = record.id,
+        .time = record.time,
         .message = .{ .summary = summary },
     });
 }
@@ -3686,7 +4025,9 @@ fn addMissingResults(gpa: Allocator, history: *History, start_id: u32) Allocator
     var next_id = start_id;
     for (calls, 1..) |call, count| {
         if (!awaitsResult(calls[0..count], answered.items, call.id)) continue;
-        try appendOwned(gpa, history, next_id, .{ .tool_result = .{ .call_id = call.id, .text = result_unknown } });
+        try appendOwned(gpa, history, next_id, 0, false, "", .{
+            .tool_result = .{ .call_id = call.id, .text = result_unknown },
+        });
         next_id += 1;
     }
 }
@@ -3760,6 +4101,7 @@ pub fn clear(self: *Journal) void {
         mem.writer.shrinkRetainingCapacity(mem.header_len);
     }
     self.next_id = 0;
+    self.next_id_atomic.store(0, .release);
     self.leaf = null;
     self.last_transcript_id = null;
 }
@@ -4671,9 +5013,11 @@ fn openPath(
 }
 
 fn begin(self: *Journal, io: Io, file: Io.File, offset: u64, leaf: ?u32) void {
+    const next: u32 = if (leaf) |id| id + 1 else 0;
     self.* = .{
         .io = io,
-        .next_id = if (leaf) |id| id + 1 else 0,
+        .next_id = next,
+        .next_id_atomic = .init(next),
         .leaf = leaf,
         .last_transcript_id = null,
         .storage = .init(.{ .open = file }),
@@ -6029,6 +6373,11 @@ fn isShownTranscriptRecord(comptime tag: std.meta.Tag(Record), value: anytype) b
     };
 }
 
+/// Returns the next record id published by the journal writer. Safe from any task.
+pub fn publishedNextId(self: *const Journal) u32 {
+    return self.next_id_atomic.load(.acquire);
+}
+
 fn appendRecord(self: *Journal, comptime tag: std.meta.Tag(Record), value: anytype) Error!u32 {
     if (write_guard_enabled) {
         std.debug.assert(!self.write_active.swap(true, .acq_rel));
@@ -6050,6 +6399,7 @@ fn appendRecord(self: *Journal, comptime tag: std.meta.Tag(Record), value: anyty
     const id = self.next_id;
     self.leaf = id;
     self.next_id += 1;
+    self.next_id_atomic.store(self.next_id, .release);
     if (isShownTranscriptRecord(tag, value)) {
         self.last_transcript_id = id;
     }
@@ -6069,6 +6419,7 @@ fn writePendingHeader(self: *Journal, pending: *const Pending, out: *Io.Writer) 
         .time = pending.time,
     });
     try writePendingState(pending, self.now(), &self.next_id, &self.leaf, out);
+    self.next_id_atomic.store(self.next_id, .release);
 }
 
 fn writePendingState(pending: *const Pending, time: i64, next_id: *u32, leaf: *?u32, out: *Io.Writer) Error!void {
@@ -9014,6 +9365,106 @@ test "a history index is read again after the session file is compressed and res
     try testing.expectEqual(2, page.entries.len);
     try testing.expectEqualStrings("one", page.entries[0].body.user.text);
     try testing.expectEqualStrings("two", page.entries[1].body.user.text);
+}
+
+test "history snapshots keep timestamps, nested calls, result metadata, and top-level call order" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, "20260105T060000-abcdef09", "/work");
+    defer journal.close();
+
+    const calls = [_]provider.ToolCall{
+        .{ .id = "c1", .name = "lua", .args_json = "{}" },
+        .{ .id = "c2", .name = "read", .args_json = "{}" },
+    };
+    const nested_part = [_]content.Part{.{
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "nested body" } }} },
+    }};
+    _ = try journal.user(.{ .text = "hello" }, 1000);
+    _ = try journal.assistant("m", .{ .text = "", .tool_calls = &calls }, &.{}, 2000);
+    _ = try journal.toolCallRecord(&.{
+        .call_id = "n1",
+        .parent_call_id = "c1",
+        .name = "docs__list",
+        .args = "{\"dir\":\"src\"}",
+        .time = 2100,
+    });
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "n1",
+        .parent_call_id = "c1",
+        .is_error = true,
+        .parts = &nested_part,
+        .time = 2200,
+        .details = "{\"code\":2}",
+    });
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "c2",
+        .is_error = false,
+        .parts = &.{.{
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "second" } }} },
+        }},
+        .time = 2300,
+        .details = "{\"ok\":true}",
+    });
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "c1",
+        .is_error = false,
+        .parts = &.{.{
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "first" } }} },
+        }},
+        .time = 2400,
+    });
+    _ = try journal.appendPost(.{ .id = 0, .parent = null, .time = 0, .name = "ci.done", .text = "ok" }, 2500);
+    _ = try journal.compaction("sum", 1, 100, 10, "m", null);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try journal.snapshot(arena);
+    var index: HistoryIndex = .{};
+    defer index.deinit(testing.allocator);
+
+    const branch = try branchSnapshots(arena, text, null, false, null);
+    const full = try journal.querySnapshots(testing.allocator, arena, &index, .{}, null);
+    try testing.expectEqual(branch.len, full.total);
+    try testing.expectEqualDeep(branch, full.entries);
+
+    try testing.expectEqual(@as(usize, 8), full.entries.len);
+    try testing.expectEqual(@as(i64, 1000), full.entries[0].time);
+    try testing.expectEqual(@as(i64, 2000), full.entries[1].time);
+    try testing.expectEqual(@as(i64, 2100), full.entries[2].time);
+    try testing.expectEqualStrings("n1", full.entries[2].body.tool_call.call_id);
+    try testing.expectEqualStrings("c1", full.entries[2].body.tool_call.parent_call_id);
+    try testing.expectEqualStrings("docs__list", full.entries[2].body.tool_call.name);
+    try testing.expectEqualStrings("{\"dir\":\"src\"}", full.entries[2].body.tool_call.args_json);
+    try testing.expectEqual(@as(i64, 2200), full.entries[3].time);
+    try testing.expectEqualStrings("c1", full.entries[3].body.tool_result.parent_call_id.?);
+    try testing.expect(full.entries[3].body.tool_result.is_error);
+    try testing.expectEqualStrings("nested body", full.entries[3].body.tool_result.text);
+    try testing.expectEqualStrings("{\"code\":2}", full.entries[3].body.tool_result.details);
+    try testing.expectEqualStrings("c1", full.entries[4].body.tool_result.call_id);
+    try testing.expectEqual(@as(i64, 2400), full.entries[4].time);
+    try testing.expectEqualStrings("c2", full.entries[5].body.tool_result.call_id);
+    try testing.expectEqual(@as(i64, 2300), full.entries[5].time);
+    try testing.expectEqualStrings("{\"ok\":true}", full.entries[5].body.tool_result.details);
+    try testing.expectEqual(@as(i64, 2500), full.entries[6].time);
+    try testing.expectEqual(.summary, std.meta.activeTag(full.entries[7].body));
+
+    const tool_branch = try filterAndSliceSnapshots(arena, branch, .{ .tool = "docs__list" });
+    const tool_idx = try journal.querySnapshots(testing.allocator, arena, &index, .{ .tool = "docs__list" }, null);
+    try testing.expectEqual(@as(usize, 2), tool_idx.total);
+    try testing.expectEqual(tool_branch.total, tool_idx.total);
+    try testing.expectEqualDeep(tool_branch.entries, tool_idx.entries);
+
+    const ctx_branch = try branchSnapshots(arena, text, null, true, null);
+    const ctx_idx = try journal.querySnapshots(testing.allocator, arena, &index, .{ .context = true }, null);
+    try testing.expectEqualDeep(ctx_branch, ctx_idx.entries);
+    for (ctx_idx.entries) |entry| {
+        try testing.expect(entry.body != .tool_call);
+        if (entry.body == .tool_result) try testing.expect(entry.body.tool_result.parent_call_id == null);
+    }
 }
 
 test "an indexed query from an entry id reads only the records it returns" {

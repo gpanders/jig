@@ -3769,7 +3769,7 @@ fn executeNestedCall(
             .hidden = hidden,
             .is_error = result.is_error,
             .summary = if (hidden) &.{} else result.summary,
-            .body = if (hidden) &.{} else result.body,
+            .body = result.body,
             .details = journal_details,
             .time = finished_ms,
             .elapsed_ms = elapsed_ms,
@@ -6468,7 +6468,7 @@ test "cancelled hidden nested tool call records killed aborted details" {
     const res = registry.call(ctx, arena, "lua", args);
     try testing.expect(!res.is_error);
     try testing.expect(state.seen_error);
-    try testing.expect(state.seen_empty_body);
+    try testing.expect(!state.seen_empty_body);
     try testing.expectEqualStrings("{\"killed\":\"aborted\"}", state.details);
 }
 
