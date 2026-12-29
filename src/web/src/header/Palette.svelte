@@ -373,7 +373,7 @@
         return;
       }
       if (item.isCustom) {
-        if (paramFlow.submitCustom(query)) void advanceParamFlow();
+        if (paramFlow.submitCustom(query, [...paramPicked])) void advanceParamFlow();
         return;
       }
       if (item.optionIndex !== undefined) {

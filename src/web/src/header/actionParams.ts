@@ -36,6 +36,11 @@ export function optionValue(option: ParamOption): unknown {
   return option.value !== undefined && option.value !== null ? option.value : option.label;
 }
 
+/** The values of the options at `indices`, in the order of the list. */
+function pickedValues(step: ParamPromptStep, indices: readonly number[]): unknown[] {
+  return step.options.filter((_, index) => indices.includes(index)).map(optionValue);
+}
+
 export class ActionParamFlow {
   readonly #params: readonly Param[];
   readonly #args: Record<string, unknown>;
@@ -124,12 +129,15 @@ export class ActionParamFlow {
     return true;
   }
 
-  submitCustom(raw: string): boolean {
+  /** Submits typed text. A parameter with `multiple` keeps the `picked` options before it. */
+  submitCustom(raw: string, picked: readonly number[] = []): boolean {
     const step = this.#active;
     if (!step || !step.custom) return false;
     const trimmed = raw.trim();
     if (trimmed.length === 0 && step.param.required) return false;
-    if (trimmed.length > 0) this.#args[step.param.name] = trimmed;
+    if (trimmed.length > 0) {
+      this.#args[step.param.name] = step.multiple ? [...pickedValues(step, picked), trimmed] : trimmed;
+    }
     this.#active = null;
     this.#index += 1;
     return true;
@@ -138,10 +146,7 @@ export class ActionParamFlow {
   submitMultiple(indices: readonly number[]): boolean {
     const step = this.#active;
     if (!step || !step.multiple) return false;
-    const values: unknown[] = [];
-    for (const idx of indices) {
-      if (idx >= 0 && idx < step.options.length) values.push(optionValue(step.options[idx]));
-    }
+    const values = pickedValues(step, indices);
     if (values.length === 0 && step.param.required) return false;
     this.#args[step.param.name] = values;
     this.#active = null;

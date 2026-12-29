@@ -125,3 +125,25 @@ test("ActionParamFlow handles custom text and multiple choices", async () => {
     target: "https://example.test/thread/9",
   });
 });
+
+test("custom text joins the picked options of a parameter with multiple choices", async () => {
+  const flow = new ActionParamFlow([
+    makeParam({
+      name: "tags",
+      kind: "choice",
+      multiple: true,
+      custom: true,
+      options: [
+        { label: "Bug", detail: "", value: "bug" },
+        { label: "Docs", detail: "", value: null },
+      ],
+    }),
+  ]);
+  const load = async (): Promise<OptionsResult> => ({ options: [], selected: [], value: "", placeholder: "" });
+
+  await flow.next(load);
+  assert.equal(flow.submitCustom(" urgent ", [1, 0]), true);
+  const done = await flow.next(load);
+  assert.equal(done.done, true);
+  assert.deepEqual(done.args, { tags: ["bug", "Docs", "urgent"] });
+});
