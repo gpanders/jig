@@ -125,6 +125,13 @@ pub const VTable = struct {
         arena: Allocator,
         query: Journal.HistoryQuery,
     ) lua.HistoryError!?Journal.HistoryPage = null,
+    read_subtree_history: ?*const fn (
+        ptr: *anyopaque,
+        target_agent: ?[]const u8,
+        arena: Allocator,
+        query: Journal.HistoryQuery,
+        abort: ?*const Latch,
+    ) lua.HistoryError!?Journal.HistoryPage = null,
     fill_usage: ?*const fn (
         ptr: *anyopaque,
         agent_id: []const u8,
@@ -398,6 +405,10 @@ pub fn hasReadHistory(self: Runtime) bool {
     return self.vtable.read_history != null;
 }
 
+pub fn hasReadSubtreeHistory(self: Runtime) bool {
+    return self.vtable.read_subtree_history != null;
+}
+
 pub fn readHistory(
     self: Runtime,
     arena: Allocator,
@@ -406,6 +417,17 @@ pub fn readHistory(
 ) lua.HistoryError!?Journal.HistoryPage {
     const func = self.vtable.read_history orelse return null;
     return func(self.ptr, target_agent, arena, query);
+}
+
+pub fn readSubtreeHistory(
+    self: Runtime,
+    arena: Allocator,
+    target_agent: ?[]const u8,
+    query: Journal.HistoryQuery,
+    abort: ?*const Latch,
+) lua.HistoryError!?Journal.HistoryPage {
+    const func = self.vtable.read_subtree_history orelse return null;
+    return func(self.ptr, target_agent, arena, query, abort);
 }
 
 pub fn hasFillUsage(self: Runtime) bool {

@@ -125,6 +125,7 @@ const vtable: tools.Runtime.VTable = .{
     .agents_list = agentsListFn,
     .agents_defs = agentsDefsFn,
     .read_history = readHistoryFn,
+    .read_subtree_history = readSubtreeHistoryFn,
     .fill_usage = fillUsageFn,
     .list_jobs = listJobsFn,
     .get_job = getJobFn,
@@ -256,6 +257,19 @@ fn readHistoryFn(
     const core = self.enter() orelse return null;
     defer self.leave();
     return core.readAgentHistoryQuery(arena, target_agent, query);
+}
+
+fn readSubtreeHistoryFn(
+    ptr: *anyopaque,
+    target_agent: ?[]const u8,
+    arena: Allocator,
+    query: Journal.HistoryQuery,
+    abort: ?*const Latch,
+) tools.lua.HistoryError!?Journal.HistoryPage {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return null;
+    defer self.leave();
+    return core.readSubtreeHistory(arena, target_agent, query, abort, null);
 }
 
 fn fillUsageFn(

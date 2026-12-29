@@ -483,6 +483,14 @@ pub const Host = struct {
             agent: ?[]const u8,
             query: Journal.HistoryQuery,
         ) HistoryError!?Journal.HistoryPage = null,
+        read_subtree_history: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: ?[]const u8,
+            query: Journal.HistoryQuery,
+            abort: ?*const Latch,
+            cancel: ?*const Latch,
+        ) HistoryError!?Journal.HistoryPage = null,
         list_actions: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
@@ -596,7 +604,7 @@ pub const Host = struct {
         pub const SelectionError = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
         pub const TitleError = error{ UnknownAgent, OutOfMemory };
         pub const AgentVarError = Core.AgentVarError;
-        pub const HistoryError = error{ OutOfMemory, ReadFailed };
+        pub const HistoryError = error{ OutOfMemory, ReadFailed, Canceled };
 
         pub fn from(core: *Core) CoreHooks {
             return .{
@@ -613,6 +621,7 @@ pub const Host = struct {
                 .classify = runClassify,
                 .list_models = runListModels,
                 .read_history = readHistory,
+                .read_subtree_history = readSubtreeHistory,
                 .list_actions = listActions,
                 .trigger_action = runTriggerAction,
                 .list_calls = listCalls,
@@ -719,6 +728,17 @@ pub const Host = struct {
             query: Journal.HistoryQuery,
         ) HistoryError!?Journal.HistoryPage {
             return coreOf(ctx).readAgentHistoryQuery(arena, agent, query);
+        }
+
+        fn readSubtreeHistory(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: ?[]const u8,
+            query: Journal.HistoryQuery,
+            abort: ?*const Latch,
+            cancel: ?*const Latch,
+        ) HistoryError!?Journal.HistoryPage {
+            return coreOf(ctx).readSubtreeHistory(arena, agent, query, abort, cancel);
         }
 
         fn listActions(ctx: *anyopaque, arena: Allocator, agent: []const u8) Allocator.Error![]const ui_status.Hint {
@@ -4347,15 +4367,39 @@ const HistoryPush = struct {
     }
 };
 
-/// `jig.history(opts?)`: reads one branch of an agent's history as plain
-/// tables and returns `(entries, count)`, or `(nil, err)` when no session is
-/// active or `opts.agent` is unknown.
+/// `jig.history(opts?)`: reads one branch of an agent's history (or its
+/// subtree with `include_children = true`) as plain tables and returns
+/// `(entries, count)`, or `(nil, err)` when no session is active or
+/// `opts.agent` is unknown.
 fn jigHistory(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
+    const state = state_or_null orelse return 0;
     const host = Host.of(state);
-    const opts = library.parseHistoryOptions(state, host.jobArena(), "jig.history");
+    const job_arena = host.jobArena();
+    const opts = library.parseHistoryOptions(state, job_arena, "jig.history");
     if (opts.include_children) {
-        lua.raise(state, "jig.history: include_children is not supported yet", .{});
+        const read_subtree = host.core.read_subtree_history orelse {
+            c.lua_pushnil(state);
+            lua.pushString(state, "no active session");
+            return 2;
+        };
+        const run = job_arena.create(HistorySubtreeRun) catch outOfMemory(state);
+        run.* = .{
+            .ctx = host.core.ctx,
+            .read_subtree = read_subtree,
+            .scratch = .init(host.gpa),
+            .agent = opts.agent,
+            .query = library.historyQuery(job_arena, opts, null, false) catch outOfMemory(state),
+            .abort = host.vm.abort,
+            .cancel = host.vm.cancel,
+            .wait = .{ .ctx = run, .run = HistorySubtreeRun.run },
+            .owned = .{ .end = HistorySubtreeRun.finishOwned },
+        };
+        host.own(&run.owned);
+        if (host.lua_actor.canWait(state)) {
+            return host.lua_actor.wait(state, &run.wait, finishedHistorySubtree, @intCast(@intFromPtr(run)));
+        }
+        HistorySubtreeRun.run(run, host.io);
+        return run.push(state);
     }
     const read_history = host.core.read_history orelse {
         c.lua_pushnil(state);
@@ -4390,9 +4434,81 @@ fn jigHistory(state_or_null: ?State) callconv(.c) c_int {
     if (outcome) |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
         error.ReadFailed => lua.raise(state, "jig.history: cannot read session history", .{}),
+        error.Canceled => lua.raise(state, "jig.history: canceled", .{}),
     };
     return 2;
 }
+
+fn finishedHistorySubtree(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
+    const run: *HistorySubtreeRun = @ptrFromInt(@as(usize, @intCast(context)));
+    const state = state_or_null orelse {
+        run.deinitScratch();
+        return 0;
+    };
+    return run.push(state);
+}
+
+const HistorySubtreeRun = struct {
+    ctx: *anyopaque,
+    read_subtree: *const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        agent: ?[]const u8,
+        query: Journal.HistoryQuery,
+        abort: ?*const Latch,
+        cancel: ?*const Latch,
+    ) Host.CoreHooks.HistoryError!?Journal.HistoryPage,
+    scratch: std.heap.ArenaAllocator,
+    freed: bool = false,
+    agent: ?[]const u8,
+    query: Journal.HistoryQuery,
+    abort: ?*const Latch,
+    cancel: ?*const Latch,
+    result: Host.CoreHooks.HistoryError!?Journal.HistoryPage = null,
+    wait: LuaActor.Wait,
+    owned: Host.Job.Owned,
+
+    fn deinitScratch(self: *HistorySubtreeRun) void {
+        if (self.freed) return;
+        self.freed = true;
+        self.scratch.deinit();
+    }
+
+    fn finishOwned(work: *Host.Job.Owned, _: Io) void {
+        const self: *HistorySubtreeRun = @fieldParentPtr("owned", work);
+        self.deinitScratch();
+    }
+
+    fn run(ctx: *anyopaque, _: Io) void {
+        const self: *HistorySubtreeRun = @ptrCast(@alignCast(ctx));
+        self.result = self.read_subtree(
+            self.ctx,
+            self.scratch.allocator(),
+            self.agent,
+            self.query,
+            self.abort,
+            self.cancel,
+        );
+    }
+
+    fn push(self: *HistorySubtreeRun, state: State) c_int {
+        const maybe_page = self.result catch |err| {
+            self.deinitScratch();
+            switch (err) {
+                error.OutOfMemory => outOfMemory(state),
+                error.ReadFailed => lua.raise(state, "jig.history: cannot read session history", .{}),
+                error.Canceled => lua.raise(state, "jig.history: canceled", .{}),
+            }
+        };
+        const page = maybe_page orelse {
+            self.deinitScratch();
+            return pushMissingAgent(state, self.agent);
+        };
+        library.pushHistoryPage(state, self.scratch.allocator(), page);
+        self.deinitScratch();
+        return 2;
+    }
+};
 
 /// `ctx.tools.<name>.renderprogress(info)`: how the tool shows live progress `{ summary, progress }`.
 fn renderToolProgress(state_or_null: ?State) callconv(.c) c_int {
@@ -18450,7 +18566,7 @@ test "ctx.history frees snapshot scratch before returning" {
     try testing.expect(source.peak_job_scratch < 64 * 1024);
 }
 
-test "ctx.history frees its page when an entry cannot become a Lua value" {
+test "jig.history frees its page when an entry cannot become a Lua value" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
@@ -18459,7 +18575,7 @@ test "ctx.history frees its page when an entry cannot become a Lua value" {
         fn read(
             _: *anyopaque,
             arena: Allocator,
-            _: []const u8,
+            _: ?[]const u8,
             query: Journal.HistoryQuery,
         ) Host.CoreHooks.HistoryError!?Journal.HistoryPage {
             const open: [100]u8 = @splat('[');
@@ -18476,8 +18592,8 @@ test "ctx.history frees its page when an entry cannot become a Lua value" {
     t.host.core = .{ .ctx = &unused, .read_history = Source.read };
 
     try t.loadClean(
-        \\jig.tool { name = "deep", advance = function(ctx)
-        \\  local ok, message = pcall(ctx.history)
+        \\jig.tool { name = "deep", advance = function()
+        \\  local ok, message = pcall(jig.history)
         \\  assert(not ok and message:find("nested too deep", 1, true), message)
         \\  return "ok"
         \\end }
@@ -18487,6 +18603,89 @@ test "ctx.history frees its page when an entry cannot become a Lua value" {
     t.dir.metadata = .{ .session = "s1", .agent = &agents.default, .agent_id = "s1", .cwd = "/work" };
     const result = t.call("deep", "{}");
     try testing.expectEqualStrings("ok", result.text);
+}
+
+test "jig.history include_children uses default limit 100, yields, and reports cancellation" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+
+    const Source = struct {
+        const Self = @This();
+        calls: usize = 0,
+        last_limit: ?usize = null,
+        cancel_next: bool = false,
+        deep_json: bool = false,
+
+        fn readSubtree(
+            ctx: *anyopaque,
+            arena: Allocator,
+            _: ?[]const u8,
+            query: Journal.HistoryQuery,
+            _: ?*const Latch,
+            _: ?*const Latch,
+        ) Host.CoreHooks.HistoryError!?Journal.HistoryPage {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.last_limit = query.limit;
+            if (self.cancel_next) return error.Canceled;
+            const entries = try arena.alloc(Journal.Snapshot, 1);
+            if (self.deep_json) {
+                const depth = 80;
+                const json = try arena.alloc(u8, depth * 2);
+                @memset(json[0..depth], '[');
+                @memset(json[depth..], ']');
+                entries[0] = .{
+                    .id = 1,
+                    .agent = "s1/2",
+                    .time = 2500,
+                    .body = .{ .tool_call = .{
+                        .call_id = "c1",
+                        .parent_call_id = "p1",
+                        .name = "read",
+                        .args_json = json,
+                    } },
+                };
+                return .{ .entries = entries, .total = 1 };
+            }
+            entries[0] = .{ .id = 1, .agent = "s1/2", .time = 2500, .body = .{ .user = .{ .text = "child" } } };
+            return .{ .entries = entries, .total = 1 };
+        }
+    };
+    var source: Source = .{};
+    t.host.core = .{ .ctx = &source, .read_subtree_history = Source.readSubtree };
+
+    try t.loadClean(
+        \\jig.tool { name = "scan", advance = function()
+        \\  local items, n = jig.history({ include_children = true })
+        \\  assert(n == 1 and #items == 1 and items[1].agent == "s1/2" and items[1].time == 2.5)
+        \\  local co = coroutine.create(function()
+        \\    local inner, inn = jig.history({ include_children = true, limit = false })
+        \\    assert(inn == 1 and #inner == 1)
+        \\    return true
+        \\  end)
+        \\  local ok, res = coroutine.resume(co)
+        \\  assert(ok and res == true)
+        \\  return "ok"
+        \\end }
+    );
+    t.made = t.builder.registry();
+    t.dir.metadata = .{ .session = "s1", .agent = &agents.default, .agent_id = "s1", .cwd = "/work" };
+    const result = t.call("scan", "{}");
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("ok", result.text);
+    try testing.expectEqual(@as(usize, 2), source.calls);
+    try testing.expectEqual(@as(?usize, null), source.last_limit);
+
+    source.cancel_next = true;
+    const canceled = t.call("scan", "{}");
+    try testing.expect(canceled.is_error);
+    try testing.expect(std.mem.find(u8, canceled.text, "canceled") != null);
+
+    source.cancel_next = false;
+    source.deep_json = true;
+    const deep_err = t.call("scan", "{}");
+    try testing.expect(deep_err.is_error);
 }
 
 test "ctx.history sees the prompt or task in turn_start, pre-compaction entries, and child agent's own history" {

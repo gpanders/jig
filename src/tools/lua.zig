@@ -59,7 +59,7 @@ pub const AgentDefInfo = struct {
     tools: ?[]const []const u8 = null,
 };
 
-pub const HistoryError = error{ OutOfMemory, ReadFailed };
+pub const HistoryError = error{ OutOfMemory, ReadFailed, Canceled };
 
 pub const Post = library.Post;
 
@@ -2679,15 +2679,13 @@ const Runner = struct {
         _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const scratch_alloc = self.scratch.allocator();
         const opts = library.parseHistoryOptions(state, scratch_alloc, "jig.history");
-        if (opts.include_children) {
-            return lua.raise(state, "jig.history: include_children is not supported yet", .{});
-        }
         const rt = self.ctx.runtime orelse {
             lua.c.lua_pushnil(state);
             lua.pushString(state, "no active session");
             return 2;
         };
-        if (!rt.hasReadHistory()) {
+        const has_api = if (opts.include_children) rt.hasReadSubtreeHistory() else rt.hasReadHistory();
+        if (!has_api) {
             lua.c.lua_pushnil(state);
             lua.pushString(state, "no active session");
             return 2;
@@ -2707,10 +2705,15 @@ const Runner = struct {
             null;
 
         const query = library.historyQuery(scratch_alloc, opts, at_id, true) catch return lua.outOfMemory(state);
-        const page = (rt.readHistory(scratch_alloc, target, query) catch |err| switch (err) {
+        const found = (if (opts.include_children)
+            rt.readSubtreeHistory(scratch_alloc, target, query, self.ctx.call.abort)
+        else
+            rt.readHistory(scratch_alloc, target, query)) catch |err| switch (err) {
             error.OutOfMemory => return lua.outOfMemory(state),
             error.ReadFailed => return lua.raise(state, "jig.history: cannot read session history", .{}),
-        }) orelse return pushMissingAgent(state, scratch_alloc, target);
+            error.Canceled => return lua.raise(state, "jig.history: canceled", .{}),
+        };
+        const page = found orelse return pushMissingAgent(state, scratch_alloc, target);
         library.pushHistoryPage(state, scratch_alloc, page);
         return 2;
     }
@@ -7990,6 +7993,29 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
             return try Journal.filterAndSliceSnapshots(a, entries, query);
         }
 
+        fn readSubtreeHistory(
+            _: *anyopaque,
+            target_agent: ?[]const u8,
+            a: Allocator,
+            query: Journal.HistoryQuery,
+            _: ?*const Latch,
+        ) HistoryError!?Journal.HistoryPage {
+            if (target_agent) |target| if (target.len == 0 or std.mem.eql(u8, target, "missing")) return null;
+            if (query.limit != 100 and query.limit != null) return error.ReadFailed;
+            const entries = try a.alloc(Journal.Snapshot, 1);
+            entries[0] = .{
+                .id = 1,
+                .agent = "sess-1/3",
+                .time = 3000,
+                .body = .{ .post = .{
+                    .name = "ci.note",
+                    .text = "sub",
+                    .data = "{\"secret\":\"hidden\"}",
+                } },
+            };
+            return try Journal.filterAndSliceSnapshots(a, entries, query);
+        }
+
         fn fillUsage(
             _: *anyopaque,
             _: []const u8,
@@ -8042,6 +8068,7 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
             .agents_list = FakeRuntime.agentsList,
             .agents_defs = FakeRuntime.agentsDefs,
             .read_history = FakeRuntime.readHistory,
+            .read_subtree_history = FakeRuntime.readSubtreeHistory,
             .fill_usage = FakeRuntime.fillUsage,
         },
         .direct_jobs = &jobs,
@@ -8092,6 +8119,10 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         \\assert(mh == nil and mherr == "unknown agent missing")
         \\local eh, eherr = jig.history({ agent = "" })
         \\assert(eh == nil and eherr == "unknown agent")
+        \\local sub, sub_total = jig.history({ include_children = true })
+        \\assert(sub_total == 1 and sub[1].agent == "sess-1/3" and sub[1].data == nil)
+        \\local sub_all, sub_all_n = jig.history({ include_children = true, limit = false })
+        \\assert(sub_all_n == 1 and #sub_all == 1)
         \\-- jig.usage
         \\local u = jig.usage()
         \\assert(u.input == 100 and u.output == 40 and u.context.window == 100000)

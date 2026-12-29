@@ -1831,7 +1831,7 @@ pub const Core = struct {
         };
     }
 
-    pub const HistoryError = error{ OutOfMemory, ReadFailed };
+    pub const HistoryError = error{ OutOfMemory, ReadFailed, Canceled };
 
     /// Copies the conversation entries of `agent`'s branch ending at `at` (or
     /// its current position when null) into `arena` from any task. Returns null
@@ -1878,6 +1878,101 @@ pub const Core = struct {
             error.OutOfMemory => error.OutOfMemory,
             else => error.ReadFailed,
         };
+    }
+
+    /// Queries conversation entries across `target` and all descendant agents,
+    /// sorted by `(time, agent_number, branch_index)`, then sliced by integer
+    /// `from`/`to` and `limit`. Pins every subtree session before releasing
+    /// `status` and stops when `abort` or `cancel` is set. Returns null when
+    /// no matching agent exists.
+    pub fn readSubtreeHistory(
+        self: *Core,
+        arena: std.mem.Allocator,
+        target: ?[]const u8,
+        query: Journal.HistoryQuery,
+        abort: ?*const Latch,
+        cancel: ?*const Latch,
+    ) HistoryError!?Journal.HistoryPage {
+        std.debug.assert(query.at == null);
+        std.debug.assert(!query.context);
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+
+        var sessions: std.ArrayList(*Session) = .empty;
+        {
+            const status_guard = self.status.lock(self.io);
+            defer status_guard.unlock(self.io);
+            const root_session = status_guard.value.resolveAgent(&self.root, target) orelse return null;
+            const root_id = root_session.agentId();
+            try sessions.append(scratch, root_session);
+            for (status_guard.value.sessions.items) |session| {
+                if (session == root_session) continue;
+                if (!status_guard.value.isDescendantOf(&self.root, session, root_id)) continue;
+                try sessions.append(scratch, session);
+            }
+            for (sessions.items) |session| session.history_readers += 1;
+        }
+        defer for (sessions.items) |session| self.endHistoryRead(session);
+
+        const scan_query: Journal.HistoryQuery = .{
+            .at = null,
+            .context = false,
+            .kinds = query.kinds,
+            .tool = query.tool,
+            .name = query.name,
+            .text = query.text,
+            .since_ms = query.since_ms,
+            .until_ms = query.until_ms,
+            .limit = null,
+            .script_visible = query.script_visible,
+            .from = null,
+            .to = null,
+        };
+        const Ranked = struct {
+            snap: Journal.Snapshot,
+            agent_number: u32,
+            branch_index: usize,
+        };
+        var merged: std.ArrayList(Ranked) = .empty;
+        for (sessions.items) |session| {
+            if (isHistoryCanceled(abort, cancel)) return error.Canceled;
+            const page = session.snapshotHistoryQuery(scratch, scan_query) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.ReadFailed,
+            };
+            try merged.ensureUnusedCapacity(scratch, page.entries.len);
+            for (page.entries, 0..) |snap, idx| {
+                merged.appendAssumeCapacity(.{
+                    .snap = snap,
+                    .agent_number = session.number,
+                    .branch_index = idx,
+                });
+            }
+        }
+        if (isHistoryCanceled(abort, cancel)) return error.Canceled;
+        std.mem.sort(Ranked, merged.items, {}, struct {
+            fn less(_: void, a: Ranked, b: Ranked) bool {
+                if (a.snap.time != b.snap.time) return a.snap.time < b.snap.time;
+                if (a.agent_number != b.agent_number) return a.agent_number < b.agent_number;
+                return a.branch_index < b.branch_index;
+            }
+        }.less);
+
+        const total = merged.items.len;
+        const range = Journal.historyPositionRange(total, query);
+        const selected = merged.items[range.start..range.end];
+        const out = try arena.alloc(Journal.Snapshot, selected.len);
+        for (out, selected) |*dst, item| {
+            dst.* = try Journal.dupeSnapshot(arena, item.snap);
+        }
+        return .{ .entries = out, .total = total };
+    }
+
+    fn isHistoryCanceled(abort: ?*const Latch, cancel: ?*const Latch) bool {
+        if (abort) |latch| if (latch.isSet()) return true;
+        if (cancel) |latch| if (latch.isSet()) return true;
+        return false;
     }
 
     fn beginResolvedHistoryRead(self: *Core, target: ?[]const u8) ?*Session {
@@ -7771,6 +7866,108 @@ test "nested calls and results appear in history snapshots for unrecorded and re
         try testing.expect(entry.body != .tool_call);
         if (entry.body == .tool_result) try testing.expect(entry.body.tool_result.parent_call_id == null);
     }
+}
+
+test "readSubtreeHistory merges subtree by time, agent number, and branch order, slices, and cancels" {
+    var harness: Harness = undefined;
+    try harness.initOptions(testing.io, &.{.{ .text = &.{"ok"} }}, testOptions(&.{}));
+    defer harness.deinit();
+    const core = harness.core;
+    const child2 = try Session.create(core, .{
+        .agent = agents.default,
+        .caller = core.id,
+        .call_id = "spawn-2",
+        .depth = 1,
+        .quiet = false,
+        .hidden = false,
+        .lifetime = .parent,
+        .title = "",
+        .selection = core.root.selection,
+        .place = core.root.place,
+    });
+    defer child2.destroy();
+    const child10 = try Session.create(core, .{
+        .agent = agents.default,
+        .caller = core.id,
+        .call_id = "spawn-10",
+        .depth = 1,
+        .quiet = false,
+        .hidden = false,
+        .lifetime = .parent,
+        .title = "",
+        .selection = core.root.selection,
+        .place = core.root.place,
+    });
+    defer child10.destroy();
+    child2.number = 2;
+    child10.number = 10;
+
+    core.root.recordNestedCall("r1", "p0", "read", "{}", 2000, null);
+    child10.recordNestedCall("c10", "p10", "read", "{}", 2000, null);
+    child2.recordNestedCall("c2a", "p2", "read", "{}", 2000, null);
+    child2.recordNestedCall("c2b", "p2", "read", "{}", 2000, null);
+    child2.recordNestedCall("c2late", "p2", "read", "{}", 3000, null);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    _ = try child2.addPost(.{
+        .text = "user only",
+        .visibility = .user,
+        .origin = .extension,
+    }, 3100, null);
+    _ = try child2.addPost(.{
+        .name = "ci.secret",
+        .text = "child note",
+        .data = "{\"secret\":\"x\"}",
+        .origin = .extension,
+    }, 3200, null);
+
+    const all = (try core.readSubtreeHistory(arena, null, .{}, null, null)).?;
+    try testing.expectEqual(@as(usize, 7), all.total);
+    try testing.expectEqualStrings("r1", all.entries[0].body.tool_call.call_id);
+    try testing.expectEqualStrings("c2a", all.entries[1].body.tool_call.call_id);
+    try testing.expectEqualStrings("c2b", all.entries[2].body.tool_call.call_id);
+    try testing.expectEqualStrings("c10", all.entries[3].body.tool_call.call_id);
+    try testing.expectEqualStrings("c2late", all.entries[4].body.tool_call.call_id);
+
+    const head2 = (try core.readSubtreeHistory(arena, null, .{
+        .from = .{ .position = 2 },
+        .limit = 2,
+    }, null, null)).?;
+    try testing.expectEqual(@as(usize, 7), head2.total);
+    try testing.expectEqual(@as(usize, 2), head2.entries.len);
+    try testing.expectEqualStrings("c2a", head2.entries[0].body.tool_call.call_id);
+    try testing.expectEqualStrings("c2b", head2.entries[1].body.tool_call.call_id);
+
+    const tail2 = (try core.readSubtreeHistory(arena, null, .{
+        .kinds = .initOne(.tool_call),
+        .limit = 2,
+    }, null, null)).?;
+    try testing.expectEqual(@as(usize, 5), tail2.total);
+    try testing.expectEqualStrings("c10", tail2.entries[0].body.tool_call.call_id);
+    try testing.expectEqualStrings("c2late", tail2.entries[1].body.tool_call.call_id);
+
+    const scripted = (try core.readSubtreeHistory(arena, null, .{
+        .kinds = .initOne(.post),
+        .script_visible = true,
+    }, null, null)).?;
+    try testing.expectEqual(@as(usize, 1), scripted.total);
+    try testing.expectEqualStrings("child note", scripted.entries[0].body.post.text);
+    try testing.expect(scripted.entries[0].body.post.data == null);
+
+    var abort: Latch = .{};
+    abort.set(testing.io);
+    try testing.expectError(
+        error.Canceled,
+        core.readSubtreeHistory(arena, null, .{}, &abort, null),
+    );
+    var cancel: Latch = .{};
+    cancel.set(testing.io);
+    try testing.expectError(
+        error.Canceled,
+        core.readSubtreeHistory(arena, null, .{}, null, &cancel),
+    );
+    try testing.expect((try core.readSubtreeHistory(arena, "missing", .{}, null, null)) == null);
 }
 
 test "journal-less compaction keeps data-only posts and hides them from model context" {
