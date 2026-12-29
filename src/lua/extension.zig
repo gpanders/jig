@@ -225,8 +225,6 @@ pub const Host = struct {
         const Phase = enum {
             armed,
             running,
-            /// Canceled while armed; swept on the actor thread.
-            canceled,
             /// Canceled while running; cleaned up when the posted tick finishes.
             canceling,
         };
@@ -2422,34 +2420,6 @@ pub const Host = struct {
         return false;
     }
 
-    /// Releases Lua registry references for canceled timers on the actor thread.
-    fn sweepCanceledTimers(self: *Host, state: State) void {
-        var refs: [32]i32 = undefined;
-        while (true) {
-            var count: usize = 0;
-            {
-                const guard = self.timers.lock(self.io);
-                defer guard.unlock(self.io);
-                const entries = &guard.value.entries;
-                var i: usize = 0;
-                while (i < entries.items.len and count < refs.len) {
-                    if (entries.items[i].state == .canceled) {
-                        const removed = entries.swapRemove(i);
-                        if (removed.agent_id) |owner| self.gpa.free(owner);
-                        if (removed.function != c.LUA_NOREF) {
-                            refs[count] = removed.function;
-                            count += 1;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            for (refs[0..count]) |ref| c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
-            if (count < refs.len) break;
-        }
-    }
-
     fn nextTimerDeadline(ctx: *anyopaque) ?Io.Timestamp {
         const self: *Host = @ptrCast(@alignCast(ctx));
         const guard = self.timers.lock(self.io);
@@ -2458,7 +2428,6 @@ pub const Host = struct {
         if (timers.phase != .started) return null;
         var earliest: ?Io.Timestamp = null;
         for (timers.entries.items) |timer| {
-            if (timer.state == .canceled) return Io.Timestamp.zero;
             if (timer.state != .armed) continue;
             if (earliest == null or timer.due.nanoseconds < earliest.?.nanoseconds) {
                 earliest = timer.due;
@@ -2473,7 +2442,6 @@ pub const Host = struct {
 
     fn tickTimers(ctx: *anyopaque) void {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        self.sweepCanceledTimers(self.vm.state);
         const Due = struct { id: u32, function: i32, agent_id: ?[]const u8 };
         var batch: [32]Due = undefined;
         while (true) {
@@ -5535,7 +5503,6 @@ fn createTimer(state: State, repeating: bool, owner_agent: ?[]const u8) c_int {
     const delay_ns = parseTimerDelay(state, repeating, who);
     const interval_ns: ?i96 = if (repeating) @max(delay_ns, 1) else null;
 
-    host.sweepCanceledTimers(state);
     // Register the Lua callback ref before heap-duping `owner_agent` so a Lua
     // OOM longjmp in `luaL_ref` cannot leak the Zig allocation.
     c.lua_pushvalue(state, 2);
@@ -5632,7 +5599,7 @@ fn timerCancel(state_or_null: ?State) callconv(.c) c_int {
                     _ = entries.swapRemove(idx);
                 },
                 .running => timer.state = .canceling,
-                .canceled, .canceling => {},
+                .canceling => {},
             }
             break;
         }

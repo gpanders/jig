@@ -40,7 +40,7 @@ pub const Timers = struct {
     ctx: *anyopaque,
     /// Earliest due `.awake` timestamp, or null when no timer is armed.
     next_deadline: *const fn (ctx: *anyopaque) ?Io.Timestamp,
-    /// Fires due timers and sweeps externally canceled timer state on the actor thread.
+    /// Fires due timers on the actor thread.
     tick: *const fn (ctx: *anyopaque) void,
 };
 
