@@ -823,12 +823,7 @@ fn postTokenRequest(
         const msg = extractOAuthError(arena, resp.body) orelse std.mem.trim(u8, resp.body, &std.ascii.whitespace);
         const code = @backingInt(resp.status);
         diagnostics.print("token endpoint HTTP {d}: {s}", .{ code, msg });
-        if (code == 408 or
-            code == 429 or (code >= 500 and code <= 504) or (code >= 520 and code <= 524) or code == 529)
-        {
-            return error.Transient;
-        }
-        return error.OAuth;
+        return if (http_client.isRetryable(code)) error.Transient else error.OAuth;
     }
     const RawToken = struct {
         access_token: ?[]const u8 = null,
@@ -1269,6 +1264,7 @@ const FakeOAuthServer = struct {
     omit_s256: bool = false,
     advertise_iss: bool = true,
     rotate_refresh: bool = true,
+    refresh_status: std.http.Status = .ok,
     custom_prm_only: bool = false,
     override_resource: ?[]const u8 = null,
     base_buf: [64]u8 = undefined,
@@ -1444,6 +1440,7 @@ const FakeOAuthServer = struct {
                     .{count + 1},
                 );
             try req.respond(body, .{
+                .status = self.refresh_status,
                 .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
             });
         } else {
@@ -1557,6 +1554,33 @@ fn fetchLoopbackCallback(arena: Allocator, io: Io, url: []const u8) !LoopbackRep
     var transfer: [1024]u8 = undefined;
     const body = try resp.reader(&transfer).allocRemaining(arena, .limited(16 * 1024));
     return .{ .status = status, .content_type = content_type, .cache_control = cache_control, .body = body };
+}
+
+test "a token refresh can be repeated only after a temporary HTTP error" {
+    var fake: FakeOAuthServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+    var client: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const stored: Grant = .{
+        .access = "acc-1",
+        .refresh = "ref-1",
+        .expires = 0,
+        .token_endpoint = try arena.print("{s}/token", .{fake.baseUrl()}),
+        .client_id = "dcr-client-1",
+        .token_auth_method = "none",
+    };
+    const cases = [_]struct { std.http.Status, Error }{
+        .{ .service_unavailable, error.Transient }, .{ .not_implemented, error.OAuth }, .{ .bad_request, error.OAuth },
+    };
+    for (cases) |case| {
+        fake.refresh_status, const expected = case;
+        var diagnostics: Diagnostics = .{};
+        try testing.expectError(expected, refresh(arena, &client, stored, 0, &diagnostics));
+    }
 }
 
 test "loopback callback answers with the complete page or the failed page" {

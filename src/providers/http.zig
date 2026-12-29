@@ -1407,14 +1407,7 @@ fn contextOverflow(status: std.http.Status, body: []const u8) bool {
 }
 
 fn isRetryableStatus(status: std.http.Status) bool {
-    return @backingInt(status) == 499 or isRetryableCode(@backingInt(status));
-}
-
-fn isRetryableCode(code: i64) bool {
-    return switch (code) {
-        408, 429, 500, 502, 503, 504, 520...524, 529 => true,
-        else => false,
-    };
+    return @backingInt(status) == 499 or http_client.isRetryable(@backingInt(status));
 }
 
 fn isRetryAfterStatus(status: std.http.Status) bool {
@@ -1674,7 +1667,7 @@ fn isRetryableErrorValueBounded(value: std.json.Value, depth: u8) bool {
 
 pub fn isRetryableErrorCode(code: std.json.Value) bool {
     return switch (code) {
-        .integer => |n| isRetryableCode(n),
+        .integer => |n| http_client.isRetryable(n),
         .string => |s| isRetryableErrorName(s),
         else => false,
     };

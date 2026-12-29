@@ -39,6 +39,15 @@ const assert = std.debug.assert;
 
 pub const Method = std.http.Method;
 pub const Status = std.http.Status;
+
+/// Reports whether a request that failed with the HTTP status `code` can
+/// succeed when it is sent again.
+pub fn isRetryable(code: i64) bool {
+    return switch (code) {
+        408, 429, 500, 502, 503, 504, 520...524, 529 => true,
+        else => false,
+    };
+}
 pub const Header = std.http.Header;
 pub const ResponseHead = std.http.Client.Response.Head;
 
