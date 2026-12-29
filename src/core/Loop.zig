@@ -1930,12 +1930,11 @@ pub fn main(core: *Core, root: *Session) void {
                             .run => self.answer(reply, .{ .action_run = .{ .text = json } }),
                             .options => {
                                 defer if (json.len > 0) core.gpa.free(json);
-                                const parsed = parseActionOptions(core.gpa, json) catch |err| {
+                                if (parseActionOptions(core.gpa, json)) |parsed| {
+                                    self.answer(reply, .{ .action_options = parsed });
+                                } else |err| {
                                     self.failMessage(reply, .action_failed, @errorName(err));
-                                    self.publish();
-                                    return;
-                                };
-                                self.answer(reply, .{ .action_options = parsed });
+                                }
                             },
                         },
                         .err => |msg| {

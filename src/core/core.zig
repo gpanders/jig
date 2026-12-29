@@ -16781,7 +16781,9 @@ test "hidden actions, required param validation, and action_options RPC" {
                 done: actions.Caller.Done,
             ) error{OutOfMemory}!void {
                 if (function == 100) {
-                    const text = if (std.mem.find(u8, args_json, "prev") != null)
+                    const text = if (std.mem.find(u8, args_json, "malformed") != null)
+                        "{"
+                    else if (std.mem.find(u8, args_json, "prev") != null)
                         "{\"options\":[{\"label\":\"From prev\",\"value\":\"p1\"}]," ++
                             "\"selected\":[0],\"placeholder\":\"Pick\"}"
                     else
@@ -16930,6 +16932,13 @@ test "hidden actions, required param validation, and action_options RPC" {
         try testing.expectEqualStrings("From prev", res.options[0].label);
         try testing.expectEqualStrings("\"p1\"", res.options[0].value.text);
         try testing.expectEqualSlices(u32, &.{0}, res.selected);
+
+        try testing.expectEqual(.action_failed, try harness.roundTrip(.{ .action_options = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "param.act"),
+            .param = try testing.allocator.dupe(u8, "target"),
+            .args = .{ .text = try testing.allocator.dupe(u8, "{\"malformed\":1}") },
+        } }));
 
         try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .action_options = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
