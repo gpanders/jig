@@ -577,9 +577,10 @@ fn paintPath(
     }
     const stroke_alpha = alphaByte(style.opacity * style.stroke_opacity);
     if (style.stroke and style.stroke_width > 0 and stroke_alpha > 0) {
+        const widest: f64 = @floatFromInt(8 * @max(surface.getWidth(), surface.getHeight(), 1));
         const solid: z2d.Pattern = .{ .opaque_pattern = .{ .pixel = .{ .alpha8 = .{ .a = stroke_alpha } } } };
         z2d.painter.stroke(gpa, surface, &solid, path.nodes.items, .{
-            .line_width = @max(1.2, style.stroke_width * scale),
+            .line_width = std.math.clamp(style.stroke_width * scale, 1.2, widest),
             .line_cap_mode = style.line_cap,
             .line_join_mode = style.line_join,
             .anti_aliasing_mode = .supersample_4x,
@@ -1434,6 +1435,19 @@ test "rasterizeRgba rejects empty and malformed inputs" {
             @as(?Raster, null),
             try rasterizeRgba(testing.allocator, bad, .{ 1, 2, 3 }, 16, 16),
         );
+    }
+}
+
+test "a stroke that is much wider than the icon covers it" {
+    for ([_][]const u8{ "1e4", "1e300" }) |width| {
+        const source = try testing.allocator.print(
+            "<svg viewBox=\"0 0 24 24\"><path stroke=\"red\" stroke-width=\"{s}\" d=\"M-40 -40L60 60\"/></svg>",
+            .{width},
+        );
+        defer testing.allocator.free(source);
+        const raster = (try rasterizeRgba(testing.allocator, source, .{ 1, 2, 3 }, 16, 16)).?;
+        defer testing.allocator.free(raster.pixels);
+        try testing.expectEqual(16 * 16, countCoverage(raster.pixels));
     }
 }
 
