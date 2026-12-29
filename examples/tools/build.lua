@@ -11,7 +11,7 @@ jig.tool {
   advance = function(ctx, args)
     local res, err = ctx.exec({ "make", args.target })
     if not res then return nil, err end
-    if res.code ~= 0 then return nil, res.stdout end
+    if res.code ~= 0 then return nil, res.stdout .. res.stderr end
     return res.stdout ~= "" and res.stdout or ("built " .. args.target)
   end,
 }
