@@ -366,6 +366,11 @@ pub fn hasClients(self: *Bridge) bool {
     return guard.value.count() > 0;
 }
 
+pub fn hasClientsOpaque(ctx: *anyopaque) bool {
+    const self: *Bridge = @ptrCast(@alignCast(ctx));
+    return self.hasClients();
+}
+
 pub fn notifyReload(self: *Bridge, timeout_ms: u64) void {
     self.stopping.store(true, .release);
     const snapshot = self.snapshotClients();

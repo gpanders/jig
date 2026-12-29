@@ -494,20 +494,20 @@ fn serve(
             continue;
         };
         if (resume_session) |res| if (std.mem.eql(u8, kept.id, res.id)) {
-            app.cores.first = .{ .spawned = adopted };
+            app.cores.setFirst(.{ .spawned = adopted });
         };
     };
 
-    if (app.cores.first == null) {
+    if (!app.cores.hasFirst()) {
         if (live_sock) |path| {
-            app.cores.first = .{ .live = path };
+            app.cores.setFirst(.{ .live = path });
         } else if (resume_session) |res| {
             const spawn_args = [_][]const u8{ "--session", res.id };
-            app.cores.first = .{ .spawned = app.cores.startCore(&spawn_args, res.cwd) catch |err| {
+            app.cores.setFirst(.{ .spawned = app.cores.startCore(&spawn_args, res.cwd) catch |err| {
                 _ = app.close();
                 reportErr("jig web: cannot resume session {s}: {t}\n", io, .{ res.id, err });
                 return 1;
-            } };
+            } });
         }
     }
 
@@ -784,12 +784,7 @@ pub const App = struct {
     }
 
     fn shouldExit(self: *App) bool {
-        const first = self.cores.first orelse return false;
-        if (self.cores.running()) return false;
-        return switch (first) {
-            .spawned => true,
-            .live => !self.bridge.hasClients() and !self.cores.firstLiveAlive(),
-        };
+        return self.cores.shouldExit(&self.bridge, Bridge.hasClientsOpaque);
     }
 
     fn acceptLoop(self: *App) void {
@@ -2388,7 +2383,7 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
         .sessions_root = null,
         .assets_dir = null,
     });
-    app.cores.first = .{ .live = sock_path };
+    app.cores.setFirst(.{ .live = sock_path });
     app.bridge.disconnect_grace_ms = 0;
 
     var run_task = try io.concurrent(App.run, .{&app});
@@ -2645,7 +2640,7 @@ test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" 
         .sessions_root = null,
         .assets_dir = null,
     });
-    app.cores.first = .{ .live = sock_path };
+    app.cores.setFirst(.{ .live = sock_path });
     app.bridge.disconnect_grace_ms = 0;
 
     var run_task = try io.concurrent(App.run, .{&app});

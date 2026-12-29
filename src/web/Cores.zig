@@ -387,6 +387,11 @@ pub const First = union(enum) {
     live: []const u8,
 };
 
+const CoresState = struct {
+    first: ?First = null,
+    started: std.ArrayList(*SpawnedCore) = .empty,
+};
+
 const Cores = @This();
 
 gpa: Allocator,
@@ -396,8 +401,7 @@ jig_exe: []const u8,
 base_args: []const []const u8,
 runtime_parent: []const u8,
 sessions_root: ?[]const u8,
-first: ?First = null,
-started: Locked(std.ArrayList(*SpawnedCore)) = .init(.empty),
+state: Locked(CoresState) = .init(.{}),
 // lint-ignore: J012 -- serializes core startup per session
 open_lock: Locked(void) = .init({}),
 summary_cache: Locked(session_dirs.SummaryCache) = .init(.{}),
@@ -425,17 +429,22 @@ pub fn init(
     };
 }
 
+fn takeAll(self: *Cores) std.ArrayList(*SpawnedCore) {
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    guard.value.first = null;
+    const list = guard.value.started;
+    guard.value.started = .empty;
+    return list;
+}
+
 pub fn close(self: *Cores) u8 {
     const gpa = self.gpa;
-    const list = blk: {
-        const guard = self.started.lock(self.io);
-        defer guard.unlock(self.io);
-        break :blk guard.value.toOwnedSlice(gpa) catch &.{};
-    };
-    defer gpa.free(list);
+    var list = self.takeAll();
+    defer list.deinit(gpa);
 
     var first_code: u8 = 0;
-    for (list, 0..) |core, i| {
+    for (list.items, 0..) |core, i| {
         const code = core.closeAndDestroy();
         if (i == 0) first_code = code;
     }
@@ -452,18 +461,14 @@ pub const ReloadHandover = struct {
 
 pub fn prepareReload(self: *Cores, arena: Allocator) !ReloadHandover {
     const gpa = self.gpa;
-    const list = blk: {
-        const guard = self.started.lock(self.io);
-        defer guard.unlock(self.io);
-        break :blk guard.value.toOwnedSlice(gpa) catch &.{};
-    };
-    defer gpa.free(list);
+    var list = self.takeAll();
+    defer list.deinit(gpa);
 
     var kept: std.ArrayList(KeptCore) = .empty;
     var files: std.ArrayList(Io.File) = .empty;
     errdefer for (files.items) |file| file.close(self.io);
 
-    for (list) |core| {
+    for (list.items) |core| {
         if (!core.isRunning() or core.stdin.inner == null) {
             _ = core.closeAndDestroy();
             continue;
@@ -501,9 +506,9 @@ pub fn prepareReload(self: *Cores, arena: Allocator) !ReloadHandover {
 pub fn adoptCore(self: *Cores, kept: KeptCore) !*SpawnedCore {
     const core = try SpawnedCore.adopt(self.gpa, self.io, kept, &self.changed);
     errdefer _ = core.closeAndDestroy();
-    const guard = self.started.lock(self.io);
+    const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
-    try guard.value.append(self.gpa, core);
+    try guard.value.started.append(self.gpa, core);
     return core;
 }
 
@@ -523,34 +528,75 @@ pub fn startCore(self: *Cores, extra_args: []const []const u8, cwd_path: ?[]cons
     const core = try SpawnedCore.start(self.gpa, self.io, argv.items, cwd_path, self.env, &self.changed);
     errdefer _ = core.closeAndDestroy();
     _ = try core.socketPath(arena, self.runtime_parent, 10_000);
-    const guard = self.started.lock(self.io);
+    const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
     try start_core_tw.check(.append_started);
-    try guard.value.append(self.gpa, core);
+    try guard.value.started.append(self.gpa, core);
     return core;
 }
 
-pub fn running(self: *Cores) bool {
-    const guard = self.started.lock(self.io);
+/// Sets the primary target core or live socket path. Callers must keep any `.live`
+/// slice valid for the lifetime of `Cores`.
+pub fn setFirst(self: *Cores, value: ?First) void {
+    const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
-    for (guard.value.items) |core| {
+    guard.value.first = value;
+}
+
+pub fn hasFirst(self: *Cores) bool {
+    return self.firstSnapshot() != null;
+}
+
+fn firstSnapshot(self: *Cores) ?First {
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    return guard.value.first;
+}
+
+fn anyRunning(cores: []const *SpawnedCore) bool {
+    for (cores) |core| {
         if (core.isRunning()) return true;
     }
     return false;
 }
 
-pub fn firstLiveAlive(self: *const Cores) bool {
-    const first = self.first orelse return true;
+fn running(self: *Cores) bool {
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    return anyRunning(guard.value.started.items);
+}
+
+pub fn shouldExit(
+    self: *Cores,
+    ctx: *anyopaque,
+    has_clients: *const fn (*anyopaque) bool,
+) bool {
+    const live_path: []const u8 = blk: {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        const first = guard.value.first orelse return false;
+        if (anyRunning(guard.value.started.items)) return false;
+        break :blk switch (first) {
+            .spawned => return true,
+            .live => |path| path,
+        };
+    };
+    if (has_clients(ctx) or liveAlive(self.io, live_path)) return false;
+    if (has_clients(ctx)) return false;
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const first = guard.value.first orelse return false;
+    if (anyRunning(guard.value.started.items)) return false;
     return switch (first) {
+        .live => |path| std.mem.eql(u8, path, live_path),
         .spawned => false,
-        .live => |path| liveAlive(self.io, path),
     };
 }
 
 pub fn findSpawned(self: *Cores, sid: []const u8) ?*SpawnedCore {
-    const guard = self.started.lock(self.io);
+    const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
-    for (guard.value.items) |core| {
+    for (guard.value.started.items) |core| {
         const matches = blk: {
             const state_guard = core.state.lock(self.io);
             defer state_guard.unlock(self.io);
@@ -564,7 +610,7 @@ pub fn findSpawned(self: *Cores, sid: []const u8) ?*SpawnedCore {
 
 pub fn resolveTarget(self: *Cores, arena: Allocator, sid: []const u8) !?Target {
     if (sid.len == 0) {
-        const first = self.first orelse return null;
+        const first = self.firstSnapshot() orelse return null;
         return switch (first) {
             .spawned => |core| .{ .spawned = core },
             .live => |path| .{ .live = path },
@@ -653,19 +699,19 @@ pub fn unloadSession(
     if (!session_dirs.validSessionId(sid)) return error.NotFound;
 
     const found = blk: {
-        const guard = self.started.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        for (guard.value.items, 0..) |core, idx| {
+        for (guard.value.started.items, 0..) |core, idx| {
             const matches = match: {
                 const state_guard = core.state.lock(self.io);
                 defer state_guard.unlock(self.io);
                 break :match if (state_guard.value.id) |id| std.mem.eql(u8, id, sid) else false;
             };
             if (matches) {
-                const removed = guard.value.swapRemove(idx);
-                if (self.first) |first| switch (first) {
+                const removed = guard.value.started.swapRemove(idx);
+                if (guard.value.first) |first| switch (first) {
                     .spawned => |first_core| if (first_core == removed) {
-                        self.first = null;
+                        guard.value.first = null;
                     },
                     .live => {},
                 };
@@ -686,11 +732,11 @@ pub fn unloadSession(
     if (!socketAccepts(self.io, sock)) return error.NotLoaded;
 
     {
-        const guard = self.started.lock(self.io);
+        const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
-        if (self.first) |first| switch (first) {
+        if (guard.value.first) |first| switch (first) {
             .live => |first_sock| if (std.mem.eql(u8, first_sock, sock)) {
-                self.first = null;
+                guard.value.first = null;
             },
             .spawned => {},
         };
@@ -788,7 +834,7 @@ pub fn deleteSession(self: *Cores, arena: Allocator, sid: []const u8) DeleteErro
 }
 
 fn openDefault(self: *Cores, arena: Allocator) OpenError!?[]const u8 {
-    const first = self.first orelse {
+    const first = self.firstSnapshot() orelse {
         const entries = self.collectSessions(arena, true, "") catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
@@ -1283,4 +1329,156 @@ test "web: openSession waits for a restarting core holding the journal lock" {
     const opened = try cores.openSession(arena, sid, null);
     try testing.expectEqualStrings(sid, opened.?);
     try testing.expect(bound.isSet());
+}
+
+fn noopDisconnect(_: *anyopaque, _: []const u8) void {}
+
+fn noClients(_: *anyopaque) bool {
+    return false;
+}
+
+test "Cores: concurrent unloadSession and resolveTarget do not race" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const sid = unsaved_id;
+    const sock_dir = try Io.Dir.path.join(arena, &.{ tmp.path(), sid });
+    try Io.Dir.cwd().createDirPath(io, sock_dir);
+    const sock_path = try Io.Dir.path.join(arena, &.{ sock_dir, "sock" });
+    var server = try (try runtime.unixAddress(sock_path)).listen(io, .{});
+    var server_owned = true;
+    defer if (server_owned) server.deinit(io);
+
+    var env: std.process.Environ.Map = .init(arena);
+    var cores: Cores = undefined;
+    try cores.init(testing.allocator, io, &env, "/nonexistent/jig", &.{}, tmp.path(), null);
+    defer _ = cores.close();
+    cores.setFirst(.{ .live = sock_path });
+
+    var stopped = false;
+    const StopServer = struct {
+        fn run(io_inner: Io, srv_init: Io.net.Server, did_stop: *bool) void {
+            var srv = srv_init;
+            defer srv.deinit(io_inner);
+            while (!did_stop.*) {
+                const stream = srv.accept(io_inner) catch return;
+                defer stream.close(io_inner);
+                var in_buffer: [256]u8 = undefined;
+                var reader = stream.reader(io_inner, &in_buffer);
+                var out_buffer: [256]u8 = undefined;
+                var writer = stream.writer(io_inner, &out_buffer);
+                _ = reader.interface.takeDelimiterInclusive('\n') catch continue;
+                const attach_out: protocol.Response.Outcome = .{
+                    .result = .{ .attach = .{ .snapshot = .{ .session = .{ .model = "", .cwd = "/" } } } },
+                };
+                wire.writeMessage(&writer.interface, .{ .response = .{ .id = 1, .outcome = attach_out } }) catch return;
+                writer.interface.flush() catch return;
+                _ = reader.interface.takeDelimiterInclusive('\n') catch return;
+                wire.writeMessage(
+                    &writer.interface,
+                    .{ .response = .{ .id = 2, .outcome = .{ .result = .stop } } },
+                ) catch return;
+                writer.interface.flush() catch return;
+                did_stop.* = true;
+            }
+        }
+    };
+    var serving = try io.concurrent(StopServer.run, .{ io, server, &stopped });
+    server_owned = false;
+    var serving_joined = false;
+    defer if (!serving_joined) serving.cancel(io);
+
+    var reader_started: Io.Event = .unset;
+    var done: std.atomic.Value(bool) = .init(false);
+    const Reader = struct {
+        fn run(io_inner: Io, target_cores: *Cores, started: *Io.Event, stop_flag: *const std.atomic.Value(bool)) void {
+            var reader_arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+            defer reader_arena.deinit();
+            var client_ctx: u8 = 0;
+            started.set(io_inner);
+            while (!stop_flag.load(.acquire)) {
+                _ = target_cores.resolveTarget(reader_arena.allocator(), "") catch return;
+                _ = target_cores.shouldExit(&client_ctx, noClients);
+                _ = reader_arena.reset(.retain_capacity);
+            }
+        }
+    };
+    var reader = try io.concurrent(Reader.run, .{ io, &cores, &reader_started, &done });
+    var reader_joined = false;
+    defer if (!reader_joined) {
+        done.store(true, .release);
+        reader.await(io);
+    };
+
+    reader_started.waitUncancelable(io);
+    var ctx: u8 = 0;
+    try cores.unloadSession(arena, sid, &ctx, noopDisconnect);
+    done.store(true, .release);
+    reader.await(io);
+    reader_joined = true;
+    serving.await(io);
+    serving_joined = true;
+
+    try testing.expect(stopped);
+    try testing.expect((try cores.resolveTarget(arena, "")) == null);
+}
+
+test "Cores.shouldExit returns false after unloading the first spawned session" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "s1");
+    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "s1", "sock" });
+    const addr = try runtime.unixAddress(sock_path);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+
+    const script_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "fake-core.sh" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fake-core.sh",
+        .data = fake_core_script,
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+
+    var env: std.process.Environ.Map = .init(arena);
+    var cores: Cores = undefined;
+    try cores.init(testing.allocator, io, &env, script_path, &.{}, tmp.path(), null);
+    defer _ = cores.close();
+
+    const first_core = try cores.startCore(&.{}, null);
+    cores.setFirst(.{ .spawned = first_core });
+    var ctx: u8 = 0;
+    try testing.expect(!cores.shouldExit(&ctx, noClients));
+
+    try cores.unloadSession(arena, "s1", &ctx, noopDisconnect);
+    try testing.expect(!cores.shouldExit(&ctx, noClients));
+    try testing.expect((try cores.resolveTarget(arena, "")) == null);
+
+    const exiting_core = try cores.startCore(&.{}, null);
+    cores.setFirst(.{ .spawned = exiting_core });
+    try testing.expect(!cores.shouldExit(&ctx, noClients));
+    if (exiting_core.stdin.swap(io, null)) |stdin| {
+        stdin.close(io);
+    }
+    const deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + 5_000;
+    while (exiting_core.isRunning() and Io.Clock.awake.now(io).toMilliseconds() < deadline_ms) {
+        cores.changed.waitTimeout(io, .{ .duration = .{
+            .raw = .fromMilliseconds(50),
+            .clock = .awake,
+        } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => break,
+        };
+        cores.changed.reset();
+    }
+    try testing.expect(!exiting_core.isRunning());
+    try testing.expect(cores.shouldExit(&ctx, noClients));
 }
