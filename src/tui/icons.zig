@@ -537,19 +537,21 @@ pub const Icons = struct {
         std.debug.assert(names.len >= 2);
         const first_src = self.sourceFor(names[0]) orelse return null;
         const first = (try svg.rasterizeFitRgba(self.gpa, first_src, rgb, px_w, px_h, fit)) orelse return null;
-        errdefer self.gpa.free(first.pixels);
+        var done = false;
+        defer if (!done) self.gpa.free(first.pixels);
         const extras = try self.gpa.alloc([]u8, names.len - 1);
         var built: usize = 0;
-        errdefer {
+        defer if (!done) {
             for (extras[0..built]) |frame| self.gpa.free(frame);
             self.gpa.free(extras);
-        }
-        for (names[1..], 0..) |fname, i| {
-            const src = self.sourceFor(fname) orelse return null;
+        };
+        for (names[1..], extras) |name, *frame| {
+            const src = self.sourceFor(name) orelse return null;
             const raster = (try svg.rasterizeFitRgba(self.gpa, src, rgb, px_w, px_h, fit)) orelse return null;
-            extras[i] = raster.pixels;
+            frame.* = raster.pixels;
             built += 1;
         }
+        done = true;
         return .{ .first = first.pixels, .extras = extras };
     }
 
@@ -2227,6 +2229,18 @@ test "resolveSpinner keeps regular size while resolveSpinnerRows uses compact ba
     const native_regular = (try cache.resolveSpinner(80, 0, color, &palette, cell)).?;
     const native_compact = (try cache.resolveSpinnerRows(80, 0, 1, color, &palette, cell)).?;
     try testing.expect(native_regular.id != native_compact.id);
+}
+
+test "a spinner with an unusable frame has no animation" {
+    const palette: vaxis.Palette = .{};
+    const cell: vxfw.Size = .{ .width = 12, .height = 24 };
+    for ([_]?[]const u8{ null, "<not-svg/>" }) |source| {
+        var cache: Icons = .init(testing.allocator);
+        defer cache.deinit();
+        cache.native_animation = true;
+        _ = try cache.configure(true, &.{.{ .name = "spinner-3", .source = source }});
+        try testing.expectEqual(null, try cache.resolveSpinner(80, 0, .{ .rgb = .{ 1, 2, 3 } }, &palette, cell));
+    }
 }
 
 test "horizontal context pill icons rasterize monotonically from left to right without colliding with pill endcaps" {
