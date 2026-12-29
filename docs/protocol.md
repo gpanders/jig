@@ -27,7 +27,7 @@ On a Unix socket, the first request must fit within 1 MiB including the newline.
 
 ## Attach and load the conversation
 
-Send these requests in order. Wait for each response before sending the next request.
+Send these requests in order. If you already have the session ID, you can send all three without waiting for the responses. If `attach` fails, ignore everything that the core sends for the other two requests.
 
 1. Register the UI. Always send the protocol version.
 
