@@ -3460,9 +3460,7 @@ fn returnedBody(
             return tools.content.plainBody(arena, text) catch outOfMemory(state);
         },
         c.LUA_TTABLE => {
-            if (lua_parts.isList(state, abs)) return lua_parts.read(state, arena, abs, who);
-            const spans = lua_ui.readTextSegment(state, arena, abs, who);
-            return tools.content.segmentsBody(arena, spans) catch outOfMemory(state);
+            return lua.read(state, lua_parts.Body, arena, abs, .{ .setting = who }).parts;
         },
         else => lua.raise(state, who ++ " must return text, body parts, or nil", .{}),
     }
@@ -3488,7 +3486,7 @@ fn returnedContent(
             const text = arena.dupe(u8, lua.string(state, index).?) catch outOfMemory(state);
             return tools.content.role(arena, text, role) catch outOfMemory(state);
         },
-        c.LUA_TTABLE => return lua_ui.readTextSegment(state, arena, c.lua_absindex(state, index), who),
+        c.LUA_TTABLE => return lua.read(state, lua_ui.Segment, arena, index, .{ .setting = who }).spans,
         else => lua.raise(state, who ++ " must return text or nil", .{}),
     }
 }
@@ -6024,36 +6022,12 @@ fn uiAction(state_or_null: ?State) callconv(.c) c_int {
         else => lua.raise(state, "jig.ui.action: args must be a table or nil", .{}),
     };
     const work = host.job();
-    var target: ?u32 = if (work) |active| active.peer else null;
+    const Fields = struct { ui: ?u32 = null, execute: ?lua.Callable = null };
     c.lua_settop(state, 3);
-    c.lua_pushnil(state);
+    const options = lua.read(state, ?Fields, arena, 3, .{ .call = "jig.ui.action" }) orelse Fields{};
+    const target = options.ui orelse if (work) |active| active.peer else null;
+    if (options.execute == null) c.lua_pushnil(state) else _ = c.lua_getfield(state, 3, "execute");
     const execute = c.lua_gettop(state);
-    switch (c.lua_type(state, 3)) {
-        c.LUA_TNIL => {},
-        c.LUA_TTABLE => {
-            c.lua_pushnil(state);
-            while (c.lua_next(state, 3) != 0) {
-                const key = if (c.lua_type(state, -2) == c.LUA_TSTRING) lua.string(state, -2).? else "";
-                if (std.mem.eql(u8, key, "ui")) {
-                    var is_int: c_int = 0;
-                    const raw = c.lua_tointegerx(state, -1, &is_int);
-                    if (is_int == 0 or raw < 0 or raw > std.math.maxInt(u32)) {
-                        lua.raise(state, "jig.ui.action: ui must be the id of a UI", .{});
-                    }
-                    target = @intCast(raw);
-                } else if (std.mem.eql(u8, key, "execute")) {
-                    if (c.lua_type(state, -1) != c.LUA_TFUNCTION) {
-                        lua.raise(state, "jig.ui.action: execute must be a function", .{});
-                    }
-                    c.lua_copy(state, -1, execute);
-                } else {
-                    lua.raise(state, "jig.ui.action: unknown option {s}", .{key});
-                }
-                c.lua_settop(state, -2);
-            }
-        },
-        else => lua.raise(state, "jig.ui.action: options must be a table or nil", .{}),
-    }
 
     const call = if (host.core.run_ui_action) |run|
         run(host.core.ctx, target, ui_name, action_name, args_json, host.uiResultHandler())
@@ -6470,11 +6444,7 @@ fn uiSurfacesSet(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const arena = host.jobArena();
     const id = lua_ui.checkSurfaceId(state, 1, "jig.ui.surfaces.set");
-    const opts = lua_ui.parseSurfaceOptions(state, 3, "jig.ui.surfaces.set");
-    const spec: ?tools.Runtime.SurfaceSpec = if (c.lua_isnoneornil(state, 2))
-        null
-    else
-        lua_ui.readSurfaceSpec(state, arena, 2, opts);
+    const spec = lua_ui.readSurfaceSpec(state, arena);
     const set = host.core.surfaces_set orelse lua.raise(state, "jig.ui.surfaces.set: unavailable", .{});
     set(host.core.ctx, id, spec) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
@@ -6566,7 +6536,7 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
 
     _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_dialogs);
     c.lua_createtable(state, 0, 5);
-    c.lua_pushvalue(state, spec.items_index);
+    c.lua_pushvalue(state, 3);
     c.lua_setfield(state, -2, "items");
     if (asker.len > 0) setString(state, "agent", asker);
     c.lua_pushboolean(state, @intFromBool(blocks_agent));
@@ -8247,8 +8217,7 @@ fn readNotifyContent(state: State, arena: Allocator) tools.content.Bundle {
     return switch (c.lua_type(state, 1)) {
         c.LUA_TNIL, c.LUA_TNONE => .{},
         c.LUA_TTABLE => if (c.lua_rawlen(state, 1) > 0) blk: {
-            const spans = lua_ui.readTextSegment(state, arena, 1, "jig.notify");
-            const block = tools.content.Block.init(arena, spans) catch outOfMemory(state);
+            const block = lua.read(state, lua_ui.Title, arena, 1, .{ .setting = "jig.notify: content" }).block;
             const entries = arena.dupe(tools.content.Bundle.Entry, &.{
                 .{ .mime = tools.content.mime_segments, .value = .{ .segments = block } },
             }) catch outOfMemory(state);
@@ -10355,7 +10324,7 @@ test "a render function that fails shows as a tool without one, with a notice" {
         try testing.expectEqualStrings("ok", t.call("odd", "{}").body[0].bundle.plain().?);
         try testing.expectStringStartsWith(t.lastNotice(), "the tool odd failed in renderresult: ");
         try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "styled", "{}")).?.summary[0].text);
-        try testing.expectStringEndsWith(t.lastNotice(), "a span has an unknown attribute blink");
+        try testing.expectStringEndsWith(t.lastNotice(), "[1][2]: unknown field blink");
         try testing.expectEqual(5, t.host.notices.items.len);
 
         const streaming_broken = (try made.renderCall(arena, .{ .partial = true }, "broken", "{}")).?;
@@ -15154,7 +15123,12 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         \\assert(tabs[1].parts[1].id == "arch" and tabs[1].parts[1].layout == nil)
         \\assert(tabs[1].parts[1].parts[1].fold == "collapsed")
         \\assert(tabs[1].parts[2].id == "code" and tabs[1].parts[2].layout == nil)
+        \\jig.ui.surfaces.set("reader", { body = { { title = "x", audience = { "ui" } } } })
+        \\jig.ui.surfaces.set("reader", { body = jig.ui.surfaces.get("reader").body })
+        \\assert(jig.ui.surfaces.get("reader").body[1].audience[1] == "ui")
+        \\jig.ui.surfaces.set("reader", nil)
     );
+    const input = "jig.ui.surfaces.set: body[1].bundle." ++ tools.content.mime_input;
     const wrong = [_]struct { []const u8, []const u8 }{
         .{ "jig.ui.surfaces.get(1)", "jig.ui.surfaces.get: id must be a string" },
         .{ "jig.ui.surfaces.set('', { body = 'x' })", "jig.ui.surfaces.set: id must be a non-empty string" },
@@ -15167,62 +15141,67 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         .{ "jig.ui.surfaces.set('a', {})", "jig.ui.surfaces.set: body is required" },
         .{
             "jig.ui.surfaces.set('a', { body = { { fold = 'collapsed', bundle = {} } } })",
-            "jig.ui.surfaces.set: a part with fold needs a title",
+            "jig.ui.surfaces.set: body[1]: a part with fold needs a title",
+        },
+        .{ "jig.ui.surfaces.set('a', { body = 'x', name = 'y' })", "jig.ui.surfaces.set: unknown field name" },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', folded = true } } })",
+            "jig.ui.surfaces.set: body[1]: unknown field folded",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', fold = 'shut' } } })",
-            "jig.ui.surfaces.set: fold must be \"collapsed\" or \"expanded\"",
+            "jig.ui.surfaces.set: body[1].fold must be one of collapsed, expanded",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', layout = 'grid' } } })",
-            "jig.ui.surfaces.set: layout must be \"stack\" or \"tabs\"",
+            "jig.ui.surfaces.set: body[1].layout must be one of stack, tabs",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { layout = 'tabs' } } })",
-            "jig.ui.surfaces.set: a part with layout \"tabs\" needs at least one child part",
+            "jig.ui.surfaces.set: body[1]: a part with layout \"tabs\" needs at least one child part",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { layout = 'tabs', parts = {} } } })",
-            "jig.ui.surfaces.set: a part with layout \"tabs\" needs at least one child part",
+            "jig.ui.surfaces.set: body[1]: a part with layout \"tabs\" needs at least one child part",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { layout = 'tabs'," ++
                 " parts = { { bundle = { ['text/plain'] = 'x' } } } } } })",
-            "jig.ui.surfaces.set: each child of a tabs part needs a title",
+            "jig.ui.surfaces.set: body[1]: each child of a tabs part needs a title",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { layout = 'tabs'," ++
                 " parts = { { title = 'A', fold = 'collapsed', bundle = { ['text/plain'] = 'x' } } } } } })",
-            "jig.ui.surfaces.set: a direct child of a tabs part cannot have fold",
+            "jig.ui.surfaces.set: body[1]: a direct child of a tabs part cannot have fold",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', parts = { { id = 'p', title = 'y' }," ++
                 " { id = 'p', title = 'z' } } } } })",
-            "jig.ui.surfaces.set: part id p is repeated",
+            "jig.ui.surfaces.set: body[1].parts[2].id is p, as in an earlier part",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', id = 1 } } })",
-            "jig.ui.surfaces.set: a part id must be a non-empty string of valid UTF-8",
+            "jig.ui.surfaces.set: body[1].id must be a non-empty string",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { parts = { { title = 'y' } } } } })",
-            "jig.ui.surfaces.set: a part needs a title, a bundle, actions, or layout = \"tabs\"",
+            "jig.ui.surfaces.set: body[1]: a part needs a title, a bundle, actions, or layout = \"tabs\"",
         },
         .{
             "local p = { title = 'x' } p.parts = { p } jig.ui.surfaces.set('a', { body = { p } })",
-            "jig.ui.surfaces.set: parts are nested more than 16 levels deep",
+            "parts[1].parts is nested more than 16 levels deep",
         },
         .{
             "jig.ui.surfaces.set('a', { title = 'hi\\0', body = 'x' })",
-            "jig.ui.surfaces.set: title must be valid UTF-8 without NUL bytes",
+            "jig.ui.surfaces.set: title must be text without NUL bytes",
         },
         .{
             "jig.ui.surfaces.set('a', { body = 'hi\\0' })",
-            "jig.ui.surfaces.set: body must be valid UTF-8 without NUL bytes",
+            "jig.ui.surfaces.set: body must be text without NUL bytes",
         },
         .{
             "jig.ui.surfaces.set('a', { body = '\\255' })",
-            "jig.ui.surfaces.set: body must be valid UTF-8 without NUL bytes",
+            "jig.ui.surfaces.set: body must be valid UTF-8",
         },
         .{
             "jig.ui.surfaces.set('a', { body = string.rep('x', 5 * 1024 * 1024 + 1) })",
@@ -15232,7 +15211,7 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
             "jig.ui.surfaces.set('a', { body = 'x', data = string.rep('y', 5 * 1024 * 1024 + 1) })",
             "jig.ui.surfaces.set: data exceeds the 5 MB limit",
         },
-        .{ "jig.ui.surfaces.set('a', { body = 'x' }, { extra = true })", "jig.ui.surfaces.set: unknown option extra" },
+        .{ "jig.ui.surfaces.set('a', { body = 'x' }, { extra = true })", "jig.ui.surfaces.set: unknown field extra" },
         .{
             "jig.ui.surfaces.set('a', { body = 'x' }, { open = 'yes' })",
             "jig.ui.surfaces.set: open must be a boolean",
@@ -15243,173 +15222,178 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = 'bad' } } })",
-            "jig.ui.surfaces.set: actions must be a list of tables",
+            "jig.ui.surfaces.set: body[1].actions must be a list",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { name = 'foo' } } } })",
-            "jig.ui.surfaces.set: actions must be a list of tables",
+            "jig.ui.surfaces.set: body[1].actions must be a list without names or gaps",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { 'bad' } } } })",
-            "jig.ui.surfaces.set: part action 1 must be a table",
+            "jig.ui.surfaces.set: body[1].actions[1] must be a table",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { {} } } } })",
-            "jig.ui.surfaces.set: part action 1 name must be a non-empty string",
+            "jig.ui.surfaces.set: body[1].actions[1].name is required",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { " ++
                 "{ name = string.rep('a', 129) } } } } })",
-            "jig.ui.surfaces.set: part action 1 name exceeds 128 bytes",
+            "jig.ui.surfaces.set: body[1].actions[1].name exceeds 128 bytes",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { " ++
                 "{ name = 'ok', label = string.rep('b', 129) } } } } })",
-            "jig.ui.surfaces.set: part action 1 label exceeds 128 bytes",
+            "jig.ui.surfaces.set: body[1].actions[1].label exceeds 128 bytes",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { " ++
                 "{ name = 'ok', icon = string.rep('c', 65) } } } } })",
-            "jig.ui.surfaces.set: part action 1 icon exceeds 64 bytes",
+            "jig.ui.surfaces.set: body[1].actions[1].icon exceeds 64 bytes",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { " ++
                 "{ name = 'ok', args = { big = string.rep('z', 65 * 1024) } } } } } })",
-            "jig.ui.surfaces.set: part action 1 args exceeds 64 KB",
+            "jig.ui.surfaces.set: body[1].actions[1].args exceeds 64 KB",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { { name = 'a\\nb' } } } } })",
-            "jig.ui.surfaces.set: part action 1 name must be valid UTF-8 without control characters",
+            "jig.ui.surfaces.set: body[1].actions[1].name must not contain control characters",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { { name = 'ok', extra = 1 } } } } })",
-            "jig.ui.surfaces.set: part action 1 has unknown field extra",
+            "jig.ui.surfaces.set: body[1].actions[1]: unknown field extra",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { { name = 'ok', args = 'str' } } } } })",
-            "jig.ui.surfaces.set: part action 1 args must be a table",
+            "jig.ui.surfaces.set: body[1].actions[1].args must be a table",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = { " ++
                 "{ name = 'ok', args = { fn = function() end } } } } } })",
-            "jig.ui.surfaces.set: part action 1 args:",
+            "jig.ui.surfaces.set: body[1].actions[1].args:",
         },
         .{
             "local a = {} for i = 1, 17 do a[i] = { name = 'act' .. i } end " ++
                 "jig.ui.surfaces.set('a', { body = { { title = 'x', actions = a } } })",
-            "jig.ui.surfaces.set: a part may have at most 16 actions",
+            "jig.ui.surfaces.set: body[1]: a part may have at most 16 actions",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = 'bad' } } } })",
-            "jig.ui.surfaces.set: input part must be a table",
+            input ++ " must be a table",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = {} } } } })",
-            "jig.ui.surfaces.set: input action must be a non-empty string",
+            input ++ ".action is required",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = '  ' } } } } })",
-            "jig.ui.surfaces.set: input action must be a non-empty string",
+            input ++ ".action must be a non-empty string",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = string.rep('a', 129) } } } } })",
-            "jig.ui.surfaces.set: input action exceeds 128 bytes",
+            input ++ ".action exceeds 128 bytes",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'a\\nb' } } } } })",
-            "jig.ui.surfaces.set: input action must be valid UTF-8 without control characters",
+            input ++ ".action must not contain control characters",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', extra = 1 } } } } })",
-            "jig.ui.surfaces.set: input part has unknown field extra",
+            input ++ ": unknown field extra",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', placeholder = string.rep('p', 257) } } } } })",
-            "jig.ui.surfaces.set: input placeholder exceeds 256 bytes",
+            input ++ ".placeholder exceeds 256 bytes",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', placeholder = 'a\\tb' } } } } })",
-            "jig.ui.surfaces.set: input placeholder must be valid UTF-8 without control characters",
+            input ++ ".placeholder must not contain control characters",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', label = string.rep('l', 65) } } } } })",
-            "jig.ui.surfaces.set: input label exceeds 64 bytes",
+            input ++ ".label exceeds 64 bytes",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', icon = string.rep('i', 65) } } } } })",
-            "jig.ui.surfaces.set: input icon exceeds 64 bytes",
+            input ++ ".icon exceeds 64 bytes",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', icon = 'a\\nb' } } } } })",
-            "jig.ui.surfaces.set: input icon must be valid UTF-8 without control characters",
+            input ++ ".icon must not contain control characters",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', value = string.rep('v', 4097) } } } } })",
-            "jig.ui.surfaces.set: input value exceeds 4096 bytes",
+            input ++ ".value exceeds 4096 bytes",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', value = '\\255' } } } } })",
-            "jig.ui.surfaces.set: input value must be valid UTF-8",
+            input ++ ".value must be valid UTF-8",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', field = '' } } } } })",
-            "jig.ui.surfaces.set: input field must be a non-empty string",
+            input ++ ".field must be a non-empty string",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', field = '   ' } } } } })",
-            "jig.ui.surfaces.set: input field must be a non-empty string",
+            input ++ ".field must be a non-empty string",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', value = 'a\\0b' } } } } })",
-            "jig.ui.surfaces.set: input value must be valid UTF-8 without control characters",
+            input ++ ".value must not contain control characters",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', field = string.rep('f', 65) } } } } })",
-            "jig.ui.surfaces.set: input field exceeds 64 bytes",
+            input ++ ".field exceeds 64 bytes",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', args = 'bad' } } } } })",
-            "jig.ui.surfaces.set: input args must be a table",
+            input ++ ".args must be a table",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', args = { 1, 2 } } } } } })",
-            "jig.ui.surfaces.set: input args must be a JSON object",
+            input ++ ": args must be a JSON object",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', " ++
                 "args = { big = string.rep('z', 65 * 1024) } } } } } })",
-            "jig.ui.surfaces.set: input args exceeds 64 KB",
+            input ++ ".args exceeds 64 KB",
         },
         .{
             "jig.ui.surfaces.set('a', { body = { { bundle = { " ++
                 "['application/vnd.jig.input+json'] = { action = 'ok', args = { fn = function() end } } } } } })",
-            "jig.ui.surfaces.set: input args:",
+            input ++ ".args:",
         },
     };
+    var mismatches: usize = 0;
     for (wrong) |case| {
         try t.load(case[0]);
-        try testing.expect(std.mem.find(u8, t.lastNotice(), case[1]) != null);
+        if (std.mem.find(u8, t.lastNotice(), case[1]) == null) {
+            std.debug.print("want: {s}\ngot: {s}\n", .{ case[1], t.lastNotice() });
+            mismatches += 1;
+        }
     }
+    try testing.expectEqual(0, mismatches);
     var drained = store.drainPending();
     defer {
         for (drained.items) |ch| ch.deinit(testing.allocator);
@@ -16622,25 +16606,38 @@ test "a dialog that jig cannot read is an error that says why" {
         const wrong = [_]struct { []const u8, []const u8 }{
             .{
                 "jig.ui.dialog { items = { { options = { true } } } }",
-                "jig.ui.dialog: option 1 of item 1 must be a string or a table with label",
+                "jig.ui.dialog: items[1].options[1] must be a string or a table",
             },
             .{
                 "jig.ui.dialog { items = { { text = true, options = {} } } }",
-                "jig.ui.dialog: a text must be a string, a span or a list of spans",
+                "jig.ui.dialog: items[1].text must be a string, a span, or a list of spans",
             },
             .{
                 "jig.ui.dialog { items = { { options = {} } }, execute = 1 }",
                 "jig.ui.dialog: execute must be a function",
             },
-            .{ "jig.ui.dialog {}", "jig.ui.dialog: items must be a list" },
-            .{ "jig.ui.dialog { items = {} }", "jig.ui.dialog: a dialog needs an item" },
-            .{ "jig.ui.dialog { items = { { options = {} }, 2 } }", "jig.ui.dialog: item 2 must be a table" },
-            .{ "jig.ui.dialog { items = { {} } }", "jig.ui.dialog: item 1 needs a list of options" },
+            .{ "jig.ui.dialog {}", "jig.ui.dialog: items is required" },
+            .{ "jig.ui.dialog { items = {} }", "jig.ui.dialog: items must not be empty" },
+            .{ "jig.ui.dialog { items = { { options = {} }, 2 } }", "jig.ui.dialog: items[2] must be a table" },
+            .{ "jig.ui.dialog { items = { {} } }", "jig.ui.dialog: items[1].options is required" },
             .{ "jig.ui.dialog { items = { {} }, activity = true }", "jig.ui.dialog: activity must be a string" },
             .{
                 "jig.ui.dialog { items = { { options = { { label = 'a', input = 1 } } } } }",
-                "jig.ui.dialog: an option: input must be a boolean or a table",
+                "jig.ui.dialog: items[1].options[1].input must be a boolean or a table",
             },
+            .{
+                "jig.ui.dialog { items = { { options = { 'a' }, selected = 2 } } }",
+                "jig.ui.dialog: items[1]: selected must be the number of an option",
+            },
+            .{
+                "jig.ui.dialog { items = { { options = { 'a' }, selected = { 1, 0 } } } }",
+                "jig.ui.dialog: items[1]: selected must be the number of an option",
+            },
+            .{
+                "jig.ui.dialog { items = { { options = { { label = 'a', details = 'b' } } } } }",
+                "jig.ui.dialog: items[1].options[1]: unknown field details",
+            },
+            .{ "jig.ui.action('tui.x', nil, { id = 1 })", "jig.ui.action: unknown field id" },
             .{
                 "local d = jig.ui.dialog { items = { { options = { 'a' } } } }; d.id = -1; d:close()",
                 "the handle of a dialog is needed, as in dialog:close()",
@@ -16929,7 +16926,7 @@ test "the dialogs of jig send their semantic shape and activity to the UI" {
             \\jig.ui.dialog {
             \\  items = {
             \\    { options = { { label = "Name", input = { value = "v", placeholder = "p" } } } },
-            \\    { options = { "x", "y", "z" }, multiple = true, selected = { 3, 9, 1 } },
+            \\    { options = { "x", "y", "z" }, multiple = true, selected = { 3, 1 } },
             \\  },
             \\  execute = yes,
             \\}

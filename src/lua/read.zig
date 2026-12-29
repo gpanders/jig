@@ -249,6 +249,21 @@ pub const Function = struct {
     }
 };
 
+/// A Lua function that stays in its table. The caller gets it from there.
+pub const Callable = struct {
+    pub fn fromLua(reader: *Reader, path: *const Path, index: c_int) Callable {
+        if (c.lua_type(reader.state, index) != c.LUA_TFUNCTION) reader.mustBe(path, "a function");
+        return .{};
+    }
+};
+
+/// Any value, which stays in its table.
+pub const Any = struct {
+    pub fn fromLua(_: *Reader, _: *const Path, _: c_int) Any {
+        return .{};
+    }
+};
+
 /// A string with any bytes, such as a path or binary data.
 pub const Bytes = struct {
     bytes: []const u8,

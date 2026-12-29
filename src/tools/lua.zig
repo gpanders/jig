@@ -2467,13 +2467,9 @@ const Runner = struct {
         const state = raw.?;
         const self = fromUpvalue(state);
         const id = lua_ui.checkSurfaceId(state, 1, "jig.ui.surfaces.set");
-        const opts = lua_ui.parseSurfaceOptions(state, 3, "jig.ui.surfaces.set");
         _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const arena = self.scratch.allocator();
-        const spec: ?tools.Runtime.SurfaceSpec = if (lua.c.lua_isnoneornil(state, 2))
-            null
-        else
-            lua_ui.readSurfaceSpec(state, arena, 2, opts);
+        const spec = lua_ui.readSurfaceSpec(state, arena);
         const rt = self.ctx.runtime orelse lua.raise(state, "jig.ui.surfaces.set: unavailable", .{});
         rt.surfacesSet(id, spec) catch |err| switch (err) {
             error.OutOfMemory => lua.outOfMemory(state),
@@ -2557,7 +2553,7 @@ const Runner = struct {
         };
         _ = lua.c.lua_rawgeti(state, lua.c.LUA_REGISTRYINDEX, self.open_dialogs_ref);
         lua.c.lua_createtable(state, 0, 2);
-        lua.c.lua_pushvalue(state, spec.items_index);
+        lua.c.lua_pushvalue(state, 3);
         lua.c.lua_setfield(state, -2, "items");
         if (spec.has_fn) {
             lua.c.lua_pushvalue(state, 2);
