@@ -127,11 +127,13 @@ pub const Builder = struct {
     edges: std.ArrayList(Edge) = .empty,
     groups: std.ArrayList(Group) = .empty,
     classes: std.ArrayList(Class) = .empty,
+    assignments: std.ArrayList(Assignment) = .empty,
     stack: [group_depth_max]Open = undefined,
     depth: u8 = 0,
     overflowed: bool = false,
 
     const Class = struct { name: []const u8, role: Role };
+    const Assignment = struct { id: []const u8, class: []const u8 };
     const Open = struct { group: u16, region: ?u16 = null };
 
     pub const NodeSpec = struct {
@@ -172,14 +174,13 @@ pub const Builder = struct {
     /// Returns the node that `spec` names. Creates it in the current group
     /// when it does not exist.
     pub fn ensureNode(self: *Builder, spec: NodeSpec) Allocator.Error!?u16 {
-        const role: ?Role = if (spec.class) |class| self.resolveClass(class) else null;
+        if (spec.class) |class| try self.assignments.append(self.arena, .{ .id = spec.id, .class = class });
         if (self.findNode(spec.id)) |index| {
             const node = &self.nodes.items[index];
             if (spec.lines) |lines| {
                 node.lines = lines;
                 node.shape = spec.shape;
             }
-            if (role) |value| node.role = value;
             if (node.group == null) node.group = self.currentGroup();
             return index;
         }
@@ -191,7 +192,6 @@ pub const Builder = struct {
             .id = spec.id,
             .lines = spec.lines orelse try self.arena.dupe([]const u8, &.{spec.id}),
             .shape = spec.shape,
-            .role = role orelse .normal,
             .group = self.currentGroup(),
         });
         return @intCast(self.nodes.items.len - 1);
@@ -270,7 +270,7 @@ pub const Builder = struct {
         } else if (lex.consumeKeyword(statement, "classDef")) |rest| {
             try self.defineClass(lex.trimSpace(rest));
         } else if (lex.consumeKeyword(statement, "class")) |rest| {
-            self.assignClass(lex.trimSpace(rest));
+            try self.assignClass(lex.trimSpace(rest));
         } else if (lex.consumeKeyword(statement, "click")) |rest| {
             self.setLink(lex.trimSpace(rest));
         } else {
@@ -287,16 +287,21 @@ pub const Builder = struct {
         try self.classes.append(self.arena, .{ .name = name, .role = role });
     }
 
-    fn assignClass(self: *Builder, rest: []const u8) void {
+    fn assignClass(self: *Builder, rest: []const u8) Allocator.Error!void {
         const split = std.mem.findLastAny(u8, rest, " \t") orelse return;
-        const role = self.resolveClass(rest[split + 1 ..]) orelse return;
         var ids = std.mem.splitScalar(u8, rest[0..split], ',');
         while (ids.next()) |raw| {
-            const id = lex.trimSpace(raw);
-            if (self.findNode(id)) |node| {
-                self.nodes.items[node].role = role;
-            } else if (self.findGroup(id)) |group| {
+            try self.assignments.append(self.arena, .{ .id = lex.trimSpace(raw), .class = rest[split + 1 ..] });
+        }
+    }
+
+    fn applyClasses(self: *Builder) void {
+        for (self.assignments.items) |assignment| {
+            const role = self.resolveClass(assignment.class) orelse continue;
+            if (self.findGroup(assignment.id)) |group| {
                 self.groups.items[group].role = role;
+            } else if (self.findNode(assignment.id)) |node| {
+                self.nodes.items[node].role = role;
             }
         }
     }
@@ -311,9 +316,11 @@ pub const Builder = struct {
     }
 
     /// Returns the graph, or null when it is empty or exceeds a limit. An edge
-    /// that names a group connects to the group, wherever the group is defined.
+    /// that names a group connects to the group, and a class applies to its nodes
+    /// and groups, wherever each is defined.
     pub fn finish(self: *Builder) Allocator.Error!?Graph {
         if (self.overflowed or self.nodes.items.len == 0) return null;
+        self.applyClasses();
         const ends = try self.arena.alloc(End, self.nodes.items.len);
         var kept: u16 = 0;
         for (self.nodes.items, ends) |node, *end| {

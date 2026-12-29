@@ -510,6 +510,30 @@ test "a flowchart has chained edges, inline labels, classes, and front matter" {
     try testing.expectEqual(Role.added, parsed.nodes[2].role);
 }
 
+test "a class can be defined and assigned before or after its nodes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parseTest(arena.allocator(),
+        \\flowchart TB
+        \\  class C late
+        \\  A:::late --> B --> C
+        \\  subgraph g[Group]
+        \\    D
+        \\  end
+        \\  subgraph plain
+        \\    E
+        \\  end
+        \\  D --> plain
+        \\  class plain normal
+        \\  class B,g late
+        \\  classDef late fill:red
+    );
+    for (parsed.nodes[0..3]) |node| try testing.expectEqual(Role.removed, node.role);
+    try testing.expectEqual(Role.normal, parsed.nodes[3].role);
+    try testing.expectEqual(Role.removed, parsed.groups[0].role);
+    try testing.expectEqual(Role.normal, parsed.groups[1].role);
+}
+
 test "an edge to a subgraph connects to the subgraph" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
