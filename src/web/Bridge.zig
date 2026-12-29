@@ -7,12 +7,12 @@ const Allocator = std.mem.Allocator;
 
 const Locked = @import("../base/locked.zig").Locked;
 const tripwire = @import("../base/tripwire.zig");
+const wire = @import("../protocol/wire.zig");
 const runtime = @import("../runtime/runtime.zig");
 const helpers = @import("../testing.zig");
 const Cores = @import("Cores.zig");
 
 const max_queued_events: usize = 16_384;
-const max_core_line_bytes: usize = 64 * 1024 * 1024;
 
 pub const Event = union(enum) {
     hello: []u8,
@@ -185,11 +185,8 @@ pub const Client = struct {
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
 
-        while (true) {
-            line.clearRetainingCapacity();
-            _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(max_core_line_bytes)) catch break;
-            _ = reader.interface.takeByte() catch break;
-            const trimmed = std.mem.trimEnd(u8, line.written(), "\r");
+        while (wire.readLine(&reader.interface, &line, wire.max_line_bytes) catch null) |text| {
+            const trimmed = std.mem.trimEnd(u8, text, "\r");
             if (trimmed.len == 0) continue;
             if (!self.awaitRoom()) break;
             const copy = self.gpa.dupe(u8, trimmed) catch continue;

@@ -14,7 +14,6 @@ const runtime = @import("../runtime/runtime.zig");
 const helpers = @import("../testing.zig");
 const child_process = @import("child.zig");
 
-pub const max_line_bytes: usize = 64 << 20;
 pub const default_rpc_timeout_ms: u64 = 10_000;
 pub const default_start_timeout_ms: u64 = 15_000;
 const start_poll_ms: u64 = 25;
@@ -250,7 +249,8 @@ pub const Conn = struct {
         return id;
     }
 
-    /// Reads one raw JSON line (without trailing newline). Returns null on EOF.
+    /// Reads one raw JSON line without its line break. Returns false when there
+    /// are no more complete lines.
     pub fn readLine(self: *Conn, out: *Io.Writer.Allocating, timeout_ms: ?u64) CallError!bool {
         out.clearRetainingCapacity();
         var timed_out: std.atomic.Value(bool) = .init(false);
@@ -278,23 +278,13 @@ pub const Conn = struct {
         out: *Io.Writer.Allocating,
         timed_out: *const std.atomic.Value(bool),
     ) CallError!bool {
-        _ = self.reader.interface.streamDelimiterLimit(
-            &out.writer,
-            '\n',
-            .limited(max_line_bytes),
-        ) catch |err| switch (err) {
-            error.StreamTooLong => return error.ProtocolError,
-            error.WriteFailed => return error.OutOfMemory,
-            error.ReadFailed => return if (timed_out.load(.acquire)) error.Timeout else error.Disconnected,
+        const text = wire.readLine(&self.reader.interface, out, wire.max_line_bytes) catch |err| return switch (err) {
+            error.LineTooLong => error.ProtocolError,
+            error.OutOfMemory => error.OutOfMemory,
+            error.ReadFailed => if (timed_out.load(.acquire)) error.Timeout else error.Disconnected,
         };
-        _ = self.reader.interface.takeByte() catch |err| switch (err) {
-            error.EndOfStream => {
-                if (timed_out.load(.acquire)) return error.Timeout;
-                return out.written().len > 0;
-            },
-            error.ReadFailed => return if (timed_out.load(.acquire)) error.Timeout else error.Disconnected,
-        };
-        return true;
+        if (text == null and timed_out.load(.acquire)) return error.Timeout;
+        return text != null;
     }
 
     /// Reads and parses one protocol delivery. Returns null on clean EOF.

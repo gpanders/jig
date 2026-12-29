@@ -28,6 +28,31 @@ pub const ReadError = error{
     OutOfMemory,
 };
 
+/// The longest line that a client and a core accept from each other.
+pub const max_line_bytes: usize = 64 << 20;
+
+/// Reads the next line of `in` into `line` and returns it without its line
+/// break, or null when `in` has no more lines. Drops a last line that has no
+/// line break, because it was cut. Fails with `error.LineTooLong` when the
+/// line is longer than `max_bytes`, and leaves the rest of it unread.
+pub fn readLine(
+    in: *std.Io.Reader,
+    line: *std.Io.Writer.Allocating,
+    max_bytes: usize,
+) error{ ReadFailed, OutOfMemory, LineTooLong }!?[]const u8 {
+    line.clearRetainingCapacity();
+    _ = in.streamDelimiterLimit(&line.writer, '\n', .limited(max_bytes + 1)) catch |err| switch (err) {
+        error.ReadFailed => return error.ReadFailed,
+        error.WriteFailed => return error.OutOfMemory,
+        error.StreamTooLong => return error.LineTooLong,
+    };
+    _ = in.takeByte() catch |err| switch (err) {
+        error.ReadFailed => return error.ReadFailed,
+        error.EndOfStream => return null,
+    };
+    return line.written();
+}
+
 /// Writes one request as one line, without its sender: the channel that the
 /// line travels on takes its place.
 pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Error!void {
@@ -338,6 +363,18 @@ fn oneLine(encoded: []const u8) ![]const u8 {
 
 const tricky = "say \"hi\"\n\ttab \\ back, \u{597d} and \u{1F600}";
 const tricky_json = "{\"text\":\"say \\\"hi\\\"\\n\\ttab \\\\ back, \u{597d} and \u{1F600}\"}";
+
+test "the rest of a line that is too long stays unread and a last line that was cut is dropped" {
+    var in: std.Io.Reader = .fixed("one\n\nlonger\nfour\ncut");
+    var line: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer line.deinit();
+    try testing.expectEqualStrings("one", (try readLine(&in, &line, 4)).?);
+    try testing.expectEqualStrings("", (try readLine(&in, &line, 4)).?);
+    try testing.expectError(error.LineTooLong, readLine(&in, &line, 4));
+    _ = try in.discardDelimiterInclusive('\n');
+    try testing.expectEqualStrings("four", (try readLine(&in, &line, 4)).?);
+    try testing.expectEqual(null, try readLine(&in, &line, 4));
+}
 
 test "every message is one line and reads back as the same message" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

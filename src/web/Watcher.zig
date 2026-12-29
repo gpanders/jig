@@ -20,7 +20,6 @@ const State = protocol.SessionInfo.State;
 const interval: Io.Duration = .fromSeconds(2);
 /// A shorter turn ends without a notification.
 const long_run_ms = 30 * std.time.ms_per_s;
-const max_line_bytes = 64 << 20;
 /// The most alerts of a session that wait to be sent.
 const max_alerts = 32;
 const subscribe_id: protocol.RequestId = 1;
@@ -266,14 +265,8 @@ const Session = struct {
         var reader = stream.reader(io, &read_buf);
         var line: Io.Writer.Allocating = .init(gpa);
         defer line.deinit();
-        while (true) {
-            line.clearRetainingCapacity();
-            _ = try reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(max_line_bytes));
-            _ = reader.interface.takeByte() catch |err| switch (err) {
-                error.EndOfStream => return,
-                else => return err,
-            };
-            const delivery = try wire.readDelivery(gpa, line.written(), .{ .of = methodOf });
+        while (try wire.readLine(&reader.interface, &line, wire.max_line_bytes)) |text| {
+            const delivery = try wire.readDelivery(gpa, text, .{ .of = methodOf });
             defer delivery.deinit(gpa);
             if (delivery.message == .messages_dropped) try requestStatus(&writer.interface);
             const alerted = blk: {

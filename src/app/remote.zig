@@ -42,7 +42,7 @@ pub const CoreEnd = struct {
     /// Gets one line of text for each problem.
     log: *Io.Writer,
     /// The longest line that `serve` reads. It skips longer lines.
-    max_line: usize = 64 << 20,
+    max_line: usize = wire.max_line_bytes,
     /// A line that `serve` takes before it reads its input.
     unread: []const u8 = "",
     state: Locked(State) = .init(.{ .direct = .open }),
@@ -220,8 +220,12 @@ pub const CoreEnd = struct {
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
         while (true) {
-            const text = nextLine(in, &line, .limited(self.max_line + 1)) catch |err| switch (err) {
+            const text = wire.readLine(in, &line, self.max_line) catch |err| switch (err) {
                 error.LineTooLong => {
+                    _ = in.discardDelimiterInclusive('\n') catch |failure| switch (failure) {
+                        error.ReadFailed => return error.ReadFailed,
+                        error.EndOfStream => return,
+                    };
                     self.report("a line is too long", "");
                     if (try wire.rejection(self.gpa, line.written())) |response| {
                         _ = self.sink().send(.{ .message = .{ .response = response } });
@@ -486,7 +490,7 @@ pub const ClientEnd = struct {
     out: *Io.Writer,
     state: Locked(State) = .init(.{}),
     /// Maximum inbound line length in bytes. Longer lines stop `pump` with `Untrusted`.
-    line_bytes_max: usize = 64 << 20,
+    line_bytes_max: usize = wire.max_line_bytes,
 
     const State = struct {
         /// The method of each request that waits for its response. A restart
@@ -534,7 +538,7 @@ pub const ClientEnd = struct {
         }
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
-        while (nextLine(in, &line, .limited(self.line_bytes_max + 1)) catch |err| return switch (err) {
+        while (wire.readLine(in, &line, self.line_bytes_max) catch |err| return switch (err) {
             error.LineTooLong => error.Untrusted,
             else => |failure| failure,
         }) |text| {
@@ -580,33 +584,6 @@ fn methodOf(ctx: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Meth
     defer guard.unlock(self.io);
     const entry = guard.value.waiting.fetchRemove(id) orelse return null;
     return entry.value;
-}
-
-/// The next line of `in` without its line break, or null when `in` has no
-/// more lines. Drops a last line that has no line break, because it was cut.
-/// Skips a line longer than `limit` and returns `error.LineTooLong`.
-fn nextLine(
-    in: *Io.Reader,
-    line: *Io.Writer.Allocating,
-    limit: Io.Limit,
-) (ReadError || error{LineTooLong})!?[]const u8 {
-    line.clearRetainingCapacity();
-    _ = in.streamDelimiterLimit(&line.writer, '\n', limit) catch |err| switch (err) {
-        error.ReadFailed => return error.ReadFailed,
-        error.WriteFailed => return error.OutOfMemory,
-        error.StreamTooLong => {
-            _ = in.discardDelimiterInclusive('\n') catch |failure| switch (failure) {
-                error.ReadFailed => return error.ReadFailed,
-                error.EndOfStream => return null,
-            };
-            return error.LineTooLong;
-        },
-    };
-    _ = in.takeByte() catch |err| switch (err) {
-        error.ReadFailed => return error.ReadFailed,
-        error.EndOfStream => return null,
-    };
-    return line.written();
 }
 
 const testing = std.testing;

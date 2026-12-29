@@ -200,11 +200,8 @@ pub const SpawnedCore = struct {
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
 
-        while (true) {
-            line.clearRetainingCapacity();
-            _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(256 * 1024)) catch return;
-            _ = reader.interface.takeByte() catch return;
-            self.handleStdoutLine(line.written());
+        while (wire.readLine(&reader.interface, &line, wire.max_line_bytes) catch null) |text| {
+            self.handleStdoutLine(text);
         }
     }
 
