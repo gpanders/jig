@@ -761,13 +761,33 @@ pub fn unloadSession(
 
     on_disconnect(ctx, sid);
     try stopLiveSocket(self.gpa, self.io, sock);
-    const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + 5_000;
-    while (Io.Clock.awake.now(self.io).toMilliseconds() < deadline_ms) {
-        if (!socketAccepts(self.io, sock)) break;
-        self.io.sleep(.fromMilliseconds(25), .awake) catch break;
-    }
-    if (socketAccepts(self.io, sock)) return error.Failed;
+    const exited = runtime.waitForExit(self.io, sock, 5_000) catch false;
+    if (!exited) return error.Failed;
     self.changed.set(self.io);
+}
+
+/// Removes a core of the session `sid` from the started cores. A session has
+/// one core that runs and one for each earlier core that ended.
+fn takeStarted(self: *Cores, sid: []const u8) ?*SpawnedCore {
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    for (guard.value.started.items, 0..) |core, idx| {
+        const matches = match: {
+            const state_guard = core.state.lock(self.io);
+            defer state_guard.unlock(self.io);
+            break :match if (state_guard.value.id) |id| std.mem.eql(u8, id, sid) else false;
+        };
+        if (!matches) continue;
+        const removed = guard.value.started.swapRemove(idx);
+        if (guard.value.first) |first| switch (first) {
+            .spawned => |first_core| if (first_core == removed) {
+                guard.value.first = null;
+            },
+            .live => {},
+        };
+        return removed;
+    }
+    return null;
 }
 
 fn stopLiveSocket(gpa: Allocator, io: Io, socket_path: []const u8) error{ NotLoaded, Failed }!void {
