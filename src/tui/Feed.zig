@@ -44,6 +44,8 @@ checked_items: usize = 0,
 loading: ?Loading = null,
 /// The request that finds the compactions in the gaps.
 finding_compactions: ?protocol.RequestId = null,
+/// Whether a search for compactions waits for room in the core's queue.
+compactions_wanted: bool = false,
 /// Tool call id waiting to open once earlier replay pages load it. Owned.
 pending_open_call: ?[]u8 = null,
 /// True when a turn ended while this feed was not shown in the active tab or the terminal was unfocused.

@@ -2018,6 +2018,7 @@ pub const Tui = struct {
         const sent = self.pending.orderedRemove(index);
         if (self.restart_id == sent.id) self.restart_id = null;
         self.sendBacklog();
+        try self.sendWaitingSearches();
         const converted: Conversions.Result = switch (response.outcome) {
             .err => .failed,
             .result => |result| switch (result) {
@@ -2314,6 +2315,7 @@ pub const Tui = struct {
         feed.replaying = false;
         feed.loading = null;
         feed.finding_compactions = null;
+        feed.compactions_wanted = false;
         feed.clearPendingOpenCall(self.gpa);
         self.screen.dropFrame();
         for (self.workspace.panes.items) |pane| if (pane.feed == feed) {
@@ -2432,6 +2434,14 @@ pub const Tui = struct {
         }
     }
 
+    /// Sends the searches that found no room for a request.
+    fn sendWaitingSearches(self: *Tui) !void {
+        if (self.search.stale and self.search.request == null) try self.runSearch(false);
+        for (self.workspace.feeds.items) |feed| {
+            if (feed.compactions_wanted) try self.findCompactions(feed, null);
+        }
+    }
+
     fn finishPage(self: *Tui, feed: *Feed, page: protocol.ReplayPage) !void {
         const settled = if (feed.loading) |loading| loading.settled(page) else page;
         feed.loading = null;
@@ -2494,7 +2504,9 @@ pub const Tui = struct {
     /// Requests the ids of the compactions before the cursor `before`, to mark
     /// them on the scrollbar.
     fn findCompactions(self: *Tui, feed: *Feed, before: ?[]const u8) !void {
-        if (self.session == null or !self.attached or !self.canRequest()) return;
+        if (self.session == null or !self.attached) return;
+        feed.compactions_wanted = !self.canRequest();
+        if (feed.compactions_wanted) return;
         const id = self.next_id;
         const search = try owned.dupe(self.gpa, protocol.SearchRequest{
             .agent = self.agentOf(feed),
@@ -8218,9 +8230,14 @@ pub const Tui = struct {
             return;
         }
         if (more and state.cursor == null) return;
+        if (!more) state.stale = false;
         const text = state.editor.slice();
         if (text.len == 0 and !state.listed()) return state.clearHits();
-        if (!self.attached or !self.canRequest()) return;
+        if (!self.attached) return;
+        if (!self.canRequest()) {
+            if (!more) state.stale = true;
+            return;
+        }
         const recent = text.len == 0 and state.filter == 0;
         const filter = searching.filters[if (recent) 1 else state.filter];
         var kinds: [std.enums.values(protocol.SearchRequest.Kind).len]protocol.SearchRequest.Kind = undefined;
@@ -8241,7 +8258,6 @@ pub const Tui = struct {
         if (!self.request(.{ .search = query }, null)) return owned.deinit(self.gpa, query);
         state.request = id;
         state.paging = more;
-        state.stale = false;
         state.failed = false;
     }
 
@@ -17645,6 +17661,32 @@ test "jobs mode ends when the jobs of the session are cleared" {
 
     try harness.apply(.messages_dropped);
     try testing.expect(!tui.hasActiveMode("jobs"));
+}
+
+test "searches that found no room for a request are sent once a response arrives" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    while (tui.canRequest()) try tui.enqueue(.{ .job_stop = try testing.allocator.dupe(u8, "s1/1") });
+    const sent = harness.sent.requests.items.len;
+
+    try tui.openSearch();
+    try tui.search.editor.insert("needle");
+    try tui.runSearch(false);
+    try tui.findCompactions(tui.pane.feed, null);
+    try testing.expectEqual(sent, harness.sent.requests.items.len);
+
+    for (0..2) |_| try harness.apply(.{ .response = .{
+        .id = tui.pending.items[0].id,
+        .outcome = .{ .err = .{ .code = .busy, .message = try testing.allocator.dupe(u8, "busy") } },
+    } });
+    try testing.expectEqualStrings("needle", harness.sent.requests.items[sent].method.search.text);
+    try testing.expectEqualSlices(
+        protocol.SearchRequest.Kind,
+        &.{.compaction},
+        harness.sent.requests.items[sent + 1].method.search.kinds.?,
+    );
 }
 
 test "job row stop and open buttons work via mouse outside jobs mode" {
