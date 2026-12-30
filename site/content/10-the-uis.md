@@ -14,6 +14,8 @@ Both UIs use the same layout model. The screen has tabs. Each tab is split into 
 
 In the TUI, panes that show the same agent share one copy of its transcript. Each UI replays a transcript one page at a time and fetches older pages only when the user scrolls up, so a long session opens quickly.
 
+Type `@` to browse files. Press Enter to accept a suggestion or Escape to keep the text literal. The core resolves accepted references when you submit the prompt. Expand an attachment below the message to inspect its contents.
+
 ## Terminal UI
 
 The TUI draws with vaxis. While a reply streams, it redraws at most 60 times a second, but it shows typed input at once. It shows images with the Kitty graphics protocol when the terminal supports it, and text otherwise.

@@ -69,7 +69,17 @@ The response `{"id":4,"result":null}` confirms acceptance. Keep reading. If the 
 1. With `queued: true`, a `queue_ref`, and the content. Show the prompt in the queue.
 2. With the same `queue_ref`, an `id`, and a `time`, but no `queued` and no `text`. Move the prompt from the queue to the end of the transcript.
 
-A `post` waits in the same way. `prompts_returned.params.queue_refs` lists the prompts that left the queue without entering the transcript. The core sends the messages that wait after `subscribe` and after `messages_dropped`.
+A `post` waits in the same way. `prompts_returned.params.queue_refs` lists the prompts that left the queue without entering the transcript. `prompts_returned.params` also carries the combined `text` and `attachments` with rebased UTF-8 byte ranges so editors restore pastes, images, and unresolved references in place. The core sends the messages that wait after `subscribe` and after `messages_dropped`.
+
+Send up to 64 attachments in `prompt_send.params.attachments`. Each entry has a `kind` and a half-open UTF-8 byte range `[start, end)` in the original prompt. Offsets start at zero.
+
+- `image` contains `media_type` and base64 `data`. Omit `range` for an image without a marker.
+- `paste` contains the text behind a paste marker.
+- `reference` contains the accepted `provider` and `value`. The core resolves it before accepting the prompt. Plain text never triggers resolution.
+
+Read providers from `attach.snapshot.attachment_providers`. Replace the list on `attachment_providers`. To request candidates, send `action_run` with `name: "complete"` and `args: { provider, query }`. Both the query and each candidate value exclude the trigger prefix.
+
+In `user_message`, each occurrence links a range to an index in `payloads`. Use the occurrence's original spelling when restoring a shared reference.
 
 If a message without `text` has an unknown `queue_ref`, show a placeholder. Do not fail.
 
