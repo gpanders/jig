@@ -1131,7 +1131,7 @@ test "chat_completions serializes mixed attachments and preserves prompt regress
         .tools = .empty,
         .model = &img_model,
     });
-    const content = mixed.get("messages").?.array.items[0].object.get("content").?.array.items;
+    const content = mixed.get("messages").?.array.items[1].object.get("content").?.array.items;
     try fx.expectMixedParts(content);
     try testing.expectEqualStrings(
         "data:image/png;base64,AQID",
@@ -1148,7 +1148,7 @@ test "chat_completions serializes mixed attachments and preserves prompt regress
         .tools = .empty,
         .model = &txt_model,
     });
-    const no_img_text = no_img.get("messages").?.array.items[0].object.get("content").?.string;
+    const no_img_text = no_img.get("messages").?.array.items[1].object.get("content").?.string;
     try fx.expectMixedText(no_img_text);
 
     const plain = try http.bodyOf(@This(), arena, .{
@@ -1159,7 +1159,7 @@ test "chat_completions serializes mixed attachments and preserves prompt regress
     });
     try testing.expectEqualStrings(
         "plain hello",
-        plain.get("messages").?.array.items[0].object.get("content").?.string,
+        plain.get("messages").?.array.items[1].object.get("content").?.string,
     );
 
     const voice = try http.bodyOf(@This(), arena, .{
@@ -1170,7 +1170,7 @@ test "chat_completions serializes mixed attachments and preserves prompt regress
     });
     try testing.expectEqualStrings(
         "typed <transcript>\nspoken\n</transcript>",
-        voice.get("messages").?.array.items[0].object.get("content").?.string,
+        voice.get("messages").?.array.items[1].object.get("content").?.string,
     );
 
     const img_only = try http.bodyOf(@This(), arena, .{
@@ -1181,6 +1181,6 @@ test "chat_completions serializes mixed attachments and preserves prompt regress
     });
     try testing.expectEqual(
         @as(usize, 3),
-        img_only.get("messages").?.array.items[0].object.get("content").?.array.items.len,
+        img_only.get("messages").?.array.items[1].object.get("content").?.array.items.len,
     );
 }
