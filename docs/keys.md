@@ -53,7 +53,7 @@ The TUI has these actions, with their default keys:
 - `tui.newline` (`shift+enter`, `ctrl+j`)
 - `tui.cursor_home` (`ctrl+a`), `tui.cursor_end` (`ctrl+e`), `tui.cursor_left` (`ctrl+b`), `tui.cursor_right` (`ctrl+f`), `tui.word_left` (`alt+b`), `tui.word_right` (`alt+f`)
 - `tui.delete_word_back` (`ctrl+w`), `tui.delete_word_forward` (`alt+d`), `tui.delete_to_start` (`ctrl+u`), `tui.delete_to_end` (`ctrl+k`), `tui.delete_forward` (`ctrl+d`)
-- `tui.clear_prompt` (`ctrl+c`): clears the editor or the focused text field. Leaves an empty text field. In a surface pane, focuses a prompt.
+- `tui.clear_prompt` (`ctrl+c`): clears the editor or the focused text field. Leaves an empty text field. In a surface pane, focuses a prompt, and opens a pane if none shows one.
 - `tui.quit` (`ctrl+c`)
 - `tui.detach` (`ctrl+s>d`, also in the command palette): closes the TUI, even during a turn. The turn continues if another UI is connected to the core. See [Sessions](tui.md#sessions).
 - `tui.page_up`, `tui.page_down` (`pageup`, `pagedown`, `transcript/pageup`, `transcript/pagedown`)
@@ -87,7 +87,7 @@ table.insert(event.options.keys, {
 - `tui.restart` (`ctrl+shift+r`)
 - `tui.cancel_restart` (`esc` while a restart is pending, also in the command palette): cancels a latched restart before it begins replacing the core, releasing queued prompts.
 - `tui.suspend` (`ctrl+z`)
-- `tui.open_editor` (`ctrl+s>e`, also in the command palette): suspends the TUI, opens `$VISUAL` (falling back to `$EDITOR`), and restores the TUI on exit. With no arguments, edits the current prompt in a temporary Markdown file and replaces the prompt when the editor exits with status 0. With `{ path = "..." }`, opens that file directly (relative paths resolve from the focused pane's agent working directory, falling back to the session working directory).
+- `tui.open_editor` (`ctrl+s>e`, also in the command palette): suspends the TUI, opens `$VISUAL` (falling back to `$EDITOR`), and restores the TUI on exit. With no arguments, edits the current prompt, or the focused text field, in a temporary Markdown file and replaces its text when the editor exits with status 0. With `{ path = "..." }`, opens that file directly (relative paths resolve from the focused pane's agent working directory, falling back to the session working directory).
 - `tui.paste_image` (`ctrl+v`, also in the command palette): requests an image from the system clipboard over the Kitty clipboard protocol (OSC 5522) and inserts it into the prompt as a marker such as `[image #1 png 34 KB]`. The marker stays in the prompt text. The image goes to the model with the prompt. Models without image input get a note in its place. In terminals that support mode 5522 (such as Kitty, Ghostty, and Rex), normal paste (`cmd+v` or `ctrl+shift+v`) also pastes images directly, including over SSH. A pasted path to an image file, as a terminal inserts for a dropped file, also becomes a marker. Each image can be at most 5 MB. Normal paste prefers `text/markdown` over `text/plain` when the clipboard has both.
 - `tui.enter_mode` (`ctrl+s>t` for `transcript`, `ctrl+s>b` for `jobs`): pushes a named mode onto the mode stack. Accepts `{ name = "mode", once = false }`. With `once = true`, the mode exits automatically after one action runs.
 - `tui.exit_mode` (`transcript/esc`, `jobs/esc`): pops the top mode from the mode stack. `esc` also pops the top mode unless the mode binds `esc`.
@@ -95,7 +95,7 @@ table.insert(event.options.keys, {
 - `tui.show_keys` (`ctrl+/` in any mode or none, `?` after a key prefix or in an exclusive mode other than `search`, also in the command palette): toggles the non-modal key-bindings popup for the current prefix, active mode, or global bindings.
 - `tui.focus_next` (`transcript/j`, `transcript/down`), `tui.focus_prev` (`transcript/k`, `transcript/up`), `tui.focus_first` (`transcript/g`), `tui.focus_last` (`transcript/G`): move the transcript focus cursor across messages, thinking blocks, coalesced groups, tool calls, and the titles of [parts](ui.md#parts) that fold.
 - `tui.toggle_focused` (`transcript/enter`, `transcript/space`): expand or collapse the focused tool call, thinking block, incoming agent message, coalesced group, or part.
-- `tui.copy_focused` (`transcript/y`): quote the focused item into the prompt. Expand an incoming agent message before quoting it. A focused part includes the parts under it, open or closed. Accepts `{ as = "source" | "rendered" }` like `tui.copy_to_prompt`.
+- `tui.copy_focused` (`transcript/y`): quote the focused item into the prompt and focus the prompt. Expand an incoming agent message before quoting it. A focused part includes the parts under it, open or closed. Accepts `{ as = "source" | "rendered" }` like `tui.copy_to_prompt`.
 - `tui.open_agent` (`transcript/o`): open a pane on the focused agent message's sender or on the child agent the focused call started. Accepts `{ split = "vertical" | "horizontal" | "tab" }` like `tui.open_pane`. The default is `"vertical"`.
 - `tui.scroll_focused_down` (`transcript/ctrl+d`), `tui.scroll_focused_up` (`transcript/ctrl+u`): scroll the body of a focused open tool call. Accepts `{ lines = N }` (default `1`; default bindings use `5`).
 - `tui.search` (`ctrl+shift+f`, also in the command palette): [searches the transcript](tui.md#searching-the-transcript) and enters the `search` mode.
@@ -108,7 +108,7 @@ table.insert(event.options.keys, {
 - `tui.job_next` (`jobs/j`, `jobs/down`), `tui.job_prev` (`jobs/k`, `jobs/up`): move selection across the running and ended background jobs of the focused pane's agent in `jobs` mode.
 - `tui.job_open` (`jobs/enter`): open the selected job's tool call row in `transcript` mode.
 - `tui.job_stop` (`jobs/x`): stop the selected running background job.
-- `tui.copy_to_prompt` (`ctrl+y`): available while transcript text is selected. Quotes the selected text at the cursor on its own lines, followed by a blank line. Selected Markdown copies as source by default (`{ as = "source" }`). Use `{ as = "rendered" }` to copy text as displayed:
+- `tui.copy_to_prompt` (`ctrl+y`): available while transcript text is selected. Quotes the selected text at the prompt's cursor on its own lines, followed by a blank line, and focuses the prompt. In a surface pane, uses the prompt of the surface's agent, or the root agent's prompt if no pane shows that agent. Selected Markdown copies as source by default (`{ as = "source" }`). Use `{ as = "rendered" }` to copy text as displayed:
 
 ```lua
 table.insert(event.options.keys, {
@@ -124,7 +124,7 @@ Core actions are available only in specific states:
 
 - `interrupt` (`ctrl+c`, `esc`): available during an active turn or while an extension action's function runs. Stops the active turn and returns queued prompts to the editor, while background jobs and child agents keep running. In a surface pane, stops the turn of the surface's agent.
 - `stop` (unbound): available while the agent or an agent below it runs or has running jobs. Ends their runs and stops their jobs. The agent's queued prompts return to the editor.
-- `recall` (`alt+up`): available while the user's prompts are queued. Returns them to the editor while the turn continues. Messages from other agents stay in the queue.
+- `recall` (`alt+up`): available while the user's prompts are queued. Returns them to the prompt and focuses it while the turn continues. Messages from other agents stay in the queue.
 - `send_now` (`alt+enter` when editor is empty): available while prompts are queued during an active turn. Interrupts the current step without a notice and sends queued prompts immediately in the same turn.
 - `compact` (unbound): available while idle with a usable model. Accepts `{ instructions = "..." }` to guide the summary:
 

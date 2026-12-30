@@ -2752,6 +2752,7 @@ pub const Tui = struct {
     /// Switches `pane` to show `agent`, unsubscribing from its previous agent
     /// when no other pane displays it.
     pub fn showAgent(self: *Tui, pane: *Pane, agent: []const u8) !void {
+        if (pane == self.pane) _ = pane.feed.transcript.blurPartInput();
         const result = try self.workspace.showAgent(
             self.gpa,
             pane,
@@ -4953,6 +4954,7 @@ pub const Tui = struct {
     fn focusOpenedCall(self: *Tui, pane: *Pane, idx: usize) !void {
         if (pane != self.pane) try self.focusPane(pane);
         self.popModeNamed("jobs");
+        _ = pane.feed.transcript.blurPartInput();
         self.screen.dropFrame();
         pane.view.dropFrame();
         pane.view.focusItem(idx);
@@ -5614,6 +5616,7 @@ pub const Tui = struct {
     }
 
     fn switchPaneToSurface(self: *Tui, pane: *Pane, surf: *const protocol.Surface) !void {
+        if (pane == self.pane) _ = pane.feed.transcript.blurPartInput();
         const orphan = try self.workspace.switchPaneSurface(
             self.gpa,
             pane,
@@ -5640,18 +5643,29 @@ pub const Tui = struct {
     }
 
     /// Focuses the prompt of the agent whose surface the focused pane shows, or
-    /// else the root agent's prompt. Returns false when the pane shows no
-    /// surface or no pane shows these agents.
+    /// else the root agent's prompt. Opens a pane when no pane shows these
+    /// agents. Returns false when the focused pane shows no surface.
     fn leaveSurface(self: *Tui) !bool {
         if (self.pane.feed.surface == null) return false;
         const agent = self.partActionAgent(self.pane.feed);
-        const feed = self.feedOf(agent) orelse self.feedOf(self.rootId()) orelse return false;
+        const feed = self.feedOf(agent) orelse self.feedOf(self.rootId()) orelse {
+            try self.openPane(self.rootId(), .vertical);
+            return true;
+        };
         const layout_shown = &self.currentTab().layout;
         const pane = for (self.workspace.panes.items) |pane| {
             if (pane.feed == feed and layout_shown.contains(pane)) break pane;
         } else self.workspace.firstPaneOn(feed) orelse return false;
         try self.revealPane(pane);
         return true;
+    }
+
+    /// Moves the focus from a text field or a surface to a prompt. Returns
+    /// false when there is no room for a pane with a prompt.
+    fn focusPrompt(self: *Tui) !bool {
+        if (self.pane.feed.transcript.blurPartInput()) self.dirty = true;
+        _ = try self.leaveSurface();
+        return self.pane.feed.surface == null;
     }
 
     pub fn showSurface(self: *Tui, surface_id: []const u8, split: ?Split) !void {
@@ -6755,6 +6769,7 @@ pub const Tui = struct {
     }
 
     fn runCoreAction(self: *Tui, name: []const u8, args_json: []const u8) !void {
+        if (std.mem.eql(u8, name, actions.recall.name)) _ = self.pane.feed.transcript.blurPartInput();
         return self.runCoreActionForAgent(self.partActionAgent(self.pane.feed), name, "", args_json);
     }
 
@@ -7588,6 +7603,7 @@ pub const Tui = struct {
             return;
         }
 
+        if (!self.pane.feed.transcript.hasFocusedPartInput() and !try self.focusPrompt()) return;
         const temp_path = self.writePromptTempFile(arena) catch |err| {
             return self.note(self.pane.feed, .err, try arena.print("Could not create temporary file: {t}", .{err}));
         };
@@ -7655,7 +7671,7 @@ pub const Tui = struct {
         return expanded;
     }
 
-    fn writePromptTempFile(self: *const Tui, arena: std.mem.Allocator) ![]const u8 {
+    fn writePromptTempFile(self: *Tui, arena: std.mem.Allocator) ![]const u8 {
         const tmp_base = blk: {
             if (self.env_map) |env_map| {
                 if (env_map.get("TMPDIR")) |dir| {
@@ -7664,7 +7680,7 @@ pub const Tui = struct {
             }
             break :blk "/tmp";
         };
-        const text = try self.pane.editor.expand();
+        const text = try self.editTarget().editor.expand();
         defer self.gpa.free(text);
         for (0..16) |_| {
             var bytes: [8]u8 = undefined;
@@ -7701,7 +7717,7 @@ pub const Tui = struct {
         if (std.mem.endsWith(u8, text, "\n")) {
             text = text[0 .. text.len - 1];
         }
-        try self.pane.editor.replaceTextKeepingImages(text);
+        try self.editTarget().editor.replaceTextKeepingImages(text);
         self.dirty = true;
     }
 
@@ -8060,6 +8076,7 @@ pub const Tui = struct {
     /// Inserts `text` at the cursor as a Markdown blockquote on its own lines,
     /// followed by a blank line.
     fn quote(self: *Tui, text: []const u8) !void {
+        if (!try self.focusPrompt()) return;
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
         const before = self.pane.editor.slice()[0..self.pane.editor.cursor];
@@ -8260,6 +8277,7 @@ pub const Tui = struct {
     fn openSearch(self: *Tui) !void {
         if (self.pane.feed.surface != null or self.session == null) return;
         if (!self.keymap.pushMode(.{ .name = "search", .exclusive = true, .once = false })) return;
+        _ = self.pane.feed.transcript.blurPartInput();
         self.search.open = true;
         self.search.wide = false;
         self.search.accepted = false;
@@ -16270,6 +16288,17 @@ test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
     try testing.expectEqual(.handled, try tui.runUiAction("open_editor", ""));
     try testing.expectEqualStrings("hello\nworld", tui.pane.editor.slice());
 
+    var screen: Fixture = undefined;
+    try screen.init(30, 100);
+    defer screen.deinit();
+    try focusField(&harness, &screen, "draft");
+    tui.pane.editor.clear();
+    try testing.expectEqual(.handled, try tui.runUiAction("open_editor", ""));
+    try testing.expectEqualStrings("hello\nworld", tui.pane.feed.transcript.part_input.?.editor.slice());
+    try testing.expect(tui.pane.editor.isEmpty());
+    _ = tui.pane.feed.transcript.blurPartInput();
+    try tui.pane.editor.insert("hello\nworld");
+
     // Non-zero exit code preserves the prompt buffer.
     try temp.dir.writeFile(testing.io, .{
         .sub_path = "fail.sh",
@@ -19843,6 +19872,43 @@ test "ctrl c in a surface pane interrupts the surface's agent, else focuses a pr
     }
 }
 
+test "a layout with only surface panes follows the session and opens a prompt" {
+    const gpa = testing.allocator;
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    try harness.apply(.{ .surface_updated = .{
+        .id = try gpa.dupe(u8, "board"),
+        .agent = try gpa.dupe(u8, "s1"),
+        .title = try gpa.dupe(u8, "Board"),
+        .parts = try content.dupeBody(gpa, &.{}),
+        .version = 1,
+        .updated_ms = 1000,
+        .open = true,
+    } });
+    const surface_pane = tui.workspace.firstPaneOnSurface("board").?;
+    try tui.closePane(tui.pane);
+    try testing.expect(tui.pane == surface_pane);
+    try testing.expectEqual(1, tui.workspace.panes.items.len);
+
+    const replays = harness.sent.count(.replay);
+    try harness.apply(.messages_dropped);
+    try testing.expectEqual(replays, harness.sent.count(.replay));
+
+    try tui.quote("text");
+    try testing.expectEqualStrings("s1", tui.agentOf(tui.pane.feed));
+    try testing.expect(tui.pane.feed.surface == null);
+    try testing.expectEqualStrings("> text\n\n", tui.pane.editor.slice());
+
+    try tui.closePane(tui.pane);
+    try testing.expect(tui.pane == surface_pane);
+    try testing.expect(try tui.handle(ctrl('c')));
+    try testing.expect(tui.pane.feed.surface == null);
+    try testing.expectEqual(2, tui.workspace.panes.items.len);
+}
+
 test "key sequences and modes work from a text field" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
@@ -19869,6 +19935,55 @@ test "key sequences and modes work from a text field" {
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
     try testing.expect(tui.hasActiveMode("transcript"));
+    try testing.expect(!transcript.hasFocusedPartInput());
+    try testing.expectEqualStrings("draft", transcript.part_input.?.editor.slice());
+}
+
+test "search and a new pane content take the focus from a text field" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(30, 100);
+    defer screen.deinit();
+
+    try focusField(&harness, &screen, "draft");
+    const transcript = &tui.pane.feed.transcript;
+    try tui.openSearch();
+    try testing.expect(!transcript.hasFocusedPartInput());
+    try harness.key(vaxis.Key.escape);
+    try testing.expect(!tui.search.open);
+
+    transcript.part_input.?.focused = true;
+    const other = tui.pane;
+    try tui.openPane(tui.rootId(), .vertical);
+    try tui.focusPane(other);
+    transcript.part_input.?.focused = true;
+    try tui.showAgent(tui.pane, "s1/2");
+    try testing.expect(!transcript.hasFocusedPartInput());
+    try testing.expectEqualStrings("draft", transcript.part_input.?.editor.slice());
+}
+
+test "prompt actions move the focus from a text field to the prompt" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(30, 100);
+    defer screen.deinit();
+
+    try focusField(&harness, &screen, "draft");
+    const transcript = &tui.pane.feed.transcript;
+    try tui.quote("text");
+    try testing.expect(!transcript.hasFocusedPartInput());
+    try testing.expectEqualStrings("> text\n\n", tui.pane.editor.slice());
+
+    transcript.part_input.?.focused = true;
+    try harness.allow(&.{"recall"});
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } } }));
+    try testing.expectEqualStrings("recall", lastMethod(&harness).action_run.name);
     try testing.expect(!transcript.hasFocusedPartInput());
     try testing.expectEqualStrings("draft", transcript.part_input.?.editor.slice());
 }
