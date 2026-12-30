@@ -3,7 +3,7 @@
 local agent = jig.agents.default
 agent.model = "cloudflare-ai-gateway/deepseek-v4.1-flash-1214"
 agent.tools = { "-write", "-edit", "-agent.spawn" }
-agent.limits = { steps = 60, time = 1800, cost = 0.5 }
+agent.limits = { steps = 60, time = 1800, cost = 0.3 }
 
 local writable = { "/tmp", "/private/tmp", ".zig-cache", "zig-out", "~/.cache/zig" }
 local tmpdir = os.getenv("TMPDIR")
