@@ -366,6 +366,13 @@ function jig.converter(converter) end
 ---@field separators? string[] Literal separators for this list. The UI filters after the last separator.
 ---@field incomplete? boolean Request another search after typing pauses.
 
+---@class jig.Attachment Resolved reference attachment returned by `resolve(ctx, value)`.
+---@field content string Raw UTF-8 text or image bytes (up to 256 KiB for text, 5 MiB for images).
+---@field mime? string Optional concrete MIME type (supported image MIME types become native image blocks).
+---@field icon? string Optional UI icon name or raw SVG string.
+---@field summary? jig.ui.Title Optional UI summary shown alongside the reference identifier.
+---@field body? jig.Part[] Optional custom UI body rendered when expanded.
+
 ---@class jig.AttachmentProvider Attachment provider registered with `jig.attachment`.
 ---@field extends? string Existing provider name to inherit from.
 ---@field name? string Provider name (lowercase letters, digits, and underscores). Defaults to `extends` when omitted.
@@ -373,7 +380,7 @@ function jig.converter(converter) end
 ---@field description? string Optional description shown in completion menus.
 ---@field icon? string|false Optional UI icon name or raw SVG string, or `false` to clear.
 ---@field complete? (fun(ctx: jig.Context, query: string): (string|jig.AttachmentItem)[]|jig.AttachmentCompletion)|false Completion callback, or `false` to clear an inherited callback.
----@field resolve? (fun(ctx: jig.Context, value: string): string|table)|false Reference resolution callback, or `false` to clear an inherited callback.
+---@field resolve? (fun(ctx: jig.Context, value: string): (string|jig.Attachment)?, string?)|false Reference resolution callback, or `false` to clear an inherited callback.
 
 ---@class jig.AttachmentHandle Handle returned by `jig.attachment.get(name)`.
 ---@field name string Provider name.
@@ -381,7 +388,7 @@ function jig.converter(converter) end
 ---@field description string Provider description.
 ---@field icon? string Optional icon name or raw SVG string.
 ---@field complete? fun(ctx: jig.Context, query: string): (string|jig.AttachmentItem)[]|jig.AttachmentCompletion Captured original `complete` callback.
----@field resolve? fun(ctx: jig.Context, value: string): string|table Captured original `resolve` callback.
+---@field resolve? fun(ctx: jig.Context, value: string): (string|jig.Attachment)?, string? Captured original `resolve` callback.
 
 ---@class jig.AttachmentRegistration
 ---@overload fun(provider: jig.AttachmentProvider)

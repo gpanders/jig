@@ -100,10 +100,10 @@ change_dir_abort: Latch = .{},
 session_starts: u32 = 0,
 /// Stops the `session_start` hooks on shutdown.
 session_start_abort: Latch = .{},
-/// Separate latch for in-flight transcription requests, set on shutdown.
-transcribe_abort: Latch = .{},
-/// Active in-flight transcription worker count, bounded by `max_transcribe_workers`.
-transcribe_workers: u32 = 0,
+/// Separate latch for in-flight prompt preparation (transcription and reference resolution).
+prepare_abort: Latch = .{},
+/// Active in-flight prompt preparation worker count, bounded by `max_prepare_workers`.
+prepare_workers: u32 = 0,
 /// Separate latch for in-flight attachment completion requests, set on shutdown.
 complete_abort: Latch = .{},
 /// Active in-flight attachment completion worker count, bounded by `max_complete_workers`.
@@ -1996,10 +1996,10 @@ pub fn main(core: *Core, root: *Session) void {
                 }
                 self.publish();
             },
-            .transcribe_prompt_done => |done| {
+            .prepare_prompt_done => |done| {
                 self.workers.ended();
-                assert(self.transcribe_workers > 0);
-                self.transcribe_workers -= 1;
+                assert(self.prepare_workers > 0);
+                self.prepare_workers -= 1;
                 defer core.gpa.free(done.agent);
                 switch (done.outcome) {
                     .ok => |prompt| {
@@ -2010,9 +2010,9 @@ pub fn main(core: *Core, root: *Session) void {
                         };
                         self.submit(done.reply, agent, prompt, done.interrupt);
                     },
-                    .err => |msg| {
-                        defer if (msg.len > 0) core.gpa.free(msg);
-                        self.failMessage(done.reply, .action_failed, msg);
+                    .err => |failure| {
+                        defer if (failure.message.len > 0) core.gpa.free(failure.message);
+                        self.failMessage(done.reply, failure.code, failure.message);
                     },
                 }
             },
@@ -4060,7 +4060,7 @@ fn runMcpAction(self: *Loop, kind: Core.McpTask.Kind, dyn: Dynamic, server: ?[]u
     try self.workers.start(core.io, Core.runMcpTask, .{ core, task });
 }
 
-const max_transcribe_workers: u32 = 4;
+const max_prepare_workers: u32 = 8;
 const max_complete_workers: u32 = 8;
 
 fn startComplete(self: *Loop, agent: *const Node, args_json: []const u8, reply: Reply) ActionRun {
@@ -4191,57 +4191,113 @@ fn transcriptionModelOptions(self: *Loop, arena: Allocator) Allocator.Error!acti
     return .{ .options = options.items, .selected = try arena.dupe(u32, &.{selected}) };
 }
 
-fn createTranscribePromptTask(
-    gpa: Allocator,
+fn createPreparePromptTask(
+    core: *Core,
+    agent: *const Node,
     reply: Reply,
-    agent_id_in: []const u8,
     text: []const u8,
-    occurrences: []const attachments.AttachmentOccurrence,
-    payloads: []const attachments.AttachmentPayload,
-    audio: content.Audio,
+    submitted: []const attachments.PromptAttachment,
+    audio: ?content.Audio,
+    medium: protocol.PromptMedium,
     interrupt_now: bool,
     abort: *Latch,
-) error{ OutOfMemory, InvalidMediaType, EmptyAudio, TooLarge, InvalidBase64 }!*Core.TranscribePromptTask {
-    const audio_bytes = try content.decodeAudio(gpa, audio);
-    errdefer gpa.free(audio_bytes);
-    const media_type = try gpa.dupe(u8, audio.media_type);
-    errdefer gpa.free(media_type);
-    const agent_id = try gpa.dupe(u8, agent_id_in);
+) error{ OutOfMemory, InvalidMediaType, EmptyAudio, TooLarge, InvalidBase64 }!*Core.PreparePromptTask {
+    const gpa = core.gpa;
+    const decoded: ?Core.DecodedAudio = if (audio) |a| blk: {
+        const audio_bytes = try content.decodeAudio(gpa, a);
+        errdefer gpa.free(audio_bytes);
+        const media_type = try gpa.dupe(u8, a.media_type);
+        break :blk .{ .data = audio_bytes, .media_type = media_type };
+    } else null;
+    errdefer if (decoded) |d| d.deinit(gpa);
+    const agent_id = try gpa.dupe(u8, agent.id);
     errdefer gpa.free(agent_id);
-    const task = try gpa.create(Core.TranscribePromptTask);
+    const submitted_copy = try attachments.dupeSubmitted(gpa, submitted);
+    errdefer attachments.deinitSubmitted(gpa, submitted_copy);
+    const bindings = try captureProviderBindings(gpa, core.currentRegistry(), submitted);
+    errdefer {
+        for (bindings) |binding| gpa.free(binding.name);
+        if (bindings.len > 0) gpa.free(bindings);
+    }
+    const task = try gpa.create(Core.PreparePromptTask);
     task.* = .{
         .reply = reply,
         .agent = agent_id,
         .text = text,
-        .occurrences = occurrences,
-        .payloads = payloads,
+        .submitted = submitted_copy,
+        .providers = bindings,
+        .about_arena = .init(gpa),
+        .medium = medium,
         .interrupt = interrupt_now,
-        .audio_data = audio_bytes,
-        .media_type = media_type,
+        .audio = decoded,
         .abort = abort,
     };
+    errdefer {
+        task.about_arena.deinit();
+        gpa.destroy(task);
+    }
+    switch (agent.session.state) {
+        .owned => |session| task.about = try session.metadata().dupe(task.about_arena.allocator()),
+        .borrowed => {},
+    }
     return task;
 }
 
-fn startTranscribePrompt(
+fn captureProviderBindings(
+    gpa: Allocator,
+    reg: *const Registry,
+    submitted: []const attachments.PromptAttachment,
+) Allocator.Error![]const Core.ProviderBinding {
+    var list: std.ArrayList(Core.ProviderBinding) = .empty;
+    errdefer {
+        for (list.items) |binding| gpa.free(binding.name);
+        list.deinit(gpa);
+    }
+    for (submitted) |item| {
+        const ref = switch (item.kind) {
+            .reference => |r| r,
+            .image, .paste => continue,
+        };
+        var found = false;
+        for (list.items) |existing| {
+            if (std.mem.eql(u8, existing.name, ref.provider)) {
+                found = true;
+                break;
+            }
+        }
+        if (found) continue;
+        const name = try gpa.dupe(u8, ref.provider);
+        list.append(gpa, .{
+            .name = name,
+            .entry = reg.attachmentProvider(ref.provider),
+        }) catch |err| {
+            gpa.free(name);
+            return err;
+        };
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+fn hasReferenceAttachment(items: []const attachments.PromptAttachment) bool {
+    for (items) |item| {
+        if (item.kind == .reference) return true;
+    }
+    return false;
+}
+
+fn startPreparePrompt(
     self: *Loop,
     reply: Reply,
     agent: *Node,
     text: []const u8,
-    occurrences: []const attachments.AttachmentOccurrence,
-    payloads: []const attachments.AttachmentPayload,
-    audio: content.Audio,
+    submitted: []const attachments.PromptAttachment,
+    audio: ?content.Audio,
+    medium: protocol.PromptMedium,
     interrupt_now: bool,
 ) void {
     const core = self.core;
-    const queued: provider.Prompt = .{
-        .text = text,
-        .occurrences = occurrences,
-        .payloads = payloads,
-        .medium = .voice,
-    };
     if (self.tree.refusal(null, agent.number, .{ .wakes = true }, self.limits())) |refused| {
-        queued.deinit(core.gpa);
+        core.gpa.free(text);
         return switch (refused) {
             .stopping => self.fail(reply, .refused),
             .agent_limit => self.failMessage(reply, .refused, "maximum active agents reached"),
@@ -4249,33 +4305,33 @@ fn startTranscribePrompt(
         };
     }
     if (self.selectionOf(agent).isNone()) {
-        queued.deinit(core.gpa);
+        core.gpa.free(text);
         return self.fail(reply, .no_model);
     }
-    if (!core.hasTranscriptionModel()) {
-        queued.deinit(core.gpa);
+    if (audio != null and !core.hasTranscriptionModel()) {
+        core.gpa.free(text);
         const msg = if (core.status.inner.transcription_model == .disabled)
             "transcription is disabled"
         else
             "no transcription model is available";
         return self.failMessage(reply, .no_model, msg);
     }
-    if (self.transcribe_workers >= max_transcribe_workers) {
-        queued.deinit(core.gpa);
+    if (self.prepare_workers >= max_prepare_workers) {
+        core.gpa.free(text);
         return self.fail(reply, .busy);
     }
-    const task = createTranscribePromptTask(
-        core.gpa,
+    const task = createPreparePromptTask(
+        core,
+        agent,
         reply,
-        agent.id,
         text,
-        occurrences,
-        payloads,
+        submitted,
         audio,
+        medium,
         interrupt_now,
-        &self.transcribe_abort,
+        &self.prepare_abort,
     ) catch |err| {
-        queued.deinit(core.gpa);
+        core.gpa.free(text);
         return switch (err) {
             error.OutOfMemory => self.fail(reply, .busy),
             error.InvalidMediaType => self.failMessage(reply, .invalid, "unsupported audio media type"),
@@ -4284,11 +4340,11 @@ fn startTranscribePrompt(
             error.InvalidBase64 => self.failMessage(reply, .invalid, "invalid base64 audio data"),
         };
     };
-    self.workers.start(core.io, Core.runTranscribePrompt, .{ core, task }) catch {
+    self.workers.start(core.io, Core.runPreparePrompt, .{ core, task }) catch {
         task.deinit(core.gpa);
         return self.fail(reply, .busy);
     };
-    self.transcribe_workers += 1;
+    self.prepare_workers += 1;
 }
 
 fn answerMcpServerOptions(self: *Loop, reply: Reply) ActionRun {
@@ -4630,14 +4686,22 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 self.core.gpa.free(prompt.text);
                 return self.failMessage(reply, .invalid, reason);
             }
-            if (unsupportedAttachmentReason(prompt.attachments)) |reason| {
-                self.core.gpa.free(prompt.text);
-                return self.failMessage(reply, .unsupported, reason);
-            }
             const agent = self.agentWith(prompt.agent) orelse {
                 self.core.gpa.free(prompt.text);
                 return self.fail(reply, .unknown_agent);
             };
+            if (prompt.audio != null or hasReferenceAttachment(prompt.attachments)) {
+                self.startPreparePrompt(
+                    reply,
+                    agent,
+                    prompt.text,
+                    prompt.attachments,
+                    prompt.audio,
+                    prompt.medium,
+                    prompt.interrupt,
+                );
+                return;
+            }
             const converted = convertSubmittedImages(self.core.gpa, prompt.attachments) catch {
                 self.core.gpa.free(prompt.text);
                 return self.fail(reply, .busy);
@@ -4648,18 +4712,6 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 .payloads = converted.payloads,
                 .medium = prompt.medium,
             };
-            if (prompt.audio) |audio| {
-                self.startTranscribePrompt(
-                    reply,
-                    agent,
-                    prompt.text,
-                    converted.occurrences,
-                    converted.payloads,
-                    audio,
-                    prompt.interrupt,
-                );
-                return;
-            }
             self.submit(reply, agent, queued, prompt.interrupt);
         },
         .interrupt => |id| {
@@ -8056,7 +8108,7 @@ fn stop(self: *Loop) void {
     self.disarmWorkTimer();
     self.change_dir_abort.set(core.io);
     self.session_start_abort.set(core.io);
-    self.transcribe_abort.set(core.io);
+    self.prepare_abort.set(core.io);
     self.complete_abort.set(core.io);
     self.search_abort.set(core.io);
     self.replay_abort.set(core.io);
@@ -8065,14 +8117,6 @@ fn stop(self: *Loop) void {
     self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
     self.interruptStopped(self.tree.stop(null));
-}
-
-fn unsupportedAttachmentReason(items: []const attachments.PromptAttachment) ?[]const u8 {
-    for (items) |item| switch (item.kind) {
-        .image, .paste => {},
-        .reference => return "reference attachments are not supported yet",
-    };
-    return null;
 }
 
 fn convertSubmittedImages(

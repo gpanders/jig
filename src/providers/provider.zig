@@ -312,6 +312,28 @@ pub const Prompt = struct {
         if (wrap) try out.appendSlice(arena, "<transcript>\n");
         try out.appendSlice(arena, self.text[typed_len..]);
         if (wrap) try out.appendSlice(arena, "\n</transcript>");
+        for (self.payloads) |payload| {
+            const ref = switch (payload) {
+                .reference => |r| r,
+                .image, .paste => continue,
+            };
+            const text = switch (ref.content) {
+                .text => |t| t,
+                .image => continue,
+            };
+            if (out.items.len > 0) try out.appendSlice(arena, "\n\n");
+            if (model != null) {
+                try out.appendSlice(arena, "<attachment type=\"");
+                try appendEscapedAttr(arena, &out, ref.provider);
+                try out.appendSlice(arena, "\" ref=\"");
+                try appendEscapedAttr(arena, &out, ref.display);
+                try out.appendSlice(arena, "\">");
+                try appendEscapedAttachmentBody(arena, &out, text);
+                try out.appendSlice(arena, "</attachment>");
+            } else {
+                try out.appendSlice(arena, text);
+            }
+        }
         const image_input = if (model) |entry| entry.images else true;
         if (self.imageCount() > 0 and !image_input) {
             if (out.items.len > 0) try out.append(arena, '\n');
@@ -353,6 +375,23 @@ fn sortedPasteOccurrences(
         list.items[j] = key;
     }
     return list.items;
+}
+
+/// Appends `text` to `out`, escaping XML attribute special characters.
+pub fn appendEscapedAttr(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    text: []const u8,
+) std.mem.Allocator.Error!void {
+    for (text) |ch| switch (ch) {
+        '&' => try out.appendSlice(arena, "&amp;"),
+        '"' => try out.appendSlice(arena, "&quot;"),
+        '<' => try out.appendSlice(arena, "&lt;"),
+        '>' => try out.appendSlice(arena, "&gt;"),
+        '\r' => try out.appendSlice(arena, "&#13;"),
+        '\n' => try out.appendSlice(arena, "&#10;"),
+        else => try out.append(arena, ch),
+    };
 }
 
 /// Appends `text` to `out`, escaping case-insensitive `</attachment` sequences
@@ -874,4 +913,49 @@ test "Prompt.formatText substitutes paste markers in place and escapes closing t
         "A <attachment type=\"paste\">raw</attachment> B<transcript>\nspoken\n</transcript>",
         mixed_out,
     );
+}
+
+test "Prompt.formatText appends deduplicated reference attachments and escapes attributes and body" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text_model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 1024, .images = false };
+    const img: content.Image = .{ .media_type = "image/png", .data = "aGk=" };
+
+    const prompt: Prompt = .{
+        .text = "check #a and #a",
+        .occurrences = &.{
+            .{ .range = .{ .start = 6, .end = 8 }, .payload = 0 },
+            .{ .range = .{ .start = 13, .end = 15 }, .payload = 0 },
+            .{ .range = .{ .start = 0, .end = 5 }, .payload = 1 },
+        },
+        .payloads = &.{
+            .{ .reference = .{
+                .provider = "task&\"1\"",
+                .value = "a<b\n",
+                .display = "#a<\"b\">\n",
+                .content = .{ .text = "body </ATTACHMENT> end" },
+                .summary = .{ .text = "ignored summary" },
+                .mime = "text/markdown",
+            } },
+            .{ .reference = .{
+                .provider = "file",
+                .value = "img.png",
+                .display = "@img.png",
+                .content = .{ .image = img },
+            } },
+        },
+    };
+    const for_model = try prompt.formatText(arena, &text_model);
+    try std.testing.expectEqualStrings(
+        "check #a and #a\n\n" ++
+            "<attachment type=\"task&amp;&quot;1&quot;\" ref=\"#a&lt;&quot;b&quot;&gt;&#10;\">" ++
+            "body &lt;/ATTACHMENT> end</attachment>\n" ++
+            image_left_out,
+        for_model,
+    );
+    try std.testing.expectEqual(@as(usize, 1), prompt.imageCount());
+    const images = try prompt.collectImages(arena);
+    try std.testing.expectEqual(@as(usize, 1), images.len);
+    try std.testing.expectEqualStrings("aGk=", images[0].data);
 }

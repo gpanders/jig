@@ -6928,7 +6928,7 @@ fn buildAttachmentProvider(
         (if (complete_ref != null) &completeWithLua else null)
     else if (base) |b| b.complete else null;
     const resolve_fn: @FieldType(registry.AttachmentProvider, "resolve") = if (fields.resolve != null)
-        (if (resolve_ref != null) &resolveStub else null)
+        (if (resolve_ref != null) &resolveWithLua else null)
     else if (base) |b| b.resolve else null;
     if (complete_fn == null and resolve_fn == null) {
         lua.raise(state, "jig.attachment: complete or resolve is required", .{});
@@ -6954,7 +6954,7 @@ fn buildAttachmentProvider(
     const complete_ctx: ?*anyopaque = if (complete_fn == completeWithLua)
         kept
     else if (base) |b| b.complete_ctx else null;
-    const resolve_ctx: ?*anyopaque = if (resolve_fn == resolveStub)
+    const resolve_ctx: ?*anyopaque = if (resolve_fn == resolveWithLua)
         kept
     else if (base) |b| b.resolve_ctx else null;
     return .{
@@ -6977,7 +6977,7 @@ fn inheritedLuaRef(base: ?*const registry.AttachmentProvider, comptime is_comple
         const la = luaAttachmentOf(b.complete_ctx) orelse return null;
         return la.complete_ref;
     }
-    if (b.resolve != resolveStub) return null;
+    if (b.resolve != resolveWithLua) return null;
     const la = luaAttachmentOf(b.resolve_ctx) orelse return null;
     return la.resolve_ref;
 }
@@ -6985,17 +6985,6 @@ fn inheritedLuaRef(base: ?*const registry.AttachmentProvider, comptime is_comple
 fn luaAttachmentOf(ctx: ?*anyopaque) ?*const LuaAttachment {
     const raw = ctx orelse return null;
     return @ptrCast(@alignCast(raw));
-}
-
-fn resolveStub(
-    _: ?*anyopaque,
-    _: Allocator,
-    _: tools.Context.Metadata,
-    _: []const u8,
-    _: ?*const Latch,
-    _: *registry.Diagnostics,
-) anyerror!registry.ResolvedAttachment {
-    return error.Unsupported;
 }
 
 fn attachmentGet(state_or_null: ?State) callconv(.c) c_int {
@@ -7073,7 +7062,7 @@ fn attachmentBaseResolve(state_or_null: ?State) callconv(.c) c_int {
     const resolve_fn = entry.resolve orelse lua.raise(state, "attachment '{s}' has no resolve callback", .{
         entry.name,
     });
-    if (resolve_fn == resolveStub) {
+    if (resolve_fn == resolveWithLua) {
         const la = luaAttachmentOf(entry.resolve_ctx) orelse lua.raise(state, "attachment '{s}' missing context", .{
             entry.name,
         });
@@ -7083,8 +7072,8 @@ fn attachmentBaseResolve(state_or_null: ?State) callconv(.c) c_int {
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, ref);
         c.lua_pushvalue(state, 1);
         c.lua_pushvalue(state, 2);
-        c.lua_callk(state, 2, 1, 0, null);
-        return 1;
+        c.lua_callk(state, 2, 2, 0, null);
+        return 2;
     }
     lua.raise(state, "attachment '{s}': direct resolve is not available yet", .{entry.name});
 }
@@ -7674,6 +7663,8 @@ const HookRun = struct {
     converter_output: ?registry.Converter.Output = null,
     complete_query: ?[]const u8 = null,
     complete_output: registry.CompleteResult = .{},
+    resolve_value: ?[]const u8 = null,
+    resolve_output: ?registry.ResolvedAttachment = null,
     reason: ?[]const u8 = null,
     work_end: agents.WorkEnd = .completed,
     wait: ?u32 = null,
@@ -8259,6 +8250,94 @@ const HookRun = struct {
         }
     }
 
+    fn resolveStart(self: *HookRun, state: State) u16 {
+        const value = self.resolve_value orelse "";
+        self.function(state);
+        lua.pushString(state, value);
+        return 2;
+    }
+
+    const ResolveOutput = struct {
+        content: lua.Bytes,
+        mime: ?[]const u8 = null,
+        icon: ?[]const u8 = null,
+        summary: ?lua_ui.Title = null,
+        body: ?lua_parts.Body = null,
+    };
+
+    fn resolveFinish(self: *HookRun, state: State, results: c_int) void {
+        const base = if (results > 0) c.lua_gettop(state) - results + 1 else c.lua_gettop(state) + 1;
+        if (results <= 0 or c.lua_type(state, base) == c.LUA_TNIL) {
+            if (results >= 2 and c.lua_type(state, base + 1) == c.LUA_TSTRING) {
+                const msg = lua.string(state, base + 1) orelse "returned nil";
+                lua.raise(state, "{s}", .{msg});
+            }
+            lua.raise(state, "resolve: returned nil", .{});
+        }
+        const kind = c.lua_type(state, base);
+        if (kind == c.LUA_TSTRING) {
+            const text = lua.read(state, []const u8, self.arena, base, .{ .call = "resolve" });
+            if (text.len > attachments.max_extension_text_bytes) {
+                lua.raise(state, "resolve: content exceeds maximum size", .{});
+            }
+            self.resolve_output = .{ .content = .{ .text = text } };
+            return;
+        }
+        if (kind != c.LUA_TTABLE) {
+            lua.raise(state, "resolve: result must be a string, table, or nil", .{});
+        }
+        const parsed = lua.read(state, ResolveOutput, self.arena, base, .{ .call = "resolve" });
+        const content_val = self.readResolvedContent(state, parsed.content.bytes, parsed.mime);
+        const summary: ?tools.content.Block = if (parsed.summary) |s| s.block else null;
+        const body: tools.content.Body = if (parsed.body) |b| b.parts else &.{};
+        if (summary != null or body.len > 0) {
+            const json = std.json.Stringify.valueAlloc(
+                self.arena,
+                .{ .summary = summary, .body = body },
+                .{ .emit_null_optional_fields = false },
+            ) catch outOfMemory(state);
+            if (json.len > attachments.max_presentation_bytes) {
+                lua.raise(state, "resolve: presentation exceeds maximum size", .{});
+            }
+        }
+        const icon = if (parsed.icon) |ic| (if (ic.len > 0) ic else null) else null;
+        self.resolve_output = .{
+            .content = content_val,
+            .mime = parsed.mime,
+            .icon = icon,
+            .summary = summary,
+            .body = body,
+        };
+    }
+
+    fn readResolvedContent(
+        self: *HookRun,
+        state: State,
+        bytes: []const u8,
+        mime: ?[]const u8,
+    ) attachments.ResolvedReference.Content {
+        if (mime) |m| {
+            if (!tools.display.isValidMime(m)) lua.raise(state, "resolve: invalid MIME type '{s}'", .{m});
+            if (tools.content.isSupportedImageType(m)) {
+                if (bytes.len == 0) lua.raise(state, "resolve: image content must not be empty", .{});
+                if (bytes.len > tools.content.max_image_bytes) {
+                    lua.raise(state, "resolve: image exceeds maximum size", .{});
+                }
+                const encoded_len = std.base64.standard.Encoder.calcSize(bytes.len);
+                const encoded = self.arena.alloc(u8, encoded_len) catch outOfMemory(state);
+                _ = std.base64.standard.Encoder.encode(encoded, bytes);
+                return .{ .image = .{ .media_type = m, .data = encoded } };
+            }
+        }
+        if (!std.unicode.utf8ValidateSlice(bytes)) {
+            lua.raise(state, "resolve: text content must be valid UTF-8", .{});
+        }
+        if (bytes.len > attachments.max_extension_text_bytes) {
+            lua.raise(state, "resolve: content exceeds maximum size", .{});
+        }
+        return .{ .text = bytes };
+    }
+
     /// Keeps a returned string as the prompt that continues the turn.
     fn promptFinish(self: *HookRun, state: State, results: c_int) void {
         keepFirst(state, results);
@@ -8716,6 +8795,32 @@ fn completeWithLua(
     };
     try run.run(HookRun.completeStart, HookRun.completeFinish);
     return run.complete_output;
+}
+
+fn resolveWithLua(
+    ctx: ?*anyopaque,
+    arena: Allocator,
+    about: tools.Context.Metadata,
+    value: []const u8,
+    abort: ?*const Latch,
+    diagnostics: *registry.Diagnostics,
+) anyerror!registry.ResolvedAttachment {
+    const la = luaAttachmentOf(ctx) orelse return error.Unsupported;
+    const hook: LuaHook = .{
+        .host = la.host,
+        .name = la.name,
+        .function = la.resolve_ref orelse return error.Unsupported,
+    };
+    var run: HookRun = .{
+        .hook = &hook,
+        .arena = arena,
+        .diagnostics = diagnostics,
+        .about = about,
+        .run_abort = abort,
+        .resolve_value = value,
+    };
+    try run.run(HookRun.resolveStart, HookRun.resolveFinish);
+    return run.resolve_output orelse error.InvalidResult;
 }
 
 const NotifyLevel = enum { info, warning, @"error" };
@@ -15529,6 +15634,95 @@ test "jig.attachment complete validates normalization, ordering, and budgets" {
             try testing.expectError(
                 error.Lua,
                 entry.complete.?(entry.complete_ctx, arena, .{}, query, null, &diag),
+            );
+            try testing.expect(diag.message().len > 0);
+        }
+    }
+}
+
+test "jig.attachment resolve validates strings, rich tables, images, errors, budgets, and wrapping" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\local png = "\137PNG\r\n\026\n"
+            \\jig.attachment {
+            \\  name = "res",
+            \\  prefix = "#",
+            \\  resolve = function(_, value)
+            \\    if value == "str" then return "hello " .. value end
+            \\    if value == "rich" then
+            \\      return {
+            \\        content = "body text",
+            \\        mime = "text/markdown",
+            \\        icon = "file",
+            \\        summary = "Task summary",
+            \\        body = { { bundle = { ["text/plain"] = "Custom body" } } },
+            \\      }
+            \\    end
+            \\    if value == "img" then return { content = png, mime = "image/png" } end
+            \\    if value == "nil_only" then return nil end
+            \\    if value == "nil_err" then return nil, "missing item" end
+            \\    if value == "bad_type" then return 42 end
+            \\    if value == "boom" then error("resolve crashed") end
+            \\    if value == "too_big" then return string.rep("a", 262145) end
+            \\    if value == "big_pres" then
+            \\      return { content = "ok", summary = string.rep("s", 262145) }
+            \\    end
+            \\    return "base:" .. value
+            \\  end,
+            \\}
+            \\local orig = jig.attachment.get("res")
+            \\jig.attachment {
+            \\  extends = "res",
+            \\  resolve = function(ctx, value)
+            \\    local val, err = orig.resolve(ctx, value)
+            \\    if val == nil then return nil, err end
+            \\    if type(val) == "string" and value == "wrap" then return "wrap:" .. val end
+            \\    return val
+            \\  end,
+            \\}
+        );
+        const entry = t.builder.registry().attachmentProvider("res") orelse return error.TestUnexpectedResult;
+        try t.host.freezeRegistration();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var diag: registry.Diagnostics = .{};
+
+        const str_out = try entry.resolve.?(entry.resolve_ctx, arena, .{}, "str", null, &diag);
+        try testing.expectEqualStrings("hello str", str_out.content.text);
+
+        const wrap_out = try entry.resolve.?(entry.resolve_ctx, arena, .{}, "wrap", null, &diag);
+        try testing.expectEqualStrings("wrap:base:wrap", wrap_out.content.text);
+
+        const rich_out = try entry.resolve.?(entry.resolve_ctx, arena, .{}, "rich", null, &diag);
+        try testing.expectEqualStrings("body text", rich_out.content.text);
+        try testing.expectEqualStrings("text/markdown", rich_out.mime orelse "");
+        try testing.expectEqualStrings("file", rich_out.icon orelse "");
+        try testing.expectEqualStrings("Task summary", rich_out.summary.?.text);
+        try testing.expectEqual(@as(usize, 1), rich_out.body.len);
+
+        const img_out = try entry.resolve.?(entry.resolve_ctx, arena, .{}, "img", null, &diag);
+        try testing.expectEqualStrings("image/png", img_out.content.image.media_type);
+        try testing.expect(img_out.content.image.data.len > 0);
+
+        diag = .{};
+        try testing.expectError(
+            error.Lua,
+            entry.resolve.?(entry.resolve_ctx, arena, .{}, "nil_err", null, &diag),
+        );
+        try testing.expect(std.mem.find(u8, diag.message(), "missing item") != null);
+
+        for ([_][]const u8{ "nil_only", "bad_type", "boom", "too_big", "big_pres" }) |val| {
+            diag = .{};
+            try testing.expectError(
+                error.Lua,
+                entry.resolve.?(entry.resolve_ctx, arena, .{}, val, null, &diag),
             );
             try testing.expect(diag.message().len > 0);
         }

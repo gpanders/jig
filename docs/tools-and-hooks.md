@@ -723,6 +723,27 @@ UIs invoke completion through the hidden built-in `complete` action with `action
 - Result JSON: `{ items = [ { value, label?, description?, icon? } ], separators = [], incomplete = false }`.
 - Unknown or resolve-only providers fail with `unknown_action`. Empty or malformed arguments fail with `invalid`. Callback errors and budget violations fail with `action_failed`.
 
+`resolve(ctx, value)` runs only when a user submits a prompt containing an accepted reference descriptor from that provider. Duplicate `(provider, value)` references in one prompt are resolved once in first-occurrence order while keeping each occurrence range.
+
+`resolve(ctx, value)` returns one of:
+
+- A UTF-8 string (up to 256 KiB) used as the captured text content.
+- A table `{ content, mime?, icon?, summary?, body? }`:
+  - `content`: required raw UTF-8 text (up to 256 KiB) or image bytes (up to 5 MiB when `mime` is a supported image type).
+  - `mime`: optional concrete MIME type.
+  - `icon`: optional UI icon name or raw SVG string.
+  - `summary`: optional UI summary block shown next to the reference identifier.
+  - `body`: optional UI MIME-bundle parts shown when expanded.
+- `nil` or `nil, error_message` to reject the entire prompt send and preserve the draft.
+
+Limits for reference resolution on one prompt:
+
+- At most 64 attachment occurrences.
+- At most 256 KiB per extension text attachment.
+- At most 1 MiB aggregate resolved reference text per prompt.
+- At most 256 KiB serialized JSON for UI `summary` and `body` per reference.
+- At most 8 images total (direct images and image-valued references combined), 5 MiB per image.
+
 
 ### Extension events
 

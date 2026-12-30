@@ -19,6 +19,15 @@ pub const max_complete_bytes: usize = 1024 * 1024;
 /// Maximum literal separator strings accepted in one `complete` action result.
 pub const max_separators: usize = 32;
 
+/// Maximum UTF-8 byte length accepted for one extension text attachment.
+pub const max_extension_text_bytes: usize = 256 * 1024;
+
+/// Maximum aggregate UTF-8 byte length accepted for resolved reference text on one prompt.
+pub const max_prompt_text_bytes: usize = 1024 * 1024;
+
+/// Maximum serialized JSON byte length accepted for one resolved reference's UI presentation.
+pub const max_presentation_bytes: usize = 256 * 1024;
+
 /// Metadata describing a registered attachment provider advertised to UIs.
 pub const AttachmentProvider = struct {
     /// Registered provider name.

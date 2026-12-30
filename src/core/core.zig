@@ -492,7 +492,7 @@ pub const Core = struct {
         /// The function of an action ended.
         action_ended: ActionEnded,
         /// A `prompt_send.audio` transcription worker finished.
-        transcribe_prompt_done: TranscribePromptDone,
+        prepare_prompt_done: PreparePromptDone,
         search_done: SearchDone,
         replay_done: *ReplayTask,
         /// The agent with this id changed its working directory. The loop owns the id.
@@ -662,44 +662,67 @@ pub const Core = struct {
         }
     };
 
-    pub const TranscribePromptTask = struct {
+    pub const DecodedAudio = struct {
+        data: []u8,
+        media_type: []u8,
+
+        pub fn deinit(self: DecodedAudio, gpa: std.mem.Allocator) void {
+            gpa.free(self.data);
+            gpa.free(self.media_type);
+        }
+    };
+
+    pub const ProviderBinding = struct {
+        name: []const u8,
+        entry: ?*const AttachmentProvider,
+    };
+
+    pub const PreparePromptTask = struct {
         reply: Loop.Reply,
         agent: []u8,
         text: []const u8,
-        occurrences: []const ui_attachments.AttachmentOccurrence,
-        payloads: []const ui_attachments.AttachmentPayload,
+        submitted: []const ui_attachments.PromptAttachment,
+        providers: []const ProviderBinding = &.{},
+        about_arena: std.heap.ArenaAllocator,
+        about: tools.Context.Metadata = .{},
+        medium: protocol.PromptMedium = .text,
         interrupt: bool,
-        audio_data: []u8,
-        media_type: []u8,
+        audio: ?DecodedAudio = null,
         abort: *Latch,
 
-        pub fn deinit(self: *TranscribePromptTask, gpa: std.mem.Allocator) void {
+        pub fn deinit(self: *PreparePromptTask, gpa: std.mem.Allocator) void {
             gpa.free(self.agent);
             gpa.free(self.text);
-            ui_attachments.deinitOccurrences(gpa, self.occurrences);
-            ui_attachments.deinitPayloads(gpa, self.payloads);
-            gpa.free(self.audio_data);
-            gpa.free(self.media_type);
+            ui_attachments.deinitSubmitted(gpa, self.submitted);
+            for (self.providers) |binding| gpa.free(binding.name);
+            if (self.providers.len > 0) gpa.free(self.providers);
+            self.about_arena.deinit();
+            if (self.audio) |audio| audio.deinit(gpa);
             gpa.destroy(self);
         }
     };
 
-    pub const TranscribePromptDone = struct {
+    pub const PreparePromptDone = struct {
         reply: Loop.Reply,
         agent: []u8,
         interrupt: bool,
         outcome: Outcome,
 
-        pub const Outcome = union(enum) {
-            ok: provider.Prompt,
-            err: []const u8,
+        pub const Failure = struct {
+            code: protocol.Response.Error.Code,
+            message: []const u8,
         };
 
-        pub fn deinit(self: TranscribePromptDone, gpa: std.mem.Allocator) void {
+        pub const Outcome = union(enum) {
+            ok: provider.Prompt,
+            err: Failure,
+        };
+
+        pub fn deinit(self: PreparePromptDone, gpa: std.mem.Allocator) void {
             gpa.free(self.agent);
             switch (self.outcome) {
                 .ok => |prompt| prompt.deinit(gpa),
-                .err => |msg| if (msg.len > 0) gpa.free(msg),
+                .err => |failure| if (failure.message.len > 0) gpa.free(failure.message),
             }
         }
     };
@@ -3246,7 +3269,7 @@ pub const Core = struct {
             .dialog_closed, .catalog, .models => {},
             .action_ended => |ended| ended.outcome.deinit(self.gpa),
             .content_ready => |job| job.destroy(self.gpa),
-            .transcribe_prompt_done => |done| done.deinit(self.gpa),
+            .prepare_prompt_done => |done| done.deinit(self.gpa),
             .replay_done => |task| {
                 if (task.session) |session| {
                     task.session = null;
@@ -4703,12 +4726,15 @@ pub const Core = struct {
         return search.scanText(self.gpa, arena, text, query, scope);
     }
 
-    /// Transcribes `prompt_send.audio` on a worker task and posts the resulting voice prompt back to the loop.
-    pub fn runTranscribePrompt(self: *Core, task: *TranscribePromptTask) void {
+    /// Transcribes optional audio and resolves submitted references on a worker task.
+    pub fn runPreparePrompt(self: *Core, task: *PreparePromptTask) void {
         defer task.deinit(self.gpa);
-        const outcome = self.transcribeTask(task) catch
-            TranscribePromptDone.Outcome{ .err = self.gpa.dupe(u8, "out of memory") catch "" };
-        self.events.putUncancelable(self.io, .{ .transcribe_prompt_done = .{
+        const outcome = self.prepareTask(task) catch
+            PreparePromptDone.Outcome{ .err = .{
+                .code = .busy,
+                .message = self.gpa.dupe(u8, "out of memory") catch "",
+            } };
+        self.events.putUncancelable(self.io, .{ .prepare_prompt_done = .{
             .reply = task.reply,
             .agent = task.agent,
             .interrupt = task.interrupt,
@@ -4717,37 +4743,309 @@ pub const Core = struct {
         task.agent = &.{};
     }
 
-    /// Moves the images of `task` to the prompt when it succeeds.
-    fn transcribeTask(self: *Core, task: *TranscribePromptTask) std.mem.Allocator.Error!TranscribePromptDone.Outcome {
+    fn prepareTask(self: *Core, task: *PreparePromptTask) std.mem.Allocator.Error!PreparePromptDone.Outcome {
         const gpa = self.gpa;
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        const reply = switch (self.transcribe(arena_state.allocator(), .{
-            .data = task.audio_data,
-            .media_type = task.media_type,
-            .abort = task.abort,
-        })) {
-            .ok => |reply| reply,
-            .err => |message| return .{ .err = try gpa.dupe(u8, message) },
-            .oom => return error.OutOfMemory,
+        var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+
+        var medium = task.medium;
+        var typed: usize = 0;
+        const combined = if (task.audio) |audio| blk: {
+            const reply = switch (self.transcribe(scratch, .{
+                .data = audio.data,
+                .media_type = audio.media_type,
+                .abort = task.abort,
+            })) {
+                .ok => |reply| reply,
+                .err => |message| return .{ .err = .{
+                    .code = .action_failed,
+                    .message = try gpa.dupe(u8, message),
+                } },
+                .oom => return error.OutOfMemory,
+            };
+            const transcript = std.mem.trim(u8, reply.text, &std.ascii.whitespace);
+            const joined = try combinePromptText(gpa, task.text, transcript);
+            medium = .voice;
+            typed = joined.len - transcript.len;
+            break :blk joined;
+        } else try gpa.dupe(u8, task.text);
+        errdefer gpa.free(combined);
+
+        const resolved = try resolveSubmittedAttachments(
+            gpa,
+            scratch,
+            task.submitted,
+            task.providers,
+            task.about,
+            task.abort,
+        );
+        const built = switch (resolved) {
+            .ok => |ok| ok,
+            .err => |failure| {
+                gpa.free(combined);
+                return .{ .err = failure };
+            },
         };
-        const transcript = std.mem.trim(u8, reply.text, &std.ascii.whitespace);
-        const combined = try combinePromptText(gpa, task.text, transcript);
-        if (std.mem.trim(u8, combined, &std.ascii.whitespace).len == 0 and task.payloads.len == 0) {
+        if (task.audio != null and
+            std.mem.trim(u8, combined, &std.ascii.whitespace).len == 0 and
+            built.payloads.len == 0)
+        {
             gpa.free(combined);
-            return .{ .err = try gpa.dupe(u8, "transcription returned empty text") };
+            ui_attachments.deinitOccurrences(gpa, built.occurrences);
+            ui_attachments.deinitPayloads(gpa, built.payloads);
+            return .{ .err = .{
+                .code = .action_failed,
+                .message = try gpa.dupe(u8, "transcription returned empty text"),
+            } };
         }
-        const occurrences = task.occurrences;
-        const payloads = task.payloads;
-        task.occurrences = &.{};
-        task.payloads = &.{};
         return .{ .ok = .{
             .text = combined,
-            .occurrences = occurrences,
-            .payloads = payloads,
-            .medium = .voice,
-            .typed = combined.len - transcript.len,
+            .occurrences = built.occurrences,
+            .payloads = built.payloads,
+            .medium = medium,
+            .typed = typed,
         } };
+    }
+
+    const ResolvedList = union(enum) {
+        ok: struct {
+            occurrences: []const ui_attachments.AttachmentOccurrence,
+            payloads: []const ui_attachments.AttachmentPayload,
+        },
+        err: PreparePromptDone.Failure,
+    };
+
+    const SeenRef = struct {
+        provider: []const u8,
+        value: []const u8,
+        payload: u32,
+    };
+
+    const ResolveState = struct {
+        gpa: std.mem.Allocator,
+        scratch: std.mem.Allocator,
+        providers: []const ProviderBinding,
+        about: tools.Context.Metadata,
+        abort: *Latch,
+        occurrences: std.ArrayList(ui_attachments.AttachmentOccurrence) = .empty,
+        payloads: std.ArrayList(ui_attachments.AttachmentPayload) = .empty,
+        seen: std.ArrayList(SeenRef) = .empty,
+        image_count: usize = 0,
+        total_text_bytes: usize = 0,
+
+        fn deinit(self: *ResolveState) void {
+            self.occurrences.deinit(self.gpa);
+            for (self.payloads.items) |payload| payload.deinit(self.gpa);
+            self.payloads.deinit(self.gpa);
+            self.* = undefined;
+        }
+
+        fn fail(
+            self: *ResolveState,
+            code: protocol.Response.Error.Code,
+            comptime fmt: []const u8,
+            args: anytype,
+        ) std.mem.Allocator.Error!ResolvedList {
+            return .{ .err = .{
+                .code = code,
+                .message = try self.gpa.print(fmt, args),
+            } };
+        }
+
+        fn findBinding(self: *const ResolveState, name: []const u8) ?*const AttachmentProvider {
+            for (self.providers) |binding| {
+                if (std.mem.eql(u8, binding.name, name)) return binding.entry;
+            }
+            return null;
+        }
+
+        fn findSeen(self: *const ResolveState, prov: []const u8, value: []const u8) ?u32 {
+            for (self.seen.items) |item| {
+                if (std.mem.eql(u8, item.provider, prov) and std.mem.eql(u8, item.value, value)) {
+                    return item.payload;
+                }
+            }
+            return null;
+        }
+    };
+
+    fn resolveSubmittedAttachments(
+        gpa: std.mem.Allocator,
+        scratch: std.mem.Allocator,
+        submitted: []const ui_attachments.PromptAttachment,
+        providers: []const ProviderBinding,
+        about: tools.Context.Metadata,
+        abort: *Latch,
+    ) std.mem.Allocator.Error!ResolvedList {
+        if (submitted.len == 0) return .{ .ok = .{ .occurrences = &.{}, .payloads = &.{} } };
+        var state: ResolveState = .{
+            .gpa = gpa,
+            .scratch = scratch,
+            .providers = providers,
+            .about = about,
+            .abort = abort,
+        };
+        errdefer state.deinit();
+        for (submitted) |item| {
+            if (try appendResolvedItem(&state, item)) |failure| {
+                state.deinit();
+                return failure;
+            }
+        }
+        const occ = try state.occurrences.toOwnedSlice(gpa);
+        errdefer ui_attachments.deinitOccurrences(gpa, occ);
+        const pay = try state.payloads.toOwnedSlice(gpa);
+        return .{ .ok = .{ .occurrences = occ, .payloads = pay } };
+    }
+
+    fn appendResolvedItem(
+        state: *ResolveState,
+        item: ui_attachments.PromptAttachment,
+    ) std.mem.Allocator.Error!?ResolvedList {
+        switch (item.kind) {
+            .image => |img| {
+                if (state.image_count >= ui_content.max_prompt_images) {
+                    return try state.fail(.invalid, "too many images on one prompt", .{});
+                }
+                if (ui_attachments.validateImage(img)) |reason| {
+                    return try state.fail(.invalid, "{s}", .{reason});
+                }
+                const copy = try owned_mem.dupe(state.gpa, img);
+                const idx: u32 = @intCast(state.payloads.items.len);
+                state.payloads.append(state.gpa, .{ .image = copy }) catch |err| {
+                    owned_mem.deinit(state.gpa, copy);
+                    return err;
+                };
+                try state.occurrences.append(state.gpa, .{ .range = item.range, .payload = idx });
+                state.image_count += 1;
+                return null;
+            },
+            .paste => |text| {
+                const copy = try state.gpa.dupe(u8, text);
+                const idx: u32 = @intCast(state.payloads.items.len);
+                state.payloads.append(state.gpa, .{ .paste = copy }) catch |err| {
+                    state.gpa.free(copy);
+                    return err;
+                };
+                try state.occurrences.append(state.gpa, .{ .range = item.range, .payload = idx });
+                return null;
+            },
+            .reference => |ref| return appendResolvedReference(state, item.range, ref),
+        }
+    }
+
+    fn appendResolvedReference(
+        state: *ResolveState,
+        range: ?ui_attachments.ByteRange,
+        ref: ui_attachments.PromptAttachment.Reference,
+    ) std.mem.Allocator.Error!?ResolvedList {
+        if (state.findSeen(ref.provider, ref.value)) |existing| {
+            try state.occurrences.append(state.gpa, .{ .range = range, .payload = existing });
+            return null;
+        }
+        if (state.abort.isSet()) return try state.fail(.action_failed, "cancelled", .{});
+        const entry = state.findBinding(ref.provider) orelse
+            return try state.fail(.invalid, "attachment '{s}' ({s}): unknown provider", .{ ref.provider, ref.value });
+        const resolve_fn = entry.resolve orelse return try state.fail(
+            .invalid,
+            "attachment '{s}{s}': provider '{s}' cannot resolve references",
+            .{ entry.prefix, ref.value, entry.name },
+        );
+        var diagnostics: Diagnostics = .{};
+        const out = resolve_fn(
+            entry.resolve_ctx,
+            state.scratch,
+            state.about,
+            ref.value,
+            state.abort,
+            &diagnostics,
+        ) catch |err| {
+            const detail = diagnostics.message();
+            const msg: []const u8 = if (detail.len > 0) detail else switch (err) {
+                error.Interrupted, error.Canceled => "cancelled",
+                error.TimedOut => "timed out",
+                else => @errorName(err),
+            };
+            return try state.fail(.action_failed, "{s}{s}: {s}", .{ entry.prefix, ref.value, msg });
+        };
+        return storeResolvedReference(state, range, entry, ref, out);
+    }
+
+    fn storeResolvedReference(
+        state: *ResolveState,
+        range: ?ui_attachments.ByteRange,
+        entry: *const AttachmentProvider,
+        ref: ui_attachments.PromptAttachment.Reference,
+        out: ResolvedAttachment,
+    ) std.mem.Allocator.Error!?ResolvedList {
+        switch (out.content) {
+            .text => |text| {
+                if (text.len > ui_attachments.max_extension_text_bytes) {
+                    return try state.fail(.invalid, "{s}{s}: content exceeds maximum size", .{
+                        entry.prefix,
+                        ref.value,
+                    });
+                }
+                if (text.len > ui_attachments.max_prompt_text_bytes -| state.total_text_bytes) {
+                    return try state.fail(.invalid, "{s}{s}: prompt attachment text exceeds maximum size", .{
+                        entry.prefix,
+                        ref.value,
+                    });
+                }
+                state.total_text_bytes += text.len;
+            },
+            .image => |img| {
+                if (state.image_count >= ui_content.max_prompt_images) {
+                    return try state.fail(.invalid, "{s}{s}: too many images on one prompt", .{
+                        entry.prefix,
+                        ref.value,
+                    });
+                }
+                if (ui_attachments.validateImage(img)) |reason| {
+                    return try state.fail(.invalid, "{s}{s}: {s}", .{ entry.prefix, ref.value, reason });
+                }
+                state.image_count += 1;
+            },
+        }
+        if (out.summary != null or out.body.len > 0) {
+            const json = try std.json.Stringify.valueAlloc(
+                state.scratch,
+                .{ .summary = out.summary, .body = out.body },
+                .{ .emit_null_optional_fields = false },
+            );
+            if (json.len > ui_attachments.max_presentation_bytes) {
+                return try state.fail(.invalid, "{s}{s}: presentation exceeds maximum size", .{
+                    entry.prefix,
+                    ref.value,
+                });
+            }
+        }
+        const display = if (out.display) |d|
+            d
+        else
+            try state.scratch.print("{s}{s}", .{ entry.prefix, ref.value });
+        const payload: ui_attachments.AttachmentPayload = .{ .reference = .{
+            .provider = ref.provider,
+            .value = ref.value,
+            .display = display,
+            .content = out.content,
+            .mime = out.mime,
+            .icon = out.icon orelse entry.icon,
+            .summary = out.summary,
+            .body = out.body,
+            .file = out.file,
+            .path_only = out.path_only,
+        } };
+        const copy = try payload.dupe(state.gpa);
+        const idx: u32 = @intCast(state.payloads.items.len);
+        state.payloads.append(state.gpa, copy) catch |err| {
+            copy.deinit(state.gpa);
+            return err;
+        };
+        try state.occurrences.append(state.gpa, .{ .range = range, .payload = idx });
+        try state.seen.append(state.scratch, .{ .provider = ref.provider, .value = ref.value, .payload = idx });
+        return null;
     }
 
     fn combinePromptText(gpa: std.mem.Allocator, prefix: []const u8, transcript: []const u8) ![]u8 {
@@ -7792,7 +8090,7 @@ test "prompt_send rejects invalid attachment ranges and unsupported descriptors 
                 .range = .{ .start = 3, .end = 5 },
                 .kind = .{ .reference = .{ .provider = "file", .value = "x" } },
             },
-            .code = .unsupported,
+            .code = .invalid,
         },
     };
 
@@ -37730,4 +38028,244 @@ test "shutdown completes cleanly while a complete worker is blocked" {
     gate.release.set(io);
     harness.deinit();
     stopped = true;
+}
+
+const ResolveFixture = struct {
+    io: std.Io,
+    resolves: std.atomic.Value(usize) = .init(0),
+    gate_value: ?[]const u8 = null,
+    fail_value: ?[]const u8 = null,
+    reached: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+
+    fn resolve(
+        ctx: ?*anyopaque,
+        arena: std.mem.Allocator,
+        _: tools.Context.Metadata,
+        value: []const u8,
+        abort: ?*const Latch,
+        diagnostics: *Diagnostics,
+    ) anyerror!ResolvedAttachment {
+        const self: *ResolveFixture = @ptrCast(@alignCast(ctx orelse return error.Invalid));
+        if (self.gate_value) |gv| {
+            if (std.mem.eql(u8, value, gv)) {
+                self.reached.set(self.io);
+                self.release.waitUncancelable(self.io);
+                if (abort) |latch| if (latch.isSet()) return error.Canceled;
+            }
+        }
+        _ = self.resolves.fetchAdd(1, .monotonic);
+        if (self.fail_value) |fv| {
+            if (std.mem.eql(u8, value, fv)) {
+                diagnostics.set("missing task");
+                return error.Failed;
+            }
+        }
+        return .{
+            .content = .{ .text = try arena.print("Task body {s}", .{value}) },
+            .mime = "text/markdown",
+            .summary = .{ .text = try arena.print("Summary {s}", .{value}) },
+        };
+    }
+};
+
+test "prompt_send deduplicates references, rejects failures atomically, and keeps writer responsive" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: ResolveFixture = .{ .io = io, .fail_value = "bad" };
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    _ = try builder.registerAttachmentProvider(.{
+        .name = "task",
+        .prefix = "#",
+        .resolve_ctx = &fixture,
+        .resolve = ResolveFixture.resolve,
+    }, false);
+    _ = try builder.registerAttachmentProvider(.{
+        .name = "complete_only",
+        .prefix = "!",
+        .complete = TestAttachmentFixture.complete,
+    }, false);
+    const reg = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &reg;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{.{ .text = &.{"ok"} }}, options);
+    defer harness.deinit();
+
+    const makeRef = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            h: *Harness,
+            text: []const u8,
+            refs: []const ui_attachments.PromptAttachment,
+        ) !protocol.Response.Outcome {
+            const items = try ui_attachments.dupeSubmitted(alloc, refs);
+            var method = try h.rootPrompt(text);
+            method.prompt_send.attachments = items;
+            return h.roundTrip(method);
+        }
+    }.run;
+
+    const fail_second = try makeRef(gpa, &harness, "#good #bad", &.{
+        .{ .range = .{ .start = 0, .end = 5 }, .kind = .{ .reference = .{ .provider = "task", .value = "good" } } },
+        .{ .range = .{ .start = 6, .end = 10 }, .kind = .{ .reference = .{ .provider = "task", .value = "bad" } } },
+    });
+    switch (fail_second) {
+        .err => |err| {
+            defer gpa.free(err.message);
+            try testing.expectEqual(protocol.Response.Error.Code.action_failed, err.code);
+            try testing.expect(std.mem.find(u8, err.message, "#bad") != null);
+            try testing.expect(std.mem.find(u8, err.message, "missing task") != null);
+        },
+        .result => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 0), harness.provider.calls.items.len);
+
+    const no_resolver = try makeRef(gpa, &harness, "!x", &.{
+        .{
+            .range = .{ .start = 0, .end = 2 },
+            .kind = .{ .reference = .{ .provider = "complete_only", .value = "x" } },
+        },
+    });
+    switch (no_resolver) {
+        .err => |err| {
+            defer gpa.free(err.message);
+            try testing.expectEqual(protocol.Response.Error.Code.invalid, err.code);
+            try testing.expect(std.mem.find(u8, err.message, "!x") != null);
+        },
+        .result => return error.TestUnexpectedResult,
+    }
+
+    fixture.resolves.store(0, .monotonic);
+    const dup_ok = try makeRef(gpa, &harness, "#a and #a literal #b", &.{
+        .{ .range = .{ .start = 0, .end = 2 }, .kind = .{ .reference = .{ .provider = "task", .value = "a" } } },
+        .{ .range = .{ .start = 7, .end = 9 }, .kind = .{ .reference = .{ .provider = "task", .value = "a" } } },
+    });
+    switch (dup_ok) {
+        .result => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try harness.waitIdle();
+    try testing.expectEqual(@as(usize, 1), fixture.resolves.load(.monotonic));
+    try testing.expectEqual(@as(usize, 1), harness.provider.calls.items.len);
+
+    const seen = harness.core.inspect(harness.core.id);
+    _ = seen;
+    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer viewer.deinit();
+    try harness.sendFrom(viewer.deliveries(), .{
+        .replay = .{ .agent = try gpa.dupe(u8, harness.core.id), .limit = 10 },
+    });
+    try viewer.waitFor(.user_message, 1);
+    viewer.collect();
+    var saw_user = false;
+    for (viewer.events.items) |event| switch (event) {
+        .user_message => |msg| {
+            try testing.expectEqual(@as(usize, 2), msg.occurrences.len);
+            try testing.expectEqual(@as(usize, 1), msg.payloads.len);
+            try testing.expectEqual(@as(u32, 0), msg.occurrences[0].payload);
+            try testing.expectEqual(@as(u32, 0), msg.occurrences[1].payload);
+            try testing.expectEqualStrings("Task body a", msg.payloads[0].reference.content.text);
+            saw_user = true;
+        },
+        else => {},
+    };
+    try testing.expect(saw_user);
+    try testing.expectEqual(@as(usize, 1), fixture.resolves.load(.monotonic));
+}
+
+test "gated prompt resolution keeps writer responsive and does not interrupt until accepted" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: ResolveFixture = .{ .io = io, .gate_value = "slow" };
+    defer fixture.release.set(io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    _ = try builder.registerAttachmentProvider(.{
+        .name = "task",
+        .prefix = "#",
+        .resolve_ctx = &fixture,
+        .resolve = ResolveFixture.resolve,
+    }, false);
+    const reg = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &reg;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{.{ .text = &.{"ok"} }}, options);
+    var stopped = false;
+    defer if (!stopped) harness.deinit();
+
+    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer viewer.deinit();
+    const items = try ui_attachments.dupeSubmitted(gpa, &.{
+        .{ .range = .{ .start = 0, .end = 5 }, .kind = .{ .reference = .{ .provider = "task", .value = "slow" } } },
+    });
+    var method = try harness.rootPrompt("#slow");
+    method.prompt_send.attachments = items;
+    method.prompt_send.interrupt = true;
+    try harness.sendFrom(viewer.deliveries(), method);
+    fixture.reached.waitUncancelable(io);
+
+    switch (try harness.roundTrip(.{ .status = .{} })) {
+        .result => |res| switch (res) {
+            .status => |st| gpa.free(st.session.id),
+            else => return error.TestUnexpectedResult,
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 0), harness.provider.calls.items.len);
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.stop));
+    fixture.release.set(io);
+    harness.deinit();
+    stopped = true;
+}
+
+test "resolveSubmittedAttachments survives allocation failures" {
+    var fixture: ResolveFixture = .{ .io = testing.io };
+    const binding = [_]Core.ProviderBinding{.{
+        .name = "task",
+        .entry = &.{
+            .name = "task",
+            .prefix = "#",
+            .resolve_ctx = &fixture,
+            .resolve = ResolveFixture.resolve,
+        },
+    }};
+    const submitted = [_]ui_attachments.PromptAttachment{
+        .{ .range = .{ .start = 0, .end = 2 }, .kind = .{ .reference = .{ .provider = "task", .value = "a" } } },
+        .{ .range = .{ .start = 3, .end = 5 }, .kind = .{ .reference = .{ .provider = "task", .value = "a" } } },
+        .{ .range = .{ .start = 6, .end = 8 }, .kind = .{ .paste = "p" } },
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(
+            gpa: std.mem.Allocator,
+            bindings: []const Core.ProviderBinding,
+            items: []const ui_attachments.PromptAttachment,
+        ) !void {
+            var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+            defer scratch_state.deinit();
+            var abort: Latch = .{};
+            const res = try Core.resolveSubmittedAttachments(
+                gpa,
+                scratch_state.allocator(),
+                items,
+                bindings,
+                .{},
+                &abort,
+            );
+            switch (res) {
+                .ok => |ok| {
+                    ui_attachments.deinitOccurrences(gpa, ok.occurrences);
+                    ui_attachments.deinitPayloads(gpa, ok.payloads);
+                },
+                .err => |f| if (f.message.len > 0) gpa.free(f.message),
+            }
+        }
+    }.run, .{ &binding, &submitted });
 }
