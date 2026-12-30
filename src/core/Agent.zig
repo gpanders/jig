@@ -225,6 +225,10 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
         },
         .unpause => {
             self.pausing = false;
+            switch (self.state) {
+                .running => |*turn| turn.pause_at_step_end = false,
+                .idle, .starting, .before_end, .ending => {},
+            }
             self.startWaiting(out);
         },
         .out_of_memory => switch (self.state) {
@@ -850,6 +854,15 @@ test "a restored agent continues its last turn after a compaction or a cancelled
         .{ .pause_for_restart, &.{} },
         .{ .{ .resume_turn = true }, &.{} },
         .{ .unpause, &started },
+    });
+}
+
+test "a running turn continues past its next step when the restart is cancelled" {
+    var agent: Agent = .{};
+    try expectSteps(&agent, to_stream[0..3] ++ [_]Step{
+        .{ .pause_for_restart, &.{} },
+        .{ .unpause, &.{} },
+        .{ .{ .turn = .tools_ready }, &.{ .{ .turn = .add_prompts }, .{ .turn = .prepare } } },
     });
 }
 
