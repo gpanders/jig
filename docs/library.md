@@ -81,7 +81,7 @@ jig.exec({ "make" }, { stdout = function(text) size = size + #text end })
 - An unknown option is an error.
 - The command runs in its own process group. On timeout (default 30 seconds), Jig sends SIGTERM to the process group, then SIGKILL 2 seconds later. The result has `timed_out = true` and the output read so far.
 - `exec` returns `nil, err` if the command cannot start, is interrupted, or writes more than 64 MiB to a stream that no function receives.
-- When called from a tool, hook, sandbox command callback, action, dialog callback, or `init.lua`, `exec` yields so other Lua code keeps running. When called from a Lua coroutine, all Lua execution blocks until the command exits. Keep those commands short.
+- In extensions, `exec` yields so that other Lua code keeps running. See [Waiting](tools-and-hooks.md#waiting).
 
 ## Time
 
@@ -96,7 +96,7 @@ local ok = jig.time.sleep(0.5)                 -- true if elapsed, false if inte
 local elapsed = jig.time.monotonic() - start
 ```
 
-- `jig.time.sleep(seconds)` yields in host callbacks and tasks. It wakes immediately on interrupt or timeout.
+- `jig.time.sleep(seconds)` yields so that other Lua code keeps running. It wakes immediately on interrupt or timeout.
 - `jig.time.date(format, timestamp)` prefixes `format` with `"!"` for UTC, or uses local time without `"!"`. Unknown format specifiers raise.
 
 ## Session store

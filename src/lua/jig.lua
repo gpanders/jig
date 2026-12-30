@@ -176,7 +176,7 @@ function jig.history(opts) end
 ---@class jig.ToolContext: jig.RenderContext
 ---@field background boolean Whether this tool call is running as a background job.
 ---@field progress fun(text: string?) Reports live one-line progress for this running tool call. Passing `nil` or `""` clears it. Raises an error if called after advance returns.
----@field output fun(value: any) Adds `value` to the call's output, which the model reads and UIs show while the call runs. A string is added unchanged, without a newline. Any other JSON-encodable value is added as JSON. Yields when a caller watches output via a callback (cannot be called inside a coroutine in that case). Raises an error if called after advance returns.
+---@field output fun(value: any) Adds `value` to the call's output, which the model reads and UIs show while the call runs. A string is added unchanged, without a newline. Any other JSON-encodable value is added as JSON. Yields when a caller watches output via a callback. Raises an error if called after advance returns.
 
 ---@class jig.PartAction Declarative action button attached to a part, referencing a registered action by name.
 ---@field name string Registered action name to invoke via `action_run`.
@@ -1197,8 +1197,7 @@ function jig.store.clear() end
 
 ---Runs the program `argv[1]` with the arguments in `argv` and waits for it to
 ---exit. Runs in its own process group. On timeout, the group receives SIGTERM,
----then SIGKILL 2 seconds later. Yields so other Lua code keeps running except
----in Lua coroutines. Returns nil and an error if the command cannot start, is
+---then SIGKILL 2 seconds later. Yields so other Lua code keeps running. Returns nil and an error if the command cannot start, is
 ---interrupted, or exceeds 64 MiB on a stream that no function receives. Raises
 ---any error from a stream callback after ending the command.
 ---@param argv string[]

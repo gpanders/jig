@@ -280,7 +280,7 @@ pub fn spawnChildAndYield(
     try self.spawnChild(parent, child);
     parent.phase = .resuming;
     self.inbox.put(self.io, parent);
-    return c.lua_yieldk(state, 0, context, k);
+    return lua.Vm.yieldToWait(state, k, context);
 }
 
 /// Sets `request.cancel` and wakes any canceled `.awaiting` or queued-wait requests.
@@ -304,12 +304,7 @@ pub fn awaitTasks(
     context: c.lua_KContext,
 ) c_int {
     const request = self.running orelse lua.raise(state, "cannot wait outside a request", .{});
-    if (state != request.thread.state) {
-        lua.raise(state, "cannot wait inside a coroutine", .{});
-    }
-    if (c.lua_isyieldable(state) == 0) {
-        lua.raise(state, "cannot wait here", .{});
-    }
+    if (!self.vm.canWait(state, request.thread)) lua.raise(state, "cannot wait here", .{});
     assert(request.wait == null);
     assert(request.async_wait == null);
     assert(aw.targets.len > 0);
@@ -328,14 +323,13 @@ pub fn awaitTasks(
     request.async_wait = aw;
     request.phase = .awaiting;
     self.linkAwait(aw);
-    return c.lua_yieldk(state, 0, context, k);
+    return lua.Vm.yieldToWait(state, k, context);
 }
 
 /// Returns whether the currently running Lua state can yield via `wait`.
 pub fn canWait(self: *const LuaActor, state: State) bool {
     const request = self.running orelse return false;
-    if (state != request.thread.state) return false;
-    return c.lua_isyieldable(state) != 0;
+    return self.vm.canWait(state, request.thread);
 }
 
 /// Spawns `work` on a background task (or queues it FIFO when the root request
@@ -347,11 +341,7 @@ pub fn wait(self: *LuaActor, state: State, work: *Wait, k: c.lua_KFunction, cont
         if (work.cancel_queued) |cb| cb(work.ctx);
         lua.raise(state, "cannot wait outside a request", .{});
     };
-    if (state != request.thread.state) {
-        if (work.cancel_queued) |cb| cb(work.ctx);
-        lua.raise(state, "cannot wait inside a coroutine", .{});
-    }
-    if (c.lua_isyieldable(state) == 0) {
+    if (!self.vm.canWait(state, request.thread)) {
         if (work.cancel_queued) |cb| cb(work.ctx);
         lua.raise(state, "cannot wait here", .{});
     }
@@ -390,7 +380,7 @@ pub fn wait(self: *LuaActor, state: State, work: *Wait, k: c.lua_KFunction, cont
         }
         root_req.queued_waits_tail = request;
     }
-    return c.lua_yieldk(state, 0, @intCast(@intFromPtr(work)), afterWaitTrampoline);
+    return lua.Vm.yieldToWait(state, afterWaitTrampoline, @intCast(@intFromPtr(work)));
 }
 
 fn afterWaitTrampoline(state_or_null: ?State, status: c_int, context: c.lua_KContext) callconv(.c) c_int {
@@ -1033,7 +1023,7 @@ test "the time that a request waits does not count toward its deadline" {
     }
 }
 
-test "Lua code cannot wait inside a coroutine that it made or yield to jig" {
+test "a wait inside nested coroutines lets other requests run and keeps the values they yield" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -1042,9 +1032,157 @@ test "Lua code cannot wait inside a coroutine that it made or yield to jig" {
         try t.init(io);
         defer t.deinit();
 
-        var nested: Script = .{ .source = "return coroutine.wrap(function() return pause() end)()" };
+        var nested: Script = .{ .source =
+            \\local co = coroutine.create(function(first)
+            \\  local got = coroutine.wrap(function() return pause() end)()
+            \\  local sent = coroutine.yield(first + got)
+            \\  return sent * 2, "end"
+            \\end)
+            \\local ok, sum = coroutine.resume(co, 10)
+            \\assert(ok and sum == 17 and coroutine.status(co) == "suspended")
+            \\local done, twice, last = coroutine.resume(co, 4)
+            \\assert(done and twice == 8 and last == "end" and coroutine.status(co) == "dead")
+            \\return sum + twice
+        };
+        t.post(&nested);
+        t.pause.started.waitUncancelable(io);
+
+        var other: Script = .{ .source = "return 2" };
+        t.run(&other);
+        try testing.expectEqual(2, other.result.?);
+        try testing.expect(!nested.finished.isSet());
+
+        t.pause.gate.set(io);
+        nested.finished.waitUncancelable(io);
+        try testing.expectEqual(null, nested.request.failure);
+        try testing.expectEqual(25, nested.result.?);
+    }
+}
+
+test "other Lua code cannot resume or close a coroutine that waits" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
+        defer t.deinit();
+
+        var waiting: Script = .{ .source =
+            \\shared = coroutine.create(function() return pause() end)
+            \\local ok, got = coroutine.resume(shared)
+            \\assert(ok and coroutine.status(shared) == "dead" and coroutine.close(shared))
+            \\return got
+        };
+        t.post(&waiting);
+        t.pause.started.waitUncancelable(io);
+
+        var other: Script = .{ .source =
+            \\assert(coroutine.status(shared) == "normal")
+            \\local ok, err = coroutine.resume(shared)
+            \\assert(not ok and err == "cannot resume non-suspended coroutine", err)
+            \\ok, err = pcall(coroutine.close, shared)
+            \\assert(not ok and err:find("cannot close a normal coroutine", 1, true), err)
+            \\return 2
+        };
+        t.run(&other);
+        try testing.expectEqual(null, other.request.failure);
+
+        t.pause.gate.set(io);
+        waiting.finished.waitUncancelable(io);
+        try testing.expectEqual(null, waiting.request.failure);
+        try testing.expectEqual(7, waiting.result.?);
+    }
+}
+
+test "a cancel ends a wait inside nested coroutines, even if Lua code catches the error" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
+        defer t.deinit();
+
+        var waiting: Script = .{ .source =
+            \\closed, continued = 0, 0
+            \\coroutine.wrap(function()
+            \\  local inner = coroutine.wrap(function()
+            \\    local guard <close> = setmetatable({}, { __close = function() closed = 1 end })
+            \\    pcall(pause)
+            \\    continued = 1
+            \\  end)
+            \\  pcall(inner)
+            \\  continued = 1
+            \\end)()
+            \\continued = 1
+        };
+        waiting.request.is_task = true;
+        t.post(&waiting);
+        t.pause.started.waitUncancelable(io);
+        waiting.request.cancel.set(io);
+        t.pause.gate.set(io);
+        waiting.finished.waitUncancelable(io);
+        try testing.expect(mem.find(u8, waiting.request.message().?, "interrupted") != null);
+
+        var after: Script = .{ .source = "return closed * 10 + continued" };
+        t.run(&after);
+        try testing.expectEqual(null, after.request.failure);
+        try testing.expectEqual(10, after.result.?);
+    }
+}
+
+test "coroutines report errors and misuse as in plain Lua" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
+        defer t.deinit();
+
+        var script: Script = .{ .source =
+            \\local closed = false
+            \\local wrapped = coroutine.wrap(function()
+            \\  local guard <close> = setmetatable({}, { __close = function() closed = true end })
+            \\  error("deep")
+            \\end)
+            \\local ok, err = pcall(wrapped)
+            \\assert(not ok and closed and err == "test:4: deep", err)
+            \\ok, err = pcall(function() wrapped() end)
+            \\assert(not ok and err:find("cannot resume dead coroutine", 1, true), err)
+            \\ok, err = coroutine.resume(coroutine.running())
+            \\assert(not ok and err == "cannot resume non-suspended coroutine", err)
+            \\ok, err = pcall(coroutine.resume, 1)
+            \\assert(not ok and err:find("bad argument #1", 1, true), err)
+            \\ok, err = pcall(coroutine.status, 1)
+            \\assert(not ok and err:find("bad argument #1 to 'status'", 1, true), err)
+            \\ok, err = pcall(coroutine.wrap, 1)
+            \\assert(not ok and err:find("bad argument #1", 1, true), err)
+            \\ok, err = coroutine.resume(coroutine.create(function() error({ code = 5 }) end))
+            \\assert(not ok)
+            \\return err.code
+        };
+        t.run(&script);
+        try testing.expectEqual(null, script.request.failure);
+        try testing.expectEqual(5, script.result.?);
+    }
+}
+
+test "Lua code cannot wait below a function that cannot yield, or yield to jig" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
+        defer t.deinit();
+
+        var nested: Script = .{ .source =
+            \\table.sort({ 2, 1 }, function() return coroutine.wrap(function() return pause() end)() end)
+        };
         t.run(&nested);
-        try testing.expect(mem.find(u8, nested.request.message().?, "cannot wait inside a coroutine") != null);
+        try testing.expect(mem.find(u8, nested.request.message().?, "cannot wait here") != null);
         try testing.expect(!t.pause.started.isSet());
 
         var yielding: Script = .{ .source = "coroutine.yield(1)" };

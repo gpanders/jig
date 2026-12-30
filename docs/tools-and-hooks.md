@@ -89,7 +89,7 @@ jig.tool {
 
 A tool call has one output, which the model reads, and a result, which Lua code reads.
 
-- `ctx.output(value)` adds `value` to the output while the call runs. UIs and the `job__*` tools show the output as it arrives. A string is added unchanged, without a newline. Any other value that `jig.json.encode` accepts is added as JSON. When a caller passes a callback to watch the call, `ctx.output` yields to invoke the callback and cannot be called inside a Lua coroutine.
+- `ctx.output(value)` adds `value` to the output while the call runs. UIs and the `job__*` tools show the output as it arrives. A string is added unchanged, without a newline. Any other value that `jig.json.encode` accepts is added as JSON. When a caller passes a callback to watch the call, `ctx.output` yields to invoke the callback.
 - The final `advance` returns `result, err`. `result` is a string or any value that `jig.json.encode` accepts. Lua callers and `renderresult` receive it.
 - If the call writes no output, `result` becomes the output: a string unchanged, other values encoded as JSON.
 - Any non-nil `err` marks the call as failed. Its message is added after the output.
@@ -220,6 +220,14 @@ Most callbacks belong to an agent: agent lifecycle and tool hooks, tool calls, a
 | `ctx.background` | Tool `advance` | `true` when this tool call is running as a background job, `false` in the foreground. |
 | `ctx.progress(text?)` | Tool `advance` | Reports live one-line progress for this running call (foreground or background). Passing `nil` or `""` clears it. Raises an error if called after the stage returns. |
 | `ctx.output(value)` | Tool `advance` | Adds `value` to the call's output. See [Arguments, failures, and results](#arguments-failures-and-results). Raises an error if called after the stage returns. |
+
+### Waiting
+
+Functions that wait, such as `jig.exec`, `jig.models.text`, `jig.time.sleep`, `ctx.wait`, and `ctx.tools`, yield so that other Lua code keeps running. They also work inside coroutines that your code creates and while `require` or `dofile` loads a file.
+
+They raise a "cannot wait here" error in render functions, and in functions that Lua's standard library calls, such as a `table.sort` comparison or a `string.gsub` replacement.
+
+While a coroutine waits, `coroutine.status` returns `"normal"`, and other code cannot resume or close it.
 
 ## Render calls, progress, and results
 

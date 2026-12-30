@@ -676,13 +676,10 @@ pub fn exec(state_or_null: ?State) callconv(.c) c_int {
         .cancel = host.vm.cancel,
         .wait = .{ .ctx = command, .run = CommandRun.run },
     };
+    if (!host.lua_actor.canWait(state)) lua.raise(state, "jig.exec: cannot wait here", .{});
     const receives: [2]bool = .{ fields.stdout == .streamed, fields.stderr == .streamed };
     if (receives[0] or receives[1]) return Streaming.start(state, host, command, receives);
-    if (host.lua_actor.canWait(state)) {
-        return host.lua_actor.wait(state, &command.wait, ranCommand, @intCast(@intFromPtr(command)));
-    }
-    command.outcome = command.execute(host.io);
-    return command.push(state);
+    return host.lua_actor.wait(state, &command.wait, ranCommand, @intCast(@intFromPtr(command)));
 }
 
 fn ranCommand(state: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
@@ -770,11 +767,8 @@ const Streaming = struct {
         self.stream.chunks = .init(&self.stream.buffer);
         command.stream = &self.stream;
         self.task = host.io.concurrent(run, .{ self, host.io }) catch |err| return fail(state, command.argv[0], err);
-        if (host.job() != null) {
-            host.own(&self.owned);
-            if (host.lua_actor.canWait(state)) return self.waitNext(state);
-        }
-        return self.runHere(state);
+        host.own(&self.owned);
+        return self.waitNext(state);
     }
 
     fn run(self: *Streaming, io: std.Io) void {
@@ -841,18 +835,6 @@ const Streaming = struct {
 
     fn raiseError(state_or_null: ?State, _: c_int, _: c.lua_KContext) callconv(.c) c_int {
         return c.lua_error(state_or_null orelse return 0);
-    }
-
-    /// Runs the command where Lua cannot wait, such as in a coroutine.
-    fn runHere(self: *Streaming, state: State) c_int {
-        const io = self.host.io;
-        while (true) {
-            next(self, io);
-            if (!self.pushCall(state)) return self.push(state);
-            if (c.lua_pcallk(state, 1, 0, 0, 0, null) == c.LUA_OK) continue;
-            end(&self.owned, io);
-            return c.lua_error(state);
-        }
     }
 
     /// Pushes the function for the next chunk and its text. False when the
@@ -1492,19 +1474,15 @@ pub fn timeSleepHost(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const seconds = parseSleepSeconds(state);
     const host = Host.of(state);
-    if (host.lua_actor.canWait(state)) {
-        const work = host.jobArena().create(SleepWait) catch outOfMemory(state);
-        work.* = .{
-            .seconds = seconds,
-            .abort = host.vm.abort,
-            .cancel = host.vm.cancel,
-            .wait = .{ .ctx = work, .run = SleepWait.run },
-        };
-        return host.lua_actor.wait(state, &work.wait, SleepWait.finish, @intCast(@intFromPtr(work)));
-    }
-    const ok = sleepInterruptible(host.io, seconds, host.vm.abort, host.vm.cancel);
-    c.lua_pushboolean(state, @intFromBool(ok));
-    return 1;
+    if (!host.lua_actor.canWait(state)) lua.raise(state, "jig.time.sleep: cannot wait here", .{});
+    const work = host.jobArena().create(SleepWait) catch outOfMemory(state);
+    work.* = .{
+        .seconds = seconds,
+        .abort = host.vm.abort,
+        .cancel = host.vm.cancel,
+        .wait = .{ .ctx = work, .run = SleepWait.run },
+    };
+    return host.lua_actor.wait(state, &work.wait, SleepWait.finish, @intCast(@intFromPtr(work)));
 }
 
 const Tm = extern struct {
@@ -2882,6 +2860,21 @@ test "exec passes each stream to its function in order" {
         \\out = {}
         \\r = sh("printf a; sleep 30", { stdout = collect(out), timeout = 0.2 })
         \\assert(r.timed_out and table.concat(out) == "a")
+    );
+}
+
+test "exec and sleep raise below a function that cannot yield" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\local function below(fn) return pcall(table.sort, { 2, 1 }, function() fn() return false end) end
+        \\local ok, err = below(function() jig.exec({ "true" }) end)
+        \\assert(not ok and err:find("jig.exec: cannot wait here", 1, true), err)
+        \\ok, err = below(function() jig.exec({ "true" }, { stdout = print }) end)
+        \\assert(not ok and err:find("jig.exec: cannot wait here", 1, true), err)
+        \\ok, err = below(function() jig.time.sleep(0) end)
+        \\assert(not ok and err:find("jig.time.sleep: cannot wait here", 1, true), err)
     );
 }
 

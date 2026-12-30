@@ -83,6 +83,10 @@ pub const Vm = struct {
     /// Stop reason if execution was interrupted or timed out. Stays set even
     /// if Lua catches the error until the caller resets it.
     stopped: ?Stop = null,
+    /// The innermost running coroutine that Lua code resumed.
+    resumed: ?*const Resume = null,
+
+    const Resume = struct { from: State, outer: ?*const Resume };
 
     pub const Stop = enum { interrupted, timed_out };
 
@@ -116,6 +120,7 @@ pub const Vm = struct {
         self.* = .{ .gpa = gpa, .io = io, .state = undefined, .main = undefined, .limit = limit };
         self.state = c.lua_newstate(alloc, self, 0) orelse return error.OutOfMemory;
         self.main = self.state;
+        waits(self.main).* = false;
         errdefer c.lua_close(self.state);
         c.lua_sethook(self.state, checkAbort, c.LUA_MASKCOUNT, hook_instructions);
         self.protect(Vm, init_fn, self) catch return error.OutOfMemory;
@@ -172,6 +177,8 @@ pub const Vm = struct {
         const span = trace.begin("lua.resume");
         defer span.end();
         std.debug.assert(self.state == self.main);
+        std.debug.assert(self.resumed == null);
+        waits(thread.state).* = false;
         self.state = thread.state;
         defer self.state = self.main;
         var results: c_int = 0;
@@ -216,11 +223,20 @@ pub const Vm = struct {
 
     const wrap_stop_lua =
         \\do
-        \\  local checked = ...
-        \\  local raw_pcall, raw_xpcall, raw_resume = pcall, xpcall, coroutine.resume
+        \\  local checked, waits, resume, wrap = ...
+        \\  local raw_pcall, raw_xpcall = pcall, xpcall
         \\  function pcall(...) return checked(raw_pcall(...)) end
         \\  function xpcall(...) return checked(raw_xpcall(...)) end
-        \\  function coroutine.resume(...) return checked(raw_resume(...)) end
+        \\  local status, close = coroutine.status, coroutine.close
+        \\  coroutine.resume, coroutine.wrap = resume, wrap
+        \\  function coroutine.status(co)
+        \\    if waits(co) then return "normal" end
+        \\    return status(co)
+        \\  end
+        \\  function coroutine.close(...)
+        \\    if waits((...)) then error("cannot close a normal coroutine", 2) end
+        \\    return close(...)
+        \\  end
         \\end
     ;
 
@@ -233,8 +249,154 @@ pub const Vm = struct {
         if (c.luaL_loadbufferx(state, full, full.len, "=jig", "t") != c.LUA_OK) {
             _ = c.lua_error(state);
         }
-        c.lua_pushcclosure(state, raiseStop, 0);
-        c.lua_callk(state, 1, 0, 0, null);
+        const functions = [_]c.lua_CFunction{ raiseStop, luaWaits, luaResume, luaWrap };
+        for (functions) |function| c.lua_pushcclosure(state, function, 0);
+        c.lua_callk(state, functions.len, 0, 0, null);
+    }
+
+    /// Whether `state` yielded to wait. Only the code that it yielded to may
+    /// resume it then.
+    fn waits(state: State) *bool {
+        const space: [*]u8 = @ptrCast(state);
+        return @ptrCast(space - c.LUA_EXTRASPACE);
+    }
+
+    /// Yields `state` and the coroutines that resumed it to the caller of
+    /// `resumeThread`. Requires `canWait`.
+    pub fn yieldToWait(state: State, k: c.lua_KFunction, context: c.lua_KContext) c_int {
+        waits(state).* = true;
+        return c.lua_yieldk(state, 0, context, k);
+    }
+
+    /// Returns whether `state` runs in `thread`, directly or in nested
+    /// coroutines, and all of them can yield.
+    pub fn canWait(self: *const Vm, state: State, thread: Thread) bool {
+        if (c.lua_isyieldable(state) == 0) return false;
+        var outermost = state;
+        var next = self.resumed;
+        while (next) |nested| : (next = nested.outer) {
+            if (c.lua_isyieldable(nested.from) == 0) return false;
+            outermost = nested.from;
+        }
+        return outermost == thread.state;
+    }
+
+    const Nested = union(enum) {
+        /// Number of values that the coroutine returned or yielded, on top of the caller's stack.
+        values: c_int,
+        /// The error is on top of the caller's stack.
+        failed,
+        waits,
+    };
+
+    /// Moves `args` values from `state` to `co` and resumes `co`.
+    fn resumeNested(state: State, co: State, args: c_int) Nested {
+        const self = of(state);
+        if (waits(co).*) {
+            _ = c.lua_pushstring(state, "cannot resume non-suspended coroutine");
+            return .failed;
+        }
+        if (c.lua_checkstack(co, args) == 0) {
+            _ = c.lua_pushstring(state, "too many arguments to resume");
+            return .failed;
+        }
+        c.lua_xmove(state, co, args);
+        const nested: Resume = .{ .from = state, .outer = self.resumed };
+        self.resumed = &nested;
+        var values: c_int = 0;
+        const status = c.lua_resume(co, state, args, &values);
+        self.resumed = nested.outer;
+        if (status != c.LUA_OK and status != c.LUA_YIELD) {
+            c.lua_xmove(co, state, 1);
+            return .failed;
+        }
+        if (status == c.LUA_YIELD and waits(co).*) {
+            std.debug.assert(values == 0);
+            return .waits;
+        }
+        if (c.lua_checkstack(state, values + 1) == 0) {
+            c.lua_settop(co, -values - 1);
+            _ = c.lua_pushstring(state, "too many results to resume");
+            return .failed;
+        }
+        c.lua_xmove(co, state, values);
+        return .{ .values = values };
+    }
+
+    fn luaWaits(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const co = c.lua_tothread(state, 1);
+        c.lua_pushboolean(state, @intFromBool(if (co) |thread| waits(thread).* else false));
+        return 1;
+    }
+
+    /// `coroutine.resume`
+    fn luaResume(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const co = c.lua_tothread(state, 1) orelse return c.luaL_typeerror(state, 1, "thread");
+        return finishResume(state, resumeNested(state, co, c.lua_gettop(state) - 1));
+    }
+
+    fn continueResume(state_or_null: ?State, _: c_int, _: c.lua_KContext) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const co = c.lua_tothread(state, 1) orelse return 0;
+        waits(co).* = false;
+        return finishResume(state, resumeNested(state, co, 0));
+    }
+
+    fn finishResume(state: State, nested: Nested) c_int {
+        const values = switch (nested) {
+            .waits => return yieldToWait(state, continueResume, 0),
+            .values => |count| count,
+            .failed => 1,
+        };
+        of(state).raiseIfStopped(state);
+        c.lua_pushboolean(state, @intFromBool(nested != .failed));
+        c.lua_rotate(state, -values - 1, 1);
+        return values + 1;
+    }
+
+    /// `coroutine.wrap`
+    fn luaWrap(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        c.luaL_checktype(state, 1, c.LUA_TFUNCTION);
+        const co = c.lua_newthread(state) orelse return 0;
+        c.lua_pushvalue(state, 1);
+        c.lua_xmove(state, co, 1);
+        c.lua_pushcclosure(state, luaWrapped, 1);
+        return 1;
+    }
+
+    fn luaWrapped(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const co = c.lua_tothread(state, c.lua_upvalueindex(1)) orelse return 0;
+        return finishWrapped(state, co, resumeNested(state, co, c.lua_gettop(state)));
+    }
+
+    fn continueWrapped(state_or_null: ?State, _: c_int, _: c.lua_KContext) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const co = c.lua_tothread(state, c.lua_upvalueindex(1)) orelse return 0;
+        waits(co).* = false;
+        return finishWrapped(state, co, resumeNested(state, co, 0));
+    }
+
+    fn finishWrapped(state: State, co: State, nested: Nested) c_int {
+        switch (nested) {
+            .waits => return yieldToWait(state, continueWrapped, 0),
+            .values => |count| return count,
+            .failed => {},
+        }
+        var status = c.lua_status(co);
+        if (status != c.LUA_OK and status != c.LUA_YIELD) {
+            status = c.lua_closethread(co, state);
+            c.lua_xmove(co, state, 1);
+        }
+        if (status != c.LUA_ERRMEM and c.lua_type(state, -1) == c.LUA_TSTRING) {
+            c.luaL_where(state, 1);
+            c.lua_rotate(state, -2, 1);
+            c.lua_concat(state, 2);
+        }
+        return c.lua_error(state);
     }
 
     fn setUp(self: *Vm, _: *Vm) void {
@@ -262,6 +424,28 @@ pub const Vm = struct {
             \\    local chunk, err = raw_loadfile(path, "t")
             \\    if not chunk then error(err, 2) end
             \\    return chunk()
+            \\  end
+            \\  local package, ipairs, type, error = package, ipairs, type, error
+            \\  local loaded = package.loaded
+            \\  function require(name)
+            \\    if type(name) ~= "string" then error("require expects a module name", 2) end
+            \\    if loaded[name] then return loaded[name] end
+            \\    local tried = ""
+            \\    for _, search in ipairs(package.searchers) do
+            \\      local load_module, data = search(name)
+            \\      if type(load_module) == "function" then
+            \\        local value = load_module(name, data)
+            \\        if value ~= nil then
+            \\          loaded[name] = value
+            \\        elseif loaded[name] == nil then
+            \\          loaded[name] = true
+            \\        end
+            \\        return loaded[name], data
+            \\      elseif type(load_module) == "string" then
+            \\        tried = tried .. "\n\t" .. load_module
+            \\      end
+            \\    end
+            \\    error("module '" .. name .. "' not found:" .. tried, 2)
             \\  end
             \\end
         );

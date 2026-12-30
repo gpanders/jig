@@ -4177,6 +4177,7 @@ fn modelsText(state_or_null: ?State) callconv(.c) c_int {
     req.abort = host.vm.abort;
     req.cancel = host.vm.cancel;
 
+    if (!host.lua_actor.canWait(state)) lua.raise(state, "jig.models.text: cannot wait here", .{});
     const run = arena.create(ModelChatRun) catch outOfMemory(state);
     run.* = .{
         .ctx = host.core.ctx,
@@ -4185,11 +4186,7 @@ fn modelsText(state_or_null: ?State) callconv(.c) c_int {
         .req = req,
         .wait = .{ .ctx = run, .run = ModelChatRun.run },
     };
-    if (host.lua_actor.canWait(state)) {
-        return host.lua_actor.wait(state, &run.wait, finishedModelChat, @intCast(@intFromPtr(run)));
-    }
-    run.outcome = chat_fn(host.core.ctx, arena, run.req);
-    return run.push(state);
+    return host.lua_actor.wait(state, &run.wait, finishedModelChat, @intCast(@intFromPtr(run)));
 }
 
 /// `jig.models.transcribe(req)`: transcribes audio on a configured transcription
@@ -4209,6 +4206,7 @@ fn modelsTranscribe(state_or_null: ?State) callconv(.c) c_int {
     req.abort = host.vm.abort;
     req.cancel = host.vm.cancel;
 
+    if (!host.lua_actor.canWait(state)) lua.raise(state, "jig.models.transcribe: cannot wait here", .{});
     const run = arena.create(ModelTranscribeRun) catch outOfMemory(state);
     run.* = .{
         .ctx = host.core.ctx,
@@ -4217,11 +4215,7 @@ fn modelsTranscribe(state_or_null: ?State) callconv(.c) c_int {
         .req = req,
         .wait = .{ .ctx = run, .run = ModelTranscribeRun.run },
     };
-    if (host.lua_actor.canWait(state)) {
-        return host.lua_actor.wait(state, &run.wait, finishedModelTranscribe, @intCast(@intFromPtr(run)));
-    }
-    run.outcome = transcribe_fn(host.core.ctx, arena, run.req);
-    return run.push(state);
+    return host.lua_actor.wait(state, &run.wait, finishedModelTranscribe, @intCast(@intFromPtr(run)));
 }
 
 /// `jig.models.classify(req)`: answers questions about an input on a classifier
@@ -4236,6 +4230,7 @@ fn modelsClassify(state_or_null: ?State) callconv(.c) c_int {
         lua.pushString(state, "no session runs");
         return 2;
     };
+    if (!host.lua_actor.canWait(state)) lua.raise(state, "jig.models.classify: cannot wait here", .{});
     const run = arena.create(ModelClassifyRun) catch outOfMemory(state);
     run.* = .{
         .ctx = host.core.ctx,
@@ -4249,11 +4244,7 @@ fn modelsClassify(state_or_null: ?State) callconv(.c) c_int {
         },
         .wait = .{ .ctx = run, .run = ModelClassifyRun.run },
     };
-    if (host.lua_actor.canWait(state)) {
-        return host.lua_actor.wait(state, &run.wait, finishedModelClassify, @intCast(@intFromPtr(run)));
-    }
-    run.outcome = classify_fn(host.core.ctx, arena, run.req);
-    return run.push(state);
+    return host.lua_actor.wait(state, &run.wait, finishedModelClassify, @intCast(@intFromPtr(run)));
 }
 
 fn finishedModelClassify(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
@@ -4380,6 +4371,7 @@ fn jigHistory(state_or_null: ?State) callconv(.c) c_int {
             lua.pushString(state, "no active session");
             return 2;
         };
+        if (!host.lua_actor.canWait(state)) lua.raise(state, "jig.history: cannot wait here", .{});
         const run = job_arena.create(HistorySubtreeRun) catch outOfMemory(state);
         run.* = .{
             .ctx = host.core.ctx,
@@ -4393,11 +4385,7 @@ fn jigHistory(state_or_null: ?State) callconv(.c) c_int {
             .owned = .{ .end = HistorySubtreeRun.finishOwned },
         };
         host.own(&run.owned);
-        if (host.lua_actor.canWait(state)) {
-            return host.lua_actor.wait(state, &run.wait, finishedHistorySubtree, @intCast(@intFromPtr(run)));
-        }
-        HistorySubtreeRun.run(run, host.io);
-        return run.push(state);
+        return host.lua_actor.wait(state, &run.wait, finishedHistorySubtree, @intCast(@intFromPtr(run)));
     }
     const read_history = host.core.read_history orelse {
         c.lua_pushnil(state);
@@ -10253,14 +10241,13 @@ test "a call of ctx.tools passes the output of any tool to its function" {
             \\  return r, err
             \\end }
             \\jig.tool { name = "co_out", advance = function(ctx)
-            \\  local ok, err = pcall(coroutine.wrap(function() ctx.output("nope") end))
-            \\  assert(not ok and err:find("coroutine", 1, true) ~= nil, err)
+            \\  coroutine.wrap(function() ctx.output("inner") end)()
             \\  return "clean"
             \\end }
             \\jig.tool { name = "watch_co_out", advance = function(ctx)
             \\  local seen = {}
             \\  local r, err = ctx.tools.co_out.execute({}, function(v) seen[#seen + 1] = v end)
-            \\  assert(err == nil and r == "clean" and #seen == 1 and seen[1] == "clean", r)
+            \\  assert(err == nil and r == "clean" and #seen == 1 and seen[1] == "inner", r)
             \\  return r
             \\end }
             \\jig.tool { name = "shout", extends = "log", advance = function(ctx)
@@ -13008,7 +12995,10 @@ test "init.lua loads from a file and requires modules from the module directorie
         \\local pack = require("pack")
         \\jig.tool { name = "greet", advance = function() return words.greeting .. " " .. pack.name end }
     );
-    _ = try t.dir.write("data/words.lua", "return { greeting = 'hello' }");
+    _ = try t.dir.write("data/words.lua",
+        \\local result = jig.exec({ "printf", "hello" })
+        \\return { greeting = result.stdout }
+    );
     _ = try t.dir.write("data/local.lua", "return {}");
     try t.host.setModuleDirs(&.{ try t.dir.path("data"), t.dir.root });
     try testLoadFile(&t, init_path);
@@ -21327,9 +21317,6 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\  assert(s == nil and serr == "not stopped: no agent")
             \\  local i, ierr = ctx.interrupt()
             \\  assert(i == nil and ierr == "not interrupted: no agent")
-            \\  local co = coroutine.create(function() return ctx.wait("s") end)
-            \\  local ok, werr = coroutine.resume(co)
-            \\  assert(not ok and werr:find("cannot wait here", 1, true), tostring(werr))
             \\end)
             \\jig.tool({
             \\  name = "waiter",
@@ -22073,7 +22060,7 @@ test "ctx.tools passes each value of a call to its callback until the callback r
             \\  assert(out == "{}", out)
             \\  local none, why = count({ background = true }, print)
             \\  assert(none == nil and why == "count: a call with a callback cannot run in the background", why)
-            \\  ok, message = pcall(coroutine.wrap(function() count({}, print) end))
+            \\  ok, message = pcall(table.sort, { 2, 1 }, function() count({}, print) return false end)
             \\  assert(not ok and message:find("cannot wait here"), message)
             \\  count({}, function() error("last", 0) end)
             \\end }
