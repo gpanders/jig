@@ -299,6 +299,9 @@ jig.tool.namespaces = {}
 ---@field output string The output that the model reads. Replacing it without updating `details` resets `details`, summary, and images.
 ---@field is_error boolean
 
+---@class jig.event.SessionStart
+---@field reason "new"|"resume"|"reload" Why the hook runs. A restart is a `"resume"`.
+
 ---@class jig.event.AgentSpawn
 
 ---@class jig.event.AgentQuiescent
@@ -373,6 +376,8 @@ function jig.converter(converter) end
 ---withholds the result. Both omit the error message from their notice.
 ---After an interrupt, Jig stops long `tool_result` hooks and withholds the
 ---result. Errors in other hooks make no change.
+---`session_start` runs when a session starts or resumes, and after a reload of
+---the configuration. The next turn waits for it.
 ---`agent_spawn` runs once for each new agent, before its first turn's
 ---`turn_start` hooks. It skips resumed agents that already have a reply.
 ---`agent_quiescent` runs each time an agent becomes quiescent: its turn and
@@ -392,6 +397,7 @@ function jig.converter(converter) end
 ---@overload fun(event: "step_end", hook: fun(ctx: jig.Context, event: jig.event.StepEnd))
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Dialog)?)
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, event: jig.event.ToolResult))
+---@overload fun(event: "session_start", hook: fun(ctx: jig.Context, event: jig.event.SessionStart))
 ---@overload fun(event: "agent_spawn", hook: fun(ctx: jig.Context, event: jig.event.AgentSpawn))
 ---@overload fun(event: "agent_quiescent", hook: fun(ctx: jig.Context, event: jig.event.AgentQuiescent))
 ---@overload fun(event: "turn_start", hook: fun(ctx: jig.Context, event: jig.event.TurnStart))
@@ -401,7 +407,7 @@ function jig.converter(converter) end
 ---@overload fun(event: "change_directory", hook: fun(ctx: jig.Context, event: jig.event.ChangeDirectory))
 ---@overload fun(event: "surface_view", hook: fun(ctx: jig.Context, event: jig.event.SurfaceView))
 ---@overload fun(event: string, hook: fun(ctx: jig.Context, event: table))
----@param event "step_start"|"step_end"|"tool_call"|"tool_result"|"agent_spawn"|"agent_quiescent"|"turn_start"|"before_turn_end"|"turn_end"|"ui_attach"|"change_directory"|"surface_view"|string
+---@param event "step_start"|"step_end"|"tool_call"|"tool_result"|"session_start"|"agent_spawn"|"agent_quiescent"|"turn_start"|"before_turn_end"|"turn_end"|"ui_attach"|"change_directory"|"surface_view"|string
 ---@param hook function
 function jig.on(event, hook) end
 

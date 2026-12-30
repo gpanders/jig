@@ -8,6 +8,7 @@ A hook is a Lua function that runs at a fixed lifecycle point. The agent and tur
 
 | Point | A hook can |
 | --- | --- |
+| `session_start` | Prepare a session before its first turn, and again after a reload. |
 | `agent_spawn` | Observe a new agent before its first turn. |
 | `turn_start` | Observe the start of a turn. |
 | `step_start` | Change the system prompt sections, the tools, and the messages that go into one request. |

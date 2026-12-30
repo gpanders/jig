@@ -43,7 +43,7 @@ A prompt from a UI travels through these steps:
 
 Input can arrive at any time: a prompt from the user, or a post from another agent, an extension, a client, or jig, such as the notice that a job ended. The Loop stores it, and `Agent` decides when it enters the conversation. A busy agent takes new input at the start of its next step. An idle agent starts a new turn for it.
 
-`Agent` also holds input back when a turn must not start: while the conversation is being compacted, while a restart is pending, or while no model is selected. After the user interrupts or stops a turn, posts wait for the user's next prompt instead of starting a turn.
+`Agent` also holds input back when a turn must not start: while the conversation is being compacted, while a restart is pending, while `session_start` hooks run, or while no model is selected. After the user interrupts or stops a turn, posts wait for the user's next prompt instead of starting a turn.
 
 ## Interrupts reach every part of a turn
 

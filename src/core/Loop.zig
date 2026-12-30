@@ -24,6 +24,8 @@ const Journal = @import("../session/Journal.zig");
 const Converter = @import("../tools/registry.zig").Converter;
 const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
 const Dynamic = @import("../tools/registry.zig").Dynamic;
+const Registry = @import("../tools/registry.zig").Registry;
+const SessionStart = @import("../tools/registry.zig").SessionStart;
 const SurfaceViewChange = @import("../tools/registry.zig").SurfaceViewChange;
 const tools = @import("../tools/tools.zig");
 const Agent = @import("Agent.zig");
@@ -92,6 +94,10 @@ idle_group: std.Io.Group = .init,
 moving: ?*Node = null,
 /// Separate latch for `agent_update` (`cwd`) hooks so interrupting a turn does not cut them.
 change_dir_abort: Latch = .{},
+/// Runs of the `session_start` hooks that have not ended. No turn starts until they end.
+session_starts: u32 = 0,
+/// Stops the `session_start` hooks on shutdown.
+session_start_abort: Latch = .{},
 /// Separate latch for in-flight transcription requests, set on shutdown.
 transcribe_abort: Latch = .{},
 /// Active in-flight transcription worker count, bounded by `max_transcribe_workers`.
@@ -1782,6 +1788,7 @@ pub fn main(core: *Core, root: *Session) void {
     root.out = root_agent.directSink();
     self.tree = .init(&root_agent, core.retry.max_retries);
     defer self.tree.deinit(core.gpa);
+    const hooked = self.holdForSessionStart();
     self.restoreAll();
     self.started_ms = self.clock();
     for (core.startup_events) |event| {
@@ -1814,6 +1821,7 @@ pub fn main(core: *Core, root: *Session) void {
     _ = self.refreshCustomActions();
     self.publish();
     self.syncAllIdleCompress();
+    if (hooked) self.runSessionStartHooks(if (core.resumed) .@"resume" else .new);
     while (self.shouldContinue()) {
         self.stopAtReachedLimits();
         self.unloadQuiescent();
@@ -2102,6 +2110,10 @@ pub fn main(core: *Core, root: *Session) void {
                         if (agent.machine().quiescent()) self.finishWork(agent);
                     }
                 }
+            },
+            .session_start_ran => {
+                self.workers.ended();
+                self.endSessionStart();
             },
             .activity => |set| {
                 defer core.gpa.free(set.agent);
@@ -4720,6 +4732,7 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     }
     self.publish();
     self.refreshAttachedUis();
+    if (self.holdForSessionStart()) self.runSessionStartHooks(.reload);
     self.answer(event.reply, .{ .restart = .reloaded });
 }
 
@@ -6278,7 +6291,7 @@ fn lastText(session: *const Session) []const u8 {
 /// Whether input for `agent` waits without starting a turn.
 fn holdsInput(self: *Loop, agent: *const Node) bool {
     if (self.tree.stopping or self.isRestarting() or self.selectionOf(agent).isNone()) return true;
-    return self.moving == agent or (self.restart_pending and agent.lifetime == .session);
+    return self.session_starts > 0 or self.moving == agent or (self.restart_pending and agent.lifetime == .session);
 }
 
 /// Starts a turn for each agent whose input waits, when it is free. Input
@@ -7242,6 +7255,28 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
     return null;
 }
 
+/// Holds back all turns if there are `session_start` hooks. The caller must then
+/// call `runSessionStartHooks`.
+fn holdForSessionStart(self: *Loop) bool {
+    if (!self.core.currentRegistry().hasSessionStart()) return false;
+    self.session_starts += 1;
+    return true;
+}
+
+fn runSessionStartHooks(self: *Loop, reason: SessionStart) void {
+    const core = self.core;
+    const args = .{ core, core.currentRegistry(), reason, &self.session_start_abort };
+    self.workers.start(core.io, workSessionStart, args) catch {
+        self.sendNotice(.err, "Cannot run the session_start hooks");
+        self.endSessionStart();
+    };
+}
+
+fn endSessionStart(self: *Loop) void {
+    self.session_starts -= 1;
+    if (self.session_starts == 0) self.wakeHeld();
+}
+
 /// Runs the `agent_quiescent` hooks on a worker. `agent` does not wait for
 /// them. Skipped when the core is shutting down or force-restarting.
 fn runQuiescentHooks(self: *Loop, agent: *Node) void {
@@ -7539,6 +7574,19 @@ fn workStart(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context
         registry.turnStart(run, agent.abort, notify);
     }
     core.events.putUncancelable(core.io, .{ .started = agent }) catch unreachable;
+}
+
+/// `registry` stays valid until the worker ends, also after a reload.
+fn workSessionStart(core: *Core, registry: *const Registry, reason: SessionStart, abort: *const Latch) void {
+    defer core.events.putUncancelable(core.io, .session_start_ran) catch unreachable;
+    const notify = core.root.notifier();
+    var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
+    defer arena_state.deinit();
+    const entered = core.enterSessionSnapshot(arena_state.allocator(), core.id) catch
+        return notify.send(notify.ctx, .err, "out of memory; the session_start hooks did not run");
+    const seen = entered orelse return;
+    defer core.leave(seen.place);
+    registry.sessionStart(seen.metadata, reason, abort, notify);
 }
 
 fn workQuiescent(
@@ -7851,6 +7899,7 @@ fn stop(self: *Loop) void {
     self.disarmCacheWarm();
     self.disarmWorkTimer();
     self.change_dir_abort.set(core.io);
+    self.session_start_abort.set(core.io);
     self.transcribe_abort.set(core.io);
     self.search_abort.set(core.io);
     self.replay_abort.set(core.io);

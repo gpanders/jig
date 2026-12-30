@@ -96,6 +96,9 @@ pub const DirectoryChange = struct {
     new: []const u8,
 };
 
+/// Why the `session_start` hooks run.
+pub const SessionStart = enum { new, @"resume", reload };
+
 /// Updated active UI views for a live surface.
 pub const SurfaceViewChange = struct {
     id: []const u8,
@@ -217,6 +220,15 @@ pub const Hook = struct {
         arena: Allocator,
         call: Call,
         result: *tools.Result,
+    ) anyerror!void = null,
+    /// Runs when a session starts or resumes, and after a reload. The next
+    /// turn waits for it. `run` describes the root agent.
+    session_start: ?*const fn (
+        ctx: ?*anyopaque,
+        run: tools.Context.Metadata,
+        reason: SessionStart,
+        abort: ?*const Latch,
+        diagnostics: *Diagnostics,
     ) anyerror!void = null,
     /// Runs once for each new agent, before its first turn's `turn_start` hooks.
     /// `abort` stops the hook when the agent stops.
@@ -849,6 +861,20 @@ pub const Registry = struct {
     /// Applies all `ui_attach` hooks to `ui` and returns the result.
     pub fn uiAttach(self: *const Registry, arena: Allocator, ui: Ui, notify: ?tools.Notify) Ui {
         return self.dispatchMutate("ui_attach", arena, ui, notify);
+    }
+
+    pub fn hasSessionStart(self: *const Registry) bool {
+        return self.has("session_start");
+    }
+
+    pub fn sessionStart(
+        self: *const Registry,
+        about: tools.Context.Metadata,
+        reason: SessionStart,
+        abort: ?*const Latch,
+        notify: ?tools.Notify,
+    ) void {
+        self.dispatchVoid("session_start", .{ about, reason, abort }, notify);
     }
 
     pub fn hasAgentSpawn(self: *const Registry) bool {

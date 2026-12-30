@@ -6666,6 +6666,7 @@ const HookEvent = enum(c_int) {
     surface_view,
     agent_spawn,
     agent_quiescent,
+    session_start,
 
     const names: [std.enums.values(HookEvent).len:null][*c]const u8 = blk: {
         const values = std.enums.values(HookEvent);
@@ -6755,6 +6756,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         .surface_view => hook.surface_view = surfaceViewed,
         .agent_spawn => hook.agent_spawn = turnStart,
         .agent_quiescent => hook.agent_quiescent = agentQuiescent,
+        .session_start => hook.session_start = sessionStarted,
     }
     builder.hook(hook) catch outOfMemory(state);
     return 0;
@@ -7388,6 +7390,7 @@ const HookRun = struct {
     result: ?*tools.Result = null,
     ui: ?*registry.Ui = null,
     change_directory: ?registry.DirectoryChange = null,
+    session_start: ?registry.SessionStart = null,
     surface_view: ?registry.SurfaceViewChange = null,
     converter_input: ?registry.Converter.Input = null,
     converter_output: ?registry.Converter.Output = null,
@@ -7783,6 +7786,13 @@ const HookRun = struct {
         c.lua_createtable(state, 0, 2);
         setString(state, "old", change.old);
         setString(state, "new", change.new);
+        return 2;
+    }
+
+    fn sessionStart(self: *HookRun, state: State) u16 {
+        self.function(state);
+        c.lua_createtable(state, 0, 1);
+        if (self.session_start) |reason| setString(state, "reason", @tagName(reason));
         return 2;
     }
 
@@ -8248,6 +8258,24 @@ fn changedDirectory(
         .change_directory = change,
     };
     try run.run(HookRun.changeDirectoryStart, HookRun.emptyFinish);
+}
+
+fn sessionStarted(
+    ctx: ?*anyopaque,
+    about: tools.Context.Metadata,
+    reason: registry.SessionStart,
+    abort: ?*const Latch,
+    diagnostics: *registry.Diagnostics,
+) anyerror!void {
+    const raw = ctx orelse return;
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(raw)),
+        .diagnostics = diagnostics,
+        .about = about,
+        .run_abort = abort,
+        .session_start = reason,
+    };
+    try run.run(HookRun.sessionStart, HookRun.emptyFinish);
 }
 
 fn surfaceViewed(
@@ -15029,6 +15057,27 @@ test "a change_directory hook gets the old and new directory and the ctx of the 
             \\assert(moves[1] == "2 /new /old /new", moves[1])
         , "=test");
     }
+}
+
+test "a session_start hook gets the reason and the root agent's ctx, and can wait" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\starts = {}
+        \\jig.on("session_start", function(ctx, event)
+        \\  local result = jig.exec({ "printf", "ran" })
+        \\  starts[#starts + 1] = table.concat({ ctx.agent.id, event.reason, result.stdout }, " ")
+        \\end)
+    );
+    t.made = t.builder.registry();
+    const agent: agents.Definition = .{ .name = "default", .description = "" };
+    const run: tools.Context.Metadata = .{ .agent = &agent, .agent_id = "s", .cwd = "/work" };
+    for (std.enums.values(registry.SessionStart)) |reason| t.made.sessionStart(run, reason, null, null);
+    try t.host.vm.run(
+        \\local seen = table.concat(starts, ", ")
+        \\assert(seen == "s new ran, s resume ran, s reload ran", seen)
+    , "=test");
 }
 
 const FakeActor = struct {

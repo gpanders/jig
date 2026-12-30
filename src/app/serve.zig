@@ -1710,6 +1710,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .last_active_ms = if (options.earlier.*) |loaded_session| loaded_session.last_time_ms else 0,
         .places = options.places,
         .journal = options.journal,
+        .resumed = options.earlier.* != null,
         .session_dir = options.session_dir,
         .spill = options.spill,
         .history = if (options.earlier.*) |loaded_session| loaded_session.history else .empty,

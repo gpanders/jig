@@ -376,6 +376,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 
 | Event | `event` | To change the outcome |
 | --- | --- | --- |
+| `session_start` | `reason` | None. |
 | `agent_spawn` | Empty | None. |
 | `turn_start` | Empty | None. |
 | `step_start` | `step`, `cost`, `prompt`, `tools`, `messages` | Change `prompt`, `tools`, or `messages`. |
@@ -496,6 +497,25 @@ Runs before a tool's result is returned to the model (`origin = "model"`) or to 
 ```lua
 jig.on("tool_result", function(_, event)
   event.output = event.output:gsub("sk%-%w+", "[key]")
+end)
+```
+
+### `session_start`
+
+Runs after Jig loads the configuration for a session. `event.reason` is one of:
+
+- `"new"`: the session is new.
+- `"resume"`: the session existed before. A restart of Jig is also a resume.
+- `"reload"`: Jig reloaded the configuration in place.
+
+The next turn waits until the hook ends. UIs can attach while it runs. `ctx.agent` is the root agent. The hook does not run when a command loads the configuration without a session.
+
+Use this hook for work at startup that [waits](#waiting):
+
+```lua
+jig.on("session_start", function()
+  local result = jig.exec({ "git", "branch", "--show-current" })
+  if result and result.ok then jig.prompt.branch = "Branch: " .. result.stdout end
 end)
 ```
 
@@ -666,7 +686,7 @@ A hook has 10 seconds of Lua execution time. Time spent waiting on yielding call
 - An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a child agent's hooks.
 - `step_end`, `turn_end`, and `agent_quiescent` still run to completion within the hook time limit after an agent interrupt. Core shutdown does not start new `agent_quiescent` hooks and waits up to 2 seconds for running ones before aborting them.
 - `pcall`, `xpcall` and `coroutine.resume` do not catch an interrupt.
-- Errors in `agent_spawn`, `agent_quiescent`, `step_start`, `step_end`, `turn_start`, `before_turn_end`, `turn_end`, `ui_attach`, `change_directory`, `surface_view`, converters, and extension events make no change.
+- Errors in `session_start`, `agent_spawn`, `agent_quiescent`, `step_start`, `step_end`, `turn_start`, `before_turn_end`, `turn_end`, `ui_attach`, `change_directory`, `surface_view`, converters, and extension events make no change.
 
 ## Notices
 

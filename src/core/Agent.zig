@@ -43,7 +43,7 @@ stopping: bool = false,
 stop_pending: bool = false,
 /// A restart is latched. No new step or turn starts until restart clears or execs.
 pausing: bool = false,
-/// The current turn paused mid-flight for a restart and should resume after exec.
+/// The last turn continues once no restart or hold prevents it.
 paused_for_restart: bool = false,
 /// The last turn ended for lack of memory.
 out_of_memory: bool = false,
@@ -193,7 +193,7 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
         .jobs_running => |running| self.has_jobs = running,
         .hold => |held| {
             self.held = held;
-            if (self.mayStart() and self.hasInput()) self.start(out);
+            self.startWaiting(out);
         },
         .unqueued => |count| {
             assert(count <= self.queued);
@@ -216,13 +216,17 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
         },
         .resume_turn => |run| {
             self.resume_pending = false;
-            if (run and self.state == .idle and !self.compacting and self.mayStartAgain()) {
+            if (run and self.state == .idle and !self.stopping and !self.interrupted and !self.out_of_memory) {
                 self.waiting_for_user = false;
                 self.out_of_memory = false;
-                self.start(out);
+                self.paused_for_restart = true;
+                self.startWaiting(out);
             }
         },
-        .unpause => self.unpause(out),
+        .unpause => {
+            self.pausing = false;
+            self.startWaiting(out);
+        },
         .out_of_memory => switch (self.state) {
             .starting => {
                 self.out_of_memory = true;
@@ -258,13 +262,12 @@ fn applyHooksRan(self: *Agent, hooks: @FieldType(Event, "hooks_ran"), out: *Comm
     }
 }
 
-fn unpause(self: *Agent, out: *Commands) void {
+/// Starts a turn if the agent is free and has input or a paused turn.
+fn startWaiting(self: *Agent, out: *Commands) void {
+    if (!self.mayStart() or self.pausing) return;
     const was_paused = self.paused_for_restart;
-    self.pausing = false;
     self.paused_for_restart = false;
-    if (!self.mayStart()) return;
-    if (self.hasInput()) return self.start(out);
-    if (was_paused and self.mayStartAgain()) self.start(out);
+    if (self.hasInput() or (was_paused and self.mayStartAgain())) self.start(out);
 }
 
 fn requestStop(self: *Agent) void {
@@ -421,10 +424,11 @@ fn compactionEnded(self: *Agent, end: CompactionEnd, out: *Commands) void {
         if (self.queued > 0) out.appendAssumeCapacity(.return_prompts);
         self.queued = 0;
         if (end == .out_of_memory) self.out_of_memory = true;
+        self.paused_for_restart = false;
         self.waiting_for_user = true;
         return;
     }
-    if (self.mayStart() and self.hasInput()) self.start(out);
+    self.startWaiting(out);
 }
 
 fn interrupt(self: *Agent, kind: Turn.Interrupt, out: *Commands) void {
@@ -787,6 +791,65 @@ test "a restored agent is not quiescent until startup decides whether it resumes
     try expectSteps(&resumed, &.{
         .{ .restored, &.{} },
         .{ .{ .resume_turn = true }, &started },
+    });
+}
+
+test "a held agent continues its last turn once the hold ends" {
+    var restored: Agent = .{};
+    try expectSteps(&restored, &.{
+        .{ .restored, &.{} },
+        .{ .{ .hold = true }, &.{} },
+        .{ .{ .resume_turn = true }, &.{} },
+        .{ .{ .hold = false }, &started },
+    });
+}
+
+test "a held agent continues its paused turn once the hold ends" {
+    var agent: Agent = .{ .reported_quiescent = false, .paused_for_restart = true, .pausing = true };
+    try expectSteps(&agent, &.{
+        .{ .{ .hold = true }, &.{} },
+        .{ .unpause, &.{} },
+    });
+    try testing.expect(!agent.quiescent());
+    try expectSteps(&agent, &.{.{ .{ .hold = false }, &started }});
+}
+
+test "a paused turn stays paused when a hold ends before the restart is cancelled" {
+    var agent: Agent = .{ .reported_quiescent = false, .paused_for_restart = true, .pausing = true };
+    try expectSteps(&agent, &.{
+        .{ .{ .hold = true }, &.{} },
+        .{ .{ .hold = false }, &.{} },
+        .{ .unpause, &started },
+    });
+}
+
+test "a held agent continues its last turn after a compaction" {
+    var agent: Agent = .{};
+    try expectSteps(&agent, &.{
+        .{ .restored, &.{} },
+        .{ .{ .hold = true }, &.{} },
+        .{ .{ .resume_turn = true }, &.{} },
+        .{ .compaction_started, &.{} },
+        .{ .{ .hold = false }, &.{} },
+        .{ .{ .compaction_ended = .done }, &started },
+    });
+}
+
+test "a restored agent continues its last turn after a compaction or a cancelled restart" {
+    var compacting: Agent = .{};
+    try expectSteps(&compacting, &.{
+        .{ .restored, &.{} },
+        .{ .compaction_started, &.{} },
+        .{ .{ .resume_turn = true }, &.{} },
+        .{ .{ .compaction_ended = .done }, &started },
+    });
+
+    var pausing: Agent = .{};
+    try expectSteps(&pausing, &.{
+        .{ .restored, &.{} },
+        .{ .pause_for_restart, &.{} },
+        .{ .{ .resume_turn = true }, &.{} },
+        .{ .unpause, &started },
     });
 }
 

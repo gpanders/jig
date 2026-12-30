@@ -43,6 +43,7 @@ const Dynamic = @import("../tools/registry.zig").Dynamic;
 const Hook = @import("../tools/registry.zig").Hook;
 const Prompt = @import("../tools/registry.zig").Prompt;
 const Registry = @import("../tools/registry.zig").Registry;
+const SessionStart = @import("../tools/registry.zig").SessionStart;
 const SurfaceViewChange = @import("../tools/registry.zig").SurfaceViewChange;
 const Ui = @import("../tools/registry.zig").Ui;
 const tools = @import("../tools/tools.zig");
@@ -99,6 +100,8 @@ pub const Core = struct {
     place_builder: ?Place.Builder,
     problems: []const Problem,
     startup_events: []const Notice,
+    /// Whether the session existed before.
+    resumed: bool,
     /// Active surfaces owned by this session (persisted and non-persisted).
     surfaces: Surfaces,
     /// Runs the converters for `content_read` and the `convert` action.
@@ -383,6 +386,8 @@ pub const Core = struct {
         progress_rendered: ?JobOutput,
         /// A `resumeJobsWorker` task started the jobs that it was given.
         jobs_resumed,
+        /// The `session_start` hooks ran.
+        session_start_ran,
         /// The `turn_end` hooks of this agent's turn ran.
         done: *Loop.Node,
         /// A running background job entered a restart-safe wait primitive.
@@ -1015,6 +1020,8 @@ pub const Core = struct {
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
         cache_warm: cache.Settings = .{},
+        /// Whether the session existed before.
+        resumed: bool = false,
         /// Seconds an agent must remain quiescent before its journal trims and compresses.
         /// Set to 0 to disable live idle compression.
         idle_compress_s: u32 = 300,
@@ -1323,6 +1330,7 @@ pub const Core = struct {
             .providers = providers,
             .problems = options.problems,
             .startup_events = options.events,
+            .resumed = options.resumed,
             .base_prompt = options.base_prompt,
             .registry = .init(options.registry),
             .first_place = .{
@@ -3229,6 +3237,7 @@ pub const Core = struct {
             .stale,
             .marked,
             .worked,
+            .session_start_ran,
             .quiescent_hooks_ran,
             .quiescent_grace_expired,
             .work_time_expired,
@@ -13864,6 +13873,18 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
             gpa: std.mem.Allocator,
             last_cwd: ?[]u8 = null,
             last_model: ?[]u8 = null,
+            reloads: std.atomic.Value(u32) = .init(0),
+
+            fn sessionStart(
+                ctx: ?*anyopaque,
+                _: tools.Context.Metadata,
+                reason: SessionStart,
+                _: ?*const Latch,
+                _: *Diagnostics,
+            ) anyerror!void {
+                const self: *Self = @ptrCast(@alignCast(ctx orelse return));
+                if (reason == .reload) _ = self.reloads.fetchAdd(1, .release);
+            }
 
             fn deinit(self: *Self) void {
                 if (self.last_cwd) |s| self.gpa.free(s);
@@ -13945,7 +13966,12 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
         var spy: HookSpy = .{ .gpa = testing.allocator };
         defer spy.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
-        try builder.hook(.{ .name = "spy", .ctx = &spy, .turn_start = HookSpy.turnStart });
+        try builder.hook(.{
+            .name = "spy",
+            .ctx = &spy,
+            .session_start = HookSpy.sessionStart,
+            .turn_start = HookSpy.turnStart,
+        });
         const reg = builder.registry();
         var tracker: TrackingReload = .{ .gpa = guard_alloc.allocator(), .registry = &reg };
         defer tracker.deinit();
@@ -14000,6 +14026,7 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
         try harness.run("go3");
         try testing.expectEqualStrings("/tmp/reloaded-2", spy.last_cwd.?);
         try testing.expectEqualStrings("gen-2-model", spy.last_model.?);
+        try testing.expectEqual(2, spy.reloads.load(.acquire));
     }
 }
 
@@ -22494,6 +22521,8 @@ const LifecycleHooks = struct {
     quiescent_aborted: std.atomic.Value(bool) = .init(false),
     /// When set, `agent_spawn` sets the abort latch instead of continuing.
     abort_on_spawn: bool = false,
+    /// When set, adds a `session_start` hook that waits for the event.
+    session_gate: ?*std.Io.Event = null,
 
     fn deinit(self: *LifecycleHooks) void {
         self.log.inner.deinit(testing.allocator);
@@ -22504,6 +22533,7 @@ const LifecycleHooks = struct {
         return .{
             .name = "lifecycle",
             .ctx = self,
+            .session_start = if (self.session_gate != null) sessionStarted else null,
             .agent_spawn = spawned,
             .turn_start = started,
             .turn_end = ended,
@@ -22516,6 +22546,19 @@ const LifecycleHooks = struct {
         const guard = self.log.lock(self.io);
         defer guard.unlock(self.io);
         try guard.value.print(testing.allocator, "{s} {s}\n", .{ name, run.agent_id orelse "" });
+    }
+
+    fn sessionStarted(
+        ctx: ?*anyopaque,
+        run: tools.Context.Metadata,
+        reason: SessionStart,
+        _: ?*const Latch,
+        _: *Diagnostics,
+    ) anyerror!void {
+        const self: *LifecycleHooks = @ptrCast(@alignCast(ctx orelse return));
+        try add(ctx, @tagName(reason), run);
+        if (self.session_gate) |gate| gate.waitUncancelable(self.io);
+        try add(ctx, "ready", run);
     }
 
     fn spawned(ctx: ?*anyopaque, run: tools.Context.Metadata, abort: ?*const Latch, _: *Diagnostics) anyerror!void {
@@ -23268,6 +23311,79 @@ test "agent_spawn does not run for a resumed session's agent" {
             try harness.submit("go");
             try hooks.expect(sid, wanted);
         }
+    }
+}
+
+test "the first turn of a session waits for the session_start hooks" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        for ([_]bool{ false, true }) |resumed| {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            var gate: std.Io.Event = .unset;
+            var hooks: LifecycleHooks = .{ .io = io, .session_gate = &gate };
+            defer hooks.deinit();
+            var registry: Registry = try .builtin(arena_state.allocator());
+            registry.hooks = &.{hooks.hook()};
+            var options = testOptions(&.{});
+            options.registry = &registry;
+            options.resumed = resumed;
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
+            defer harness.deinit();
+            defer gate.set(io);
+
+            const reason = if (resumed) "resume" else "new";
+            try hooks.expect("s", reason);
+            try harness.submit("go");
+            try testing.expectEqual(.ok, try harness.roundTrip(.{ .status = .{} }));
+            try hooks.expect("s", reason);
+            gate.set(io);
+            try harness.log.waitForRunEnds(1);
+            try hooks.expect("s", if (resumed)
+                "resume ready spawn start end quiescent"
+            else
+                "new ready spawn start end quiescent");
+        }
+    }
+}
+
+test "a turn that a restart continues waits for the session_start hooks" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var gate: std.Io.Event = .unset;
+        var hooks: LifecycleHooks = .{ .io = io, .session_gate = &gate };
+        defer hooks.deinit();
+        var registry: Registry = try .builtin(arena_state.allocator());
+        registry.hooks = &.{hooks.hook()};
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.resumed = true;
+        var history: Journal.History = .empty;
+        errdefer Journal.deinitHistory(testing.allocator, &history);
+        try history.append(testing.allocator, .{
+            .id = 1,
+            .message = .{ .user = .{ .text = try testing.allocator.dupe(u8, "go") } },
+        });
+        options.history = history.slice();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
+        history = .empty;
+        defer harness.deinit();
+        defer gate.set(io);
+
+        harness.core.resumeTurn(true);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .status = .{} }));
+        try hooks.expect("s", "resume");
+        gate.set(io);
+        try harness.log.waitForRunEnds(1);
+        try hooks.expect("s", "resume ready spawn start end quiescent");
     }
 }
 
