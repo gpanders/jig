@@ -276,7 +276,10 @@ pub fn draw(self: *Conversions, language: []const u8, text: []const u8) Allocato
 pub fn drawContent(self: *Conversions, id: []const u8, mime: []const u8, previous: []const u8) Allocator.Error!Drawn {
     if (self.paused) return self.shownContent(id, previous);
     if (previous.len > 0) {
-        if (self.entryOf(.{ .content = .{ .id = previous, .mime = "" } })) |entry| entry.stamp = self.clock + 1;
+        if (self.entryOf(.{ .content = .{ .id = previous, .mime = "" } })) |entry| {
+            self.clock += 1;
+            entry.stamp = self.clock;
+        }
     }
     _ = try self.drawEntry(.{ .content = .{ .id = id, .mime = mime } });
     return self.shownContent(id, previous);
@@ -500,6 +503,15 @@ test "drawn blocks are requested latest first, with a limit on open requests" {
     try testing.expectEqual(false, try self.settle(2, .failed));
     try testing.expectEqualStrings("b", self.next().?.source.block.text);
     try testing.expectEqual(null, try self.settle(2, .{ .block = "" }));
+}
+
+test "new content is requested before the content that it replaces" {
+    var self = try testConversions();
+    defer self.deinit();
+    _ = try self.drawContent("old", "text/csv", "");
+    _ = try self.drawContent("new", "text/csv", "old");
+
+    try testing.expectEqualStrings("new", self.next().?.source.content.id);
 }
 
 test "a block keeps its form until a request for new colors ends" {
