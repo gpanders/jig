@@ -462,6 +462,8 @@ pub const ScopeIter = struct {
 
 /// Context passed when filtering and labeling key hints.
 pub const HintContext = struct {
+    /// Whether the active modes apply.
+    modes: bool = true,
     has_models: bool = false,
     multi_models: bool = false,
     has_levels: bool = false,
@@ -767,7 +769,7 @@ pub fn collectHints(
 ) std.mem.Allocator.Error![]const Screen.KeyHint {
     var out: std.ArrayList(Screen.KeyHint) = .empty;
     var exclusive = false;
-    var mode_idx = self.mode_depth;
+    var mode_idx = if (ctx.modes) self.mode_depth else 0;
     while (mode_idx > 0) {
         mode_idx -= 1;
         const active = self.mode_stack[mode_idx];

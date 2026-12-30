@@ -49,11 +49,12 @@ Each UI defines and executes its own actions. Bind them as `<ui>.<action>` (for 
 The TUI has these actions, with their default keys:
 
 - `tui.submit` (`enter`)
-- `tui.submit_now` (`alt+enter`): sends the editor's prompt and interrupts an active step without an interrupted notice. When the editor is empty, passes through to `send_now`.
+- `tui.submit_now` (`alt+enter`): sends the editor's prompt and interrupts an active step without an interrupted notice. When the editor is empty, passes through to `send_now`. In a text field, it submits the field.
 - `tui.newline` (`shift+enter`, `ctrl+j`)
 - `tui.cursor_home` (`ctrl+a`), `tui.cursor_end` (`ctrl+e`), `tui.cursor_left` (`ctrl+b`), `tui.cursor_right` (`ctrl+f`), `tui.word_left` (`alt+b`), `tui.word_right` (`alt+f`)
 - `tui.delete_word_back` (`ctrl+w`), `tui.delete_word_forward` (`alt+d`), `tui.delete_to_start` (`ctrl+u`), `tui.delete_to_end` (`ctrl+k`), `tui.delete_forward` (`ctrl+d`)
-- `tui.clear_prompt`, `tui.quit` (`ctrl+c`)
+- `tui.clear_prompt` (`ctrl+c`): clears the editor or the focused text field. Leaves an empty text field.
+- `tui.quit` (`ctrl+c`)
 - `tui.detach` (`ctrl+s>d`, also in the command palette): closes the TUI, even during a turn. The turn continues if another UI is connected to the core. See [Sessions](tui.md#sessions).
 - `tui.page_up`, `tui.page_down` (`pageup`, `pagedown`, `transcript/pageup`, `transcript/pagedown`)
 - `tui.scroll_bottom` (unbound, also in the command palette): jumps to the bottom of the transcript and resumes following new output.

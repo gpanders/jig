@@ -22,6 +22,7 @@ const helpers = @import("../testing.zig");
 const chrome = @import("chrome.zig");
 const clipboard = @import("clipboard.zig");
 const Conversions = @import("Conversions.zig");
+const editors = @import("editor.zig");
 const Feed = @import("Feed.zig");
 const folding = @import("folds.zig");
 const ui_icons = @import("icons.zig");
@@ -3317,7 +3318,7 @@ pub const Tui = struct {
         if (self.keymap.hints_visible and self.dialogs.isEmpty() and !self.info.isOpen()) {
             self.screen.key_hints_prefix = if (self.keymap.pending_keys_len > 0)
                 status.keys
-            else if (self.keymap.mode_depth > 0)
+            else if (self.keymap.mode_depth > 0 and !self.pane.feed.transcript.hasFocusedPartInput())
                 status.mode
             else
                 "keys";
@@ -4242,6 +4243,7 @@ pub const Tui = struct {
             }
             self.jobs_selected = 0;
         }
+        if (self.pane.feed.transcript.blurPartInput()) self.dirty = true;
         _ = self.keymap.pushMode(.{
             .name = found.name,
             .exclusive = found.exclusive,
@@ -6752,44 +6754,47 @@ pub const Tui = struct {
         return true;
     }
 
+    const EditTarget = struct { editor: *editors.Editor, width: u16 };
+
+    /// The editor that editing actions change: the focused text field, or else
+    /// the prompt.
+    fn editTarget(self: *Tui) EditTarget {
+        const transcript = &self.pane.feed.transcript;
+        if (transcript.hasFocusedPartInput()) if (transcript.part_input) |*input| {
+            transcript.clearPartInputFeedback();
+            transcript.bumpItemRevision(input.index);
+            self.dirty = true;
+            return .{ .editor = &input.editor, .width = if (input.wrap_width > 0) input.wrap_width else 80 };
+        };
+        return .{ .editor = &self.pane.editor, .width = self.focusedPaneWidth() };
+    }
+
+    /// Applies `key` to the focused text field. Active modes do not apply.
     fn handlePartInputKey(self: *Tui, key: vaxis.Key) !KeyResult {
+        const had_pending = self.keymap.pending_keys_len > 0;
         if (key.matches(vaxis.Key.escape, .{})) {
-            if (self.pane.feed.transcript.blurPartInput()) self.dirty = true;
+            if (had_pending) {
+                self.cancelPendingKeys();
+            } else if (self.keymap.hints_visible) {
+                self.keymap.hints_visible = false;
+            } else if (self.pane.feed.transcript.blurPartInput()) self.dirty = true;
             return .handled;
         }
-        if (key.matches(vaxis.Key.enter, .{})) {
-            try self.submitPartInput(self.pane);
-            return .handled;
+        if (!had_pending) self.keymap.hints_visible = false;
+        switch (try self.matchInScope(key, null, false)) {
+            .prefix => |step| {
+                self.keymap.pushPending(step);
+                try self.armKeyHints();
+            },
+            .blocked => {},
+            .done => |result| return result,
+            .none => if (had_pending) {
+                if (key.matches('?', .{})) self.keymap.toggleHints() else self.cancelPendingKeys();
+            } else {
+                const target = self.editTarget();
+                _ = try target.editor.handleUnboundKey(key, target.width);
+            },
         }
-        const pi = &(self.pane.feed.transcript.part_input orelse return .handled);
-        const wrap_w: u16 = if (pi.wrap_width > 0) pi.wrap_width else 80;
-        const is_newline = key.matches(vaxis.Key.enter, .{ .shift = true }) or
-            key.matches(vaxis.Key.enter, .{ .alt = true }) or
-            key.matches('j', .{ .ctrl = true });
-        if (is_newline) {
-            try pi.editor.newline();
-        } else if (key.codepoint == vaxis.Key.enter or key.codepoint == vaxis.Key.tab) {
-            return .handled;
-        } else if (key.matches('a', .{ .ctrl = true }) or key.matches(vaxis.Key.home, .{})) {
-            try pi.editor.cursorHome(wrap_w);
-        } else if (key.matches('e', .{ .ctrl = true }) or key.matches(vaxis.Key.end, .{})) {
-            try pi.editor.cursorEnd(wrap_w);
-        } else if (key.matches('u', .{ .ctrl = true })) {
-            pi.editor.deleteToStart();
-        } else if (key.matches('k', .{ .ctrl = true })) {
-            pi.editor.deleteToEnd();
-        } else if (key.matches('w', .{ .ctrl = true }) or key.matches(vaxis.Key.backspace, .{ .alt = true })) {
-            pi.editor.deleteWordBack();
-        } else if (key.matches(vaxis.Key.left, .{ .alt = true }) or key.matches(vaxis.Key.left, .{ .ctrl = true })) {
-            pi.editor.wordLeft();
-        } else if (key.matches(vaxis.Key.right, .{ .alt = true }) or key.matches(vaxis.Key.right, .{ .ctrl = true })) {
-            pi.editor.wordRight();
-        } else {
-            _ = try pi.editor.handleUnboundKey(key, wrap_w);
-        }
-        self.pane.feed.transcript.clearPartInputFeedback();
-        self.pane.feed.transcript.bumpItemRevision(pi.index);
-        self.dirty = true;
         return .handled;
     }
 
@@ -6911,6 +6916,7 @@ pub const Tui = struct {
         }
         const level_count = self.activeModelLevels().len;
         return .{
+            .modes = !self.pane.feed.transcript.hasFocusedPartInput(),
             .has_models = model_count > 0,
             .multi_models = model_count >= 2,
             .has_levels = level_count > 0,
@@ -7558,7 +7564,7 @@ pub const Tui = struct {
     }
 
     fn pasteImage(self: *Tui) !void {
-        if (self.pane.feed.surface != null) return;
+        if (self.pane.feed.surface != null or self.pane.feed.transcript.hasFocusedPartInput()) return;
         if (!self.opened or !self.vx.caps.clipboard) {
             return self.showToast(.warning, "The terminal does not support the Kitty clipboard protocol", .{});
         }
@@ -7738,26 +7744,41 @@ pub const Tui = struct {
         switch (action) {
             .quit, .detach => return .quit,
             .clear_prompt => {
-                if (self.pane.editor.isEmpty()) return .passed;
-                self.pane.editor.clear();
+                const editor = self.editTarget().editor;
+                if (!editor.isEmpty()) {
+                    editor.clear();
+                } else if (!self.pane.feed.transcript.blurPartInput()) return .passed;
             },
-            .submit => try self.submit(.normal),
+            .submit => if (self.pane.feed.transcript.hasFocusedPartInput())
+                try self.submitPartInput(self.pane)
+            else
+                try self.submit(.normal),
             .submit_now => {
+                if (self.pane.feed.transcript.hasFocusedPartInput()) {
+                    try self.submitPartInput(self.pane);
+                    return .handled;
+                }
                 if (self.pane.editor.isEmpty()) return .passed;
                 try self.submit(.interrupt);
             },
-            .newline => try self.pane.editor.newline(),
-            .cursor_home => try self.pane.editor.cursorHome(self.focusedPaneWidth()),
-            .cursor_end => try self.pane.editor.cursorEnd(self.focusedPaneWidth()),
-            .cursor_left => self.pane.editor.left(),
-            .cursor_right => self.pane.editor.right(),
-            .word_left => self.pane.editor.wordLeft(),
-            .word_right => self.pane.editor.wordRight(),
-            .delete_word_back => self.pane.editor.deleteWordBack(),
-            .delete_word_forward => self.pane.editor.deleteWordForward(),
-            .delete_to_start => self.pane.editor.deleteToStart(),
-            .delete_to_end => self.pane.editor.deleteToEnd(),
-            .delete_forward => self.pane.editor.delete(),
+            .newline => try self.editTarget().editor.newline(),
+            .cursor_home => {
+                const target = self.editTarget();
+                try target.editor.cursorHome(target.width);
+            },
+            .cursor_end => {
+                const target = self.editTarget();
+                try target.editor.cursorEnd(target.width);
+            },
+            .cursor_left => self.editTarget().editor.left(),
+            .cursor_right => self.editTarget().editor.right(),
+            .word_left => self.editTarget().editor.wordLeft(),
+            .word_right => self.editTarget().editor.wordRight(),
+            .delete_word_back => self.editTarget().editor.deleteWordBack(),
+            .delete_word_forward => self.editTarget().editor.deleteWordForward(),
+            .delete_to_start => self.editTarget().editor.deleteToStart(),
+            .delete_to_end => self.editTarget().editor.deleteToEnd(),
+            .delete_forward => self.editTarget().editor.delete(),
             .cycle_tools => {
                 self.pane.feed.transcript.cycleTools();
                 self.pane.view.unselect();
@@ -19607,6 +19628,157 @@ test "tabbed surface switches by click and keys, preserves per-tab scroll, and y
     try testing.expect(try find(&screen, arena, "Gamma content") != null);
     try testing.expect(!tui.keymap.hints_visible);
     _ = tui.keymap.popMode();
+}
+
+/// Shows a display item with a text field, clicks the field, and types `text`.
+fn focusField(harness: *Harness, screen: *Fixture, text: []const u8) !void {
+    const gpa = testing.allocator;
+    const tui = harness.tui;
+    tui.width = screen.win.width;
+    tui.height = screen.win.height;
+    const payload = "{\"action\":\"field.send\",\"placeholder\":\"Type here\"}";
+    try harness.apply(.{ .display = .{
+        .time = 1000,
+        .parts = try content.dupeBody(gpa, &.{.{
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_input, .value = .{ .json = payload } }} },
+        }}),
+    } });
+    try tui.draw(screen.win);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const row, const col = for (0..screen.win.height) |line| {
+        const shown = try screen.row(@intCast(line), arena_state.allocator());
+        const at = std.mem.find(u8, shown, "Type here") orelse continue;
+        break .{ line, try std.unicode.utf8CountCodepoints(shown[0..at]) };
+    } else return error.TestUnexpectedResult;
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| _ = try tui.handle(.{ .mouse = .{
+        .col = @intCast(col),
+        .row = @intCast(row),
+        .button = .left,
+        .mods = .{},
+        .type = kind,
+    } });
+    try testing.expect(tui.pane.feed.transcript.hasFocusedPartInput());
+    try tui.applyPaste(text);
+}
+
+test "ctrl c in a text field interrupts a turn, else clears the field, else leaves it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(30, 100);
+    defer screen.deinit();
+
+    try harness.startRun();
+    try harness.allow(&.{"interrupt"});
+    try tui.pane.editor.insert("prompt draft");
+    try focusField(&harness, &screen, "answer");
+    const transcript = &tui.pane.feed.transcript;
+
+    try testing.expect(try tui.handle(ctrl('c')));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"interrupt"}), try harness.ran(arena_state.allocator()));
+    try testing.expectEqualStrings("answer", transcript.part_input.?.editor.slice());
+
+    try harness.allow(&.{});
+    try testing.expect(try tui.handle(ctrl('c')));
+    try testing.expect(transcript.hasFocusedPartInput());
+    try testing.expect(transcript.part_input.?.editor.isEmpty());
+
+    try testing.expect(try tui.handle(ctrl('c')));
+    try testing.expect(!transcript.hasFocusedPartInput());
+    try testing.expectEqualStrings("prompt draft", tui.pane.editor.slice());
+}
+
+test "editing keys in a text field follow the key bindings" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(30, 100);
+    defer screen.deinit();
+
+    try tui.pane.editor.insert("prompt draft");
+    try focusField(&harness, &screen, "one two");
+    const field = &tui.pane.feed.transcript.part_input.?.editor;
+
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .mods = .{ .alt = true } } }));
+    try testing.expectEqual(@as(usize, 4), field.cursor);
+    try testing.expect(try tui.handle(.{ .key_press = .{
+        .codepoint = vaxis.Key.left,
+        .mods = .{ .ctrl = true },
+    } }));
+    try testing.expectEqual(@as(usize, 0), field.cursor);
+    try testing.expect(try tui.handle(ctrl('d')));
+    try testing.expectEqualStrings("ne two", field.slice());
+    try testing.expect(try tui.handle(ctrl('j')));
+    try testing.expectEqualStrings("\nne two", field.slice());
+
+    try harness.setKeys(&.{
+        .{ .key = "f1", .action = "tui.delete_to_end" },
+        .{ .key = "ctrl+a", .action = null },
+    });
+    try testing.expect(try tui.handle(ctrl('a')));
+    try testing.expectEqual(@as(usize, 1), field.cursor);
+    try harness.key(vaxis.Key.f1);
+    try testing.expectEqualStrings("\n", field.slice());
+    try testing.expectEqualStrings("prompt draft", tui.pane.editor.slice());
+}
+
+test "alt enter submits a text field" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(30, 100);
+    defer screen.deinit();
+
+    try tui.pane.editor.insert("prompt draft");
+    try focusField(&harness, &screen, "answer");
+    try testing.expect(try tui.handle(.{ .key_press = .{
+        .codepoint = vaxis.Key.enter,
+        .mods = .{ .alt = true },
+    } }));
+    const sent = lastMethod(&harness).action_run;
+    try testing.expectEqualStrings("field.send", sent.name);
+    try testing.expectEqualStrings("{\"text\":\"answer\"}", sent.args.text);
+    try testing.expect(!tui.pane.feed.transcript.hasFocusedPartInput());
+    try testing.expectEqualStrings("prompt draft", tui.pane.editor.slice());
+}
+
+test "key sequences and modes work from a text field" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(30, 100);
+    defer screen.deinit();
+
+    try focusField(&harness, &screen, "draft");
+    const transcript = &tui.pane.feed.transcript;
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key(vaxis.Key.escape);
+    try testing.expect(transcript.hasFocusedPartInput());
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '?', .text = "?" } }));
+    try testing.expect(tui.keymap.hints_visible);
+    try testing.expectEqualStrings("draft", transcript.part_input.?.editor.slice());
+    try harness.key(vaxis.Key.escape);
+    try testing.expect(transcript.hasFocusedPartInput());
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
+    try testing.expect(tui.hasActiveMode("transcript"));
+    try testing.expect(!transcript.hasFocusedPartInput());
+    try testing.expectEqualStrings("draft", transcript.part_input.?.editor.slice());
 }
 
 test "mime_input in transcript item shifts on tool insert, ignores image clipboard, and clears on collapse" {

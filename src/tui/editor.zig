@@ -146,11 +146,11 @@ pub const Editor = struct {
             try self.endOfLine(arena, width);
             return true;
         }
-        if (key.matches(vaxis.Key.left, .{ .alt = true })) {
+        if (key.matches(vaxis.Key.left, .{ .alt = true }) or key.matches(vaxis.Key.left, .{ .ctrl = true })) {
             self.wordLeft();
             return true;
         }
-        if (key.matches(vaxis.Key.right, .{ .alt = true })) {
+        if (key.matches(vaxis.Key.right, .{ .alt = true }) or key.matches(vaxis.Key.right, .{ .ctrl = true })) {
             self.wordRight();
             return true;
         }
