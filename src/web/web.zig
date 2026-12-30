@@ -485,7 +485,7 @@ fn serve(
         .sessions_root = sessions_root,
         .assets_dir = opts.assets_dir,
         .docs_dir = docs_dir,
-        .push_file = if (docs_page != null) null else if (sessions_root) |sessions|
+        .push_file = if (docs_page != null or opts.attach != null) null else if (sessions_root) |sessions|
             try Io.Dir.path.join(arena, &.{ Io.Dir.path.dirname(sessions) orelse "", "web-push.json" })
         else
             null,
@@ -619,11 +619,23 @@ pub const App = struct {
     push: ?Push = null,
 
     const Push = struct {
+        /// Held for the lifetime of the server, so that only one server sends notifications.
+        lock: Io.File,
         client: net_http.Client,
         subscribers: Subscribers,
         watcher: Watcher,
 
         fn init(self: *Push, gpa: Allocator, io: Io, path: []const u8, runtime_parent: []const u8) !void {
+            const lock_path = try gpa.print("{s}.lock", .{path});
+            defer gpa.free(lock_path);
+            if (Io.Dir.path.dirname(path)) |parent| try Io.Dir.cwd().createDirPath(io, parent);
+            self.lock = try Io.Dir.cwd().createFile(io, lock_path, .{
+                .truncate = false,
+                .lock = .exclusive,
+                .lock_nonblocking = true,
+                .permissions = .fromMode(0o600),
+            });
+            errdefer self.lock.close(io);
             self.client = .{ .allocator = gpa, .io = io };
             errdefer self.client.deinit();
             self.subscribers = try .init(gpa, io, path, &self.client);
@@ -635,10 +647,11 @@ pub const App = struct {
             };
         }
 
-        fn deinit(self: *Push) void {
+        fn deinit(self: *Push, io: Io) void {
             self.watcher.deinit();
             self.subscribers.deinit();
             self.client.deinit();
+            self.lock.close(io);
             self.* = undefined;
         }
     };
@@ -679,14 +692,21 @@ pub const App = struct {
         if (cfg.push_file) |path| {
             self.push = @as(Push, undefined);
             if (self.push) |*push| push.init(gpa, io, path, cfg.runtime_parent) catch |err| {
-                reportErr("jig web: push notifications are off: cannot read {s}: {t}\n", io, .{ path, err });
+                switch (err) {
+                    error.WouldBlock => reportErr(
+                        "jig web: push notifications are off: another jig web sends them\n",
+                        io,
+                        .{},
+                    ),
+                    else => reportErr("jig web: push notifications are off: cannot use {s}: {t}\n", io, .{ path, err }),
+                }
                 self.push = null;
             };
         }
     }
 
     pub fn close(self: *App) u8 {
-        if (self.push) |*push| push.deinit();
+        if (self.push) |*push| push.deinit(self.io);
         self.streams.inner.active.deinit(self.gpa);
         self.status.deinit();
         self.bridge.deinit();
@@ -697,7 +717,7 @@ pub const App = struct {
     }
 
     pub fn prepareReload(self: *App, arena: Allocator) !Cores.ReloadHandover {
-        if (self.push) |*push| push.deinit();
+        if (self.push) |*push| push.deinit(self.io);
         self.streams.inner.active.deinit(self.gpa);
         self.status.deinit();
         self.bridge.deinit();
@@ -1906,6 +1926,7 @@ test "web: built jig web serves default mode, auth checks, a WebSocket, and in-p
     const st_after = try rawHttp(arena, io, port, "GET", try arena.print("/status?token={s}", .{token}), host, "");
     try testing.expectEqual(@as(u16, 200), st_after.status);
     try testing.expect(std.mem.find(u8, st_after.body, sid) != null);
+    try testing.expectEqual(@as(u16, 200), (try rawHttp(arena, io, port, "GET", push_path, host, "")).status);
 
     _ = std.c.kill(orig_pid, .USR1);
     line.clearRetainingCapacity();
@@ -2108,6 +2129,26 @@ test "web: built jig docs opens the docs page for a topic and serves the install
     }
 }
 
+test "web: only one server at a time handles push notifications" {
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const path = try Io.Dir.path.join(arena_state.allocator(), &.{ tmp.path(), "state", "web-push.json" });
+
+    var first: App.Push = undefined;
+    try first.init(testing.allocator, io, path, tmp.path());
+    {
+        defer first.deinit(io);
+        var second: App.Push = undefined;
+        try testing.expectError(error.WouldBlock, second.init(testing.allocator, io, path, tmp.path()));
+    }
+    var next: App.Push = undefined;
+    try next.init(testing.allocator, io, path, tmp.path());
+    next.deinit(io);
+}
+
 test "web: --attach connects by session ID and exits when core stops" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2178,6 +2219,8 @@ test "web: --attach connects by session ID and exits when core stops" {
     const open_res = try rawHttp(arena, io, port, "POST", try arena.print("/open?token={s}", .{token}), host, "{}");
     try testing.expectEqual(@as(u16, 200), open_res.status);
     try testing.expect(std.mem.find(u8, open_res.body, sid) != null);
+    const push_res = try rawHttp(arena, io, port, "GET", try arena.print("/push?token={s}", .{token}), host, "");
+    try testing.expectEqual(@as(u16, 404), push_res.status);
 
     core_proc.kill(io);
     const term = try web_proc.wait(io);

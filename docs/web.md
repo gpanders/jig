@@ -208,7 +208,7 @@ Turn on `Notifications` in the settings, then choose the events for this device.
 
 A notification shows the session's title and the question or error. An alert shows its own title and text. Turn off `Show session details` to show only the kind of event. Tap a notification to open its session. The badge on the app's icon is the number of sessions that wait for you.
 
-The notifications go through the browser vendor's push service, encrypted for your device. Jig keeps the subscriptions in `~/.local/state/jig/web-push.json`, or under `$XDG_STATE_HOME/jig`. Alerts from before `jig web` started are not sent.
+The notifications go through the browser vendor's push service, encrypted for your device. Jig keeps the subscriptions in `~/.local/state/jig/web-push.json`, or under `$XDG_STATE_HOME/jig`. Alerts from before `jig web` started are not sent. Only one `jig web` process sends notifications: the first one that starts without `--attach`.
 
 ### Open from another device
 
