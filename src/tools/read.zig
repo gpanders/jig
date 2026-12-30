@@ -91,13 +91,12 @@ pub fn execute(
     const first: usize = if (args.offset) |offset| @intCast(offset.value) else 1;
     const end = first +| if (args.limit) |limit| @as(usize, @intCast(limit.value)) else default_limit;
     try tools.permit(env, detail, arena, .read, path);
-    const cwd: std.Io.Dir = .cwd();
-    // Opening a FIFO for reading blocks until it has a writer.
-    const stat = cwd.statFile(env.io, path, .{}) catch |err| return tools.pathError(detail, arena, path, err);
-    if (stat.kind != .file) {
-        return fail(detail, arena, "{s}: not a regular file", .{path});
-    }
-    const file = cwd.openFile(env.io, path, .{}) catch |err| return tools.pathError(detail, arena, path, err);
+    const file_dir = statAndOpenRegular(env.io, path) catch |err| switch (err) {
+        error.NotRegularFile => return fail(detail, arena, "{s}: not a regular file", .{path}),
+        else => return tools.pathError(detail, arena, path, err),
+    };
+    const stat = file_dir.stat;
+    const file = file_dir.file;
     defer file.close(env.io);
     var reader = file.reader(env.io, try arena.alloc(u8, tools.max_output_bytes));
     const in = &reader.interface;
@@ -195,6 +194,155 @@ pub fn execute(
         .text = out.items,
         .details = .{ .path = path, .first = first, .last = last, .newline = newline, .truncated = cut or more },
     };
+}
+
+/// Result of reading a file for an `@` prompt attachment using default `read`
+/// eligibility limits without invoking tool hooks or returning partial prefixes.
+pub const AttachmentRead = union(enum) {
+    text: struct {
+        path: []const u8,
+        content: []const u8,
+        lines: usize,
+        bytes: u64,
+    },
+    path_only: struct {
+        path: []const u8,
+        lines: ?usize,
+        bytes: u64,
+    },
+    image: struct {
+        path: []const u8,
+        media_type: []const u8,
+        data: []const u8,
+        bytes: usize,
+    },
+    err: []const u8,
+};
+
+/// Reads `raw_path` against `env` using the same sandbox, regular-file, binary,
+/// image, and default-read cutoff rules as `read.execute`.
+pub fn readForAttachment(
+    env: tools.Env,
+    arena: std.mem.Allocator,
+    raw_path: []const u8,
+) std.mem.Allocator.Error!AttachmentRead {
+    const path = try env.resolve(arena, raw_path);
+    if (try tools.refusal(env, arena, .read, path)) |reason| {
+        return .{ .err = try arena.print("{s}: {s}", .{ path, reason }) };
+    }
+    const file_dir = statAndOpenRegular(env.io, path) catch |err| switch (err) {
+        error.NotRegularFile => return .{ .err = try arena.print("{s}: not a regular file", .{path}) },
+        else => return .{ .err = try arena.print("{s}: {s}", .{ path, @errorName(err) }) },
+    };
+    const stat = file_dir.stat;
+    const file = file_dir.file;
+    defer file.close(env.io);
+    var reader = file.reader(env.io, try arena.alloc(u8, tools.max_output_bytes));
+    const in = &reader.interface;
+    in.fill(8192) catch |err| switch (err) {
+        error.EndOfStream => {},
+        error.ReadFailed => {
+            const io_err = reader.err orelse error.ReadFailed;
+            return .{ .err = try arena.print("{s}: {s}", .{ path, @errorName(io_err) }) };
+        },
+    };
+    if (imageType(in.buffered())) |media_type| {
+        return readAttachmentImage(arena, in, &reader, path, media_type, stat.size);
+    }
+    if (std.mem.findScalar(u8, in.buffered()[0..@min(8192, in.bufferedLen())], 0) != null) {
+        return .{ .err = try arena.print("{s}: binary file", .{path}) };
+    }
+    return readAttachmentText(arena, in, &reader, path, stat.size);
+}
+
+fn statAndOpenRegular(io: std.Io, path: []const u8) !struct { stat: std.Io.File.Stat, file: std.Io.File } {
+    const cwd: std.Io.Dir = .cwd();
+    const stat = try cwd.statFile(io, path, .{});
+    if (stat.kind != .file) return error.NotRegularFile;
+    return .{ .stat = stat, .file = try cwd.openFile(io, path, .{}) };
+}
+
+fn readAttachmentImage(
+    arena: std.mem.Allocator,
+    in: *std.Io.Reader,
+    reader: *std.Io.File.Reader,
+    path: []const u8,
+    media_type: []const u8,
+    stat_size: u64,
+) std.mem.Allocator.Error!AttachmentRead {
+    if (stat_size > max_image_bytes) {
+        const megabytes = @as(f64, @floatFromInt(stat_size)) / (1024 * 1024);
+        return .{ .err = try arena.print(
+            "{s}: the image has {d:.1} MB, more than the {d} MB a model takes",
+            .{ path, megabytes, max_image_bytes / (1024 * 1024) },
+        ) };
+    }
+    const bytes = in.allocRemaining(arena, .limited(max_image_bytes + 1)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return .{ .err = try arena.print(
+            "{s}: the image grew past {d} MB while it was read",
+            .{ path, max_image_bytes / (1024 * 1024) },
+        ) },
+        error.ReadFailed => {
+            const io_err = reader.err orelse error.ReadFailed;
+            return .{ .err = try arena.print("{s}: {s}", .{ path, @errorName(io_err) }) };
+        },
+    };
+    const encoder = std.base64.standard.Encoder;
+    const data = try arena.alloc(u8, encoder.calcSize(bytes.len));
+    _ = encoder.encode(data, bytes);
+    return .{ .image = .{ .path = path, .media_type = media_type, .data = data, .bytes = bytes.len } };
+}
+
+fn readAttachmentText(
+    arena: std.mem.Allocator,
+    in: *std.Io.Reader,
+    reader: *std.Io.File.Reader,
+    path: []const u8,
+    stat_size: u64,
+) std.mem.Allocator.Error!AttachmentRead {
+    var raw_out: std.ArrayList(u8) = .empty;
+    var formatted_len: usize = 0;
+    var line: usize = 1;
+    const end = 1 + default_limit;
+    while (line < end) : (line += 1) {
+        const next = (peekLine(in) catch break) orelse break;
+        const room = reserve(line);
+        var formatted = next.text;
+        if (!std.unicode.utf8ValidateSlice(formatted)) {
+            formatted = try arena.print("{f}", .{std.unicode.fmtUtf8(formatted)});
+        }
+        if (formatted_len + room + formatted.len > tools.max_output_bytes) {
+            const remaining = countLines(in) catch null;
+            return .{ .path_only = .{
+                .path = path,
+                .lines = if (remaining) |count| (line - 1) + count else null,
+                .bytes = stat_size,
+            } };
+        }
+        formatted_len += std.fmt.count("{d}│ {s}\n", .{ line, formatted });
+        try raw_out.appendSlice(arena, formatted);
+        if (next.newline) try raw_out.append(arena, '\n');
+        takeLine(in, next) catch break;
+    }
+    const more = if (in.peekByte()) |_| true else |_| false;
+    if (more) {
+        const remaining = countLines(in) catch null;
+        return .{ .path_only = .{
+            .path = path,
+            .lines = if (remaining) |count| (line - 1) + count else null,
+            .bytes = stat_size,
+        } };
+    }
+    if (reader.err) |err| {
+        return .{ .err = try arena.print("{s}: {s}", .{ path, @errorName(err) }) };
+    }
+    return .{ .text = .{
+        .path = path,
+        .content = raw_out.items,
+        .lines = line - 1,
+        .bytes = stat_size,
+    } };
 }
 
 /// The media type of an image that starts with `bytes`, or null.

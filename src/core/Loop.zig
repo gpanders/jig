@@ -4089,6 +4089,31 @@ fn startComplete(self: *Loop, agent: *const Node, args_json: []const u8, reply: 
     return .pending;
 }
 
+const AttachmentEnvError = error{ OutOfMemory, PlaceUnavailable };
+
+fn buildAttachmentEnv(core: *Core, agent: *const Node, arena: Allocator) AttachmentEnvError!tools.Env {
+    switch (agent.session.state) {
+        .owned => |session| return session.attachmentEnv(arena),
+        .borrowed => {
+            const place = core.placeFor(agent.cwd) catch return error.PlaceUnavailable;
+            defer core.leave(place);
+            const env: tools.Env = .{
+                .io = core.io,
+                .gpa = core.gpa,
+                .environ = core.environ,
+                .sandbox = place.sandbox,
+                .metadata = .{
+                    .session = if (core.recorded()) core.id else null,
+                    .cwd = agent.cwd,
+                    .agent_id = agent.id,
+                    .parent = if (agent.parent()) |parent| parent.id else null,
+                },
+            };
+            return env.dupe(arena);
+        },
+    }
+}
+
 fn createCompleteTask(
     core: *Core,
     agent: *const Node,
@@ -4096,7 +4121,7 @@ fn createCompleteTask(
     query: []const u8,
     abort: *const Latch,
     reply: Reply,
-) Allocator.Error!*Core.CompleteTask {
+) AttachmentEnvError!*Core.CompleteTask {
     const gpa = core.gpa;
     const done = try core.actionDoneComplete(reply);
     errdefer core.cancelActionDone(done);
@@ -4108,15 +4133,12 @@ fn createCompleteTask(
         .entry = entry,
         .query = query_copy,
         .about_arena = .init(gpa),
+        .env = undefined,
         .abort = abort,
         .done = done,
     };
     errdefer task.about_arena.deinit();
-    const session = switch (agent.session.state) {
-        .owned => |s| s,
-        .borrowed => return task,
-    };
-    task.about = try session.metadata().dupe(task.about_arena.allocator());
+    task.env = try buildAttachmentEnv(core, agent, task.about_arena.allocator());
     return task;
 }
 
@@ -4201,7 +4223,7 @@ fn createPreparePromptTask(
     medium: protocol.PromptMedium,
     interrupt_now: bool,
     abort: *Latch,
-) error{ OutOfMemory, InvalidMediaType, EmptyAudio, TooLarge, InvalidBase64 }!*Core.PreparePromptTask {
+) (AttachmentEnvError || error{ InvalidMediaType, EmptyAudio, TooLarge, InvalidBase64 })!*Core.PreparePromptTask {
     const gpa = core.gpa;
     const decoded: ?Core.DecodedAudio = if (audio) |a| blk: {
         const audio_bytes = try content.decodeAudio(gpa, a);
@@ -4227,6 +4249,7 @@ fn createPreparePromptTask(
         .submitted = submitted_copy,
         .providers = bindings,
         .about_arena = .init(gpa),
+        .env = undefined,
         .medium = medium,
         .interrupt = interrupt_now,
         .audio = decoded,
@@ -4236,10 +4259,7 @@ fn createPreparePromptTask(
         task.about_arena.deinit();
         gpa.destroy(task);
     }
-    switch (agent.session.state) {
-        .owned => |session| task.about = try session.metadata().dupe(task.about_arena.allocator()),
-        .borrowed => {},
-    }
+    task.env = try buildAttachmentEnv(core, agent, task.about_arena.allocator());
     return task;
 }
 
@@ -4333,7 +4353,7 @@ fn startPreparePrompt(
     ) catch |err| {
         core.gpa.free(text);
         return switch (err) {
-            error.OutOfMemory => self.fail(reply, .busy),
+            error.OutOfMemory, error.PlaceUnavailable => self.fail(reply, .busy),
             error.InvalidMediaType => self.failMessage(reply, .invalid, "unsupported audio media type"),
             error.EmptyAudio => self.failMessage(reply, .invalid, "audio data is empty"),
             error.TooLarge => self.failMessage(reply, .invalid, "audio exceeds maximum size"),

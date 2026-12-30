@@ -270,6 +270,7 @@ pub const Host = struct {
         peer: ?u32 = null,
         agent: ?[]const u8 = null,
         /// Whether `agent` waits for the job to end.
+        attachment_run: ?*HookRun = null,
         blocks_agent: bool = true,
         arg: *anyopaque = undefined,
         owned: ?*Owned = null,
@@ -6967,6 +6968,7 @@ fn buildAttachmentProvider(
         .base = base,
         .complete = complete_fn,
         .resolve = resolve_fn,
+        .normalize = if (base) |b| b.normalize else null,
     };
 }
 
@@ -7047,12 +7049,19 @@ fn attachmentBaseComplete(state_or_null: ?State) callconv(.c) c_int {
     const query = c.luaL_checklstring(state, 2, &len)[0..len];
     var diagnostics: registry.Diagnostics = .{};
     const arena = host.jobArena();
-    const res = complete_fn(entry.complete_ctx, arena, .{}, query, null, &diagnostics) catch |err| {
+    const run = attachmentRun(state, host);
+    const env = run.attachment_env orelse lua.raise(state, "missing attachment environment", .{});
+    const res = complete_fn(entry.complete_ctx, arena, env.*, query, run.abort(), &diagnostics) catch |err| {
         const detail = diagnostics.message();
         lua.raise(state, "{s}", .{if (detail.len > 0) detail else @errorName(err)});
     };
     pushCompleteResult(state, res);
     return 1;
+}
+
+fn attachmentRun(state: State, host: *Host) *HookRun {
+    const work = host.job() orelse lua.raise(state, "expected an attachment callback", .{});
+    return work.attachment_run orelse lua.raise(state, "expected an attachment callback", .{});
 }
 
 fn attachmentBaseResolve(state_or_null: ?State) callconv(.c) c_int {
@@ -7075,7 +7084,34 @@ fn attachmentBaseResolve(state_or_null: ?State) callconv(.c) c_int {
         c.lua_callk(state, 2, 2, 0, null);
         return 2;
     }
-    lua.raise(state, "attachment '{s}': direct resolve is not available yet", .{entry.name});
+    const host_raw = c.lua_touserdata(state, c.lua_upvalueindex(1)) orelse return 0;
+    const run = attachmentRun(state, @ptrCast(@alignCast(host_raw)));
+    const env = run.attachment_env orelse lua.raise(state, "missing attachment environment", .{});
+    var len: usize = 0;
+    const value = c.luaL_checklstring(state, 2, &len)[0..len];
+    var diagnostics: registry.Diagnostics = .{};
+    const res = resolve_fn(entry.resolve_ctx, run.arena, env.*, value, run.abort(), &diagnostics) catch |err| {
+        const detail = diagnostics.message();
+        c.lua_pushnil(state);
+        lua.pushString(state, if (detail.len > 0) detail else @errorName(err));
+        return 2;
+    };
+    run.base_attachment = res;
+    c.lua_createtable(state, 0, 4);
+    if (res.mime) |mime| setString(state, "mime", mime);
+    if (res.icon) |icon| setString(state, "icon", icon);
+    if (res.summary) |summary| setString(state, "summary", summary.text);
+    switch (res.content) {
+        .text => |text| setString(state, "content", text),
+        .image => |image| {
+            const decoder = std.base64.standard.Decoder;
+            const size = decoder.calcSizeForSlice(image.data) catch lua.raise(state, "invalid image", .{});
+            const bytes = run.arena.alloc(u8, size) catch outOfMemory(state);
+            decoder.decode(bytes, image.data) catch lua.raise(state, "invalid image", .{});
+            setString(state, "content", bytes);
+        },
+    }
+    return 1;
 }
 
 fn pushCompleteResult(state: State, res: registry.CompleteResult) void {
@@ -7653,6 +7689,8 @@ const HookRun = struct {
     /// within the hook time budget after an interrupt.
     interruptible: bool = true,
     /// Whether the agent waits for the hook to end.
+    attachment_env: ?*const tools.Env = null,
+    base_attachment: ?registry.ResolvedAttachment = null,
     blocks_agent: bool = true,
     result: ?*tools.Result = null,
     ui: ?*registry.Ui = null,
@@ -8301,13 +8339,22 @@ const HookRun = struct {
             }
         }
         const icon = if (parsed.icon) |ic| (if (ic.len > 0) ic else null) else null;
-        self.resolve_output = .{
+        var result: registry.ResolvedAttachment = .{
             .content = content_val,
             .mime = parsed.mime,
             .icon = icon,
             .summary = summary,
             .body = body,
         };
+        if (self.base_attachment) |original| {
+            if (original.content == .text and content_val == .text and
+                std.mem.eql(u8, original.content.text, content_val.text))
+            {
+                result.file = original.file;
+                result.path_only = original.path_only;
+            }
+        }
+        self.resolve_output = result;
     }
 
     fn readResolvedContent(
@@ -8374,6 +8421,7 @@ const HookRun = struct {
         work.init(host, .hook, self.abort());
         defer work.deinit();
         work.blocks_agent = self.blocks_agent;
+        if (self.attachment_env != null) work.attachment_run = self;
         host.runWith(&work, Steps, self) catch |err| {
             if (self.diagnostics) |d| d.set(work.message());
             if (work.request.stopped) |stop| return switch (stop) {
@@ -8774,7 +8822,7 @@ fn convertWithLua(
 fn completeWithLua(
     ctx: ?*anyopaque,
     arena: Allocator,
-    about: tools.Context.Metadata,
+    env: tools.Env,
     query: []const u8,
     abort: ?*const Latch,
     diagnostics: *registry.Diagnostics,
@@ -8789,8 +8837,9 @@ fn completeWithLua(
         .hook = &hook,
         .arena = arena,
         .diagnostics = diagnostics,
-        .about = about,
+        .about = env.metadata,
         .run_abort = abort,
+        .attachment_env = &env,
         .complete_query = query,
     };
     try run.run(HookRun.completeStart, HookRun.completeFinish);
@@ -8800,7 +8849,7 @@ fn completeWithLua(
 fn resolveWithLua(
     ctx: ?*anyopaque,
     arena: Allocator,
-    about: tools.Context.Metadata,
+    env: tools.Env,
     value: []const u8,
     abort: ?*const Latch,
     diagnostics: *registry.Diagnostics,
@@ -8815,8 +8864,9 @@ fn resolveWithLua(
         .hook = &hook,
         .arena = arena,
         .diagnostics = diagnostics,
-        .about = about,
+        .about = env.metadata,
         .run_abort = abort,
+        .attachment_env = &env,
         .resolve_value = value,
     };
     try run.run(HookRun.resolveStart, HookRun.resolveFinish);
@@ -15534,7 +15584,7 @@ test "jig.attachment validates registration, extends inheritance, wrapping, and 
             \\jig.attachment { extends = "task", name = "resolve_only_ext", prefix = "+", complete = false }
         );
         const reg = t.builder.registry();
-        try testing.expectEqual(@as(usize, 5), reg.attachment_providers.len);
+        try testing.expectEqual(@as(usize, 6), reg.attachment_providers.len);
         const task = reg.attachmentProvider("task") orelse return error.TestUnexpectedResult;
         try testing.expectEqualStrings("Wrapped tasks", task.description);
         try testing.expectEqualStrings("file", task.icon orelse "");
@@ -15549,11 +15599,19 @@ test "jig.attachment validates registration, extends inheritance, wrapping, and 
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var diag: registry.Diagnostics = .{};
-        const empty = try task.complete.?(task.complete_ctx, arena_state.allocator(), .{}, "", null, &diag);
+        const env = t.dir.context().env;
+        const empty = try task.complete.?(task.complete_ctx, arena_state.allocator(), env, "", null, &diag);
         try testing.expectEqual(@as(usize, 2), empty.items.len);
         try testing.expectEqualStrings("wrapped", empty.items[0].value);
         try testing.expectEqualStrings("jig-ui/", empty.items[1].value);
-        const nested = try task.complete.?(task.complete_ctx, arena_state.allocator(), .{}, "jig-ui/", null, &diag);
+        const nested = try task.complete.?(
+            task.complete_ctx,
+            arena_state.allocator(),
+            t.dir.context().env,
+            "jig-ui/",
+            null,
+            &diag,
+        );
         try testing.expectEqual(@as(usize, 1), nested.items.len);
         try testing.expectEqualStrings("jig-ui/T-210", nested.items[0].value);
         try testing.expectEqualStrings("/", nested.separators[0]);
@@ -15616,9 +15674,9 @@ test "jig.attachment complete validates normalization, ordering, and budgets" {
         const arena = arena_state.allocator();
         var diag: registry.Diagnostics = .{};
 
-        const empty = try entry.complete.?(entry.complete_ctx, arena, .{}, "empty", null, &diag);
+        const empty = try entry.complete.?(entry.complete_ctx, arena, t.dir.context().env, "empty", null, &diag);
         try testing.expectEqual(@as(usize, 0), empty.items.len);
-        const mixed = try entry.complete.?(entry.complete_ctx, arena, .{}, "mixed", null, &diag);
+        const mixed = try entry.complete.?(entry.complete_ctx, arena, t.dir.context().env, "mixed", null, &diag);
         try testing.expectEqual(@as(usize, 2), mixed.items.len);
         try testing.expectEqualStrings("a", mixed.items[0].value);
         try testing.expectEqualStrings("B", mixed.items[1].label orelse "");
@@ -15633,7 +15691,7 @@ test "jig.attachment complete validates normalization, ordering, and budgets" {
             diag = .{};
             try testing.expectError(
                 error.Lua,
-                entry.complete.?(entry.complete_ctx, arena, .{}, query, null, &diag),
+                entry.complete.?(entry.complete_ctx, arena, t.dir.context().env, query, null, &diag),
             );
             try testing.expect(diag.message().len > 0);
         }
@@ -15694,27 +15752,27 @@ test "jig.attachment resolve validates strings, rich tables, images, errors, bud
         const arena = arena_state.allocator();
         var diag: registry.Diagnostics = .{};
 
-        const str_out = try entry.resolve.?(entry.resolve_ctx, arena, .{}, "str", null, &diag);
+        const str_out = try entry.resolve.?(entry.resolve_ctx, arena, t.dir.context().env, "str", null, &diag);
         try testing.expectEqualStrings("hello str", str_out.content.text);
 
-        const wrap_out = try entry.resolve.?(entry.resolve_ctx, arena, .{}, "wrap", null, &diag);
+        const wrap_out = try entry.resolve.?(entry.resolve_ctx, arena, t.dir.context().env, "wrap", null, &diag);
         try testing.expectEqualStrings("wrap:base:wrap", wrap_out.content.text);
 
-        const rich_out = try entry.resolve.?(entry.resolve_ctx, arena, .{}, "rich", null, &diag);
+        const rich_out = try entry.resolve.?(entry.resolve_ctx, arena, t.dir.context().env, "rich", null, &diag);
         try testing.expectEqualStrings("body text", rich_out.content.text);
         try testing.expectEqualStrings("text/markdown", rich_out.mime orelse "");
         try testing.expectEqualStrings("file", rich_out.icon orelse "");
         try testing.expectEqualStrings("Task summary", rich_out.summary.?.text);
         try testing.expectEqual(@as(usize, 1), rich_out.body.len);
 
-        const img_out = try entry.resolve.?(entry.resolve_ctx, arena, .{}, "img", null, &diag);
+        const img_out = try entry.resolve.?(entry.resolve_ctx, arena, t.dir.context().env, "img", null, &diag);
         try testing.expectEqualStrings("image/png", img_out.content.image.media_type);
         try testing.expect(img_out.content.image.data.len > 0);
 
         diag = .{};
         try testing.expectError(
             error.Lua,
-            entry.resolve.?(entry.resolve_ctx, arena, .{}, "nil_err", null, &diag),
+            entry.resolve.?(entry.resolve_ctx, arena, t.dir.context().env, "nil_err", null, &diag),
         );
         try testing.expect(std.mem.find(u8, diag.message(), "missing item") != null);
 
@@ -15722,7 +15780,7 @@ test "jig.attachment resolve validates strings, rich tables, images, errors, bud
             diag = .{};
             try testing.expectError(
                 error.Lua,
-                entry.resolve.?(entry.resolve_ctx, arena, .{}, val, null, &diag),
+                entry.resolve.?(entry.resolve_ctx, arena, t.dir.context().env, val, null, &diag),
             );
             try testing.expect(diag.message().len > 0);
         }
@@ -24510,4 +24568,48 @@ test "ctx.tools.advance returns unwrapped state when callee writes output and na
     const caller = t.made.find("caller").?;
     const rendered = try caller.render_call.?(caller, .{ .cwd = t.dir.root }, t.dir.arena(), "{}");
     try testing.expect(rendered != null);
+}
+
+test "wrapped file attachment callbacks use the agent directory and sandbox" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\local orig = jig.attachment.get("file")
+        \\jig.attachment {
+        \\  extends = "file",
+        \\  complete = function(ctx, query) return orig.complete(ctx, query) end,
+        \\  resolve = function(ctx, value) return orig.resolve(ctx, value) end,
+        \\}
+    );
+    const entry = t.builder.registry().attachmentProvider("file").?;
+    try t.host.freezeRegistration();
+    const arena = t.dir.arena();
+    _ = try t.dir.write("child/open.txt", "visible");
+    const hidden = try t.dir.write("child/hidden.txt", "private");
+    const cwd = try t.dir.path("child");
+    var problems: std.ArrayList([]const u8) = .empty;
+    var sb: sandbox.Sandbox = .{
+        .cwd = cwd,
+        .policy = try sandbox.build(
+            arena,
+            testing.io,
+            &.{.{ .read = .{ .deny = &.{hidden} } }},
+            .{ .cwd = cwd },
+            &problems,
+        ),
+    };
+    var env = t.dir.context().env;
+    env.metadata.cwd = cwd;
+    env.sandbox = &sb;
+    var diag: registry.Diagnostics = .{};
+    const list = try entry.complete.?(entry.complete_ctx, arena, env, "", null, &diag);
+    try testing.expectEqual(1, list.items.len);
+    try testing.expectEqualStrings("open.txt", list.items[0].value);
+    const result = try entry.resolve.?(entry.resolve_ctx, arena, env, "open.txt", null, &diag);
+    try testing.expectEqualStrings("visible", result.content.text);
+    try testing.expectError(
+        error.Lua,
+        entry.resolve.?(entry.resolve_ctx, arena, env, "hidden.txt", null, &diag),
+    );
 }

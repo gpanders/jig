@@ -653,7 +653,9 @@ When these colors change, the UI requests the conversion again.
 
 ### Attachment providers (`jig.attachment`)
 
-Register prompt completion and reference resolution providers during `init.lua` with `jig.attachment`. Each provider declares a trigger `prefix` (such as `@` or `#`) and implements `complete`, `resolve`, or both. Jig advertises registered providers to attached UIs in `attach.snapshot.attachment_providers` and refreshes them with the `attachment_providers` message after an in-place reload.
+Register a provider in `init.lua` with `jig.attachment`. Use `complete` to suggest values and `resolve` to attach content. A provider with only `complete` inserts plain text.
+
+The built-in `file` provider (`@`) lists one directory at a time. It uses the agent's working directory and read permissions. It includes ignored files and sorts hidden entries last. Text files larger than the default `read` limits contribute only their path and metadata.
 
 ```lua
 jig.attachment {
@@ -662,7 +664,7 @@ jig.attachment {
   description = "Tasks",
   icon = "file",
   complete = function(ctx, query)
-    if query == "jig-ui/" then
+    if query:match("^jig%-ui/") then
       return {
         items = {
           { value = "jig-ui/T-210", label = "T-210", description = "Spec", icon = "file" },
@@ -700,8 +702,7 @@ local orig = jig.attachment.get("task")
 jig.attachment {
   extends = "task",
   complete = function(ctx, query)
-    local result = orig.complete(ctx, query)
-    return result
+    return orig.complete(ctx, query)
   end,
 }
 ```
@@ -711,19 +712,11 @@ jig.attachment {
 - A flat list of candidates (`string` or `{ value, label?, description?, icon? }`).
 - A table `{ items?, separators?, incomplete? }`, where `separators` is a list of non-empty literal strings that trigger follow-up completion and `incomplete` marks truncated results.
 
-Limits for one `complete` result:
+Return the full value without the trigger prefix. For `#jig-ui/T`, return `jig-ui/T-210`. The UI filters the last component locally. It requests a new list when the part through the last separator changes. Set `incomplete = true` to request another search after typing pauses.
 
-- At most 1,000 candidates.
-- At most 32 separator strings.
-- At most 1 MiB of serialized JSON.
+Each result can contain up to 1,000 candidates and 32 separators. The JSON limit is 1 MiB.
 
-UIs invoke completion through the hidden built-in `complete` action with `action_run`:
-
-- Request arguments: `{ provider = "<name>", query = "<text>" }`.
-- Result JSON: `{ items = [ { value, label?, description?, icon? } ], separators = [], incomplete = false }`.
-- Unknown or resolve-only providers fail with `unknown_action`. Empty or malformed arguments fail with `invalid`. Callback errors and budget violations fail with `action_failed`.
-
-`resolve(ctx, value)` runs only when a user submits a prompt containing an accepted reference descriptor from that provider. Duplicate `(provider, value)` references in one prompt are resolved once in first-occurrence order while keeping each occurrence range.
+On submission, Jig calls `resolve(ctx, value)` once per distinct provider and value, in prompt order.
 
 `resolve(ctx, value)` returns one of:
 

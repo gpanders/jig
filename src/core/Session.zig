@@ -2233,6 +2233,12 @@ fn toolEnv(self: *Session, run: tools.Context.Metadata) tools.Env {
     };
 }
 
+/// Returns a self-contained copy of this session's tool environment for async
+/// attachment completion and resolution.
+pub fn attachmentEnv(self: *Session, arena: std.mem.Allocator) std.mem.Allocator.Error!tools.Env {
+    return self.toolEnv(self.metadata()).dupe(arena);
+}
+
 /// Emits a display or surface update on behalf of `agent_id`.
 pub fn emitDisplayFor(core: *Core, agent_id: []const u8, item: tools.Display.Item) anyerror!void {
     if (!core.loop_running.load(.acquire)) return error.Unavailable;

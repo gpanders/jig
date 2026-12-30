@@ -13,6 +13,7 @@ const system_prompt = @import("../prompt/prompt.zig");
 const actions = @import("../protocol/actions.zig");
 const attachments = @import("../protocol/attachments.zig");
 const provider = @import("../providers/provider.zig");
+const file_attachment = @import("file_attachment.zig");
 const tools = @import("tools.zig");
 const Tool = tools.Tool;
 
@@ -217,7 +218,7 @@ pub const AttachmentProvider = struct {
     complete: ?*const fn (
         ctx: ?*anyopaque,
         arena: Allocator,
-        run: tools.Context.Metadata,
+        env: tools.Env,
         query: []const u8,
         abort: ?*const Latch,
         diagnostics: *Diagnostics,
@@ -225,11 +226,17 @@ pub const AttachmentProvider = struct {
     resolve: ?*const fn (
         ctx: ?*anyopaque,
         arena: Allocator,
-        run: tools.Context.Metadata,
+        env: tools.Env,
         value: []const u8,
         abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!ResolvedAttachment = null,
+    normalize: ?*const fn (
+        ctx: ?*anyopaque,
+        arena: Allocator,
+        env: tools.Env,
+        value: []const u8,
+    ) Allocator.Error![]const u8 = null,
 
     pub fn advertised(self: AttachmentProvider) attachments.AttachmentProvider {
         return .{
@@ -395,7 +402,7 @@ pub const Registry = struct {
         var list: Tools = .empty;
         try list.ensureTotalCapacity(gpa, tools.builtin.len);
         for (tools.builtin) |tool| list.putAssumeCapacityNoClobber(tool.name, tool);
-        return .{ .tools = list };
+        return .{ .tools = list, .attachment_providers = &.{&file_attachment.provider} };
     }
 
     pub fn deinit(self: *Registry, gpa: Allocator) void {
@@ -1297,7 +1304,9 @@ pub const Registry = struct {
         attachment_providers: std.ArrayList(*const AttachmentProvider) = .empty,
 
         pub fn init(arena: Allocator) Allocator.Error!Builder {
-            return .{ .arena = arena, .tools = (try builtin(arena)).tools };
+            var builder: Builder = .{ .arena = arena, .tools = (try builtin(arena)).tools };
+            try builder.attachment_providers.append(arena, &file_attachment.provider);
+            return builder;
         }
 
         /// Registers a tool. Replacing an existing name chains the prior tool
@@ -2051,7 +2060,7 @@ test "unicode-escaped background arguments route to background and strip the fla
 fn stubComplete(
     _: ?*anyopaque,
     _: Allocator,
-    _: tools.Context.Metadata,
+    _: tools.Env,
     _: []const u8,
     _: ?*const Latch,
     _: *Diagnostics,
@@ -2064,7 +2073,8 @@ test "attachment providers enforce unique names and prefixes and allow replaceme
     defer arena_state.deinit();
     var builder: Registry.Builder = try .init(arena_state.allocator());
 
-    try testing.expect(!builder.registry().hasCompletableAttachment());
+    try testing.expect(builder.registry().hasCompletableAttachment());
+    try testing.expect(builder.registry().attachmentProvider("file") != null);
     const first = try builder.registerAttachmentProvider(.{
         .name = "task",
         .prefix = "#",
@@ -2103,10 +2113,12 @@ test "attachment providers enforce unique names and prefixes and allow replaceme
         }
         testing.allocator.free(advertised);
     }
-    try testing.expectEqual(@as(usize, 1), advertised.len);
-    try testing.expectEqualStrings("task", advertised[0].name);
-    try testing.expectEqualStrings("#", advertised[0].prefix);
-    try testing.expectEqualStrings("file", advertised[0].icon.?);
-    try testing.expect(advertised[0].can_complete);
-    try testing.expect(!advertised[0].can_resolve);
+    try testing.expectEqual(@as(usize, 2), advertised.len);
+    try testing.expectEqualStrings("file", advertised[0].name);
+    try testing.expectEqualStrings("@", advertised[0].prefix);
+    try testing.expectEqualStrings("task", advertised[1].name);
+    try testing.expectEqualStrings("#", advertised[1].prefix);
+    try testing.expectEqualStrings("file", advertised[1].icon.?);
+    try testing.expect(advertised[1].can_complete);
+    try testing.expect(!advertised[1].can_resolve);
 }

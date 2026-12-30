@@ -651,7 +651,7 @@ pub const Core = struct {
         entry: *const AttachmentProvider,
         query: []u8,
         about_arena: std.heap.ArenaAllocator,
-        about: tools.Context.Metadata = .{},
+        env: tools.Env,
         abort: *const Latch,
         done: actions.Caller.Done,
 
@@ -684,7 +684,7 @@ pub const Core = struct {
         submitted: []const ui_attachments.PromptAttachment,
         providers: []const ProviderBinding = &.{},
         about_arena: std.heap.ArenaAllocator,
-        about: tools.Context.Metadata = .{},
+        env: tools.Env,
         medium: protocol.PromptMedium = .text,
         interrupt: bool,
         audio: ?DecodedAudio = null,
@@ -4417,7 +4417,7 @@ pub const Core = struct {
         const res = complete_fn(
             task.entry.complete_ctx,
             arena,
-            task.about,
+            task.env,
             task.query,
             task.abort,
             &diagnostics,
@@ -4777,7 +4777,7 @@ pub const Core = struct {
             scratch,
             task.submitted,
             task.providers,
-            task.about,
+            task.env,
             task.abort,
         );
         const built = switch (resolved) {
@@ -4826,7 +4826,7 @@ pub const Core = struct {
         gpa: std.mem.Allocator,
         scratch: std.mem.Allocator,
         providers: []const ProviderBinding,
-        about: tools.Context.Metadata,
+        env: tools.Env,
         abort: *Latch,
         occurrences: std.ArrayList(ui_attachments.AttachmentOccurrence) = .empty,
         payloads: std.ArrayList(ui_attachments.AttachmentPayload) = .empty,
@@ -4835,6 +4835,7 @@ pub const Core = struct {
         total_text_bytes: usize = 0,
 
         fn deinit(self: *ResolveState) void {
+            for (self.occurrences.items) |occ| occ.deinit(self.gpa);
             self.occurrences.deinit(self.gpa);
             for (self.payloads.items) |payload| payload.deinit(self.gpa);
             self.payloads.deinit(self.gpa);
@@ -4875,7 +4876,7 @@ pub const Core = struct {
         scratch: std.mem.Allocator,
         submitted: []const ui_attachments.PromptAttachment,
         providers: []const ProviderBinding,
-        about: tools.Context.Metadata,
+        env: tools.Env,
         abort: *Latch,
     ) std.mem.Allocator.Error!ResolvedList {
         if (submitted.len == 0) return .{ .ok = .{ .occurrences = &.{}, .payloads = &.{} } };
@@ -4883,7 +4884,7 @@ pub const Core = struct {
             .gpa = gpa,
             .scratch = scratch,
             .providers = providers,
-            .about = about,
+            .env = env,
             .abort = abort,
         };
         errdefer state.deinit();
@@ -4940,13 +4941,26 @@ pub const Core = struct {
         range: ?ui_attachments.ByteRange,
         ref: ui_attachments.PromptAttachment.Reference,
     ) std.mem.Allocator.Error!?ResolvedList {
-        if (state.findSeen(ref.provider, ref.value)) |existing| {
-            try state.occurrences.append(state.gpa, .{ .range = range, .payload = existing });
-            return null;
-        }
         if (state.abort.isSet()) return try state.fail(.action_failed, "cancelled", .{});
         const entry = state.findBinding(ref.provider) orelse
             return try state.fail(.invalid, "attachment '{s}' ({s}): unknown provider", .{ ref.provider, ref.value });
+        const canonical = if (entry.normalize) |norm|
+            try norm(entry.resolve_ctx, state.scratch, state.env, ref.value)
+        else
+            ref.value;
+        if (state.findSeen(ref.provider, canonical)) |existing| {
+            const occ_value: ?[]const u8 = if (!std.mem.eql(u8, ref.value, canonical))
+                try state.gpa.dupe(u8, ref.value)
+            else
+                null;
+            errdefer if (occ_value) |v| state.gpa.free(v);
+            try state.occurrences.append(state.gpa, .{
+                .range = range,
+                .payload = existing,
+                .value = occ_value,
+            });
+            return null;
+        }
         const resolve_fn = entry.resolve orelse return try state.fail(
             .invalid,
             "attachment '{s}{s}': provider '{s}' cannot resolve references",
@@ -4956,7 +4970,7 @@ pub const Core = struct {
         const out = resolve_fn(
             entry.resolve_ctx,
             state.scratch,
-            state.about,
+            state.env,
             ref.value,
             state.abort,
             &diagnostics,
@@ -4969,7 +4983,7 @@ pub const Core = struct {
             };
             return try state.fail(.action_failed, "{s}{s}: {s}", .{ entry.prefix, ref.value, msg });
         };
-        return storeResolvedReference(state, range, entry, ref, out);
+        return storeResolvedReference(state, range, entry, ref, canonical, out);
     }
 
     fn storeResolvedReference(
@@ -4977,6 +4991,7 @@ pub const Core = struct {
         range: ?ui_attachments.ByteRange,
         entry: *const AttachmentProvider,
         ref: ui_attachments.PromptAttachment.Reference,
+        canonical: []const u8,
         out: ResolvedAttachment,
     ) std.mem.Allocator.Error!?ResolvedList {
         switch (out.content) {
@@ -5027,7 +5042,7 @@ pub const Core = struct {
             try state.scratch.print("{s}{s}", .{ entry.prefix, ref.value });
         const payload: ui_attachments.AttachmentPayload = .{ .reference = .{
             .provider = ref.provider,
-            .value = ref.value,
+            .value = canonical,
             .display = display,
             .content = out.content,
             .mime = out.mime,
@@ -5043,8 +5058,17 @@ pub const Core = struct {
             copy.deinit(state.gpa);
             return err;
         };
-        try state.occurrences.append(state.gpa, .{ .range = range, .payload = idx });
-        try state.seen.append(state.scratch, .{ .provider = ref.provider, .value = ref.value, .payload = idx });
+        const occ_value: ?[]const u8 = if (!std.mem.eql(u8, ref.value, canonical))
+            try state.gpa.dupe(u8, ref.value)
+        else
+            null;
+        errdefer if (occ_value) |v| state.gpa.free(v);
+        try state.occurrences.append(state.gpa, .{
+            .range = range,
+            .payload = idx,
+            .value = occ_value,
+        });
+        try state.seen.append(state.scratch, .{ .provider = ref.provider, .value = canonical, .payload = idx });
         return null;
     }
 
@@ -8088,7 +8112,7 @@ test "prompt_send rejects invalid attachment ranges and unsupported descriptors 
             .text = "é @x",
             .item = .{
                 .range = .{ .start = 3, .end = 5 },
-                .kind = .{ .reference = .{ .provider = "file", .value = "x" } },
+                .kind = .{ .reference = .{ .provider = "unknown_prov", .value = "x" } },
             },
             .code = .invalid,
         },
@@ -37792,7 +37816,7 @@ const TestAttachmentFixture = struct {
     fn complete(
         ctx: ?*anyopaque,
         arena: std.mem.Allocator,
-        _: tools.Context.Metadata,
+        _: tools.Env,
         query: []const u8,
         _: ?*const Latch,
         diagnostics: *Diagnostics,
@@ -37817,7 +37841,7 @@ const TestAttachmentFixture = struct {
     fn resolve(
         ctx: ?*anyopaque,
         arena: std.mem.Allocator,
-        _: tools.Context.Metadata,
+        _: tools.Env,
         value: []const u8,
         _: ?*const Latch,
         _: *Diagnostics,
@@ -37884,8 +37908,8 @@ test "attachment providers advertise on attach and reload, and complete runs asy
         .response => |resp| switch (resp.outcome) {
             .result => |res| switch (res) {
                 .attach => |attached| {
-                    try testing.expectEqual(@as(usize, 2), attached.snapshot.attachment_providers.len);
-                    const p = attached.snapshot.attachment_providers[0];
+                    try testing.expectEqual(@as(usize, 3), attached.snapshot.attachment_providers.len);
+                    const p = attached.snapshot.attachment_providers[1];
                     try testing.expectEqualStrings("task", p.name);
                     try testing.expectEqualStrings("#", p.prefix);
                     try testing.expect(p.can_complete and p.can_resolve);
@@ -37960,9 +37984,9 @@ test "attachment providers advertise on attach and reload, and complete runs asy
     var saw_reload = false;
     for (log.events.items) |event| switch (event) {
         .attachment_providers => |list| {
-            try testing.expectEqual(@as(usize, 1), list.len);
-            try testing.expectEqualStrings("Tasks reloaded", list[0].description);
-            try testing.expect(list[0].can_complete and !list[0].can_resolve);
+            try testing.expectEqual(@as(usize, 2), list.len);
+            try testing.expectEqualStrings("Tasks reloaded", list[1].description);
+            try testing.expect(list[1].can_complete and !list[1].can_resolve);
             saw_reload = true;
         },
         else => {},
@@ -37978,7 +38002,7 @@ const CompleteGate = struct {
     fn complete(
         ctx: ?*anyopaque,
         _: std.mem.Allocator,
-        _: tools.Context.Metadata,
+        _: tools.Env,
         _: []const u8,
         abort: ?*const Latch,
         _: *Diagnostics,
@@ -38041,7 +38065,7 @@ const ResolveFixture = struct {
     fn resolve(
         ctx: ?*anyopaque,
         arena: std.mem.Allocator,
-        _: tools.Context.Metadata,
+        _: tools.Env,
         value: []const u8,
         abort: ?*const Latch,
         diagnostics: *Diagnostics,
@@ -38245,6 +38269,8 @@ test "resolveSubmittedAttachments survives allocation failures" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(
             gpa: std.mem.Allocator,
+            io: std.Io,
+            environ: std.process.Environ,
             bindings: []const Core.ProviderBinding,
             items: []const ui_attachments.PromptAttachment,
         ) !void {
@@ -38256,7 +38282,7 @@ test "resolveSubmittedAttachments survives allocation failures" {
                 scratch_state.allocator(),
                 items,
                 bindings,
-                .{},
+                .{ .io = io, .environ = environ },
                 &abort,
             );
             switch (res) {
@@ -38267,7 +38293,7 @@ test "resolveSubmittedAttachments survives allocation failures" {
                 .err => |f| if (f.message.len > 0) gpa.free(f.message),
             }
         }
-    }.run, .{ &binding, &submitted });
+    }.run, .{ testing.io, testing.environ, &binding, &submitted });
 }
 
 test "journal resume preserves mixed attachments, externalized images, and custom body after deleting source" {
