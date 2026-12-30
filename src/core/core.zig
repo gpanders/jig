@@ -38381,3 +38381,299 @@ test "journal resume preserves mixed attachments, externalized images, and custo
         resumed.payloads[1].reference.body[0].bundle.entries[0].value.text,
     );
 }
+
+const CrossClientRecallTest = struct {
+    const ComplexPromptFixture = struct {
+        text: []const u8,
+        items: []const ui_attachments.PromptAttachment,
+        large_paste: []const u8,
+        acc_cafe_1_start: u32,
+        acc_cafe_2_start: u32,
+        paste_start: u32,
+        img_start: u32,
+
+        fn build(arena: std.mem.Allocator) !ComplexPromptFixture {
+            const large_paste = "l1\n@café.txt\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12";
+            const paste_label = "[pasted 12 lines]";
+            const img_label = "[image #1]";
+            const cafe_ref = "@café.txt";
+            const text = try arena.print(
+                "lit {s} acc {s} dup {s} p {s} txt {s} real {s}",
+                .{ cafe_ref, cafe_ref, cafe_ref, paste_label, img_label, img_label },
+            );
+            const lit_cafe_off = std.mem.find(u8, text, cafe_ref) orelse return error.TestUnexpectedResult;
+            const lit_cafe_start: u32 = @intCast(lit_cafe_off);
+            const after_lit = lit_cafe_start + cafe_ref.len;
+            const acc_cafe_1_off = std.mem.find(u8, text[after_lit..], cafe_ref) orelse
+                return error.TestUnexpectedResult;
+            const acc_cafe_1_start: u32 = @intCast(after_lit + acc_cafe_1_off);
+            const after_acc1 = acc_cafe_1_start + cafe_ref.len;
+            const acc_cafe_2_off = std.mem.find(u8, text[after_acc1..], cafe_ref) orelse
+                return error.TestUnexpectedResult;
+            const acc_cafe_2_start: u32 = @intCast(after_acc1 + acc_cafe_2_off);
+            const paste_off = std.mem.find(u8, text, paste_label) orelse return error.TestUnexpectedResult;
+            const paste_start: u32 = @intCast(paste_off);
+            const lit_img_off = std.mem.find(u8, text, img_label) orelse return error.TestUnexpectedResult;
+            const lit_img_start: u32 = @intCast(lit_img_off);
+            const after_lit_img = lit_img_start + img_label.len;
+            const img_off = std.mem.find(u8, text[after_lit_img..], img_label) orelse
+                return error.TestUnexpectedResult;
+            const img_start: u32 = @intCast(after_lit_img + img_off);
+
+            const items = try arena.dupe(ui_attachments.PromptAttachment, &.{
+                .{
+                    .range = .{ .start = acc_cafe_1_start, .end = @intCast(acc_cafe_1_start + cafe_ref.len) },
+                    .kind = .{ .reference = .{ .provider = "file", .value = "café.txt" } },
+                },
+                .{
+                    .range = .{ .start = acc_cafe_2_start, .end = @intCast(acc_cafe_2_start + cafe_ref.len) },
+                    .kind = .{ .reference = .{ .provider = "file", .value = "./café.txt" } },
+                },
+                .{
+                    .range = .{ .start = paste_start, .end = @intCast(paste_start + paste_label.len) },
+                    .kind = .{ .paste = large_paste },
+                },
+                .{
+                    .range = .{ .start = img_start, .end = @intCast(img_start + img_label.len) },
+                    .kind = .{ .image = .{ .media_type = "image/png", .data = "AQID" } },
+                },
+            });
+            return .{
+                .text = text,
+                .items = items,
+                .large_paste = large_paste,
+                .acc_cafe_1_start = acc_cafe_1_start,
+                .acc_cafe_2_start = acc_cafe_2_start,
+                .paste_start = paste_start,
+                .img_start = img_start,
+            };
+        }
+    };
+
+    fn sendAttachmentsPrompt(
+        gpa: std.mem.Allocator,
+        harness: *Harness,
+        text: []const u8,
+        items: []const ui_attachments.PromptAttachment,
+        interrupt: bool,
+    ) !Answered {
+        var method = try harness.rootPrompt(text);
+        method.prompt_send.attachments = try ui_attachments.dupeSubmitted(gpa, items);
+        method.prompt_send.interrupt = interrupt;
+        return harness.roundTrip(method);
+    }
+
+    fn expectRejectedWhileBusy(
+        gpa: std.mem.Allocator,
+        harness: *Harness,
+        text: []const u8,
+        items: []const ui_attachments.PromptAttachment,
+        expected: Answered,
+    ) !void {
+        const out = try sendAttachmentsPrompt(gpa, harness, text, items, true);
+        try testing.expectEqual(expected, out);
+    }
+
+    fn verifyDelivered(
+        arena: std.mem.Allocator,
+        prompt: provider.Prompt,
+        fx: ComplexPromptFixture,
+        expected_cafe_body: []const u8,
+    ) !void {
+        const img_model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 256, .images = true };
+        const formatted = (try prompt.parts(arena, &img_model))[0].text;
+        try testing.expect(std.mem.find(u8, formatted, expected_cafe_body) != null);
+        const expected_inline = "lit @café.txt acc @café.txt dup @café.txt p <attachment type=\"paste\">";
+        try testing.expect(std.mem.find(u8, formatted, expected_inline) != null);
+        try testing.expect(std.mem.find(u8, formatted, "txt [image #1] real") != null);
+        try testing.expect(std.mem.find(u8, formatted, fx.large_paste) != null);
+        const ref_tag = "<attachment type=\"file\" ref=\"";
+        const first_ref = std.mem.find(u8, formatted, ref_tag) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, formatted[first_ref + ref_tag.len ..], ref_tag) == null);
+        try testing.expectEqual(@as(usize, 4), prompt.occurrences.len);
+        try testing.expectEqual(@as(usize, 3), prompt.payloads.len);
+        try testing.expectEqual(@as(u32, 0), prompt.occurrences[0].payload);
+        try testing.expectEqual(@as(u32, 0), prompt.occurrences[1].payload);
+        try testing.expectStringEndsWith(prompt.payloads[0].reference.value, "/café.txt");
+        try testing.expectEqualStrings(fx.large_paste, prompt.payloads[1].paste);
+        try testing.expectEqualStrings("AQID", prompt.payloads[2].image.data);
+    }
+
+    fn verifyRecalled(
+        returned: anytype,
+        fx: ComplexPromptFixture,
+        second_text: []const u8,
+    ) !void {
+        try testing.expectEqual(@as(usize, 2), returned.queue_refs.len);
+        try testing.expectStringStartsWith(returned.text, fx.text);
+        try testing.expectStringEndsWith(returned.text, second_text);
+        try testing.expectEqual(@as(usize, 5), returned.attachments.len);
+        const r0 = returned.attachments[0].range orelse return error.TestUnexpectedResult;
+        const r1 = returned.attachments[1].range orelse return error.TestUnexpectedResult;
+        const r2 = returned.attachments[2].range orelse return error.TestUnexpectedResult;
+        const r3 = returned.attachments[3].range orelse return error.TestUnexpectedResult;
+        const r4 = returned.attachments[4].range orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(fx.acc_cafe_1_start, r0.start);
+        try testing.expectEqual(fx.acc_cafe_2_start, r1.start);
+        try testing.expectEqualStrings("./café.txt", returned.attachments[1].kind.reference.value);
+        try testing.expectEqual(fx.paste_start, r2.start);
+        try testing.expectEqualStrings(fx.large_paste, returned.attachments[2].kind.paste);
+        try testing.expectEqual(fx.img_start, r3.start);
+        try testing.expectEqualStrings("AQID", returned.attachments[3].kind.image.data);
+        const second_start: u32 = @intCast(fx.text.len + 2 + "second ".len);
+        try testing.expectEqual(second_start, r4.start);
+        try testing.expectEqualStrings("café.txt", returned.attachments[4].kind.reference.value);
+    }
+};
+
+test "cross-client recall preserves snapshots, dedup, pastes, images, and rejects bad sends while busy" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const work = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "café.txt", .data = "café v1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "top secret\n" });
+
+    var problems: std.ArrayList([]const u8) = .empty;
+    const spec: sandbox.Spec = .{
+        .read = .{ .deny = &.{"secret.txt"} },
+        .write = .{ .allow = &.{"."} },
+    };
+    const limits: Sandbox = .{
+        .cwd = work,
+        .policy = try sandbox.build(arena, io, &.{spec}, .{ .cwd = work }, &problems),
+    };
+
+    var blocker: Blocker = .{ .io = io };
+    const registry = try blocker.registry(arena);
+    var options = testOptions(&.{});
+    options.cwd = work;
+    options.registry = &registry;
+    options.sandbox = &limits;
+
+    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer viewer.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{
+        .{ .calls = &.{toolCall("call-1", "block", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done-1"} },
+        .{ .calls = &.{toolCall("call-2", "block", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done-2"} },
+    }, options);
+    defer harness.deinit();
+    defer blocker.go.set(io);
+
+    try harness.sendFrom(viewer.deliveries(), .{
+        .subscribe = .{ .agent = try gpa.dupe(u8, harness.core.id) },
+    });
+
+    const fx = try CrossClientRecallTest.ComplexPromptFixture.build(arena);
+    try harness.submit("go");
+    try blocker.entered.waitTimeout(io, within);
+
+    try testing.expectEqual(
+        .ok,
+        try CrossClientRecallTest.sendAttachmentsPrompt(gpa, &harness, fx.text, fx.items, false),
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = "café.txt", .data = "café v2\n" });
+
+    try CrossClientRecallTest.expectRejectedWhileBusy(gpa, &harness, "@café.txt", &.{
+        .{ .range = .{ .start = 0, .end = 10 }, .kind = .{ .reference = .{ .provider = "missing", .value = "x" } } },
+    }, .invalid);
+    try CrossClientRecallTest.expectRejectedWhileBusy(gpa, &harness, "@secret.txt", &.{
+        .{
+            .range = .{ .start = 0, .end = 11 },
+            .kind = .{ .reference = .{ .provider = "file", .value = "secret.txt" } },
+        },
+    }, .action_failed);
+
+    const too_many = try arena.alloc(ui_attachments.PromptAttachment, ui_attachments.max_prompt_occurrences + 1);
+    for (too_many) |*slot| {
+        slot.* = .{ .range = .{ .start = 0, .end = 1 }, .kind = .{ .paste = "x" } };
+    }
+    try CrossClientRecallTest.expectRejectedWhileBusy(gpa, &harness, "x", too_many, .invalid);
+    try testing.expectEqual(@as(usize, 0), harness.log.count(.notice));
+
+    blocker.go.set(io);
+    try harness.log.waitForRunEnds(1);
+    const v1_prompt = harness.request(1).messages[harness.request(1).messages.len - 1].user;
+    try CrossClientRecallTest.verifyDelivered(arena, v1_prompt, fx, "café v1\n");
+
+    blocker.entered = .unset;
+    blocker.go = .unset;
+    try harness.submit("go2");
+    try blocker.entered.waitTimeout(io, within);
+
+    try testing.expectEqual(
+        .ok,
+        try CrossClientRecallTest.sendAttachmentsPrompt(gpa, &harness, fx.text, fx.items, false),
+    );
+    const second_text = "second @café.txt";
+    try testing.expectEqual(
+        .ok,
+        try CrossClientRecallTest.sendAttachmentsPrompt(gpa, &harness, second_text, &.{
+            .{
+                .range = .{ .start = 7, .end = @intCast(second_text.len) },
+                .kind = .{ .reference = .{ .provider = "file", .value = "café.txt" } },
+            },
+        }, false),
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = "café.txt", .data = "café v3\n" });
+
+    try testing.expect(harness.core.trigger("", "recall"));
+    try viewer.waitFor(.prompts_returned, 1);
+    viewer.collect();
+    const returned = for (viewer.events.items) |event| {
+        if (event == .prompts_returned) break event.prompts_returned;
+    } else return error.TestUnexpectedResult;
+    try CrossClientRecallTest.verifyRecalled(returned, fx, second_text);
+
+    try testing.expectEqual(
+        .ok,
+        try CrossClientRecallTest.sendAttachmentsPrompt(gpa, &harness, returned.text, returned.attachments, false),
+    );
+    blocker.go.set(io);
+    try harness.log.waitForRunEnds(2);
+
+    const last_msgs = harness.request(harness.script.requests.items.len - 1).messages;
+    const v3_prompt = last_msgs[last_msgs.len - 1].user;
+    const img_model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 256, .images = true };
+    const v3_formatted = (try v3_prompt.parts(arena, &img_model))[0].text;
+    try testing.expect(std.mem.find(u8, v3_formatted, "café v3\n") != null);
+    try testing.expect(std.mem.find(u8, v3_formatted, "café v2\n") == null);
+    try testing.expect(std.mem.find(u8, v3_formatted, "lit @café.txt acc @café.txt dup @café.txt") != null);
+
+    var counting: CountingAllocator = .init(gpa);
+    {
+        var scratch_state: std.heap.ArenaAllocator = .init(counting.allocator());
+        defer scratch_state.deinit();
+        var abort: Latch = .{};
+        const file_binding = [_]Core.ProviderBinding{.{
+            .name = "file",
+            .entry = registry.attachmentProvider("file") orelse return error.TestUnexpectedResult,
+        }};
+        const res = try Core.resolveSubmittedAttachments(
+            counting.allocator(),
+            scratch_state.allocator(),
+            fx.items,
+            &file_binding,
+            .{ .io = io, .environ = testing.environ, .metadata = .{ .cwd = work }, .sandbox = &limits },
+            &abort,
+        );
+        switch (res) {
+            .ok => |ok| {
+                ui_attachments.deinitOccurrences(counting.allocator(), ok.occurrences);
+                ui_attachments.deinitPayloads(counting.allocator(), ok.payloads);
+            },
+            .err => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expect(counting.counts().peak < ui_attachments.max_prompt_text_bytes);
+    try testing.expectEqual(@as(u64, 0), counting.live.load(.monotonic));
+}
