@@ -6585,6 +6585,11 @@ fn uiSurfacesList(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
+fn returnHandle(state: ?State, _: c_int, handle: c.lua_KContext) callconv(.c) c_int {
+    c.lua_settop(state, @intCast(handle));
+    return 1;
+}
+
 fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -6627,10 +6632,9 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
                 host.metadataOf(arena, asker) catch outOfMemory(state);
             pushBase(state, host, meta, 0);
             c.lua_pushnil(state);
-            c.lua_callk(state, 2, 0, 0, null);
+            c.lua_callk(state, 2, 0, handle, returnHandle);
         }
-        c.lua_settop(state, handle);
-        return 1;
+        return returnHandle(state, c.LUA_OK, handle);
     }
 
     _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_dialogs);
@@ -17041,6 +17045,21 @@ test "a tool waits for the answers of its dialogs" {
         try testing.expect(answer.is_error);
         try testing.expectEqualDeep(@as([]const u32, &.{3}), fake.state.inner.closed.items);
     }
+}
+
+test "the function of a dialog that cannot open can wait" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool { name = "ask", advance = function()
+        \\  local out
+        \\  local dialog = jig.ui.dialog({ items = { { options = { "a" } } },
+        \\    execute = function(_, answer) if not answer then out = jig.exec({ "printf", "waited" }).stdout end end })
+        \\  return out .. " " .. type(dialog.id)
+        \\end }
+    );
+    try testing.expectEqualStrings("waited number", t.call("ask", "{}").text);
 }
 
 test "without a core, a dialog is cancelled at once" {
