@@ -35696,9 +35696,9 @@ test "a voice prompt over the transcription limit returns busy, and voice prompt
         ) provider.StreamError!provider.Finish {
             const self: *Self = @ptrCast(@alignCast(ctx));
             const prompt = request.messages[0].user;
-            const formatted = std.mem.concat(testing.allocator, u8, &prompt.parts(request.model)) catch
-                return error.OutOfMemory;
-            defer testing.allocator.free(formatted);
+            var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer storage.deinit();
+            const formatted = (try prompt.parts(storage.allocator(), request.model))[0].text;
             if (self.model_text_len == 0) {
                 @memcpy(self.model_text_buf[0..formatted.len], formatted);
                 self.model_text_len = formatted.len;
@@ -38268,4 +38268,90 @@ test "resolveSubmittedAttachments survives allocation failures" {
             }
         }
     }.run, .{ &binding, &submitted });
+}
+
+test "journal resume preserves mixed attachments, externalized images, and custom body after deleting source" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const journal = try gpa.create(Journal);
+    try journal.create(io, tmp.dir, session_id, "/work");
+    var options = testOptions(&.{});
+    options.journal = journal;
+    options.session_dir = tmp.dir;
+
+    const src_path = try tmp.write("note.txt", "captured text </attachment>");
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{.{ .text = &.{"ok"} }}, options);
+    defer harness.deinit();
+
+    const img_model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 256, .images = true };
+    const prompt: provider.Prompt = .{
+        .text = "Check [p] #t1 and @img",
+        .occurrences = &.{
+            .{ .range = .{ .start = 6, .end = 9 }, .payload = 0 },
+            .{ .range = .{ .start = 10, .end = 13 }, .payload = 1 },
+            .{ .range = null, .payload = 2 },
+            .{ .range = .{ .start = 18, .end = 22 }, .payload = 3 },
+        },
+        .payloads = &.{
+            .{ .paste = "pasted text" },
+            .{ .reference = .{
+                .provider = "task",
+                .value = "t1",
+                .display = "#t1",
+                .content = .{ .text = "captured text </attachment>" },
+                .mime = "text/markdown",
+                .summary = .{ .text = "UI summary" },
+                .body = &.{.{ .bundle = .{ .entries = &.{
+                    .{ .mime = "text/plain", .value = .{ .text = "Custom UI body" } },
+                } } }},
+            } },
+            .{ .image = .{ .media_type = "image/png", .data = "AQID" } },
+            .{ .reference = .{
+                .provider = "file",
+                .value = "img.png",
+                .display = "@img.png",
+                .content = .{ .image = .{ .media_type = "image/jpeg", .data = "BAUG" } },
+            } },
+        },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const initial = try prompt.parts(arena, &img_model);
+
+    const ext = try harness.core.externalizePromptPayloads(arena, prompt.payloads);
+    try testing.expectEqual(@as(usize, 2), ext.artifacts.len);
+    _ = try journal.userWithPayloadArtifacts(prompt, ext.payloads, ext.artifacts, 100);
+    try tmp.dir.deleteFile(io, src_path);
+
+    const snap = try journal.snapshot(gpa);
+    defer gpa.free(snap);
+    const loaded = try Journal.load(gpa, snap);
+    defer loaded.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), loaded.records.len);
+    const user_rec = loaded.records[0].user;
+    const hydrated = try Journal.hydrateUserAttachments(gpa, io, tmp.dir, session_id, &user_rec);
+    defer {
+        ui_attachments.deinitOccurrences(gpa, hydrated.occurrences);
+        ui_attachments.deinitPayloads(gpa, hydrated.payloads);
+    }
+    const resumed: provider.Prompt = .{
+        .text = user_rec.text,
+        .occurrences = hydrated.occurrences,
+        .payloads = hydrated.payloads,
+        .medium = user_rec.medium,
+        .typed = user_rec.typed,
+    };
+    const restored = try resumed.parts(arena, &img_model);
+    try testing.expectEqualDeep(initial, restored);
+    try testing.expectEqualStrings("AQID", restored[1].image.data);
+    try testing.expectEqualStrings("BAUG", restored[3].image.data);
+    try testing.expectEqualStrings("captured text </attachment>", resumed.payloads[1].reference.content.text);
+    try testing.expectEqualStrings(
+        "Custom UI body",
+        resumed.payloads[1].reference.body[0].bundle.entries[0].value.text,
+    );
 }

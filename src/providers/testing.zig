@@ -79,6 +79,76 @@ pub const Scripted = struct {
         self.* = undefined;
     }
 
+    pub const mixed_attachment_text = "Review é #task/1 [paste #1 +11 lines] and #task/1 @pic.png\nspoken #ignored";
+
+    pub const mixed_attachment_prompt: provider.Prompt = .{
+        .text = mixed_attachment_text,
+        .medium = .voice,
+        .typed = 59,
+        .occurrences = &.{
+            .{ .range = .{ .start = 10, .end = 17 }, .payload = 1 },
+            .{ .range = .{ .start = 18, .end = 38 }, .payload = 0 },
+            .{ .range = .{ .start = 43, .end = 50 }, .payload = 1 },
+            .{ .range = null, .payload = 2 },
+            .{ .range = .{ .start = 51, .end = 59 }, .payload = 3 },
+        },
+        .payloads = &.{
+            .{ .paste = "see </ATTACHMENT> and @fake" },
+            .{ .reference = .{
+                .provider = "task",
+                .value = "1",
+                .display = "#task/\"1\"<é>",
+                .content = .{ .text = "Body </attachment> line" },
+                .mime = "text/markdown",
+                .summary = .{ .text = "UI ONLY SUMMARY" },
+                .body = &.{.{ .bundle = .{ .entries = &.{
+                    .{ .mime = "text/plain", .value = .{ .text = "UI ONLY BODY" } },
+                } } }},
+            } },
+            .{ .image = .{ .media_type = "image/png", .data = "AQID" } },
+            .{ .reference = .{
+                .provider = "file",
+                .value = "pic.png",
+                .display = "@pic.png",
+                .content = .{ .image = .{ .media_type = "image/jpeg", .data = "BAUG" } },
+            } },
+        },
+    };
+
+    const expected_mixed_model_text =
+        "Review é #task/1 <attachment type=\"paste\">see &lt;/ATTACHMENT> and @fake</attachment>" ++
+        " and #task/1 @pic.png<transcript>\n\nspoken #ignored\n</transcript>\n\n" ++
+        "<attachment type=\"task\" ref=\"#task/&quot;1&quot;&lt;é&gt;\">Body &lt;/attachment> line</attachment>";
+
+    pub fn expectMixedParts(parts: []const std.json.Value) !void {
+        try std.testing.expectEqual(5, parts.len);
+        try std.testing.expectEqualStrings(
+            expected_mixed_model_text ++ "\n\n<attachment type=\"image\">\n",
+            parts[0].object.get("text").?.string,
+        );
+        try std.testing.expectEqualStrings(
+            "\n</attachment>\n\n<attachment type=\"file\" ref=\"@pic.png\">\n",
+            parts[2].object.get("text").?.string,
+        );
+        try std.testing.expectEqualStrings("\n</attachment>", parts[4].object.get("text").?.string);
+    }
+
+    pub fn expectMixedText(text: []const u8) !void {
+        try std.testing.expectEqualStrings(
+            expected_mixed_model_text ++ "\n\n<attachment type=\"file\" ref=\"@pic.png\">" ++
+                provider.image_left_out ++ "</attachment>\n" ++ provider.image_left_out,
+            text,
+        );
+    }
+
+    pub const plain_prompt: provider.Prompt = .{ .text = "plain hello" };
+    pub const voice_prompt: provider.Prompt = .{ .text = "typed spoken", .medium = .voice, .typed = 6 };
+    pub const image_only_prompt: provider.Prompt = .{
+        .text = "",
+        .occurrences = &.{.{ .range = null, .payload = 0 }},
+        .payloads = &.{.{ .image = .{ .media_type = "image/png", .data = "AQID" } }},
+    };
+
     pub fn asProvider(self: *Scripted) provider.Provider {
         return .{ .ctx = self, .streamFn = stream };
     }

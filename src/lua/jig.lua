@@ -136,12 +136,23 @@ function jig.history(opts) end
 ---@field media_type string
 ---@field bytes integer Decoded image byte size. Raw image data is omitted.
 
+---@class jig.HistoryAttachment
+---@field kind "paste"|"image"|"reference"
+---@field content? string Captured text content for `paste` and text `reference` entries.
+---@field media_type? string MIME type for `image` and image-valued `reference` entries.
+---@field provider? string Registered provider name for `reference` entries.
+---@field value? string Canonical reference value for `reference` entries.
+---@field display? string Display identifier for `reference` entries.
+---@field mime? string Optional MIME type for `reference` entries.
+---@field path_only? boolean True when file contents were omitted.
+
 ---@class jig.HistoryEntry
 ---@field id string Stable entry id from the session journal.
 ---@field kind jig.HistoryKind
 ---@field agent string Canonical agent ID that owns the entry.
 ---@field time number Entry timestamp in fractional Unix seconds.
 ---@field text? string Presentation text, when the entry has one.
+---@field attachments? jig.HistoryAttachment[] Present on `user` entries with captured attachments.
 ---@field thinking? string Present on `assistant` entries when non-empty.
 ---@field calls? jig.HistoryCall[] Present on `assistant` entries.
 ---@field origin? "agent"|"extension"|"client"|"jig" Present on posted entries: the kind of sender.

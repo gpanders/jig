@@ -215,77 +215,24 @@ pub const Prompt = struct {
         return attachments.countImages(self.payloads);
     }
 
-    /// Calls `out.append(allocator, image)` for each image payload in order.
-    pub fn collectImages(self: Prompt, arena: std.mem.Allocator) std.mem.Allocator.Error![]const content.Image {
-        const count = self.imageCount();
-        if (count == 0) return &.{};
-        const out = try arena.alloc(content.Image, count);
-        var idx: usize = 0;
-        for (self.payloads) |payload| switch (payload) {
-            .image => |img| {
-                out[idx] = img;
-                idx += 1;
-            },
-            .reference => |ref| switch (ref.content) {
-                .image => |img| {
-                    out[idx] = img;
-                    idx += 1;
-                },
-                .text => {},
-            },
-            .paste => {},
-        };
-        return out;
-    }
+    pub const Part = attachments.ResolvedReference.Content;
 
-    /// The parts of the text that `model` reads. The spoken part of a voice
-    /// prompt is wrapped in `<transcript>` tags when formatting for a model
-    /// (`model != null`). A note stands for images that the model does not get.
-    /// A null model gets raw text.
-    pub fn parts(self: Prompt, model: ?*const models.Entry) [5][]const u8 {
-        const typed = @min(self.typed, self.text.len);
-        const wrap = model != null and self.medium == .voice and typed < self.text.len;
-        const image_input = if (model) |entry| entry.images else true;
-        const has_images = self.imageCount() > 0;
-        const note: []const u8 = if (!has_images or image_input)
-            ""
-        else if (self.text.len > 0)
-            "\n" ++ image_left_out
-        else
-            image_left_out;
-        return .{
-            self.text[0..typed],
-            if (wrap) "<transcript>\n" else "",
-            self.text[typed..],
-            if (wrap) "\n</transcript>" else "",
-            note,
-        };
-    }
-
-    /// Returns whether formatting this prompt for a model requires substituting
-    /// paste markers or appending resolved text references.
-    pub fn hasSubstitutions(self: Prompt) bool {
-        for (self.payloads) |payload| switch (payload) {
-            .paste => return true,
-            .reference => |ref| if (ref.content == .text) return true,
-            .image => {},
-        };
-        return false;
-    }
-
-    /// Formats prompt text with in-place `<attachment type="paste">` framing
-    /// when `model != null` (or raw paste content when `model == null`),
-    /// preserving voice `<transcript>` wrapping and `image_left_out`.
-    pub fn formatText(
+    /// Text and native images in prompt order. A null model returns raw text.
+    /// The sequence starts and ends with text. Images borrow the prompt's data.
+    pub fn parts(
         self: Prompt,
         arena: std.mem.Allocator,
         model: ?*const models.Entry,
-    ) std.mem.Allocator.Error![]const u8 {
-        if (!self.hasSubstitutions()) {
-            return std.mem.concat(arena, u8, &self.parts(model));
+    ) std.mem.Allocator.Error![]const Part {
+        const vision = if (model) |entry| entry.images else false;
+        const images = if (vision) self.imageCount() else 0;
+        const result = try arena.alloc(Part, 1 + 2 * images);
+        if (self.payloads.len == 0 and (model == null or self.medium != .voice)) {
+            result[0] = .{ .text = self.text };
+            return result;
         }
+
         var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(arena);
         const typed_len = if (self.medium == .voice) @min(self.typed, self.text.len) else self.text.len;
         const typed_slice = self.text[0..typed_len];
         const sorted = try sortedPasteOccurrences(arena, self.occurrences, self.payloads, typed_len);
@@ -312,39 +259,56 @@ pub const Prompt = struct {
         if (wrap) try out.appendSlice(arena, "<transcript>\n");
         try out.appendSlice(arena, self.text[typed_len..]);
         if (wrap) try out.appendSlice(arena, "\n</transcript>");
+        var next: usize = 0;
+        var omitted = false;
         for (self.payloads) |payload| {
-            const ref = switch (payload) {
-                .reference => |r| r,
-                .image, .paste => continue,
+            const part: Part = switch (payload) {
+                .paste => continue,
+                .image => |image| .{ .image = image },
+                .reference => |ref| ref.content,
             };
-            const text = switch (ref.content) {
-                .text => |t| t,
-                .image => continue,
-            };
+            if (model == null and part == .image) continue;
+            if (!vision and payload == .image) {
+                omitted = true;
+                continue;
+            }
             if (out.items.len > 0) try out.appendSlice(arena, "\n\n");
-            if (model != null) {
+            if (model == null) {
+                try out.appendSlice(arena, part.text);
+                continue;
+            }
+            if (payload == .reference) {
+                const ref = payload.reference;
                 try out.appendSlice(arena, "<attachment type=\"");
                 try appendEscapedAttr(arena, &out, ref.provider);
                 try out.appendSlice(arena, "\" ref=\"");
                 try appendEscapedAttr(arena, &out, ref.display);
                 try out.appendSlice(arena, "\">");
-                try appendEscapedAttachmentBody(arena, &out, text);
-                try out.appendSlice(arena, "</attachment>");
             } else {
-                try out.appendSlice(arena, text);
+                try out.appendSlice(arena, "<attachment type=\"image\">");
             }
+            switch (part) {
+                .text => |text| try appendEscapedAttachmentBody(arena, &out, text),
+                .image => if (vision) {
+                    try out.append(arena, '\n');
+                    result[next] = .{ .text = out.items };
+                    result[next + 1] = part;
+                    next += 2;
+                    out = .empty;
+                    try out.append(arena, '\n');
+                } else {
+                    try out.appendSlice(arena, image_left_out);
+                },
+            }
+            try out.appendSlice(arena, "</attachment>");
         }
-        const image_input = if (model) |entry| entry.images else true;
-        if (self.imageCount() > 0 and !image_input) {
+        if (omitted) {
             if (out.items.len > 0) try out.append(arena, '\n');
             try out.appendSlice(arena, image_left_out);
         }
-        return out.toOwnedSlice(arena);
-    }
-
-    /// Whether `model` gets the images of the prompt.
-    pub fn sendsImages(self: Prompt, model: *const models.Entry) bool {
-        return self.imageCount() > 0 and model.images;
+        result[next] = .{ .text = out.items };
+        std.debug.assert(next + 1 == result.len);
+        return result;
     }
 };
 
@@ -850,39 +814,36 @@ test "Posted.parts frames a post with its name and sending agent when present" {
 }
 
 test "Prompt.parts wraps voice prompts in transcript tags only for a model" {
+    var storage: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
     const model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 1024 };
     const voice: Prompt = .{ .text = "refactor the parser", .medium = .voice };
-    const for_model = try std.mem.concat(std.testing.allocator, u8, &voice.parts(&model));
-    defer std.testing.allocator.free(for_model);
+    const for_model = (try voice.parts(arena, &model))[0].text;
     try std.testing.expectEqualStrings("<transcript>\nrefactor the parser\n</transcript>", for_model);
 
     const mixed: Prompt = .{ .text = "In ws.zig:\nfix the timeout", .medium = .voice, .typed = "In ws.zig:\n".len };
-    const mixed_for_model = try std.mem.concat(std.testing.allocator, u8, &mixed.parts(&model));
-    defer std.testing.allocator.free(mixed_for_model);
+    const mixed_for_model = (try mixed.parts(arena, &model))[0].text;
     try std.testing.expectEqualStrings(
         "In ws.zig:\n<transcript>\nfix the timeout\n</transcript>",
         mixed_for_model,
     );
-    const mixed_raw = try std.mem.concat(std.testing.allocator, u8, &mixed.parts(null));
-    defer std.testing.allocator.free(mixed_raw);
+    const mixed_raw = (try mixed.parts(arena, null))[0].text;
     try std.testing.expectEqualStrings(mixed.text, mixed_raw);
 
-    const raw = try std.mem.concat(std.testing.allocator, u8, &voice.parts(null));
-    defer std.testing.allocator.free(raw);
+    const raw = (try voice.parts(arena, null))[0].text;
     try std.testing.expectEqualStrings("refactor the parser", raw);
 
     const typed: Prompt = .{ .text = "typed prompt", .medium = .text };
-    const typed_for_model = try std.mem.concat(std.testing.allocator, u8, &typed.parts(&model));
-    defer std.testing.allocator.free(typed_for_model);
+    const typed_for_model = (try typed.parts(arena, &model))[0].text;
     try std.testing.expectEqualStrings("typed prompt", typed_for_model);
 
     const empty_voice: Prompt = .{ .text = "", .medium = .voice };
-    const empty_for_model = try std.mem.concat(std.testing.allocator, u8, &empty_voice.parts(&model));
-    defer std.testing.allocator.free(empty_for_model);
+    const empty_for_model = (try empty_voice.parts(arena, &model))[0].text;
     try std.testing.expectEqualStrings("", empty_for_model);
 }
 
-test "Prompt.formatText substitutes paste markers in place and escapes closing tags" {
+test "Prompt.parts substitutes paste markers in place and escapes closing tags" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -893,12 +854,12 @@ test "Prompt.formatText substitutes paste markers in place and escapes closing t
         .occurrences = &.{.{ .range = .{ .start = 3, .end = 22 }, .payload = 0 }},
         .payloads = &.{.{ .paste = "see @foo and </ATTACHMENT> and </attachment>" }},
     };
-    const for_model = try prompt.formatText(arena, &model);
+    const for_model = (try prompt.parts(arena, &model))[0].text;
     try std.testing.expectEqualStrings(
         "é <attachment type=\"paste\">see @foo and &lt;/ATTACHMENT> and &lt;/attachment></attachment> tail",
         for_model,
     );
-    const raw = try prompt.formatText(arena, null);
+    const raw = (try prompt.parts(arena, null))[0].text;
     try std.testing.expectEqualStrings("é see @foo and </ATTACHMENT> and </attachment> tail", raw);
 
     const mixed: Prompt = .{
@@ -908,14 +869,14 @@ test "Prompt.formatText substitutes paste markers in place and escapes closing t
         .occurrences = &.{.{ .range = .{ .start = 2, .end = 5 }, .payload = 0 }},
         .payloads = &.{.{ .paste = "raw" }},
     };
-    const mixed_out = try mixed.formatText(arena, &model);
+    const mixed_out = (try mixed.parts(arena, &model))[0].text;
     try std.testing.expectEqualStrings(
         "A <attachment type=\"paste\">raw</attachment> B<transcript>\nspoken\n</transcript>",
         mixed_out,
     );
 }
 
-test "Prompt.formatText appends deduplicated reference attachments and escapes attributes and body" {
+test "Prompt.parts appends deduplicated reference attachments and escapes attributes and body" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -946,16 +907,18 @@ test "Prompt.formatText appends deduplicated reference attachments and escapes a
             } },
         },
     };
-    const for_model = try prompt.formatText(arena, &text_model);
+    const for_model = (try prompt.parts(arena, &text_model))[0].text;
     try std.testing.expectEqualStrings(
         "check #a and #a\n\n" ++
             "<attachment type=\"task&amp;&quot;1&quot;\" ref=\"#a&lt;&quot;b&quot;&gt;&#10;\">" ++
-            "body &lt;/ATTACHMENT> end</attachment>\n" ++
-            image_left_out,
+            "body &lt;/ATTACHMENT> end</attachment>\n\n" ++
+            "<attachment type=\"file\" ref=\"@img.png\">" ++ image_left_out ++ "</attachment>",
         for_model,
     );
     try std.testing.expectEqual(@as(usize, 1), prompt.imageCount());
-    const images = try prompt.collectImages(arena);
-    try std.testing.expectEqual(@as(usize, 1), images.len);
-    try std.testing.expectEqualStrings("aGk=", images[0].data);
+    var vision = text_model;
+    vision.images = true;
+    const parts = try prompt.parts(arena, &vision);
+    try std.testing.expectEqual(3, parts.len);
+    try std.testing.expectEqualStrings("aGk=", parts[1].image.data);
 }

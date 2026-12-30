@@ -126,7 +126,7 @@ fn writeGenerationConfig(json: *std.json.Stringify, request: provider.Request) s
 
 fn hasContent(message: provider.Message) bool {
     return switch (message) {
-        .user => |prompt| prompt.text.len > 0 or prompt.imageCount() > 0,
+        .user => |prompt| prompt.text.len > 0 or prompt.payloads.len > 0,
         .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0,
         .tool_result, .post, .summary => true,
     };
@@ -135,25 +135,12 @@ fn hasContent(message: provider.Message) bool {
 fn writeParts(scratch: Allocator, json: *std.json.Stringify, request: provider.Request, at: usize) WriteError!void {
     switch (request.messages[at]) {
         .user => |prompt| {
-            const sends = prompt.sendsImages(request.model);
-            if (sends) for (prompt.payloads) |payload| switch (payload) {
+            for (try prompt.parts(scratch, request.model)) |part| switch (part) {
+                .text => |text| try writeText(json, &.{text}),
                 .image => |image| try json.write(.{
                     .inlineData = .{ .mimeType = image.media_type, .data = image.data },
                 }),
-                .reference => |ref| if (ref.content == .image) {
-                    try json.write(.{
-                        .inlineData = .{ .mimeType = ref.content.image.media_type, .data = ref.content.image.data },
-                    });
-                },
-                .paste => {},
             };
-            if (prompt.text.len > 0 or !sends) {
-                if (prompt.hasSubstitutions()) {
-                    try writeText(json, &.{try prompt.formatText(scratch, request.model)});
-                } else {
-                    try writeText(json, &prompt.parts(request.model));
-                }
-            }
         },
         .post => |post| try writeText(json, &post.parts()),
         .summary => |text| try writeText(json, &provider.summaryParts(text)),
@@ -647,7 +634,7 @@ test "calls without a signature get a stand-in on the first, and escaped signatu
     try testing.expectEqualStrings(skip_signature, escaped_parts[1].object.get("thoughtSignature").?.string);
 }
 
-test "a prompt's images come before its text for vision models or become a note otherwise" {
+test "prompt images have attachment tags or omission notes" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -672,7 +659,9 @@ test "a prompt's images come before its text for vision models or become a note 
         .model = &test_model,
     });
     try http.expectJson(
-        "[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBO\"}},{\"text\":\"what is [image 1]?\"}]",
+        "[{\"text\":\"what is [image 1]?\\n\\n<attachment type=\\\"image\\\">\\n\"}," ++
+            "{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBO\"}}," ++
+            "{\"text\":\"\\n</attachment>\"}]",
         seen.get("contents").?.array.items[0].object.get("parts").?,
     );
     try http.expectJson(
@@ -696,8 +685,11 @@ test "a prompt's images come before its text for vision models or become a note 
         .model = &seeing,
     });
     try http.expectJson(
-        "[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBO\"}}," ++
-            "{\"inlineData\":{\"mimeType\":\"image/jpeg\",\"data\":\"/9j/\"}}]",
+        "[{\"text\":\"<attachment type=\\\"image\\\">\\n\"}," ++
+            "{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBO\"}}," ++
+            "{\"text\":\"\\n</attachment>\\n\\n<attachment type=\\\"image\\\">\\n\"}," ++
+            "{\"inlineData\":{\"mimeType\":\"image/jpeg\",\"data\":\"/9j/\"}}," ++
+            "{\"text\":\"\\n</attachment>\"}]",
         only_seen.get("contents").?.array.items[0].object.get("parts").?,
     );
 }
@@ -909,4 +901,68 @@ test "gemini functionCall chunks stream tool_call_start and tool_call_delta befo
     try testing.expectEqualStrings("g_1", recorder.call_deltas.items[0].id);
     try testing.expect(recorder.call_deltas.items[0].delta.len > 0);
     try testing.expectEqual(0, recorder.calls.items.len);
+}
+
+test "gemini serializes mixed attachments and preserves prompt regressions" {
+    const fx = @import("testing.zig").Scripted;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const img_model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 256, .images = true };
+    const txt_model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 256, .images = false };
+
+    const mixed = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{.{ .user = fx.mixed_attachment_prompt }},
+        .tools = .empty,
+        .model = &img_model,
+    });
+    const parts = mixed.get("contents").?.array.items[0].object.get("parts").?.array.items;
+    try fx.expectMixedParts(parts);
+    try testing.expectEqualStrings("image/png", parts[1].object.get("inlineData").?.object.get("mimeType").?.string);
+    try testing.expectEqualStrings("AQID", parts[1].object.get("inlineData").?.object.get("data").?.string);
+    try testing.expectEqualStrings("image/jpeg", parts[3].object.get("inlineData").?.object.get("mimeType").?.string);
+    try testing.expectEqualStrings("BAUG", parts[3].object.get("inlineData").?.object.get("data").?.string);
+
+    const no_img = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{.{ .user = fx.mixed_attachment_prompt }},
+        .tools = .empty,
+        .model = &txt_model,
+    });
+    const no_img_parts = no_img.get("contents").?.array.items[0].object.get("parts").?.array.items;
+    try testing.expectEqual(@as(usize, 1), no_img_parts.len);
+    try fx.expectMixedText(no_img_parts[0].object.get("text").?.string);
+
+    const plain = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{.{ .user = fx.plain_prompt }},
+        .tools = .empty,
+        .model = &img_model,
+    });
+    try testing.expectEqualStrings(
+        "plain hello",
+        plain.get("contents").?.array.items[0].object.get("parts").?.array.items[0].object.get("text").?.string,
+    );
+
+    const voice = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{.{ .user = fx.voice_prompt }},
+        .tools = .empty,
+        .model = &img_model,
+    });
+    try testing.expectEqualStrings(
+        "typed <transcript>\nspoken\n</transcript>",
+        voice.get("contents").?.array.items[0].object.get("parts").?.array.items[0].object.get("text").?.string,
+    );
+
+    const img_only = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{.{ .user = fx.image_only_prompt }},
+        .tools = .empty,
+        .model = &img_model,
+    });
+    const img_parts = img_only.get("contents").?.array.items[0].object.get("parts").?.array.items;
+    try testing.expectEqual(@as(usize, 3), img_parts.len);
+    try testing.expect(img_parts[1].object.get("inlineData") != null);
 }

@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const Latch = @import("../base/Latch.zig");
+const attachments = @import("../protocol/attachments.zig");
 const protocol = @import("../protocol/protocol.zig");
 const ui_status = @import("../protocol/status.zig");
 const models = @import("../providers/models.zig");
@@ -2156,7 +2157,53 @@ const HistoryBound = struct {
     }
 };
 
-pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snapshot) void {
+pub fn pushHistoryAttachment(state: State, payload: attachments.AttachmentPayload) void {
+    c.lua_createtable(state, 0, 8);
+    switch (payload) {
+        .paste => |text| {
+            lua.pushString(state, "paste");
+            c.lua_setfield(state, -2, "kind");
+            lua.pushString(state, text);
+            c.lua_setfield(state, -2, "content");
+        },
+        .image => |img| {
+            lua.pushString(state, "image");
+            c.lua_setfield(state, -2, "kind");
+            lua.pushString(state, img.media_type);
+            c.lua_setfield(state, -2, "media_type");
+        },
+        .reference => |ref| {
+            lua.pushString(state, "reference");
+            c.lua_setfield(state, -2, "kind");
+            lua.pushString(state, ref.provider);
+            c.lua_setfield(state, -2, "provider");
+            lua.pushString(state, ref.value);
+            c.lua_setfield(state, -2, "value");
+            lua.pushString(state, ref.display);
+            c.lua_setfield(state, -2, "display");
+            if (ref.mime) |mime| {
+                lua.pushString(state, mime);
+                c.lua_setfield(state, -2, "mime");
+            }
+            if (ref.path_only) {
+                c.lua_pushboolean(state, 1);
+                c.lua_setfield(state, -2, "path_only");
+            }
+            switch (ref.content) {
+                .text => |text| {
+                    lua.pushString(state, text);
+                    c.lua_setfield(state, -2, "content");
+                },
+                .image => |img| {
+                    lua.pushString(state, img.media_type);
+                    c.lua_setfield(state, -2, "media_type");
+                },
+            }
+        },
+    }
+}
+
+fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snapshot) void {
     var id_buf: [16]u8 = undefined;
     const id_text = std.mem.print(&id_buf, "{d}", .{entry.id}) catch unreachable;
     c.lua_createtable(state, 0, 10);
@@ -2172,6 +2219,14 @@ pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.S
         .user => |prompt| {
             lua.pushString(state, prompt.text);
             c.lua_setfield(state, -2, "text");
+            if (prompt.payloads.len > 0) {
+                lua.createArray(state, prompt.payloads.len);
+                for (prompt.payloads, 1..) |payload, idx| {
+                    pushHistoryAttachment(state, payload);
+                    c.lua_rawseti(state, -2, @intCast(idx));
+                }
+                c.lua_setfield(state, -2, "attachments");
+            }
         },
         .summary => |text| {
             lua.pushString(state, text);

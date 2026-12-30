@@ -6473,7 +6473,7 @@ fn promptsText(arena: Allocator, prompts: []const Queued, done: []const u8, agen
     try out.writer.print("{s} agent {s}. These prompts were in its queue:", .{ done, agent_id });
     for (prompts) |queued| {
         try out.writer.writeAll("\n\n");
-        for (queued.prompt.parts(null)) |part| try out.writer.writeAll(part);
+        try out.writer.writeAll(queued.prompt.text);
     }
     return out.written();
 }

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 
+const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
 const models = @import("../providers/models.zig");
 const provider = @import("../providers/provider.zig");
@@ -47,8 +48,7 @@ const tokens_per_image: u64 = 1200;
 pub fn estimate(message: Message) u64 {
     const bytes: usize, const image_count: usize = switch (message) {
         .user => |prompt| blk: {
-            var sum: usize = 0;
-            for (prompt.parts(null)) |part| sum += part.len;
+            var sum = prompt.text.len;
             for (prompt.occurrences) |occ| {
                 if (occ.payload >= prompt.payloads.len) continue;
                 switch (prompt.payloads[occ.payload]) {
@@ -59,6 +59,12 @@ pub fn estimate(message: Message) u64 {
                     .reference, .image => {},
                 }
             }
+            for (prompt.payloads) |payload| switch (payload) {
+                .reference => |ref| if (ref.content == .text) {
+                    sum += ref.content.text.len;
+                },
+                .image, .paste => {},
+            };
             break :blk .{ sum, prompt.imageCount() };
         },
         .summary => |text| .{ text.len, 0 },
@@ -183,4 +189,34 @@ test "a request adds what the user asked to the instructions" {
     const text = try request(testing.allocator, .{ .prompt = "Sum up." }, "Keep the test names.");
     defer testing.allocator.free(text);
     try testing.expectEqualStrings("Sum up.\n\nAlso: Keep the test names.", text);
+}
+
+test "estimate counts deduplicated reference text, paste delta, and mixed images" {
+    const img: content.Image = .{ .media_type = "image/png", .data = "aGk=" };
+    const msg: Message = .{ .user = .{
+        .text = "12345678",
+        .occurrences = &.{
+            .{ .range = .{ .start = 0, .end = 4 }, .payload = 0 },
+            .{ .range = .{ .start = 4, .end = 6 }, .payload = 1 },
+            .{ .range = .{ .start = 6, .end = 8 }, .payload = 1 },
+            .{ .range = null, .payload = 2 },
+        },
+        .payloads = &.{
+            .{ .paste = "123456789012" },
+            .{ .reference = .{
+                .provider = "task",
+                .value = "a",
+                .display = "#a",
+                .content = .{ .text = "1234567890123456" },
+            } },
+            .{ .image = img },
+            .{ .reference = .{
+                .provider = "file",
+                .value = "b.png",
+                .display = "@b.png",
+                .content = .{ .image = img },
+            } },
+        },
+    } };
+    try testing.expectEqual(@as(u64, (8 + 8 + 16) / 4 + 2 * tokens_per_image), estimate(msg));
 }

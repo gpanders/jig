@@ -120,38 +120,20 @@ pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.R
     try json.write(.{ .role = "system", .content = request.system });
     for (request.messages, 0..) |message, index| switch (message) {
         .user => |prompt| {
+            const parts = try prompt.parts(scratch, request.model);
             try json.beginObject();
             try json.objectField("role");
             try json.write("user");
             try json.objectField("content");
-            if (prompt.sendsImages(request.model)) {
-                try json.beginArray();
-                for (prompt.payloads) |payload| switch (payload) {
-                    .image => |image| try writeImage(&json, image),
-                    .reference => |ref| if (ref.content == .image) {
-                        try writeImage(&json, ref.content.image);
-                    },
-                    .paste => {},
-                };
-                if (prompt.text.len > 0) {
-                    try json.beginObject();
-                    try json.objectField("type");
-                    try json.write("text");
-                    try json.objectField("text");
-                    if (prompt.hasSubstitutions()) {
-                        try json.write(try prompt.formatText(scratch, request.model));
-                    } else {
-                        try http.writeString(&json, &prompt.parts(request.model));
-                    }
-                    try json.endObject();
-                }
-                try json.endArray();
+            if (parts.len == 1) {
+                try json.write(parts[0].text);
             } else {
-                if (prompt.hasSubstitutions()) {
-                    try json.write(try prompt.formatText(scratch, request.model));
-                } else {
-                    try http.writeString(&json, &prompt.parts(request.model));
-                }
+                try json.beginArray();
+                for (parts) |part| switch (part) {
+                    .text => |text| try json.write(.{ .type = "text", .text = text }),
+                    .image => |image| try writeImage(&json, image),
+                };
+                try json.endArray();
             }
             try json.endObject();
         },
@@ -478,7 +460,7 @@ test "a request without tools has no tools field" {
     try testing.expectEqual(null, body.get("tools"));
 }
 
-test "a prompt's images come before its text for vision models or become a note otherwise" {
+test "prompt images have attachment tags or omission notes" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -503,8 +485,9 @@ test "a prompt's images come before its text for vision models or become a note 
         .model = &test_model,
     });
     try http.expectJson(
-        "[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBO\"}}," ++
-            "{\"type\":\"text\",\"text\":\"what is [image 1]?\"}]",
+        "[{\"type\":\"text\",\"text\":\"what is [image 1]?\\n\\n<attachment type=\\\"image\\\">\\n\"}," ++
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBO\"}}," ++
+            "{\"type\":\"text\",\"text\":\"\\n</attachment>\"}]",
         seen.get("messages").?.array.items[1].object.get("content").?,
     );
     try testing.expectEqualStrings(
@@ -528,8 +511,11 @@ test "a prompt's images come before its text for vision models or become a note 
         .model = &seeing,
     });
     try http.expectJson(
-        "[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBO\"}}," ++
-            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,/9j/\"}}]",
+        "[{\"type\":\"text\",\"text\":\"<attachment type=\\\"image\\\">\\n\"}," ++
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBO\"}}," ++
+            "{\"type\":\"text\",\"text\":\"\\n</attachment>\\n\\n<attachment type=\\\"image\\\">\\n\"}," ++
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,/9j/\"}}," ++
+            "{\"type\":\"text\",\"text\":\"\\n</attachment>\"}]",
         only_seen.get("messages").?.array.items[1].object.get("content").?,
     );
 }
@@ -1129,4 +1115,72 @@ test "chat_completions tool_calls stream tool_call_start and tool_call_delta bef
     try testing.expectEqual(2, recorder.call_deltas.items.len);
     try testing.expectEqualStrings("\"a.txt\"}", recorder.call_deltas.items[1].delta);
     try testing.expectEqual(0, recorder.calls.items.len);
+}
+
+test "chat_completions serializes mixed attachments and preserves prompt regressions" {
+    const fx = @import("testing.zig").Scripted;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const img_model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 256, .images = true };
+    const txt_model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 256, .images = false };
+
+    const mixed = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{.{ .user = fx.mixed_attachment_prompt }},
+        .tools = .empty,
+        .model = &img_model,
+    });
+    const content = mixed.get("messages").?.array.items[0].object.get("content").?.array.items;
+    try fx.expectMixedParts(content);
+    try testing.expectEqualStrings(
+        "data:image/png;base64,AQID",
+        content[1].object.get("image_url").?.object.get("url").?.string,
+    );
+    try testing.expectEqualStrings(
+        "data:image/jpeg;base64,BAUG",
+        content[3].object.get("image_url").?.object.get("url").?.string,
+    );
+
+    const no_img = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{.{ .user = fx.mixed_attachment_prompt }},
+        .tools = .empty,
+        .model = &txt_model,
+    });
+    const no_img_text = no_img.get("messages").?.array.items[0].object.get("content").?.string;
+    try fx.expectMixedText(no_img_text);
+
+    const plain = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{.{ .user = fx.plain_prompt }},
+        .tools = .empty,
+        .model = &img_model,
+    });
+    try testing.expectEqualStrings(
+        "plain hello",
+        plain.get("messages").?.array.items[0].object.get("content").?.string,
+    );
+
+    const voice = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{.{ .user = fx.voice_prompt }},
+        .tools = .empty,
+        .model = &img_model,
+    });
+    try testing.expectEqualStrings(
+        "typed <transcript>\nspoken\n</transcript>",
+        voice.get("messages").?.array.items[0].object.get("content").?.string,
+    );
+
+    const img_only = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{.{ .user = fx.image_only_prompt }},
+        .tools = .empty,
+        .model = &img_model,
+    });
+    try testing.expectEqual(
+        @as(usize, 3),
+        img_only.get("messages").?.array.items[0].object.get("content").?.array.items.len,
+    );
 }

@@ -736,6 +736,8 @@ UIs invoke completion through the hidden built-in `complete` action with `action
   - `body`: optional UI MIME-bundle parts shown when expanded.
 - `nil` or `nil, error_message` to reject the entire prompt send and preserve the draft.
 
+Jig wraps each resolved reference in `<attachment type="…" ref="…">` tags. For images, Jig sends a native image block between the tags. Text-only models receive an omission notice in its place.
+
 Limits for reference resolution on one prompt:
 
 - At most 64 attachment occurrences.

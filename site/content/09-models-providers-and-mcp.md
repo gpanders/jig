@@ -6,6 +6,8 @@ jig talks to the outside world in two ways: it sends requests to model providers
 
 Providers use different API formats. jig implements four: Anthropic Messages, OpenAI Responses, Chat Completions, and Gemini. Each format converts jig's conversation into its request and converts the streamed reply back into the same events. The rest of the core does not depend on the format.
 
+All four formats use the same sequence of text and images. Each image reference includes its provider and display name so the model can distinguish files in the same prompt.
+
 Each provider can publish a catalog of its models. jig downloads catalogs and caches them on disk, so a new session has a model list at once. Each model declares its context window and the thinking levels it supports. A requested level that a model does not support moves to the nearest level that it does.
 
 Some providers can check tool arguments against the tool's schema. jig converts each schema to the form that the provider accepts. A tool whose schema cannot be converted is sent without the check.
