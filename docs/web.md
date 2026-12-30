@@ -25,7 +25,9 @@ jig web --attach unix:///path/to/sock --port 0
 - `--token-file PATH` reads the token from a private (`0600`) file, or writes a new token to it. The URL then stays the same across restarts.
 - `--assets-dir DIR` serves the files in `DIR` instead of the bundled UI.
 
-Send `SIGHUP` to `jig web` to restart it in place with the same port and token. Connected pages then reload. If the `jig` file is missing or cannot run, `jig web` prints an error and keeps running.
+Close the terminal or press Ctrl+C to stop `jig web`. To keep it running after the terminal closes, start it with `nohup`.
+
+Send `SIGUSR1` to `jig web` to restart it in place with the same port and token. Connected pages then reload. If the `jig` file is missing or cannot run, `jig web` prints an error and keeps running.
 
 ## Use
 

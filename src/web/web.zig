@@ -241,27 +241,26 @@ fn handleReloadSignal(_: std.posix.SIG) callconv(.c) void {
 fn installSignals() void {
     sig_stop.store(false, .release);
     sig_reload.store(false, .release);
-    const empty = std.posix.sigemptyset();
-    const ignore: std.posix.Sigaction = .{
-        .handler = .{ .handler = std.posix.SIG.IGN },
-        .mask = empty,
-        .flags = 0,
-    };
-    std.posix.sigaction(.PIPE, &ignore, null);
-    var on_stop: std.posix.Sigaction = .{
-        .handler = .{ .handler = handleStopSignal },
-        .mask = empty,
-        .flags = 0,
-    };
-    std.posix.sigaction(.TERM, &on_stop, null);
-    on_stop.flags = std.posix.SA.RESETHAND;
-    std.posix.sigaction(.INT, &on_stop, null);
-    const on_reload: std.posix.Sigaction = .{
-        .handler = .{ .handler = handleReloadSignal },
-        .mask = empty,
-        .flags = 0,
-    };
-    std.posix.sigaction(.HUP, &on_reload, null);
+    const mask = std.posix.sigemptyset();
+    const stop: std.posix.Sigaction = .{ .handler = .{ .handler = handleStopSignal }, .mask = mask, .flags = 0 };
+    var hangup = stop;
+    std.posix.sigaction(.HUP, null, &hangup);
+    const ignored = hangup.handler.handler == std.posix.SIG.IGN;
+    setAction(.HUP, if (ignored) hangup else stop);
+    setAction(.TERM, stop);
+    var interrupt = stop;
+    interrupt.flags = std.posix.SA.RESETHAND;
+    setAction(.INT, interrupt);
+    var reload = stop;
+    reload.handler.handler = handleReloadSignal;
+    setAction(.USR1, reload);
+    var ignore = stop;
+    ignore.handler.handler = std.posix.SIG.IGN;
+    setAction(.PIPE, ignore);
+}
+
+fn setAction(signal: std.posix.SIG, action: std.posix.Sigaction) void {
+    std.posix.sigaction(signal, &action, null);
 }
 
 /// Entry point for `jig web`. `docs_dir` is the installed docs directory, or null.
@@ -1908,7 +1907,7 @@ test "web: built jig web serves default mode, auth checks, a WebSocket, and in-p
     try testing.expectEqual(@as(u16, 200), st_after.status);
     try testing.expect(std.mem.find(u8, st_after.body, sid) != null);
 
-    _ = std.c.kill(orig_pid, .HUP);
+    _ = std.c.kill(orig_pid, .USR1);
     line.clearRetainingCapacity();
     _ = try reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(512));
     _ = try reader.interface.takeByte();
@@ -2017,6 +2016,10 @@ test "web: built jig web serves default mode, auth checks, a WebSocket, and in-p
         }
     }
     try testing.expect(found_moved);
+
+    _ = std.c.kill(orig_pid, .HUP);
+    const term = try proc.wait(io);
+    try testing.expectEqual(@as(u8, 0), term.exited);
 }
 
 test "web: parseDocsArgs joins the topic words and reads the port" {
