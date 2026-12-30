@@ -1503,7 +1503,8 @@ const UserAttachmentRow = struct {
             try segs.append(arena, .{ .text = "  ", .style = .{} });
             const muted = self.theme.role(.muted);
             if (self.att.summary.runs.len > 0) {
-                try segs.appendSlice(arena, try view_text.segmentsOfBase(arena, self.att.summary, self.theme, muted));
+                const summary = try view_text.segmentsOfBase(arena, self.att.summary, self.theme, muted);
+                try segs.appendSlice(arena, summary);
             } else {
                 try segs.append(arena, .{ .text = self.att.summary.text, .style = muted });
             }
@@ -4085,4 +4086,33 @@ test "user attachment rows show identity, summary, Path only, custom body, raw t
     }
     try testing.expect(std.mem.find(u8, raw_buf.items, "RAW MODEL CONTENT") != null);
     try testing.expect(std.mem.find(u8, raw_buf.items, "[Formatted]") != null);
+
+    var path_only_tx: transcripts.Transcript = .init(gpa);
+    defer path_only_tx.deinit();
+    const po_payloads = try gpa.dupe(attachments.AttachmentPayload, &.{
+        .{ .reference = .{
+            .provider = try gpa.dupe(u8, "file"),
+            .value = try gpa.dupe(u8, "big.txt"),
+            .display = try gpa.dupe(u8, "@big.txt"),
+            .content = .{ .text = try gpa.dupe(u8, "omitted") },
+            .mime = try gpa.dupe(u8, "text/plain"),
+            .summary = .{ .text = try gpa.dupe(u8, "2005 lines · 8 KB") },
+            .path_only = true,
+        } },
+    });
+    try path_only_tx.addUser(.{
+        .text = try gpa.dupe(u8, "@big.txt"),
+        .payloads = po_payloads,
+    }, false);
+    const po_builder: Builder = .{
+        .transcript = &path_only_tx,
+        .arena = arena,
+        .places = try path_only_tx.places(arena),
+    };
+    const po_widget = po_builder.source().builder.buildFn(po_builder.source().builder.userdata, 0, 0).?;
+    const po_surf = try po_widget.draw(context(arena, 60));
+    const po_row = try rowOf(arena, po_surf, 1);
+    const first_po = std.mem.find(u8, po_row, "Path only").?;
+    try testing.expect(std.mem.find(u8, po_row[first_po + "Path only".len ..], "Path only") == null);
+    try testing.expect(std.mem.find(u8, po_row, "2005 lines · 8 KB") != null);
 }
