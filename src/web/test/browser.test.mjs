@@ -745,6 +745,7 @@ test("the pill and its keys jump between user prompts", { skip }, async () => {
     await evaluate(`send(0, ${JSON.stringify(name + "\n" + "line\n".repeat(60))})`);
     await until(`document.querySelectorAll(".list > .user:not(.queued)").length === ${index + 1} && document.querySelector("footer .status")?.textContent.trim() === "Ready"`);
   }
+  await until(`[...document.querySelectorAll(".reply")].filter((reply) => reply.textContent.split("line").length === 61).length === 3`);
   await until(`!document.querySelector(".pill")`);
   const atTop = (index) => until(`(() => {
     const view = document.querySelector("#transcript").getBoundingClientRect();
