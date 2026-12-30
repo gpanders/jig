@@ -36,7 +36,9 @@ const Journal = @import("../session/Journal.zig");
 const search = @import("../session/search.zig");
 const Store = @import("../session/Store.zig");
 const helpers = @import("../testing.zig");
+const AttachmentProvider = @import("../tools/registry.zig").AttachmentProvider;
 const HookCall = @import("../tools/registry.zig").Call;
+const CompleteResult = @import("../tools/registry.zig").CompleteResult;
 const Converter = @import("../tools/registry.zig").Converter;
 const Diagnostics = @import("../tools/registry.zig").Diagnostics;
 const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
@@ -44,6 +46,7 @@ const Dynamic = @import("../tools/registry.zig").Dynamic;
 const Hook = @import("../tools/registry.zig").Hook;
 const Prompt = @import("../tools/registry.zig").Prompt;
 const Registry = @import("../tools/registry.zig").Registry;
+const ResolvedAttachment = @import("../tools/registry.zig").ResolvedAttachment;
 const SessionStart = @import("../tools/registry.zig").SessionStart;
 const SurfaceViewChange = @import("../tools/registry.zig").SurfaceViewChange;
 const Ui = @import("../tools/registry.zig").Ui;
@@ -621,7 +624,7 @@ pub const Core = struct {
         }
     };
 
-    pub const ActionReplyKind = enum { run, options };
+    pub const ActionReplyKind = enum { run, options, complete };
 
     pub const ActionEnded = struct {
         reply: ?Loop.Reply = null,
@@ -640,6 +643,21 @@ pub const Core = struct {
 
         pub fn deinit(self: *McpTask, gpa: std.mem.Allocator) void {
             if (self.server) |name| gpa.free(name);
+            gpa.destroy(self);
+        }
+    };
+
+    pub const CompleteTask = struct {
+        entry: *const AttachmentProvider,
+        query: []u8,
+        about_arena: std.heap.ArenaAllocator,
+        about: tools.Context.Metadata = .{},
+        abort: *const Latch,
+        done: actions.Caller.Done,
+
+        pub fn deinit(self: *CompleteTask, gpa: std.mem.Allocator) void {
+            gpa.free(self.query);
+            self.about_arena.deinit();
             gpa.destroy(self);
         }
     };
@@ -4268,6 +4286,10 @@ pub const Core = struct {
         return self.actionDoneKind(reply, .run, true);
     }
 
+    pub fn actionDoneComplete(self: *Core, reply: ?Loop.Reply) std.mem.Allocator.Error!actions.Caller.Done {
+        return self.actionDoneKind(reply, .complete, true);
+    }
+
     pub fn actionOptionsDone(self: *Core, reply: Loop.Reply) std.mem.Allocator.Error!actions.Caller.Done {
         return self.actionDoneKind(reply, .options, false);
     }
@@ -4356,6 +4378,53 @@ pub const Core = struct {
             notify.send(notify.ctx, .info, text);
         }
         return std.json.Stringify.valueAlloc(arena, res, .{});
+    }
+
+    /// Runs an attachment provider's `complete` callback on a worker task.
+    pub fn runComplete(self: *Core, task: *CompleteTask) void {
+        defer task.deinit(self.gpa);
+        const complete_fn = task.entry.complete orelse {
+            task.done.call(.{ .err = "provider does not support completion" });
+            return;
+        };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var diagnostics: Diagnostics = .{};
+        const res = complete_fn(
+            task.entry.complete_ctx,
+            arena,
+            task.about,
+            task.query,
+            task.abort,
+            &diagnostics,
+        ) catch |err| {
+            const detail = diagnostics.message();
+            const msg: []const u8 = if (detail.len > 0) detail else switch (err) {
+                error.Interrupted, error.Canceled => "cancelled",
+                error.TimedOut => "timed out",
+                else => @errorName(err),
+            };
+            task.done.call(.{ .err = msg });
+            return;
+        };
+        if (res.items.len > ui_attachments.max_complete_items) {
+            task.done.call(.{ .err = "too many completion candidates" });
+            return;
+        }
+        if (res.separators.len > ui_attachments.max_separators) {
+            task.done.call(.{ .err = "too many completion separators" });
+            return;
+        }
+        const json = std.json.Stringify.valueAlloc(arena, res, .{ .emit_null_optional_fields = false }) catch {
+            task.done.call(.{ .err = "out of memory" });
+            return;
+        };
+        if (json.len > ui_attachments.max_complete_bytes) {
+            task.done.call(.{ .err = "completion result exceeds maximum size" });
+            return;
+        }
+        task.done.call(.{ .ok = json });
     }
 
     /// Runs a search on a worker task and posts its page to the loop.
@@ -37414,6 +37483,251 @@ test "shutdown completes cleanly while a replay worker is paused" {
     try testing.expectEqual(.ok, try harness.roundTrip(.stop));
     gate.release.set(io);
     harness.core.replay_hook = null;
+    harness.deinit();
+    stopped = true;
+}
+
+const TestAttachmentFixture = struct {
+    resolves: std.atomic.Value(usize) = .init(0),
+    mark: []const u8 = "v1",
+
+    fn complete(
+        ctx: ?*anyopaque,
+        arena: std.mem.Allocator,
+        _: tools.Context.Metadata,
+        query: []const u8,
+        _: ?*const Latch,
+        diagnostics: *Diagnostics,
+    ) anyerror!CompleteResult {
+        const self: *TestAttachmentFixture = @ptrCast(@alignCast(ctx orelse return error.Invalid));
+        if (std.mem.eql(u8, query, "boom")) {
+            diagnostics.set("fixture failure");
+            return error.Failed;
+        }
+        if (std.mem.eql(u8, query, "jig-ui/")) {
+            const items = try arena.dupe(actions.CompleteItem, &.{.{
+                .value = "jig-ui/T-210",
+                .label = "T-210",
+                .description = self.mark,
+            }});
+            return .{ .items = items, .separators = &.{"/"}, .incomplete = true };
+        }
+        const items = try arena.dupe(actions.CompleteItem, &.{.{ .value = "jig-ui/" }});
+        return .{ .items = items, .separators = &.{"/"} };
+    }
+
+    fn resolve(
+        ctx: ?*anyopaque,
+        arena: std.mem.Allocator,
+        _: tools.Context.Metadata,
+        value: []const u8,
+        _: ?*const Latch,
+        _: *Diagnostics,
+    ) anyerror!ResolvedAttachment {
+        const self: *TestAttachmentFixture = @ptrCast(@alignCast(ctx orelse return error.Invalid));
+        _ = self.resolves.fetchAdd(1, .monotonic);
+        return .{ .content = .{ .text = try arena.dupe(u8, value) } };
+    }
+};
+
+test "attachment providers advertise on attach and reload, and complete runs asynchronously" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: TestAttachmentFixture = .{};
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var builder_a: Registry.Builder = try .init(arena_state.allocator());
+    _ = try builder_a.registerAttachmentProvider(.{
+        .name = "task",
+        .prefix = "#",
+        .description = "Tasks",
+        .icon = "file",
+        .complete_ctx = &fixture,
+        .resolve_ctx = &fixture,
+        .complete = TestAttachmentFixture.complete,
+        .resolve = TestAttachmentFixture.resolve,
+    }, false);
+    _ = try builder_a.registerAttachmentProvider(.{
+        .name = "only_resolve",
+        .prefix = "~",
+        .resolve_ctx = &fixture,
+        .resolve = TestAttachmentFixture.resolve,
+    }, false);
+    const reg_a = builder_a.registry();
+
+    var builder_b: Registry.Builder = try .init(arena_state.allocator());
+    _ = try builder_b.registerAttachmentProvider(.{
+        .name = "task",
+        .prefix = "#",
+        .description = "Tasks reloaded",
+        .complete_ctx = &fixture,
+        .complete = TestAttachmentFixture.complete,
+    }, false);
+    const reg_b = builder_b.registry();
+
+    var swap: BlockConversions.Swap = .{ .next = &reg_b };
+    var options = testOptions(&.{});
+    options.registry = &reg_a;
+    options.reload = swap.reload();
+
+    var log: EventLog = .{ .io = io };
+    defer log.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, options);
+    defer harness.deinit();
+    try harness.sendFrom(log.deliveries(), .{ .attach = .{
+        .version = protocol.version,
+        .name = try gpa.dupe(u8, "test"),
+    } });
+    try log.waitForResponse(1);
+    log.collect();
+    var saw_provider = false;
+    for (log.events.items) |event| switch (event) {
+        .response => |resp| switch (resp.outcome) {
+            .result => |res| switch (res) {
+                .attach => |attached| {
+                    try testing.expectEqual(@as(usize, 2), attached.snapshot.attachment_providers.len);
+                    const p = attached.snapshot.attachment_providers[0];
+                    try testing.expectEqualStrings("task", p.name);
+                    try testing.expectEqualStrings("#", p.prefix);
+                    try testing.expect(p.can_complete and p.can_resolve);
+                    saw_provider = true;
+                },
+                else => {},
+            },
+            .err => return error.TestUnexpectedResult,
+        },
+        else => {},
+    };
+    try testing.expect(saw_provider);
+
+    var saw_complete_action = false;
+    for (log.events.items) |event| switch (event) {
+        .actions => |list| for (list) |action| {
+            if (std.mem.eql(u8, action.name, actions.complete.name)) {
+                try testing.expect(action.hidden);
+                saw_complete_action = true;
+            }
+        },
+        else => {},
+    };
+    try testing.expect(saw_complete_action);
+
+    const runComplete = struct {
+        fn call(h: *Harness, alloc: std.mem.Allocator, args: []const u8) !protocol.Response.Outcome {
+            return h.roundTrip(.{ .action_run = .{
+                .agent = try alloc.dupe(u8, h.core.id),
+                .name = try alloc.dupe(u8, actions.complete.name),
+                .args = .{ .text = try alloc.dupe(u8, args) },
+            } });
+        }
+    }.call;
+
+    const ok = try runComplete(&harness, gpa, "{\"provider\":\"task\",\"query\":\"jig-ui/\"}");
+    switch (ok) {
+        .result => |res| switch (res) {
+            .action_run => |json| {
+                defer gpa.free(json.text);
+                try testing.expect(std.mem.find(u8, json.text, "jig-ui/T-210") != null);
+                try testing.expect(std.mem.find(u8, json.text, "\"incomplete\":true") != null);
+            },
+            else => return error.TestUnexpectedResult,
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(usize, 0), fixture.resolves.load(.monotonic));
+
+    const failed = try runComplete(&harness, gpa, "{\"provider\":\"task\",\"query\":\"boom\"}");
+    switch (failed) {
+        .err => |err| {
+            defer gpa.free(err.message);
+            try testing.expectEqual(protocol.Response.Error.Code.action_failed, err.code);
+            try testing.expectEqualStrings("fixture failure", err.message);
+        },
+        .result => return error.TestUnexpectedResult,
+    }
+
+    const unknown = try runComplete(&harness, gpa, "{\"provider\":\"only_resolve\",\"query\":\"\"}");
+    switch (unknown) {
+        .err => |err| {
+            defer gpa.free(err.message);
+            try testing.expectEqual(protocol.Response.Error.Code.unknown_action, err.code);
+        },
+        .result => return error.TestUnexpectedResult,
+    }
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+    try log.waitFor(.attachment_providers, 1);
+    log.collect();
+    var saw_reload = false;
+    for (log.events.items) |event| switch (event) {
+        .attachment_providers => |list| {
+            try testing.expectEqual(@as(usize, 1), list.len);
+            try testing.expectEqualStrings("Tasks reloaded", list[0].description);
+            try testing.expect(list[0].can_complete and !list[0].can_resolve);
+            saw_reload = true;
+        },
+        else => {},
+    };
+    try testing.expect(saw_reload);
+}
+
+const CompleteGate = struct {
+    io: std.Io,
+    reached: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+
+    fn complete(
+        ctx: ?*anyopaque,
+        _: std.mem.Allocator,
+        _: tools.Context.Metadata,
+        _: []const u8,
+        abort: ?*const Latch,
+        _: *Diagnostics,
+    ) anyerror!CompleteResult {
+        const self: *CompleteGate = @ptrCast(@alignCast(ctx orelse return error.Invalid));
+        self.reached.set(self.io);
+        self.release.waitUncancelable(self.io);
+        if (abort) |latch| if (latch.isSet()) return error.Canceled;
+        return .{};
+    }
+};
+
+test "shutdown completes cleanly while a complete worker is blocked" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var gate: CompleteGate = .{ .io = io };
+    defer gate.release.set(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    _ = try builder.registerAttachmentProvider(.{
+        .name = "slow",
+        .prefix = "#",
+        .complete_ctx = &gate,
+        .complete = CompleteGate.complete,
+    }, false);
+    const reg = builder.registry();
+
+    var options = testOptions(&.{});
+    options.registry = &reg;
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, options);
+    var stopped = false;
+    defer if (!stopped) harness.deinit();
+
+    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer viewer.deinit();
+    try harness.sendFrom(viewer.deliveries(), .{ .action_run = .{
+        .agent = try gpa.dupe(u8, harness.core.id),
+        .name = try gpa.dupe(u8, actions.complete.name),
+        .args = .{ .text = try gpa.dupe(u8, "{\"provider\":\"slow\",\"query\":\"\"}") },
+    } });
+    gate.reached.waitUncancelable(io);
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.stop));
+    gate.release.set(io);
     harness.deinit();
     stopped = true;
 }

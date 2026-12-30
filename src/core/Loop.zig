@@ -22,6 +22,7 @@ const models = @import("../providers/models.zig");
 const provider = @import("../providers/provider.zig");
 const session_dirs = @import("../session/dirs.zig");
 const Journal = @import("../session/Journal.zig");
+const AttachmentProvider = @import("../tools/registry.zig").AttachmentProvider;
 const Converter = @import("../tools/registry.zig").Converter;
 const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
 const Dynamic = @import("../tools/registry.zig").Dynamic;
@@ -103,6 +104,12 @@ session_start_abort: Latch = .{},
 transcribe_abort: Latch = .{},
 /// Active in-flight transcription worker count, bounded by `max_transcribe_workers`.
 transcribe_workers: u32 = 0,
+/// Separate latch for in-flight attachment completion requests, set on shutdown.
+complete_abort: Latch = .{},
+/// Active in-flight attachment completion worker count, bounded by `max_complete_workers`.
+complete_workers: u32 = 0,
+/// Cached advertised attachment provider metadata, refreshed at startup and on reload.
+attachment_providers: []const attachments.AttachmentProvider = &.{},
 /// Stops the searches that run.
 search_abort: Latch = .{},
 /// The searches that run, at most `max_search_workers`.
@@ -1019,6 +1026,7 @@ const Clients = struct {
             .models,
             .usage,
             .actions,
+            .attachment_providers,
             .dialog_opened,
             .dialog_closed,
             .agent_started,
@@ -1082,6 +1090,7 @@ const Clients = struct {
             .job_ended,
             .job_removed,
             .vars,
+            .attachment_providers,
             .ui_options,
             .restart_pending,
             .restarting,
@@ -1833,9 +1842,11 @@ pub fn main(core: *Core, root: *Session) void {
         deep.deinit(core.gpa, self.custom_actions);
     }
     defer deep.deinit(core.gpa, root_agent.published);
+    defer deep.deinit(core.gpa, self.attachment_providers);
     defer self.requested.deinit(core.gpa);
     self.reloadContent();
     _ = self.refreshCustomActions();
+    _ = self.refreshAttachmentProviders();
     self.publish();
     self.syncAllIdleCompress();
     if (hooked) self.runSessionStartHooks(if (core.resumed) .@"resume" else .new);
@@ -1958,10 +1969,14 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .action_ended => |ended| {
                 if (ended.from_worker) self.workers.ended() else self.functions -= 1;
+                if (ended.kind == .complete) {
+                    assert(self.complete_workers > 0);
+                    self.complete_workers -= 1;
+                }
                 if (ended.reply) |reply| {
                     switch (ended.outcome) {
                         .ok => |json| switch (ended.kind) {
-                            .run => self.answer(reply, .{ .action_run = .{ .text = json } }),
+                            .run, .complete => self.answer(reply, .{ .action_run = .{ .text = json } }),
                             .options => {
                                 defer if (json.len > 0) core.gpa.free(json);
                                 if (parseActionOptions(core.gpa, json)) |parsed| {
@@ -2333,6 +2348,9 @@ fn recover(self: *Loop, serial: u32) void {
     if (self.core.currentVars()) |vars| if (vars.snapshot(self.core.gpa)) |all| {
         if (all.len > 0) self.send(.{ .vars = .{ .text = all } }) else self.core.gpa.free(all);
     } else |_| self.lose(self.rootAgent(), .vars);
+    if (deep.dupe(self.core.gpa, self.attachment_providers)) |list| {
+        self.send(.{ .attachment_providers = list });
+    } else |_| self.lose(self.rootAgent(), .actions);
 }
 
 fn recoverSubscriber(self: *Loop, serial: u32) void {
@@ -2777,6 +2795,7 @@ fn snapshot(self: *Loop, accept: []const []const u8) protocol.Snapshot {
         .agents = self.describeAgents() catch &.{},
         .jobs = self.describeJobs(accept) catch &.{},
         .surfaces = self.describeSurfaces(accept) catch &.{},
+        .attachment_providers = deep.dupe(gpa, self.attachment_providers) catch &.{},
     };
 }
 
@@ -3457,16 +3476,33 @@ fn refreshCustomActions(self: *Loop) bool {
     return true;
 }
 
+fn refreshAttachmentProviders(self: *Loop) bool {
+    const core = self.core;
+    const listed = core.currentRegistry().advertisedAttachments(core.gpa) catch {
+        self.lose(self.rootAgent(), .actions);
+        return false;
+    };
+    if (deep.eql(listed, self.attachment_providers)) {
+        deep.deinit(core.gpa, listed);
+        return false;
+    }
+    deep.deinit(core.gpa, self.attachment_providers);
+    self.attachment_providers = listed;
+    return true;
+}
+
 /// Contextual core actions that `agent` can run now: `recall`, `send_now`,
 /// `interrupt`, `compact`, `mcp_refresh`, `mcp_connect`,
-/// `set_transcription_model`, `convert`, and `stop`.
+/// `set_transcription_model`, `convert`, `complete`, and `stop`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
-    assert(buffer.len >= 9);
+    assert(buffer.len >= 10);
     var count: usize = 0;
-    const dynamic = self.core.currentRegistry().dynamic;
+    const reg = self.core.currentRegistry();
+    const dynamic = reg.dynamic;
     const has_mcp_refresh = if (dynamic) |dyn| dyn.refresh != null else false;
     const has_mcp_connect = if (dynamic) |dyn| dyn.connect != null else false;
     const has_transcription_models = self.canSwitchTranscriptionModel();
+    const has_complete = reg.hasCompletableAttachment();
     if (self.selectionOf(agent).isNone()) {
         if (self.functions > 0) {
             buffer[count] = actions.interrupt;
@@ -3486,6 +3522,10 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         }
         if (self.requested.available()) |convert| {
             buffer[count] = convert;
+            count += 1;
+        }
+        if (has_complete) {
+            buffer[count] = actions.complete;
             count += 1;
         }
         if (!self.tree.subtreeQuiescent(agent.number)) {
@@ -3525,6 +3565,10 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
     }
     if (self.requested.available()) |convert| {
         buffer[count] = convert;
+        count += 1;
+    }
+    if (has_complete) {
+        buffer[count] = actions.complete;
         count += 1;
     }
     if (!self.tree.subtreeQuiescent(agent.number)) {
@@ -3825,6 +3869,9 @@ fn runNamedAction(
     if (std.mem.eql(u8, name, actions.convert.name)) {
         return self.convertBlock(agent, args_json, reply orelse return .unknown);
     }
+    if (std.mem.eql(u8, name, actions.complete.name)) {
+        return self.startComplete(agent, args_json, reply orelse return .unknown);
+    }
     if (std.mem.eql(u8, name, actions.set_transcription_model.name)) {
         return self.setTranscriptionModel(args_json);
     }
@@ -4014,6 +4061,64 @@ fn runMcpAction(self: *Loop, kind: Core.McpTask.Kind, dyn: Dynamic, server: ?[]u
 }
 
 const max_transcribe_workers: u32 = 4;
+const max_complete_workers: u32 = 8;
+
+fn startComplete(self: *Loop, agent: *const Node, args_json: []const u8, reply: Reply) ActionRun {
+    const core = self.core;
+    if (args_json.len == 0) return .invalid;
+    const parsed = std.json.parseFromSlice(
+        actions.CompleteArgs,
+        core.gpa,
+        args_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch return .invalid;
+    defer parsed.deinit();
+    if (parsed.value.provider.len == 0) return .invalid;
+    const entry = core.currentRegistry().attachmentProvider(parsed.value.provider) orelse return .unknown;
+    if (entry.complete == null) return .unknown;
+    if (self.complete_workers >= max_complete_workers) return .busy;
+    const task = createCompleteTask(core, agent, entry, parsed.value.query, &self.complete_abort, reply) catch
+        return .busy;
+    self.workers.start(core.io, Core.runComplete, .{ core, task }) catch {
+        const done = task.done;
+        task.deinit(core.gpa);
+        core.cancelActionDone(done);
+        return .busy;
+    };
+    self.complete_workers += 1;
+    return .pending;
+}
+
+fn createCompleteTask(
+    core: *Core,
+    agent: *const Node,
+    entry: *const AttachmentProvider,
+    query: []const u8,
+    abort: *const Latch,
+    reply: Reply,
+) Allocator.Error!*Core.CompleteTask {
+    const gpa = core.gpa;
+    const done = try core.actionDoneComplete(reply);
+    errdefer core.cancelActionDone(done);
+    const query_copy = try gpa.dupe(u8, query);
+    errdefer gpa.free(query_copy);
+    const task = try gpa.create(Core.CompleteTask);
+    errdefer gpa.destroy(task);
+    task.* = .{
+        .entry = entry,
+        .query = query_copy,
+        .about_arena = .init(gpa),
+        .abort = abort,
+        .done = done,
+    };
+    errdefer task.about_arena.deinit();
+    const session = switch (agent.session.state) {
+        .owned => |s| s,
+        .borrowed => return task,
+    };
+    task.about = try session.metadata().dupe(task.about_arena.allocator());
+    return task;
+}
 
 /// Whether a transcription model other than the active one can be selected.
 fn canSwitchTranscriptionModel(self: *Loop) bool {
@@ -4764,6 +4869,11 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     if (self.refreshCustomActions()) {
         all = self.tree.iterate();
         while (all.next()) |agent| self.sendActions(agent);
+    }
+    if (self.refreshAttachmentProviders()) {
+        if (deep.dupe(core.gpa, self.attachment_providers)) |list| {
+            self.send(.{ .attachment_providers = list });
+        } else |_| self.lose(self.rootAgent(), .actions);
     }
     if (Vars.diff(core.gpa, old_vars, core.currentVars())) |changed| {
         if (changed.len > 0) self.send(.{ .vars = .{ .text = changed } }) else core.gpa.free(changed);
@@ -7947,6 +8057,7 @@ fn stop(self: *Loop) void {
     self.change_dir_abort.set(core.io);
     self.session_start_abort.set(core.io);
     self.transcribe_abort.set(core.io);
+    self.complete_abort.set(core.io);
     self.search_abort.set(core.io);
     self.replay_abort.set(core.io);
     self.surface_view_abort.set(core.io);

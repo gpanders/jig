@@ -553,6 +553,8 @@ pub const Snapshot = struct {
     jobs: []const Job = &.{},
     /// Active surfaces currently in the session, in creation order.
     surfaces: []const Surface = &.{},
+    /// Registered attachment providers available for prompt completion and resolution.
+    attachment_providers: []const attachments.AttachmentProvider = &.{},
     /// Null before the first request of the session.
     usage: ?UsageReport = null,
 
@@ -873,6 +875,7 @@ pub const Event = enum {
     models,
     usage,
     actions,
+    attachment_providers,
     dialog_opened,
     dialog_closed,
     agent_started,
@@ -1358,6 +1361,8 @@ pub const Message = union(enum) {
     /// Sent on `subscribe`, after `messages_dropped`, and when they change. The
     /// actions of running calls are in `tool_started`.
     actions: []const Available,
+    /// Registered attachment providers, replacing earlier ones when extensions reload.
+    attachment_providers: []const attachments.AttachmentProvider,
     /// A semantic dialog opens and requests one reply from the user. Sent
     /// to each subscriber, and again for each open dialog when a client
     /// first subscribes. A client ignores an id that is already open.

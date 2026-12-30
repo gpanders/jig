@@ -10,6 +10,31 @@ const content = @import("content.zig");
 /// Maximum attachment occurrences accepted on a single prompt.
 pub const max_prompt_occurrences: usize = 64;
 
+/// Maximum completion candidates returned by one `complete` action call.
+pub const max_complete_items: usize = 1000;
+
+/// Maximum serialized JSON byte size accepted for one `complete` action result.
+pub const max_complete_bytes: usize = 1024 * 1024;
+
+/// Maximum literal separator strings accepted in one `complete` action result.
+pub const max_separators: usize = 32;
+
+/// Metadata describing a registered attachment provider advertised to UIs.
+pub const AttachmentProvider = struct {
+    /// Registered provider name.
+    name: []const u8,
+    /// Non-empty trigger prefix used in prompt editors (for example `@` or `#`).
+    prefix: []const u8,
+    /// Optional human-readable description shown in completion menus.
+    description: []const u8 = "",
+    /// Optional UI icon name or raw SVG string.
+    icon: ?[]const u8 = null,
+    /// Whether the provider exposes a `complete` callback.
+    can_complete: bool = false,
+    /// Whether the provider exposes a `resolve` callback.
+    can_resolve: bool = false,
+};
+
 /// Zero-based half-open UTF-8 byte range `[start, end)` into unexpanded prompt text.
 pub const ByteRange = struct {
     /// Inclusive starting byte offset.

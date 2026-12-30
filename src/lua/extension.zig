@@ -18,6 +18,7 @@ const Vars = @import("../core/Vars.zig");
 const agents = @import("../prompt/agents.zig");
 const system_prompt = @import("../prompt/prompt.zig");
 const actions = @import("../protocol/actions.zig");
+const attachments = @import("../protocol/attachments.zig");
 const dialogs = @import("../protocol/dialog.zig");
 const Ended = @import("../protocol/Ended.zig");
 const meter = @import("../protocol/meter.zig");
@@ -1096,6 +1097,12 @@ pub const Host = struct {
         registerFunctions(state, self, .{.{ "__call", tool }});
         _ = c.lua_setmetatable(state, -2);
         c.lua_setfield(state, -2, "tool");
+        c.lua_createtable(state, 0, 1);
+        registerFunctions(state, self, .{.{ "get", attachmentGet }});
+        c.lua_createtable(state, 0, 1);
+        registerFunctions(state, self, .{.{ "__call", attachment }});
+        _ = c.lua_setmetatable(state, -2);
+        c.lua_setfield(state, -2, "attachment");
         lua.pushJsonTable(state);
         c.lua_setfield(state, -2, "json");
         c.lua_createtable(state, 0, ui_functions.len + 1);
@@ -6832,6 +6839,277 @@ const ConverterFields = struct {
     };
 };
 
+const LuaAttachment = struct {
+    host: *Host,
+    name: []const u8,
+    complete_ref: ?c_int = null,
+    resolve_ref: ?c_int = null,
+    base: ?*const registry.AttachmentProvider = null,
+};
+
+const AttachmentFields = struct {
+    extends: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    prefix: ?[]const u8 = null,
+    description: ?lua.Text = null,
+    icon: ?ToolFields.Icon = null,
+    complete: ?OptionalFunction = null,
+    resolve: ?OptionalFunction = null,
+
+    const OptionalFunction = struct {
+        func: ?lua.Function,
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) OptionalFunction {
+            switch (c.lua_type(reader.state, index)) {
+                c.LUA_TFUNCTION => return .{ .func = reader.value(lua.Function, path, index) },
+                c.LUA_TBOOLEAN => if (!reader.value(bool, path, index)) return .{ .func = null },
+                else => {},
+            }
+            reader.mustBe(path, "a function or false");
+        }
+    };
+};
+
+fn validAttachmentPrefix(prefix: []const u8) bool {
+    if (prefix.len == 0) return false;
+    for (prefix) |byte| {
+        if (byte <= 0x20 or byte == 0x7f) return false;
+    }
+    return true;
+}
+
+fn attachment(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    c.lua_remove(state, 1);
+    const host = Host.of(state);
+    const builder = host.builder orelse lua.raise(state, "jig.attachment: only available during init", .{});
+    const arena = host.kept.allocator();
+    const fields = lua.read(state, AttachmentFields, arena, 1, .{ .call = "jig.attachment" });
+    const base: ?*const registry.AttachmentProvider = if (fields.extends) |extends_name|
+        builder.attachmentProvider(extends_name) orelse
+            lua.raise(state, "jig.attachment: unknown provider '{s}'", .{extends_name})
+    else
+        null;
+    const name = fields.name orelse if (base) |b| b.name else lua.raise(state, "jig.attachment: name is required", .{});
+    if (!protocol.isNameSegment(name)) {
+        lua.raise(state, "jig.attachment: invalid name '{s}'", .{name});
+    }
+    const prefix = if (fields.prefix) |p|
+        p
+    else if (base) |b|
+        b.prefix
+    else
+        lua.raise(state, "jig.attachment: prefix is required", .{});
+    if (!validAttachmentPrefix(prefix)) {
+        lua.raise(state, "jig.attachment: invalid prefix '{s}'", .{prefix});
+    }
+    const replace = if (base) |b| std.mem.eql(u8, name, b.name) else false;
+    const built = buildAttachmentProvider(state, arena, host, fields, base, name, prefix);
+    _ = builder.registerAttachmentProvider(built, replace) catch |err| switch (err) {
+        error.OutOfMemory => outOfMemory(state),
+        error.DuplicateName => lua.raise(state, "jig.attachment: provider '{s}' is already registered", .{name}),
+        error.DuplicatePrefix => lua.raise(state, "jig.attachment: prefix '{s}' is already registered", .{prefix}),
+    };
+    return 0;
+}
+
+fn buildAttachmentProvider(
+    state: State,
+    arena: Allocator,
+    host: *Host,
+    fields: AttachmentFields,
+    base: ?*const registry.AttachmentProvider,
+    name: []const u8,
+    prefix: []const u8,
+) registry.AttachmentProvider {
+    const complete_ref = if (fields.complete) |f| refOf(f.func) else null;
+    const resolve_ref = if (fields.resolve) |f| refOf(f.func) else null;
+    const complete_fn: @FieldType(registry.AttachmentProvider, "complete") = if (fields.complete != null)
+        (if (complete_ref != null) &completeWithLua else null)
+    else if (base) |b| b.complete else null;
+    const resolve_fn: @FieldType(registry.AttachmentProvider, "resolve") = if (fields.resolve != null)
+        (if (resolve_ref != null) &resolveStub else null)
+    else if (base) |b| b.resolve else null;
+    if (complete_fn == null and resolve_fn == null) {
+        lua.raise(state, "jig.attachment: complete or resolve is required", .{});
+    }
+    const kept = arena.create(LuaAttachment) catch outOfMemory(state);
+    kept.* = .{
+        .host = host,
+        .name = name,
+        .complete_ref = if (complete_ref != null)
+            complete_ref
+        else if (fields.complete == null)
+            inheritedLuaRef(base, true)
+        else
+            null,
+        .resolve_ref = if (resolve_ref != null)
+            resolve_ref
+        else if (fields.resolve == null)
+            inheritedLuaRef(base, false)
+        else
+            null,
+        .base = base,
+    };
+    const complete_ctx: ?*anyopaque = if (complete_fn == completeWithLua)
+        kept
+    else if (base) |b| b.complete_ctx else null;
+    const resolve_ctx: ?*anyopaque = if (resolve_fn == resolveStub)
+        kept
+    else if (base) |b| b.resolve_ctx else null;
+    return .{
+        .name = name,
+        .prefix = prefix,
+        .description = if (fields.description) |d| d.text else if (base) |b| b.description else "",
+        .icon = if (fields.icon) |ic| ic.name else if (base) |b| b.icon else null,
+        .complete_ctx = complete_ctx,
+        .resolve_ctx = resolve_ctx,
+        .base = base,
+        .complete = complete_fn,
+        .resolve = resolve_fn,
+    };
+}
+
+fn inheritedLuaRef(base: ?*const registry.AttachmentProvider, comptime is_complete: bool) ?c_int {
+    const b = base orelse return null;
+    if (is_complete) {
+        if (b.complete != completeWithLua) return null;
+        const la = luaAttachmentOf(b.complete_ctx) orelse return null;
+        return la.complete_ref;
+    }
+    if (b.resolve != resolveStub) return null;
+    const la = luaAttachmentOf(b.resolve_ctx) orelse return null;
+    return la.resolve_ref;
+}
+
+fn luaAttachmentOf(ctx: ?*anyopaque) ?*const LuaAttachment {
+    const raw = ctx orelse return null;
+    return @ptrCast(@alignCast(raw));
+}
+
+fn resolveStub(
+    _: ?*anyopaque,
+    _: Allocator,
+    _: tools.Context.Metadata,
+    _: []const u8,
+    _: ?*const Latch,
+    _: *registry.Diagnostics,
+) anyerror!registry.ResolvedAttachment {
+    return error.Unsupported;
+}
+
+fn attachmentGet(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    const host = Host.of(state);
+    const name = lua.string(state, 1) orelse lua.raise(state, "jig.attachment.get: name must be a string", .{});
+    const entry = if (host.builder) |builder|
+        builder.attachmentProvider(name)
+    else if (host.tool_registry) |reg|
+        reg.attachmentProvider(name)
+    else
+        null;
+    const found = entry orelse {
+        c.lua_pushnil(state);
+        return 1;
+    };
+    c.lua_createtable(state, 0, 6);
+    setString(state, "name", found.name);
+    setString(state, "prefix", found.prefix);
+    setString(state, "description", found.description);
+    if (found.icon) |icon| setString(state, "icon", icon);
+    if (found.complete != null) {
+        c.lua_pushlightuserdata(state, host);
+        c.lua_pushlightuserdata(state, @constCast(found));
+        c.lua_pushcclosure(state, attachmentBaseComplete, 2);
+        c.lua_setfield(state, -2, "complete");
+    }
+    if (found.resolve != null) {
+        c.lua_pushlightuserdata(state, host);
+        c.lua_pushlightuserdata(state, @constCast(found));
+        c.lua_pushcclosure(state, attachmentBaseResolve, 2);
+        c.lua_setfield(state, -2, "resolve");
+    }
+    return 1;
+}
+
+fn attachmentBaseComplete(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    const host_raw = c.lua_touserdata(state, c.lua_upvalueindex(1)) orelse return 0;
+    const entry_raw = c.lua_touserdata(state, c.lua_upvalueindex(2)) orelse return 0;
+    const host: *Host = @ptrCast(@alignCast(host_raw));
+    const entry: *const registry.AttachmentProvider = @ptrCast(@alignCast(entry_raw));
+    const complete_fn = entry.complete orelse lua.raise(state, "attachment '{s}' has no complete callback", .{
+        entry.name,
+    });
+    if (complete_fn == completeWithLua) {
+        const la = luaAttachmentOf(entry.complete_ctx) orelse lua.raise(state, "attachment '{s}' missing context", .{
+            entry.name,
+        });
+        const ref = la.complete_ref orelse lua.raise(state, "attachment '{s}' has no complete callback", .{
+            entry.name,
+        });
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, ref);
+        c.lua_pushvalue(state, 1);
+        c.lua_pushvalue(state, 2);
+        c.lua_callk(state, 2, 1, 0, null);
+        return 1;
+    }
+    var len: usize = 0;
+    const query = c.luaL_checklstring(state, 2, &len)[0..len];
+    var diagnostics: registry.Diagnostics = .{};
+    const arena = host.jobArena();
+    const res = complete_fn(entry.complete_ctx, arena, .{}, query, null, &diagnostics) catch |err| {
+        const detail = diagnostics.message();
+        lua.raise(state, "{s}", .{if (detail.len > 0) detail else @errorName(err)});
+    };
+    pushCompleteResult(state, res);
+    return 1;
+}
+
+fn attachmentBaseResolve(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    const entry_raw = c.lua_touserdata(state, c.lua_upvalueindex(2)) orelse return 0;
+    const entry: *const registry.AttachmentProvider = @ptrCast(@alignCast(entry_raw));
+    const resolve_fn = entry.resolve orelse lua.raise(state, "attachment '{s}' has no resolve callback", .{
+        entry.name,
+    });
+    if (resolve_fn == resolveStub) {
+        const la = luaAttachmentOf(entry.resolve_ctx) orelse lua.raise(state, "attachment '{s}' missing context", .{
+            entry.name,
+        });
+        const ref = la.resolve_ref orelse lua.raise(state, "attachment '{s}' has no resolve callback", .{
+            entry.name,
+        });
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, ref);
+        c.lua_pushvalue(state, 1);
+        c.lua_pushvalue(state, 2);
+        c.lua_callk(state, 2, 1, 0, null);
+        return 1;
+    }
+    lua.raise(state, "attachment '{s}': direct resolve is not available yet", .{entry.name});
+}
+
+fn pushCompleteResult(state: State, res: registry.CompleteResult) void {
+    c.lua_createtable(state, 0, 3);
+    c.lua_createtable(state, @intCast(res.items.len), 0);
+    for (res.items, 0..) |item, i| {
+        c.lua_createtable(state, 0, 4);
+        setString(state, "value", item.value);
+        if (item.label) |label| setString(state, "label", label);
+        if (item.description) |desc| setString(state, "description", desc);
+        if (item.icon) |icon| setString(state, "icon", icon);
+        c.lua_rawseti(state, -2, @intCast(i + 1));
+    }
+    c.lua_setfield(state, -2, "items");
+    if (res.separators.len > 0) {
+        setStrings(state, "separators", res.separators);
+    }
+    if (res.incomplete) {
+        c.lua_pushboolean(state, 1);
+        c.lua_setfield(state, -2, "incomplete");
+    }
+}
+
 fn registerConverter(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -7394,6 +7672,8 @@ const HookRun = struct {
     surface_view: ?registry.SurfaceViewChange = null,
     converter_input: ?registry.Converter.Input = null,
     converter_output: ?registry.Converter.Output = null,
+    complete_query: ?[]const u8 = null,
+    complete_output: registry.CompleteResult = .{},
     reason: ?[]const u8 = null,
     work_end: agents.WorkEnd = .completed,
     wait: ?u32 = null,
@@ -7884,6 +8164,101 @@ const HookRun = struct {
         self.converter_output = .{ .mime = out_mime, .path = self.dupe(state, out_path) };
     }
 
+    fn completeStart(self: *HookRun, state: State) u16 {
+        const query = self.complete_query orelse "";
+        self.function(state);
+        lua.pushString(state, query);
+        return 2;
+    }
+
+    fn completeFinish(self: *HookRun, state: State, results: c_int) void {
+        keepFirst(state, results);
+        const parsed = lua.read(state, CompleteOutput, self.arena, -1, .{ .call = "complete" });
+        const items = self.arena.alloc(registry.CompleteItem, parsed.items.len) catch outOfMemory(state);
+        for (parsed.items, items) |src, *dst| dst.* = src.item;
+        const out: registry.CompleteResult = .{
+            .items = items,
+            .separators = parsed.separators,
+            .incomplete = parsed.incomplete,
+        };
+        checkCompleteSize(state, self.arena, out);
+        self.complete_output = out;
+    }
+
+    const CompleteOutput = struct {
+        items: []const Item = &.{},
+        separators: []const []const u8 = &.{},
+        incomplete: bool = false,
+
+        const TableItem = struct {
+            value: []const u8,
+            label: ?[]const u8 = null,
+            description: ?[]const u8 = null,
+            icon: ?[]const u8 = null,
+
+            pub fn check(val: TableItem) ?[]const u8 {
+                return if (val.value.len == 0) "value must not be empty" else null;
+            }
+        };
+
+        const Item = struct {
+            item: registry.CompleteItem,
+
+            pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Item {
+                return switch (c.lua_type(reader.state, index)) {
+                    c.LUA_TSTRING => {
+                        const value = reader.value([]const u8, path, index);
+                        if (value.len == 0) reader.fail("{f}: value must not be empty", .{path.*});
+                        return .{ .item = .{ .value = value } };
+                    },
+                    c.LUA_TTABLE => {
+                        const read = reader.value(TableItem, path, index);
+                        return .{ .item = .{
+                            .value = read.value,
+                            .label = read.label,
+                            .description = read.description,
+                            .icon = read.icon,
+                        } };
+                    },
+                    else => reader.mustBe(path, "a string or a table"),
+                };
+            }
+        };
+
+        const Envelope = struct {
+            items: []const Item = &.{},
+            separators: []const []const u8 = &.{},
+            incomplete: bool = false,
+
+            pub fn check(val: Envelope) ?[]const u8 {
+                if (val.items.len > attachments.max_complete_items) return "too many candidates";
+                if (val.separators.len > attachments.max_separators) return "too many separators";
+                for (val.separators) |sep| if (sep.len == 0) return "separator must not be empty";
+                return null;
+            }
+        };
+
+        pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) CompleteOutput {
+            const state = reader.state;
+            if (c.lua_type(state, index) != c.LUA_TTABLE) reader.mustBe(path, "a table");
+            if (c.lua_rawlen(state, index) > 0) {
+                const items = reader.value([]const Item, path, index);
+                if (items.len > attachments.max_complete_items) reader.fail("{f}: too many candidates", .{path.*});
+                return .{ .items = items };
+            }
+            const env = reader.value(Envelope, path, index);
+            return .{ .items = env.items, .separators = env.separators, .incomplete = env.incomplete };
+        }
+    };
+
+    fn checkCompleteSize(state: State, arena: Allocator, out: registry.CompleteResult) void {
+        const json = std.json.Stringify.valueAlloc(arena, out, .{ .emit_null_optional_fields = false }) catch
+            outOfMemory(state);
+        if (json.len > attachments.max_complete_bytes) {
+            lua.raise(state, "complete: result exceeds maximum size", .{});
+        }
+    }
+
     /// Keeps a returned string as the prompt that continues the turn.
     fn promptFinish(self: *HookRun, state: State, results: c_int) void {
         keepFirst(state, results);
@@ -8315,6 +8690,32 @@ fn convertWithLua(
     };
     try run.run(HookRun.converterStart, HookRun.converterFinish);
     return run.converter_output;
+}
+
+fn completeWithLua(
+    ctx: ?*anyopaque,
+    arena: Allocator,
+    about: tools.Context.Metadata,
+    query: []const u8,
+    abort: ?*const Latch,
+    diagnostics: *registry.Diagnostics,
+) anyerror!registry.CompleteResult {
+    const la = luaAttachmentOf(ctx) orelse return error.Unsupported;
+    const hook: LuaHook = .{
+        .host = la.host,
+        .name = la.name,
+        .function = la.complete_ref orelse return error.Unsupported,
+    };
+    var run: HookRun = .{
+        .hook = &hook,
+        .arena = arena,
+        .diagnostics = diagnostics,
+        .about = about,
+        .run_abort = abort,
+        .complete_query = query,
+    };
+    try run.run(HookRun.completeStart, HookRun.completeFinish);
+    return run.complete_output;
 }
 
 const NotifyLevel = enum { info, warning, @"error" };
@@ -14965,6 +15366,172 @@ test "jig.converter validates from" {
             \\  assert(not ok and err:find(case[2], 1, true), tostring(err) .. " / " .. case[2])
             \\end
         );
+    }
+}
+
+test "jig.attachment validates registration, extends inheritance, wrapping, and collisions" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\resolves = 0
+            \\jig.attachment {
+            \\  name = "task",
+            \\  prefix = "#",
+            \\  description = "Tasks",
+            \\  icon = "file",
+            \\  complete = function(_, query)
+            \\    if query == "jig-ui/" then
+            \\      return {
+            \\        items = { { value = "jig-ui/T-210", label = "T-210", description = "Spec" } },
+            \\        separators = { "/" },
+            \\      }
+            \\    end
+            \\    return { "jig-ui/" }
+            \\  end,
+            \\  resolve = function(_, value)
+            \\    resolves = resolves + 1
+            \\    return "resolved:" .. value
+            \\  end,
+            \\}
+            \\jig.attachment { name = "only_complete", prefix = "!", complete = function() return {} end }
+            \\jig.attachment { name = "only_resolve", prefix = "~", resolve = function(_, v) return v end }
+            \\assert(jig.attachment.get("missing") == nil)
+            \\local orig = jig.attachment.get("task")
+            \\assert(orig ~= nil and orig.name == "task" and orig.prefix == "#" and orig.icon == "file")
+            \\jig.attachment {
+            \\  extends = "task",
+            \\  description = "Wrapped tasks",
+            \\  complete = function(ctx, query)
+            \\    local base = orig.complete(ctx, query)
+            \\    if query == "" then return { "wrapped", table.unpack(base) } end
+            \\    return base
+            \\  end,
+            \\}
+            \\jig.attachment { extends = "task", name = "issue", prefix = "&" }
+            \\local function fail(spec, needle)
+            \\  local ok, err = pcall(jig.attachment, spec)
+            \\  assert(not ok and tostring(err):find(needle, 1, true), tostring(err) .. " / " .. needle)
+            \\end
+            \\fail({ name = "none", prefix = "%" }, "complete or resolve is required")
+            \\fail({ name = "bad_prefix", prefix = "", complete = function() return {} end }, "invalid prefix")
+            \\fail({ name = "ws_prefix", prefix = "a b", complete = function() return {} end }, "invalid prefix")
+            \\fail({ name = "BadName", prefix = "$", complete = function() return {} end }, "invalid name")
+            \\fail({ name = "task", prefix = "^", complete = function() return {} end }, "already registered")
+            \\fail({ name = "dup", prefix = "#", complete = function() return {} end }, "already registered")
+            \\fail({ extends = "missing", name = "x", prefix = "x" }, "unknown provider")
+            \\fail({ extends = "task", name = "dup_ext" }, "already registered")
+            \\fail({ extends = "only_complete", complete = false }, "complete or resolve is required")
+            \\jig.attachment { extends = "task", name = "resolve_only_ext", prefix = "+", complete = false }
+        );
+        const reg = t.builder.registry();
+        try testing.expectEqual(@as(usize, 5), reg.attachment_providers.len);
+        const task = reg.attachmentProvider("task") orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("Wrapped tasks", task.description);
+        try testing.expectEqualStrings("file", task.icon orelse "");
+        try testing.expect(task.complete != null);
+        try testing.expect(task.resolve != null);
+        const issue = reg.attachmentProvider("issue") orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("&", issue.prefix);
+        try testing.expectEqualStrings("Wrapped tasks", issue.description);
+        const ro_ext = reg.attachmentProvider("resolve_only_ext") orelse return error.TestUnexpectedResult;
+        try testing.expect(ro_ext.complete == null and ro_ext.resolve != null);
+        try t.host.freezeRegistration();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var diag: registry.Diagnostics = .{};
+        const empty = try task.complete.?(task.complete_ctx, arena_state.allocator(), .{}, "", null, &diag);
+        try testing.expectEqual(@as(usize, 2), empty.items.len);
+        try testing.expectEqualStrings("wrapped", empty.items[0].value);
+        try testing.expectEqualStrings("jig-ui/", empty.items[1].value);
+        const nested = try task.complete.?(task.complete_ctx, arena_state.allocator(), .{}, "jig-ui/", null, &diag);
+        try testing.expectEqual(@as(usize, 1), nested.items.len);
+        try testing.expectEqualStrings("jig-ui/T-210", nested.items[0].value);
+        try testing.expectEqualStrings("/", nested.separators[0]);
+        try t.loadClean("assert(resolves == 0)");
+        try t.loadClean("local ok, err = pcall(jig.attachment, { name = 'late', prefix = '^', " ++
+            "complete = function() return {} end }); assert(not ok and tostring(err):find('only available'))");
+    }
+}
+
+test "jig.attachment complete validates normalization, ordering, and budgets" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.attachment {
+            \\  name = "cases",
+            \\  prefix = "#",
+            \\  complete = function(_, q)
+            \\    if q == "empty" then return {} end
+            \\    if q == "mixed" then
+            \\      return {
+            \\        items = { "a", { value = "b", label = "B", description = "D", icon = "i" } },
+            \\        separators = { "/", "::" },
+            \\        incomplete = true,
+            \\      }
+            \\    end
+            \\    if q == "bad_type" then return "nope" end
+            \\    if q == "bad_item" then return { 123 } end
+            \\    if q == "empty_val" then return { "" } end
+            \\    if q == "empty_sep" then return { separators = { "" } } end
+            \\    if q == "unknown_key" then return { extra = true } end
+            \\    if q == "too_many" then
+            \\      local out = {}
+            \\      for i = 1, 1001 do out[i] = "x" end
+            \\      return out
+            \\    end
+            \\    if q == "too_big" then
+            \\      local big = string.rep("x", 4000)
+            \\      local out = {}
+            \\      for i = 1, 300 do out[i] = big end
+            \\      return out
+            \\    end
+            \\    if q == "too_many_seps" then
+            \\      local seps = {}
+            \\      for i = 1, 33 do seps[i] = "/" end
+            \\      return { separators = seps }
+            \\    end
+            \\    error("boom")
+            \\  end,
+            \\}
+        );
+        const entry = t.builder.registry().attachmentProvider("cases") orelse return error.TestUnexpectedResult;
+        try t.host.freezeRegistration();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var diag: registry.Diagnostics = .{};
+
+        const empty = try entry.complete.?(entry.complete_ctx, arena, .{}, "empty", null, &diag);
+        try testing.expectEqual(@as(usize, 0), empty.items.len);
+        const mixed = try entry.complete.?(entry.complete_ctx, arena, .{}, "mixed", null, &diag);
+        try testing.expectEqual(@as(usize, 2), mixed.items.len);
+        try testing.expectEqualStrings("a", mixed.items[0].value);
+        try testing.expectEqualStrings("B", mixed.items[1].label orelse "");
+        try testing.expectEqual(@as(usize, 2), mixed.separators.len);
+        try testing.expect(mixed.incomplete);
+
+        const bad = [_][]const u8{
+            "bad_type", "bad_item", "empty_val", "empty_sep", "unknown_key", "too_many", "too_big", "too_many_seps",
+            "err",
+        };
+        for (bad) |query| {
+            diag = .{};
+            try testing.expectError(
+                error.Lua,
+                entry.complete.?(entry.complete_ctx, arena, .{}, query, null, &diag),
+            );
+            try testing.expect(diag.message().len > 0);
+        }
     }
 }
 

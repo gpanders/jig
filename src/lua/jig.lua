@@ -355,6 +355,43 @@ jig.tool.namespaces = {}
 ---@param converter jig.Converter
 function jig.converter(converter) end
 
+---@class jig.AttachmentItem Normalized or returned completion candidate.
+---@field value string Full value without the trigger prefix.
+---@field label? string Optional primary label shown in the completion menu.
+---@field description? string Optional secondary description shown alongside the label.
+---@field icon? string Optional UI icon name or raw SVG string.
+
+---@class jig.AttachmentCompletion Completion result returned by `complete(ctx, query)`.
+---@field items? (string|jig.AttachmentItem)[] Ordered completion candidates.
+---@field separators? string[] Literal separators for this list. The UI filters after the last separator.
+---@field incomplete? boolean Request another search after typing pauses.
+
+---@class jig.AttachmentProvider Attachment provider registered with `jig.attachment`.
+---@field extends? string Existing provider name to inherit from.
+---@field name? string Provider name (lowercase letters, digits, and underscores). Defaults to `extends` when omitted.
+---@field prefix? string Trigger prefix without whitespace or control characters. Defaults to `extends` when omitted.
+---@field description? string Optional description shown in completion menus.
+---@field icon? string|false Optional UI icon name or raw SVG string, or `false` to clear.
+---@field complete? (fun(ctx: jig.Context, query: string): (string|jig.AttachmentItem)[]|jig.AttachmentCompletion)|false Completion callback, or `false` to clear an inherited callback.
+---@field resolve? (fun(ctx: jig.Context, value: string): string|table)|false Reference resolution callback, or `false` to clear an inherited callback.
+
+---@class jig.AttachmentHandle Handle returned by `jig.attachment.get(name)`.
+---@field name string Provider name.
+---@field prefix string Trigger prefix.
+---@field description string Provider description.
+---@field icon? string Optional icon name or raw SVG string.
+---@field complete? fun(ctx: jig.Context, query: string): (string|jig.AttachmentItem)[]|jig.AttachmentCompletion Captured original `complete` callback.
+---@field resolve? fun(ctx: jig.Context, value: string): string|table Captured original `resolve` callback.
+
+---@class jig.AttachmentRegistration
+---@overload fun(provider: jig.AttachmentProvider)
+jig.attachment = {}
+
+---Returns a handle to a registered attachment provider captured at call time, or `nil` if unknown.
+---@param name string
+---@return jig.AttachmentHandle?
+function jig.attachment.get(name) end
+
 ---Adds a hook during init. Hooks run in registration order. Mutate `event` to
 ---change the outcome; each hook gets the changes from earlier hooks.
 ---

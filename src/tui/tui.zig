@@ -1453,6 +1453,7 @@ pub const Tui = struct {
                 .job_ended,
                 .job_removed,
                 .vars,
+                .attachment_providers,
                 .agent_vars,
                 .prompts_returned,
                 .ui_options,
@@ -1856,6 +1857,9 @@ pub const Tui = struct {
                         defer self.gpa.free(json.text);
                         try self.useVars(&self.vars, json.text);
                     },
+                    .attachment_providers => |list| {
+                        owned.deinit(self.gpa, list);
+                    },
                     .agent_vars => |json| {
                         defer self.gpa.free(json.text);
                         try self.useVars(&feed.vars, json.text);
@@ -1984,6 +1988,7 @@ pub const Tui = struct {
                     .selection,
                     .models,
                     .vars,
+                    .attachment_providers,
                     .agent_updated,
                     .agent_removed,
                     .job_started,

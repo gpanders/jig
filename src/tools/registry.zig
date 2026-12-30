@@ -10,6 +10,8 @@ const Locked = @import("../base/locked.zig").Locked;
 const trace = @import("../base/trace.zig");
 const agents = @import("../prompt/agents.zig");
 const system_prompt = @import("../prompt/prompt.zig");
+const actions = @import("../protocol/actions.zig");
+const attachments = @import("../protocol/attachments.zig");
 const provider = @import("../providers/provider.zig");
 const tools = @import("tools.zig");
 const Tool = tools.Tool;
@@ -185,6 +187,62 @@ pub const Converter = struct {
     }
 };
 
+/// Normalized completion candidate returned by an attachment provider.
+pub const CompleteItem = actions.CompleteItem;
+
+/// Normalized completion response returned by an attachment provider.
+pub const CompleteResult = actions.CompleteResult;
+
+/// Captured content and optional UI presentation returned by an attachment resolver.
+pub const ResolvedAttachment = struct {
+    content: attachments.ResolvedReference.Content,
+    display: ?[]const u8 = null,
+    mime: ?[]const u8 = null,
+    icon: ?[]const u8 = null,
+    summary: ?tools.content.Block = null,
+    body: tools.content.Body = &.{},
+    file: ?tools.content.File = null,
+    path_only: bool = false,
+};
+
+/// Registered prompt completion and reference resolution provider.
+pub const AttachmentProvider = struct {
+    name: []const u8,
+    prefix: []const u8,
+    description: []const u8 = "",
+    icon: ?[]const u8 = null,
+    complete_ctx: ?*anyopaque = null,
+    resolve_ctx: ?*anyopaque = null,
+    base: ?*const AttachmentProvider = null,
+    complete: ?*const fn (
+        ctx: ?*anyopaque,
+        arena: Allocator,
+        run: tools.Context.Metadata,
+        query: []const u8,
+        abort: ?*const Latch,
+        diagnostics: *Diagnostics,
+    ) anyerror!CompleteResult = null,
+    resolve: ?*const fn (
+        ctx: ?*anyopaque,
+        arena: Allocator,
+        run: tools.Context.Metadata,
+        value: []const u8,
+        abort: ?*const Latch,
+        diagnostics: *Diagnostics,
+    ) anyerror!ResolvedAttachment = null,
+
+    pub fn advertised(self: AttachmentProvider) attachments.AttachmentProvider {
+        return .{
+            .name = self.name,
+            .prefix = self.prefix,
+            .description = self.description,
+            .icon = self.icon,
+            .can_complete = self.complete != null,
+            .can_resolve = self.resolve != null,
+        };
+    }
+};
+
 /// Lifecycle hook with optional callbacks. Errors emit a notice using
 /// `Diagnostics` (omitted for `tool_call` and `tool_result` to avoid leaking
 /// tool data). A failing `tool_call` blocks the call; a failing `tool_result`
@@ -322,6 +380,7 @@ pub const Registry = struct {
     tools: Tools,
     hooks: []const Hook = &.{},
     converters: []const Converter = &.{},
+    attachment_providers: []const *const AttachmentProvider = &.{},
     /// Listed after `tools`. Static entries in `tools` take precedence on name collision.
     dynamic: ?Dynamic = null,
 
@@ -955,6 +1014,63 @@ pub const Registry = struct {
         return false;
     }
 
+    /// Returns the registered attachment provider with `name`, or null.
+    pub fn attachmentProvider(self: *const Registry, name: []const u8) ?*const AttachmentProvider {
+        for (self.attachment_providers) |entry| {
+            if (std.mem.eql(u8, entry.name, name)) return entry;
+        }
+        return null;
+    }
+
+    /// Returns whether at least one registered attachment provider implements `complete`.
+    pub fn hasCompletableAttachment(self: *const Registry) bool {
+        for (self.attachment_providers) |entry| {
+            if (entry.complete != null) return true;
+        }
+        return false;
+    }
+
+    /// Allocates advertised protocol metadata for all registered attachment providers.
+    pub fn advertisedAttachments(
+        self: *const Registry,
+        gpa: Allocator,
+    ) Allocator.Error![]const attachments.AttachmentProvider {
+        if (self.attachment_providers.len == 0) return &.{};
+        const out = try gpa.alloc(attachments.AttachmentProvider, self.attachment_providers.len);
+        var built: usize = 0;
+        errdefer {
+            for (out[0..built]) |entry| {
+                gpa.free(entry.name);
+                gpa.free(entry.prefix);
+                if (entry.description.len > 0) gpa.free(entry.description);
+                if (entry.icon) |icon| gpa.free(icon);
+            }
+            gpa.free(out);
+        }
+        for (self.attachment_providers) |entry| {
+            const name = try gpa.dupe(u8, entry.name);
+            errdefer gpa.free(name);
+            const prefix = try gpa.dupe(u8, entry.prefix);
+            errdefer gpa.free(prefix);
+            const description: []const u8 = if (entry.description.len > 0)
+                try gpa.dupe(u8, entry.description)
+            else
+                "";
+            errdefer if (description.len > 0) gpa.free(description);
+            const icon: ?[]const u8 = if (entry.icon) |raw| try gpa.dupe(u8, raw) else null;
+            out[built] = .{
+                .name = name,
+                .prefix = prefix,
+                .description = description,
+                .icon = icon,
+                .can_complete = entry.complete != null,
+                .can_resolve = entry.resolve != null,
+            };
+            built += 1;
+        }
+        return out;
+    }
+
     /// Runs `entry` when it matches. A failure emits a notice and returns null.
     pub fn runConverter(
         entry: *const Converter,
@@ -1171,13 +1287,14 @@ pub const Registry = struct {
         sink.send(sink.ctx, .err, writer.buffered());
     }
 
-    /// Collects tools, hooks, and converters (seeded with built-ins). Uses `arena` for
-    /// storage; registered values must outlive the built `Registry`.
+    /// Collects tools, hooks, converters, and attachment providers (seeded with built-ins).
+    /// Uses `arena` for storage; registered values must outlive the built `Registry`.
     pub const Builder = struct {
         arena: Allocator,
         tools: Tools = .empty,
         hooks: std.ArrayList(Hook) = .empty,
         converters: std.ArrayList(Converter) = .empty,
+        attachment_providers: std.ArrayList(*const AttachmentProvider) = .empty,
 
         pub fn init(arena: Allocator) Allocator.Error!Builder {
             return .{ .arena = arena, .tools = (try builtin(arena)).tools };
@@ -1207,12 +1324,54 @@ pub const Registry = struct {
             try self.converters.append(self.arena, added);
         }
 
+        pub fn attachmentProvider(self: *const Builder, name: []const u8) ?*const AttachmentProvider {
+            for (self.attachment_providers.items) |entry| {
+                if (std.mem.eql(u8, entry.name, name)) return entry;
+            }
+            return null;
+        }
+
+        pub fn attachmentProviderByPrefix(self: *const Builder, prefix: []const u8) ?*const AttachmentProvider {
+            for (self.attachment_providers.items) |entry| {
+                if (std.mem.eql(u8, entry.prefix, prefix)) return entry;
+            }
+            return null;
+        }
+
+        /// Registers an attachment provider. Returns `DuplicateName` when `name`
+        /// already exists and `replace` is false, or `DuplicatePrefix` when
+        /// `prefix` collides with another provider.
+        pub fn registerAttachmentProvider(
+            self: *Builder,
+            added: AttachmentProvider,
+            replace: bool,
+        ) error{ OutOfMemory, DuplicateName, DuplicatePrefix }!*const AttachmentProvider {
+            var replace_index: ?usize = null;
+            for (self.attachment_providers.items, 0..) |entry, i| {
+                if (std.mem.eql(u8, entry.name, added.name)) {
+                    if (!replace) return error.DuplicateName;
+                    replace_index = i;
+                } else if (std.mem.eql(u8, entry.prefix, added.prefix)) {
+                    return error.DuplicatePrefix;
+                }
+            }
+            const kept = try self.arena.create(AttachmentProvider);
+            kept.* = added;
+            if (replace_index) |i| {
+                self.attachment_providers.items[i] = kept;
+            } else {
+                try self.attachment_providers.append(self.arena, kept);
+            }
+            return kept;
+        }
+
         /// Valid until the next registration.
         pub fn registry(self: *const Builder) Registry {
             return .{
                 .tools = self.tools,
                 .hooks = self.hooks.items,
                 .converters = self.converters.items,
+                .attachment_providers = self.attachment_providers.items,
             };
         }
     };
@@ -1887,4 +2046,67 @@ test "unicode-escaped background arguments route to background and strip the fla
 
     const refused = registry.call(ctx, arena, "fg_only", "{\"\\u0062ackground\":true,\"a\":3}");
     try testing.expect(refused.is_error);
+}
+
+fn stubComplete(
+    _: ?*anyopaque,
+    _: Allocator,
+    _: tools.Context.Metadata,
+    _: []const u8,
+    _: ?*const Latch,
+    _: *Diagnostics,
+) anyerror!CompleteResult {
+    return .{};
+}
+
+test "attachment providers enforce unique names and prefixes and allow replacement" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+
+    try testing.expect(!builder.registry().hasCompletableAttachment());
+    const first = try builder.registerAttachmentProvider(.{
+        .name = "task",
+        .prefix = "#",
+        .description = "Tasks",
+        .complete = stubComplete,
+    }, false);
+    try testing.expectError(error.DuplicateName, builder.registerAttachmentProvider(.{
+        .name = "task",
+        .prefix = "!",
+        .complete = stubComplete,
+    }, false));
+    try testing.expectError(error.DuplicatePrefix, builder.registerAttachmentProvider(.{
+        .name = "other",
+        .prefix = "#",
+        .complete = stubComplete,
+    }, false));
+    const replaced = try builder.registerAttachmentProvider(.{
+        .name = "task",
+        .prefix = "#",
+        .description = "Updated tasks",
+        .icon = "file",
+        .base = first,
+        .complete = stubComplete,
+    }, true);
+    try testing.expectEqual(first, replaced.base.?);
+    try testing.expectEqualStrings("Updated tasks", builder.registry().attachmentProvider("task").?.description);
+    try testing.expect(builder.registry().hasCompletableAttachment());
+
+    const advertised = try builder.registry().advertisedAttachments(testing.allocator);
+    defer {
+        for (advertised) |entry| {
+            testing.allocator.free(entry.name);
+            testing.allocator.free(entry.prefix);
+            if (entry.description.len > 0) testing.allocator.free(entry.description);
+            if (entry.icon) |icon| testing.allocator.free(icon);
+        }
+        testing.allocator.free(advertised);
+    }
+    try testing.expectEqual(@as(usize, 1), advertised.len);
+    try testing.expectEqualStrings("task", advertised[0].name);
+    try testing.expectEqualStrings("#", advertised[0].prefix);
+    try testing.expectEqualStrings("file", advertised[0].icon.?);
+    try testing.expect(advertised[0].can_complete);
+    try testing.expect(!advertised[0].can_resolve);
 }

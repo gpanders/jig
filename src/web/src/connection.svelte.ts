@@ -464,6 +464,7 @@ export class Connection {
         if (this.session) this.session = { ...this.session, vars: mergeVars(this.session.vars, message.params) };
         listSessions();
         break;
+      case "attachment_providers": break;
       case "action_run": this.request("action_reply", { id: message.params.id, outcome: { error: "unknown action" } }); break;
       case "action_cancel": break;
       default: console.warn("unknown message", message);

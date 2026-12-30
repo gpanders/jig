@@ -651,6 +651,79 @@ Jig keeps recent conversions in memory until the configuration is reloaded. The 
 
 When these colors change, the UI requests the conversion again.
 
+### Attachment providers (`jig.attachment`)
+
+Register prompt completion and reference resolution providers during `init.lua` with `jig.attachment`. Each provider declares a trigger `prefix` (such as `@` or `#`) and implements `complete`, `resolve`, or both. Jig advertises registered providers to attached UIs in `attach.snapshot.attachment_providers` and refreshes them with the `attachment_providers` message after an in-place reload.
+
+```lua
+jig.attachment {
+  name = "task",
+  prefix = "#",
+  description = "Tasks",
+  icon = "file",
+  complete = function(ctx, query)
+    if query == "jig-ui/" then
+      return {
+        items = {
+          { value = "jig-ui/T-210", label = "T-210", description = "Spec", icon = "file" },
+        },
+        separators = { "/" },
+      }
+    end
+    return {
+      items = { "jig-ui/" },
+      separators = { "/" },
+    }
+  end,
+  resolve = function(ctx, value)
+    return { content = "Task " .. value, mime = "text/markdown" }
+  end,
+}
+```
+
+Fields for `jig.attachment`:
+
+- `extends`: optional name of an existing registered provider. Omitted fields inherit from that provider.
+- `name`: lowercase letters, digits, and underscores. Defaults to `extends` when omitted. Using the same name as `extends` replaces that provider in place.
+- `prefix`: non-empty trigger prefix without whitespace or control characters. Defaults to `extends` when omitted. Collisions with other providers are rejected.
+- `description`: optional description shown in completion menus.
+- `icon`: optional opaque UI icon name or raw SVG string, or `false` to clear an inherited icon.
+- `complete(ctx, query)`: optional completion callback, or `false` to clear an inherited callback. Receives the extension `ctx` and the active query text excluding the trigger prefix.
+- `resolve(ctx, value)`: optional resolution callback, or `false` to clear an inherited callback. Never invoked by `complete`.
+
+At least one of `complete` or `resolve` must be present after inheritance. Registration outside `init.lua`, duplicate names (without same-name `extends`), and colliding prefixes fail immediately.
+
+Use `jig.attachment.get(name)` to capture the current provider handle before replacing it with `extends`:
+
+```lua
+local orig = jig.attachment.get("task")
+jig.attachment {
+  extends = "task",
+  complete = function(ctx, query)
+    local result = orig.complete(ctx, query)
+    return result
+  end,
+}
+```
+
+`complete(ctx, query)` returns either:
+
+- A flat list of candidates (`string` or `{ value, label?, description?, icon? }`).
+- A table `{ items?, separators?, incomplete? }`, where `separators` is a list of non-empty literal strings that trigger follow-up completion and `incomplete` marks truncated results.
+
+Limits for one `complete` result:
+
+- At most 1,000 candidates.
+- At most 32 separator strings.
+- At most 1 MiB of serialized JSON.
+
+UIs invoke completion through the hidden built-in `complete` action with `action_run`:
+
+- Request arguments: `{ provider = "<name>", query = "<text>" }`.
+- Result JSON: `{ items = [ { value, label?, description?, icon? } ], separators = [], incomplete = false }`.
+- Unknown or resolve-only providers fail with `unknown_action`. Empty or malformed arguments fail with `invalid`. Callback errors and budget violations fail with `action_failed`.
+
+
 ### Extension events
 
 Extensions can register and emit their own namespaced events with `jig.on`, `jig.emit`, and `ctx.emit`. No separate declaration step is needed.

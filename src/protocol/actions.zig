@@ -246,6 +246,20 @@ pub const convert: Available = .{
     .hidden = true,
 };
 
+/// Parameters for the built-in `complete` action.
+pub const complete_params = [_]Param{
+    .{ .name = "provider", .label = "Provider", .kind = .text },
+    .{ .name = "query", .label = "Query", .kind = .text, .required = false, .prompt = false },
+};
+/// Queries an attachment provider for completion candidates.
+pub const complete: Available = .{
+    .name = "complete",
+    .label = "Complete reference",
+    .description = "Return completion candidates from an attachment provider",
+    .params = &complete_params,
+    .hidden = true,
+};
+
 /// Arguments for the built-in `compact` action.
 pub const CompactArgs = struct {
     /// Optional custom instructions for the compaction summary.
@@ -290,6 +304,36 @@ pub const ConvertResult = struct {
     data: []const u8,
 };
 
+/// Arguments for the built-in `complete` action.
+pub const CompleteArgs = struct {
+    /// Registered attachment provider name.
+    provider: []const u8,
+    /// Active query text excluding the trigger prefix.
+    query: []const u8 = "",
+};
+
+/// One normalized completion candidate returned by `complete`.
+pub const CompleteItem = struct {
+    /// Full provider-defined reference value submitted on acceptance.
+    value: []const u8,
+    /// Optional primary label shown in the completion menu.
+    label: ?[]const u8 = null,
+    /// Optional secondary description shown alongside the label.
+    description: ?[]const u8 = null,
+    /// Optional UI icon name or raw SVG string.
+    icon: ?[]const u8 = null,
+};
+
+/// Result returned by the built-in `complete` action.
+pub const CompleteResult = struct {
+    /// Ordered completion candidates.
+    items: []const CompleteItem = &.{},
+    /// Optional literal separator strings that trigger follow-up completion.
+    separators: []const []const u8 = &.{},
+    /// Whether additional candidates were omitted due to a provider or budget limit.
+    incomplete: bool = false,
+};
+
 /// Typed arguments for built-in core actions that accept structured payloads.
 pub const CoreArgs = union(enum) {
     /// Arguments for `compact`.
@@ -302,6 +346,8 @@ pub const CoreArgs = union(enum) {
     set_transcription_model: SetTranscriptionModelArgs,
     /// Arguments for `convert`.
     convert: ConvertArgs,
+    /// Arguments for `complete`.
+    complete: CompleteArgs,
 };
 
 /// Typed return values for built-in core actions that return structured payloads.
@@ -316,6 +362,8 @@ pub const CoreResult = union(enum) {
     set_transcription_model,
     /// `convert` returns null when no converter returned a type that the UI accepts.
     convert: ?ConvertResult,
+    /// `complete` returns normalized candidates and completion metadata.
+    complete: CompleteResult,
 };
 
 /// Dispatches the functions of extension actions asynchronously.

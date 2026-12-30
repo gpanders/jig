@@ -702,6 +702,16 @@ test "every message is one line and reads back as the same message" {
                 .{ .range = null, .kind = .{ .image = .{ .media_type = "image/png", .data = "aGk=" } } },
             },
         } },
+        .{ .attachment_providers = &.{
+            .{
+                .name = "task",
+                .prefix = "#",
+                .description = "Tasks",
+                .icon = "file",
+                .can_complete = true,
+                .can_resolve = true,
+            },
+        } },
         .{ .ui_options = .{ .text = "{\"theme\":\"day\"}" } },
         .{ .restart_pending = .{ .waiting = "end of step" } },
         .{ .restart_pending = .none },

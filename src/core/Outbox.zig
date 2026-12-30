@@ -412,6 +412,7 @@ fn canDrop(tag: std.meta.Tag(Message)) bool {
         .restarting,
         .action_run,
         => false,
+        .attachment_providers,
         .replay_started,
         .replay_ended,
         .messages_dropped,
