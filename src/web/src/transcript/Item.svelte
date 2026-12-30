@@ -22,7 +22,7 @@
   {#if item.from}
     <AgentMessage {item} />
   {:else}
-    <UserPrompt {item} text={item.text} images={item.images} time={item.time} />
+    <UserPrompt {item} text={item.text} images={item.images} occurrences={item.occurrences} payloads={item.payloads} time={item.time} />
   {/if}
 {:else if item.kind === "assistant"}
   <Reply {item} />

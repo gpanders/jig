@@ -345,7 +345,10 @@ export class Workspace {
     const prompts = Object.fromEntries(
       [...this.panes].filter(([, pane]) => pane.prompt).map(([id, pane]) => [id, pane.prompt]),
     );
-    const saved = JSON.stringify({ layout: $state.snapshot(this.layout), agents, surfaces, prompts });
+    const markers = Object.fromEntries(
+      [...this.panes].filter(([, pane]) => pane.markers.length > 0).map(([id, pane]) => [id, $state.snapshot(pane.markers)]),
+    );
+    const saved = JSON.stringify({ layout: $state.snapshot(this.layout), agents, surfaces, prompts, markers });
     try {
       sessionStorage.setItem(STORAGE_KEY, saved);
       this.kept?.setItem(STORAGE_KEY, saved);
@@ -358,6 +361,7 @@ export class Workspace {
       agents: Record<string, unknown>;
       surfaces?: Record<string, unknown>;
       prompts?: Record<string, unknown>;
+      markers?: Record<string, unknown>;
     };
     try {
       saved = JSON.parse(storage.getItem(STORAGE_KEY) ?? "null");
@@ -374,6 +378,12 @@ export class Workspace {
       const pane = this.#open(rootId(saved.agents[id] as string), surface);
       const prompt = saved.prompts?.[id];
       if (typeof prompt === "string") pane.prompt = prompt;
+      const rawMarkers = saved.markers?.[id];
+      if (Array.isArray(rawMarkers)) {
+        pane.markers = rawMarkers.filter(
+          (item) => item && typeof item === "object" && "range" in item && "kind" in item,
+        );
+      }
       return [id, pane.id];
     }));
     model.renamePanes(layout, (id) => renamed.get(id)!);

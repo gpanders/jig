@@ -58,6 +58,8 @@ pub const User = struct {
     from: []const u8 = "",
     open: bool = false,
     pictures: []const ?images.Picture = &.{},
+    /// Byte range of each image in `pictures`, matching its index when positioned.
+    image_ranges: []const ?attachments.ByteRange = &.{},
     /// Number of images attached to the prompt (preserved after freeing raw image data).
     image_count: usize = 0,
 };
@@ -1671,16 +1673,49 @@ pub const Transcript = struct {
             owned.deinit(self.gpa, prompt);
         }
         try self.items.ensureUnusedCapacity(self.gpa, 1);
+        const image_ranges = try extractImageRanges(self.gpa, prompt.occurrences, prompt.payloads);
+        errdefer if (image_ranges.len > 0) self.gpa.free(image_ranges);
         self.items.appendAssumeCapacity(.{ .user = .{
             .text = prompt.text,
             .id = prompt.id,
             .time = prompt.time,
             .pictures = decoded_pictures,
+            .image_ranges = image_ranges,
             .image_count = prompt.imageCount(),
         } });
         attachments.deinitOccurrences(self.gpa, prompt.occurrences);
         attachments.deinitPayloads(self.gpa, prompt.payloads);
         self.markChangedFrom(self.items.items.len - 1);
+    }
+
+    /// Extracts ordered optional byte ranges for image payloads in `occurrences`.
+    pub fn extractImageRanges(
+        gpa: std.mem.Allocator,
+        occurrences: []const attachments.AttachmentOccurrence,
+        payloads: []const attachments.AttachmentPayload,
+    ) std.mem.Allocator.Error![]const ?attachments.ByteRange {
+        const count = attachments.countImages(payloads);
+        if (count == 0) return &.{};
+        const out = try gpa.alloc(?attachments.ByteRange, count);
+        var idx: usize = 0;
+        for (payloads, 0..) |payload, p_index| {
+            const is_img = switch (payload) {
+                .image => true,
+                .reference => |ref| ref.content == .image,
+                .paste => false,
+            };
+            if (!is_img) continue;
+            var found: ?attachments.ByteRange = null;
+            for (occurrences) |occ| {
+                if (occ.payload == p_index and occ.range != null) {
+                    found = occ.range;
+                    break;
+                }
+            }
+            out[idx] = found;
+            idx += 1;
+        }
+        return out;
     }
 
     /// Shows `post`, taking ownership of it. A post from an agent without a
@@ -3057,6 +3092,7 @@ pub const Transcript = struct {
                     gpa.free(user.text);
                     gpa.free(user.from);
                     gpa.free(user.pictures);
+                    if (user.image_ranges.len > 0) gpa.free(user.image_ranges);
                 },
                 .assistant => |reply| gpa.free(reply.text.allocatedSlice()),
                 .thinking => |thinking| gpa.free(thinking.text.allocatedSlice()),

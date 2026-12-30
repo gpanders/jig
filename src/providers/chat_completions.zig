@@ -138,12 +138,20 @@ pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.R
                     try json.objectField("type");
                     try json.write("text");
                     try json.objectField("text");
-                    try http.writeString(&json, &prompt.parts(request.model));
+                    if (prompt.hasSubstitutions()) {
+                        try json.write(try prompt.formatText(scratch, request.model));
+                    } else {
+                        try http.writeString(&json, &prompt.parts(request.model));
+                    }
                     try json.endObject();
                 }
                 try json.endArray();
             } else {
-                try http.writeString(&json, &prompt.parts(request.model));
+                if (prompt.hasSubstitutions()) {
+                    try json.write(try prompt.formatText(scratch, request.model));
+                } else {
+                    try http.writeString(&json, &prompt.parts(request.model));
+                }
             }
             try json.endObject();
         },

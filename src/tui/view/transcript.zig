@@ -9,6 +9,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const trace = @import("../../base/trace.zig");
+const attachments = @import("../../protocol/attachments.zig");
 const ui_content = @import("../../protocol/content.zig");
 const protocol = @import("../../protocol/protocol.zig");
 const wire = @import("../../protocol/wire.zig");
@@ -1366,6 +1367,7 @@ const Item = struct {
             .text = user.text,
             .image_count = user.image_count,
             .pictures = user.pictures,
+            .image_ranges = user.image_ranges,
             .theme = self.theme,
             .languages = self.languages(),
             .base = self.theme.user,
@@ -1382,6 +1384,7 @@ pub const PromptContent = struct {
     text: []const u8,
     image_count: usize = 0,
     pictures: @FieldType(transcripts.User, "pictures") = &.{},
+    image_ranges: []const ?attachments.ByteRange = &.{},
     theme: *const Theme,
     languages: ?*syntax.Languages = null,
     base: vaxis.Style = .{},
@@ -1432,45 +1435,46 @@ pub fn promptContentWidget(
     var children: std.ArrayList(vxfw.Widget) = .empty;
     const prompt_text = opts.text;
     var chunk_start: usize = 0;
-    var scan_pos: usize = 0;
     var img_index: usize = 0;
-    while (img_index < opts.pictures.len) {
-        const marker = findImageMarker(prompt_text, scan_pos) orelse break;
-        const picture = opts.pictures[img_index];
-        img_index += 1;
-        scan_pos = marker.end;
-        if (picture) |pic| {
-            const raw_before = prompt_text[chunk_start..marker.start];
-            const before = trimAroundMarker(raw_before, chunk_start > 0, true);
-            if (before.len > 0) {
-                if (chunk_start > 0 and hasLeadingBlankLine(raw_before)) {
-                    try children.append(arena, try textWidget(arena, " ", opts.base, false));
-                }
-                try children.append(arena, try markdownWidget(
-                    arena,
-                    before,
-                    null,
-                    opts.theme,
-                    opts.languages,
-                    opts.base,
-                    .keep,
-                    opts.sources,
-                    .{
-                        .icons = opts.icons,
-                        .diagrams = opts.diagrams,
-                        .conversions = opts.conversions,
-                        .palette = opts.palette,
-                    },
-                ));
-                if (hasTrailingBlankLine(raw_before)) {
-                    try children.append(arena, try textWidget(arena, " ", opts.base, false));
-                }
-            } else if (children.items.len > 0 and hasBlankLine(raw_before)) {
+    while (img_index < opts.pictures.len) : (img_index += 1) {
+        const maybe_range: ?attachments.ByteRange = if (img_index < opts.image_ranges.len)
+            opts.image_ranges[img_index]
+        else
+            null;
+        const range = maybe_range orelse continue;
+        if (!attachments.validateByteRange(prompt_text, range)) continue;
+        if (range.start < chunk_start) continue;
+        const picture = opts.pictures[img_index] orelse continue;
+        const raw_before = prompt_text[chunk_start..range.start];
+        const before = trimAroundMarker(raw_before, chunk_start > 0, true);
+        if (before.len > 0) {
+            if (chunk_start > 0 and hasLeadingBlankLine(raw_before)) {
                 try children.append(arena, try textWidget(arena, " ", opts.base, false));
             }
-            try children.append(arena, try pic.widget(arena));
-            chunk_start = marker.end;
+            try children.append(arena, try markdownWidget(
+                arena,
+                before,
+                null,
+                opts.theme,
+                opts.languages,
+                opts.base,
+                .keep,
+                opts.sources,
+                .{
+                    .icons = opts.icons,
+                    .diagrams = opts.diagrams,
+                    .conversions = opts.conversions,
+                    .palette = opts.palette,
+                },
+            ));
+            if (hasTrailingBlankLine(raw_before)) {
+                try children.append(arena, try textWidget(arena, " ", opts.base, false));
+            }
+        } else if (children.items.len > 0 and hasBlankLine(raw_before)) {
+            try children.append(arena, try textWidget(arena, " ", opts.base, false));
         }
+        try children.append(arena, try picture.widget(arena));
+        chunk_start = range.end;
     }
     const raw_tail = prompt_text[chunk_start..];
     const tail = trimAroundMarker(raw_tail, chunk_start > 0, false);
@@ -1495,37 +1499,37 @@ pub fn promptContentWidget(
             },
         ));
     }
-    for (opts.pictures[img_index..]) |maybe_pic| {
+    for (opts.pictures, 0..) |maybe_pic, i| {
         const pic = maybe_pic orelse continue;
+        const has_valid_range = if (i < opts.image_ranges.len)
+            if (opts.image_ranges[i]) |r| attachments.validateByteRange(prompt_text, r) else false
+        else
+            false;
+        if (has_valid_range) continue;
         try children.append(arena, try pic.widget(arena));
+    }
+    if (children.items.len == 0) {
+        return markdownWidget(
+            arena,
+            "",
+            null,
+            opts.theme,
+            opts.languages,
+            opts.base,
+            .keep,
+            opts.sources,
+            .{
+                .icons = opts.icons,
+                .diagrams = opts.diagrams,
+                .conversions = opts.conversions,
+                .palette = opts.palette,
+            },
+        );
     }
     if (children.items.len == 1) return children.items[0];
     const column = try arena.create(view_text.Column);
     column.* = .{ .children = children.items };
     return column.widget();
-}
-
-const ImageMarker = struct {
-    start: usize,
-    end: usize,
-};
-
-fn findImageMarker(text: []const u8, from: usize) ?ImageMarker {
-    const prefix = "[image #";
-    var pos = from;
-    while (std.mem.findPos(u8, text, pos, prefix)) |start| {
-        var idx = start + prefix.len;
-        const digits_start = idx;
-        while (idx < text.len and std.ascii.isDigit(text[idx])) : (idx += 1) {}
-        if (idx > digits_start and idx < text.len and text[idx] == ' ') {
-            const close = std.mem.findScalarPos(u8, text, idx + 1, ']') orelse return null;
-            if (std.mem.findScalar(u8, text[idx..close], '\n') == null and close > idx + 1) {
-                return .{ .start = start, .end = close + 1 };
-            }
-        }
-        pos = start + prefix.len;
-    }
-    return null;
 }
 
 fn trimAroundMarker(chunk: []const u8, after_marker: bool, before_marker: bool) []const u8 {

@@ -4,6 +4,7 @@ const std = @import("std");
 
 const vaxis = @import("vaxis");
 
+const attachments = @import("../protocol/attachments.zig");
 const ui_content = @import("../protocol/content.zig");
 
 /// Maximum number of visible prompt rows.
@@ -23,6 +24,7 @@ pub const Row = struct {
 
 pub const Paste = struct {
     id: usize,
+    range: attachments.ByteRange,
     label: []const u8,
     /// The pasted text, or an image's bytes in base64.
     content: []const u8,
@@ -222,16 +224,15 @@ pub const Editor = struct {
             }
         }
         const text = normalized.items;
-        const lines = std.mem.countScalar(u8, text, '\n') + @intFromBool(!std.mem.endsWith(u8, text, "\n"));
+        const lines: usize = if (text.len == 0)
+            0
+        else
+            std.mem.countScalar(u8, text, '\n') + @intFromBool(!std.mem.endsWith(u8, text, "\n"));
         const label = try self.pasteLabel(self.gpa, text.len, lines) orelse return self.insert(text);
         errdefer self.gpa.free(label);
-        try self.pastes.ensureUnusedCapacity(self.gpa, 1);
-        try self.text.ensureUnusedCapacity(self.gpa, label.len);
         const content = try normalized.toOwnedSlice(self.gpa);
-        self.pastes.appendAssumeCapacity(.{ .id = self.next_paste_id, .label = label, .content = content });
-        self.text.insertSliceAssumeCapacity(self.cursor, label);
-        self.cursor += label.len;
-        self.next_paste_id += 1;
+        errdefer self.gpa.free(content);
+        try self.insertMarker(label, content, "");
     }
 
     pub fn insertImage(self: *Editor, media_type: []const u8, data: []const u8) !void {
@@ -248,20 +249,45 @@ pub const Editor = struct {
         errdefer self.gpa.free(kind);
         const copy = try self.gpa.dupe(u8, data);
         errdefer self.gpa.free(copy);
+        try self.insertMarker(label, copy, kind);
+    }
+
+    fn insertMarker(self: *Editor, label: []const u8, content: []const u8, media_type: []const u8) !void {
+        const at = self.cursor;
         try self.pastes.ensureUnusedCapacity(self.gpa, 1);
-        try self.text.insertSlice(self.gpa, self.cursor, label);
-        self.pastes.appendAssumeCapacity(.{
+        try self.text.insertSlice(self.gpa, at, label);
+        const shift: u32 = @intCast(@min(label.len, std.math.maxInt(u32)));
+        self.shiftMarkersAtOrAfter(at, shift);
+        const start: u32 = @intCast(at);
+        const end: u32 = start + shift;
+        self.insertPasteSorted(.{
             .id = self.next_paste_id,
+            .range = .{ .start = start, .end = end },
             .label = label,
-            .content = copy,
-            .media_type = kind,
+            .content = content,
+            .media_type = media_type,
         });
-        self.cursor += label.len;
+        self.cursor = at + label.len;
         self.next_paste_id += 1;
     }
 
+    fn insertPasteSorted(self: *Editor, item: Paste) void {
+        var idx = self.pastes.items.len;
+        while (idx > 0 and self.pastes.items[idx - 1].range.start > item.range.start) : (idx -= 1) {}
+        self.pastes.insertAssumeCapacity(idx, item);
+    }
+
+    fn shiftMarkersAtOrAfter(self: *Editor, offset: usize, len: u32) void {
+        if (len == 0) return;
+        for (self.pastes.items) |*paste| {
+            if (paste.range.start >= offset) {
+                paste.range = attachments.rebaseRange(paste.range, len);
+            }
+        }
+    }
+
     /// Replaces editor text with `text`, preserving existing image paste
-    /// entries whose markers remain in `text` (used by `open_editor`).
+    /// entries whose markers appear unambiguously once in `text` (used by `open_editor`).
     pub fn replaceTextKeepingImages(self: *Editor, text: []const u8) !void {
         var kept: std.ArrayList(Paste) = .empty;
         errdefer {
@@ -271,59 +297,157 @@ pub const Editor = struct {
         var old = self.pastes;
         self.pastes = .empty;
         for (old.items) |paste| {
-            if (paste.media_type.len > 0 and std.mem.find(u8, text, paste.label) != null) {
-                try kept.append(self.gpa, paste);
-            } else {
-                paste.deinit(self.gpa);
+            if (paste.media_type.len > 0) {
+                if (std.mem.find(u8, text, paste.label)) |first| {
+                    const second = std.mem.findPos(u8, text, first + paste.label.len, paste.label);
+                    if (second == null) {
+                        var copy = paste;
+                        copy.range = .{ .start = @intCast(first), .end = @intCast(first + paste.label.len) };
+                        try kept.append(self.gpa, copy);
+                        continue;
+                    }
+                }
             }
+            paste.deinit(self.gpa);
         }
         old.deinit(self.gpa);
+        sortPastes(kept.items);
         self.pastes = kept;
         self.text.clearRetainingCapacity();
         if (text.len > 0) try self.text.appendSlice(self.gpa, text);
         self.cursor = self.text.items.len;
     }
 
-    /// Re-attaches returned `images` to markers already present in the editor
-    /// text, or appends new markers for images without one.
-    pub fn restoreImages(self: *Editor, returned: []const ui_content.Image) !void {
-        if (returned.len == 0) return;
-        var search_pos: usize = 0;
-        var next_img: usize = 0;
-        while (next_img < returned.len) {
-            const prefix = "[image #";
-            const start = std.mem.findPos(u8, self.text.items, search_pos, prefix) orelse break;
-            const close = std.mem.findScalarPos(u8, self.text.items, start + prefix.len, ']') orelse break;
-            const end = close + 1;
-            const label_slice = self.text.items[start..end];
-            search_pos = end;
-            if (self.pasteStartingAt(start) != null) continue;
-            const label = try self.gpa.dupe(u8, label_slice);
-            errdefer self.gpa.free(label);
-            const mt = try self.gpa.dupe(u8, returned[next_img].media_type);
-            errdefer self.gpa.free(mt);
-            const data = try self.gpa.dupe(u8, returned[next_img].data);
-            errdefer self.gpa.free(data);
-            try self.pastes.append(self.gpa, .{
-                .id = self.next_paste_id,
-                .label = label,
-                .content = data,
-                .media_type = mt,
-            });
-            self.next_paste_id += 1;
-            next_img += 1;
-        }
-        while (next_img < returned.len) : (next_img += 1) {
-            self.cursor = self.text.items.len;
-            if (self.text.items.len > 0 and !std.ascii.isWhitespace(self.text.items[self.text.items.len - 1])) {
-                try self.insert(" ");
+    fn sortPastes(items: []Paste) void {
+        var i: usize = 1;
+        while (i < items.len) : (i += 1) {
+            const key = items[i];
+            var j = i;
+            while (j > 0 and items[j - 1].range.start > key.range.start) : (j -= 1) {
+                items[j] = items[j - 1];
             }
-            try self.insertImage(returned[next_img].media_type, returned[next_img].data);
+            items[j] = key;
+        }
+    }
+
+    /// Prepends returned `text` and installs `items` using their exact byte
+    /// ranges (rebasing existing draft markers when prepending). Appends
+    /// unpositioned images at the end.
+    pub fn restoreAttachments(
+        self: *Editor,
+        text: []const u8,
+        items: []const attachments.PromptAttachment,
+    ) !void {
+        const has_text = std.mem.trim(u8, text, &std.ascii.whitespace).len > 0;
+        if (!has_text and items.len == 0) return;
+        if (has_text) {
+            const empty_draft = std.mem.trim(u8, self.slice(), &std.ascii.whitespace).len == 0;
+            if (empty_draft and self.pastes.items.len == 0) {
+                self.clear();
+                try self.insert(text);
+            } else {
+                self.cursor = 0;
+                try self.insert("\n\n");
+                self.cursor = 0;
+                try self.insert(text);
+            }
+        }
+        for (items) |item| {
+            const range = item.range orelse continue;
+            if (!has_text) continue;
+            if (!attachments.validateByteRange(self.text.items[0..text.len], range)) continue;
+            try self.installReturnedMarker(range, item.kind);
+        }
+        for (items) |item| {
+            if (item.range != null) continue;
+            switch (item.kind) {
+                .image => |img| {
+                    self.cursor = self.text.items.len;
+                    if (self.text.items.len > 0 and !std.ascii.isWhitespace(self.text.items[self.text.items.len - 1])) {
+                        try self.insert(" ");
+                    }
+                    try self.insertImage(img.media_type, img.data);
+                },
+                .paste, .reference => {},
+            }
         }
         self.cursor = self.text.items.len;
     }
 
-    /// Copies of the images whose markers are in the text, in text order.
+    fn installReturnedMarker(
+        self: *Editor,
+        range: attachments.ByteRange,
+        kind: attachments.PromptAttachment.Kind,
+    ) !void {
+        for (self.pastes.items) |existing| {
+            if (existing.range.start < range.end and range.start < existing.range.end) return;
+        }
+        const label = try self.gpa.dupe(u8, self.text.items[range.start..range.end]);
+        errdefer self.gpa.free(label);
+        const content: []const u8, const media_type: []const u8 = switch (kind) {
+            .paste => |paste| .{ try self.gpa.dupe(u8, paste), "" },
+            .image => |img| img_blk: {
+                const copy = try self.gpa.dupe(u8, img.data);
+                errdefer self.gpa.free(copy);
+                break :img_blk .{ copy, try self.gpa.dupe(u8, img.media_type) };
+            },
+            .reference => {
+                self.gpa.free(label);
+                return;
+            },
+        };
+        errdefer {
+            self.gpa.free(content);
+            if (media_type.len > 0) self.gpa.free(media_type);
+        }
+        try self.pastes.ensureUnusedCapacity(self.gpa, 1);
+        self.insertPasteSorted(.{
+            .id = self.next_paste_id,
+            .range = range,
+            .label = label,
+            .content = content,
+            .media_type = media_type,
+        });
+        self.next_paste_id += 1;
+    }
+
+    /// Snapshot of unexpanded text and ordered submitted attachments with exact
+    /// UTF-8 byte ranges.
+    pub const Submitted = struct {
+        text: []const u8,
+        items: []const attachments.PromptAttachment,
+
+        pub fn deinit(self: Submitted, gpa: std.mem.Allocator) void {
+            gpa.free(self.text);
+            attachments.deinitSubmitted(gpa, self.items);
+        }
+    };
+
+    /// Builds an owned unexpanded submission snapshot from the editor buffer
+    /// and its live range-tracked markers.
+    pub fn submit(self: *const Editor, gpa: std.mem.Allocator) !Submitted {
+        const text = try gpa.dupe(u8, self.text.items);
+        errdefer gpa.free(text);
+        if (self.pastes.items.len == 0) return .{ .text = text, .items = &.{} };
+        const items = try gpa.alloc(attachments.PromptAttachment, self.pastes.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (items[0..built]) |item| item.deinit(gpa);
+            gpa.free(items);
+        }
+        for (self.pastes.items) |paste| {
+            const kind: attachments.PromptAttachment.Kind = if (paste.media_type.len > 0) blk: {
+                const mt = try gpa.dupe(u8, paste.media_type);
+                errdefer gpa.free(mt);
+                break :blk .{ .image = .{ .media_type = mt, .data = try gpa.dupe(u8, paste.content) } };
+            } else .{ .paste = try gpa.dupe(u8, paste.content) };
+            items[built] = .{ .range = paste.range, .kind = kind };
+            built += 1;
+        }
+        return .{ .text = text, .items = items };
+    }
+
+    /// Copies of the images with live markers in the text, in range order.
     /// The caller owns the slice and each image's strings.
     pub fn images(self: *const Editor, gpa: std.mem.Allocator) ![]ui_content.Image {
         var out: std.ArrayList(ui_content.Image) = .empty;
@@ -334,14 +458,7 @@ pub const Editor = struct {
             }
             out.deinit(gpa);
         }
-        const text = self.text.items;
-        var offset: usize = 0;
-        while (offset < text.len) {
-            const paste = self.pasteStartingAt(offset) orelse {
-                offset = self.nextPasteOffset(offset);
-                continue;
-            };
-            offset += paste.label.len;
+        for (self.pastes.items) |paste| {
             if (paste.media_type.len == 0) continue;
             try out.ensureUnusedCapacity(gpa, 1);
             const media_type = try gpa.dupe(u8, paste.media_type);
@@ -372,62 +489,57 @@ pub const Editor = struct {
         return owned;
     }
 
-    /// The text with each paste label replaced by its content. The caller owns it.
+    /// The text with each paste marker replaced by its content. The caller owns it.
     pub fn expand(self: *const Editor) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.gpa);
         const text = self.text.items;
         var offset: usize = 0;
-        while (offset < text.len) {
-            if (self.pasteStartingAt(offset)) |paste| {
-                try out.appendSlice(self.gpa, if (paste.media_type.len > 0) paste.label else paste.content);
-                offset += paste.label.len;
-            } else {
-                const next = self.nextPasteOffset(offset);
-                try out.appendSlice(self.gpa, text[offset..next]);
-                offset = next;
-            }
+        for (self.pastes.items) |paste| {
+            const start: usize = paste.range.start;
+            const end: usize = paste.range.end;
+            if (start < offset or end > text.len) continue;
+            try out.appendSlice(self.gpa, text[offset..start]);
+            try out.appendSlice(self.gpa, if (paste.media_type.len > 0) paste.label else paste.content);
+            offset = end;
         }
+        try out.appendSlice(self.gpa, text[offset..]);
         return out.toOwnedSlice(self.gpa);
     }
 
-    /// Byte offset of the first live paste label at or after `offset`.
-    fn nextPasteOffset(self: *const Editor, offset: usize) usize {
-        var next = self.text.items.len;
-        for (self.pastes.items) |paste| {
-            if (std.mem.findPos(u8, self.text.items, offset, paste.label)) |index| {
-                next = @min(next, index);
-            }
-        }
-        return next;
-    }
-
-    fn pasteStartingAt(self: *const Editor, offset: usize) ?Paste {
-        for (self.pastes.items) |paste| {
-            if (std.mem.startsWith(u8, self.text.items[offset..], paste.label)) {
-                return paste;
-            }
-        }
-        return null;
-    }
-
     /// Deletes bytes `start..end` (expanded to cover whole paste markers),
-    /// moves the cursor to `start` and drops any removed pastes.
+    /// moves the cursor to `start`, drops any removed markers, and shifts
+    /// subsequent marker ranges left.
     fn deleteRange(self: *Editor, start: usize, end: usize) void {
-        const from = if (self.markerAround(start)) |marker| marker.start else start;
-        const to = if (self.markerAround(end)) |marker| marker.end else end;
-        self.text.replaceRangeAssumeCapacity(from, to - from, &.{});
-        self.cursor = from;
-        var index = self.pastes.items.len;
-        while (index > 0) {
-            index -= 1;
-            const paste = self.pastes.items[index];
-            if (std.mem.find(u8, self.text.items, paste.label) == null) {
-                self.gpa.free(paste.label);
-                self.gpa.free(paste.content);
-                self.gpa.free(paste.media_type);
-                _ = self.pastes.orderedRemove(index);
+        var from = start;
+        var to = end;
+        for (self.pastes.items) |paste| {
+            const pstart: usize = paste.range.start;
+            const pend: usize = paste.range.end;
+            if (from > pstart and from < pend) from = pstart;
+            if (to > pstart and to < pend) to = pend;
+            if (from < pend and to > pstart) {
+                from = @min(from, pstart);
+                to = @max(to, pend);
             }
+        }
+        const removed = to - from;
+        self.text.replaceRangeAssumeCapacity(from, removed, &.{});
+        self.cursor = from;
+        const shift: u32 = @intCast(removed);
+        var index: usize = 0;
+        while (index < self.pastes.items.len) {
+            const paste = &self.pastes.items[index];
+            if (paste.range.start >= from and paste.range.end <= to) {
+                paste.deinit(self.gpa);
+                _ = self.pastes.orderedRemove(index);
+                continue;
+            }
+            if (paste.range.start >= to) {
+                paste.range.start -= shift;
+                paste.range.end -= shift;
+            }
+            index += 1;
         }
     }
 
@@ -452,10 +564,12 @@ pub const Editor = struct {
         self.scroll = 0;
     }
 
-    /// Inserts text at the cursor and moves the cursor after it.
+    /// Inserts text at the cursor, shifts markers after it, and moves the cursor after it.
     pub fn insert(self: *Editor, bytes: []const u8) !void {
-        try self.text.insertSlice(self.gpa, self.cursor, bytes);
-        self.cursor += bytes.len;
+        const at = self.cursor;
+        try self.text.insertSlice(self.gpa, at, bytes);
+        self.shiftMarkersAtOrAfter(at, @intCast(@min(bytes.len, std.math.maxInt(u32))));
+        self.cursor = at + bytes.len;
     }
 
     pub fn newline(self: *Editor) !void {
@@ -515,16 +629,13 @@ pub const Editor = struct {
 
     const Range = struct { start: usize, end: usize };
 
-    /// The live paste label that has `offset` strictly inside it.
+    /// The live paste marker that has `offset` strictly inside it.
     fn markerAround(self: *const Editor, offset: usize) ?Range {
-        const text = self.text.items;
         for (self.pastes.items) |paste| {
-            var start = std.mem.find(u8, text, paste.label);
-            while (start) |index| : (start = std.mem.findPos(u8, text, index + 1, paste.label)) {
-                const end = index + paste.label.len;
-                if (offset > index and offset < end) {
-                    return .{ .start = index, .end = end };
-                }
+            const start: usize = paste.range.start;
+            const end: usize = paste.range.end;
+            if (offset > start and offset < end) {
+                return .{ .start = start, .end = end };
             }
         }
         return null;
@@ -1229,4 +1340,62 @@ fn pasteTwice(gpa: std.mem.Allocator) !void {
 
 test "a paste that runs out of memory frees what it allocated" {
     try testing.checkAllAllocationFailures(testing.allocator, pasteTwice, .{});
+}
+
+test "paste threshold is strictly 10 lines or 1000 UTF-8 bytes" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+
+    const ten_lines = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+    try editor.insertPaste(ten_lines);
+    try testing.expectEqual(@as(usize, 0), editor.pasteCount());
+    try testing.expectEqualStrings(ten_lines, editor.slice());
+    editor.clear();
+
+    const eleven_lines = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11";
+    try editor.insertPaste(eleven_lines);
+    try testing.expectEqual(@as(usize, 1), editor.pasteCount());
+    try testing.expectEqualStrings("[paste #1 +11 lines]", editor.slice());
+    editor.clear();
+
+    var utf8_buf: [1001]u8 = undefined;
+    var pos: usize = 0;
+    while (pos < 1000) : (pos += 2) {
+        @memcpy(utf8_buf[pos .. pos + 2], "é");
+    }
+    utf8_buf[1000] = 'x';
+    try editor.insertPaste(utf8_buf[0..1000]);
+    try testing.expectEqual(@as(usize, 0), editor.pasteCount());
+    editor.clear();
+
+    try editor.insertPaste(&utf8_buf);
+    try testing.expectEqual(@as(usize, 1), editor.pasteCount());
+    try testing.expectEqualStrings("[paste #1 1001 chars]", editor.slice());
+}
+
+test "literal image lookalikes never acquire content and restore rebases existing markers" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insert("draft ");
+    try editor.insertImage("image/png", "ZHI=");
+    const returned_text = "[image #1 png 1 KB] and [paste #1 +11 lines]";
+    const returned_items = [_]attachments.PromptAttachment{
+        .{
+            .range = .{ .start = 24, .end = 44 },
+            .kind = .{ .paste = "big @foo" },
+        },
+    };
+    try editor.restoreAttachments(returned_text, &returned_items);
+    const submitted = try editor.submit(testing.allocator);
+    defer submitted.deinit(testing.allocator);
+    try testing.expectEqualStrings(
+        "[image #1 png 1 KB] and [paste #1 +11 lines]\n\ndraft [image #1 png 1 KB]",
+        submitted.text,
+    );
+    try testing.expectEqual(@as(usize, 2), submitted.items.len);
+    try testing.expectEqual(attachments.ByteRange{ .start = 24, .end = 44 }, submitted.items[0].range.?);
+    try testing.expectEqualStrings("big @foo", submitted.items[0].kind.paste);
+    try testing.expectEqual(attachments.ByteRange{ .start = 52, .end = 71 }, submitted.items[1].range.?);
+    try testing.expectEqualStrings("ZHI=", submitted.items[1].kind.image.data);
 }

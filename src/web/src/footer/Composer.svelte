@@ -7,6 +7,7 @@
   import Part from "./Part.svelte";
   import PlayButton from "./PlayButton.svelte";
   import { encode, imageFiles } from "./image.ts";
+  import { expandAtomicDeletion, normalizePaste, pasteMarkerLabel } from "./paste.ts";
   import { encodeAudio, formatDuration, shape, startRecording, voiceSupported, type VoiceRecorder } from "./voice.ts";
   import { labelFor } from "../keys.ts";
   import { showToast } from "../toast.svelte.ts";
@@ -155,6 +156,23 @@
       cancelVoice();
       return;
     }
+    if ((event.key === "Backspace" || event.key === "Delete") && prompt && pane.markers.length > 0 && !event.isComposing) {
+      const start = prompt.selectionStart ?? 0;
+      const end = prompt.selectionEnd ?? start;
+      const delStart = start === end && event.key === "Backspace" ? Math.max(0, start - 1) : start;
+      const delEnd = start === end && event.key === "Delete" ? Math.min(pane.prompt.length, end + 1) : end;
+      if (delEnd > delStart) {
+        const expanded = expandAtomicDeletion(pane.prompt, pane.markers, delStart, delEnd);
+        if (expanded.removed) {
+          event.preventDefault();
+          const next = pane.prompt.slice(0, expanded.start) + pane.prompt.slice(expanded.end);
+          pane.setPrompt(next);
+          prompt.value = next;
+          prompt.setSelectionRange(expanded.start, expanded.start);
+          return;
+        }
+      }
+    }
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
     if (touch.matches && !event.altKey && voiceState === "idle") return;
     event.preventDefault();
@@ -163,9 +181,21 @@
 
   function paste(event: ClipboardEvent) {
     const given = imageFiles(event.clipboardData);
-    if (given.length === 0) return;
+    if (given.length > 0) {
+      event.preventDefault();
+      attach(given);
+      return;
+    }
+    const raw = event.clipboardData?.getData("text/plain");
+    if (!raw || !prompt || event.target !== prompt) return;
+    const normalized = normalizePaste(raw);
+    if (normalized === raw && pasteMarkerLabel(1, normalized) == null) return;
     event.preventDefault();
-    attach(given);
+    const start = prompt.selectionStart ?? pane.prompt.length;
+    const end = prompt.selectionEnd ?? start;
+    const result = pane.insertPaste(raw, start, end);
+    prompt.value = result.text;
+    prompt.setSelectionRange(result.cursor, result.cursor);
   }
 
   // A paste outside any text field goes to the focused pane.
@@ -276,7 +306,16 @@
       <Listening levels={recorder?.levels ?? []} draft={pane.prompt.trim()} />
     </div>
   {/if}
-  <textarea rows="1" hidden={voiceState !== "idle"} {placeholder} bind:this={prompt} bind:value={pane.prompt} onkeydown={keydown} onpaste={paste}></textarea>
+  <textarea
+    rows="1"
+    hidden={voiceState !== "idle"}
+    {placeholder}
+    bind:this={prompt}
+    value={pane.prompt}
+    oninput={(event) => pane.setPrompt((event.currentTarget as HTMLTextAreaElement).value)}
+    onkeydown={keydown}
+    onpaste={paste}
+  ></textarea>
   {#if voiceState !== "idle"}
     <div class="voice-controls recording">
       <button

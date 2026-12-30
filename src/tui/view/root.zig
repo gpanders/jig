@@ -1321,10 +1321,16 @@ pub const View = struct {
             .post => |post| return self.queuedPostWidget(arena, post),
         };
         const base = themes.merge(self.theme.user, .{ .dim = true, .italic = true });
+        const image_ranges = transcripts.Transcript.extractImageRanges(
+            arena,
+            prompt.occurrences,
+            prompt.payloads,
+        ) catch &.{};
         const md = try transcript_view.promptContentWidget(arena, .{
             .text = prompt.text,
             .image_count = prompt.imageCount(),
             .pictures = entry.pictures,
+            .image_ranges = image_ranges,
             .theme = &self.theme,
             .languages = self.builder.transcript.languages,
             .base = base,

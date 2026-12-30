@@ -49,6 +49,16 @@ pub fn estimate(message: Message) u64 {
         .user => |prompt| blk: {
             var sum: usize = 0;
             for (prompt.parts(null)) |part| sum += part.len;
+            for (prompt.occurrences) |occ| {
+                if (occ.payload >= prompt.payloads.len) continue;
+                switch (prompt.payloads[occ.payload]) {
+                    .paste => |text| {
+                        sum += text.len;
+                        if (occ.range) |range| sum -|= (range.end - range.start);
+                    },
+                    .reference, .image => {},
+                }
+            }
             break :blk .{ sum, prompt.imageCount() };
         },
         .summary => |text| .{ text.len, 0 },

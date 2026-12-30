@@ -7958,8 +7958,7 @@ fn stop(self: *Loop) void {
 
 fn unsupportedAttachmentReason(items: []const attachments.PromptAttachment) ?[]const u8 {
     for (items) |item| switch (item.kind) {
-        .image => {},
-        .paste => return "paste attachments are not supported yet",
+        .image, .paste => {},
         .reference => return "reference attachments are not supported yet",
     };
     return null;
@@ -7981,13 +7980,14 @@ fn convertSubmittedImages(
         for (payloads[0..built]) |payload| payload.deinit(gpa);
         gpa.free(payloads);
     }
-    for (items, 0..) |item, i| {
-        const img = switch (item.kind) {
-            .image => |image| image,
-            .paste, .reference => continue,
+    for (items) |item| {
+        const payload: attachments.AttachmentPayload = switch (item.kind) {
+            .image => |image| .{ .image = try deep.dupe(gpa, image) },
+            .paste => |paste| .{ .paste = try gpa.dupe(u8, paste) },
+            .reference => continue,
         };
-        payloads[i] = .{ .image = try deep.dupe(gpa, img) };
-        occurrences[i] = .{ .range = item.range, .payload = @intCast(i) };
+        payloads[built] = payload;
+        occurrences[built] = .{ .range = item.range, .payload = @intCast(built) };
         built += 1;
     }
     return .{ .occurrences = occurrences[0..built], .payloads = payloads[0..built] };

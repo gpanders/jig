@@ -17,7 +17,13 @@
       {@const { name, from_agent: from, origin, text } = entry.params}
       <div class="post">{name || from || origin}: {text}</div>
     {:else}
-      <UserPrompt text={entry.params.text ?? ""} images={imagesOf(entry.params.payloads)} queued />
+      <UserPrompt
+        text={entry.params.text ?? ""}
+        images={imagesOf(entry.params.payloads)}
+        occurrences={entry.params.occurrences}
+        payloads={entry.params.payloads}
+        queued
+      />
     {/if}
   {/each}
   {#if recall || sendNow}

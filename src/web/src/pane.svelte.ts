@@ -1,5 +1,16 @@
 import type { Connection } from "./connection.svelte.ts";
 import type { Feed } from "./feed.svelte.ts";
+import {
+  applyTextEdit,
+  isValidByteRange,
+  markerToAttachment,
+  normalizePaste,
+  pasteMarkerLabel,
+  rebaseMarker,
+  utf16ToUtf8,
+  utf8ByteLength,
+  type EditorMarker,
+} from "./footer/paste.ts";
 import { rootId } from "./ids.ts";
 import type { Audio, Image, PromptAttachment } from "$protocol";
 import type { SearchHit } from "./search.svelte.ts";
@@ -33,6 +44,7 @@ export interface SentPrompt {
   connection: Connection;
   agent: string;
   text: string;
+  markers: EditorMarker[];
   attachments: Attachment[];
   recording: Recording | null;
   failed: boolean;
@@ -63,8 +75,10 @@ export class Pane {
   surface = $state<string | null>(null);
   feed = $state.raw<Feed>(null!);
   prompt = $state("");
+  markers = $state<EditorMarker[]>([]);
   attachments = $state<Attachment[]>([]);
   recording = $state<Recording | null>(null);
+  #nextMarkerId = 1;
   /** Whether the prompt box records a new recording. */
   capturing = false;
   /** Whether the view follows the end of the transcript. */
@@ -179,6 +193,33 @@ export class Pane {
     this.restoreFailed();
   }
 
+  /** Replaces the prompt text and updates range-tracked markers atomically. */
+  setPrompt(next: string) {
+    if (next === this.prompt) return;
+    this.markers = applyTextEdit(this.prompt, next, this.markers);
+    this.prompt = next;
+  }
+
+  /** Inserts pasted text at `[startUtf16, endUtf16)`, collapsing large pastes into one atomic marker. */
+  insertPaste(raw: string, startUtf16: number, endUtf16: number): { text: string; cursor: number } {
+    const normalized = normalizePaste(raw);
+    const label = pasteMarkerLabel(this.#nextMarkerId, normalized);
+    const inserted = label ?? normalized;
+    const before = this.prompt.slice(0, startUtf16);
+    const after = this.prompt.slice(endUtf16);
+    const next = before + inserted + after;
+    const updated = applyTextEdit(this.prompt, next, this.markers);
+    if (label) {
+      const start = utf16ToUtf8(next, startUtf16);
+      const end = start + utf8ByteLength(label);
+      updated.push({ id: this.#nextMarkerId++, range: { start, end }, kind: "paste", content: normalized });
+      updated.sort((a, b) => a.range.start - b.range.start);
+    }
+    this.prompt = next;
+    this.markers = updated;
+    return { text: next, cursor: startUtf16 + inserted.length };
+  }
+
   /**
    * Returns failed prompts of the current agent to the prompt box. A prompt
    * with a recording waits while the prompt box has or records another one.
@@ -189,7 +230,7 @@ export class Pane {
         if (this.recording || this.capturing) continue;
         this.recording = prompt.recording;
       }
-      this.restore(prompt.text);
+      this.restore(prompt.text, prompt.markers.map(markerToAttachment));
       this.attachments = [...prompt.attachments, ...this.attachments];
       this.#forget(prompt.id);
     }
@@ -199,12 +240,48 @@ export class Pane {
     this.#sent = this.#sent.filter((prompt) => prompt.id !== id);
   }
 
-  /** Restores returned prompt text and attachments into the composer. */
+  /** Restores returned prompt text and attachments into the composer using exact byte ranges. */
   restore(text: string, returned: PromptAttachment[] = []) {
-    if (text) this.prompt = text + (this.prompt ? `\n\n${this.prompt}` : "");
-    const images = returned.flatMap((item) => ("image" in item.kind ? [item.kind.image] : []));
-    if (images.length === 0) return;
-    const restored: Attachment[] = images.map((image, i) => ({
+    const hadPrompt = this.prompt.length > 0;
+    const hasText = text.length > 0;
+    const shift = hasText ? utf8ByteLength(text) + (hadPrompt ? 2 : 0) : 0;
+    const rebased = shift > 0 ? this.markers.map((m) => rebaseMarker(m, shift)) : [...this.markers];
+    if (hasText) this.prompt = text + (hadPrompt ? `\n\n${this.prompt}` : "");
+
+    const installed: EditorMarker[] = [...rebased];
+    const directImages: Image[] = [];
+    for (const item of returned) {
+      if (item.range && hasText && isValidByteRange(text, item.range)) {
+        const overlaps = installed.some(
+          (m) => m.range.start < item.range!.end && item.range!.start < m.range.end,
+        );
+        if (!overlaps) {
+          if ("paste" in item.kind) {
+            installed.push({
+              id: this.#nextMarkerId++,
+              range: { ...item.range },
+              kind: "paste",
+              content: item.kind.paste,
+            });
+            continue;
+          }
+          if ("image" in item.kind) {
+            installed.push({
+              id: this.#nextMarkerId++,
+              range: { ...item.range },
+              kind: "image",
+              image: item.kind.image,
+            });
+            continue;
+          }
+        }
+      }
+      if ("image" in item.kind) directImages.push(item.kind.image);
+    }
+    installed.sort((a, b) => a.range.start - b.range.start);
+    this.markers = installed;
+    if (directImages.length === 0) return;
+    const restored: Attachment[] = directImages.map((image, i) => ({
       id: nextAttachment++,
       name: `image-${i + 1}.${image.media_type.split("/")[1] || "png"}`,
       previewUrl: `data:${image.media_type};base64,${image.data}`,
@@ -233,23 +310,29 @@ export class Pane {
       const request = connection.request;
       const rawText = this.prompt;
       const images = this.attachments.flatMap((item) => (item.image ? [item.image] : []));
-      if (images.length > MAX_PROMPT_IMAGES) {
+      const markerImages = this.markers.filter((m) => m.kind === "image").length;
+      if (images.length + markerImages > MAX_PROMPT_IMAGES) {
         showToast("err", `Too many images on one prompt (max ${MAX_PROMPT_IMAGES})`);
         return;
       }
-      if (!rawText.trim() && images.length === 0 && !this.recording) {
+      if (!rawText.trim() && images.length === 0 && this.markers.length === 0 && !this.recording) {
         if (interrupt && this.feed.queued.length > 0) request("action_run", { agent, name: "send_now" });
         return;
       }
       const text = rawText.trim() ? rawText : "";
+      const markers = [...this.markers];
       const recording = this.recording;
       const id = nextPrompt++;
-      this.#sent.push({ id, connection, agent, text: rawText, attachments: this.attachments, recording, failed: false });
+      this.#sent.push({ id, connection, agent, text: rawText, markers, attachments: this.attachments, recording, failed: false });
       this.prompt = "";
+      this.markers = [];
       this.attachments = [];
       this.recording = null;
       if (recording) this.#awaited += 1;
-      const submitted: PromptAttachment[] = images.map((image) => ({ range: null, kind: { image } }));
+      const submitted: PromptAttachment[] = [
+        ...markers.map(markerToAttachment),
+        ...images.map((image) => ({ range: null, kind: { image } })),
+      ];
       request(
         "prompt_send",
         {

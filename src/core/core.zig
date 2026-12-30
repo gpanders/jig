@@ -7721,14 +7721,6 @@ test "prompt_send rejects invalid attachment ranges and unsupported descriptors 
             .text = "é @x",
             .item = .{
                 .range = .{ .start = 3, .end = 5 },
-                .kind = .{ .paste = "pasted" },
-            },
-            .code = .unsupported,
-        },
-        .{
-            .text = "é @x",
-            .item = .{
-                .range = .{ .start = 3, .end = 5 },
                 .kind = .{ .reference = .{ .provider = "file", .value = "x" } },
             },
             .code = .unsupported,

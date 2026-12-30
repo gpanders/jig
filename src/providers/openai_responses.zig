@@ -272,13 +272,21 @@ fn writeItems(
                 try json.objectField("type");
                 try json.write("input_text");
                 try json.objectField("text");
-                try http.writeString(json, &prompt.parts(model));
+                if (prompt.hasSubstitutions()) {
+                    try json.write(try prompt.formatText(scratch, model));
+                } else {
+                    try http.writeString(json, &prompt.parts(model));
+                }
                 try json.endObject();
             }
             try json.endArray();
             try json.endObject();
         } else if (prompt.text.len > 0 or prompt.imageCount() > 0) {
-            try writeMessage(json, "user", &prompt.parts(model), "");
+            if (prompt.hasSubstitutions()) {
+                try writeMessage(json, "user", &.{try prompt.formatText(scratch, model)}, "");
+            } else {
+                try writeMessage(json, "user", &prompt.parts(model), "");
+            }
         },
         .post => |post| try writeMessage(json, "user", &post.parts(), ""),
         .summary => |text| try writeMessage(json, "user", &provider.summaryParts(text), ""),

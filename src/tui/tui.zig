@@ -3251,24 +3251,6 @@ pub const Tui = struct {
 
     const SubmitMode = enum { normal, interrupt };
 
-    fn wrapImages(
-        gpa: std.mem.Allocator,
-        images_slice: []const content.Image,
-    ) std.mem.Allocator.Error![]const attachments.PromptAttachment {
-        if (images_slice.len == 0) return &.{};
-        const out = try gpa.alloc(attachments.PromptAttachment, images_slice.len);
-        var built: usize = 0;
-        errdefer {
-            for (out[0..built]) |item| item.deinit(gpa);
-            gpa.free(out);
-        }
-        for (images_slice) |img| {
-            out[built] = .{ .range = null, .kind = .{ .image = try owned.dupe(gpa, img) } };
-            built += 1;
-        }
-        return out;
-    }
-
     /// Sends the prompt in the editor to the core, or keeps it in the editor
     /// and reports why not. With `.interrupt`, interrupts an active turn
     /// without a notice so the prompt sends immediately.
@@ -3281,40 +3263,39 @@ pub const Tui = struct {
             return self.showToast(.err, busy, .{});
         }
         const sent = send: {
-            const prompt = try self.pane.editor.expand();
-            errdefer self.gpa.free(prompt);
-            const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
-            errdefer self.gpa.free(agent);
-            const attached_images: []const content.Image = try self.pane.editor.images(self.gpa);
-            defer owned.deinit(self.gpa, attached_images);
-            if (attached_images.len > content.max_prompt_images) {
-                self.gpa.free(agent);
-                self.gpa.free(prompt);
+            const submitted = try self.pane.editor.submit(self.gpa);
+            errdefer submitted.deinit(self.gpa);
+            var image_count: usize = 0;
+            for (submitted.items) |item| {
+                if (item.kind == .image) image_count += 1;
+            }
+            if (image_count > content.max_prompt_images) {
+                submitted.deinit(self.gpa);
                 try self.showToast(.err, "Too many images on one prompt (max 8)", .{});
                 return;
             }
-            const attached = try wrapImages(self.gpa, attached_images);
-            errdefer attachments.deinitSubmitted(self.gpa, attached);
-            const kept_items = try attachments.dupeSubmitted(self.gpa, attached);
+            const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
+            errdefer self.gpa.free(agent);
+            const kept_text = try self.gpa.dupe(u8, submitted.text);
+            errdefer self.gpa.free(kept_text);
+            const kept_items = try attachments.dupeSubmitted(self.gpa, submitted.items);
             errdefer attachments.deinitSubmitted(self.gpa, kept_items);
-            const copy = try self.gpa.dupe(u8, prompt);
             if (self.request(
                 .{ .prompt_send = .{
                     .agent = agent,
-                    .text = copy,
-                    .attachments = attached,
+                    .text = submitted.text,
+                    .attachments = submitted.items,
                     .interrupt = mode == .interrupt,
                 } },
-                .{ .text = prompt, .items = kept_items, .feed = self.pane.feed },
+                .{ .text = kept_text, .items = kept_items, .feed = self.pane.feed },
             )) {
                 self.pane.editor.clear();
                 break :send true;
             }
             attachments.deinitSubmitted(self.gpa, kept_items);
-            attachments.deinitSubmitted(self.gpa, attached);
-            self.gpa.free(copy);
+            self.gpa.free(kept_text);
             self.gpa.free(agent);
-            self.gpa.free(prompt);
+            submitted.deinit(self.gpa);
             break :send false;
         };
         if (!sent) {

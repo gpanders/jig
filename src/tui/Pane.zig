@@ -3,7 +3,6 @@
 const std = @import("std");
 
 const attachments = @import("../protocol/attachments.zig");
-const ui_content = @import("../protocol/content.zig");
 const editors = @import("editor.zig");
 const Feed = @import("Feed.zig");
 const View = @import("view/root.zig").View;
@@ -38,31 +37,8 @@ pub fn destroy(self: *Pane, gpa: std.mem.Allocator) void {
     gpa.destroy(self);
 }
 
-/// Prepends returned prompt text and attachments to the editor separated by
-/// blank lines, skipping entries that have neither non-whitespace text nor
-/// attachments.
+/// Prepends returned prompt text and attachments to the editor using exact
+/// byte ranges, rebasing existing draft markers.
 pub fn restore(self: *Pane, text: []const u8, items: []const attachments.PromptAttachment) !void {
-    const has_text = std.mem.trim(u8, text, &std.ascii.whitespace).len > 0;
-    if (!has_text and items.len == 0) {
-        return;
-    }
-    if (has_text) {
-        const empty_draft = std.mem.trim(u8, self.editor.slice(), &std.ascii.whitespace).len == 0;
-        if (empty_draft and self.editor.pastes.items.len == 0) {
-            self.editor.clear();
-        } else {
-            self.editor.cursor = 0;
-            try self.editor.insert("\n\n");
-            self.editor.cursor = 0;
-        }
-        try self.editor.insert(text);
-    }
-    var images: std.ArrayList(ui_content.Image) = .empty;
-    defer images.deinit(self.editor.gpa);
-    for (items) |item| switch (item.kind) {
-        .image => |img| try images.append(self.editor.gpa, img),
-        .paste, .reference => {},
-    };
-    try self.editor.restoreImages(images.items);
-    self.editor.cursor = self.editor.text.items.len;
+    try self.editor.restoreAttachments(text, items);
 }

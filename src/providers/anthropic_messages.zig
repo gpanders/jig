@@ -759,7 +759,13 @@ fn writeBlocks(
                     try writeImage(json, image, cache and !has_text and written_images == total);
                 }
             }
-            if (has_text or !sends) try writeText(json, &prompt.parts(model), cache);
+            if (has_text or !sends) {
+                if (prompt.hasSubstitutions()) {
+                    try writeText(json, &.{try prompt.formatText(scratch, model)}, cache);
+                } else {
+                    try writeText(json, &prompt.parts(model), cache);
+                }
+            }
         },
         .post => |post| try writeText(json, &post.parts(), cache),
         .summary => |text| try writeText(json, &provider.summaryParts(text), cache),

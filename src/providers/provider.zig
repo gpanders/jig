@@ -262,11 +262,128 @@ pub const Prompt = struct {
         };
     }
 
+    /// Returns whether formatting this prompt for a model requires substituting
+    /// paste markers or appending resolved text references.
+    pub fn hasSubstitutions(self: Prompt) bool {
+        for (self.payloads) |payload| switch (payload) {
+            .paste => return true,
+            .reference => |ref| if (ref.content == .text) return true,
+            .image => {},
+        };
+        return false;
+    }
+
+    /// Formats prompt text with in-place `<attachment type="paste">` framing
+    /// when `model != null` (or raw paste content when `model == null`),
+    /// preserving voice `<transcript>` wrapping and `image_left_out`.
+    pub fn formatText(
+        self: Prompt,
+        arena: std.mem.Allocator,
+        model: ?*const models.Entry,
+    ) std.mem.Allocator.Error![]const u8 {
+        if (!self.hasSubstitutions()) {
+            return std.mem.concat(arena, u8, &self.parts(model));
+        }
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(arena);
+        const typed_len = if (self.medium == .voice) @min(self.typed, self.text.len) else self.text.len;
+        const typed_slice = self.text[0..typed_len];
+        const sorted = try sortedPasteOccurrences(arena, self.occurrences, self.payloads, typed_len);
+        var cursor: usize = 0;
+        for (sorted) |occ| {
+            const range = occ.range orelse continue;
+            const paste = switch (self.payloads[occ.payload]) {
+                .paste => |text| text,
+                else => continue,
+            };
+            if (range.start < cursor or range.end > typed_len) continue;
+            try out.appendSlice(arena, typed_slice[cursor..range.start]);
+            if (model != null) {
+                try out.appendSlice(arena, "<attachment type=\"paste\">");
+                try appendEscapedAttachmentBody(arena, &out, paste);
+                try out.appendSlice(arena, "</attachment>");
+            } else {
+                try out.appendSlice(arena, paste);
+            }
+            cursor = range.end;
+        }
+        try out.appendSlice(arena, typed_slice[cursor..]);
+        const wrap = model != null and self.medium == .voice and typed_len < self.text.len;
+        if (wrap) try out.appendSlice(arena, "<transcript>\n");
+        try out.appendSlice(arena, self.text[typed_len..]);
+        if (wrap) try out.appendSlice(arena, "\n</transcript>");
+        const image_input = if (model) |entry| entry.images else true;
+        if (self.imageCount() > 0 and !image_input) {
+            if (out.items.len > 0) try out.append(arena, '\n');
+            try out.appendSlice(arena, image_left_out);
+        }
+        return out.toOwnedSlice(arena);
+    }
+
     /// Whether `model` gets the images of the prompt.
     pub fn sendsImages(self: Prompt, model: *const models.Entry) bool {
         return self.imageCount() > 0 and model.images;
     }
 };
+
+fn sortedPasteOccurrences(
+    arena: std.mem.Allocator,
+    occurrences: []const attachments.AttachmentOccurrence,
+    payloads: []const attachments.AttachmentPayload,
+    limit: usize,
+) std.mem.Allocator.Error![]attachments.AttachmentOccurrence {
+    var list: std.ArrayList(attachments.AttachmentOccurrence) = .empty;
+    for (occurrences) |occ| {
+        if (occ.payload >= payloads.len) continue;
+        if (payloads[occ.payload] != .paste) continue;
+        const range = occ.range orelse continue;
+        if (range.start > range.end or range.end > limit) continue;
+        try list.append(arena, occ);
+    }
+    var i: usize = 1;
+    while (i < list.items.len) : (i += 1) {
+        const key = list.items[i];
+        const key_start = if (key.range) |r| r.start else 0;
+        var j = i;
+        while (j > 0) : (j -= 1) {
+            const prev_start = if (list.items[j - 1].range) |r| r.start else 0;
+            if (prev_start <= key_start) break;
+            list.items[j] = list.items[j - 1];
+        }
+        list.items[j] = key;
+    }
+    return list.items;
+}
+
+/// Appends `text` to `out`, escaping case-insensitive `</attachment` sequences
+/// so embedded text cannot terminate the surrounding attachment envelope.
+pub fn appendEscapedAttachmentBody(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    text: []const u8,
+) std.mem.Allocator.Error!void {
+    const needle = "</attachment";
+    var cursor: usize = 0;
+    while (cursor < text.len) {
+        const found = findIgnoreCasePos(text, cursor, needle) orelse {
+            try out.appendSlice(arena, text[cursor..]);
+            return;
+        };
+        try out.appendSlice(arena, text[cursor..found]);
+        try out.appendSlice(arena, "&lt;/");
+        cursor = found + 2;
+    }
+}
+
+fn findIgnoreCasePos(haystack: []const u8, from: usize, needle: []const u8) ?usize {
+    if (needle.len == 0) return from;
+    if (from + needle.len > haystack.len) return null;
+    var i = from;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
 
 pub const Message = union(enum) {
     user: Prompt,
@@ -724,4 +841,37 @@ test "Prompt.parts wraps voice prompts in transcript tags only for a model" {
     const empty_for_model = try std.mem.concat(std.testing.allocator, u8, &empty_voice.parts(&model));
     defer std.testing.allocator.free(empty_for_model);
     try std.testing.expectEqualStrings("", empty_for_model);
+}
+
+test "Prompt.formatText substitutes paste markers in place and escapes closing tags" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 1024, .images = true };
+
+    const prompt: Prompt = .{
+        .text = "é [paste #1 +11 lines] tail",
+        .occurrences = &.{.{ .range = .{ .start = 3, .end = 22 }, .payload = 0 }},
+        .payloads = &.{.{ .paste = "see @foo and </ATTACHMENT> and </attachment>" }},
+    };
+    const for_model = try prompt.formatText(arena, &model);
+    try std.testing.expectEqualStrings(
+        "é <attachment type=\"paste\">see @foo and &lt;/ATTACHMENT> and &lt;/attachment></attachment> tail",
+        for_model,
+    );
+    const raw = try prompt.formatText(arena, null);
+    try std.testing.expectEqualStrings("é see @foo and </ATTACHMENT> and </attachment> tail", raw);
+
+    const mixed: Prompt = .{
+        .text = "A [p] Bspoken",
+        .medium = .voice,
+        .typed = 7,
+        .occurrences = &.{.{ .range = .{ .start = 2, .end = 5 }, .payload = 0 }},
+        .payloads = &.{.{ .paste = "raw" }},
+    };
+    const mixed_out = try mixed.formatText(arena, &model);
+    try std.testing.expectEqualStrings(
+        "A <attachment type=\"paste\">raw</attachment> B<transcript>\nspoken\n</transcript>",
+        mixed_out,
+    );
 }

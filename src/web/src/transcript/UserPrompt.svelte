@@ -1,6 +1,8 @@
 <script lang="ts">
   import { untrack, type Snippet } from "svelte";
+  import type { AttachmentOccurrence, AttachmentPayload, ByteRange } from "$protocol";
   import { usePane } from "../context.ts";
+  import { isValidByteRange, utf8ToUtf16 } from "../footer/paste.ts";
   import Markdown from "./Markdown.svelte";
   import type { User } from "./model.svelte.ts";
   import { shows } from "./shown.ts";
@@ -13,6 +15,8 @@
     item,
     text,
     images = [],
+    occurrences = [],
+    payloads = [],
     time = 0,
     queued = false,
     children,
@@ -20,6 +24,8 @@
     item?: User;
     text: string;
     images?: PromptImage[];
+    occurrences?: AttachmentOccurrence[];
+    payloads?: AttachmentPayload[];
     time?: number;
     queued?: boolean;
     children?: Snippet;
@@ -28,35 +34,56 @@
   const pane = usePane();
   const arriving = untrack(() => !children && pane.awaitsTranscript);
 
-  function splitUserContent(raw: string, list: PromptImage[]): UserPart[] {
-    if (list.length === 0) return raw ? [{ kind: "text", text: raw }] : [];
+  function splitUserContent(raw: string, list: PromptImage[], occs: AttachmentOccurrence[], pays: AttachmentPayload[]): UserPart[] {
+    if (pays.length === 0) {
+      if (list.length === 0) return raw ? [{ kind: "text", text: raw }] : [];
+      const parts: UserPart[] = [];
+      if (raw) parts.push({ kind: "text", text: raw });
+      for (const image of list) parts.push({ kind: "image", image });
+      return parts;
+    }
+    const positioned: { range: ByteRange; image: PromptImage }[] = [];
+    const unpositioned: PromptImage[] = [];
+    for (const occ of occs) {
+      const payload = pays[occ.payload];
+      if (!payload) continue;
+      const image = "image" in payload
+        ? payload.image
+        : "reference" in payload && "image" in payload.reference.content
+          ? payload.reference.content.image
+          : null;
+      if (!image) continue;
+      if (occ.range && isValidByteRange(raw, occ.range)) {
+        positioned.push({ range: occ.range, image });
+      } else {
+        unpositioned.push(image);
+      }
+    }
+    positioned.sort((a, b) => a.range.start - b.range.start);
     const parts: UserPart[] = [];
-    const pattern = /\[image #\d+ [^\]]+\]/g;
     let last = 0;
-    let imgIndex = 0;
-    for (const match of raw.matchAll(pattern)) {
-      if (imgIndex >= list.length) break;
-      const start = match.index ?? 0;
+    for (const entry of positioned) {
+      const start = utf8ToUtf16(raw, entry.range.start);
+      const end = utf8ToUtf16(raw, entry.range.end);
+      if (start < last) continue;
       let before = raw.slice(last, start);
       if (last > 0) before = before.replace(/^[ \t\r\n]+/, "");
       before = before.replace(/[ \t\r\n]+$/, "");
       if (before) parts.push({ kind: "text", text: before });
-      parts.push({ kind: "image", image: list[imgIndex++] });
-      last = start + match[0].length;
+      parts.push({ kind: "image", image: entry.image });
+      last = end;
     }
     let tail = raw.slice(last);
     if (last > 0) tail = tail.replace(/^[ \t\r\n]+/, "");
     if (tail) parts.push({ kind: "text", text: tail });
-    while (imgIndex < list.length) {
-      parts.push({ kind: "image", image: list[imgIndex++] });
-    }
+    for (const image of unpositioned) parts.push({ kind: "image", image });
     return parts;
   }
 </script>
 
 <div class="user" use:shows={item} class:queued class:arriving onanimationend={() => arriving && pane.transcriptShown()}>
   {#if time > 0}<Stamp {time} />{/if}
-  {#each splitUserContent(text, images) as part, index (index)}
+  {#each splitUserContent(text, images, occurrences, payloads) as part, index (index)}
     {#if part.kind === "text"}
       <div class="user-text"><Markdown text={part.text} breaks /></div>
     {:else}

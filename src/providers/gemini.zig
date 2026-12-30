@@ -37,9 +37,11 @@ const finish_reasons: std.StaticStringMap(provider.Finish) = .initComptime(.{
 
 const Role = enum { user, model };
 
+pub const WriteError = std.Io.Writer.Error || Allocator.Error;
+
 /// Writes the JSON body of a streaming request with the full history.
 /// Signatures from the state of a reply go back on the parts they came with.
-pub fn writeBody(_: Allocator, writer: *std.Io.Writer, request: provider.Request) std.Io.Writer.Error!void {
+pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.Request) WriteError!void {
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     if (request.system.len > 0) {
@@ -65,7 +67,7 @@ pub fn writeBody(_: Allocator, writer: *std.Io.Writer, request: provider.Request
             try json.objectField("parts");
             try json.beginArray();
         }
-        try writeParts(&json, request, at);
+        try writeParts(scratch, &json, request, at);
     }
     if (role != null) {
         try json.endArray();
@@ -130,7 +132,7 @@ fn hasContent(message: provider.Message) bool {
     };
 }
 
-fn writeParts(json: *std.json.Stringify, request: provider.Request, at: usize) std.Io.Writer.Error!void {
+fn writeParts(scratch: Allocator, json: *std.json.Stringify, request: provider.Request, at: usize) WriteError!void {
     switch (request.messages[at]) {
         .user => |prompt| {
             const sends = prompt.sendsImages(request.model);
@@ -145,7 +147,13 @@ fn writeParts(json: *std.json.Stringify, request: provider.Request, at: usize) s
                 },
                 .paste => {},
             };
-            if (prompt.text.len > 0 or !sends) try writeText(json, &prompt.parts(request.model));
+            if (prompt.text.len > 0 or !sends) {
+                if (prompt.hasSubstitutions()) {
+                    try writeText(json, &.{try prompt.formatText(scratch, request.model)});
+                } else {
+                    try writeText(json, &prompt.parts(request.model));
+                }
+            }
         },
         .post => |post| try writeText(json, &post.parts()),
         .summary => |text| try writeText(json, &provider.summaryParts(text)),
