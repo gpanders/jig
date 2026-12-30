@@ -80,6 +80,21 @@ export class CompletionController {
     sess.selected = ((sess.selected + delta) % len + len) % len;
   }
 
+  setSelected(index: number): void {
+    const sess = this.session;
+    if (!sess) return;
+    if (sess.filtered.length === 0) {
+      sess.selected = 0;
+      return;
+    }
+    sess.selected = Math.max(0, Math.min(index, sess.filtered.length - 1));
+  }
+
+  failRequest(requestId: number): void {
+    const sess = this.session;
+    if (sess && sess.activeRequestId === requestId) sess.loading = false;
+  }
+
   onTextChangedUtf16(
     text: string,
     cursorUtf16: number,
@@ -95,6 +110,11 @@ export class CompletionController {
     providers: AttachmentProvider[],
     nowMs: number,
   ): FetchRequest | null {
+    const active = this.session;
+    if (active) {
+      const spaceRes = this.matchActiveSpaceQuery(active, text, cursorUtf8, nowMs);
+      if (spaceRes !== undefined) return spaceRes;
+    }
     const found = detectToken(text, cursorUtf8, providers);
     if (!found) {
       this.dismiss();
@@ -107,6 +127,28 @@ export class CompletionController {
       return this.updateActiveSession(sess, found.range, query, nowMs);
     }
     return this.startSession(prov, found.range, query);
+  }
+
+  private matchActiveSpaceQuery(
+    sess: CompletionSession,
+    text: string,
+    cursorUtf8: number,
+    nowMs: number,
+  ): FetchRequest | null | undefined {
+    const start16 = utf8ToUtf16(text, sess.range.start);
+    const cursor16 = utf8ToUtf16(text, cursorUtf8);
+    if (cursor16 < start16 + sess.prefix.length) return undefined;
+    if (!text.slice(start16).startsWith(sess.prefix)) return undefined;
+    const beforeCursor = text.slice(start16, cursor16);
+    if (beforeCursor.includes("\n") || beforeCursor.includes("\r")) return undefined;
+    if (!beforeCursor.includes(" ") && !beforeCursor.includes("\t")) return undefined;
+    let end16 = cursor16;
+    while (end16 < text.length && !isBoundary(text.charCodeAt(end16))) end16 += 1;
+    const extQuery = text.slice(start16 + sess.prefix.length, end16);
+    const keep = !sess.canComplete || sess.incomplete || hasAnyMatch(sess, extQuery);
+    if (!keep) return undefined;
+    const extRange: ByteRange = { start: sess.range.start, end: utf16ToUtf8(text, end16) };
+    return this.updateActiveSession(sess, extRange, extQuery, nowMs);
   }
 
   tick(nowMs: number): FetchRequest | null {
@@ -271,6 +313,15 @@ export function applyAnnotationEdit(
   const editStart = utf16ToUtf8(prev, prefix);
   const editEnd = utf16ToUtf8(prev, prev.length - suffix);
   const inserted = utf16ToUtf8(next, next.length - suffix) - utf16ToUtf8(next, prefix);
+  return replaceAnnotations(annotations, editStart, editEnd, inserted);
+}
+
+export function replaceAnnotations(
+  annotations: ReferenceAnnotation[],
+  editStart: number,
+  editEnd: number,
+  inserted: number,
+): ReferenceAnnotation[] {
   const delta = inserted - (editEnd - editStart);
   const isInsert = editStart === editEnd;
 
@@ -372,19 +423,77 @@ function clearCandidates(sess: CompletionSession): void {
   sess.incomplete = false;
 }
 
+function componentOf(value: string, base: string): string {
+  return base.length > 0 && value.startsWith(base) ? value.slice(base.length) : value;
+}
+
+function filterOf(query: string, base: string): string {
+  return base.length <= query.length && query.startsWith(base) ? query.slice(base.length) : query;
+}
+
+function isWordSep(ch: string): boolean {
+  return ch === "/" || ch === "-" || ch === "_" || ch === "." || ch === " " || ch === ":";
+}
+
+function fuzzyScore(haystack: string, needle: string): number | null {
+  if (needle.length === 0) return 0;
+  if (haystack.length < needle.length) return null;
+  const hLower = haystack.toLowerCase();
+  const nLower = needle.toLowerCase();
+  if (hLower === nLower) return 10_000;
+  let score = 0;
+  let h = 0;
+  let prevMatch = -1;
+  for (let i = 0; i < nLower.length; i++) {
+    const idx = hLower.indexOf(nLower[i], h);
+    if (idx === -1) return null;
+    score += 1;
+    if (prevMatch >= 0) {
+      if (idx === prevMatch + 1) score += 8;
+      else score -= Math.min(idx - prevMatch - 1, 4);
+    } else if (idx === 0) {
+      score += 10;
+    }
+    if (idx > 0 && isWordSep(haystack[idx - 1])) score += 5;
+    prevMatch = idx;
+    h = idx + 1;
+  }
+  score -= Math.min(haystack.length - needle.length, 16);
+  return score;
+}
+
+function hasAnyMatch(sess: CompletionSession, query: string): boolean {
+  const filter = filterOf(query, sess.base);
+  for (const item of sess.items) {
+    if (fuzzyScore(componentOf(item.value, sess.base), filter) !== null) return true;
+    if (item.label && fuzzyScore(item.label, filter) !== null) return true;
+  }
+  return false;
+}
+
 function refilter(sess: CompletionSession): void {
-  const needle = sess.query.toLowerCase();
+  const filter = filterOf(sess.query, sess.base);
   const filtered: number[] = [];
   let exact = -1;
+  let bestIdx = -1;
+  let bestScore = -Infinity;
   for (let i = 0; i < sess.items.length; i++) {
-    const val = sess.items[i].value;
-    if (needle.length === 0 || val.toLowerCase().includes(needle)) {
-      if (val === sess.query) exact = filtered.length;
-      filtered.push(i);
+    const item = sess.items[i];
+    const component = componentOf(item.value, sess.base);
+    const score = filter.length === 0
+      ? 0
+      : (fuzzyScore(component, filter) ?? (item.label ? fuzzyScore(item.label, filter) : null));
+    if (score === null) continue;
+    const pos = filtered.length;
+    if (item.value === sess.query) exact = pos;
+    if (filter.length > 0 && score > bestScore) {
+      bestScore = score;
+      bestIdx = pos;
     }
+    filtered.push(i);
   }
   sess.filtered = filtered;
-  sess.selected = exact >= 0 ? exact : 0;
+  sess.selected = exact >= 0 ? exact : bestIdx >= 0 ? bestIdx : 0;
 }
 
 function setLocalAttachItem(sess: CompletionSession): void {
@@ -396,7 +505,7 @@ function setLocalAttachItem(sess: CompletionSession): void {
   sess.loading = false;
 }
 
-function hasResolvableProvider(providers: AttachmentProvider[], name: string): boolean {
+export function hasResolvableProvider(providers: AttachmentProvider[], name: string): boolean {
   return providers.some((prov) => prov.name === name && prov.can_resolve);
 }
 

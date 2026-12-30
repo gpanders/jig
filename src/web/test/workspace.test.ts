@@ -151,3 +151,36 @@ test("workspace moves tabs and reports visible transcript sessions in the active
   assert.equal(workspace.layout.current, 2);
   assert.equal(workspace.focused?.agent, "b/1");
 });
+
+test("reload persists drafts with annotations and restores legacy plain drafts literally", () => {
+  const first = setup();
+  first.workspace.start("a");
+  const pane = first.workspace.panesOf()[0];
+  pane.prompt = "check @my file.txt";
+  pane.annotations = [
+    { range: { start: 6, end: 18 }, provider: "file", value: "my file.txt", available: true },
+  ];
+  first.workspace.save();
+
+  const second = setup();
+  second.workspace.start("");
+  const restored = second.workspace.panesOf()[0];
+  assert.equal(restored.prompt, "check @my file.txt");
+  assert.deepEqual(restored.annotations, [
+    { range: { start: 6, end: 18 }, provider: "file", value: "my file.txt", available: true },
+  ]);
+
+  sessionStorage.setItem(
+    "jig.web.layout",
+    JSON.stringify({
+      layout: { tabs: [{ root: { pane: 1 }, focused: 1, zoomed: false }], current: 0 },
+      agents: { 1: "a" },
+      prompts: { 1: "@literal.txt #task" },
+    }),
+  );
+  const legacy = setup();
+  legacy.workspace.start("");
+  const legacyPane = legacy.workspace.panesOf()[0];
+  assert.equal(legacyPane.prompt, "@literal.txt #task");
+  assert.deepEqual(legacyPane.annotations, []);
+});

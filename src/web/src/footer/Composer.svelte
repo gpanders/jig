@@ -3,11 +3,12 @@
   import { usePane } from "../context.ts";
   import { app, small } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
+  import CompletionMenu from "./CompletionMenu.svelte";
   import Listening from "./Listening.svelte";
   import Part from "./Part.svelte";
   import PlayButton from "./PlayButton.svelte";
   import { encode, imageFiles } from "./image.ts";
-  import { expandAtomicDeletion, normalizePaste, pasteMarkerLabel } from "./paste.ts";
+  import { expandAtomicDeletion, utf8ToUtf16 } from "./paste.ts";
   import { encodeAudio, formatDuration, shape, startRecording, voiceSupported, type VoiceRecorder } from "./voice.ts";
   import { labelFor } from "../keys.ts";
   import { showToast } from "../toast.svelte.ts";
@@ -18,20 +19,51 @@
   const request = $derived(connection.request);
 
   let prompt = $state<HTMLTextAreaElement>();
+  let mirror = $state<HTMLElement>();
   let composer = $state<HTMLElement>();
   let listening = $state<HTMLElement>();
   let files = $state<HTMLInputElement>();
   let dropping = $state(false);
   let shiftHeld = $state(false);
+  let composing = $state(false);
   let voiceState = $state<"idle" | "recording" | "stopping">("idle");
   let voiceSeconds = $state(0);
   let recorder = $state.raw<VoiceRecorder | null>(null);
   let voiceTick: ReturnType<typeof setInterval> | undefined;
   let voiceGen = 0;
+  const uid = $props.id();
+  const menuId = `${uid}-completion`;
 
   const voiceAvailable = voiceSupported();
   const canVoice = $derived(voiceAvailable && connection.canTranscribe);
   const promptEmpty = $derived(!pane.prompt.trim() && pane.attachments.length === 0 && !pane.recording);
+  const menuOpen = $derived(Boolean(pane.completion && voiceState === "idle"));
+  const activeOptionId = $derived(
+    menuOpen && pane.completion && pane.completion.filtered.length > 0
+      ? `${menuId}-opt-${pane.completion.selected}`
+      : undefined,
+  );
+
+  type MirrorSegment = { text: string; annotated: boolean; unavailable: boolean };
+
+  const mirrorSegments = $derived.by((): MirrorSegment[] => {
+    const text = pane.prompt;
+    if (!text) return [];
+    const sorted = [...pane.annotations].sort((a, b) => a.range.start - b.range.start);
+    const segs: MirrorSegment[] = [];
+    let last = 0;
+    for (const ann of sorted) {
+      const start = utf8ToUtf16(text, ann.range.start);
+      const end = utf8ToUtf16(text, ann.range.end);
+      if (start < last || start >= end || end > text.length) continue;
+      if (start > last) segs.push({ text: text.slice(last, start), annotated: false, unavailable: false });
+      segs.push({ text: text.slice(start, end), annotated: true, unavailable: !ann.available });
+      last = end;
+    }
+    if (last < text.length) segs.push({ text: text.slice(last), annotated: false, unavailable: false });
+    if (text.endsWith("\n")) segs.push({ text: "\u200b", annotated: false, unavailable: false });
+    return segs;
+  });
 
   // An on-screen keyboard has no Shift+Enter, so Enter adds a line and the button sends.
   const touch = matchMedia("(pointer: coarse)");
@@ -43,11 +75,19 @@
   const stopTitle = $derived(shiftHeld ? "Stop and end all jobs" : "Stop");
   const placeholder = "Message jig";
 
+  function syncMirrorScroll() {
+    if (!mirror || !prompt) return;
+    mirror.scrollTop = prompt.scrollTop;
+    mirror.scrollLeft = prompt.scrollLeft;
+  }
+
   $effect(() => {
     void pane.prompt;
+    void pane.annotations;
     if (!prompt || voiceState !== "idle") return;
     prompt.style.height = "auto";
     prompt.style.height = `${prompt.scrollHeight}px`;
+    syncMirrorScroll();
   });
 
   $effect(() => {
@@ -110,6 +150,7 @@
       return;
     }
     const gen = ++voiceGen;
+    pane.dismissCompletion();
     try {
       const active = await startRecording(() => void attachRecording());
       if (gen !== voiceGen || pane.recording) {
@@ -150,13 +191,74 @@
     await pane.submit(interrupt);
   }
 
+  function selectCompletionOption(index: number) {
+    if (!prompt) return;
+    pane.setCompletionSelected(index);
+    const accepted = pane.acceptCompletion();
+    if (accepted) {
+      prompt.value = accepted.text;
+      prompt.setSelectionRange(accepted.cursor, accepted.cursor);
+    }
+    prompt.focus();
+  }
+
   function keydown(event: KeyboardEvent) {
     if (event.key === "Escape" && voiceState === "recording") {
       event.preventDefault();
       cancelVoice();
       return;
     }
-    if ((event.key === "Backspace" || event.key === "Delete") && prompt && pane.markers.length > 0 && !event.isComposing) {
+    if (event.isComposing || composing) return;
+    const mod = event.metaKey || event.ctrlKey;
+    if (mod && !event.altKey && prompt && voiceState === "idle") {
+      const lower = event.key.toLowerCase();
+      if (lower === "z") {
+        const restored = event.shiftKey ? pane.redo() : pane.undo();
+        if (restored !== null) {
+          event.preventDefault();
+          prompt.value = restored;
+          return;
+        }
+      } else if (lower === "y" && event.ctrlKey && !event.metaKey) {
+        const restored = pane.redo();
+        if (restored !== null) {
+          event.preventDefault();
+          prompt.value = restored;
+          return;
+        }
+      }
+    }
+    if (menuOpen && prompt) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        pane.moveCompletion(1);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        pane.moveCompletion(-1);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        pane.dismissCompletion();
+        return;
+      }
+      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && !event.altKey)) {
+        const accepted = pane.acceptCompletion();
+        if (accepted) {
+          event.preventDefault();
+          prompt.value = accepted.text;
+          prompt.setSelectionRange(accepted.cursor, accepted.cursor);
+          return;
+        }
+        if (pane.completion || event.key === "Tab") {
+          event.preventDefault();
+          return;
+        }
+      }
+    }
+    if ((event.key === "Backspace" || event.key === "Delete") && prompt && pane.markers.length > 0) {
       const start = prompt.selectionStart ?? 0;
       const end = prompt.selectionEnd ?? start;
       const delStart = start === end && event.key === "Backspace" ? Math.max(0, start - 1) : start;
@@ -169,14 +271,22 @@
           pane.setPrompt(next);
           prompt.value = next;
           prompt.setSelectionRange(expanded.start, expanded.start);
+          pane.syncCompletion(expanded.start);
           return;
         }
       }
     }
-    if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+    if (event.key !== "Enter" || event.shiftKey) return;
     if (touch.matches && !event.altKey && voiceState === "idle") return;
     event.preventDefault();
     void submitPrompt(event.altKey);
+  }
+
+  function handleKeyup(event: KeyboardEvent) {
+    if (composing || !prompt || voiceState !== "idle") return;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End") {
+      pane.syncCompletion(prompt.selectionStart ?? pane.prompt.length);
+    }
   }
 
   function paste(event: ClipboardEvent) {
@@ -188,8 +298,6 @@
     }
     const raw = event.clipboardData?.getData("text/plain");
     if (!raw || !prompt || event.target !== prompt) return;
-    const normalized = normalizePaste(raw);
-    if (normalized === raw && pasteMarkerLabel(1, normalized) == null) return;
     event.preventDefault();
     const start = prompt.selectionStart ?? pane.prompt.length;
     const end = prompt.selectionEnd ?? start;
@@ -267,6 +375,14 @@
   </div>
 {/if}
 <div class="box" class:voice-active={voiceState !== "idle"}>
+{#if menuOpen && pane.completion}
+  <CompletionMenu
+    id={menuId}
+    session={pane.completion}
+    onSelect={selectCompletionOption}
+    onHover={(idx) => pane.setCompletionSelected(idx)}
+  />
+{/if}
 <div
   class="composer"
   class:drop={dropping}
@@ -306,16 +422,43 @@
       <Listening levels={recorder?.levels ?? []} draft={pane.prompt.trim()} />
     </div>
   {/if}
-  <textarea
-    rows="1"
-    hidden={voiceState !== "idle"}
-    {placeholder}
-    bind:this={prompt}
-    value={pane.prompt}
-    oninput={(event) => pane.setPrompt((event.currentTarget as HTMLTextAreaElement).value)}
-    onkeydown={keydown}
-    onpaste={paste}
-  ></textarea>
+  <div class="editor-field" hidden={voiceState !== "idle"}>
+    <div class="mirror" aria-hidden="true" bind:this={mirror}>{#each mirrorSegments as seg, i (i)}{#if seg.annotated}<mark class="ref-highlight" class:unavailable={seg.unavailable}>{seg.text}</mark>{:else}{seg.text}{/if}{/each}</div>
+    <textarea
+      rows="1"
+      {placeholder}
+      role="combobox"
+      aria-autocomplete="list"
+      aria-expanded={menuOpen}
+      aria-controls={menuOpen ? menuId : undefined}
+      aria-activedescendant={activeOptionId}
+      bind:this={prompt}
+      value={pane.prompt}
+      oninput={(event) => {
+        const el = event.currentTarget as HTMLTextAreaElement;
+        pane.setPrompt(el.value);
+        if (!composing) pane.syncCompletion(el.selectionStart ?? el.value.length);
+      }}
+      oncompositionstart={() => {
+        composing = true;
+      }}
+      oncompositionend={(event) => {
+        composing = false;
+        const el = event.currentTarget as HTMLTextAreaElement;
+        pane.setPrompt(el.value);
+        pane.syncCompletion(el.selectionStart ?? el.value.length);
+      }}
+      onkeyup={handleKeyup}
+      onclick={() => {
+        if (!composing && prompt && voiceState === "idle") {
+          pane.syncCompletion(prompt.selectionStart ?? pane.prompt.length);
+        }
+      }}
+      onscroll={syncMirrorScroll}
+      onkeydown={keydown}
+      onpaste={paste}
+    ></textarea>
+  </div>
   {#if voiceState !== "idle"}
     <div class="voice-controls recording">
       <button
@@ -392,6 +535,7 @@
     color: var(--muted); font-size: var(--font); line-height: 1;
   }
   .remove:hover { background: var(--hover); color: var(--fg); }
+  .box { position: relative; }
   .composer {
     display: flex; align-items: flex-end; gap: 8px; border: 1px solid var(--line); border-radius: 14px;
     padding: 8px 8px 8px 10px; background: var(--bg);
@@ -415,9 +559,49 @@
     width: 8px; height: 8px; border-radius: 50%; background: var(--error);
   }
   .listening { flex: 1; min-width: 0; padding: 4px 0; outline: 0; }
+  .editor-field {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+  }
+  .mirror, textarea {
+    display: block;
+    width: 100%;
+    border: 0;
+    padding: 4px 0;
+    min-height: 1.6em;
+    max-height: 40vh;
+    line-height: 1.5;
+    font: inherit;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    word-break: break-word;
+  }
+  .mirror {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+    color: transparent;
+  }
+  .ref-highlight {
+    color: transparent;
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    border-bottom: 1.5px solid var(--accent);
+    border-radius: 3px;
+  }
+  .ref-highlight.unavailable {
+    background: color-mix(in srgb, var(--warning) 18%, transparent);
+    border-bottom-color: var(--warning);
+    text-decoration: line-through;
+    text-decoration-color: var(--warning);
+  }
   textarea {
-    flex: 1; border: 0; outline: 0; resize: none; background: transparent; padding: 4px 0;
-    min-height: 1.6em; max-height: 40vh; line-height: 1.5;
+    position: relative;
+    outline: 0;
+    resize: none;
+    background: transparent;
+    overflow-y: auto;
   }
   .send { color: var(--fg); padding: 0; }
   .send:disabled { opacity: .35; cursor: default; }
@@ -436,8 +620,10 @@
       padding: 8px; border: 1px solid var(--line); border-radius: 22px;
     }
     .box:focus-within { border-color: var(--faint); }
-    .composer { display: contents; }
-    textarea, .listening { grid-column: 1 / -1; padding: 4px 8px 8px; }
+    .box { position: relative; }
+  .composer { display: contents; }
+    .editor-field, .listening { grid-column: 1 / -1; padding: 0 8px 8px; }
+    .mirror, textarea { padding: 4px 0 0; }
     .attach, .commands, .meta, .voice, .voice-controls, .send { grid-row: 2; }
     .attach, .commands, .send, .voice, .voice-cancel { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; }
     .voice.recording { width: auto; height: 36px; padding: 0 12px; }

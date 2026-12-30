@@ -186,6 +186,57 @@ test("web completion controller debounces incomplete lists, rejects stale replie
   );
 });
 
+test("web completion controller fuzzy-matches components, guards loading, and handles Unicode spaces", () => {
+  const providers: AttachmentProvider[] = [
+    { name: "file", prefix: "@", description: "Files", icon: "file", can_complete: true, can_resolve: true },
+  ];
+  const ctrl = new CompletionController();
+  ctrl.setAgent("a");
+
+  const r1 = ctrl.onTextChangedUtf16("🚀 @src/", 8, providers, 0);
+  assert.ok(r1);
+  assert.equal(ctrl.session?.loading, true);
+  assert.deepEqual(ctrl.accept(), { kind: "none" });
+  assert.ok(ctrl.session);
+
+  assert.equal(
+    ctrl.onReply(r1.requestId, r1.agentId, r1.providersEpoch, r1.base, {
+      items: [
+        { value: "src/completion.ts", label: null, description: null, icon: null },
+        { value: "src/editor.ts", label: null, description: null, icon: null },
+        { value: "src/my café file.txt", label: null, description: null, icon: null },
+      ],
+      separators: ["/"],
+      incomplete: false,
+    }),
+    true,
+  );
+  assert.equal(ctrl.session?.loading, false);
+
+  assert.equal(ctrl.onTextChangedUtf16("🚀 @src/edt", 11, providers, 10), null);
+  assert.equal(ctrl.session?.filtered.length, 1);
+  assert.equal(ctrl.session?.items[ctrl.session.filtered[0]].value, "src/editor.ts");
+
+  assert.equal(ctrl.onTextChangedUtf16("🚀 @src/my ", 11, providers, 20), null);
+  assert.ok(ctrl.session);
+  assert.equal(ctrl.session.filtered.length, 1);
+  assert.equal(ctrl.session.items[ctrl.session.filtered[0]].value, "src/my café file.txt");
+
+  const accepted = ctrl.accept();
+  assert.equal(accepted.kind, "commit");
+  assert.equal(accepted.annotation?.value, "src/my café file.txt");
+  assert.deepEqual(accepted.annotation?.range, { start: 5, end: 27 });
+
+  assert.equal(ctrl.onTextChangedUtf16("🚀 @src/", 8, providers, 30)?.query, "src/");
+  ctrl.onReply(2, "a", 0, "", {
+    items: [{ value: "src/my file.txt", label: null, description: null, icon: null }],
+    separators: ["/"],
+    incomplete: false,
+  });
+  assert.equal(ctrl.onTextChangedUtf16("🚀 @src/nope ", 13, providers, 40), null);
+  assert.equal(ctrl.session, null);
+});
+
 test("completion refetches when the first reply belongs to a different directory", () => {
   const ctrl = new CompletionController();
   const req = ctrl.onTextChanged("@", 1, cases.providers, 0)!;

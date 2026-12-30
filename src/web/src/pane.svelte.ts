@@ -1,6 +1,17 @@
 import type { Connection } from "./connection.svelte.ts";
 import type { Feed } from "./feed.svelte.ts";
 import {
+  CompletionController,
+  annotationToAttachment,
+  applyAnnotationEdit,
+  hasResolvableProvider,
+  rebaseAnnotation,
+  replaceAnnotations,
+  type CompletionSession,
+  type FetchRequest,
+  type ReferenceAnnotation,
+} from "./footer/completion.ts";
+import {
   applyTextEdit,
   isValidByteRange,
   markerToAttachment,
@@ -9,10 +20,11 @@ import {
   rebaseMarker,
   utf16ToUtf8,
   utf8ByteLength,
+  utf8ToUtf16,
   type EditorMarker,
 } from "./footer/paste.ts";
 import { rootId } from "./ids.ts";
-import type { Audio, Image, PromptAttachment } from "$protocol";
+import type { AttachmentProvider, Audio, CompleteResult, Image, PromptAttachment } from "$protocol";
 import type { SearchHit } from "./search.svelte.ts";
 import { showToast } from "./toast.svelte.ts";
 
@@ -45,12 +57,20 @@ export interface SentPrompt {
   agent: string;
   text: string;
   markers: EditorMarker[];
+  annotations: ReferenceAnnotation[];
   attachments: Attachment[];
   recording: Recording | null;
   failed: boolean;
 }
 
+interface DraftEntry {
+  text: string;
+  markers: EditorMarker[];
+  annotations: ReferenceAnnotation[];
+}
+
 const MAX_PROMPT_IMAGES = 8;
+const MAX_UNDO_ENTRIES = 64;
 
 let nextPane = 1;
 let nextAttachment = 1;
@@ -76,9 +96,15 @@ export class Pane {
   feed = $state.raw<Feed>(null!);
   prompt = $state("");
   markers = $state<EditorMarker[]>([]);
+  annotations = $state<ReferenceAnnotation[]>([]);
+  completion = $state<CompletionSession | null>(null);
   attachments = $state<Attachment[]>([]);
   recording = $state<Recording | null>(null);
   #nextMarkerId = 1;
+  #completion = new CompletionController();
+  #completeTimer: ReturnType<typeof setTimeout> | undefined;
+  #undoStack: DraftEntry[] = [];
+  #redoStack: DraftEntry[] = [];
   /** Whether the prompt box records a new recording. */
   capturing = false;
   /** Whether the view follows the end of the transcript. */
@@ -132,6 +158,7 @@ export class Pane {
   show(agent: string, connection = this.connection) {
     const key = rootId(agent);
     if (this.surface == null && key === this.agent && connection === this.connection) return;
+    this.dismissCompletion();
     if (this.surface == null) this.connection.release(this.agent);
     this.surface = null;
     this.target = null;
@@ -147,6 +174,7 @@ export class Pane {
   /** Shows the persistent surface `surfaceId` of `connection` in this pane. */
   showSurface(surfaceId: string, connection = this.connection) {
     if (this.surface === surfaceId && connection === this.connection) return;
+    this.dismissCompletion();
     if (this.surface == null) {
       this.connection.release(this.agent);
       this.feed = null!;
@@ -158,6 +186,7 @@ export class Pane {
   }
 
   close() {
+    this.dismissCompletion();
     if (this.surface == null) this.connection.release(this.agent);
     for (const prompt of [this, ...this.#sent]) revokePreviews(prompt);
   }
@@ -193,15 +222,185 @@ export class Pane {
     this.restoreFailed();
   }
 
-  /** Replaces the prompt text and updates range-tracked markers atomically. */
+  #snapshotCompletion() {
+    const sess = this.#completion.session;
+    this.completion = sess
+      ? { ...sess, items: [...sess.items], filtered: [...sess.filtered], separators: [...sess.separators] }
+      : null;
+  }
+
+  #clearCompleteTimer() {
+    if (this.#completeTimer !== undefined) {
+      clearTimeout(this.#completeTimer);
+      this.#completeTimer = undefined;
+    }
+  }
+
+  #draftSnapshot(): DraftEntry {
+    return {
+      text: this.prompt,
+      markers: this.markers.map((m) => ({ ...m, range: { ...m.range } })),
+      annotations: this.annotations.map((a) => ({ ...a, range: { ...a.range } })),
+    };
+  }
+
+  #pushUndo() {
+    this.#undoStack.push(this.#draftSnapshot());
+    if (this.#undoStack.length > MAX_UNDO_ENTRIES) this.#undoStack.shift();
+    this.#redoStack = [];
+  }
+
+  undo(): string | null {
+    const entry = this.#undoStack.pop();
+    if (!entry) return null;
+    this.#redoStack.push(this.#draftSnapshot());
+    this.prompt = entry.text;
+    this.markers = entry.markers;
+    this.annotations = entry.annotations;
+    this.dismissCompletion();
+    return this.prompt;
+  }
+
+  redo(): string | null {
+    const entry = this.#redoStack.pop();
+    if (!entry) return null;
+    this.#undoStack.push(this.#draftSnapshot());
+    this.prompt = entry.text;
+    this.markers = entry.markers;
+    this.annotations = entry.annotations;
+    this.dismissCompletion();
+    return this.prompt;
+  }
+
+  syncProviders(providers: AttachmentProvider[]) {
+    this.#clearCompleteTimer();
+    this.annotations = this.#completion.syncProviders(providers, this.annotations);
+    this.#snapshotCompletion();
+  }
+
+  dismissCompletion() {
+    this.#clearCompleteTimer();
+    this.#completion.dismiss();
+    this.#snapshotCompletion();
+  }
+
+  moveCompletion(delta: number) {
+    this.#completion.moveSelection(delta);
+    this.#snapshotCompletion();
+  }
+
+  setCompletionSelected(index: number) {
+    this.#completion.setSelected(index);
+    this.#snapshotCompletion();
+  }
+
+  syncCompletion(cursorUtf16: number) {
+    if (this.surface != null) {
+      this.dismissCompletion();
+      return;
+    }
+    this.#completion.setAgent(this.agent);
+    const nowMs = Date.now();
+    const req = this.#completion.onTextChangedUtf16(
+      this.prompt,
+      cursorUtf16,
+      this.connection.attachmentProviders,
+      nowMs,
+    );
+    this.#clearCompleteTimer();
+    this.#snapshotCompletion();
+    if (req) {
+      this.#fetchComplete(req);
+      return;
+    }
+    const due = this.#completion.session?.pendingDueMs ?? null;
+    if (due !== null) {
+      const wait = Math.max(1, due - nowMs);
+      this.#completeTimer = setTimeout(() => {
+        this.#completeTimer = undefined;
+        const nextReq = this.#completion.tick(Date.now());
+        this.#snapshotCompletion();
+        if (nextReq) this.#fetchComplete(nextReq);
+      }, wait);
+    }
+  }
+
+  #fetchComplete(req: FetchRequest) {
+    const conn = this.connection;
+    const agent = this.agent;
+    if (!conn.live) {
+      this.#completion.failRequest(req.requestId);
+      this.#snapshotCompletion();
+      return;
+    }
+    conn.request(
+      "action_run",
+      {
+        agent: req.agentId,
+        name: "complete",
+        args: { provider: req.provider, query: req.query },
+      },
+      (result, error) => {
+        if (this.connection !== conn || this.agent !== agent) return true;
+        if (error || !result || typeof result !== "object") {
+          this.#completion.failRequest(req.requestId);
+          this.#snapshotCompletion();
+          return true;
+        }
+        const parsed = result as Partial<CompleteResult>;
+        const items = Array.isArray(parsed.items) ? parsed.items : [];
+        const separators = Array.isArray(parsed.separators) ? parsed.separators : [];
+        const incomplete = Boolean(parsed.incomplete);
+        this.#completion.onReply(req.requestId, req.agentId, req.providersEpoch, req.base, {
+          items,
+          separators,
+          incomplete,
+        });
+        const next = this.#completion.tick(Date.now());
+        this.#snapshotCompletion();
+        if (next) this.#fetchComplete(next);
+        return true;
+      },
+    );
+  }
+
+  acceptCompletion(): { text: string; cursor: number } | null {
+    const outcome = this.#completion.accept();
+    if (outcome.kind === "none") {
+      this.#snapshotCompletion();
+      return null;
+    }
+    this.#pushUndo();
+    const start16 = utf8ToUtf16(this.prompt, outcome.range.start);
+    const end16 = utf8ToUtf16(this.prompt, outcome.range.end);
+    const next = this.prompt.slice(0, start16) + outcome.replacement + this.prompt.slice(end16);
+    this.markers = applyTextEdit(this.prompt, next, this.markers);
+    const nextAnns = replaceAnnotations(this.annotations, outcome.range.start, outcome.range.end, utf8ByteLength(outcome.replacement));
+    if (outcome.kind === "commit" && outcome.annotation) {
+      nextAnns.push(outcome.annotation);
+      nextAnns.sort((a, b) => a.range.start - b.range.start);
+    }
+    this.prompt = next;
+    this.annotations = nextAnns;
+    this.#clearCompleteTimer();
+    this.#snapshotCompletion();
+    if (outcome.kind === "navigate" && outcome.request) this.#fetchComplete(outcome.request);
+    return { text: next, cursor: start16 + outcome.replacement.length };
+  }
+
+  /** Replaces the prompt text and updates range-tracked markers and annotations atomically. */
   setPrompt(next: string) {
     if (next === this.prompt) return;
+    this.#pushUndo();
     this.markers = applyTextEdit(this.prompt, next, this.markers);
+    this.annotations = applyAnnotationEdit(this.prompt, next, this.annotations);
     this.prompt = next;
   }
 
   /** Inserts pasted text at `[startUtf16, endUtf16)`, collapsing large pastes into one atomic marker. */
   insertPaste(raw: string, startUtf16: number, endUtf16: number): { text: string; cursor: number } {
+    this.dismissCompletion();
+    this.#pushUndo();
     const normalized = normalizePaste(raw);
     const label = pasteMarkerLabel(this.#nextMarkerId, normalized);
     const inserted = label ?? normalized;
@@ -209,6 +408,7 @@ export class Pane {
     const after = this.prompt.slice(endUtf16);
     const next = before + inserted + after;
     const updated = applyTextEdit(this.prompt, next, this.markers);
+    const updatedAnns = replaceAnnotations(this.annotations, utf8ByteLength(before), utf16ToUtf8(this.prompt, endUtf16), utf8ByteLength(inserted));
     if (label) {
       const start = utf16ToUtf8(next, startUtf16);
       const end = start + utf8ByteLength(label);
@@ -217,6 +417,7 @@ export class Pane {
     }
     this.prompt = next;
     this.markers = updated;
+    this.annotations = updatedAnns;
     return { text: next, cursor: startUtf16 + inserted.length };
   }
 
@@ -230,7 +431,11 @@ export class Pane {
         if (this.recording || this.capturing) continue;
         this.recording = prompt.recording;
       }
-      this.restore(prompt.text, prompt.markers.map(markerToAttachment));
+      const restored = [
+        ...prompt.markers.map(markerToAttachment),
+        ...prompt.annotations.map(annotationToAttachment),
+      ].sort((a, b) => (a.range?.start ?? 0) - (b.range?.start ?? 0));
+      this.restore(prompt.text, restored);
       this.attachments = [...prompt.attachments, ...this.attachments];
       this.#forget(prompt.id);
     }
@@ -242,20 +447,26 @@ export class Pane {
 
   /** Restores returned prompt text and attachments into the composer using exact byte ranges. */
   restore(text: string, returned: PromptAttachment[] = []) {
+    this.dismissCompletion();
     const hadPrompt = this.prompt.length > 0;
     const hasText = text.length > 0;
     const shift = hasText ? utf8ByteLength(text) + (hadPrompt ? 2 : 0) : 0;
     const rebased = shift > 0 ? this.markers.map((m) => rebaseMarker(m, shift)) : [...this.markers];
+    const rebasedAnns = shift > 0 ? this.annotations.map((a) => rebaseAnnotation(a, shift)) : [...this.annotations];
     if (hasText) this.prompt = text + (hadPrompt ? `\n\n${this.prompt}` : "");
 
     const installed: EditorMarker[] = [...rebased];
+    const installedAnns: ReferenceAnnotation[] = [...rebasedAnns];
     const directImages: Image[] = [];
     for (const item of returned) {
       if (item.range && hasText && isValidByteRange(text, item.range)) {
-        const overlaps = installed.some(
+        const overlapsMarker = installed.some(
           (m) => m.range.start < item.range!.end && item.range!.start < m.range.end,
         );
-        if (!overlaps) {
+        const overlapsAnn = installedAnns.some(
+          (a) => a.range.start < item.range!.end && item.range!.start < a.range.end,
+        );
+        if (!overlapsMarker && !overlapsAnn) {
           if ("paste" in item.kind) {
             installed.push({
               id: this.#nextMarkerId++,
@@ -274,12 +485,23 @@ export class Pane {
             });
             continue;
           }
+          if ("reference" in item.kind) {
+            installedAnns.push({
+              range: { ...item.range },
+              provider: item.kind.reference.provider,
+              value: item.kind.reference.value,
+              available: hasResolvableProvider(this.connection.attachmentProviders, item.kind.reference.provider),
+            });
+            continue;
+          }
         }
       }
       if ("image" in item.kind) directImages.push(item.kind.image);
     }
     installed.sort((a, b) => a.range.start - b.range.start);
+    installedAnns.sort((a, b) => a.range.start - b.range.start);
     this.markers = installed;
+    this.annotations = installedAnns;
     if (directImages.length === 0) return;
     const restored: Attachment[] = directImages.map((image, i) => ({
       id: nextAttachment++,
@@ -296,6 +518,7 @@ export class Pane {
   /** Sends the prompt, the images, and the recording to the agent, interrupting its turn when `interrupt` holds. */
   async submit(interrupt: boolean) {
     if (this.#submitting) return;
+    this.dismissCompletion();
     this.#submitting = true;
     const agent = this.agent;
     const connection = this.connection;
@@ -307,6 +530,11 @@ export class Pane {
         showToast("err", `Image failed: ${failed.error}`);
         return;
       }
+      const unavailable = this.annotations.find((item) => !item.available);
+      if (unavailable) {
+        showToast("err", `Attachment provider "${unavailable.provider}" is unavailable; remove or replace the reference`);
+        return;
+      }
       const request = connection.request;
       const rawText = this.prompt;
       const images = this.attachments.flatMap((item) => (item.image ? [item.image] : []));
@@ -315,22 +543,40 @@ export class Pane {
         showToast("err", `Too many images on one prompt (max ${MAX_PROMPT_IMAGES})`);
         return;
       }
-      if (!rawText.trim() && images.length === 0 && this.markers.length === 0 && !this.recording) {
+      if (!rawText.trim() && images.length === 0 && this.markers.length === 0 && this.annotations.length === 0 && !this.recording) {
         if (interrupt && this.feed.queued.length > 0) request("action_run", { agent, name: "send_now" });
         return;
       }
       const text = rawText.trim() ? rawText : "";
       const markers = [...this.markers];
+      const annotations = [...this.annotations];
       const recording = this.recording;
       const id = nextPrompt++;
-      this.#sent.push({ id, connection, agent, text: rawText, markers, attachments: this.attachments, recording, failed: false });
+      this.#sent.push({
+        id,
+        connection,
+        agent,
+        text: rawText,
+        markers,
+        annotations,
+        attachments: this.attachments,
+        recording,
+        failed: false,
+      });
       this.prompt = "";
       this.markers = [];
+      this.annotations = [];
       this.attachments = [];
       this.recording = null;
+      this.#undoStack = [];
+      this.#redoStack = [];
       if (recording) this.#awaited += 1;
-      const submitted: PromptAttachment[] = [
+      const positioned: PromptAttachment[] = [
         ...markers.map(markerToAttachment),
+        ...annotations.map(annotationToAttachment),
+      ].sort((a, b) => (a.range?.start ?? 0) - (b.range?.start ?? 0));
+      const submitted: PromptAttachment[] = [
+        ...positioned,
         ...images.map((image) => ({ range: null, kind: { image } })),
       ];
       request(

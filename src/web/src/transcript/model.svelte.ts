@@ -48,7 +48,6 @@ export function imagesOf(payloads: AttachmentPayload[] = []): Image[] {
   const out: Image[] = [];
   for (const payload of payloads) {
     if ("image" in payload) out.push(payload.image);
-    else if ("reference" in payload && "image" in payload.reference.content) out.push(payload.reference.content.image);
   }
   return out;
 }

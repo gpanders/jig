@@ -230,9 +230,36 @@ before(async () => {
   cleanup = cleanupOf(root);
   const configDir = join(root, "config", "jig");
   mkdirSync(configDir, { recursive: true });
+  mkdirSync(join(root, "sub"), { recursive: true });
+  writeFileSync(join(root, "sub", "nested.txt"), "nested content\n");
+  writeFileSync(join(root, "my café file.txt"), "café content\n");
+  writeFileSync(join(root, "big.txt"), Array.from({ length: 2005 }, (_, i) => String(i + 1)).join("\n") + "\n");
   writeFileSync(
     join(configDir, "init.lua"),
     [
+      "jig.attachment {",
+      '  name = "task",',
+      '  prefix = "#",',
+      '  description = "Tasks",',
+      '  icon = "file",',
+      "  complete = function(_, query)",
+      '    if query:match("^jig%-ui/") then',
+      "      return {",
+      '        items = { { value = "jig-ui/T-210", label = "T-210", description = "Spec", icon = "file" } },',
+      '        separators = { "/" },',
+      "      }",
+      "    end",
+      '    return { items = { "jig-ui/", { value = "notes/", label = "notes/", description = "Notes" } }, separators = { "/" } }',
+      "  end,",
+      "  resolve = function(_, value)",
+      "    return {",
+      '      content = "Task " .. value,',
+      '      mime = "text/markdown",',
+      '      summary = "Summary " .. value,',
+      '      body = { { bundle = { ["text/plain"] = "Body " .. value } } },',
+      "    }",
+      "  end,",
+      "}",
       "jig.tool {",
       '  name = "question",',
       '  description = "Ask a test question",',
@@ -3538,4 +3565,104 @@ test("an open page explains that its token is no longer valid and reloads when i
     await devtools.send("Page.navigate", { url: "about:blank" }, session);
     await proxy.stop();
   }
+});
+
+test("reference completion and expandable attachment rows work on desktop and phone widths", { skip }, async () => {
+  await load();
+  await evaluate(`(() => {
+    const box = composer(0);
+    box.focus();
+    box.value = "@";
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await until(`document.querySelector(".completion-menu")?.textContent.includes("sub/")`);
+  assert.equal(await evaluate(`composer(0).getAttribute("aria-expanded")`), "true");
+  assert.equal(await evaluate(`document.querySelectorAll(".user").length`), 0);
+
+  await evaluate(`(() => {
+    const opts = [...document.querySelectorAll(".completion-menu .menu-item")];
+    opts.find((el) => el.textContent.includes("sub/")).click();
+  })()`);
+  await until(`composer(0).value === "@sub/" && document.querySelector(".completion-menu")?.textContent.includes("nested.txt")`);
+  await evaluate(`composer(0).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))`);
+  await until(`composer(0).value === "@sub/nested.txt" && !document.querySelector(".completion-menu")`);
+  assert.equal(await evaluate(`document.querySelectorAll(".user").length`), 0);
+  assert.equal(await evaluate(`document.querySelectorAll(".ref-highlight").length`), 1);
+
+  await evaluate(`draft(0, "@sub/nested.txt @my")`);
+  await until(`document.querySelector(".completion-menu")?.textContent.includes("my café file.txt")`);
+  await evaluate(`draft(0, "@sub/nested.txt @my caf")`);
+  await until(`document.querySelector(".completion-menu")?.textContent.includes("my café file.txt")`);
+  await evaluate(`composer(0).dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }))`);
+  await until(`composer(0).value === "@sub/nested.txt @my café file.txt"`);
+  assert.equal(await evaluate(`document.querySelectorAll(".ref-highlight").length`), 2);
+
+  await evaluate(`draft(0, "@sub/nested.txt @my café file.txt @big")`);
+  await until(`document.querySelector(".completion-menu")?.textContent.includes("big.txt")`);
+  await evaluate(`composer(0).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))`);
+  await until(`composer(0).value === "@sub/nested.txt @my café file.txt @big.txt"`);
+
+  await evaluate(`draft(0, "@sub/nested.txt @my café file.txt @big.txt #")`);
+  await until(`document.querySelector(".completion-menu")?.textContent.includes("jig-ui/")`);
+  await evaluate(`composer(0).dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }))`);
+  await until(`composer(0).value.endsWith("#jig-ui/") && document.querySelector(".completion-menu")?.textContent.includes("T-210")`);
+  await evaluate(`composer(0).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))`);
+  await until(`composer(0).value.endsWith("#jig-ui/T-210")`);
+
+  await evaluate(`draft(0, "@sub/nested.txt @my café file.txt @big.txt #jig-ui/T-210 @hel")`);
+  await until(`document.querySelector(".completion-menu") !== null`);
+  await evaluate(`composer(0).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+  await until(`!document.querySelector(".completion-menu")`);
+  assert.equal(await evaluate(`composer(0).value.endsWith("@hel")`), true);
+  assert.equal(await evaluate(`document.querySelectorAll(".ref-highlight").length`), 4);
+
+  await devtools.send("Page.reload", {}, session);
+  await until(`typeof paneAt === "function" && paneAt(0)?.querySelector("textarea")?.value.endsWith("#jig-ui/T-210 @hel") && document.querySelectorAll(".ref-highlight").length === 4`);
+
+  await evaluate(`(() => {
+    const data = new DataTransfer();
+    data.setData("text/plain", "log output".repeat(101));
+    const box = composer(0);
+    box.setSelectionRange(box.value.length, box.value.length);
+    box.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  })()`);
+  await evaluate(`composer(0).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))`);
+  await until(`document.querySelectorAll(".user-attachment").length === 5`);
+  const summaryText = await evaluate(`[...document.querySelectorAll(".user-attachment summary")].map((el) => el.innerText).join(" | ")`);
+  assert.match(summaryText, /@sub\/nested\.txt/);
+  assert.match(summaryText, /@my café file\.txt/);
+  assert.match(summaryText, /@big\.txt/);
+  assert.equal(summaryText.match(/Path only/g)?.length, 1);
+  assert.match(summaryText, /Paste/);
+  await evaluate(`document.querySelector(".user-attachment:last-child summary").click()`);
+  await until(`document.body.innerText.includes("log output".repeat(101))`);
+  assert.match(summaryText, /#jig-ui\/T-210/);
+  assert.match(summaryText, /Summary jig-ui\/T-210/);
+
+  await evaluate(`(() => {
+    const taskRow = [...document.querySelectorAll(".user-attachment")].find((el) => el.textContent.includes("#jig-ui/T-210"));
+    taskRow.querySelector("summary").click();
+  })()`);
+  await until(`document.body.innerText.includes("Body jig-ui/T-210")`);
+  await evaluate(`(() => {
+    const taskRow = [...document.querySelectorAll(".user-attachment")].find((el) => el.textContent.includes("#jig-ui/T-210"));
+    taskRow.querySelector(".att-raw-toggle").click();
+  })()`);
+  await until(`document.body.innerText.includes("Task jig-ui/T-210")`);
+  assert.equal(await evaluate(`document.querySelectorAll(".user-attachment .copy").length >= 1`), true);
+
+  await onPhone(async () => {
+    await evaluate(`draft(0, "@my")`);
+    await until(`document.querySelector(".completion-menu")?.textContent.includes("my café file.txt")`);
+    await evaluate(`draft(0, "@my caf")`);
+    await until(`document.querySelector(".completion-menu")?.textContent.includes("my café file.txt")`);
+    const fits = await evaluate(`(() => {
+      const rect = document.querySelector(".completion-menu").getBoundingClientRect();
+      return rect.left >= 0 && rect.right <= window.innerWidth + 1;
+    })()`);
+    assert.equal(fits, true);
+    await evaluate(`document.querySelector(".completion-menu .menu-item").click()`);
+    await until(`composer(0).value === "@my café file.txt" && !document.querySelector(".completion-menu")`);
+    assert.equal(await evaluate(`document.querySelectorAll(".user").length`), 1);
+  });
 });

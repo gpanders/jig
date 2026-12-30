@@ -3,6 +3,7 @@ import type { Connection, PaneHost } from "./connection.svelte.ts";
 import { rootId, sessionOf } from "./ids.ts";
 import * as model from "./layout.ts";
 import type { Direction, Layout, Source, Target } from "./layout.ts";
+import { isValidByteRange } from "./footer/paste.ts";
 import { Pane } from "./pane.svelte.ts";
 
 const STORAGE_KEY = "jig.web.layout";
@@ -57,9 +58,10 @@ export class Workspace {
   connection(id: string): Connection {
     const open = this.connections.get(id);
     if (open) return open;
+    let connection: Connection | undefined;
     const host: PaneHost = {
-      panes: () => [...this.panes.values()].filter((pane) => pane.connection === connection),
-      focused: () => (this.focused?.connection === connection ? this.focused : undefined),
+      panes: () => (connection ? [...this.panes.values()].filter((pane) => pane.connection === connection) : []),
+      focused: () => (connection && this.focused?.connection === connection ? this.focused : undefined),
       focusPane: (pane) => {
         const tabIndex = model.tabOf(this.layout, pane.id);
         if (tabIndex >= 0) {
@@ -68,10 +70,10 @@ export class Workspace {
         }
       },
       onSurfaceUpdate: (surface) => {
-        this.#handleSurfaceUpdate(connection, surface);
+        if (connection) this.#handleSurfaceUpdate(connection, surface);
       },
       onSurfaceRemove: (id) => {
-        this.#handleSurfaceRemove(connection, id);
+        if (connection) this.#handleSurfaceRemove(connection, id);
       },
       onRunStarted: (agent) => {
         if (agent) this.link.onRunStarted?.(agent);
@@ -83,7 +85,7 @@ export class Workspace {
         if (agent) this.link.onAgentRemoved?.(agent);
       },
     };
-    const connection = this.link.open(id, host);
+    connection = this.link.open(id, host);
     this.connections.set(id, connection);
     return connection;
   }
@@ -348,7 +350,10 @@ export class Workspace {
     const markers = Object.fromEntries(
       [...this.panes].filter(([, pane]) => pane.markers.length > 0).map(([id, pane]) => [id, $state.snapshot(pane.markers)]),
     );
-    const saved = JSON.stringify({ layout: $state.snapshot(this.layout), agents, surfaces, prompts, markers });
+    const annotations = Object.fromEntries(
+      [...this.panes].filter(([, pane]) => pane.annotations.length > 0).map(([id, pane]) => [id, $state.snapshot(pane.annotations)]),
+    );
+    const saved = JSON.stringify({ layout: $state.snapshot(this.layout), agents, surfaces, prompts, markers, annotations });
     try {
       sessionStorage.setItem(STORAGE_KEY, saved);
       this.kept?.setItem(STORAGE_KEY, saved);
@@ -362,6 +367,7 @@ export class Workspace {
       surfaces?: Record<string, unknown>;
       prompts?: Record<string, unknown>;
       markers?: Record<string, unknown>;
+      annotations?: Record<string, unknown>;
     };
     try {
       saved = JSON.parse(storage.getItem(STORAGE_KEY) ?? "null");
@@ -383,6 +389,25 @@ export class Workspace {
         pane.markers = rawMarkers.filter(
           (item) => item && typeof item === "object" && "range" in item && "kind" in item,
         );
+      }
+      const rawAnnotations = saved.annotations?.[id];
+      if (Array.isArray(rawAnnotations) && pane.prompt.length > 0) {
+        pane.annotations = rawAnnotations.filter(
+          (item) =>
+            item &&
+            typeof item === "object" &&
+            typeof item.provider === "string" &&
+            typeof item.value === "string" &&
+            item.range &&
+            typeof item.range.start === "number" &&
+            typeof item.range.end === "number" &&
+            isValidByteRange(pane.prompt, item.range),
+        ).map((item) => ({
+          range: { start: item.range.start, end: item.range.end },
+          provider: item.provider,
+          value: item.value,
+          available: item.available !== false,
+        }));
       }
       return [id, pane.id];
     }));

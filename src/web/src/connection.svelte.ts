@@ -5,7 +5,20 @@ import { rootId } from "./ids.ts";
 import { type AgentTurn, idleTurn } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
 import { Folds, Tabs } from "./parts.svelte.ts";
-import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice, Surface, SurfaceView } from "$protocol";
+import type {
+  Agent,
+  AgentSnapshot,
+  Attached,
+  AttachmentProvider,
+  Dialog,
+  Job,
+  Level,
+  RestartPending,
+  Session,
+  SessionChoice,
+  Surface,
+  SurfaceView,
+} from "$protocol";
 import type { Notification, Request, RpcError } from "./rpc.ts";
 import { isPageHidden, sendBrowserNotification } from "./notifications.ts";
 import { push } from "./push.svelte.ts";
@@ -37,6 +50,7 @@ export class Connection {
   connecting = $state("");
   agents = $state(new SvelteMap<string, Agent>());
   models = $state<SessionChoice[]>([]);
+  attachmentProviders = $state<AttachmentProvider[]>([]);
   jobs = $state(new SvelteMap<string, Job>());
   surfaces = $state(new SvelteMap<string, Surface>());
   readonly #folds = new Map<string, Folds>();
@@ -193,12 +207,18 @@ export class Connection {
     return this.runningJobs(rootId(agent)).length > 0;
   }
 
+  setAttachmentProviders(list: AttachmentProvider[]) {
+    this.attachmentProviders = list;
+    for (const pane of this.host.panes()) pane.syncProviders(list);
+  }
+
   /** Marks the connection dead when the core ends. */
   disconnect() {
     this.#live = false;
     this.#subscribed.clear();
     this.dialogs = [];
     this.turns.clear();
+    for (const pane of this.host.panes()) pane.dismissCompletion();
     for (const feed of this.feeds.values()) feed.setRunning(false);
   }
 
@@ -209,6 +229,7 @@ export class Connection {
     this.#reportedViews.clear();
     this.restartPending = { none: {} };
     this.dialogs = [];
+    for (const pane of this.host.panes()) pane.dismissCompletion();
     if (!preserve) {
       this.surfaces.clear();
       this.#surfaceViews.clear();
@@ -268,6 +289,7 @@ export class Connection {
     this.connecting = snapshot.session.id;
     this.agents = new SvelteMap();
     this.models = snapshot.session.models;
+    this.setAttachmentProviders(snapshot.attachment_providers ?? []);
     this.#selection = { model: snapshot.session.model, level: snapshot.session.level };
     this.jobs = new SvelteMap(snapshot.jobs.map((job) => [job.id, { ...job }]));
     this.surfaces = new SvelteMap((snapshot.surfaces ?? []).map((surface) => [surface.id, surface]));
@@ -464,7 +486,7 @@ export class Connection {
         if (this.session) this.session = { ...this.session, vars: mergeVars(this.session.vars, message.params) };
         listSessions();
         break;
-      case "attachment_providers": break;
+      case "attachment_providers": this.setAttachmentProviders(message.params); break;
       case "action_run": this.request("action_reply", { id: message.params.id, outcome: { error: "unknown action" } }); break;
       case "action_cancel": break;
       default: console.warn("unknown message", message);

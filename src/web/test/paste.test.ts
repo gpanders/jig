@@ -96,3 +96,23 @@ test("pane preserves paste and image markers across failed send, recall, and new
   assert.deepEqual(pane.markers[0].range, { start: 20, end: 40 });
   assert.deepEqual(pane.markers[1].range, { start: 42, end: 50 });
 });
+
+test("accepting the same value twice keeps one reference and pasting replaces it", async () => {
+  const { Pane } = await import("../src/pane.svelte.ts");
+  const { Connection } = await import("../src/connection.svelte.ts");
+  const conn = new Connection(() => 0, { panes: () => [], focused: () => null });
+  conn.connecting = "s";
+  conn.attachmentProviders = [{ name: "task", prefix: "~", description: "", icon: null, can_complete: false, can_resolve: true }];
+  const pane = new Pane(conn, "s");
+  pane.setPrompt("~abc");
+  for (let i = 0; i < 2; i++) {
+    pane.syncCompletion(4);
+    assert.ok(pane.acceptCompletion());
+    assert.equal(pane.annotations.length, 1);
+  }
+  pane.insertPaste("~abc", 0, 4);
+  assert.equal(pane.annotations.length, 0);
+  pane.setPrompt("~");
+  pane.syncCompletion(1);
+  assert.equal(pane.acceptCompletion(), null);
+});

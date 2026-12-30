@@ -7,6 +7,7 @@
   import type { User } from "./model.svelte.ts";
   import { shows } from "./shown.ts";
   import Stamp from "./Stamp.svelte";
+  import UserAttachments from "./UserAttachments.svelte";
 
   type PromptImage = { media_type: string; data: string };
   type UserPart = { kind: "text"; text: string } | { kind: "image"; image: PromptImage };
@@ -47,11 +48,7 @@
     for (const occ of occs) {
       const payload = pays[occ.payload];
       if (!payload) continue;
-      const image = "image" in payload
-        ? payload.image
-        : "reference" in payload && "image" in payload.reference.content
-          ? payload.reference.content.image
-          : null;
+      const image = "image" in payload ? payload.image : null;
       if (!image) continue;
       if (occ.range && isValidByteRange(raw, occ.range)) {
         positioned.push({ range: occ.range, image });
@@ -90,6 +87,7 @@
       <img class="prompt-image" src={`data:${part.image.media_type};base64,${part.image.data}`} alt="" />
     {/if}
   {/each}
+  <UserAttachments {payloads} />
   {@render children?.()}
 </div>
 

@@ -725,3 +725,79 @@ test("a second attach keeps the device's options, updates those of init.lua, and
     app.reset();
   }
 });
+
+test("panes track attachment providers, undo/redo, recall, failed submits, and cross-pane isolation", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const { connection, sent, dones, open, attach } = setup();
+    const paneA = open("s");
+    const paneB = open("s/1");
+    attach();
+
+    connection.handle({
+      method: "attachment_providers",
+      params: [
+        { name: "file", prefix: "@", description: "Files", icon: "file", can_complete: true, can_resolve: true },
+      ],
+    });
+    paneA.setPrompt("@main.ts");
+    paneA.syncCompletion(8);
+    const completeCall = sent.find((item) => item.method === "action_run");
+    assert.ok(completeCall);
+    assert.equal(paneB.completion, null);
+
+    const completeIdx = sent.indexOf(completeCall);
+    dones[completeIdx]?.({
+      items: [{ value: "main.ts", label: "main.ts", description: null, icon: "file" }],
+      separators: ["/"],
+      incomplete: false,
+    });
+    assert.equal(paneA.completion?.items.length, 1);
+    const accepted = paneA.acceptCompletion();
+    assert.equal(accepted?.text, "@main.ts");
+    assert.equal(paneA.annotations.length, 1);
+    assert.equal(paneA.annotations[0].value, "main.ts");
+
+    assert.equal(paneA.undo(), "@main.ts");
+    assert.equal(paneA.annotations.length, 0);
+    assert.equal(paneA.redo(), "@main.ts");
+    assert.equal(paneA.annotations.length, 1);
+
+    connection.handle({ method: "attachment_providers", params: [] });
+    assert.equal(paneA.annotations[0].available, false);
+    const beforeBlocked = sent.filter((item) => item.method === "prompt_send").length;
+    await paneA.submit(false);
+    assert.equal(sent.filter((item) => item.method === "prompt_send").length, beforeBlocked);
+    assert.equal(paneA.prompt, "@main.ts");
+
+    connection.handle({
+      method: "attachment_providers",
+      params: [
+        { name: "file", prefix: "@", description: "Files", icon: "file", can_complete: true, can_resolve: true },
+      ],
+    });
+    assert.equal(paneA.annotations[0].available, true);
+    await paneA.submit(false);
+    const sendIdx = sent.findLastIndex((item) => item.method === "prompt_send");
+    assert.ok(sendIdx >= 0);
+
+    paneA.setPrompt("newer");
+    dones[sendIdx]?.(undefined, { code: "action_failed", message: "missing" });
+    assert.equal(paneA.prompt, "@main.ts\n\nnewer");
+    assert.equal(paneA.annotations.length, 1);
+    assert.deepEqual(paneA.annotations[0].range, { start: 0, end: 8 });
+
+    paneB.restore("check @b.ts", [
+      { range: { start: 6, end: 11 }, kind: { reference: { provider: "file", value: "b.ts" } } },
+    ]);
+    assert.equal(paneB.annotations.length, 1);
+    assert.equal(paneB.annotations[0].value, "b.ts");
+
+    paneA.syncCompletion(1);
+    connection.disconnect();
+    assert.equal(paneA.completion, null);
+  } finally {
+    mock.timers.runAll();
+    mock.timers.reset();
+  }
+});
