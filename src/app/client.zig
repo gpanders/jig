@@ -614,22 +614,53 @@ fn bodyText(arena: Allocator, body: protocol.Body) Allocator.Error![]const u8 {
     return out.items;
 }
 
-/// Subscribes to `agent_id`, replays up to `limit` journal items, and returns
-/// reconstructed turns allocated from `arena`.
+/// Subscribes to `agent_id`, replays its history back until there are at least
+/// `min_turns` turns, or all of it when 0, and returns the turns in `arena`.
 pub fn replayTurns(
     gpa: Allocator,
     arena: Allocator,
     conn: *Conn,
     agent_id: []const u8,
-    limit: u32,
+    min_turns: u32,
     include_tools: bool,
     timeout_ms: ?u64,
 ) CallError![]Turn {
     const sub = try conn.call(gpa, .{ .subscribe = .{ .agent = agent_id, .stream = false } }, timeout_ms);
     owned.deinit(gpa, sub);
 
+    var turns: []Turn = &.{};
+    var to: ?u32 = null;
+    while (true) {
+        const page = try replayPage(gpa, arena, conn, agent_id, to, include_tools, timeout_ms);
+        turns = try std.mem.concat(arena, Turn, &.{ page.turns, turns });
+        const from = page.from orelse break;
+        if (from == 0 or (min_turns > 0 and turns.len >= min_turns)) break;
+        to = from - 1;
+    }
+    return turns;
+}
+
+const replay_page_entries: u32 = 200;
+
+const Page = struct { turns: []Turn, from: ?u32 };
+
+/// Replays the page that ends with the entry `to`, or the last page.
+fn replayPage(
+    gpa: Allocator,
+    arena: Allocator,
+    conn: *Conn,
+    agent_id: []const u8,
+    to: ?u32,
+    include_tools: bool,
+    timeout_ms: ?u64,
+) CallError!Page {
     conn.clearError();
-    const replay: protocol.Request.Method = .{ .replay = .{ .agent = agent_id, .limit = limit, .stream = false } };
+    const replay: protocol.Request.Method = .{ .replay = .{
+        .agent = agent_id,
+        .to = to,
+        .limit = replay_page_entries,
+        .stream = false,
+    } };
     var req_id = try conn.sendRequest(replay);
     conn.active_id = req_id;
     conn.active_method = .replay;
@@ -672,16 +703,15 @@ pub fn replayTurns(
                 req_id = try conn.sendRequest(replay);
                 conn.active_id = req_id;
             },
-            .replay_started => in_replay = true,
-            .replay_ended => {
-                if (got_response or in_replay) break;
+            .replay_started => in_replay = got_response,
+            .replay_ended => |page| {
+                if (in_replay) return .{ .turns = try collector.finish(), .from = page.from };
             },
             else => {
                 if (in_replay) try collector.apply(delivery.message);
             },
         }
     }
-    return collector.finish();
 }
 
 pub const WaitCondition = enum {
@@ -1755,4 +1785,75 @@ test "Tracker.apply removes a running job when job_started replaces it with a fi
         } },
     });
     try testing.expectEqual(@as(usize, 0), tracker.running_jobs.count());
+}
+
+test "turns are replayed page by page until there are enough, without the pages of other requests" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "pages.sock" });
+    var server = try (try runtime.unixAddress(sock_path)).listen(io, .{});
+    defer server.deinit(io);
+
+    const Server = struct {
+        const texts = [_][]const u8{ "one", "two", "three" };
+
+        fn run(s_io: Io, srv: *Io.net.Server) !void {
+            for (0..2) |_| try serve(s_io, srv);
+        }
+
+        fn serve(s_io: Io, srv: *Io.net.Server) !void {
+            const stream = try srv.accept(s_io);
+            defer stream.close(s_io);
+            var in_buf: [4096]u8 = undefined;
+            var reader = stream.reader(s_io, &in_buf);
+            var out_buf: [512]u8 = undefined;
+            var writer = stream.writer(s_io, &out_buf);
+            var line: Io.Writer.Allocating = .init(testing.allocator);
+            defer line.deinit();
+            while (true) {
+                line.clearRetainingCapacity();
+                _ = reader.interface.streamDelimiter(&line.writer, '\n') catch return;
+                reader.interface.toss(1);
+                const request = try wire.readRequest(testing.allocator, line.written());
+                defer request.deinit(testing.allocator);
+                switch (request.method) {
+                    .replay => |replay| {
+                        const at: u32 = replay.to orelse texts.len - 1;
+                        const page: protocol.ReplayPage = .{ .from = at, .to = at, .last = texts.len - 1 };
+                        try wire.writeDelivery(&writer.interface, .{ .message = .{ .replay_started = .{} } });
+                        try wire.writeDelivery(&writer.interface, .{ .message = .{ .replay_ended = .{} } });
+                        try wire.writeDelivery(&writer.interface, .{ .message = .{ .response = .{
+                            .id = request.id,
+                            .outcome = .{ .result = .replay },
+                        } } });
+                        try wire.writeDelivery(&writer.interface, .{ .message = .{ .replay_started = page } });
+                        try wire.writeDelivery(&writer.interface, .{ .message = .{ .user_message = .{
+                            .text = texts[at],
+                        } } });
+                        try wire.writeDelivery(&writer.interface, .{ .message = .{ .replay_ended = page } });
+                    },
+                    else => try wire.writeDelivery(&writer.interface, .{ .message = .{ .response = .{
+                        .id = request.id,
+                        .outcome = .{ .result = .subscribe },
+                    } } }),
+                }
+                try writer.interface.flush();
+            }
+        }
+    };
+    var served = try io.concurrent(Server.run, .{ io, &server });
+    defer served.cancel(io) catch {};
+
+    inline for (.{ .{ 2, &.{ "two", "three" } }, .{ 0, &.{ "one", "two", "three" } } }) |case| {
+        const conn = try Conn.connect(testing.allocator, io, sock_path);
+        defer conn.close();
+        const turns = try replayTurns(testing.allocator, arena, conn, "s1", case[0], false, 5000);
+        const expected: []const []const u8 = case[1];
+        try testing.expectEqual(expected.len, turns.len);
+        for (expected, turns) |text, turn| try testing.expectEqualStrings(text, turn.text);
+    }
 }

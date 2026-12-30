@@ -30,7 +30,7 @@ pub const usage =
     \\  jig session send TARGET [TEXT] [--stdin] [--agent AGENT] [--name NAME]
     \\                   [--no-run] [--interrupt] [--wait] [--until COND]
     \\                   [--timeout SEC] [--json]
-    \\  jig session tail TARGET [--agent AGENT] [--turns N] [--limit N] [--tools]
+    \\  jig session tail TARGET [--agent AGENT] [--turns N] [--tools]
     \\                   [--timeout SEC] [--json]
     \\  jig session wait TARGET [--agent AGENT] [--until COND] [--timeout SEC] [--json]
     \\  jig session events TARGET [--agent AGENT] [--timeout SEC]
@@ -1015,7 +1015,6 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
 const TailOpts = struct {
     agent: ?[]const u8 = null,
     turns: u32 = 4,
-    limit: u32 = 60,
     tools: bool = false,
     timeout: ?cli.Seconds = null,
     json: bool = false,
@@ -1025,7 +1024,6 @@ const TailOpts = struct {
         .flags = .{
             .agent = .{ .value = "AGENT", .help = "target agent: ID, /N, or N (default: root)" },
             .turns = .{ .value = "N", .help = "number of trailing turns to print (default: 4, 0 = all)" },
-            .limit = .{ .value = "N", .help = "maximum journal records to replay (default: 60)" },
             .tools = .{ .help = "include tool calls and their output" },
             .timeout = .{ .value = "SEC", .help = "RPC timeout in seconds (default: 10)" },
             .json = .{ .help = "output JSON object" },
@@ -1058,7 +1056,7 @@ fn cmdTail(ctx: *Context, args: []const []const u8) !u8 {
         ctx.arena,
         opened.conn,
         opened.agent_id,
-        opts.limit,
+        opts.turns,
         opts.tools,
         timeout_ms,
     ) catch |err| return reportCallError(ctx, opened.conn, "replay", err);
