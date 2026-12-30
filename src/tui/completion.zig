@@ -149,6 +149,20 @@ pub const Controller = struct {
         sess.selected = @intCast(@mod(cur + delta, len));
     }
 
+    pub fn setSelected(self: *Controller, index: usize) void {
+        const sess = if (self.session) |*s| s else return;
+        if (sess.filtered.len == 0) {
+            sess.selected = 0;
+            return;
+        }
+        sess.selected = @min(index, sess.filtered.len - 1);
+    }
+
+    pub fn failRequest(self: *Controller, request_id: u64) void {
+        const sess = if (self.session) |*s| s else return;
+        if (sess.active_request_id == request_id) sess.loading = false;
+    }
+
     pub fn onTextChanged(
         self: *Controller,
         text: []const u8,
@@ -156,6 +170,11 @@ pub const Controller = struct {
         providers: []const ProviderInfo,
         now_ms: i64,
     ) Allocator.Error!?FetchRequest {
+        if (self.session) |*sess| {
+            if (try self.matchActiveSpaceQuery(sess, text, cursor_utf8, now_ms)) |res| {
+                return res;
+            }
+        }
         const found = detectToken(text, cursor_utf8, providers) orelse {
             self.dismiss();
             return null;
@@ -170,6 +189,29 @@ pub const Controller = struct {
             }
         }
         return self.startSession(prov, found.range, query);
+    }
+
+    fn matchActiveSpaceQuery(
+        self: *Controller,
+        sess: *Session,
+        text: []const u8,
+        cursor_utf8: usize,
+        now_ms: i64,
+    ) Allocator.Error!??FetchRequest {
+        if (cursor_utf8 > text.len) return null;
+        const start: usize = sess.range.start;
+        if (start + sess.prefix.len > text.len) return null;
+        if (cursor_utf8 < start + sess.prefix.len) return null;
+        if (!std.mem.startsWith(u8, text[start..], sess.prefix)) return null;
+        if (std.mem.findAny(u8, text[start..cursor_utf8], "\n\r") != null) return null;
+        if (std.mem.findAny(u8, text[start..cursor_utf8], " \t") == null) return null;
+        var end = cursor_utf8;
+        while (end < text.len and !isTokenBoundary(text[end])) end += 1;
+        const ext_query = text[start + sess.prefix.len .. end];
+        const keep = !sess.can_complete or sess.incomplete or hasAnyMatch(sess, ext_query);
+        if (!keep) return null;
+        const ext_range: ByteRange = .{ .start = @intCast(start), .end = @intCast(end) };
+        return try self.updateActiveSession(sess, ext_range, ext_query, now_ms);
     }
 
     pub fn tick(self: *Controller, now_ms: i64) Allocator.Error!?FetchRequest {
@@ -402,20 +444,57 @@ fn clearCandidates(gpa: Allocator, sess: *Session) void {
     sess.incomplete = false;
 }
 
+fn componentOf(value: []const u8, base: []const u8) []const u8 {
+    if (base.len > 0 and std.mem.startsWith(u8, value, base)) return value[base.len..];
+    return value;
+}
+
+fn filterOf(query: []const u8, base: []const u8) []const u8 {
+    if (base.len <= query.len and std.mem.startsWith(u8, query, base)) return query[base.len..];
+    return query;
+}
+
+fn hasAnyMatch(sess: *const Session, query: []const u8) bool {
+    const filter = filterOf(query, sess.base);
+    for (sess.items) |item| {
+        const component = componentOf(item.value, sess.base);
+        if (fuzzyScore(component, filter) != null) return true;
+        if (item.label) |label| {
+            if (fuzzyScore(label, filter) != null) return true;
+        }
+    }
+    return false;
+}
+
 fn refilter(gpa: Allocator, sess: *Session) Allocator.Error!void {
+    const filter = filterOf(sess.query, sess.base);
     var indices: std.ArrayList(usize) = .empty;
     errdefer indices.deinit(gpa);
     var exact: ?usize = null;
+    var best_idx: ?usize = null;
+    var best_score: i32 = std.math.minInt(i32);
     for (sess.items, 0..) |item, i| {
-        if (sess.query.len == 0 or containsIgnoreCase(item.value, sess.query)) {
-            if (std.mem.eql(u8, item.value, sess.query)) exact = indices.items.len;
-            try indices.append(gpa, i);
+        const component = componentOf(item.value, sess.base);
+        const score = if (filter.len == 0)
+            0
+        else
+            fuzzyScore(component, filter) orelse if (item.label) |label|
+                fuzzyScore(label, filter)
+            else
+                null;
+        const matched_score = score orelse continue;
+        const filtered_pos = indices.items.len;
+        if (std.mem.eql(u8, item.value, sess.query)) exact = filtered_pos;
+        if (filter.len > 0 and matched_score > best_score) {
+            best_score = matched_score;
+            best_idx = filtered_pos;
         }
+        try indices.append(gpa, i);
     }
     const filtered = try indices.toOwnedSlice(gpa);
     gpa.free(sess.filtered);
     sess.filtered = filtered;
-    sess.selected = exact orelse 0;
+    sess.selected = exact orelse best_idx orelse 0;
 }
 
 fn setLocalAttachItem(gpa: Allocator, sess: *Session) Allocator.Error!void {
@@ -438,17 +517,46 @@ fn setLocalAttachItem(gpa: Allocator, sess: *Session) Allocator.Error!void {
     sess.loading = false;
 }
 
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (haystack.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+fn fuzzyScore(haystack: []const u8, needle: []const u8) ?i32 {
+    if (needle.len == 0) return 0;
+    if (haystack.len < needle.len) return null;
+    if (std.ascii.eqlIgnoreCase(haystack, needle)) return 10_000;
+    var score: i32 = 0;
+    var h: usize = 0;
+    var prev_match: ?usize = null;
+    for (needle) |raw_n| {
+        const n = std.ascii.toLower(raw_n);
+        var found: ?usize = null;
+        while (h < haystack.len) : (h += 1) {
+            if (std.ascii.toLower(haystack[h]) == n) {
+                found = h;
+                h += 1;
+                break;
+            }
+        }
+        const idx = found orelse return null;
+        score += 1;
+        if (prev_match) |prev| {
+            if (idx == prev + 1) {
+                score += 8;
+            } else {
+                score -= @min(@as(i32, @intCast(idx - prev - 1)), 4);
+            }
+        } else if (idx == 0) {
+            score += 10;
+        }
+        if (idx > 0 and isWordSep(haystack[idx - 1])) score += 5;
+        prev_match = idx;
     }
-    return false;
+    score -= @min(@as(i32, @intCast(haystack.len - needle.len)), 16);
+    return score;
 }
 
-fn hasResolvableProvider(providers: []const ProviderInfo, name: []const u8) bool {
+fn isWordSep(byte: u8) bool {
+    return byte == '/' or byte == '-' or byte == '_' or byte == '.' or byte == ' ' or byte == ':';
+}
+
+pub fn hasResolvableProvider(providers: []const ProviderInfo, name: []const u8) bool {
     for (providers) |prov| {
         if (std.mem.eql(u8, prov.name, name)) return prov.can_resolve;
     }
@@ -748,6 +856,46 @@ test "completion controller debounces incomplete lists, rejects stale replies, a
     try testing.expectEqual(@as(usize, 2), restored.len);
     try testing.expectEqualStrings("./a.zig", restored[0].value);
     try testing.expectEqualStrings("a.zig", restored[1].value);
+}
+
+test "completion controller fuzzy-matches components, guards loading, and keeps matching space queries" {
+    const gpa = testing.allocator;
+    const providers = [_]ProviderInfo{
+        .{ .name = "file", .prefix = "@", .can_complete = true, .can_resolve = true },
+    };
+    var ctrl: Controller = .init(gpa);
+    defer ctrl.deinit();
+    try ctrl.setAgent("a");
+
+    const r1 = (try ctrl.onTextChanged("@src/", 5, &providers, 0)).?;
+    defer r1.deinit(gpa);
+    try testing.expect(ctrl.session.?.loading);
+    const blocked = try ctrl.accept();
+    defer blocked.deinit(gpa);
+    try testing.expect(blocked == .none);
+    try testing.expect(ctrl.session != null);
+
+    try testing.expect(try ctrl.onReply(r1.request_id, r1.agent_id, r1.providers_epoch, r1.base, .{
+        .items = &.{
+            .{ .value = "src/completion.zig" },
+            .{ .value = "src/editor.zig" },
+            .{ .value = "src/my file.txt" },
+        },
+        .separators = &.{"/"},
+    }));
+    try testing.expect(!ctrl.session.?.loading);
+
+    try testing.expectEqual(@as(?FetchRequest, null), try ctrl.onTextChanged("@src/edz", 8, &providers, 10));
+    try testing.expectEqual(@as(usize, 1), ctrl.session.?.filtered.len);
+    try testing.expectEqualStrings("src/editor.zig", ctrl.session.?.items[ctrl.session.?.filtered[0]].value);
+
+    try testing.expectEqual(@as(?FetchRequest, null), try ctrl.onTextChanged("@src/my ", 8, &providers, 20));
+    try testing.expect(ctrl.session != null);
+    try testing.expectEqual(@as(usize, 1), ctrl.session.?.filtered.len);
+    try testing.expectEqualStrings("src/my file.txt", ctrl.session.?.items[ctrl.session.?.filtered[0]].value);
+
+    try testing.expectEqual(@as(?FetchRequest, null), try ctrl.onTextChanged("@src/nope ", 10, &providers, 30));
+    try testing.expectEqual(@as(?Session, null), ctrl.session);
 }
 
 test "completion refreshes a directory entered before the first reply" {

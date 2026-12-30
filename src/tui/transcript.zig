@@ -49,6 +49,42 @@ pub const Post = struct {
     }
 };
 
+pub const UserAttachment = struct {
+    provider: []const u8,
+    display: []const u8,
+    icon: ?[]const u8 = null,
+    summary: ui_content.Block = .{},
+    mime: ?[]const u8 = null,
+    file: ?ui_content.File = null,
+    path_only: bool = false,
+    raw_text: []const u8 = "",
+    is_image: bool = false,
+    picture: ?images.Picture = null,
+    body_source: ui_content.Body = &.{},
+    rendered: body_view.Rendered = .{},
+    has_rendered: bool = false,
+    open: bool = false,
+    show_raw: bool = false,
+    copied: CopyButton.Feedback = .{},
+
+    pub fn deinit(self: UserAttachment, gpa: std.mem.Allocator) void {
+        gpa.free(self.provider);
+        gpa.free(self.display);
+        if (self.icon) |icon| gpa.free(icon);
+        self.summary.deinit(gpa);
+        if (self.mime) |mime| gpa.free(mime);
+        owned.deinit(gpa, self.file);
+        if (self.raw_text.len > 0) gpa.free(self.raw_text);
+        ui_content.deinitBody(gpa, self.body_source);
+        self.rendered.deinit(gpa);
+    }
+
+    fn byteSize(self: UserAttachment) usize {
+        return self.provider.len + self.display.len + self.summary.text.len +
+            self.raw_text.len + self.rendered.block.text.len;
+    }
+};
+
 pub const User = struct {
     text: []const u8,
     id: ?u32 = null,
@@ -62,6 +98,10 @@ pub const User = struct {
     image_ranges: []const ?attachments.ByteRange = &.{},
     /// Number of images attached to the prompt (preserved after freeing raw image data).
     image_count: usize = 0,
+    /// Resolved reference attachments captured with this prompt.
+    attachments: []UserAttachment = &.{},
+    /// Incremented whenever an attachment row toggles open, raw inspection, or copy state.
+    attachment_revision: u32 = 0,
 };
 
 pub const ToolResult = struct {
@@ -751,7 +791,11 @@ pub const Transcript = struct {
     pub fn loadedBytes(self: *const Transcript) usize {
         var total: usize = self.imageBytes();
         for (self.items.items) |item| total += @sizeOf(Item) + switch (item) {
-            .user => |user| user.text.len,
+            .user => |user| blk: {
+                var size = user.text.len;
+                for (user.attachments) |att| size += att.byteSize() + bodyBytes(att.body_source);
+                break :blk size;
+            },
             .assistant => |reply| reply.text.capacity,
             .thinking => |thinking| thinking.text.capacity,
             .tool => |tool| @sizeOf(ToolResult) + tool.output.capacity + tool.expanded.text.len +
@@ -1614,13 +1658,21 @@ pub const Transcript = struct {
         }
     }
 
-    /// Decodes PNG entries in `payloads` into `self.images`. Returns an empty slice
-    /// when no image decodes as a PNG.
+    fn countDirectImages(payloads: []const attachments.AttachmentPayload) usize {
+        var count: usize = 0;
+        for (payloads) |payload| {
+            if (payload == .image) count += 1;
+        }
+        return count;
+    }
+
+    /// Decodes direct PNG image entries in `payloads` into `self.images`.
+    /// Returns an empty slice when no direct image decodes as a PNG.
     pub fn decodePictures(
         self: *Transcript,
         payloads: []const attachments.AttachmentPayload,
     ) std.mem.Allocator.Error![]const ?images.Picture {
-        const count = attachments.countImages(payloads);
+        const count = countDirectImages(payloads);
         if (count == 0) return &.{};
         var found: std.ArrayList(?images.Picture) = .empty;
         errdefer found.deinit(self.gpa);
@@ -1629,11 +1681,7 @@ pub const Transcript = struct {
         for (payloads) |payload| {
             const image = switch (payload) {
                 .image => |img| img,
-                .reference => |ref| switch (ref.content) {
-                    .image => |img| img,
-                    .text => continue,
-                },
-                .paste => continue,
+                .paste, .reference => continue,
             };
             const picture: ?images.Picture = if (std.mem.eql(u8, image.media_type, images.mime_png))
                 try self.images.add(self.gpa, image.data)
@@ -1660,7 +1708,7 @@ pub const Transcript = struct {
             }
         else
             &.{};
-        return self.addUserPictures(prompt, decoded);
+        return self.addUserPictures(prompt, decoded, show_images);
     }
 
     /// Appends a user prompt taking ownership of both `prompt` and predecoded `pictures`.
@@ -1668,6 +1716,7 @@ pub const Transcript = struct {
         self: *Transcript,
         prompt: Prompt,
         decoded_pictures: []const ?images.Picture,
+        show_images: bool,
     ) std.mem.Allocator.Error!void {
         errdefer {
             if (decoded_pictures.len > 0) self.gpa.free(decoded_pictures);
@@ -1676,36 +1725,112 @@ pub const Transcript = struct {
         try self.items.ensureUnusedCapacity(self.gpa, 1);
         const image_ranges = try extractImageRanges(self.gpa, prompt.occurrences, prompt.payloads);
         errdefer if (image_ranges.len > 0) self.gpa.free(image_ranges);
+        const user_attachments = try self.extractUserAttachments(prompt.payloads, show_images);
+        errdefer freeUserAttachments(self.gpa, user_attachments);
         self.items.appendAssumeCapacity(.{ .user = .{
             .text = prompt.text,
             .id = prompt.id,
             .time = prompt.time,
             .pictures = decoded_pictures,
             .image_ranges = image_ranges,
-            .image_count = prompt.imageCount(),
+            .image_count = countDirectImages(prompt.payloads),
+            .attachments = user_attachments,
         } });
         attachments.deinitOccurrences(self.gpa, prompt.occurrences);
         attachments.deinitPayloads(self.gpa, prompt.payloads);
         self.markChangedFrom(self.items.items.len - 1);
     }
 
-    /// Extracts ordered optional byte ranges for image payloads in `occurrences`.
+    fn extractUserAttachments(
+        self: *Transcript,
+        payloads: []const attachments.AttachmentPayload,
+        show_images: bool,
+    ) std.mem.Allocator.Error![]UserAttachment {
+        var count: usize = 0;
+        for (payloads) |payload| {
+            if (payload != .image) count += 1;
+        }
+        if (count == 0) return &.{};
+        const out = try self.gpa.alloc(UserAttachment, count);
+        var built: usize = 0;
+        errdefer {
+            for (out[0..built]) |att| att.deinit(self.gpa);
+            self.gpa.free(out);
+        }
+        for (payloads) |payload| {
+            const ref: attachments.ResolvedReference = switch (payload) {
+                .reference => |r| r,
+                .paste => |text| .{
+                    .provider = "paste",
+                    .value = "",
+                    .display = "Paste",
+                    .content = .{ .text = text },
+                },
+                .image => continue,
+            };
+            const provider = try self.gpa.dupe(u8, ref.provider);
+            errdefer self.gpa.free(provider);
+            const display = try self.gpa.dupe(u8, ref.display);
+            errdefer self.gpa.free(display);
+            const icon = if (ref.icon) |ic| try self.gpa.dupe(u8, ic) else null;
+            errdefer if (icon) |ic| self.gpa.free(ic);
+            const summary: ui_content.Block = if (ref.summary) |s| try s.dupe(self.gpa) else .{};
+            errdefer summary.deinit(self.gpa);
+            const mime = if (ref.mime) |m| try self.gpa.dupe(u8, m) else null;
+            errdefer if (mime) |m| self.gpa.free(m);
+            const file = try owned.dupe(self.gpa, ref.file);
+            errdefer owned.deinit(self.gpa, file);
+            const body_source = if (ref.body.len > 0) try owned.dupe(self.gpa, ref.body) else &.{};
+            errdefer ui_content.deinitBody(self.gpa, body_source);
+            var is_image = false;
+            var picture: ?images.Picture = null;
+            const raw_text: []const u8 = switch (ref.content) {
+                .text => |t| if (t.len > 0) try self.gpa.dupe(u8, t) else "",
+                .image => |img| img_blk: {
+                    is_image = true;
+                    if (show_images and std.mem.eql(u8, img.media_type, images.mime_png)) {
+                        picture = try self.images.add(self.gpa, img.data);
+                    }
+                    const bytes = std.base64.standard.Decoder.calcSizeForSlice(img.data) catch img.data.len;
+                    break :img_blk try self.gpa.print("{s} ({d} bytes)", .{ img.media_type, bytes });
+                },
+            };
+            out[built] = .{
+                .provider = provider,
+                .display = display,
+                .icon = icon,
+                .summary = summary,
+                .mime = mime,
+                .file = file,
+                .path_only = ref.path_only,
+                .raw_text = raw_text,
+                .is_image = is_image,
+                .picture = picture,
+                .body_source = body_source,
+            };
+            built += 1;
+        }
+        return out;
+    }
+
+    fn freeUserAttachments(gpa: std.mem.Allocator, list: []UserAttachment) void {
+        if (list.len == 0) return;
+        for (list) |att| att.deinit(gpa);
+        gpa.free(list);
+    }
+
+    /// Extracts ordered optional byte ranges for direct image payloads in `occurrences`.
     pub fn extractImageRanges(
         gpa: std.mem.Allocator,
         occurrences: []const attachments.AttachmentOccurrence,
         payloads: []const attachments.AttachmentPayload,
     ) std.mem.Allocator.Error![]const ?attachments.ByteRange {
-        const count = attachments.countImages(payloads);
+        const count = countDirectImages(payloads);
         if (count == 0) return &.{};
         const out = try gpa.alloc(?attachments.ByteRange, count);
         var idx: usize = 0;
         for (payloads, 0..) |payload, p_index| {
-            const is_img = switch (payload) {
-                .image => true,
-                .reference => |ref| ref.content == .image,
-                .paste => false,
-            };
-            if (!is_img) continue;
+            if (payload != .image) continue;
             var found: ?attachments.ByteRange = null;
             for (occurrences) |occ| {
                 if (occ.payload == p_index and occ.range != null) {
@@ -2326,6 +2451,16 @@ pub const Transcript = struct {
             },
             .user => |*user| if (user.from.len > 0) {
                 user.open = !user.open;
+            } else if (user.attachments.len > 0) {
+                var any_closed = false;
+                for (user.attachments) |att| {
+                    if (!att.open) any_closed = true;
+                }
+                for (user.attachments) |*att| {
+                    att.open = any_closed;
+                    if (att.open) self.ensureAttachmentRendered(att);
+                }
+                user.attachment_revision +%= 1;
             },
             .thinking => |*thinking| thinking.open = !thinking.open,
             .aside => |*aside| if (aside.expandable()) {
@@ -2337,6 +2472,64 @@ pub const Transcript = struct {
             else => {},
         }
         self.prunePartInput();
+    }
+
+    /// Toggles expansion of one reference attachment row on a user message.
+    pub fn toggleUserAttachment(self: *Transcript, index: usize, att_index: usize) void {
+        if (index >= self.items.items.len or self.items.items[index] != .user) return;
+        const user = &self.items.items[index].user;
+        if (att_index >= user.attachments.len) return;
+        const att = &user.attachments[att_index];
+        att.open = !att.open;
+        if (att.open) self.ensureAttachmentRendered(att);
+        user.attachment_revision +%= 1;
+        self.markChanged(index);
+    }
+
+    /// Toggles raw underlying content inspection for one user attachment row.
+    pub fn toggleUserAttachmentRaw(self: *Transcript, index: usize, att_index: usize) void {
+        if (index >= self.items.items.len or self.items.items[index] != .user) return;
+        const user = &self.items.items[index].user;
+        if (att_index >= user.attachments.len) return;
+        const att = &user.attachments[att_index];
+        att.show_raw = !att.show_raw;
+        user.attachment_revision +%= 1;
+        self.markChanged(index);
+    }
+
+    /// Triggers copy confirmation feedback for one user attachment row.
+    pub fn markUserAttachmentCopied(self: *Transcript, index: usize, att_index: usize) void {
+        if (index >= self.items.items.len or self.items.items[index] != .user) return;
+        const user = &self.items.items[index].user;
+        if (att_index >= user.attachments.len) return;
+        const att = &user.attachments[att_index];
+        for (self.items.items, 0..) |*item, i| {
+            if (item.* != .user) continue;
+            for (item.user.attachments, 0..) |*other, j| {
+                if (i == index and j == att_index) continue;
+                if (other.copied.clear()) {
+                    item.user.attachment_revision +%= 1;
+                    self.markChanged(i);
+                }
+            }
+        }
+        att.copied.trigger();
+        user.attachment_revision +%= 1;
+        self.markChanged(index);
+    }
+
+    fn ensureAttachmentRendered(self: *Transcript, att: *UserAttachment) void {
+        if (att.has_rendered or att.is_image) return;
+        att.has_rendered = true;
+        if (att.body_source.len > 0) {
+            att.rendered = body_view.render(self.gpa, self.languages, att.body_source) catch return;
+            return;
+        }
+        if (att.raw_text.len == 0) return;
+        const mime = att.mime orelse ui_content.mime_plain;
+        const entry: ui_content.Bundle.Entry = .{ .mime = mime, .value = .{ .text = att.raw_text } };
+        const part: ui_content.Part = .{ .file = att.file, .bundle = .{ .entries = &.{entry} } };
+        att.rendered = body_view.render(self.gpa, self.languages, &.{part}) catch return;
     }
 
     /// Toggles full-height display on the tool call at `index`.
@@ -3095,6 +3288,7 @@ pub const Transcript = struct {
                     gpa.free(user.from);
                     gpa.free(user.pictures);
                     if (user.image_ranges.len > 0) gpa.free(user.image_ranges);
+                    freeUserAttachments(gpa, user.attachments);
                 },
                 .assistant => |reply| gpa.free(reply.text.allocatedSlice()),
                 .thinking => |thinking| gpa.free(thinking.text.allocatedSlice()),
@@ -4854,4 +5048,19 @@ test "a gap splits before each compaction that it holds" {
         try testing.expect(transcript.startsWithCompaction(item.gap));
     }
     try testing.expectEqual(null, try transcript.splitGap(1));
+}
+
+test "attachment rows retain pasted text for inspection" {
+    const gpa = testing.allocator;
+    var tx: Transcript = .init(gpa);
+    defer tx.deinit();
+    try tx.addUser(.{
+        .text = try gpa.dupe(u8, "[paste]"),
+        .occurrences = try attachments.dupeOccurrences(gpa, &.{.{ .range = .{ .start = 0, .end = 7 }, .payload = 0 }}),
+        .payloads = try attachments.dupePayloads(gpa, &.{.{ .paste = "log output" }}),
+        .time = 0,
+    }, false);
+    const rows = tx.items.items[0].user.attachments;
+    try testing.expectEqual(1, rows.len);
+    try testing.expectEqualStrings("log output", rows[0].raw_text);
 }

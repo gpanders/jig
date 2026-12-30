@@ -22,6 +22,7 @@ const session_list = @import("../session/list.zig");
 const helpers = @import("../testing.zig");
 const chrome = @import("chrome.zig");
 const clipboard = @import("clipboard.zig");
+const completion = @import("completion.zig");
 const Conversions = @import("Conversions.zig");
 const editors = @import("editor.zig");
 const Feed = @import("Feed.zig");
@@ -315,6 +316,8 @@ pub const Tui = struct {
     options: tui_options.Options = .{},
     /// The JSON text of each value that the core published, by name.
     vars: Feed.Vars = .empty,
+    /// Attachment provider metadata advertised by the core.
+    attachment_providers: []const attachments.AttachmentProvider = &.{},
     /// Arena owning TUI-generated footer and editor borders.
     chrome_arena: std.heap.ArenaAllocator,
     /// The dialogs that the core and the TUI opened.
@@ -578,6 +581,21 @@ pub const Tui = struct {
         id: protocol.RequestId,
         /// The text of a submit, kept until the core answers.
         prompt: ?Prompt = null,
+        /// In-flight completion request awaiting its `action_run` reply.
+        complete: ?PendingComplete = null,
+    };
+
+    const PendingComplete = struct {
+        pane: ?*Pane,
+        request_id: u64,
+        agent_id: []const u8,
+        providers_epoch: u64,
+        base: []const u8,
+
+        fn deinit(self: PendingComplete, gpa: std.mem.Allocator) void {
+            gpa.free(self.agent_id);
+            gpa.free(self.base);
+        }
     };
 
     const Prompt = struct {
@@ -628,6 +646,8 @@ pub const Tui = struct {
         }
         Feed.clearVars(self.gpa, &self.vars);
         self.vars.deinit(self.gpa);
+        owned.deinit(self.gpa, self.attachment_providers);
+        self.attachment_providers = &.{};
         self.dialogs.deinit();
         self.info.deinit();
         self.icons.deinit();
@@ -1558,7 +1578,13 @@ pub const Tui = struct {
                         self.dirty = true;
                         self.urgent_frame = true;
                     }
-                } else if (self.info.isOpen()) {} else if (self.search.open and mouse.col >= self.width) {
+                } else if (self.info.isOpen()) {} else if (self.pane.completion.session != null and
+                    !self.search.open and
+                    self.pane.feed.surface == null and
+                    try self.scrollCompletion(mouse))
+                {
+                    self.urgent_frame = true;
+                } else if (self.search.open and mouse.col >= self.width) {
                     try self.route(mouse);
                     self.urgent_frame = true;
                 } else {
@@ -1739,7 +1765,11 @@ pub const Tui = struct {
                         for (returned.queue_refs) |ref| {
                             if (feed.takeQueued(ref)) |entry| Feed.freeQueued(self.gpa, entry);
                         }
-                        try self.promptPane(feed).restore(returned.text, returned.attachments);
+                        try self.promptPane(feed).restore(
+                            returned.text,
+                            returned.attachments,
+                            self.attachment_providers,
+                        );
                     },
                     .ui_options => |opts| {
                         defer self.gpa.free(opts.text);
@@ -1858,7 +1888,7 @@ pub const Tui = struct {
                         try self.useVars(&self.vars, json.text);
                     },
                     .attachment_providers => |list| {
-                        owned.deinit(self.gpa, list);
+                        try self.setAttachmentProviders(list);
                     },
                     .agent_vars => |json| {
                         defer self.gpa.free(json.text);
@@ -2045,6 +2075,12 @@ pub const Tui = struct {
         if (self.restart_id == sent.id) self.restart_id = null;
         self.sendBacklog();
         try self.sendWaitingSearches();
+        if (sent.complete) |comp| {
+            defer comp.deinit(self.gpa);
+            defer response.deinit(self.gpa);
+            try self.handleCompleteReply(comp, response.outcome);
+            return false;
+        }
         const converted: Conversions.Result = switch (response.outcome) {
             .err => .failed,
             .result => |result| switch (result) {
@@ -2089,7 +2125,7 @@ pub const Tui = struct {
                 if (sent.prompt) |prompt| {
                     defer prompt.deinit(self.gpa);
                     const pane = if (prompt.feed) |feed| self.promptPane(feed) else self.pane;
-                    try pane.restore(prompt.text, prompt.items);
+                    try pane.restore(prompt.text, prompt.items, self.attachment_providers);
                 }
                 switch (err.code) {
                     .already_attached => return error.AlreadyAttached,
@@ -2312,7 +2348,7 @@ pub const Tui = struct {
                 prompt.time = state.time;
                 prompt.id = state.id;
                 feed.transcript.release();
-                try feed.transcript.addUserPictures(prompt.*, entry.pictures);
+                try feed.transcript.addUserPictures(prompt.*, entry.pictures, show_images);
                 if (waiting != null) self.toBottom(feed);
             },
             .post => |*post| {
@@ -2398,6 +2434,9 @@ pub const Tui = struct {
                 self.workspace.dropFrames(feed);
             }
         }
+        const incoming_providers = rest.attachment_providers;
+        rest.attachment_providers = &.{};
+        try self.setAttachmentProviders(incoming_providers);
         const shown = rest.dialogs;
         rest.dialogs = &.{};
         defer gpa.free(shown);
@@ -2688,7 +2727,7 @@ pub const Tui = struct {
             }
         };
         const pane = if (feed) |shown| self.promptPane(shown) else self.pane;
-        try pane.restore(waiting.items, waiting_items.items);
+        try pane.restore(waiting.items, waiting_items.items, self.attachment_providers);
     }
 
     /// Detaches from the core and frees the core messages that arrive until
@@ -2716,7 +2755,7 @@ pub const Tui = struct {
                         const feed = if (delivery.agent) |agent| self.feedOf(agent) else null;
                         const pane = if (feed) |shown| self.promptPane(shown) else self.pane;
                         // ziglint-ignore: Z026 -- best-effort prompt restore while detaching
-                        pane.restore(returned.text, returned.attachments) catch {};
+                        pane.restore(returned.text, returned.attachments, self.attachment_providers) catch {};
                     },
                     else => {},
                 }
@@ -2734,6 +2773,7 @@ pub const Tui = struct {
         self.clearRestartPending();
         for (self.pending.items) |sent| {
             if (sent.prompt) |prompt| prompt.deinit(self.gpa);
+            if (sent.complete) |comp| comp.deinit(self.gpa);
         }
         self.pending.clearRetainingCapacity();
         self.conversions.disconnected();
@@ -2809,6 +2849,8 @@ pub const Tui = struct {
             try self.subscribe(next_feed);
         }
         if (pane == self.pane) try self.focusPane(pane) else {
+            pane.completion.dismiss();
+            pane.completion_menu.reset();
             self.dirty = true;
             try self.showChrome();
         }
@@ -3149,6 +3191,7 @@ pub const Tui = struct {
     /// Frees `pane`, which no tab holds. Freeing the last pane on an agent
     /// stops the subscription to it.
     fn releasePane(self: *Tui, pane: *Pane) !void {
+        self.clearPendingCompletionForPane(pane);
         self.wheel = null;
         self.screen.dropFrame();
         const feed = self.workspace.releasePane(self.gpa, pane) orelse return;
@@ -3179,6 +3222,8 @@ pub const Tui = struct {
 
     pub fn focusPane(self: *Tui, pane: *Pane) !void {
         if (self.pane != pane) {
+            self.pane.completion.dismiss();
+            self.pane.completion_menu.reset();
             _ = self.pane.feed.transcript.blurPartInput();
         }
         self.workspace.focusPane(pane);
@@ -3261,7 +3306,17 @@ pub const Tui = struct {
     /// without a notice so the prompt sends immediately.
     fn submit(self: *Tui, mode: SubmitMode) !void {
         if (self.pane.feed.surface != null) return;
+        self.pane.completion.dismiss();
+        self.pane.completion_menu.reset();
         if (self.pane.editor.isEmpty()) {
+            return;
+        }
+        if (self.pane.editor.hasUnavailableAnnotation()) |provider| {
+            try self.showToast(
+                .err,
+                "Attachment provider \"{s}\" is unavailable; remove or replace the reference",
+                .{provider},
+            );
             return;
         }
         if (!self.canRequest()) {
@@ -4023,6 +4078,22 @@ pub const Tui = struct {
     /// each one from the outside in may capture it, then the innermost gets it,
     /// then it bubbles back out until one consumes it. An open dialog takes
     /// every mouse event.
+    fn scrollCompletion(self: *Tui, mouse: vaxis.Mouse) !bool {
+        if (mouse.row < 0 or mouse.col < 0) return false;
+        var hits: std.ArrayList(vxfw.HitResult) = .empty;
+        defer hits.deinit(self.gpa);
+        try self.screen.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
+        const list = self.pane.completion_menu.list.widget();
+        for (hits.items) |hit| {
+            if (!hit.widget.eql(list)) continue;
+            self.ctx.consume_event = false;
+            try vxfw.MouseHandler.dispatch(&self.ctx, hits.items, mouse);
+            if (self.ctx.redraw) self.dirty = true;
+            return true;
+        }
+        return false;
+    }
+
     fn route(self: *Tui, mouse: vaxis.Mouse) !void {
         if (mouse.row < 0 or mouse.col < 0) {
             self.showShape(.default);
@@ -4144,6 +4215,16 @@ pub const Tui = struct {
         };
         try self.runCommands();
         try self.takeSearchClick();
+        if (self.pane.completion_menu.clicked) |idx| {
+            self.pane.completion_menu.clicked = null;
+            if (self.pane.completion.session != null) {
+                self.pane.completion.setSelected(idx);
+                _ = try self.acceptCompletion();
+                self.dirty = true;
+                self.urgent_frame = true;
+                return;
+            }
+        }
         if (self.ctx.consume_event and self.ctx.phase == .capturing) return;
         var chrome_changed = false;
         var hit_part_input = false;
@@ -5168,6 +5249,11 @@ pub const Tui = struct {
         if (!dialog_open and self.pane.feed.transcript.hasFocusedPartInput()) {
             return self.handlePartInputKey(key);
         }
+        if (!dialog_open and self.pane.feed.surface == null and self.pane.completion.session != null and
+            self.keymap.pending_keys_len == 0 and self.keymap.mode_depth == 0)
+        {
+            if (try self.handleCompletionKey(key)) return .handled;
+        }
         const had_pending = self.keymap.pending_keys_len > 0;
         const was_help_open = self.keymap.hints_visible and !had_pending;
         if (had_pending and key.matches(vaxis.Key.escape, .{})) {
@@ -5260,9 +5346,215 @@ pub const Tui = struct {
             if (self.handleSurfaceTabKey(key)) return .handled;
         }
         if (outcome == .none and self.pane.feed.surface == null) {
-            _ = try self.pane.editor.handleUnboundKey(key, self.focusedPaneWidth());
+            if (try self.pane.editor.handleUnboundKey(key, self.focusedPaneWidth())) {
+                try self.syncCompletion(self.pane);
+            }
         }
         return .handled;
+    }
+
+    fn setAttachmentProviders(
+        self: *Tui,
+        list: []const attachments.AttachmentProvider,
+    ) std.mem.Allocator.Error!void {
+        owned.deinit(self.gpa, self.attachment_providers);
+        self.attachment_providers = list;
+        for (self.workspace.panes.items) |pane| {
+            pane.completion.syncProviders(self.attachment_providers, pane.editor.annotations.items);
+            pane.completion_menu.reset();
+        }
+        for (self.workspace.saved.items) |saved| {
+            for (saved.panes.items) |pane| {
+                pane.completion.syncProviders(self.attachment_providers, pane.editor.annotations.items);
+                pane.completion_menu.reset();
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn clearPendingCompletionForPane(self: *Tui, pane: *Pane) void {
+        for (self.pending.items) |*sent| {
+            if (sent.complete) |*comp| {
+                if (comp.pane == pane) comp.pane = null;
+            }
+        }
+    }
+
+    fn handleCompletionKey(self: *Tui, key: vaxis.Key) !bool {
+        if (key.matches(vaxis.Key.escape, .{})) {
+            self.pane.completion.dismiss();
+            self.pane.completion_menu.reset();
+            self.dirty = true;
+            return true;
+        }
+        if (key.matches(vaxis.Key.up, .{}) or key.matches('p', .{ .ctrl = true })) {
+            self.pane.completion.moveSelection(-1);
+            self.dirty = true;
+            return true;
+        }
+        if (key.matches(vaxis.Key.down, .{}) or key.matches('n', .{ .ctrl = true })) {
+            self.pane.completion.moveSelection(1);
+            self.dirty = true;
+            return true;
+        }
+        if (key.matches(vaxis.Key.tab, .{}) or key.matches(vaxis.Key.enter, .{})) {
+            const consumed = try self.acceptCompletion();
+            if (consumed) return true;
+            if (self.pane.completion.session != null) return true;
+            return key.matches(vaxis.Key.tab, .{});
+        }
+        return false;
+    }
+
+    fn syncCompletion(self: *Tui, pane: *Pane) !void {
+        if (pane.feed.surface != null) {
+            pane.completion.dismiss();
+            pane.completion_menu.reset();
+            return;
+        }
+        try pane.completion.setAgent(self.agentOf(pane.feed));
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        const maybe_req = try pane.completion.onTextChanged(
+            pane.editor.slice(),
+            pane.editor.cursor,
+            self.attachment_providers,
+            now_ms,
+        );
+        if (maybe_req) |req| {
+            defer req.deinit(self.gpa);
+            try self.sendCompleteFetch(pane, req);
+        } else if (pane.completion.session) |*sess| {
+            if (sess.pending_due_ms) |due| {
+                try self.armTimer(@max(due - now_ms, 1), onCompletionTick);
+            }
+        } else {
+            pane.completion_menu.reset();
+        }
+        self.dirty = true;
+    }
+
+    fn acceptCompletion(self: *Tui) !bool {
+        const pane = self.pane;
+        const outcome = try pane.completion.accept();
+        defer outcome.deinit(self.gpa);
+        switch (outcome) {
+            .none => {
+                if (pane.completion.session == null) pane.completion_menu.reset();
+                return false;
+            },
+            .navigate => |nav| {
+                try pane.editor.replaceCompletionRange(nav.range, nav.replacement, null);
+                pane.completion_menu.reset();
+                if (nav.request) |req| try self.sendCompleteFetch(pane, req);
+                self.dirty = true;
+                return true;
+            },
+            .commit => |com| {
+                const ann: ?completion.Annotation = if (com.annotation) |a| .{
+                    .range = a.range,
+                    .provider = try self.gpa.dupe(u8, a.provider),
+                    .value = try self.gpa.dupe(u8, a.value),
+                    .available = a.available,
+                } else null;
+                try pane.editor.replaceCompletionRange(com.range, com.replacement, ann);
+                pane.completion_menu.reset();
+                self.dirty = true;
+                return true;
+            },
+        }
+    }
+
+    fn sendCompleteFetch(self: *Tui, pane: *Pane, req: completion.FetchRequest) !void {
+        if (!self.attached or !self.canRequest()) {
+            pane.completion.failRequest(req.request_id);
+            return;
+        }
+        const args: actions.CompleteArgs = .{
+            .provider = req.provider,
+            .query = req.query,
+        };
+        const args_json = try std.json.Stringify.valueAlloc(self.gpa, args, .{});
+        errdefer self.gpa.free(args_json);
+        const name = try self.gpa.dupe(u8, "complete");
+        errdefer self.gpa.free(name);
+        const agent = try self.gpa.dupe(u8, req.agent_id);
+        errdefer self.gpa.free(agent);
+        const comp_agent = try self.gpa.dupe(u8, req.agent_id);
+        errdefer self.gpa.free(comp_agent);
+        const comp_base = try self.gpa.dupe(u8, req.base);
+        errdefer self.gpa.free(comp_base);
+        if (!self.core.send(.{
+            .id = self.next_id,
+            .method = .{ .action_run = .{
+                .agent = agent,
+                .name = name,
+                .args = .{ .text = args_json },
+            } },
+        })) {
+            self.gpa.free(comp_base);
+            self.gpa.free(comp_agent);
+            self.gpa.free(agent);
+            self.gpa.free(name);
+            self.gpa.free(args_json);
+            pane.completion.failRequest(req.request_id);
+            return;
+        }
+        self.pending.appendAssumeCapacity(.{
+            .id = self.next_id,
+            .complete = .{
+                .pane = pane,
+                .request_id = req.request_id,
+                .agent_id = comp_agent,
+                .providers_epoch = req.providers_epoch,
+                .base = comp_base,
+            },
+        });
+        self.next_id +%= 1;
+    }
+
+    fn handleCompleteReply(self: *Tui, comp: PendingComplete, outcome: protocol.Response.Outcome) !void {
+        const pane = comp.pane orelse return;
+        switch (outcome) {
+            .err => pane.completion.failRequest(comp.request_id),
+            .result => |res| {
+                if (res != .action_run or res.action_run.text.len == 0) {
+                    pane.completion.failRequest(comp.request_id);
+                    return;
+                }
+                const parsed = std.json.parseFromSlice(
+                    actions.CompleteResult,
+                    self.gpa,
+                    res.action_run.text,
+                    .{ .ignore_unknown_fields = true },
+                ) catch {
+                    pane.completion.failRequest(comp.request_id);
+                    return;
+                };
+                defer parsed.deinit();
+                _ = try pane.completion.onReply(
+                    comp.request_id,
+                    comp.agent_id,
+                    comp.providers_epoch,
+                    comp.base,
+                    parsed.value,
+                );
+                if (try pane.completion.tick(0)) |req| {
+                    defer req.deinit(self.gpa);
+                    try self.sendCompleteFetch(pane, req);
+                }
+            },
+        }
+        self.dirty = true;
+    }
+
+    fn onCompletionTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        for (self.workspace.panes.items) |pane| {
+            const req = try pane.completion.tick(now_ms) orelse continue;
+            defer req.deinit(self.gpa);
+            try self.sendCompleteFetch(pane, req);
+            self.dirty = true;
+        }
     }
 
     /// Acts on the answer to the dialog on top, then closes the dialog.
@@ -7743,7 +8035,12 @@ pub const Tui = struct {
         if (std.mem.endsWith(u8, text, "\n")) {
             text = text[0 .. text.len - 1];
         }
-        try self.editTarget().editor.replaceTextKeepingImages(text);
+        const target = self.editTarget();
+        if (target.editor == &self.pane.editor) {
+            self.pane.completion.dismiss();
+            self.pane.completion_menu.reset();
+        }
+        try target.editor.replaceTextKeepingImages(text);
         self.dirty = true;
     }
 
@@ -7832,6 +8129,10 @@ pub const Tui = struct {
             .clear_prompt => {
                 const editor = self.editTarget().editor;
                 if (!editor.isEmpty()) {
+                    if (editor == &self.pane.editor) {
+                        self.pane.completion.dismiss();
+                        self.pane.completion_menu.reset();
+                    }
                     editor.clear();
                 } else if (!self.pane.feed.transcript.blurPartInput()) {
                     if (!try self.leaveSurface()) return .passed;
@@ -7849,24 +8150,66 @@ pub const Tui = struct {
                 if (self.pane.editor.isEmpty()) return .passed;
                 try self.submit(.interrupt);
             },
-            .newline => try self.editTarget().editor.newline(),
+            .newline => {
+                const target = self.editTarget();
+                try target.editor.newline();
+                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
+            },
             .cursor_home => {
                 const target = self.editTarget();
                 try target.editor.cursorHome(target.width);
+                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
             },
             .cursor_end => {
                 const target = self.editTarget();
                 try target.editor.cursorEnd(target.width);
+                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
             },
-            .cursor_left => self.editTarget().editor.left(),
-            .cursor_right => self.editTarget().editor.right(),
-            .word_left => self.editTarget().editor.wordLeft(),
-            .word_right => self.editTarget().editor.wordRight(),
-            .delete_word_back => self.editTarget().editor.deleteWordBack(),
-            .delete_word_forward => self.editTarget().editor.deleteWordForward(),
-            .delete_to_start => self.editTarget().editor.deleteToStart(),
-            .delete_to_end => self.editTarget().editor.deleteToEnd(),
-            .delete_forward => self.editTarget().editor.delete(),
+            .cursor_left => {
+                const target = self.editTarget();
+                target.editor.left();
+                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
+            },
+            .cursor_right => {
+                const target = self.editTarget();
+                target.editor.right();
+                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
+            },
+            .word_left => {
+                const target = self.editTarget();
+                target.editor.wordLeft();
+                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
+            },
+            .word_right => {
+                const target = self.editTarget();
+                target.editor.wordRight();
+                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
+            },
+            .delete_word_back => {
+                const target = self.editTarget();
+                target.editor.deleteWordBack();
+                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
+            },
+            .delete_word_forward => {
+                const target = self.editTarget();
+                target.editor.deleteWordForward();
+                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
+            },
+            .delete_to_start => {
+                const target = self.editTarget();
+                target.editor.deleteToStart();
+                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
+            },
+            .delete_to_end => {
+                const target = self.editTarget();
+                target.editor.deleteToEnd();
+                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
+            },
+            .delete_forward => {
+                const target = self.editTarget();
+                target.editor.delete();
+                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
+            },
             .cycle_tools => {
                 self.pane.feed.transcript.cycleTools();
                 self.pane.view.unselect();
@@ -8154,6 +8497,8 @@ pub const Tui = struct {
             return;
         }
         if (self.pane.feed.surface != null) return;
+        self.pane.completion.dismiss();
+        self.pane.completion_menu.reset();
         const image = try clipboard.imageAtPath(self.gpa, self.io, text) orelse
             return self.pane.editor.insertPaste(text);
         defer self.gpa.free(image.media_type);
@@ -8246,6 +8591,8 @@ pub const Tui = struct {
             };
             defer self.gpa.free(image.media_type);
             defer self.gpa.free(image.data);
+            self.pane.completion.dismiss();
+            self.pane.completion_menu.reset();
             try self.pane.editor.insertImage(image.media_type, image.data);
             self.done = false;
             self.dirty = true;
@@ -8302,6 +8649,8 @@ pub const Tui = struct {
 
     fn openSearch(self: *Tui) !void {
         if (self.pane.feed.surface != null or self.session == null) return;
+        self.pane.completion.dismiss();
+        self.pane.completion_menu.reset();
         if (!self.keymap.pushMode(.{ .name = "search", .exclusive = true, .once = false })) return;
         _ = self.pane.feed.transcript.blurPartInput();
         self.search.open = true;
@@ -8791,6 +9140,14 @@ pub const Tui = struct {
                 .can_zoom = self.currentTab().layout.count() > 1,
                 .zoomed = self.currentTab().zoomed,
                 .can_close = self.workspace.panes.items.len > 1,
+                .completion_session = if (pane == self.pane and !self.search.open and pane.feed.surface == null)
+                    if (pane.completion.session) |*sess| sess else null
+                else
+                    null,
+                .completion_menu = if (pane == self.pane and !self.search.open and pane.feed.surface == null)
+                    &pane.completion_menu
+                else
+                    null,
             };
         }
         const tab = self.currentTab();
@@ -14793,9 +15150,9 @@ test "returned prompts replace a draft that is only whitespace" {
     const tui = harness.tui;
 
     try tui.pane.editor.insert(" \n");
-    try tui.pane.restore("a", &.{});
+    try tui.pane.restore("a", &.{}, &.{});
     try testing.expectEqualStrings("a", tui.pane.editor.slice());
-    try tui.pane.restore("", &.{});
+    try tui.pane.restore("", &.{}, &.{});
     try testing.expectEqualStrings("a", tui.pane.editor.slice());
 }
 
@@ -21372,4 +21729,164 @@ test "a deferred picture shows with its caption but without a placeholder" {
     try expectShown(&harness, "Sales by year", true);
     try answerContent(&harness, images.mime_png, images.test_png);
     try expectShown(&harness, "Sales by year", true);
+}
+
+fn typeText(tui: *Tui, text: []const u8) !void {
+    var iter = vaxis.unicode.graphemeIterator(text);
+    while (iter.next()) |g| {
+        const bytes = g.bytes(text);
+        var view = std.unicode.Utf8View.initUnchecked(bytes).iterator();
+        const cp = view.nextCodepoint() orelse continue;
+        _ = try tui.handle(.{ .key_press = .{ .codepoint = cp, .text = bytes } });
+    }
+}
+
+fn respondActionJson(harness: *Harness, json: []const u8) !void {
+    const sent = harness.sent.requests.items[harness.answered];
+    harness.answered += 1;
+    try harness.apply(.{ .response = .{
+        .id = sent.id,
+        .outcome = .{ .result = .{ .action_run = .{ .text = try dupe(json) } } },
+    } });
+}
+
+fn respondError(harness: *Harness, code: protocol.Response.Error.Code, message: []const u8) !void {
+    const sent = harness.sent.requests.items[harness.answered];
+    harness.answered += 1;
+    try harness.apply(.{ .response = .{
+        .id = sent.id,
+        .outcome = .{ .err = .{ .code = code, .message = try dupe(message) } },
+    } });
+}
+
+test "TUI reference completion navigates, commits, renders without stealing focus, and blocks removed providers" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    const providers = try owned.dupe(testing.allocator, @as([]const attachments.AttachmentProvider, &.{
+        .{ .name = "file", .prefix = "@", .description = "Files", .can_complete = true, .can_resolve = true },
+        .{ .name = "snip", .prefix = "!", .description = "Snippets", .can_complete = true, .can_resolve = false },
+        .{ .name = "ticket", .prefix = "~", .description = "Tickets", .can_complete = false, .can_resolve = true },
+    }));
+    try harness.apply(.{ .attachment_providers = providers });
+
+    try typeText(tui, "@");
+    try testing.expect(tui.pane.completion.session != null);
+    try testing.expectEqual(@as(usize, 1), harness.sent.count(.action_run));
+    try testing.expectEqualStrings("complete", lastMethod(&harness).action_run.name);
+
+    var fixture: Fixture = undefined;
+    try fixture.init(16, 60);
+    defer fixture.deinit();
+    try tui.draw(fixture.win);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for (0..fixture.win.height) |line| {
+        const row = try fixture.row(@intCast(line), arena.allocator());
+        if (std.mem.find(u8, row, "Loading") != null) break;
+    } else return error.MissingCompletionMenu;
+    try testing.expect(!tui.pane.view.overlaid);
+    try testing.expect(fixture.screen.cursor_vis);
+
+    try respondActionJson(
+        &harness,
+        "{\"items\":[{\"value\":\"src/\"},{\"value\":\"README.md\"}],\"separators\":[\"/\"]}",
+    );
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.tab } });
+    try testing.expectEqualStrings("@src/", tui.pane.editor.slice());
+    try testing.expectEqual(@as(usize, 0), tui.pane.editor.annotations.items.len);
+    try testing.expectEqual(@as(usize, 2), harness.sent.count(.action_run));
+
+    try respondActionJson(
+        &harness,
+        "{\"items\":[{\"value\":\"src/main.zig\"}],\"separators\":[\"/\"]}",
+    );
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try testing.expectEqualStrings("@src/main.zig", tui.pane.editor.slice());
+    try testing.expectEqual(@as(usize, 1), tui.pane.editor.annotations.items.len);
+    try testing.expect(tui.pane.completion.session == null);
+
+    try typeText(tui, " !");
+    try respondActionJson(&harness, "{\"items\":[{\"value\":\"sig\"}]}");
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try testing.expectEqualStrings("@src/main.zig !sig", tui.pane.editor.slice());
+    try testing.expectEqual(@as(usize, 1), tui.pane.editor.annotations.items.len);
+
+    try typeText(tui, " ~BUG-9");
+    try testing.expectEqual(@as(usize, 3), harness.sent.count(.action_run));
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try testing.expectEqual(@as(usize, 2), tui.pane.editor.annotations.items.len);
+    try testing.expectEqualStrings("ticket", tui.pane.editor.annotations.items[1].provider);
+
+    try typeText(tui, " @esc");
+    try respondActionJson(&harness, "{\"items\":[{\"value\":\"escape.zig\"}]}");
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } });
+    try testing.expect(tui.pane.completion.session == null);
+    try testing.expectEqual(@as(usize, 2), tui.pane.editor.annotations.items.len);
+
+    try harness.apply(.{ .attachment_providers = &.{} });
+    try testing.expect(!tui.pane.editor.annotations.items[0].available);
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try testing.expectEqual(@as(usize, 0), harness.sent.count(.prompt_send));
+    try testing.expect(tui.toast != null);
+    try testing.expect(std.mem.find(u8, tui.toast.?.text, "file") != null);
+}
+
+test "TUI recall, failed submit, search, and external editor preserve annotations safely" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    const providers = try owned.dupe(testing.allocator, @as([]const attachments.AttachmentProvider, &.{
+        .{ .name = "file", .prefix = "@", .description = "Files", .can_complete = true, .can_resolve = true },
+    }));
+    try harness.apply(.{ .attachment_providers = providers });
+
+    try tui.pane.editor.insert("@old.zig");
+    try tui.pane.editor.replaceCompletionRange(.{ .start = 0, .end = 8 }, "@old.zig", .{
+        .range = .{ .start = 0, .end = 8 },
+        .provider = try dupe("file"),
+        .value = try dupe("old.zig"),
+        .available = true,
+    });
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try testing.expectEqual(@as(usize, 1), harness.sent.count(.prompt_send));
+    const sent_prompt = lastMethod(&harness).prompt_send;
+    try testing.expectEqual(@as(usize, 1), sent_prompt.attachments.len);
+    try testing.expectEqualStrings("old.zig", sent_prompt.attachments[0].kind.reference.value);
+
+    try typeText(tui, "newer draft");
+    try respondError(&harness, .action_failed, "missing file");
+    try testing.expectEqualStrings("@old.zig\n\nnewer draft", tui.pane.editor.slice());
+    try testing.expectEqual(@as(usize, 1), tui.pane.editor.annotations.items.len);
+    try testing.expectEqual(attachments.ByteRange{ .start = 0, .end = 8 }, tui.pane.editor.annotations.items[0].range);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try tui.replacePrompt(arena_state.allocator(), "@old.zig @new.zig");
+    try testing.expectEqual(@as(usize, 1), tui.pane.editor.annotations.items.len);
+    try testing.expectEqual(attachments.ByteRange{ .start = 0, .end = 8 }, tui.pane.editor.annotations.items[0].range);
+
+    try tui.openSearch();
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } });
+    try testing.expect(!tui.search.open);
+    try testing.expectEqualStrings("@old.zig @new.zig", tui.pane.editor.slice());
+    try testing.expectEqual(@as(usize, 1), tui.pane.editor.annotations.items.len);
+
+    tui.pane.editor.clear();
+    try harness.apply(.{ .prompts_returned = .{
+        .text = try dupe("check @a.zig"),
+        .attachments = try owned.dupe(testing.allocator, @as([]const attachments.PromptAttachment, &.{
+            .{
+                .range = .{ .start = 6, .end = 12 },
+                .kind = .{ .reference = .{ .provider = "file", .value = "a.zig" } },
+            },
+        })),
+    } });
+    try testing.expectEqualStrings("check @a.zig", tui.pane.editor.slice());
+    try testing.expectEqual(@as(usize, 1), tui.pane.editor.annotations.items.len);
+    try testing.expectEqual(attachments.ByteRange{ .start = 6, .end = 12 }, tui.pane.editor.annotations.items[0].range);
 }

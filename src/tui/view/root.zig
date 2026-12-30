@@ -40,6 +40,7 @@ const Prompt = struct {
     editor: *editors.Editor,
     rows: u16,
     cursor: vaxis.Cell.CursorShape = .beam_blink,
+    theme: *const themes.Theme = &themes.default,
 
     pub fn widget(self: *const Prompt) vxfw.Widget {
         return .{
@@ -66,14 +67,27 @@ const Prompt = struct {
             if (index >= rows.len) {
                 break;
             }
-            const line = text[rows[index].start..rows[index].end];
+            const row_start = rows[index].start;
+            const line = text[row_start..rows[index].end];
             var col: u16 = 0;
+            var byte_offset = row_start;
             var iter = ctx.graphemeIterator(line);
             while (iter.next()) |grapheme| {
                 const bytes = grapheme.bytes(line);
                 const glyph_width: u8 = @intCast(ctx.stringWidth(bytes));
-                surface.writeCell(col, row, .{ .char = .{ .grapheme = bytes, .width = glyph_width } });
+                const style: vaxis.Style = if (self.editor.annotationAt(byte_offset)) |ann|
+                    if (ann.available)
+                        themes.merge(self.theme.role(.accent), .{ .ul_style = .single })
+                    else
+                        themes.merge(self.theme.role(.warning), .{ .strikethrough = true })
+                else
+                    .{};
+                surface.writeCell(col, row, .{
+                    .char = .{ .grapheme = bytes, .width = glyph_width },
+                    .style = style,
+                });
                 col += glyph_width;
+                byte_offset += bytes.len;
             }
         }
 
@@ -360,6 +374,8 @@ pub const View = struct {
     held: ?Held = null,
     /// The row above the jobs rows, where the next-key popup ends.
     hints_bottom: u16 = 0,
+    /// The top border row of the prompt editor in view coordinates.
+    prompt_top_row: u16 = 0,
     /// The segments of the top and the bottom border of the prompt.
     borders: [2][]const row_view.Segment = .{ &.{}, &.{} },
     /// The style of the prompt's borders. Null for the theme's own.
@@ -490,6 +506,7 @@ pub const View = struct {
     pub fn setLook(self: *View, look: Look) void {
         self.look = look;
         self.theme = look.theme;
+        self.prompt.theme = &self.theme;
         self.bars.vertical_scrollbar_thumb.style = self.theme.scrollbar;
         self.bars.vertical_scrollbar_hover_thumb.style = self.theme.scrollbar;
         self.bars.vertical_scrollbar_drag_thumb.style = self.theme.scrollbar_drag;
@@ -623,7 +640,7 @@ pub const View = struct {
             }
         }
         const item = &transcript.items.items[index];
-        if (item.* == .user) return false;
+        if (item.* == .user and item.user.attachments.len == 0) return false;
         if (transcript_view.openState(item) == null) return false;
         transcript.toggleItem(index);
         return true;
@@ -968,6 +985,8 @@ pub const View = struct {
             }
         }
         if (!self.hide_editor) {
+            self.prompt.theme = &self.theme;
+            self.prompt_top_row = top_row;
             try children.append(ctx.arena, .{
                 .origin = .{ .row = top_row, .col = 0 },
                 .surface = try row_view.row(ctx, self.widget(), &self.theme, size.width, self.borders[0], border),
@@ -980,6 +999,8 @@ pub const View = struct {
                 .origin = .{ .row = bottom_row, .col = 0 },
                 .surface = try row_view.row(ctx, self.widget(), &self.theme, size.width, self.borders[1], border),
             });
+        } else {
+            self.prompt_top_row = size.height;
         }
         self.hints_bottom = above_jobs;
         surface.children = children.items;
@@ -2966,7 +2987,11 @@ test "queued prompts render in full with queued gutter bars, dim italic text, an
         .{ .ref = 1, .message = .{ .prompt = .{ .text = "first\nmore" } } },
         .{
             .ref = 2,
-            .message = .{ .prompt = .{ .text = "[image #1 png 1 KB]\nsecond" } },
+            .message = .{ .prompt = .{
+                .text = "[image #1 png 1 KB]\nsecond",
+                .occurrences = &.{.{ .range = .{ .start = 0, .end = 19 }, .payload = 0 }},
+                .payloads = &.{.{ .image = .{ .media_type = "image/png", .data = "" } }},
+            } },
             .pictures = &.{.{ .id = 7, .width = 10, .height = 20 }},
         },
     };

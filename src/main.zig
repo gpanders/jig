@@ -807,6 +807,7 @@ test {
     _ = @import("providers/provider.zig");
     _ = @import("providers/strict.zig");
     _ = @import("tui/completion.zig");
+    _ = @import("tui/view/completion.zig");
     _ = @import("tools/file_attachment.zig");
     _ = @import("tools/registry.zig");
     _ = @import("tools/mcp.zig");

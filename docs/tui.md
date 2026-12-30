@@ -63,6 +63,16 @@ See [Keys and actions](keys.md) to change bindings or add custom actions.
 
 Press `alt+enter` with a prompt in the editor to interrupt the current step and send it immediately without an interrupted notice. With prompts already queued, press `alt+enter` (with an empty editor) to send them now, press `alt+up` to move them back into the editor while the turn continues, or press `esc` to stop the turn and return them to the editor.
 
+## Prompt completion and attachments
+
+Typing a registered attachment prefix (such as `@` for files) at the start of the prompt or after whitespace opens a non-modal completion menu above the editor while keyboard focus stays in the editor.
+
+- `up`, `down`, `ctrl+p`, and `ctrl+n` move the selection. `enter` or `tab` accepts the selected item. Clicking a row also accepts it.
+- Selecting an entry that ends with a separator (such as a directory ending in `/`) inserts it and fetches the next level without creating an attachment.
+- `esc` dismisses the menu and leaves plain text.
+- Accepted references are styled in the editor. Editing inside an accepted reference removes its annotation. When a provider is removed during reload, its existing annotations stay visible and block submission until removed or replaced.
+- Submitted reference attachments appear as expandable rows beneath the user prompt showing the reference identifier, optional summary, and `Path only` when file contents were omitted. Expand a row to view its custom body or formatted content, toggle `[Raw]` to inspect the captured model text, or use the copy control to copy the underlying model text.
+
 ## Transcript
 
 - Incoming agent messages start collapsed. Click the sender label or chevron to show the full message. Click the adjacent ↗ to open the sender. In transcript mode, `enter` and `space` toggle the focused incoming agent message. Press `o` to open the sender.

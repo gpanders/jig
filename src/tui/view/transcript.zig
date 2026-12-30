@@ -8,12 +8,14 @@ const testing = std.testing;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
+const owned_mod = @import("../../base/owned.zig");
 const trace = @import("../../base/trace.zig");
 const attachments = @import("../../protocol/attachments.zig");
 const ui_content = @import("../../protocol/content.zig");
 const protocol = @import("../../protocol/protocol.zig");
 const wire = @import("../../protocol/wire.zig");
 const helpers = @import("../../testing.zig");
+const clipboard = @import("../clipboard.zig");
 const Conversions = @import("../Conversions.zig");
 const folding = @import("../folds.zig");
 const tui_icons = @import("../icons.zig");
@@ -25,12 +27,14 @@ const Look = tui_options.Look;
 const ui_spinner = @import("../spinner.zig");
 const syntax = @import("../text/syntax.zig");
 const transcripts = @import("../transcript.zig");
+const CopyButton = @import("copy_button.zig");
 const gutters = @import("gutter.zig");
 const view_markdown = @import("markdown.zig");
 const Memo = @import("Memo.zig");
 const mouse_view = @import("mouse.zig");
 const row_view = @import("row.zig");
 const view_sections = @import("sections.zig");
+const selections = @import("selection.zig");
 const cellAt = @import("testing.zig").cellAt;
 const imageAt = @import("testing.zig").imageAt;
 const view_text = @import("text.zig");
@@ -192,6 +196,9 @@ fn keyOf(
             key.texts[0] = user.text;
             key.texts[1] = user.from;
             key.open = user.open;
+            var hasher: std.hash.Wyhash = .init(user.attachment_revision);
+            std.hash.autoHash(&hasher, user.attachments.len);
+            key.revision = @truncate(hasher.final());
         },
         .assistant => |reply| key.texts[0] = reply.text.items,
         .thinking => |thinking| {
@@ -268,7 +275,14 @@ pub fn indexOf(surface: vxfw.Surface) ?usize {
 pub fn openState(item: *const transcripts.Transcript.Item) ?bool {
     return switch (item.*) {
         .tool => |tool| if (view_tool.expandable(tool)) tool.open else null,
-        .user => |user| if (user.from.len > 0) user.open else null,
+        .user => |user| if (user.from.len > 0)
+            user.open
+        else if (user.attachments.len > 0) blk: {
+            for (user.attachments) |att| {
+                if (att.open) break :blk true;
+            }
+            break :blk false;
+        } else null,
         .thinking => |*thinking| thinking.open,
         .aside => |*aside| if (aside.expandable()) aside.open else null,
         .display => |*disp| if (disp.expandable()) disp.open else null,
@@ -1363,7 +1377,7 @@ const Item = struct {
         arena: std.mem.Allocator,
         user: *const transcripts.User,
     ) std.mem.Allocator.Error!vxfw.Widget {
-        return promptContentWidget(arena, .{
+        const prompt = try promptContentWidget(arena, .{
             .text = user.text,
             .image_count = user.image_count,
             .pictures = user.pictures,
@@ -1377,6 +1391,245 @@ const Item = struct {
             .conversions = self.conversions,
             .palette = self.palette,
         });
+        if (user.attachments.len == 0) return prompt;
+        var children: std.ArrayList(vxfw.Widget) = try .initCapacity(arena, 1 + user.attachments.len);
+        children.appendAssumeCapacity(prompt);
+        for (user.attachments, 0..) |*att, att_index| {
+            const row = try arena.create(UserAttachmentRow);
+            row.* = .{
+                .transcript = self.transcript,
+                .index = self.index,
+                .att_index = att_index,
+                .att = att,
+                .theme = self.theme,
+                .languages = self.languages(),
+                .sources = self.sources,
+                .icons = self.icons,
+                .diagrams = self.diagrams,
+                .conversions = self.conversions,
+                .palette = self.palette,
+            };
+            children.appendAssumeCapacity(row.widget());
+        }
+        const column = try arena.create(view_text.Column);
+        column.* = .{ .children = children.items };
+        return column.widget();
+    }
+};
+
+const UserAttachmentRow = struct {
+    transcript: *transcripts.Transcript,
+    index: usize,
+    att_index: usize,
+    att: *const transcripts.UserAttachment,
+    theme: *const Theme,
+    languages: ?*syntax.Languages,
+    sources: bool,
+    icons: ?*tui_icons.Icons,
+    diagrams: ?*mermaid_canvas.Cache,
+    conversions: ?*Conversions,
+    palette: *const vaxis.Palette,
+
+    fn widget(self: *const UserAttachmentRow) vxfw.Widget {
+        return .{
+            .userdata = @constCast(self),
+            .drawFn = draw,
+            .measureFn = measure,
+        };
+    }
+
+    fn toggleClick(self: *UserAttachmentRow, _: *vxfw.EventContext) !void {
+        self.transcript.toggleUserAttachment(self.index, self.att_index);
+    }
+
+    fn rawClick(self: *UserAttachmentRow, _: *vxfw.EventContext) !void {
+        self.transcript.toggleUserAttachmentRaw(self.index, self.att_index);
+    }
+
+    fn copyClick(self: *UserAttachmentRow, ctx: *vxfw.EventContext) !void {
+        if (self.att.raw_text.len == 0) return;
+        var arena_state: std.heap.ArenaAllocator = .init(ctx.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const copied: selections.Copied = .{ .text = self.att.raw_text };
+        try ctx.copyItems(try clipboard.items(arena, copied));
+        self.transcript.markUserAttachmentCopied(self.index, self.att_index);
+    }
+
+    fn measure(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Size {
+        const surf = try draw(ptr, ctx);
+        return surf.size;
+    }
+
+    fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *UserAttachmentRow = @ptrCast(@alignCast(ptr));
+        const arena = ctx.arena;
+        const width = ctx.max.width orelse ctx.min.width;
+        const header = try self.drawHeader(ctx, width);
+        if (!self.att.open) return header;
+
+        const bar = try self.drawActionBar(ctx, width);
+        const body_surf = try self.drawBody(ctx, width -| 2);
+        const total_h: u16 = header.size.height + bar.size.height + body_surf.size.height;
+        const children = try arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = 0 }, .surface = header },
+            .{ .origin = .{ .row = header.size.height, .col = 2 }, .surface = bar },
+            .{ .origin = .{ .row = header.size.height + bar.size.height, .col = 2 }, .surface = body_surf },
+        });
+        return .{
+            .size = .{ .width = width, .height = total_h },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
+    }
+
+    fn drawHeader(self: *UserAttachmentRow, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
+        const arena = ctx.arena;
+        var segs: std.ArrayList(vaxis.Segment) = .empty;
+        try segs.append(arena, .{
+            .text = if (self.att.open) "▾ " else "▸ ",
+            .style = self.theme.decoration,
+        });
+        try segs.append(arena, .{
+            .text = self.att.display,
+            .style = self.theme.role(.accent),
+        });
+        if (self.att.path_only) {
+            try segs.append(arena, .{ .text = " · ", .style = self.theme.decoration });
+            try segs.append(arena, .{ .text = "Path only", .style = self.theme.role(.warning) });
+        }
+        if (self.att.summary.text.len > 0) {
+            try segs.append(arena, .{ .text = "  ", .style = .{} });
+            const muted = self.theme.role(.muted);
+            if (self.att.summary.runs.len > 0) {
+                try segs.appendSlice(arena, try view_text.segmentsOfBase(arena, self.att.summary, self.theme, muted));
+            } else {
+                try segs.append(arena, .{ .text = self.att.summary.text, .style = muted });
+            }
+        }
+        const rich = try arena.create(vxfw.RichText);
+        rich.* = .{ .text = segs.items, .softwrap = false, .overflow = .ellipsis, .width_basis = .parent };
+        const text_surf = try rich.widget().draw(ctx.withConstraints(
+            .{ .width = width, .height = 1 },
+            .{ .width = width, .height = 1 },
+        ));
+        const children = try arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = 0 }, .surface = text_surf },
+            .{
+                .origin = .{ .row = 0, .col = 0 },
+                .surface = .{
+                    .size = text_surf.size,
+                    .widget = mouse_view.clickable(UserAttachmentRow, self, .{ .click = toggleClick }),
+                    .buffer = &.{},
+                    .children = &.{},
+                },
+            },
+        });
+        return .{ .size = text_surf.size, .widget = self.widget(), .buffer = &.{}, .children = children };
+    }
+
+    fn drawActionBar(self: *UserAttachmentRow, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
+        const arena = ctx.arena;
+        const inner_w = width -| 2;
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        const raw_label = if (self.att.show_raw) "[Formatted]" else "[Raw]";
+        const raw_w: u16 = @intCast(@min(inner_w, ctx.stringWidth(raw_label)));
+        var raw_surf = try vxfw.Surface.init(arena, self.widget(), .{ .width = raw_w, .height = 1 });
+        @memset(raw_surf.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{} });
+        view_text.writeClipped(&raw_surf, ctx, 0, 0, raw_w, raw_label, self.theme.role(.hint));
+        try children.append(arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = raw_surf });
+        try children.append(arena, .{
+            .origin = .{ .row = 0, .col = 0 },
+            .surface = .{
+                .size = .{ .width = raw_w, .height = 1 },
+                .widget = mouse_view.clickable(UserAttachmentRow, self, .{ .click = rawClick }),
+                .buffer = &.{},
+                .children = &.{},
+            },
+        });
+        const copy_col: u16 = raw_w + 2;
+        if (copy_col < inner_w and self.att.raw_text.len > 0) {
+            const copy_surf = try CopyButton.draw(ctx, self.widget(), self.theme, self.palette, self.icons, .{
+                .idle_color = self.theme.role(.hint).fg,
+                .feedback = self.att.copied,
+                .fallback_text = "Copy",
+                .fallback_style = self.theme.role(.hint),
+            });
+            const copy_w = copy_surf.size.width;
+            try children.append(arena, .{ .origin = .{ .row = 0, .col = copy_col }, .surface = copy_surf });
+            try children.append(arena, .{
+                .origin = .{ .row = 0, .col = copy_col },
+                .surface = .{
+                    .size = .{ .width = copy_w, .height = 1 },
+                    .widget = mouse_view.clickable(UserAttachmentRow, self, .{ .click = copyClick }),
+                    .buffer = &.{},
+                    .children = &.{},
+                },
+            });
+        }
+        return .{
+            .size = .{ .width = inner_w, .height = 1 },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children.items,
+        };
+    }
+
+    fn drawBody(self: *UserAttachmentRow, ctx: vxfw.DrawContext, body_w: u16) std.mem.Allocator.Error!vxfw.Surface {
+        const arena = ctx.arena;
+        const body_ctx = ctx.withConstraints(
+            .{ .width = body_w, .height = 0 },
+            .{ .width = body_w, .height = null },
+        );
+        const w: vxfw.Widget = if (self.att.show_raw)
+            try textWidget(arena, self.att.raw_text, self.theme.role(.normal), true)
+        else if (self.att.is_image)
+            if (self.att.picture) |pic|
+                try pic.widget(arena)
+            else
+                try textWidget(arena, self.att.raw_text, self.theme.role(.muted), true)
+        else if (self.att.rendered.sections.len > 0)
+            try view_sections.widget(
+                arena,
+                self.att.rendered.block,
+                self.att.rendered.tokens,
+                self.att.rendered.sections,
+                .{
+                    .theme = self.theme,
+                    .languages = self.languages,
+                    .sources = self.sources,
+                    .diff_bg = view_tool.diffBg(self.theme, self.palette),
+                    .visuals = .{
+                        .icons = self.icons,
+                        .diagrams = self.diagrams,
+                        .conversions = self.conversions,
+                        .palette = self.palette,
+                    },
+                },
+            )
+        else if (self.att.rendered.markdown)
+            try view_markdown.widgetWithVisuals(
+                arena,
+                self.att.rendered.block.text,
+                self.theme,
+                self.languages,
+                .{},
+                .join,
+                self.sources,
+                .{
+                    .icons = self.icons,
+                    .diagrams = self.diagrams,
+                    .conversions = self.conversions,
+                    .palette = self.palette,
+                },
+            )
+        else if (self.att.rendered.block.text.len > 0)
+            (try view_text.layoutStyled(arena, self.att.rendered.block, self.att.rendered.tokens, self.theme)) orelse
+                try textWidget(arena, self.att.raw_text, self.theme.role(.normal), true)
+        else
+            try textWidget(arena, self.att.raw_text, self.theme.role(.normal), true);
+        return w.draw(body_ctx);
     }
 };
 
@@ -1745,12 +1998,12 @@ test "a prompt draws its pictures below its text" {
 
     var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
-    const shown = try testing.allocator.alloc(ui_content.Image, 1);
-    shown[0] = .{
+    const payloads = try testing.allocator.alloc(attachments.AttachmentPayload, 1);
+    payloads[0] = .{ .image = .{
         .media_type = try testing.allocator.dupe(u8, "image/png"),
         .data = try testing.allocator.dupe(u8, tui_images.test_png),
-    };
-    try owned.addUser(.{ .text = try testing.allocator.dupe(u8, "hi"), .images = shown, .time = 0 }, true);
+    } };
+    try owned.addUser(.{ .text = try testing.allocator.dupe(u8, "hi"), .payloads = payloads, .time = 0 }, true);
 
     const prompt: Item = .{ .transcript = &owned, .index = 0, .separator = false };
     const surface = try prompt.widget().draw(context(arena, 10));
@@ -1768,14 +2021,17 @@ test "user prompt replaces image markers inline with rendered PNG pictures" {
 
     var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
-    const shown = try testing.allocator.alloc(ui_content.Image, 1);
-    shown[0] = .{
+    const payloads = try testing.allocator.alloc(attachments.AttachmentPayload, 1);
+    payloads[0] = .{ .image = .{
         .media_type = try testing.allocator.dupe(u8, tui_images.mime_png),
         .data = try testing.allocator.dupe(u8, tui_images.test_png),
-    };
+    } };
+    const occs = try testing.allocator.alloc(attachments.AttachmentOccurrence, 1);
+    occs[0] = .{ .range = .{ .start = 0, .end = 19 }, .payload = 0 };
     try owned.addUser(.{
         .text = try testing.allocator.dupe(u8, "[image #1 png 1 KB]\ncheck this"),
-        .images = shown,
+        .occurrences = occs,
+        .payloads = payloads,
         .time = 0,
     }, true);
 
@@ -1795,14 +2051,17 @@ test "user prompt preserves blank lines around replaced image markers" {
 
     var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
-    const shown = try testing.allocator.alloc(ui_content.Image, 1);
-    shown[0] = .{
+    const payloads = try testing.allocator.alloc(attachments.AttachmentPayload, 1);
+    payloads[0] = .{ .image = .{
         .media_type = try testing.allocator.dupe(u8, tui_images.mime_png),
         .data = try testing.allocator.dupe(u8, tui_images.test_png),
-    };
+    } };
+    const occs = try testing.allocator.alloc(attachments.AttachmentOccurrence, 1);
+    occs[0] = .{ .range = .{ .start = 8, .end = 27 }, .payload = 0 };
     try owned.addUser(.{
         .text = try testing.allocator.dupe(u8, "before\n\n[image #1 png 1 KB]\n\nafter"),
-        .images = shown,
+        .occurrences = occs,
+        .payloads = payloads,
         .time = 0,
     }, true);
 
@@ -1825,18 +2084,22 @@ test "user prompt keeps undecoded non-PNG image marker while replacing PNG marke
 
     var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
-    const shown = try testing.allocator.alloc(ui_content.Image, 2);
-    shown[0] = .{
+    const payloads = try testing.allocator.alloc(attachments.AttachmentPayload, 2);
+    payloads[0] = .{ .image = .{
         .media_type = try testing.allocator.dupe(u8, "image/jpeg"),
         .data = try testing.allocator.dupe(u8, "eA=="),
-    };
-    shown[1] = .{
+    } };
+    payloads[1] = .{ .image = .{
         .media_type = try testing.allocator.dupe(u8, tui_images.mime_png),
         .data = try testing.allocator.dupe(u8, tui_images.test_png),
-    };
+    } };
+    const occs = try testing.allocator.alloc(attachments.AttachmentOccurrence, 2);
+    occs[0] = .{ .range = .{ .start = 0, .end = 20 }, .payload = 0 };
+    occs[1] = .{ .range = .{ .start = 21, .end = 40 }, .payload = 1 };
     try owned.addUser(.{
         .text = try testing.allocator.dupe(u8, "[image #1 jpeg 1 KB]\n[image #2 png 1 KB]"),
-        .images = shown,
+        .occurrences = occs,
+        .payloads = payloads,
         .time = 0,
     }, true);
 
@@ -3737,4 +4000,89 @@ test "surface with nested foldable image/png part renders Picture inline under i
         const line = try rowOf(arena, captionless_surf, @intCast(row));
         try testing.expect(std.mem.find(u8, line, "[image: png]") == null);
     }
+}
+
+test "user attachment rows show identity, summary, Path only, custom body, raw toggle, and copy raw content" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    const gpa = testing.allocator;
+
+    var transcript: transcripts.Transcript = .init(gpa);
+    defer transcript.deinit();
+
+    const body_entries = [_]ui_content.Bundle.Entry{.{
+        .mime = ui_content.mime_plain,
+        .value = .{ .text = "Custom Body" },
+    }};
+    const body_parts = [_]ui_content.Part{.{ .bundle = .{ .entries = &body_entries } }};
+    const payloads = [_]attachments.AttachmentPayload{
+        .{ .reference = .{
+            .provider = try gpa.dupe(u8, "task"),
+            .value = try gpa.dupe(u8, "jig-ui/T-210"),
+            .display = try gpa.dupe(u8, "#jig-ui/T-210"),
+            .content = .{ .text = try gpa.dupe(u8, "RAW MODEL CONTENT") },
+            .mime = try gpa.dupe(u8, "text/markdown"),
+            .summary = try .init(gpa, &.{.{ .text = "Spec summary" }}),
+            .body = try owned_mod.dupe(gpa, @as(ui_content.Body, &body_parts)),
+            .path_only = true,
+        } },
+    };
+    const owned_payloads = try gpa.dupe(attachments.AttachmentPayload, &payloads);
+    try transcript.addUser(.{
+        .text = try gpa.dupe(u8, "check #jig-ui/T-210"),
+        .payloads = owned_payloads,
+    }, false);
+
+    const builder: Builder = .{
+        .transcript = &transcript,
+        .arena = arena,
+        .places = try transcript.places(arena),
+    };
+    const draw_source = builder.source();
+    const k0 = keyOf(&transcript.items.items[0], 60, .wcwidth, 0);
+    const collapsed = try draw_source.builder.buildFn(draw_source.builder.userdata, 0, 0).?.draw(context(arena, 60));
+    const collapsed_text = try rowOf(arena, collapsed, 1);
+    try testing.expect(std.mem.find(u8, collapsed_text, "#jig-ui/T-210") != null);
+    try testing.expect(std.mem.find(u8, collapsed_text, "Path only") != null);
+    try testing.expect(std.mem.find(u8, collapsed_text, "Spec summary") != null);
+    try testing.expectEqual(@as(?bool, false), openState(&transcript.items.items[0]));
+
+    transcript.toggleUserAttachment(0, 0);
+    const k1 = keyOf(&transcript.items.items[0], 60, .wcwidth, 0);
+    try testing.expect(k0.revision != k1.revision);
+    try testing.expectEqual(@as(?bool, true), openState(&transcript.items.items[0]));
+    const expanded = try draw_source.builder.buildFn(draw_source.builder.userdata, 0, 0).?.draw(context(arena, 60));
+    var expanded_buf: std.ArrayList(u8) = .empty;
+    for (0..expanded.size.height) |r| {
+        try expanded_buf.appendSlice(arena, try rowOf(arena, expanded, @intCast(r)));
+        try expanded_buf.append(arena, '\n');
+    }
+    try testing.expect(std.mem.find(u8, expanded_buf.items, "Custom Body") != null);
+    try testing.expect(std.mem.find(u8, expanded_buf.items, "[Raw]") != null);
+    try testing.expect(std.mem.find(u8, expanded_buf.items, "Copy") != null);
+
+    var hits: std.ArrayList(vxfw.HitResult) = .empty;
+    defer hits.deinit(gpa);
+    try expanded.hitTest(gpa, &hits, .{ .row = 2, .col = 12 });
+    var copy_ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = arena, .cmds = .empty, .redraw = false };
+    try hits.items[hits.items.len - 1].widget.handleEvent(&copy_ctx, .{
+        .mouse = .{ .row = 0, .col = 0, .button = .left, .mods = .{}, .type = .release },
+    });
+    try testing.expect(copy_ctx.cmds.items.len == 1);
+    try testing.expectEqualStrings(
+        "RAW MODEL CONTENT",
+        copy_ctx.cmds.items[0].copy_to_clipboard.mime.items[0].data,
+    );
+
+    transcript.toggleUserAttachmentRaw(0, 0);
+    const raw_surf = try draw_source.builder.buildFn(draw_source.builder.userdata, 0, 0).?.draw(context(arena, 60));
+    var raw_buf: std.ArrayList(u8) = .empty;
+    for (0..raw_surf.size.height) |r| {
+        try raw_buf.appendSlice(arena, try rowOf(arena, raw_surf, @intCast(r)));
+        try raw_buf.append(arena, '\n');
+    }
+    try testing.expect(std.mem.find(u8, raw_buf.items, "RAW MODEL CONTENT") != null);
+    try testing.expect(std.mem.find(u8, raw_buf.items, "[Formatted]") != null);
 }

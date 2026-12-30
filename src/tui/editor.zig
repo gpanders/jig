@@ -6,6 +6,7 @@ const vaxis = @import("vaxis");
 
 const attachments = @import("../protocol/attachments.zig");
 const ui_content = @import("../protocol/content.zig");
+const completion = @import("completion.zig");
 
 /// Maximum number of visible prompt rows.
 pub const max_rows = 8;
@@ -44,6 +45,7 @@ pub const Editor = struct {
     arena: std.heap.ArenaAllocator,
     text: std.ArrayList(u8) = .empty,
     pastes: std.ArrayList(Paste) = .empty,
+    annotations: std.ArrayList(completion.Annotation) = .empty,
     next_paste_id: usize = 1,
     /// Byte offset of the cursor; always on a grapheme boundary.
     cursor: usize = 0,
@@ -65,7 +67,87 @@ pub const Editor = struct {
             self.gpa.free(paste.media_type);
         }
         self.pastes.deinit(self.gpa);
+        for (self.annotations.items) |ann| ann.deinit(self.gpa);
+        self.annotations.deinit(self.gpa);
         self.* = undefined;
+    }
+
+    pub fn annotationAt(self: *const Editor, offset: usize) ?*const completion.Annotation {
+        for (self.annotations.items) |*ann| {
+            if (offset >= ann.range.start and offset < ann.range.end) return ann;
+        }
+        return null;
+    }
+
+    pub fn hasUnavailableAnnotation(self: *const Editor) ?[]const u8 {
+        for (self.annotations.items) |ann| {
+            if (!ann.available) return ann.provider;
+        }
+        return null;
+    }
+
+    pub fn replaceCompletionRange(
+        self: *Editor,
+        range: attachments.ByteRange,
+        replacement: []const u8,
+        annotation: ?completion.Annotation,
+    ) !void {
+        errdefer if (annotation) |ann| ann.deinit(self.gpa);
+        const start: usize = range.start;
+        const end: usize = range.end;
+        std.debug.assert(start <= end);
+        std.debug.assert(end <= self.text.items.len);
+        if (annotation != null) try self.annotations.ensureUnusedCapacity(self.gpa, 1);
+        if (end > start) self.deleteRange(start, end);
+        self.cursor = start;
+        try self.insert(replacement);
+        if (annotation) |ann| self.insertAnnotationSorted(ann);
+    }
+
+    fn insertAnnotationSorted(self: *Editor, ann: completion.Annotation) void {
+        var idx = self.annotations.items.len;
+        while (idx > 0 and self.annotations.items[idx - 1].range.start > ann.range.start) : (idx -= 1) {}
+        self.annotations.insertAssumeCapacity(idx, ann);
+    }
+
+    fn updateAnnotationsOnInsert(self: *Editor, at: usize, len: u32) void {
+        if (len == 0) return;
+        var index: usize = 0;
+        while (index < self.annotations.items.len) {
+            const ann = &self.annotations.items[index];
+            if (ann.range.end <= at) {
+                index += 1;
+                continue;
+            }
+            if (ann.range.start >= at) {
+                ann.range = attachments.rebaseRange(ann.range, len);
+                index += 1;
+                continue;
+            }
+            ann.deinit(self.gpa);
+            _ = self.annotations.orderedRemove(index);
+        }
+    }
+
+    fn updateAnnotationsOnDelete(self: *Editor, from: usize, to: usize) void {
+        if (to <= from) return;
+        const shift: u32 = @intCast(to - from);
+        var index: usize = 0;
+        while (index < self.annotations.items.len) {
+            const ann = &self.annotations.items[index];
+            if (ann.range.end <= from) {
+                index += 1;
+                continue;
+            }
+            if (ann.range.start >= to) {
+                ann.range.start -= shift;
+                ann.range.end -= shift;
+                index += 1;
+                continue;
+            }
+            ann.deinit(self.gpa);
+            _ = self.annotations.orderedRemove(index);
+        }
     }
 
     pub fn pasteCount(self: *const Editor) usize {
@@ -258,6 +340,7 @@ pub const Editor = struct {
         try self.text.insertSlice(self.gpa, at, label);
         const shift: u32 = @intCast(@min(label.len, std.math.maxInt(u32)));
         self.shiftMarkersAtOrAfter(at, shift);
+        self.updateAnnotationsOnInsert(at, shift);
         const start: u32 = @intCast(at);
         const end: u32 = start + shift;
         self.insertPasteSorted(.{
@@ -287,7 +370,8 @@ pub const Editor = struct {
     }
 
     /// Replaces editor text with `text`, preserving existing image paste
-    /// entries whose markers appear unambiguously once in `text` (used by `open_editor`).
+    /// entries and reference annotations whose exact spans appear unambiguously
+    /// once in `text` (used by `open_editor`). Never infers new annotations.
     pub fn replaceTextKeepingImages(self: *Editor, text: []const u8) !void {
         var kept: std.ArrayList(Paste) = .empty;
         errdefer {
@@ -298,24 +382,81 @@ pub const Editor = struct {
         self.pastes = .empty;
         for (old.items) |paste| {
             if (paste.media_type.len > 0) {
-                if (std.mem.find(u8, text, paste.label)) |first| {
-                    const second = std.mem.findPos(u8, text, first + paste.label.len, paste.label);
-                    if (second == null) {
-                        var copy = paste;
-                        copy.range = .{ .start = @intCast(first), .end = @intCast(first + paste.label.len) };
-                        try kept.append(self.gpa, copy);
-                        continue;
-                    }
+                if (findUniqueRange(text, paste.label)) |range| {
+                    var copy = paste;
+                    copy.range = range;
+                    try kept.append(self.gpa, copy);
+                    continue;
                 }
             }
             paste.deinit(self.gpa);
         }
         old.deinit(self.gpa);
         sortPastes(kept.items);
+
+        var kept_anns: std.ArrayList(completion.Annotation) = .empty;
+        errdefer {
+            for (kept_anns.items) |ann| ann.deinit(self.gpa);
+            kept_anns.deinit(self.gpa);
+        }
+        var old_anns = self.annotations;
+        self.annotations = .empty;
+        for (old_anns.items) |ann| {
+            if (ann.range.start < ann.range.end and ann.range.end <= self.text.items.len) {
+                const slice_text = self.text.items[ann.range.start..ann.range.end];
+                if (findUniqueRange(text, slice_text)) |range| {
+                    if (!rangeOverlapsPastes(kept.items, range) and !rangeOverlapsAnnotations(kept_anns.items, range)) {
+                        var copy = ann;
+                        copy.range = range;
+                        try kept_anns.append(self.gpa, copy);
+                        continue;
+                    }
+                }
+            }
+            ann.deinit(self.gpa);
+        }
+        old_anns.deinit(self.gpa);
+        sortAnnotations(kept_anns.items);
+
         self.pastes = kept;
+        self.annotations = kept_anns;
         self.text.clearRetainingCapacity();
         if (text.len > 0) try self.text.appendSlice(self.gpa, text);
         self.cursor = self.text.items.len;
+    }
+
+    fn findUniqueRange(text: []const u8, needle: []const u8) ?attachments.ByteRange {
+        if (needle.len == 0) return null;
+        const first = std.mem.find(u8, text, needle) orelse return null;
+        const second = std.mem.findPos(u8, text, first + needle.len, needle);
+        if (second != null) return null;
+        return .{ .start = @intCast(first), .end = @intCast(first + needle.len) };
+    }
+
+    fn rangeOverlapsPastes(items: []const Paste, range: attachments.ByteRange) bool {
+        for (items) |item| {
+            if (item.range.start < range.end and range.start < item.range.end) return true;
+        }
+        return false;
+    }
+
+    fn rangeOverlapsAnnotations(items: []const completion.Annotation, range: attachments.ByteRange) bool {
+        for (items) |item| {
+            if (item.range.start < range.end and range.start < item.range.end) return true;
+        }
+        return false;
+    }
+
+    fn sortAnnotations(items: []completion.Annotation) void {
+        var i: usize = 1;
+        while (i < items.len) : (i += 1) {
+            const key = items[i];
+            var j = i;
+            while (j > 0 and items[j - 1].range.start > key.range.start) : (j -= 1) {
+                items[j] = items[j - 1];
+            }
+            items[j] = key;
+        }
     }
 
     fn sortPastes(items: []Paste) void {
@@ -331,18 +472,19 @@ pub const Editor = struct {
     }
 
     /// Prepends returned `text` and installs `items` using their exact byte
-    /// ranges (rebasing existing draft markers when prepending). Appends
-    /// unpositioned images at the end.
+    /// ranges (rebasing existing draft markers and annotations when prepending).
+    /// Appends unpositioned images at the end.
     pub fn restoreAttachments(
         self: *Editor,
         text: []const u8,
         items: []const attachments.PromptAttachment,
+        providers: []const attachments.AttachmentProvider,
     ) !void {
         const has_text = std.mem.trim(u8, text, &std.ascii.whitespace).len > 0;
         if (!has_text and items.len == 0) return;
         if (has_text) {
             const empty_draft = std.mem.trim(u8, self.slice(), &std.ascii.whitespace).len == 0;
-            if (empty_draft and self.pastes.items.len == 0) {
+            if (empty_draft and self.pastes.items.len == 0 and self.annotations.items.len == 0) {
                 self.clear();
                 try self.insert(text);
             } else {
@@ -356,7 +498,10 @@ pub const Editor = struct {
             const range = item.range orelse continue;
             if (!has_text) continue;
             if (!attachments.validateByteRange(self.text.items[0..text.len], range)) continue;
-            try self.installReturnedMarker(range, item.kind);
+            switch (item.kind) {
+                .paste, .image => try self.installReturnedMarker(range, item.kind),
+                .reference => |ref| try self.installReturnedAnnotation(range, ref, providers),
+            }
         }
         for (items) |item| {
             if (item.range != null) continue;
@@ -374,14 +519,34 @@ pub const Editor = struct {
         self.cursor = self.text.items.len;
     }
 
+    fn installReturnedAnnotation(
+        self: *Editor,
+        range: attachments.ByteRange,
+        ref: attachments.PromptAttachment.Reference,
+        providers: []const attachments.AttachmentProvider,
+    ) !void {
+        if (rangeOverlapsPastes(self.pastes.items, range)) return;
+        if (rangeOverlapsAnnotations(self.annotations.items, range)) return;
+        const prov = try self.gpa.dupe(u8, ref.provider);
+        errdefer self.gpa.free(prov);
+        const val = try self.gpa.dupe(u8, ref.value);
+        errdefer self.gpa.free(val);
+        try self.annotations.ensureUnusedCapacity(self.gpa, 1);
+        self.insertAnnotationSorted(.{
+            .range = range,
+            .provider = prov,
+            .value = val,
+            .available = completion.hasResolvableProvider(providers, ref.provider),
+        });
+    }
+
     fn installReturnedMarker(
         self: *Editor,
         range: attachments.ByteRange,
         kind: attachments.PromptAttachment.Kind,
     ) !void {
-        for (self.pastes.items) |existing| {
-            if (existing.range.start < range.end and range.start < existing.range.end) return;
-        }
+        if (rangeOverlapsPastes(self.pastes.items, range)) return;
+        if (rangeOverlapsAnnotations(self.annotations.items, range)) return;
         const label = try self.gpa.dupe(u8, self.text.items[range.start..range.end]);
         errdefer self.gpa.free(label);
         const content: []const u8, const media_type: []const u8 = switch (kind) {
@@ -424,24 +589,47 @@ pub const Editor = struct {
     };
 
     /// Builds an owned unexpanded submission snapshot from the editor buffer
-    /// and its live range-tracked markers.
+    /// and its live range-tracked markers and reference annotations.
     pub fn submit(self: *const Editor, gpa: std.mem.Allocator) !Submitted {
         const text = try gpa.dupe(u8, self.text.items);
         errdefer gpa.free(text);
-        if (self.pastes.items.len == 0) return .{ .text = text, .items = &.{} };
-        const items = try gpa.alloc(attachments.PromptAttachment, self.pastes.items.len);
+        const total = self.pastes.items.len + self.annotations.items.len;
+        if (total == 0) return .{ .text = text, .items = &.{} };
+        const items = try gpa.alloc(attachments.PromptAttachment, total);
         var built: usize = 0;
         errdefer {
             for (items[0..built]) |item| item.deinit(gpa);
             gpa.free(items);
         }
-        for (self.pastes.items) |paste| {
-            const kind: attachments.PromptAttachment.Kind = if (paste.media_type.len > 0) blk: {
-                const mt = try gpa.dupe(u8, paste.media_type);
-                errdefer gpa.free(mt);
-                break :blk .{ .image = .{ .media_type = mt, .data = try gpa.dupe(u8, paste.content) } };
-            } else .{ .paste = try gpa.dupe(u8, paste.content) };
-            items[built] = .{ .range = paste.range, .kind = kind };
+        var pi: usize = 0;
+        var ai: usize = 0;
+        while (pi < self.pastes.items.len or ai < self.annotations.items.len) {
+            const take_paste = if (pi >= self.pastes.items.len)
+                false
+            else if (ai >= self.annotations.items.len)
+                true
+            else
+                self.pastes.items[pi].range.start <= self.annotations.items[ai].range.start;
+            if (take_paste) {
+                const paste = self.pastes.items[pi];
+                pi += 1;
+                const kind: attachments.PromptAttachment.Kind = if (paste.media_type.len > 0) blk: {
+                    const mt = try gpa.dupe(u8, paste.media_type);
+                    errdefer gpa.free(mt);
+                    break :blk .{ .image = .{ .media_type = mt, .data = try gpa.dupe(u8, paste.content) } };
+                } else .{ .paste = try gpa.dupe(u8, paste.content) };
+                items[built] = .{ .range = paste.range, .kind = kind };
+            } else {
+                const ann = self.annotations.items[ai];
+                ai += 1;
+                const prov = try gpa.dupe(u8, ann.provider);
+                errdefer gpa.free(prov);
+                const val = try gpa.dupe(u8, ann.value);
+                items[built] = .{
+                    .range = ann.range,
+                    .kind = .{ .reference = .{ .provider = prov, .value = val } },
+                };
+            }
             built += 1;
         }
         return .{ .text = text, .items = items };
@@ -526,6 +714,7 @@ pub const Editor = struct {
         const removed = to - from;
         self.text.replaceRangeAssumeCapacity(from, removed, &.{});
         self.cursor = from;
+        self.updateAnnotationsOnDelete(from, to);
         const shift: u32 = @intCast(removed);
         var index: usize = 0;
         while (index < self.pastes.items.len) {
@@ -559,16 +748,20 @@ pub const Editor = struct {
             self.gpa.free(paste.media_type);
         }
         self.pastes.clearRetainingCapacity();
+        for (self.annotations.items) |ann| ann.deinit(self.gpa);
+        self.annotations.clearRetainingCapacity();
         self.next_paste_id = 1;
         self.cursor = 0;
         self.scroll = 0;
     }
 
-    /// Inserts text at the cursor, shifts markers after it, and moves the cursor after it.
+    /// Inserts text at the cursor, shifts markers and annotations after it, and moves the cursor after it.
     pub fn insert(self: *Editor, bytes: []const u8) !void {
         const at = self.cursor;
         try self.text.insertSlice(self.gpa, at, bytes);
-        self.shiftMarkersAtOrAfter(at, @intCast(@min(bytes.len, std.math.maxInt(u32))));
+        const shift: u32 = @intCast(@min(bytes.len, std.math.maxInt(u32)));
+        self.shiftMarkersAtOrAfter(at, shift);
+        self.updateAnnotationsOnInsert(at, shift);
         self.cursor = at + bytes.len;
     }
 
@@ -1386,7 +1579,7 @@ test "literal image lookalikes never acquire content and restore rebases existin
             .kind = .{ .paste = "big @foo" },
         },
     };
-    try editor.restoreAttachments(returned_text, &returned_items);
+    try editor.restoreAttachments(returned_text, &returned_items, &.{});
     const submitted = try editor.submit(testing.allocator);
     defer submitted.deinit(testing.allocator);
     try testing.expectEqualStrings(
@@ -1398,4 +1591,81 @@ test "literal image lookalikes never acquire content and restore rebases existin
     try testing.expectEqualStrings("big @foo", submitted.items[0].kind.paste);
     try testing.expectEqual(attachments.ByteRange{ .start = 52, .end = 71 }, submitted.items[1].range.?);
     try testing.expectEqualStrings("ZHI=", submitted.items[1].kind.image.data);
+}
+
+test "editor tracks annotations across edits, pastes, external edits, recall, and mixed submits" {
+    const gpa = testing.allocator;
+    const providers = [_]attachments.AttachmentProvider{
+        .{ .name = "file", .prefix = "@", .can_complete = true, .can_resolve = true },
+    };
+    var editor: Editor = .init(gpa);
+    defer editor.deinit();
+
+    try editor.insert("see @src");
+    try editor.replaceCompletionRange(
+        .{ .start = 4, .end = 8 },
+        "@a.zig",
+        .{
+            .range = .{ .start = 4, .end = 10 },
+            .provider = try gpa.dupe(u8, "file"),
+            .value = try gpa.dupe(u8, "a.zig"),
+            .available = true,
+        },
+    );
+    try testing.expectEqualStrings("see @a.zig", editor.slice());
+    try testing.expectEqual(@as(usize, 1), editor.annotations.items.len);
+    try testing.expectEqual(attachments.ByteRange{ .start = 4, .end = 10 }, editor.annotations.items[0].range);
+
+    editor.cursor = 4;
+    try editor.insert("xx");
+    try testing.expectEqual(attachments.ByteRange{ .start = 6, .end = 12 }, editor.annotations.items[0].range);
+
+    editor.cursor = 12;
+    try editor.insert("!");
+    try testing.expectEqual(attachments.ByteRange{ .start = 6, .end = 12 }, editor.annotations.items[0].range);
+
+    editor.cursor = 0;
+    try editor.insert("🚀 ");
+    try testing.expectEqual(attachments.ByteRange{ .start = 11, .end = 17 }, editor.annotations.items[0].range);
+
+    try editor.replaceTextKeepingImages("edited @a.zig and @b.zig");
+    try testing.expectEqual(@as(usize, 1), editor.annotations.items.len);
+    try testing.expectEqual(attachments.ByteRange{ .start = 7, .end = 13 }, editor.annotations.items[0].range);
+
+    try editor.replaceTextKeepingImages("@a.zig @a.zig");
+    try testing.expectEqual(@as(usize, 0), editor.annotations.items.len);
+
+    editor.clear();
+    try editor.insert("draft ");
+    try editor.replaceCompletionRange(
+        .{ .start = 6, .end = 6 },
+        "@draft.zig",
+        .{
+            .range = .{ .start = 6, .end = 16 },
+            .provider = try gpa.dupe(u8, "file"),
+            .value = try gpa.dupe(u8, "draft.zig"),
+            .available = true,
+        },
+    );
+    const returned_text = "@old.zig [paste #1 +11 lines]";
+    const returned_items = [_]attachments.PromptAttachment{
+        .{ .range = .{ .start = 0, .end = 8 }, .kind = .{ .reference = .{ .provider = "task", .value = "old.zig" } } },
+        .{ .range = .{ .start = 9, .end = 29 }, .kind = .{ .paste = "pasted" } },
+    };
+    try editor.restoreAttachments(returned_text, &returned_items, &providers);
+    try testing.expectEqualStrings("task", editor.hasUnavailableAnnotation().?);
+
+    const submitted = try editor.submit(gpa);
+    defer submitted.deinit(gpa);
+    try testing.expectEqual(@as(usize, 3), submitted.items.len);
+    try testing.expectEqual(attachments.ByteRange{ .start = 0, .end = 8 }, submitted.items[0].range.?);
+    try testing.expectEqualStrings("task", submitted.items[0].kind.reference.provider);
+    try testing.expectEqual(attachments.ByteRange{ .start = 9, .end = 29 }, submitted.items[1].range.?);
+    try testing.expectEqualStrings("pasted", submitted.items[1].kind.paste);
+    try testing.expectEqual(attachments.ByteRange{ .start = 37, .end = 47 }, submitted.items[2].range.?);
+    try testing.expectEqualStrings("file", submitted.items[2].kind.reference.provider);
+
+    editor.cursor = 40;
+    editor.delete();
+    try testing.expectEqual(@as(usize, 1), editor.annotations.items.len);
 }

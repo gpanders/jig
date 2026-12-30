@@ -6,6 +6,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
+const completion = @import("../completion.zig");
 const Conversions = @import("../Conversions.zig");
 const editors = @import("../editor.zig");
 const ui_icons = @import("../icons.zig");
@@ -16,6 +17,7 @@ const Look = tui_options.Look;
 const ui_spinner = @import("../spinner.zig");
 const transcripts = @import("../transcript.zig");
 const border = @import("border.zig");
+const view_completion = @import("completion.zig");
 const dialog_view = @import("dialog.zig");
 const Info = @import("Info.zig");
 const keycaps = @import("keycaps.zig");
@@ -171,6 +173,10 @@ pub const Pane = struct {
     zoomed: bool = false,
     /// Whether the pane bar shows a close button.
     can_close: bool = false,
+    /// Active reference completion session for this pane, if open.
+    completion_session: ?*const completion.Session = null,
+    /// Completion popup list widget owned by this pane.
+    completion_menu: ?*view_completion.CompletionMenu = null,
 };
 
 /// A tab in the tab bar.
@@ -885,6 +891,10 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         });
     }
     var hints_bottom: u16 = 0;
+    var completion_anchor: u16 = 0;
+    var completion_rect: layout.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+    var completion_session: ?*const completion.Session = null;
+    var completion_menu: ?*view_completion.CompletionMenu = null;
     var toast: ?vxfw.SubSurface = null;
     var pane_buttons: std.ArrayList(PaneButton) = .empty;
     for (self.panes, 0..) |pane, pane_index| {
@@ -913,6 +923,10 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         }
         if (pane.focused) {
             hints_bottom = rect.y +| bar_rows +| view.hints_bottom;
+            completion_anchor = rect.y +| bar_rows +| view.prompt_top_row;
+            completion_rect = rect;
+            completion_session = pane.completion_session;
+            completion_menu = pane.completion_menu;
             now_ms = view.builder.now_ms;
             if (view.toast_pill) |pill| toast = .{
                 .origin = .{ .row = pill.origin.row + rect.y + bar_rows, .col = pill.origin.col + rect.x },
@@ -948,6 +962,22 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
 
     const dialog_open = if (self.dialogs) |set| !set.isEmpty() else false;
     const info_open = if (self.info) |info| info.isOpen() else false;
+    if (!dialog_open and !info_open) {
+        if (completion_session) |sess| if (completion_menu) |menu| {
+            if (try menu.draw(
+                ctx,
+                self.widget(),
+                sess,
+                &self.theme,
+                self.palette,
+                self.icons,
+                completion_anchor,
+                completion_rect,
+            )) |popup| {
+                try children.append(ctx.arena, popup);
+            }
+        };
+    }
     if (self.key_hints.len > 0 and !dialog_open and !info_open) {
         if (try self.drawKeyHints(ctx, size.width, hints_bottom)) |popup| {
             try children.append(ctx.arena, popup);
