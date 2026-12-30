@@ -77,9 +77,9 @@ const Prompt = struct {
                 const glyph_width: u8 = @intCast(ctx.stringWidth(bytes));
                 const style: vaxis.Style = if (self.editor.annotationAt(byte_offset)) |ann|
                     if (ann.available)
-                        themes.merge(self.theme.role(.accent), .{ .ul_style = .single })
+                        themes.merge(self.theme.reference, .{ .ul_style = .single })
                     else
-                        themes.merge(self.theme.role(.warning), .{ .strikethrough = true })
+                        self.theme.reference_unavailable
                 else
                     .{};
                 surface.writeCell(col, row, .{
@@ -5096,4 +5096,45 @@ test "queued prompt hints highlight on hover and report their clicked action" {
         .type = .release,
     });
     try testing.expectEqualStrings("send_now", draw_state.view.queued_hint_click.?);
+}
+
+test "prompt reference annotations use theme reference and reference_unavailable styles" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var editor: editors.Editor = .init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("hi ");
+    try editor.replaceCompletionRange(.{ .start = 3, .end = 3 }, "@a.zig", .{
+        .range = .{ .start = 3, .end = 9 },
+        .provider = try testing.allocator.dupe(u8, "file"),
+        .value = try testing.allocator.dupe(u8, "a.zig"),
+        .available = true,
+    });
+    try editor.insert(" ");
+    try editor.replaceCompletionRange(.{ .start = 10, .end = 10 }, "#bad", .{
+        .range = .{ .start = 10, .end = 14 },
+        .provider = try testing.allocator.dupe(u8, "task"),
+        .value = try testing.allocator.dupe(u8, "bad"),
+        .available = false,
+    });
+
+    var custom = themes.default;
+    custom.reference = .{ .fg = .{ .rgb = .{ 0x11, 0x22, 0x33 } } };
+    custom.reference_unavailable = .{ .fg = .{ .rgb = .{ 0x44, 0x55, 0x66 } }, .strikethrough = true };
+    const prompt: Prompt = .{ .editor = &editor, .rows = 1, .theme = &custom };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{ .width = 20, .height = 1 },
+        .max = .{ .width = 20, .height = 1 },
+        .cell_size = .{ .width = 10, .height = 20 },
+        .now = .zero,
+    };
+    const surf = try prompt.draw(ctx);
+    try testing.expectEqual(custom.reference.fg, surf.buffer[3].style.fg);
+    try testing.expectEqual(vaxis.Style.Underline.single, surf.buffer[3].style.ul_style);
+    try testing.expectEqual(custom.reference_unavailable.fg, surf.buffer[10].style.fg);
+    try testing.expect(surf.buffer[10].style.strikethrough);
 }

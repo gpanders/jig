@@ -86,6 +86,8 @@
 ---@class jig.ui.TuiThemeUi Transcript and UI chrome style overrides.
 ---@field user jig.ui.TuiStyle?
 ---@field user_mark jig.ui.TuiStyle?
+---@field reference jig.ui.TuiStyle?
+---@field reference_unavailable jig.ui.TuiStyle?
 ---@field agent_marks jig.ui.TuiStyle[]? Rotating gutter and sender styles for agent-sent messages.
 ---@field assistant_mark jig.ui.TuiStyle?
 ---@field thinking jig.ui.TuiStyle?

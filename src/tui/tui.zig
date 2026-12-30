@@ -1596,9 +1596,9 @@ pub const Tui = struct {
                     else
                         false;
                     const rows = pane.view.bars.scroll_view.wheel_scroll.step(button, now_ts);
-                    const call = if (going) self.wheel.?.call else try self.wheelCall(mouse, null, rows);
-                    if (call) |index| {
-                        if (going) _ = try self.wheelCall(mouse, index, rows);
+                    const target = if (going) self.wheel.?.call else try self.wheelCall(mouse, null, rows);
+                    if (target) |hit| {
+                        if (going) _ = try self.wheelCall(mouse, hit, rows);
                     } else {
                         if (button == .wheel_up) {
                             pane.view.scrollUp(rows);
@@ -1606,7 +1606,7 @@ pub const Tui = struct {
                             pane.view.scrollDown(rows);
                         }
                     }
-                    self.wheel = .{ .pane = pane, .call = call, .at_ms = now };
+                    self.wheel = .{ .pane = pane, .call = target, .at_ms = now };
                     self.dirty = true;
                     self.urgent_frame = true;
                 },
@@ -2563,8 +2563,17 @@ pub const Tui = struct {
         for (self.workspace.panes.items) |pane| {
             if (pane.feed == feed) pane.view.spliced(&feed.transcript, splice);
         }
-        if (self.wheel) |*wheel| if (wheel.pane.feed == feed) if (wheel.call) |call| {
-            wheel.call = transcripts.Transcript.shifted(call, splice);
+        if (self.wheel) |*wheel| if (wheel.pane.feed == feed) if (wheel.call) |target| {
+            wheel.call = switch (target) {
+                .tool => |index| if (transcripts.Transcript.shifted(index, splice)) |next|
+                    .{ .tool = next }
+                else
+                    null,
+                .attachment => |place| if (transcripts.Transcript.shifted(place.index, splice)) |next|
+                    .{ .attachment = .{ .index = next, .att_index = place.att_index } }
+                else
+                    null,
+            };
         };
     }
 
@@ -4291,17 +4300,40 @@ pub const Tui = struct {
         }
     }
 
-    fn wheelCall(self: *Tui, mouse: vaxis.Mouse, only: ?usize, rows: u8) !?usize {
+    const WheelTarget = union(enum) {
+        tool: usize,
+        attachment: transcript_view.AttachmentPlace,
+
+        fn eql(a: WheelTarget, b: WheelTarget) bool {
+            return switch (a) {
+                .tool => |ai| switch (b) {
+                    .tool => |bi| ai == bi,
+                    .attachment => false,
+                },
+                .attachment => |ap| switch (b) {
+                    .tool => false,
+                    .attachment => |bp| ap.eql(bp),
+                },
+            };
+        }
+    };
+
+    fn wheelCall(self: *Tui, mouse: vaxis.Mouse, only: ?WheelTarget, rows: u8) !?WheelTarget {
         if (mouse.row < 0 or mouse.col < 0) return null;
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
         defer hits.deinit(self.gpa);
         try self.screen.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
         for (hits.items) |hit| {
-            const index = view_tool.callOf(hit.widget, rows) orelse continue;
-            if (only != null and only != index) return null;
+            const target: WheelTarget = if (view_tool.callOf(hit.widget, rows)) |index|
+                .{ .tool = index }
+            else if (transcript_view.attachmentBoxOf(hit.widget, rows)) |place|
+                .{ .attachment = place }
+            else
+                continue;
+            if (only) |wanted| if (!target.eql(wanted)) return null;
             self.ctx.consume_event = false;
             try hit.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, hit) });
-            return if (self.ctx.consume_event) index else null;
+            return if (self.ctx.consume_event) target else null;
         }
         return null;
     }
@@ -4318,7 +4350,7 @@ pub const Tui = struct {
 
     const Wheel = struct {
         pane: *Pane,
-        call: ?usize,
+        call: ?WheelTarget,
         /// When the last event of the turn came.
         at_ms: i64,
 
@@ -16462,6 +16494,52 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
         try testing.expectStringStartsWith(try screen.row(4, arena), step[1]);
         try testing.expectEqual(step[2], tool.scroll);
     }
+}
+
+test "a turn of the wheel over an open user attachment box scrolls the attachment" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    var look = tui.pane.view.look;
+    look.open_call_rows = 4;
+    tui.pane.view.setLook(look);
+    tui.screen.setLook(look);
+
+    var source_buf: std.ArrayList(u8) = .empty;
+    for (1..16) |line_no| {
+        try source_buf.print(arena, "line {d}\n", .{line_no});
+    }
+    const payloads = try testing.allocator.dupe(attachments.AttachmentPayload, &.{
+        .{ .reference = .{
+            .provider = try testing.allocator.dupe(u8, "file"),
+            .value = try testing.allocator.dupe(u8, "notes.txt"),
+            .display = try testing.allocator.dupe(u8, "@notes.txt"),
+            .content = .{ .text = try testing.allocator.dupe(u8, source_buf.items) },
+            .mime = try testing.allocator.dupe(u8, "text/plain"),
+            .summary = .{ .text = try testing.allocator.dupe(u8, "15 lines") },
+        } },
+    });
+    try tui.pane.feed.transcript.addUser(.{
+        .text = try testing.allocator.dupe(u8, "check @notes.txt"),
+        .payloads = payloads,
+    }, false);
+    tui.pane.feed.transcript.toggleUserAttachment(0, 0);
+
+    var screen: Fixture = undefined;
+    try screen.init(13, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+    try testing.expect(std.mem.find(u8, try screen.row(4, arena), "line 1") != null);
+
+    tui.pane.view.bars.scroll_view.wheel_scroll = .{ .amount = 2, .max_multiplier = 1 };
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 8, .row = 4, .button = .wheel_down, .mods = .{}, .type = .press } }),
+    );
+    try tui.draw(screen.win);
+    try testing.expect(std.mem.find(u8, try screen.row(4, arena), "line 3") != null);
+    try testing.expectEqual(@as(u32, 2), tui.pane.feed.transcript.items.items[0].user.attachments[0].scroll);
 }
 
 test "the new output pill shows only after text, visible thinking, or a tool result arrives" {

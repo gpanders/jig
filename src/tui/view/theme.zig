@@ -49,6 +49,10 @@ pub const Theme = struct {
     user: vaxis.Style,
     /// The dot that marks a prompt of the user.
     user_mark: vaxis.Style,
+    /// Prompt reference token in the editor and attachment rows.
+    reference: vaxis.Style,
+    /// Prompt reference token whose provider is unavailable.
+    reference_unavailable: vaxis.Style,
     /// Rotating gutter and sender styles for messages sent by other agents.
     agent_marks: AgentMarks,
     /// The dot that marks a reply of the model.
@@ -191,6 +195,8 @@ pub const default: Theme = .{
     }),
     .user = .{},
     .user_mark = .{ .fg = color(3) },
+    .reference = .{ .fg = color(4) },
+    .reference_unavailable = .{ .fg = color(3), .strikethrough = true },
     .agent_marks = .fromSlice(&.{
         .{ .fg = color(6) },
         .{ .fg = color(5) },

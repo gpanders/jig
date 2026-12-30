@@ -54,6 +54,8 @@
 }
 
 [data-theme] {
+  --reference: var(--accent);
+  --reference-unavailable: var(--warning);
   --search-match: color-mix(in srgb, var(--warning-dot) 35%, transparent);
   --search-current: var(--warning-dot); --search-current-fg: var(--fg);
 }

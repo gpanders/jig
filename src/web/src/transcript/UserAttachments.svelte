@@ -8,6 +8,7 @@
   import { Folds, Tabs } from "../parts.svelte.ts";
   import { app } from "../state.svelte.ts";
   import Body from "./Body.svelte";
+  import Region from "./Region.svelte";
 
   let { payloads = [] }: { payloads?: AttachmentPayload[] } = $props();
 
@@ -29,7 +30,9 @@
   });
 
   const opened = new SvelteSet<number>();
+  const openSet = new SvelteSet<number>();
   const rawMode = new SvelteSet<number>();
+  const fullByKey = $state<Record<number, boolean>>({});
   const foldsByKey = new Map<number, Folds>();
   const tabsByKey = new Map<number, Tabs>();
 
@@ -52,7 +55,13 @@
   }
 
   function toggleOpen(key: number, isOpen: boolean) {
-    if (isOpen) opened.add(key);
+    if (isOpen) {
+      if (fullByKey[key] === undefined) fullByKey[key] = false;
+      opened.add(key);
+      openSet.add(key);
+    } else {
+      openSet.delete(key);
+    }
   }
 
   function toggleRaw(key: number) {
@@ -71,18 +80,23 @@
     return `${media_type} (${decodedImageBytes(data)} bytes)`;
   }
 
+  function lineCountOf(text: string): number {
+    const trimmed = text.replace(/\n+$/, "");
+    return trimmed ? trimmed.split("\n").length : 0;
+  }
+
 </script>
 
 {#if refs.length > 0}
   <div class="user-attachments">
     {#each refs as { ref, key } (key)}
       {@const isRaw = rawMode.has(key)}
+      {@const isOpen = openSet.has(key)}
       {@const rawText = rawTextOf(ref)}
       {@const summary = ref.summary}
       {@const hasIcon = Boolean(ref.icon && resolveIcon(ref.icon, app.options.icons))}
       <details class="user-attachment" ontoggle={(event) => toggleOpen(key, event.currentTarget.open)}>
         <summary>
-          <Icon name="chevron-right" class="chevron" />
           {#if hasIcon && ref.icon}
             <Icon name={ref.icon} class="att-icon" />
           {/if}
@@ -93,6 +107,7 @@
           {#if summary}
             <span class="att-summary"><Block block={summary} /></span>
           {/if}
+          <Icon name={isOpen ? "chevron-down" : "chevron-right"} class="chevron" />
         </summary>
         {#if opened.has(key)}
           <div class="att-panel">
@@ -103,23 +118,21 @@
                 aria-pressed={isRaw}
                 onclick={() => toggleRaw(key)}
               >{isRaw ? "Formatted" : "Raw"}</button>
-              <CopyButton label="raw content" value={rawText} />
             </div>
-            {#if isRaw}
-              <pre class="att-raw">{rawText}</pre>
-            {:else if "image" in ref.content}
-              <img
-                class="att-image"
-                src={`data:${ref.content.image.media_type};base64,${ref.content.image.data}`}
-                alt={ref.display}
-              />
+            {#if !isRaw && "image" in ref.content}
+              <div class="att-image-wrap">
+                <CopyButton label="raw content" value={rawText} />
+                <img
+                  class="att-image"
+                  src={`data:${ref.content.image.media_type};base64,${ref.content.image.data}`}
+                  alt={ref.display}
+                />
+              </div>
               {#if ref.body && ref.body.length > 0}
-                <div class="att-body"><pre><Body parts={ref.body} folds={foldsFor(key)} tabs={tabsFor(key)} /></pre></div>
+                <Region kind="output" text={rawText} lines={lineCountOf(rawText)} follow={false} bind:full={fullByKey[key]}><Body parts={ref.body} folds={foldsFor(key)} tabs={tabsFor(key)} /></Region>
               {/if}
-            {:else if ref.body && ref.body.length > 0}
-              <div class="att-body"><pre><Body parts={ref.body} folds={foldsFor(key)} tabs={tabsFor(key)} /></pre></div>
             {:else}
-              <div class="att-body"><pre><Body parts={[{ file: ref.file ?? null, bundle: { [ref.mime || "text/plain"]: ref.content.text } }]} folds={foldsFor(key)} tabs={tabsFor(key)} /></pre></div>
+              <Region kind="output" text={rawText} lines={"text" in ref.content ? lineCountOf(rawText) : 0} follow={false} bind:full={fullByKey[key]}>{#if isRaw}{rawText}{:else if ref.body && ref.body.length > 0}<Body parts={ref.body} folds={foldsFor(key)} tabs={tabsFor(key)} />{:else}<Body parts={[{ file: ref.path_only ? null : (ref.file ?? null), bundle: { [ref.mime || "text/plain"]: rawText } }]} folds={foldsFor(key)} tabs={tabsFor(key)} />{/if}</Region>
             {/if}
           </div>
         {/if}
@@ -130,12 +143,12 @@
 
 <style>
   .user-attachments {
-    margin-top: 6px;
+    margin-top: 8px;
     display: flex;
     flex-direction: column;
     gap: 4px;
     border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
-    padding-top: 6px;
+    padding-top: 8px;
   }
   .user-attachment {
     border: 1px solid var(--line);
@@ -160,7 +173,6 @@
     color: var(--muted);
     flex-shrink: 0;
   }
-  .user-attachment[open] > summary :global(.chevron) { transform: rotate(90deg); }
   .user-attachment > summary :global(.att-icon) {
     width: 13px;
     height: 13px;
@@ -168,7 +180,7 @@
     flex-shrink: 0;
   }
   .att-display {
-    color: var(--accent);
+    color: var(--reference);
     font-weight: 500;
     font-family: var(--mono);
     font-size: var(--tiny);
@@ -197,15 +209,15 @@
   .att-summary :global(.block) { display: inline; }
   .att-panel {
     border-top: 1px solid var(--line);
-    padding: 6px 8px 8px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
   }
   .att-bar {
     display: flex;
     align-items: center;
     gap: 6px;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--line);
   }
   .att-raw-toggle {
     font-size: var(--tiny);
@@ -216,16 +228,15 @@
     background: transparent;
   }
   .att-raw-toggle[aria-pressed="true"] {
-    color: var(--accent);
-    border-color: var(--accent);
+    color: var(--reference);
+    border-color: var(--reference);
   }
-  .att-raw, .att-body > pre {
-    font: var(--code-size)/1.5 var(--mono);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    max-height: 36vh;
-    overflow-y: auto;
-    margin: 0;
+  .att-image-wrap {
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
   }
   .att-image {
     max-width: 100%;

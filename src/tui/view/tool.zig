@@ -95,7 +95,7 @@ pub fn widget(
                 .palette = options.palette,
                 .place = options.place,
             },
-            .rows = if (options.rows == 0) 0 else @min(options.rows, Region.max_box_height),
+            .rows = if (options.rows == 0) 0 else @min(options.rows, max_box_height),
             .scroll = tool.scroll,
             .full = tool.full or options.whole or options.rows == 0,
             .scope = options.scope,
@@ -211,6 +211,85 @@ const Framed = struct {
         };
     }
 };
+
+pub const box_strip_columns = Region.strip_columns;
+pub const box_columns = Region.columns;
+pub const max_box_height: u16 = std.math.maxInt(u16) - 2;
+
+pub fn drawBoxLine(
+    arena: std.mem.Allocator,
+    width: u16,
+    parts: [3][]const u8,
+    style: vaxis.Style,
+) std.mem.Allocator.Error!vxfw.Surface {
+    return Region.line(arena, width, parts, style);
+}
+
+pub fn drawLeftBorder(
+    arena: std.mem.Allocator,
+    visible: u16,
+    style: vaxis.Style,
+) std.mem.Allocator.Error!vxfw.Surface {
+    const left_side = try vxfw.Surface.init(arena, Region.decoration, .{ .width = 1, .height = visible });
+    @memset(left_side.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
+    return left_side;
+}
+
+pub fn drawRightBorder(
+    ctx: vxfw.DrawContext,
+    visible: u16,
+    height: u16,
+    scroll: u16,
+    max_scroll: u32,
+    theme: *const Theme,
+    icons: ?*tui_icons.Icons,
+    palette: *const vaxis.Palette,
+    style: vaxis.Style,
+) std.mem.Allocator.Error!vxfw.Surface {
+    var bar = try vxfw.Surface.init(ctx.arena, Region.decoration, .{ .width = 1, .height = visible });
+    @memset(bar.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
+    if (visible > 0 and max_scroll > 0) {
+        const thumb = Region.thumbOf(visible, height, scroll);
+        const painted = if (icons) |cache|
+            try tui_icons.paintScrollbar(
+                ctx.arena,
+                cache,
+                palette,
+                ctx.cell_size,
+                &bar,
+                0,
+                thumb.top,
+                thumb.len,
+                theme.scrollbar,
+                false,
+            )
+        else
+            false;
+        if (!painted) {
+            @memset(bar.buffer[thumb.top..][0..thumb.len], .{
+                .char = .{ .grapheme = "\u{2503}", .width = 1 },
+                .style = theme.scrollbar,
+            });
+        }
+    }
+    return bar;
+}
+
+pub fn writeBorderLabel(surface: vxfw.Surface, col: u16, label: []const u8, style: vaxis.Style) void {
+    Region.writeOn(surface, col, label, style);
+}
+
+pub fn fitText(ctx: vxfw.DrawContext, text_in: []const u8, columns: usize) []const u8 {
+    return fit(ctx, text_in, columns);
+}
+
+pub fn oneLineBlock(arena: std.mem.Allocator, block: Block) std.mem.Allocator.Error!Block {
+    return oneLine(arena, block);
+}
+
+pub fn boxDecoration() vxfw.Widget {
+    return Region.decoration;
+}
 
 /// Visible row slice of a boxed body: starting row offset and count.
 pub const Scrolled = struct {
@@ -649,8 +728,6 @@ const Region = struct {
     }
 
     // Reserve room for OpenCall's header row and the transcript's separator row.
-    const max_box_height: u16 = std.math.maxInt(u16) - 2;
-
     fn draw(self: *Region, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const plain: vxfw.Widget = .{ .userdata = self, .drawFn = typeErasedDrawFn };
         const width = ctx.max.width orelse return vxfw.Surface.empty(plain);
@@ -829,33 +906,7 @@ const Region = struct {
         scroll: u16,
         style: vaxis.Style,
     ) std.mem.Allocator.Error!vxfw.Surface {
-        var bar = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = visible });
-        @memset(bar.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
-        if (visible > 0 and self.max > 0) {
-            const thumb = thumbOf(visible, height, scroll);
-            const painted = if (self.icons) |cache|
-                try tui_icons.paintScrollbar(
-                    ctx.arena,
-                    cache,
-                    self.palette,
-                    ctx.cell_size,
-                    &bar,
-                    0,
-                    thumb.top,
-                    thumb.len,
-                    self.theme.scrollbar,
-                    false,
-                )
-            else
-                false;
-            if (!painted) {
-                @memset(bar.buffer[thumb.top..][0..thumb.len], .{
-                    .char = .{ .grapheme = "\u{2503}", .width = 1 },
-                    .style = self.theme.scrollbar,
-                });
-            }
-        }
-        return bar;
+        return drawRightBorder(ctx, visible, height, scroll, self.max, self.theme, self.icons, self.palette, style);
     }
 
     /// Copy button for `part` in the strip on row `row` of the box.

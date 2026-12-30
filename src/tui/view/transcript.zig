@@ -198,6 +198,13 @@ fn keyOf(
             key.open = user.open;
             var hasher: std.hash.Wyhash = .init(user.attachment_revision);
             std.hash.autoHash(&hasher, user.attachments.len);
+            for (user.attachments) |att| {
+                std.hash.autoHash(&hasher, att.open);
+                std.hash.autoHash(&hasher, att.show_raw);
+                std.hash.autoHash(&hasher, att.scroll);
+                std.hash.autoHash(&hasher, att.full);
+                std.hash.autoHash(&hasher, att.highlight_gen);
+            }
             key.revision = @truncate(hasher.final());
         },
         .assistant => |reply| key.texts[0] = reply.text.items,
@@ -604,7 +611,7 @@ const Item = struct {
         if (!user.open) return header;
 
         const stacked = try arena.create(Stacked);
-        stacked.* = .{ .top = header, .bottom = try self.userContentWidget(arena, user), .gap = 1 };
+        stacked.* = .{ .top = header, .bottom = try self.userPromptWidget(arena, user), .gap = 1 };
         return stacked.widget();
     }
 
@@ -781,6 +788,7 @@ const Item = struct {
         if (width == 0 or self.hidden()) return vxfw.Surface.empty(self.widget());
         if (self.item().* == .gap) return self.drawGap(ctx, width, self.item().gap);
         if (self.item().* == .tool and self.item().tool.open) self.transcript.highlight(self.index);
+        if (self.item().* == .user) self.transcript.highlightUserAttachments(self.index);
         const stamp = self.stampTime(width);
         const text_width = if (stamp != null) width - stamp_width else width;
         const surface = if (self.place.group) |group|
@@ -1153,11 +1161,13 @@ const Item = struct {
                 const body = if (user.from.len > 0)
                     try self.agentMessage(arena, user, mark.style, width, cell_size)
                 else
-                    try self.userContentWidget(arena, user);
-                return if (gutters.isBar(mark.glyph) and mark.icon == null)
+                    try self.userPromptWidget(arena, user);
+                const prompt = if (gutters.isBar(mark.glyph) and mark.icon == null)
                     try gutters.gutterBar(arena, mark, body)
                 else
                     try gutters.gutterStyled(arena, mark, body, self.icons, self.palette);
+                if (user.from.len > 0 or user.attachments.len == 0) return prompt;
+                return try self.withUserAttachments(arena, prompt, user, scope);
             },
             .assistant => |reply| {
                 const body = try self.markdownBody(arena, reply.text.items, scope, .{});
@@ -1372,12 +1382,12 @@ const Item = struct {
         }
     }
 
-    fn userContentWidget(
+    fn userPromptWidget(
         self: *const Item,
         arena: std.mem.Allocator,
         user: *const transcripts.User,
     ) std.mem.Allocator.Error!vxfw.Widget {
-        const prompt = try promptContentWidget(arena, .{
+        return promptContentWidget(arena, .{
             .text = user.text,
             .image_count = user.image_count,
             .pictures = user.pictures,
@@ -1391,16 +1401,31 @@ const Item = struct {
             .conversions = self.conversions,
             .palette = self.palette,
         });
-        if (user.attachments.len == 0) return prompt;
-        var children: std.ArrayList(vxfw.Widget) = try .initCapacity(arena, 1 + user.attachments.len);
+    }
+
+    fn withUserAttachments(
+        self: *const Item,
+        arena: std.mem.Allocator,
+        prompt: vxfw.Widget,
+        user: *const transcripts.User,
+        scope: ?Memo.Scope,
+    ) std.mem.Allocator.Error!vxfw.Widget {
+        var children: std.ArrayList(vxfw.Widget) = try .initCapacity(arena, 2 + user.attachments.len);
         children.appendAssumeCapacity(prompt);
+        children.appendAssumeCapacity(try textWidget(arena, " ", .{}, false));
+        const rows = if (self.look.open_call_rows == 0)
+            0
+        else
+            @min(self.look.open_call_rows, view_tool.max_box_height);
         for (user.attachments, 0..) |*att, att_index| {
             const row = try arena.create(UserAttachmentRow);
             row.* = .{
                 .transcript = self.transcript,
-                .index = self.index,
-                .att_index = att_index,
+                .place = .{ .index = self.index, .att_index = att_index },
                 .att = att,
+                .rows = rows,
+                .whole = self.whole,
+                .scope = scope,
                 .theme = self.theme,
                 .languages = self.languages(),
                 .sources = self.sources,
@@ -1409,7 +1434,7 @@ const Item = struct {
                 .conversions = self.conversions,
                 .palette = self.palette,
             };
-            children.appendAssumeCapacity(row.widget());
+            children.appendAssumeCapacity(try gutters.gutter(arena, null, row.widget()));
         }
         const column = try arena.create(view_text.Column);
         column.* = .{ .children = children.items };
@@ -1417,11 +1442,32 @@ const Item = struct {
     }
 };
 
-const UserAttachmentRow = struct {
-    transcript: *transcripts.Transcript,
+/// Identifies a user prompt attachment row inside a transcript.
+pub const AttachmentPlace = struct {
     index: usize,
     att_index: usize,
+
+    pub fn eql(a: AttachmentPlace, b: AttachmentPlace) bool {
+        return a.index == b.index and a.att_index == b.att_index;
+    }
+};
+
+/// Returns the attachment place when `widget_in` is an open user attachment box
+/// that the mouse wheel scrolls.
+pub fn attachmentBoxOf(widget_in: vxfw.Widget, rows: u8) ?AttachmentPlace {
+    if (widget_in.drawFn != UserAttachmentBox.typeErasedDrawFn) return null;
+    const box: *UserAttachmentBox = @ptrCast(@alignCast(widget_in.userdata));
+    box.wheel_rows = rows;
+    return box.place;
+}
+
+const UserAttachmentRow = struct {
+    transcript: *transcripts.Transcript,
+    place: AttachmentPlace,
     att: *const transcripts.UserAttachment,
+    rows: u16,
+    whole: bool,
+    scope: ?Memo.Scope,
     theme: *const Theme,
     languages: ?*syntax.Languages,
     sources: bool,
@@ -1439,21 +1485,11 @@ const UserAttachmentRow = struct {
     }
 
     fn toggleClick(self: *UserAttachmentRow, _: *vxfw.EventContext) !void {
-        self.transcript.toggleUserAttachment(self.index, self.att_index);
+        self.transcript.toggleUserAttachment(self.place.index, self.place.att_index);
     }
 
-    fn rawClick(self: *UserAttachmentRow, _: *vxfw.EventContext) !void {
-        self.transcript.toggleUserAttachmentRaw(self.index, self.att_index);
-    }
-
-    fn copyClick(self: *UserAttachmentRow, ctx: *vxfw.EventContext) !void {
-        if (self.att.raw_text.len == 0) return;
-        var arena_state: std.heap.ArenaAllocator = .init(ctx.alloc);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const copied: selections.Copied = .{ .text = self.att.raw_text };
-        try ctx.copyItems(try clipboard.items(arena, copied));
-        self.transcript.markUserAttachmentCopied(self.index, self.att_index);
+    fn toggleFullClick(self: *UserAttachmentRow, _: *vxfw.EventContext) !void {
+        self.transcript.toggleUserAttachmentFull(self.place.index, self.place.att_index);
     }
 
     fn measure(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Size {
@@ -1463,135 +1499,377 @@ const UserAttachmentRow = struct {
 
     fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *UserAttachmentRow = @ptrCast(@alignCast(ptr));
-        const arena = ctx.arena;
         const width = ctx.max.width orelse ctx.min.width;
-        const header = try self.drawHeader(ctx, width);
-        if (!self.att.open) return header;
+        if (!self.att.open) return self.drawHeader(ctx, width, false);
 
-        const bar = try self.drawActionBar(ctx, width);
-        const body_surf = try self.drawBody(ctx, width -| 2);
-        const total_h: u16 = header.size.height + bar.size.height + body_surf.size.height;
-        const children = try arena.dupe(vxfw.SubSurface, &.{
+        const box = try ctx.arena.create(UserAttachmentBox);
+        box.* = .{
+            .transcript = self.transcript,
+            .place = self.place,
+            .att = self.att,
+            .rows = self.rows,
+            .full = self.att.full or self.whole or self.rows == 0,
+            .scope = self.scope,
+            .theme = self.theme,
+            .languages = self.languages,
+            .sources = self.sources,
+            .icons = self.icons,
+            .diagrams = self.diagrams,
+            .conversions = self.conversions,
+            .palette = self.palette,
+        };
+        const box_surf = try box.draw(ctx);
+        const header = try self.drawHeader(ctx, width, box.taller and box.full);
+        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
             .{ .origin = .{ .row = 0, .col = 0 }, .surface = header },
-            .{ .origin = .{ .row = header.size.height, .col = 2 }, .surface = bar },
-            .{ .origin = .{ .row = header.size.height + bar.size.height, .col = 2 }, .surface = body_surf },
+            .{ .origin = .{ .row = header.size.height, .col = 0 }, .surface = box_surf },
         });
         return .{
-            .size = .{ .width = width, .height = total_h },
+            .size = .{ .width = width, .height = header.size.height + box_surf.size.height },
             .widget = self.widget(),
             .buffer = &.{},
             .children = children,
         };
     }
 
-    fn drawHeader(self: *UserAttachmentRow, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
-        const arena = ctx.arena;
+    fn buildSummary(
+        self: *const UserAttachmentRow,
+        arena: std.mem.Allocator,
+    ) std.mem.Allocator.Error![]const vaxis.Segment {
         var segs: std.ArrayList(vaxis.Segment) = .empty;
-        try segs.append(arena, .{
-            .text = if (self.att.open) "▾ " else "▸ ",
-            .style = self.theme.decoration,
-        });
-        try segs.append(arena, .{
-            .text = self.att.display,
-            .style = self.theme.role(.accent),
-        });
         if (self.att.path_only) {
-            try segs.append(arena, .{ .text = " · ", .style = self.theme.decoration });
             try segs.append(arena, .{ .text = "Path only", .style = self.theme.role(.warning) });
         }
         if (self.att.summary.text.len > 0) {
-            try segs.append(arena, .{ .text = "  ", .style = .{} });
+            if (segs.items.len > 0) {
+                try segs.append(arena, .{ .text = " \u{b7} ", .style = self.theme.decoration });
+            }
             const muted = self.theme.role(.muted);
-            if (self.att.summary.runs.len > 0) {
-                const summary = try view_text.segmentsOfBase(arena, self.att.summary, self.theme, muted);
-                try segs.appendSlice(arena, summary);
+            const one = try view_tool.oneLineBlock(arena, self.att.summary);
+            if (one.runs.len > 0) {
+                try segs.appendSlice(arena, try view_text.segmentsOfBase(arena, one, self.theme, muted));
             } else {
-                try segs.append(arena, .{ .text = self.att.summary.text, .style = muted });
+                try segs.append(arena, .{ .text = one.text, .style = muted });
             }
         }
+        return segs.items;
+    }
+
+    fn drawHeader(
+        self: *UserAttachmentRow,
+        ctx: vxfw.DrawContext,
+        width: u16,
+        collapse: bool,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const arena = ctx.arena;
+        const att_icon = if (self.att.icon) |icon_name|
+            if (self.icons) |cache|
+                try cache.resolve(
+                    icon_name,
+                    tui_icons.styleForeground(self.theme.tool_done_icon, self.palette),
+                    self.palette,
+                    ctx.cell_size,
+                )
+            else
+                null
+        else
+            null;
+        const chevron_icon = if (self.icons) |cache|
+            try cache.resolveCols(
+                if (self.att.open) "chevron-down" else "chevron-right",
+                1,
+                tui_icons.styleForeground(self.theme.decoration, self.palette),
+                self.palette,
+                ctx.cell_size,
+            )
+        else
+            null;
+        var segs: std.ArrayList(vaxis.Segment) = .empty;
+        if (att_icon != null) try segs.append(arena, .{ .text = "   ", .style = self.theme.tool_done });
+        const summary = try self.buildSummary(arena);
+        var summary_w: usize = 0;
+        for (summary) |seg| summary_w += ctx.stringWidth(seg.text);
+        const expander: vaxis.Segment = .{
+            .text = if (chevron_icon != null)
+                "  "
+            else if (self.att.open)
+                " \u{25be}"
+            else
+                " \u{25b8}",
+            .style = self.theme.decoration,
+        };
+        const collapse_seg: vaxis.Segment = if (collapse)
+            .{ .text = " \u{2195}", .style = self.theme.role(.accent) }
+        else
+            .{ .text = "" };
+        var used: usize = if (att_icon != null) 3 else 0;
+        used += ctx.stringWidth(expander.text) + ctx.stringWidth(collapse_seg.text);
+        const room = @as(usize, width) -| used -| if (summary_w > 0) summary_w + 2 else 0;
+        var fitted = view_tool.fitText(ctx, self.att.display, room);
+        const cut = fitted.len < self.att.display.len;
+        if (cut and room > 0) fitted = view_tool.fitText(ctx, self.att.display, room -| 1);
+        try segs.append(arena, .{ .text = fitted, .style = self.theme.reference });
+        if (cut and room > 0) try segs.append(arena, .{ .text = "…", .style = self.theme.decoration });
+        var title_end: usize = if (att_icon != null) 3 else 0;
+        title_end += ctx.stringWidth(fitted) + @intFromBool(cut and room > 0);
+        const drew_summary = summary_w > 0 and title_end + 2 + summary_w + ctx.stringWidth(expander.text) +
+            ctx.stringWidth(collapse_seg.text) <= width;
+        if (drew_summary) {
+            try segs.append(arena, .{ .text = "  " });
+            try segs.appendSlice(arena, summary);
+        }
+        const chevron_col = if (drew_summary) title_end + 2 + summary_w else title_end;
+        try segs.append(arena, expander);
+        try segs.append(arena, collapse_seg);
+        const collapse_col = chevron_col + ctx.stringWidth(expander.text) + 1;
         const rich = try arena.create(vxfw.RichText);
-        rich.* = .{ .text = segs.items, .softwrap = false, .overflow = .ellipsis, .width_basis = .parent };
-        const text_surf = try rich.widget().draw(ctx.withConstraints(
+        rich.* = .{ .text = segs.items, .softwrap = false, .width_basis = .parent };
+        var row = try rich.widget().draw(ctx.withConstraints(
             .{ .width = width, .height = 1 },
             .{ .width = width, .height = 1 },
         ));
-        const children = try arena.dupe(vxfw.SubSurface, &.{
-            .{ .origin = .{ .row = 0, .col = 0 }, .surface = text_surf },
-            .{
+        if (att_icon) |placed| {
+            if (row.buffer.len >= placed.cols) try row.addImage(arena, placed.image(0, 0));
+        }
+        if (chevron_icon) |placed| {
+            if (chevron_col + 1 < row.buffer.len) {
+                try row.addImage(arena, placed.image(@intCast(chevron_col + 1), 0));
+            }
+        }
+        return self.wrapHeaderHits(arena, row, width, collapse, collapse_col);
+    }
+
+    fn wrapHeaderHits(
+        self: *UserAttachmentRow,
+        arena: std.mem.Allocator,
+        row: vxfw.Surface,
+        width: u16,
+        collapse: bool,
+        collapse_col: usize,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        try children.append(arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = row });
+        const has_collapse = collapse and collapse_col < width;
+        const toggle_w: u16 = if (has_collapse) @intCast(collapse_col) else width;
+        if (toggle_w > 0) {
+            try children.append(arena, .{
                 .origin = .{ .row = 0, .col = 0 },
                 .surface = .{
-                    .size = text_surf.size,
+                    .size = .{ .width = toggle_w, .height = 1 },
                     .widget = mouse_view.clickable(UserAttachmentRow, self, .{ .click = toggleClick }),
                     .buffer = &.{},
                     .children = &.{},
                 },
-            },
-        });
-        return .{ .size = text_surf.size, .widget = self.widget(), .buffer = &.{}, .children = children };
-    }
-
-    fn drawActionBar(self: *UserAttachmentRow, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
-        const arena = ctx.arena;
-        const inner_w = width -| 2;
-        var children: std.ArrayList(vxfw.SubSurface) = .empty;
-        const raw_label = if (self.att.show_raw) "[Formatted]" else "[Raw]";
-        const raw_w: u16 = @intCast(@min(inner_w, ctx.stringWidth(raw_label)));
-        var raw_surf = try vxfw.Surface.init(arena, self.widget(), .{ .width = raw_w, .height = 1 });
-        @memset(raw_surf.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{} });
-        view_text.writeClipped(&raw_surf, ctx, 0, 0, raw_w, raw_label, self.theme.role(.hint));
-        try children.append(arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = raw_surf });
-        try children.append(arena, .{
-            .origin = .{ .row = 0, .col = 0 },
-            .surface = .{
-                .size = .{ .width = raw_w, .height = 1 },
-                .widget = mouse_view.clickable(UserAttachmentRow, self, .{ .click = rawClick }),
-                .buffer = &.{},
-                .children = &.{},
-            },
-        });
-        const copy_col: u16 = raw_w + 2;
-        if (copy_col < inner_w and self.att.raw_text.len > 0) {
-            const copy_surf = try CopyButton.draw(ctx, self.widget(), self.theme, self.palette, self.icons, .{
-                .idle_color = self.theme.role(.hint).fg,
-                .feedback = self.att.copied,
-                .fallback_text = "Copy",
-                .fallback_style = self.theme.role(.hint),
             });
-            const copy_w = copy_surf.size.width;
-            try children.append(arena, .{ .origin = .{ .row = 0, .col = copy_col }, .surface = copy_surf });
+        }
+        if (has_collapse) {
             try children.append(arena, .{
-                .origin = .{ .row = 0, .col = copy_col },
+                .origin = .{ .row = 0, .col = @intCast(collapse_col) },
                 .surface = .{
-                    .size = .{ .width = copy_w, .height = 1 },
-                    .widget = mouse_view.clickable(UserAttachmentRow, self, .{ .click = copyClick }),
+                    .size = .{ .width = 1, .height = 1 },
+                    .widget = mouse_view.clickable(UserAttachmentRow, self, .{ .click = toggleFullClick }),
                     .buffer = &.{},
                     .children = &.{},
                 },
             });
         }
+        return .{ .size = row.size, .widget = self.widget(), .buffer = &.{}, .children = children.items };
+    }
+};
+
+const UserAttachmentBox = struct {
+    transcript: *transcripts.Transcript,
+    place: AttachmentPlace,
+    att: *const transcripts.UserAttachment,
+    rows: u16,
+    full: bool,
+    scope: ?Memo.Scope,
+    theme: *const Theme,
+    languages: ?*syntax.Languages,
+    sources: bool,
+    icons: ?*tui_icons.Icons,
+    diagrams: ?*mermaid_canvas.Cache,
+    conversions: ?*Conversions,
+    palette: *const vaxis.Palette,
+    max: u32 = 0,
+    wheel_rows: u8 = mouse_view.wheel_scroll.amount,
+    taller: bool = false,
+    visible: u16 = 0,
+    start: u16 = 1,
+
+    fn widget(self: *const UserAttachmentBox) vxfw.Widget {
         return .{
-            .size = .{ .width = inner_w, .height = 1 },
+            .userdata = @constCast(self),
+            .drawFn = typeErasedDrawFn,
+            .eventHandler = typeErasedEventHandler,
+        };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *UserAttachmentBox = @ptrCast(@alignCast(ptr));
+        return self.draw(ctx);
+    }
+
+    fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *const UserAttachmentBox = @ptrCast(@alignCast(ptr));
+        const mouse = switch (event) {
+            .mouse => |m| m,
+            else => return,
+        };
+        if (self.max == 0) return;
+        const items = self.transcript.items.items;
+        if (self.place.index >= items.len or items[self.place.index] != .user) return;
+        const user = &items[self.place.index].user;
+        if (self.place.att_index >= user.attachments.len) return;
+        const now = @min(user.attachments[self.place.att_index].scroll, self.max);
+        const next: u32 = switch (mouse.button) {
+            .wheel_up => now -| self.wheel_rows,
+            .wheel_down => @min(now +| self.wheel_rows, self.max),
+            else => return,
+        };
+        if (next == now) return;
+        _ = self.transcript.scrollUserAttachment(self.place.index, self.place.att_index, next);
+        ctx.consumeAndRedraw();
+    }
+
+    fn rawClick(self: *UserAttachmentBox, _: *vxfw.EventContext) !void {
+        self.transcript.toggleUserAttachmentRaw(self.place.index, self.place.att_index);
+    }
+
+    fn toggleFullClick(self: *UserAttachmentBox, _: *vxfw.EventContext) !void {
+        self.transcript.toggleUserAttachmentFull(self.place.index, self.place.att_index);
+    }
+
+    fn copyClick(self: *UserAttachmentBox, ctx: *vxfw.EventContext) !void {
+        if (self.att.raw_text.len == 0) return;
+        var arena_state: std.heap.ArenaAllocator = .init(ctx.alloc);
+        defer arena_state.deinit();
+        const copied: selections.Copied = .{ .text = self.att.raw_text };
+        try ctx.copyItems(try clipboard.items(arena_state.allocator(), copied));
+        self.transcript.markUserAttachmentCopied(self.place.index, self.place.att_index);
+    }
+
+    fn draw(self: *UserAttachmentBox, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const width = ctx.max.width orelse ctx.min.width;
+        if (width <= view_tool.box_columns) return vxfw.Surface.empty(self.widget());
+        const inner = width - view_tool.box_columns;
+        const body = try self.layoutBody(ctx, inner);
+        const cap: u16 = if (self.rows == 0) view_tool.max_box_height else self.rows;
+        self.taller = self.rows > 0 and body.size.height > cap;
+        const requested = if (self.full) body.size.height else @min(body.size.height, cap);
+        const visible = @min(requested, view_tool.max_box_height -| 2);
+        const height = body.size.height;
+        self.visible = visible;
+        self.max = height -| visible;
+        self.start = 1;
+        const scroll: u16 = @intCast(@min(self.att.scroll, self.max));
+        const style = self.theme.decoration;
+        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 10);
+        children.appendAssumeCapacity(.{
+            .origin = .{ .row = 0, .col = 0 },
+            .surface = try view_tool.drawBoxLine(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style),
+        });
+        if (visible > 0) {
+            children.appendAssumeCapacity(.{
+                .origin = .{ .row = 1, .col = 0 },
+                .surface = try view_tool.drawLeftBorder(ctx.arena, visible, style),
+            });
+        }
+        const clipped = try ctx.arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = -@as(i17, scroll), .col = 1 }, .surface = body },
+        });
+        children.appendAssumeCapacity(.{
+            .origin = .{ .row = 1, .col = 1 },
+            .surface = selections.clip(.{ .width = width - 2, .height = visible }, clipped),
+        });
+        const strip_col = width - 1 - view_tool.box_strip_columns;
+        const strip = try vxfw.Surface.init(
+            ctx.arena,
+            view_tool.boxDecoration(),
+            .{ .width = view_tool.box_strip_columns, .height = visible },
+        );
+        children.appendAssumeCapacity(.{ .origin = .{ .row = 1, .col = strip_col }, .surface = strip });
+        children.appendAssumeCapacity(.{
+            .origin = .{ .row = 1, .col = width - 1 },
+            .surface = try view_tool.drawRightBorder(
+                ctx,
+                visible,
+                height,
+                scroll,
+                self.max,
+                self.theme,
+                self.icons,
+                self.palette,
+                style,
+            ),
+        });
+        if (visible > 0 and self.att.raw_text.len > 0) {
+            children.appendAssumeCapacity(try self.drawCopyButton(ctx, strip_col));
+        }
+        const bot_line = try view_tool.drawBoxLine(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style);
+        children.appendAssumeCapacity(.{ .origin = .{ .row = 1 + visible, .col = 0 }, .surface = bot_line });
+        try self.drawFooter(ctx, &children, bot_line, 1 + visible);
+        return .{
+            .size = .{ .width = width, .height = visible + 2 },
             .widget = self.widget(),
             .buffer = &.{},
             .children = children.items,
         };
     }
 
-    fn drawBody(self: *UserAttachmentRow, ctx: vxfw.DrawContext, body_w: u16) std.mem.Allocator.Error!vxfw.Surface {
-        const arena = ctx.arena;
-        const body_ctx = ctx.withConstraints(
-            .{ .width = body_w, .height = 0 },
-            .{ .width = body_w, .height = null },
+    const AttachmentBody = struct {
+        box: *const UserAttachmentBox,
+
+        pub fn layout(
+            body_self: *const AttachmentBody,
+            draw_ctx: vxfw.DrawContext,
+            width: u16,
+            _: ?Memo.Scope,
+        ) std.mem.Allocator.Error!vxfw.Surface {
+            const w = try body_self.box.buildBodyWidget(draw_ctx.arena);
+            return w.draw(draw_ctx.withConstraints(
+                .{ .width = width, .height = 0 },
+                .{ .width = width, .height = null },
+            ));
+        }
+    };
+
+    fn layoutBody(
+        self: *const UserAttachmentBox,
+        ctx: vxfw.DrawContext,
+        inner: u16,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const body_widget: AttachmentBody = .{ .box = self };
+        const scope = self.scope orelse return body_widget.layout(ctx, inner, null);
+        var hasher: std.hash.Wyhash = .init(0);
+        std.hash.autoHash(&hasher, self.att.show_raw);
+        std.hash.autoHash(&hasher, self.att.has_rendered);
+        std.hash.autoHash(&hasher, self.att.highlight_gen);
+        std.hash.autoHash(&hasher, self.att.is_image);
+        return scope.memo.memoize(
+            .{ .item = scope.id.item, .part = @intCast(self.place.att_index + 1) },
+            .{
+                .width = inner,
+                .width_method = scope.memo.width_method,
+                .texts = .{ self.att.raw_text, self.att.rendered.block.text, self.att.display },
+                .revision = @truncate(hasher.final()),
+            },
+            ctx,
+            inner,
+            &body_widget,
         );
-        const w: vxfw.Widget = if (self.att.show_raw)
-            try textWidget(arena, self.att.raw_text, self.theme.role(.normal), true)
-        else if (self.att.is_image)
-            if (self.att.picture) |pic|
-                try pic.widget(arena)
-            else
-                try textWidget(arena, self.att.raw_text, self.theme.role(.muted), true)
-        else if (self.att.rendered.sections.len > 0)
-            try view_sections.widget(
+    }
+
+    fn buildBodyWidget(self: *const UserAttachmentBox, arena: std.mem.Allocator) std.mem.Allocator.Error!vxfw.Widget {
+        if (self.att.show_raw) {
+            return textWidget(arena, self.att.raw_text, self.theme.role(.normal), true);
+        }
+        if (self.att.is_image) {
+            if (self.att.picture) |pic| return pic.widget(arena);
+            return textWidget(arena, self.att.raw_text, self.theme.role(.muted), true);
+        }
+        if (self.att.rendered.sections.len > 0) {
+            return view_sections.widget(
                 arena,
                 self.att.rendered.block,
                 self.att.rendered.tokens,
@@ -1608,9 +1886,10 @@ const UserAttachmentRow = struct {
                         .palette = self.palette,
                     },
                 },
-            )
-        else if (self.att.rendered.markdown)
-            try view_markdown.widgetWithVisuals(
+            );
+        }
+        if (self.att.rendered.markdown) {
+            return view_markdown.widgetWithVisuals(
                 arena,
                 self.att.rendered.block.text,
                 self.theme,
@@ -1624,13 +1903,103 @@ const UserAttachmentRow = struct {
                     .conversions = self.conversions,
                     .palette = self.palette,
                 },
-            )
-        else if (self.att.rendered.block.text.len > 0)
-            (try view_text.layoutStyled(arena, self.att.rendered.block, self.att.rendered.tokens, self.theme)) orelse
-                try textWidget(arena, self.att.raw_text, self.theme.role(.normal), true)
-        else
-            try textWidget(arena, self.att.raw_text, self.theme.role(.normal), true);
-        return w.draw(body_ctx);
+            );
+        }
+        if (self.att.rendered.block.text.len > 0) {
+            if (try view_text.layoutStyledWithDiffBg(
+                arena,
+                self.att.rendered.block,
+                self.att.rendered.tokens,
+                self.theme,
+                view_tool.diffBg(self.theme, self.palette),
+            )) |styled| return styled;
+        }
+        return textWidget(arena, self.att.raw_text, self.theme.role(.normal), true);
+    }
+
+    fn drawCopyButton(
+        self: *UserAttachmentBox,
+        ctx: vxfw.DrawContext,
+        col: u16,
+    ) std.mem.Allocator.Error!vxfw.SubSurface {
+        const placed = try CopyButton.resolve(self.icons, self.theme, self.palette, ctx.cell_size, .{
+            .idle_color = tui_icons.styleForeground(self.theme.decoration, self.palette),
+            .feedback = self.att.copied,
+        });
+        const cols = CopyButton.icon_cols;
+        const cells = try ctx.arena.alloc(vaxis.Cell, cols);
+        @memset(cells, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = self.theme.decoration });
+        var surf: vxfw.Surface = .{
+            .size = .{ .width = cols, .height = 1 },
+            .widget = mouse_view.clickable(UserAttachmentBox, self, .{ .click = copyClick }),
+            .buffer = cells,
+            .children = &.{},
+        };
+        if (placed) |icon| {
+            try surf.addImage(ctx.arena, icon.image(0, 0));
+        } else {
+            cells[cells.len - 1].char.grapheme = "\u{29c9}";
+        }
+        return .{ .origin = .{ .row = 1, .col = col }, .surface = surf };
+    }
+
+    fn drawFooter(
+        self: *UserAttachmentBox,
+        ctx: vxfw.DrawContext,
+        children: *std.ArrayList(vxfw.SubSurface),
+        border: vxfw.Surface,
+        row: u16,
+    ) std.mem.Allocator.Error!void {
+        const room = border.size.width -| 4;
+        if (room == 0) return;
+        const muted = self.theme.role(.muted);
+        var right_end: u16 = border.size.width - 2;
+        if (self.taller) {
+            const long = if (self.full) " show less \u{2195} " else " show all \u{2195} ";
+            const labels = [_][]const u8{ long, " \u{2195} " };
+            if (for (labels) |label| {
+                if (ctx.stringWidth(label) <= room) break label;
+            } else null) |toggle| {
+                const tw: u16 = @intCast(ctx.stringWidth(toggle));
+                const col = right_end - tw;
+                view_tool.writeBorderLabel(border, col, toggle, muted);
+                try children.append(ctx.arena, .{
+                    .origin = .{ .row = row, .col = col },
+                    .surface = .{
+                        .size = .{ .width = tw, .height = 1 },
+                        .widget = mouse_view.clickable(UserAttachmentBox, self, .{ .click = toggleFullClick }),
+                        .buffer = &.{},
+                        .children = &.{},
+                    },
+                });
+                right_end = col;
+            }
+        }
+        const raw_label = if (self.att.show_raw) " [Formatted] " else " [Raw] ";
+        const raw_w: u16 = @intCast(ctx.stringWidth(raw_label));
+        const remaining = right_end -| 2;
+        if (raw_w <= remaining) {
+            const col = right_end - raw_w;
+            view_tool.writeBorderLabel(border, col, raw_label, self.theme.role(.hint));
+            try children.append(ctx.arena, .{
+                .origin = .{ .row = row, .col = col },
+                .surface = .{
+                    .size = .{ .width = raw_w, .height = 1 },
+                    .widget = mouse_view.clickable(UserAttachmentBox, self, .{ .click = rawClick }),
+                    .buffer = &.{},
+                    .children = &.{},
+                },
+            });
+            right_end = col;
+        }
+        if (!self.att.is_image) {
+            const trimmed = std.mem.trimEnd(u8, self.att.raw_text, "\n");
+            if (trimmed.len > 0) {
+                const lines = std.mem.countScalar(u8, trimmed, '\n') + 1;
+                const count = try ctx.arena.print(" {d} {s} ", .{ lines, if (lines == 1) "line" else "lines" });
+                if (count.len < right_end -| 2) view_tool.writeBorderLabel(border, 2, count, muted);
+            }
+        }
     }
 };
 
@@ -4044,10 +4413,19 @@ test "user attachment rows show identity, summary, Path only, custom body, raw t
     const draw_source = builder.source();
     const k0 = keyOf(&transcript.items.items[0], 60, .wcwidth, 0);
     const collapsed = try draw_source.builder.buildFn(draw_source.builder.userdata, 0, 0).?.draw(context(arena, 60));
-    const collapsed_text = try rowOf(arena, collapsed, 1);
-    try testing.expect(std.mem.find(u8, collapsed_text, "#jig-ui/T-210") != null);
-    try testing.expect(std.mem.find(u8, collapsed_text, "Path only") != null);
-    try testing.expect(std.mem.find(u8, collapsed_text, "Spec summary") != null);
+    try testing.expectEqual(@as(u16, 3), collapsed.size.height);
+    const spacer_text = try rowOf(arena, collapsed, 1);
+    try testing.expectEqualStrings("", std.mem.trim(u8, spacer_text, " "));
+    const collapsed_text = try rowOf(arena, collapsed, 2);
+    const name_pos = std.mem.find(u8, collapsed_text, "#jig-ui/T-210").?;
+    const po_pos = std.mem.find(u8, collapsed_text, "Path only").?;
+    const sum_pos = std.mem.find(u8, collapsed_text, "Spec summary").?;
+    const chev_pos = std.mem.find(u8, collapsed_text, "\u{25b8}").?;
+    try testing.expect(name_pos < po_pos and po_pos < sum_pos and sum_pos < chev_pos);
+    try testing.expectEqual(view_theme.default.user_mark.fg, cellAt(collapsed, 0, 0).?.style.fg);
+    if (cellAt(collapsed, 0, 1)) |cell| try testing.expect(cell.style.fg == .default);
+    if (cellAt(collapsed, 0, 2)) |cell| try testing.expect(cell.style.fg == .default);
+    try testing.expectEqual(view_theme.default.reference.fg, cellAt(collapsed, @intCast(name_pos), 2).?.style.fg);
     try testing.expectEqual(@as(?bool, false), openState(&transcript.items.items[0]));
 
     transcript.toggleUserAttachment(0, 0);
@@ -4060,13 +4438,16 @@ test "user attachment rows show identity, summary, Path only, custom body, raw t
         try expanded_buf.appendSlice(arena, try rowOf(arena, expanded, @intCast(r)));
         try expanded_buf.append(arena, '\n');
     }
+    try testing.expect(std.mem.find(u8, expanded_buf.items, "\u{25be}") != null);
+    try testing.expect(std.mem.find(u8, expanded_buf.items, "\u{256d}") != null);
+    try testing.expect(std.mem.find(u8, expanded_buf.items, "\u{2570}") != null);
     try testing.expect(std.mem.find(u8, expanded_buf.items, "Custom Body") != null);
     try testing.expect(std.mem.find(u8, expanded_buf.items, "[Raw]") != null);
-    try testing.expect(std.mem.find(u8, expanded_buf.items, "Copy") != null);
+    try testing.expect(std.mem.find(u8, expanded_buf.items, "\u{29c9}") != null);
 
     var hits: std.ArrayList(vxfw.HitResult) = .empty;
     defer hits.deinit(gpa);
-    try expanded.hitTest(gpa, &hits, .{ .row = 2, .col = 12 });
+    try expanded.hitTest(gpa, &hits, .{ .row = 4, .col = 57 });
     var copy_ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = arena, .cmds = .empty, .redraw = false };
     try hits.items[hits.items.len - 1].widget.handleEvent(&copy_ctx, .{
         .mouse = .{ .row = 0, .col = 0, .button = .left, .mods = .{}, .type = .release },
@@ -4094,9 +4475,10 @@ test "user attachment rows show identity, summary, Path only, custom body, raw t
             .provider = try gpa.dupe(u8, "file"),
             .value = try gpa.dupe(u8, "big.txt"),
             .display = try gpa.dupe(u8, "@big.txt"),
-            .content = .{ .text = try gpa.dupe(u8, "omitted") },
+            .content = .{ .text = try gpa.dupe(u8, "[Path only: /work/big.txt]") },
             .mime = try gpa.dupe(u8, "text/plain"),
             .summary = .{ .text = try gpa.dupe(u8, "2005 lines · 8 KB") },
+            .file = .{ .path = try gpa.dupe(u8, "/work/big.txt"), .start = 1 },
             .path_only = true,
         } },
     });
@@ -4111,8 +4493,108 @@ test "user attachment rows show identity, summary, Path only, custom body, raw t
     };
     const po_widget = po_builder.source().builder.buildFn(po_builder.source().builder.userdata, 0, 0).?;
     const po_surf = try po_widget.draw(context(arena, 60));
-    const po_row = try rowOf(arena, po_surf, 1);
+    const po_row = try rowOf(arena, po_surf, 2);
     const first_po = std.mem.find(u8, po_row, "Path only").?;
     try testing.expect(std.mem.find(u8, po_row[first_po + "Path only".len ..], "Path only") == null);
     try testing.expect(std.mem.find(u8, po_row, "2005 lines · 8 KB") != null);
+
+    path_only_tx.toggleUserAttachment(0, 0);
+    const po_open_w = po_builder.source().builder.buildFn(po_builder.source().builder.userdata, 0, 0).?;
+    const po_open_surf = try po_open_w.draw(context(arena, 60));
+    const po_body_row = try rowOf(arena, po_open_surf, 4);
+    try testing.expect(std.mem.find(u8, po_body_row, "1  [Path only") == null);
+    try testing.expect(std.mem.find(u8, po_body_row, "[Path only: /work/big.txt]") != null);
+}
+
+test "expanded user file attachment uses bounded scroll box, full toggle, and re-highlights on grammar load" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    const gpa = testing.allocator;
+
+    var transcript: transcripts.Transcript = .init(gpa);
+    defer transcript.deinit();
+
+    var source_buf: std.ArrayList(u8) = .empty;
+    for (1..25) |line_no| {
+        try source_buf.print(arena, "local v{d} = {d}\n", .{ line_no, line_no });
+    }
+    const payloads = try gpa.dupe(attachments.AttachmentPayload, &.{
+        .{ .reference = .{
+            .provider = try gpa.dupe(u8, "file"),
+            .value = try gpa.dupe(u8, "demo.lua"),
+            .display = try gpa.dupe(u8, "@demo.lua"),
+            .content = .{ .text = try gpa.dupe(u8, source_buf.items) },
+            .mime = try gpa.dupe(u8, "text/plain"),
+            .icon = try gpa.dupe(u8, "file"),
+            .summary = .{ .text = try gpa.dupe(u8, "24 lines · 312 B") },
+            .file = .{ .path = try gpa.dupe(u8, "/work/demo.lua"), .start = 1 },
+        } },
+    });
+    try transcript.addUser(.{
+        .text = try gpa.dupe(u8, "review @demo.lua"),
+        .payloads = payloads,
+    }, false);
+    transcript.toggleUserAttachment(0, 0);
+
+    var look: Look = .of(.{});
+    look.open_call_rows = 4;
+    const builder: Builder = .{
+        .transcript = &transcript,
+        .arena = arena,
+        .places = try transcript.places(arena),
+        .look = &look,
+    };
+    const draw_source = builder.source();
+    const clamped = try draw_source.builder.buildFn(draw_source.builder.userdata, 0, 0).?.draw(context(arena, 60));
+    try testing.expectEqual(@as(u16, 9), clamped.size.height);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, clamped, 4), "local v1 = 1") != null);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, clamped, 7), "local v4 = 4") != null);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, clamped, 8), "24 lines") != null);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, clamped, 8), "[Raw]") != null);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, clamped, 8), "show all \u{2195}") != null);
+    try testing.expectEqualStrings("\u{2503}", cellAt(clamped, 59, 4).?.char.grapheme);
+
+    var hits: std.ArrayList(vxfw.HitResult) = .empty;
+    defer hits.deinit(gpa);
+    try clamped.hitTest(gpa, &hits, .{ .row = 5, .col = 10 });
+    var found_place: ?AttachmentPlace = null;
+    for (hits.items) |hit| {
+        if (attachmentBoxOf(hit.widget, 2)) |place| {
+            found_place = place;
+            var wheel_ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = arena, .cmds = .empty, .redraw = false };
+            try hit.widget.handleEvent(&wheel_ctx, .{
+                .mouse = .{ .row = 0, .col = 0, .button = .wheel_down, .mods = .{}, .type = .press },
+            });
+            try testing.expect(wheel_ctx.consume_event);
+            break;
+        }
+    }
+    try testing.expectEqualDeep(@as(?AttachmentPlace, .{ .index = 0, .att_index = 0 }), found_place);
+    const scrolled = try draw_source.builder.buildFn(draw_source.builder.userdata, 0, 0).?.draw(context(arena, 60));
+    try testing.expect(std.mem.find(u8, try rowOf(arena, scrolled, 4), "local v3 = 3") != null);
+
+    transcript.toggleUserAttachmentFull(0, 0);
+    const full_surf = try draw_source.builder.buildFn(draw_source.builder.userdata, 0, 0).?.draw(context(arena, 60));
+    try testing.expect(full_surf.size.height > clamped.size.height);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, full_surf, 2), "\u{2195}") != null);
+    try testing.expect(
+        std.mem.find(u8, try rowOf(arena, full_surf, full_surf.size.height - 1), "show less \u{2195}") != null,
+    );
+
+    if (helpers.grammars_dir.len > 0) {
+        var languages: syntax.Languages = try .init(gpa, testing.io, &.{helpers.grammars_dir});
+        defer languages.deinit();
+        transcript.languages = &languages;
+        languages.generation +%= 1;
+        const highlighted = try draw_source.builder.buildFn(
+            draw_source.builder.userdata,
+            0,
+            0,
+        ).?.draw(context(arena, 60));
+        const kw_cell = cellAt(highlighted, 8, 4).?;
+        try testing.expectEqualStrings("l", kw_cell.char.grapheme);
+        try testing.expectEqual(view_theme.default.syntaxStyle(.keyword).fg, kw_cell.style.fg);
+    }
 }

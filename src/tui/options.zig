@@ -381,6 +381,8 @@ pub const ThemeMarkdown = struct {
 pub const ThemeUi = struct {
     user: ?Style = null,
     user_mark: ?Style = null,
+    reference: ?Style = null,
+    reference_unavailable: ?Style = null,
     agent_marks: ?[]const Style = null,
     assistant_mark: ?Style = null,
     thinking: ?Style = null,
@@ -512,6 +514,11 @@ pub const Theme = struct {
             .strike = optStyle(md.strike, base.strike),
             .user = optStyle(ui.user, base.user),
             .user_mark = user_mark,
+            .reference = optStyle(ui.reference, accent),
+            .reference_unavailable = optStyle(
+                ui.reference_unavailable,
+                themes.merge(roles.get(.warning), .{ .strikethrough = true }),
+            ),
             .agent_marks = self.resolveAgentMarks(user_mark, base.agent_marks),
             .assistant_mark = optStyle(ui.assistant_mark, accent),
             .thinking = optStyle(ui.thinking, themes.merge(muted, .{ .italic = true })),
@@ -1687,6 +1694,9 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
     try testing.expectEqual(nord11, derived.notice_error.fg);
     try testing.expectEqual(nord13, derived.notice_warning.fg);
     try testing.expectEqual(nord13, derived.user_mark.fg);
+    try testing.expectEqual(nord8, derived.reference.fg);
+    try testing.expectEqual(nord13, derived.reference_unavailable.fg);
+    try testing.expect(derived.reference_unavailable.strikethrough);
     try testing.expectEqual(nord3, derived.notice_info.fg);
     try testing.expectEqual(nord3, derived.decoration.fg);
     try testing.expectEqual(nord3, derived.scrollbar.fg);
@@ -1707,6 +1717,7 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
             "\"markdown\":{\"code\":\"#8fbcbb\",\"link\":{\"fg\":\"#81a1c1\",\"underline\":false}}," ++
             "\"ui\":{\"editor_border\":\"#5e81ac\",\"tool_running\":\"#e5e9f0\",\"tool_failed\":\"#d8dee9\"," ++
             "\"tool_done_icon\":\"#81a1c1\",\"tool_group\":\"#8fbcbb\"," ++
+            "\"reference\":\"#88c0d0\",\"reference_unavailable\":{\"fg\":\"#bf616a\",\"strikethrough\":true}," ++
             "\"selection\":{\"bg\":\"#434c5e\"}," ++
             "\"selected\":{\"fg\":\"#eceff4\",\"bg\":\"#434c5e\"},\"match\":{\"fg\":\"#88c0d0\",\"bold\":true}}}}",
         &problem,
@@ -1728,6 +1739,9 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x8f, 0xbc, 0xbb } }, full_look.theme.code.fg);
     try testing.expectEqual(vaxis.Style.Underline.off, full_look.theme.link.ul_style);
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x5e, 0x81, 0xac } }, full_look.theme.editor_border.fg);
+    try testing.expectEqual(nord8, full_look.theme.reference.fg);
+    try testing.expectEqual(nord11, full_look.theme.reference_unavailable.fg);
+    try testing.expect(full_look.theme.reference_unavailable.strikethrough);
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x43, 0x4c, 0x5e } }, full_look.theme.selection.bg);
     try testing.expect(!full_look.theme.selection.reverse);
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 0xec, 0xef, 0xf4 } }, full_look.theme.selected.fg);

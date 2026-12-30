@@ -63,8 +63,11 @@ pub const UserAttachment = struct {
     body_source: ui_content.Body = &.{},
     rendered: body_view.Rendered = .{},
     has_rendered: bool = false,
+    highlight_gen: ?u32 = null,
     open: bool = false,
     show_raw: bool = false,
+    scroll: u32 = 0,
+    full: bool = false,
     copied: CopyButton.Feedback = .{},
 
     pub fn deinit(self: UserAttachment, gpa: std.mem.Allocator) void {
@@ -2458,9 +2461,9 @@ pub const Transcript = struct {
                 }
                 for (user.attachments) |*att| {
                     att.open = any_closed;
-                    if (att.open) self.ensureAttachmentRendered(att);
                 }
                 user.attachment_revision +%= 1;
+                if (any_closed) self.highlightUserAttachments(index);
             },
             .thinking => |*thinking| thinking.open = !thinking.open,
             .aside => |*aside| if (aside.expandable()) {
@@ -2481,7 +2484,7 @@ pub const Transcript = struct {
         if (att_index >= user.attachments.len) return;
         const att = &user.attachments[att_index];
         att.open = !att.open;
-        if (att.open) self.ensureAttachmentRendered(att);
+        if (att.open) self.highlightUserAttachments(index);
         user.attachment_revision +%= 1;
         self.markChanged(index);
     }
@@ -2493,8 +2496,33 @@ pub const Transcript = struct {
         if (att_index >= user.attachments.len) return;
         const att = &user.attachments[att_index];
         att.show_raw = !att.show_raw;
+        att.scroll = 0;
         user.attachment_revision +%= 1;
         self.markChanged(index);
+    }
+
+    /// Toggles full-height display for one expanded user attachment row.
+    pub fn toggleUserAttachmentFull(self: *Transcript, index: usize, att_index: usize) void {
+        if (index >= self.items.items.len or self.items.items[index] != .user) return;
+        const user = &self.items.items[index].user;
+        if (att_index >= user.attachments.len) return;
+        const att = &user.attachments[att_index];
+        att.full = !att.full;
+        user.attachment_revision +%= 1;
+        self.markChanged(index);
+    }
+
+    /// Updates the scroll offset of one user attachment box. Returns true when changed.
+    pub fn scrollUserAttachment(self: *Transcript, index: usize, att_index: usize, next: u32) bool {
+        if (index >= self.items.items.len or self.items.items[index] != .user) return false;
+        const user = &self.items.items[index].user;
+        if (att_index >= user.attachments.len) return false;
+        const att = &user.attachments[att_index];
+        if (att.scroll == next) return false;
+        att.scroll = next;
+        user.attachment_revision +%= 1;
+        self.markChanged(index);
+        return true;
     }
 
     /// Triggers copy confirmation feedback for one user attachment row.
@@ -2518,18 +2546,43 @@ pub const Transcript = struct {
         self.markChanged(index);
     }
 
-    fn ensureAttachmentRendered(self: *Transcript, att: *UserAttachment) void {
-        if (att.has_rendered or att.is_image) return;
-        att.has_rendered = true;
-        if (att.body_source.len > 0) {
-            att.rendered = body_view.render(self.gpa, self.languages, att.body_source) catch return;
-            return;
+    /// Renders and highlights open non-image attachments for the user message at
+    /// `index` whenever grammars load or advance generation. Safe to call during draw.
+    pub fn highlightUserAttachments(self: *Transcript, index: usize) void {
+        if (index >= self.items.items.len or self.items.items[index] != .user) return;
+        const user = &self.items.items[index].user;
+        const gen: u32 = if (self.languages) |langs| langs.generation else 0;
+        var changed = false;
+        for (user.attachments) |*att| {
+            if (!att.open or att.is_image) continue;
+            if (att.has_rendered and att.highlight_gen == gen) continue;
+            const waiting = if (self.languages) |langs| langs.hasLoading() else false;
+            const next = self.renderAttachment(att) catch continue;
+            const still_loading = waiting or (if (self.languages) |langs| langs.hasLoading() else false);
+            att.rendered.deinit(self.gpa);
+            att.rendered = next;
+            att.has_rendered = true;
+            att.highlight_gen = if (still_loading) null else gen;
+            changed = true;
         }
-        if (att.raw_text.len == 0) return;
+        if (changed) user.attachment_revision +%= 1;
+    }
+
+    fn renderAttachment(
+        self: *Transcript,
+        att: *const UserAttachment,
+    ) std.mem.Allocator.Error!body_view.Rendered {
+        if (att.body_source.len > 0) {
+            return body_view.render(self.gpa, self.languages, att.body_source);
+        }
+        if (att.raw_text.len == 0) return .{};
         const mime = att.mime orelse ui_content.mime_plain;
         const entry: ui_content.Bundle.Entry = .{ .mime = mime, .value = .{ .text = att.raw_text } };
-        const part: ui_content.Part = .{ .file = att.file, .bundle = .{ .entries = &.{entry} } };
-        att.rendered = body_view.render(self.gpa, self.languages, &.{part}) catch return;
+        const part: ui_content.Part = .{
+            .file = if (att.path_only) null else att.file,
+            .bundle = .{ .entries = &.{entry} },
+        };
+        return body_view.render(self.gpa, self.languages, &.{part});
     }
 
     /// Toggles full-height display on the tool call at `index`.

@@ -586,15 +586,15 @@
   }
   .ref-highlight {
     color: transparent;
-    background: color-mix(in srgb, var(--accent) 16%, transparent);
-    border-bottom: 1.5px solid var(--accent);
+    background: color-mix(in srgb, var(--reference) 16%, transparent);
+    border-bottom: 1.5px solid var(--reference);
     border-radius: 3px;
   }
   .ref-highlight.unavailable {
-    background: color-mix(in srgb, var(--warning) 18%, transparent);
-    border-bottom-color: var(--warning);
+    background: color-mix(in srgb, var(--reference-unavailable) 18%, transparent);
+    border-bottom-color: var(--reference-unavailable);
     text-decoration: line-through;
-    text-decoration-color: var(--warning);
+    text-decoration-color: var(--reference-unavailable);
   }
   textarea {
     position: relative;
