@@ -706,6 +706,7 @@ pub const Core = struct {
         reply: Loop.Reply,
         agent: []u8,
         interrupt: bool,
+        had_audio: bool,
         outcome: Outcome,
 
         pub const Failure = struct {
@@ -4738,6 +4739,7 @@ pub const Core = struct {
             .reply = task.reply,
             .agent = task.agent,
             .interrupt = task.interrupt,
+            .had_audio = task.audio != null,
             .outcome = outcome,
         } }) catch unreachable;
         task.agent = &.{};
@@ -31346,6 +31348,7 @@ test "prompt and tool_result images externalize to artifacts and hydrate on repl
     const reg = builder.registry();
 
     var options = testOptions(&.{});
+    options.session_id = session_id;
     options.journal = journal;
     options.session_dir = tmp.dir;
     options.registry = &reg;
@@ -36512,12 +36515,11 @@ test "convert is listed with the languages of the registered converters" {
         try BlockConversions.attach(&harness, &log, "web", &.{"image/svg+xml"});
         try harness.subscribeFrom(log.deliveries());
         try log.waitFor(.actions, 1);
-        const convert = for (log.events.items) |event| switch (event) {
+        const convert = outer: for (log.events.items) |event| switch (event) {
             .actions => |listed| {
                 for (listed) |action| {
-                    if (std.mem.eql(u8, action.name, "convert")) break action;
+                    if (std.mem.eql(u8, action.name, "convert")) break :outer action;
                 }
-                continue;
             },
             else => {},
         } else return error.TestExpectedEqual;
@@ -38116,8 +38118,7 @@ test "prompt_send deduplicates references, rejects failures atomically, and keep
 
     var harness: Harness = undefined;
     try harness.initOptions(io, &.{.{ .text = &.{"ok"} }}, options);
-    var harness_open = true;
-    defer if (harness_open) harness.deinit();
+    defer harness.deinit();
 
     const makeRef = struct {
         fn run(
@@ -38290,6 +38291,7 @@ test "journal resume preserves mixed attachments, externalized images, and custo
     const journal = try gpa.create(Journal);
     try journal.create(io, tmp.dir, session_id, "/work");
     var options = testOptions(&.{});
+    options.session_id = session_id;
     options.journal = journal;
     options.session_dir = tmp.dir;
 

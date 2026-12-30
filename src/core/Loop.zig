@@ -104,6 +104,8 @@ session_start_abort: Latch = .{},
 prepare_abort: Latch = .{},
 /// Active in-flight prompt preparation worker count, bounded by `max_prepare_workers`.
 prepare_workers: u32 = 0,
+/// Active in-flight transcription worker count, bounded by `max_transcribe_workers`.
+transcribe_workers: u32 = 0,
 /// Separate latch for in-flight attachment completion requests, set on shutdown.
 complete_abort: Latch = .{},
 /// Active in-flight attachment completion worker count, bounded by `max_complete_workers`.
@@ -2000,6 +2002,10 @@ pub fn main(core: *Core, root: *Session) void {
                 self.workers.ended();
                 assert(self.prepare_workers > 0);
                 self.prepare_workers -= 1;
+                if (done.had_audio) {
+                    assert(self.transcribe_workers > 0);
+                    self.transcribe_workers -= 1;
+                }
                 defer core.gpa.free(done.agent);
                 switch (done.outcome) {
                     .ok => |prompt| {
@@ -4061,6 +4067,7 @@ fn runMcpAction(self: *Loop, kind: Core.McpTask.Kind, dyn: Dynamic, server: ?[]u
 }
 
 const max_prepare_workers: u32 = 8;
+const max_transcribe_workers: u32 = 4;
 const max_complete_workers: u32 = 8;
 
 fn startComplete(self: *Loop, agent: *const Node, args_json: []const u8, reply: Reply) ActionRun {
@@ -4336,7 +4343,9 @@ fn startPreparePrompt(
             "no transcription model is available";
         return self.failMessage(reply, .no_model, msg);
     }
-    if (self.prepare_workers >= max_prepare_workers) {
+    if (self.prepare_workers >= max_prepare_workers or
+        (audio != null and self.transcribe_workers >= max_transcribe_workers))
+    {
         core.gpa.free(text);
         return self.fail(reply, .busy);
     }
@@ -4365,6 +4374,7 @@ fn startPreparePrompt(
         return self.fail(reply, .busy);
     };
     self.prepare_workers += 1;
+    if (audio != null) self.transcribe_workers += 1;
 }
 
 fn answerMcpServerOptions(self: *Loop, reply: Reply) ActionRun {
