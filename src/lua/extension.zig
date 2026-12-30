@@ -13028,8 +13028,9 @@ test "init.lua loads from a file and requires modules from the module directorie
         \\jig.tool { name = "greet", advance = function() return words.greeting .. " " .. pack.name end }
     );
     _ = try t.dir.write("data/words.lua",
-        \\local result = jig.exec({ "printf", "hello" })
-        \\return { greeting = result.stdout }
+        \\local ok, err = pcall(jig.exec, { "printf", "hello" })
+        \\assert(not ok and err:find("jig.exec: cannot wait here", 1, true), err)
+        \\return { greeting = "hello" }
     );
     _ = try t.dir.write("data/local.lua", "return {}");
     try t.host.setModuleDirs(&.{ try t.dir.path("data"), t.dir.root });

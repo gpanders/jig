@@ -223,9 +223,9 @@ Most callbacks belong to an agent: agent lifecycle and tool hooks, tool calls, a
 
 ### Waiting
 
-Functions that wait, such as `jig.exec`, `jig.models.text`, `jig.time.sleep`, `ctx.wait`, and `ctx.tools`, yield so that other Lua code keeps running. They also work inside coroutines that your code creates and while `require` or `dofile` loads a file.
+Functions that wait, such as `jig.exec`, `jig.models.text`, `jig.time.sleep`, `ctx.wait`, and `ctx.tools`, yield so that other Lua code keeps running. They also work inside coroutines that your code creates and in files that `dofile` runs.
 
-They raise a "cannot wait here" error in render functions, a tool's `prompt` function, a catalog's `parse` function, and functions that Lua's standard library calls, such as a `table.sort` comparison or a `string.gsub` replacement.
+They raise a "cannot wait here" error at the top level of a module that `require` loads, in render functions, a tool's `prompt` function, a catalog's `parse` function, and functions that Lua's standard library calls, such as a `table.sort` comparison or a `string.gsub` replacement.
 
 While a coroutine waits, `coroutine.status` returns `"normal"`, and other code cannot resume or close it.
 
@@ -510,7 +510,7 @@ Runs after Jig loads the configuration for a session. `event.reason` is one of:
 
 The next turn waits until the hook ends. UIs can attach while it runs. `ctx.agent` is the root agent. The hook does not run when a command loads the configuration without a session.
 
-Use this hook for work at startup that [waits](#waiting):
+Use this hook for work at startup that [waits](#waiting). A module cannot wait while `require` loads it.
 
 ```lua
 jig.on("session_start", function()

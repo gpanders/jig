@@ -408,46 +408,6 @@ pub const Vm = struct {
             \\package.searchers[4] = nil
             \\package.searchers[3] = nil
             \\os.execute, os.remove, os.rename, os.tmpname, os.exit = nil, nil, nil, nil, nil
-            \\do
-            \\  local raw_loadfile = loadfile
-            \\  local function check_mode(mode)
-            \\    if mode ~= nil and mode ~= "t" then error("binary chunks are not allowed", 3) end
-            \\    return "t"
-            \\  end
-            \\  function loadfile(path, mode, env)
-            \\    if type(path) ~= "string" or path == "" then error("loadfile requires a path", 2) end
-            \\    if env ~= nil then return raw_loadfile(path, check_mode(mode), env) end
-            \\    return raw_loadfile(path, check_mode(mode))
-            \\  end
-            \\  function dofile(path)
-            \\    if type(path) ~= "string" or path == "" then error("dofile requires a path", 2) end
-            \\    local chunk, err = raw_loadfile(path, "t")
-            \\    if not chunk then error(err, 2) end
-            \\    return chunk()
-            \\  end
-            \\  local package, ipairs, type, error = package, ipairs, type, error
-            \\  local loaded = package.loaded
-            \\  function require(name)
-            \\    if type(name) ~= "string" then error("require expects a module name", 2) end
-            \\    if loaded[name] then return loaded[name] end
-            \\    local tried = ""
-            \\    for _, search in ipairs(package.searchers) do
-            \\      local load_module, data = search(name)
-            \\      if type(load_module) == "function" then
-            \\        local value = load_module(name, data)
-            \\        if value ~= nil then
-            \\          loaded[name] = value
-            \\        elseif loaded[name] == nil then
-            \\          loaded[name] = true
-            \\        end
-            \\        return loaded[name], data
-            \\      elseif type(load_module) == "string" then
-            \\        tried = tried .. "\n\t" .. load_module
-            \\      end
-            \\    end
-            \\    error("module '" .. name .. "' not found:" .. tried, 2)
-            \\  end
-            \\end
         );
     }
 
@@ -1323,17 +1283,6 @@ test "an error carries a traceback after its first line" {
 test "Lua stdlibs exclude io/os and block loading C modules" {
     const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
     defer vm.destroy();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "chunk.lua", .data = "return 42" });
-    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
-    const path = path_buffer[0..try tmp.dir.realPathFile(testing.io, "chunk.lua", &path_buffer)];
-    const load = try testing.allocator.print(
-        "assert(dofile('{s}') == 42 and loadfile('{s}')() == 42)",
-        .{ path, path },
-    );
-    defer testing.allocator.free(load);
-    try vm.run(load, "=test");
     try vm.run(
         \\assert(string.rep("a", 3) == "aaa")
         \\assert(type(os.time()) == "number")
@@ -1344,10 +1293,6 @@ test "Lua stdlibs exclude io/os and block loading C modules" {
         \\assert(package.cpath == "")
         \\assert(#package.searchers == 2)
         \\assert(not pcall(require, "no_such_module"))
-        \\assert(not pcall(loadfile))
-        \\assert(not pcall(dofile))
-        \\assert(not pcall(loadfile, "chunk.lua", "b"))
-        \\assert(not pcall(loadfile, "chunk.lua", "bt"))
     , "=test");
 }
 
