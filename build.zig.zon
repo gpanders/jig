@@ -123,8 +123,8 @@
             .hash = "marionette-0.13.0-jTrEFH1BHQDSOwZuyU3FyiCoLXtsiv1UzD8FCMBOyG1o",
         },
         .ziglint = .{
-            .url = "https://github.com/gpanders/ziglint/archive/b442ad7310ae26ad4c8e17078ef46dcda7085f0f.tar.gz",
-            .hash = "ziglint-0.13.2-t0bwL1zrDwBRwAEU5hO3Kmc0xcjAZNzBWGHtgck54nT9",
+            .url = "https://github.com/baskingspot/ziglint/archive/18770640c74d360d9be9a913299e0326e0d1ebff.tar.gz",
+            .hash = "ziglint-0.14.0-t0bwL8zlEADFo4MupTkqLw7zD1R5qz3EOCdKbe8AYGNU",
         },
         .z2d = .{
             .url = "https://github.com/vancluever/z2d/archive/19840e58e21fb7ef63954b1133e6f72ac436a10d.tar.gz",
