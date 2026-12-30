@@ -199,12 +199,12 @@ export async function deleteSession(id: string): Promise<string | null> {
 
 export interface SidebarActions {
   /** Opens the session `id`, a new one in `cwd` for "new", in the focused pane, a split, or a new tab. */
-  open(id: string, options?: { cwd?: string; inSplit?: boolean; inTab?: boolean; fromDoubleClick?: boolean }): void | Promise<void>;
+  open(id: string, options?: { cwd?: string; inSplit?: boolean; inTab?: boolean }): void | Promise<void>;
   unload(id: string): Promise<boolean>;
   openDirPicker(): void;
   view(id: string | null): void;
   split(id: string | null): void;
-  newTab(id: string | null, options?: { fromDoubleClick?: boolean }): void;
+  newTab(id: string | null): void;
   isVisible?(id: string): boolean;
   show(on: boolean): void;
   resize(width: number, done: boolean): void;

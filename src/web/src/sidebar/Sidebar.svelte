@@ -190,12 +190,12 @@
     else act().open(entry.id);
   }
 
-  function openInTab(entry: SessionEntry, fromDoubleClick = false) {
+  function openInTab(entry: SessionEntry) {
     if (entry.older_core) {
       act().fail("cannot open session: it is held by an older jig");
       return;
     }
-    act().open(entry.id, { inTab: true, fromDoubleClick });
+    act().open(entry.id, { inTab: true });
   }
 
   function newIn(cwd?: string) {
@@ -266,9 +266,6 @@
       if (inNewTab(event)) act().newTab(row.agent.id);
       else if (inSplit(event)) act().split(row.agent.id);
       else if (event.detail <= 1) act().view(row.agent.id);
-    }}
-    ondblclick={() => {
-      act().newTab(row.agent.id, { fromDoubleClick: true });
     }}
     onauxclick={(event) => {
       if (event.button === 1) {
@@ -454,7 +451,6 @@
                   data-session={entry.id}
                   title={entry.older_core ? `${entry.id} (held by an older jig)` : entry.cwd || entry.id}
                   onclick={(event) => choose(entry, event)}
-                  ondblclick={() => openInTab(entry, true)}
                   onauxclick={(event) => {
                     if (event.button === 1) {
                       event.preventDefault();

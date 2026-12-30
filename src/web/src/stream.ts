@@ -1,6 +1,6 @@
 import { Connection } from "./connection.svelte.ts";
 import type { PaneHost } from "./connection.svelte.ts";
-import { rootId, sessionOf } from "./ids.ts";
+import { sessionOf } from "./ids.ts";
 import type { Attached, Requests } from "$protocol";
 import { ATTACH_ID, Rpc } from "./rpc.ts";
 import type { Notification, Response, RpcError } from "./rpc.ts";
@@ -74,29 +74,13 @@ export function setLine(text: string, kind = "") {
   if (connection) connection.line = { text, kind };
 }
 
-let lastSingleView: {
-  agent: string;
-  paneId: number;
-  prevAgent: string;
-  at: number;
-} | null = null;
-
 /** Shows the agent `id` (focusing an existing tab/pane if already open), or the focused session's root agent for null. */
 export function view(id: string | null) {
   const pane = workspace.focused;
   const target = id ?? pane?.connection.root ?? "";
   if (!target) return;
-  if (workspace.focusAgent(target)) {
-    lastSingleView = null;
-    return;
-  }
-  if (!pane) return;
-  if (!pane.surface && pane.agent && rootId(pane.agent) !== rootId(target)) {
-    lastSingleView = { agent: rootId(target), paneId: pane.id, prevAgent: pane.agent, at: performance.now() };
-  } else {
-    lastSingleView = null;
-  }
-  workspace.show(pane, target);
+  if (workspace.focusAgent(target)) return;
+  if (pane) workspace.show(pane, target);
 }
 
 /** Opens the agent `id` in a split beside the focused pane, as `view` picks it. */
@@ -105,24 +89,9 @@ export function split(id: string | null) {
 }
 
 /** Opens the agent `id` in a new tab, as `view` picks it. */
-export function newTab(id: string | null, { fromDoubleClick = false }: { fromDoubleClick?: boolean } = {}) {
+export function newTab(id: string | null) {
   const target = id ?? focusedConnection()?.root ?? "";
-  if (!target) return;
-  let restore: { paneId: number; prevAgent: string } | null = null;
-  if (
-    fromDoubleClick
-    && lastSingleView
-    && lastSingleView.agent === rootId(target)
-    && performance.now() - lastSingleView.at < 800
-  ) {
-    restore = { paneId: lastSingleView.paneId, prevAgent: lastSingleView.prevAgent };
-  }
-  lastSingleView = null;
-  workspace.newTab(target);
-  if (restore) {
-    const prevPane = workspace.panes.get(restore.paneId);
-    if (prevPane) workspace.show(prevPane, restore.prevAgent);
-  }
+  if (target) workspace.newTab(target);
 }
 
 /** The agent that the URL's fragment names, or "new". */
@@ -135,13 +104,6 @@ export function agentInHash() {
 }
 
 let openSeq = 0;
-let lastSingleOpen: {
-  id: string;
-  paneId: number;
-  prevAgent: string;
-  at: number;
-  applied: boolean;
-} | null = null;
 
 /**
  * Opens the session `id`, a new one for "new" (in `cwd` or the focused session's directory),
@@ -149,42 +111,13 @@ let lastSingleOpen: {
  */
 export async function openSession(
   id: string,
-  {
-    cwd,
-    inSplit = false,
-    inTab = false,
-    fromDoubleClick = false,
-  }: { cwd?: string; inSplit?: boolean; inTab?: boolean; fromDoubleClick?: boolean } = {},
+  { cwd, inSplit = false, inTab = false }: { cwd?: string; inSplit?: boolean; inTab?: boolean } = {},
 ) {
   const targetPane = workspace.focused;
   const seq = ++openSeq;
   if (!inSplit && !inTab && id && id !== "new" && workspace.focusSession(id)) {
-    lastSingleOpen = null;
     leaveList(id);
     return;
-  }
-  let restore: { paneId: number; prevAgent: string } | null = null;
-  if (inTab && fromDoubleClick) {
-    if (
-      lastSingleOpen
-      && lastSingleOpen.id === id
-      && lastSingleOpen.applied
-      && lastSingleOpen.prevAgent
-      && performance.now() - lastSingleOpen.at < 800
-    ) {
-      restore = { paneId: lastSingleOpen.paneId, prevAgent: lastSingleOpen.prevAgent };
-    }
-    lastSingleOpen = null;
-  } else if (!inSplit && !inTab && id && id !== "new" && targetPane && !targetPane.surface) {
-    lastSingleOpen = {
-      id,
-      paneId: targetPane.id,
-      prevAgent: targetPane.agent,
-      at: performance.now(),
-      applied: false,
-    };
-  } else {
-    lastSingleOpen = null;
   }
 
   const targetCwd = id === "new" ? (cwd ?? targetPane?.connection.session?.cwd ?? "") : "";
@@ -213,17 +146,10 @@ export async function openSession(
   const pane = targetPane && workspace.panes.has(targetPane.id) ? targetPane : workspace.focused;
   if (inTab) {
     workspace.newTab(opened);
-    if (restore) {
-      const prevPane = workspace.panes.get(restore.paneId);
-      if (prevPane) workspace.show(prevPane, restore.prevAgent);
-    }
   } else if (inSplit) {
     workspace.split("row", opened, pane?.id);
   } else if (pane) {
     workspace.show(pane, opened);
-    if (lastSingleOpen && lastSingleOpen.id === id && lastSingleOpen.paneId === pane.id) {
-      lastSingleOpen.applied = true;
-    }
   }
   if (id) leaveList(opened);
 }

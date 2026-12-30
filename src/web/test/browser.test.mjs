@@ -2082,12 +2082,10 @@ test("tabs reorder by drag, sessions open in new tabs, and unread replies show d
   })()`);
   assert.deepEqual(idleRow, { unloaded: false, dotNone: true, dotDone: false });
 
-  // Double-clicking the first session opens it in a new tab while keeping Tab 1 on the second session.
+  // Middle-clicking the first session opens it in a new tab while keeping Tab 1 on the second session.
   await evaluate(`(() => {
     const btn = document.querySelector('.session[data-session=${JSON.stringify(firstId)}]');
-    btn.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
-    btn.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 2 }));
-    btn.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 }));
+    btn.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: 1 }));
   })()`);
   await until(`document.querySelectorAll('[role="tablist"] [role="tab"]').length === 2`);
   await until(`paneText(1).includes("pong") && (paneAt(0)?.querySelector(".list")?.textContent ?? "").includes("second tab seed")`);
@@ -2156,9 +2154,7 @@ test("tabs reorder by drag, sessions open in new tabs, and unread replies show d
   await until(`document.querySelector('.session.agent')`);
   await evaluate(`(() => {
     const btn = document.querySelector('.session.agent');
-    btn.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
-    btn.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 2 }));
-    btn.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 }));
+    btn.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: 1 }));
   })()`);
   await until(`document.querySelectorAll('[role="tablist"] [role="tab"]').length === 2`);
   await evaluate(`document.querySelectorAll('[role="tablist"] [role="tab"]')[0].click()`);
