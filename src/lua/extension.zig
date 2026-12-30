@@ -846,7 +846,6 @@ pub const Host = struct {
             if (spec) |s| {
                 try coreOf(ctx).setSurface(.{
                     .id = id,
-                    .agent = "",
                     .title = s.title,
                     .parts = s.parts,
                     .data = s.data,
@@ -15146,7 +15145,7 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
             if (spec) |given| {
                 s.commitSet(.{
                     .id = id,
-                    .agent = "",
+                    .agent = "root",
                     .title = given.title,
                     .parts = given.parts,
                     .data = given.data,
@@ -15186,7 +15185,7 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         \\  actions = { "nvim.key" },
         \\})
         \\local s1 = jig.ui.surfaces.get("nvim")
-        \\assert(s1.id == "nvim" and s1.agent == "" and s1.title == "Neovim" and s1.version == 1)
+        \\assert(s1.id == "nvim" and s1.agent == "root" and s1.title == "Neovim" and s1.version == 1)
         \\assert(#s1.views == 0)
         \\assert(s1.data.cursor[2] == 2 and s1.actions[1] == "nvim.key")
         \\assert(s1.body[1].bundle["application/vnd.jig.segments+json"].text == "row1\naccent")

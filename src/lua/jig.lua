@@ -807,7 +807,7 @@ jig.ui.surfaces = {}
 
 ---@class jig.Surface Current state of a surface returned by `get` and `list`.
 ---@field id string Surface identifier.
----@field agent string Agent id that created or last updated the surface, or `""` for extension Lua.
+---@field agent string Id of the agent that owns the surface: the agent that last updated it, or the root agent when extension Lua updated it.
 ---@field title string Heading shown above the surface.
 ---@field body jig.Part[] Content parts rendered for the surface.
 ---@field data? any Decoded JSON data payload, or nil when absent.

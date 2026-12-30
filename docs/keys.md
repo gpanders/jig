@@ -122,7 +122,7 @@ table.insert(event.options.keys, {
 
 Core actions are available only in specific states:
 
-- `interrupt` (`ctrl+c`, `esc`): available during an active turn or while an extension action's function runs. Stops the active turn and returns queued prompts to the editor, while background jobs and child agents keep running. In a surface pane, stops the turn of the surface's agent, or of the root agent when no agent owns the surface.
+- `interrupt` (`ctrl+c`, `esc`): available during an active turn or while an extension action's function runs. Stops the active turn and returns queued prompts to the editor, while background jobs and child agents keep running. In a surface pane, stops the turn of the surface's agent.
 - `stop` (unbound): available while the agent or an agent below it runs or has running jobs. Ends their runs and stops their jobs. The agent's queued prompts return to the editor.
 - `recall` (`alt+up`): available while the user's prompts are queued. Returns them to the editor while the turn continues. Messages from other agents stay in the queue.
 - `send_now` (`alt+enter` when editor is empty): available while prompts are queued during an active turn. Interrupts the current step without a notice and sends queued prompts immediately in the same turn.

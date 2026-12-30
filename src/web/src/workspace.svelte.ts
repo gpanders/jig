@@ -112,9 +112,9 @@ export class Workspace {
       existingSurface.showSurface(surface.id, connection);
       return;
     }
-    const targetAgent = surface.agent ? rootId(surface.agent) : "";
+    const targetAgent = rootId(surface.agent);
     const anchor =
-      (targetAgent ? currentPanes.find((pane) => pane.connection === connection && !pane.surface && pane.agent === targetAgent) : undefined) ??
+      currentPanes.find((pane) => pane.connection === connection && !pane.surface && pane.agent === targetAgent) ??
       currentPanes.find((pane) => pane.connection === connection && !pane.surface) ??
       currentPanes.find((pane) => pane.connection === connection);
     if (!anchor) return;

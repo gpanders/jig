@@ -130,7 +130,7 @@
 
   function invokeAction(name: string, args: unknown): Promise<unknown> {
     if (!surface) return Promise.reject(new Error("surface is not available"));
-    const agent = surface.agent || pane.connection.root;
+    const agent = surface.agent;
     return new Promise((resolve, reject) => {
       pane.connection.request(
         "action_run",
@@ -147,7 +147,7 @@
     });
   }
   function runPartAction(action: PartAction) {
-    const agent = surface?.agent || pane.connection.root;
+    const agent = surface?.agent ?? pane.connection.root;
     return pane.runPartAction(action.name, action.args, agent);
   }
 
@@ -172,7 +172,7 @@
   }
 
   function submitPartInput(input: PartInput, value: string) {
-    const agent = surface?.agent || pane.connection.root;
+    const agent = surface?.agent ?? pane.connection.root;
     return pane.runPartAction(input.action, inputArgs(input, value), agent);
   }
 </script>

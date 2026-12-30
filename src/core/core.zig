@@ -3361,7 +3361,8 @@ pub const Core = struct {
     /// Input specification for creating or updating a session surface.
     pub const SurfaceSpec = struct {
         id: []const u8,
-        agent: []const u8 = "",
+        /// The agent that owns the surface. Null for the root agent.
+        agent: ?[]const u8 = null,
         title: []const u8 = "",
         parts: protocol.Body = &.{},
         data: []const u8 = "",
@@ -3380,7 +3381,7 @@ pub const Core = struct {
         const time = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
         var input: Surfaces.CommitInput = .{
             .id = spec.id,
-            .agent = spec.agent,
+            .agent = spec.agent orelse self.id,
             .title = spec.title,
             .parts = spec.parts,
             .data = spec.data,
@@ -3674,8 +3675,8 @@ pub const Core = struct {
             errdefer tools.content.deinitBody(gpa, hydrated);
             const id = try gpa.dupe(u8, item.id);
             errdefer gpa.free(id);
-            const agent: []const u8 = if (item.agent.len > 0) try gpa.dupe(u8, item.agent) else "";
-            errdefer if (agent.len > 0) gpa.free(agent);
+            const agent = try gpa.dupe(u8, if (item.agent.len > 0) item.agent else sid);
+            errdefer gpa.free(agent);
             const title: []const u8 = if (item.title.len > 0) try gpa.dupe(u8, item.title) else "";
             errdefer if (title.len > 0) gpa.free(title);
             const data = try Journal.hydrateSurfaceData(gpa, io, session_dir, sid, item.data, item.data_file);
@@ -31294,6 +31295,33 @@ test "non-persisted surfaces skip disk, persisted surfaces reuse body artifacts,
     try testing.expectEqual(@as(usize, 1), loaded.surfaces.len);
     try testing.expectEqualStrings("dash", loaded.surfaces[0].id);
     try testing.expectEqual(@as(u64, 1), loaded.surfaces[0].version);
+}
+
+test "the root agent owns a surface that no other agent created" {
+    const io = testing.io;
+    const parts: protocol.Body = &.{.{
+        .bundle = .{ .entries = &.{.{ .mime = "text/plain", .value = .{ .text = "ok" } }} },
+    }};
+    var options = testOptions(&.{});
+    options.initial_surfaces = &.{.{
+        .id = "saved",
+        .parts = &.{.{ .bundle = parts[0].bundle }},
+    }};
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, options);
+    defer harness.deinit();
+    const core = harness.core;
+
+    try core.setSurface(.{ .id = "extension", .parts = parts });
+    const child_id = "child/1";
+    try core.setSurface(.{ .id = "child", .agent = child_id, .parts = parts });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(core.id, (try core.getSurface(arena, "saved")).?.surface.agent);
+    try testing.expectEqualStrings(core.id, (try core.getSurface(arena, "extension")).?.surface.agent);
+    try testing.expectEqualStrings(child_id, (try core.getSurface(arena, "child")).?.surface.agent);
 }
 
 test "persisted surface queued immediately before core.stop is flushed to journal" {

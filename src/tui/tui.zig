@@ -6874,10 +6874,7 @@ pub const Tui = struct {
 
     fn partActionAgent(self: *const Tui, feed: *const Feed) []const u8 {
         if (feed.surface) |sid| {
-            if (self.findSurface(sid)) |surf| {
-                if (surf.agent.len > 0) return surf.agent;
-            }
-            return self.rootId();
+            return if (self.findSurface(sid)) |surf| surf.agent else self.rootId();
         }
         return self.agentOf(feed);
     }

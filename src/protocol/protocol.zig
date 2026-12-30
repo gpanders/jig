@@ -166,8 +166,9 @@ pub const SurfaceView = struct {
 pub const Surface = struct {
     /// Stable identifier within the session (e.g. "walkthrough", "arch-diagram").
     id: []const u8,
-    /// Agent that last updated this surface, or empty when an extension updated it.
-    agent: []const u8 = "",
+    /// Agent that owns this surface: the agent that last updated it, or the root
+    /// agent when an extension updated it.
+    agent: []const u8,
     /// Short heading shown in the surface pane header.
     title: []const u8 = "",
     /// MIME-bundled parts rendered inside the surface.

@@ -42,7 +42,7 @@ pub const PersistedMatch = struct {
 /// Parameters for committing a surface create or update.
 pub const CommitInput = struct {
     id: []const u8,
-    agent: []const u8 = "",
+    agent: []const u8,
     title: []const u8 = "",
     parts: protocol.Body = &.{},
     data: []const u8 = "",
@@ -273,6 +273,7 @@ pub fn matchPersisted(self: *Surfaces, id: []const u8, parts: protocol.Body, dat
 /// Commits a surface create or update, enforces per-group LRU limits, and queues loop changes.
 pub fn commitSet(self: *Surfaces, input: CommitInput) CommitError!void {
     assert(input.id.len > 0);
+    assert(input.agent.len > 0);
     const content_ids = try DeferredContent.idsOf(self.gpa, input.agent, input.parts);
     defer self.gpa.free(content_ids);
     const notify_cb = blk: {
@@ -628,18 +629,24 @@ test "separate LRU eviction limits keep persisted and non-persisted groups isola
     var id_buf: [32]u8 = undefined;
     for (0..Journal.max_surfaces) |i| {
         const id = std.mem.print(&id_buf, "p-{d}", .{i}) catch unreachable;
-        try store.commitSet(.{ .id = id, .title = id, .time = 1000 + @as(i64, @intCast(i)), .persist = true });
+        try store.commitSet(.{
+            .id = id,
+            .agent = "root",
+            .title = id,
+            .time = 1000 + @as(i64, @intCast(i)),
+            .persist = true,
+        });
     }
     for (0..Journal.max_surfaces) |i| {
         const id = std.mem.print(&id_buf, "e-{d}", .{i}) catch unreachable;
-        try store.commitSet(.{ .id = id, .title = id, .time = 2000, .persist = false });
+        try store.commitSet(.{ .id = id, .agent = "root", .title = id, .time = 2000, .persist = false });
     }
     var initial_drain = store.drainPending();
     for (initial_drain.items) |ch| ch.deinit(testing.allocator);
     initial_drain.deinit(testing.allocator);
 
-    try store.commitSet(.{ .id = "e-0", .title = "bumped", .time = 2000, .persist = false });
-    try store.commitSet(.{ .id = "e-extra", .title = "extra", .time = 3000, .persist = false });
+    try store.commitSet(.{ .id = "e-0", .agent = "root", .title = "bumped", .time = 2000, .persist = false });
+    try store.commitSet(.{ .id = "e-extra", .agent = "root", .title = "extra", .time = 3000, .persist = false });
 
     var drained = store.drainPending();
     defer {
@@ -658,7 +665,7 @@ test "separate LRU eviction limits keep persisted and non-persisted groups isola
     try testing.expectEqualStrings("p-0", p0.id);
     try testing.expect((try store.get(testing.allocator, "e-1")) == null);
 
-    try store.commitSet(.{ .id = "p-extra", .title = "p-extra", .time = 4000, .persist = true });
+    try store.commitSet(.{ .id = "p-extra", .agent = "root", .title = "p-extra", .time = 4000, .persist = true });
     var drained2 = store.drainPending();
     defer {
         for (drained2.items) |ch| ch.deinit(testing.allocator);
@@ -687,6 +694,7 @@ test "body artifact reuse and persist transitions behave cleanly" {
     }};
     try store.commitSet(.{
         .id = "dash",
+        .agent = "root",
         .parts = &body,
         .data = "{\"v\":1}",
         .time = 100,
@@ -700,6 +708,7 @@ test "body artifact reuse and persist transitions behave cleanly" {
 
     try store.commitSet(.{
         .id = "dash",
+        .agent = "root",
         .parts = &body,
         .data = "{\"v\":2}",
         .time = 200,
@@ -709,6 +718,7 @@ test "body artifact reuse and persist transitions behave cleanly" {
     });
     try store.commitSet(.{
         .id = "dash",
+        .agent = "root",
         .parts = &body,
         .data = "{\"v\":3}",
         .time = 300,
@@ -733,7 +743,7 @@ test "surface views track clients, deduplicate updates, and prune on remove and 
     try testing.expect(!(try store.setClientViews(1, "tui", "missing", &.{.{ .cols = 80, .rows = 24 }})));
     try testing.expect((try store.viewsOf(testing.allocator, "missing")) == null);
 
-    try store.commitSet(.{ .id = "nvim", .title = "Neovim", .time = 100, .persist = false });
+    try store.commitSet(.{ .id = "nvim", .agent = "root", .title = "Neovim", .time = 100, .persist = false });
     try testing.expect(try store.setClientViews(1, "tui", "nvim", &.{.{ .cols = 118, .rows = 68 }}));
     try testing.expect(!(try store.setClientViews(1, "tui", "nvim", &.{.{ .cols = 118, .rows = 68 }})));
     try testing.expect(try store.setClientViews(
@@ -775,7 +785,7 @@ test "surface views track clients, deduplicate updates, and prune on remove and 
     try testing.expect(try store.setClientViews(2, "web", "nvim", &.{.{ .width = 400, .height = 300 }}));
     try testing.expect(try store.remove("nvim", 200));
     try testing.expect((try store.viewsOf(testing.allocator, "nvim")) == null);
-    try store.commitSet(.{ .id = "nvim", .title = "Neovim", .time = 300, .persist = false });
+    try store.commitSet(.{ .id = "nvim", .agent = "root", .title = "Neovim", .time = 300, .persist = false });
     const recreated = (try store.viewsOf(testing.allocator, "nvim")).?;
     defer Runtime.SurfaceViewer.deinitSlice(testing.allocator, recreated);
     try testing.expectEqual(@as(usize, 0), recreated.len);
@@ -786,8 +796,15 @@ test "commitSet emits open hint only on live change and keeps stored surface ope
     var store: Surfaces = .init(testing.allocator, testing.io);
     defer store.deinit();
 
-    try store.commitSet(.{ .id = "quiet", .title = "Quiet", .time = 100, .persist = false });
-    try store.commitSet(.{ .id = "shown", .title = "Shown", .time = 200, .persist = true, .open = true });
+    try store.commitSet(.{ .id = "quiet", .agent = "root", .title = "Quiet", .time = 100, .persist = false });
+    try store.commitSet(.{
+        .id = "shown",
+        .agent = "root",
+        .title = "Shown",
+        .time = 200,
+        .persist = true,
+        .open = true,
+    });
 
     var drained = store.drainPending();
     defer {
@@ -816,7 +833,14 @@ test "surfaces with views are copied or freed whole when memory runs out" {
     const testing = std.testing;
     var store: Surfaces = .init(testing.allocator, testing.io);
     defer store.deinit();
-    try store.commitSet(.{ .id = "a", .title = "A", .actions = &.{"run"}, .time = 1, .persist = false });
+    try store.commitSet(.{
+        .id = "a",
+        .agent = "root",
+        .title = "A",
+        .actions = &.{"run"},
+        .time = 1,
+        .persist = false,
+    });
     _ = try store.setClientViews(1, "tui", "a", &.{ .{ .cols = 80 }, .{ .cols = 40 } });
     _ = try store.setClientViews(2, "web", "a", &.{.{ .width = 900 }});
 
