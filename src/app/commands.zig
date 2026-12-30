@@ -163,7 +163,7 @@ fn mcpAuthCommand(
     var http: http_client.Client = .{
         .allocator = gpa,
         .io = io,
-        .ssl_cert_file = env.get("SSL_CERT_FILE"),
+        .own_roots = .{ .ssl_cert_file = env.get("SSL_CERT_FILE") },
     };
     defer http.deinit();
 

@@ -18,6 +18,7 @@ const tripwire = @import("../base/tripwire.zig");
 const http_client = @import("../net/http.zig");
 const oauth = @import("../net/oauth.zig");
 const sse = @import("../net/sse.zig");
+const tls = @import("../net/tls.zig");
 const auth = @import("../providers/auth.zig");
 const config = @import("../providers/config.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
@@ -178,6 +179,8 @@ pub const Servers = struct {
         sandbox: ?*const sandbox.Sandbox = null,
         /// Stops stdio servers.
         signals: Signals = .os,
+        /// Root certificates shared with other clients. Null loads them for each server.
+        roots: ?*tls.Roots = null,
     };
 
     const init_tw = tripwire.Module(enum {
@@ -232,7 +235,7 @@ pub const Servers = struct {
         };
         for (servers, connections, 0..) |server, *connection, index| {
             try init_tw.check(.init_connection);
-            try connection.init(self, index, server, env);
+            try connection.init(self, index, server, env, options.roots);
             made += 1;
         }
         return self;
@@ -1336,6 +1339,7 @@ const Connection = struct {
         index: usize,
         server: Server,
         env: *const std.process.Environ.Map,
+        roots: ?*tls.Roots,
     ) !void {
         self.* = .{
             .owner = owner,
@@ -1347,13 +1351,10 @@ const Connection = struct {
             .collapse = server.collapse,
             .defer_connection = server.@"defer",
             .connect_timeout = server.connect_timeout,
-            .client = .{ .allocator = owner.gpa, .io = owner.io },
+            .client = .{ .allocator = owner.gpa, .io = owner.io, .roots = roots },
         };
         errdefer self.arena_state.deinit();
         const arena = self.arena_state.allocator();
-        if (env.get("SSL_CERT_FILE")) |path| if (path.len > 0) {
-            self.client.ssl_cert_file = try arena.dupe(u8, path);
-        };
         self.name = try arena.dupe(u8, server.name);
         self.prefix = try namespace(arena, server.name);
         if (server.description) |desc| {

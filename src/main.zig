@@ -17,6 +17,7 @@ const workaround = @import("base/workaround.zig");
 const compaction = @import("core/compaction.zig");
 const Core = @import("core/core.zig").Core;
 const extension = @import("lua/extension.zig");
+const tls = @import("net/tls.zig");
 const agents = @import("prompt/agents.zig");
 const context = @import("prompt/context.zig");
 const docs = @import("prompt/docs.zig");
@@ -346,6 +347,8 @@ pub fn main(start: std.process.Init) !void {
     var problems: std.ArrayList(Core.Problem) = .empty;
     var events: std.ArrayList(protocol.Notice) = .empty;
     var catalog_notices: std.ArrayList(protocol.Notice) = .empty;
+    var roots: tls.Roots = .{ .ssl_cert_file = init.environ_map.get("SSL_CERT_FILE") };
+    defer roots.deinit(gpa);
     var catalogs: serve.Catalogs = undefined;
     try catalogs.init(gpa, arena, io, init.environ_map, host, &settings, known.credentials, &catalog_notices);
     for (catalog_notices.items) |notice| {
@@ -357,6 +360,7 @@ pub fn main(start: std.process.Init) !void {
         .credentials = known.credentials,
     }, init.environ_map);
     catalogs.loaded = &loaded;
+    catalogs.roots = &roots;
     if (known.notice) |text| try problems.append(arena, .{ .source = .credentials, .text = text });
     if (host) |lua_host| for (lua_host.notices.items) |notice| switch (notice.level) {
         .info => try events.append(arena, try protocol.Notice.initPlain(arena, .info, notice.text)),
@@ -573,6 +577,7 @@ pub fn main(start: std.process.Init) !void {
             },
             .cwd = cwd,
             .sandbox = if (limits) |*found| found else null,
+            .roots = &roots,
         })
     else
         null;
@@ -656,7 +661,7 @@ pub fn main(start: std.process.Init) !void {
             .credential_header = provider.credential_header,
             .headers = headers.items,
             .session_header = provider.session_header,
-            .ssl_cert_file = init.environ_map.get("SSL_CERT_FILE"),
+            .roots = &roots,
         });
         opened += 1;
         try table.append(arena, .{ .name = provider.name, .provider = client.asProvider() });

@@ -67,6 +67,35 @@ fn psaRng(_: ?*anyopaque, out: [*c]u8, len: usize) callconv(.c) c_int {
     return c.MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
 }
 
+/// The trusted root certificates, which load on first use. HTTP clients can
+/// share it, and it must outlive them.
+pub const Roots = struct {
+    /// A PEM file with more roots, typically from `SSL_CERT_FILE`.
+    ssl_cert_file: ?[]const u8 = null,
+    store: Locked(?*TrustStore) = .init(null),
+
+    /// Every call and `deinit` must use the same allocator.
+    pub fn get(self: *Roots, gpa: Allocator, io: Io) (Error || Io.Cancelable)!*const TrustStore {
+        const guard = try self.store.lockCancelable(io);
+        defer guard.unlock(io);
+        if (guard.value.*) |store| return store;
+
+        const store = try gpa.create(TrustStore);
+        errdefer gpa.destroy(store);
+        try store.initSystem(gpa, io, self.ssl_cert_file);
+        guard.value.* = store;
+        return store;
+    }
+
+    pub fn deinit(self: *Roots, gpa: Allocator) void {
+        if (self.store.inner) |store| {
+            store.deinit(gpa);
+            gpa.destroy(store);
+        }
+        self.* = undefined;
+    }
+};
+
 /// Root certificate trust store for TLS server verification.
 /// Must stay pinned in memory after initialization because mbedTLS retains
 /// pointers into it.
@@ -1228,6 +1257,20 @@ test "TrustStore loads host OS root certificates and extra PEM file" {
     try testing.expect(trust.loaded_count > 1);
 
     try testHandshake(testing.io, &trust, "localhost", test_p384_leaf_pem, test_p384_key_pem);
+}
+
+test "Roots loads one store for all callers" {
+    const io = testing.io;
+    var roots: Roots = .{};
+    defer roots.deinit(testing.allocator);
+
+    var first = try io.concurrent(Roots.get, .{ &roots, testing.allocator, io });
+    defer _ = first.cancel(io) catch {};
+    var second = try io.concurrent(Roots.get, .{ &roots, testing.allocator, io });
+    defer _ = second.cancel(io) catch {};
+    const store = try first.await(io);
+    try testing.expectEqual(store, try second.await(io));
+    try testing.expect(store.loaded_count > 0);
 }
 
 test "Stream transfers multi-record payload over loopback TCP with P-521 CA" {

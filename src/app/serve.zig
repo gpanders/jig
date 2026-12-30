@@ -13,6 +13,7 @@ const Core = core_module.Core;
 const Place = @import("../core/Place.zig");
 const extension = @import("../lua/extension.zig");
 const http_client = @import("../net/http.zig");
+const tls = @import("../net/tls.zig");
 const agents = @import("../prompt/agents.zig");
 const docs = @import("../prompt/docs.zig");
 const FileCache = @import("../prompt/FileCache.zig");
@@ -1120,6 +1121,8 @@ pub const Catalogs = struct {
     states: []State,
     loaded: *const config.Config = undefined,
     auth_commands: ?*auth.Commands = null,
+    /// Root certificates shared with other clients. Null loads them for each refresh.
+    roots: ?*tls.Roots = null,
     pending: std.ArrayList(models.Entry) = .empty,
     fake: bool = false,
     kept: std.heap.ArenaAllocator,
@@ -1364,7 +1367,7 @@ pub const Catalogs = struct {
         var client: http_client.Client = .{
             .allocator = self.gpa,
             .io = self.io,
-            .ssl_cert_file = self.env.get("SSL_CERT_FILE"),
+            .roots = self.roots,
         };
         defer client.deinit();
         for ([_]bool{ false, true }) |copied| for (self.states) |*state| {

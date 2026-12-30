@@ -122,9 +122,10 @@ pub fn resolveWithIo(
 pub const Client = struct {
     allocator: Allocator,
     io: Io,
-    /// Optional PEM bundle path (typically from `SSL_CERT_FILE`) appended to OS roots.
-    ssl_cert_file: ?[]const u8 = null,
-    /// Optional caller-owned trust store. Overrides `ssl_cert_file` and OS roots when set.
+    /// Root certificates shared with other clients. Null uses `own_roots`.
+    roots: ?*tls.Roots = null,
+    own_roots: tls.Roots = .{},
+    /// Optional caller-owned trust store. Overrides the root certificates when set.
     custom_trust: ?*const tls.TrustStore = null,
     /// Idle connections older than this are closed instead of reused.
     max_idle_age: Io.Duration = .fromSeconds(300),
@@ -138,7 +139,6 @@ pub const Client = struct {
     /// even while the system resolver waits on a name server.
     resolve: *const Resolve = resolveHost,
 
-    owned_trust: Locked(?*tls.TrustStore) = .init(null),
     pool: Locked(Pool) = .init(.{}),
 
     const Pool = struct {
@@ -178,10 +178,7 @@ pub const Client = struct {
             const conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
             conn.destroy(self.io);
         }
-        if (self.owned_trust.inner) |trust| {
-            trust.deinit(self.allocator);
-            self.allocator.destroy(trust);
-        }
+        self.own_roots.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -233,15 +230,7 @@ pub const Client = struct {
 
     pub fn ensureTrustStore(self: *Client) (Allocator.Error || Io.Cancelable || tls.Error)!*const tls.TrustStore {
         if (self.custom_trust) |trust| return trust;
-        const guard = try self.owned_trust.lockCancelable(self.io);
-        defer guard.unlock(self.io);
-        if (guard.value.*) |trust| return trust;
-
-        const trust = try self.allocator.create(tls.TrustStore);
-        errdefer self.allocator.destroy(trust);
-        try trust.initSystem(self.allocator, self.io, self.ssl_cert_file);
-        guard.value.* = trust;
-        return trust;
+        return (self.roots orelse &self.own_roots).get(self.allocator, self.io);
     }
 
     fn acquireConnection(
@@ -1512,6 +1501,17 @@ test "http.Client performs HTTPS POST and chunked streaming over P-521 root CA" 
     try testing.expectEqualStrings("data: hello\n\n", body);
 
     try task.await(io);
+}
+
+test "http.Client instances share root certificates" {
+    const io = testing.io;
+    var roots: tls.Roots = .{};
+    defer roots.deinit(testing.allocator);
+    var first: Client = .{ .allocator = testing.allocator, .io = io, .roots = &roots };
+    defer first.deinit();
+    var second: Client = .{ .allocator = testing.allocator, .io = io, .roots = &roots };
+    defer second.deinit();
+    try testing.expectEqual(try first.ensureTrustStore(), try second.ensureTrustStore());
 }
 
 test "http.Client rejects CRLF in URI path/query and invalid or managed headers" {

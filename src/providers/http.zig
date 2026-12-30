@@ -51,8 +51,8 @@ pub const Options = struct {
     session_header: ?[]const u8 = null,
     /// How long the server may send nothing before the request fails.
     idle_timeout: std.Io.Duration = .fromSeconds(5 * 60),
-    /// Optional PEM certificate bundle path (typically from `SSL_CERT_FILE`).
-    ssl_cert_file: ?[]const u8 = null,
+    /// Root certificates shared with other clients. Null loads them for this provider.
+    roots: ?*tls.Roots = null,
 };
 
 /// The largest response body that `Http.exchange` reads.
@@ -110,7 +110,7 @@ pub const Http = struct {
             .io = io,
             .options = options,
             .uri = try .parse(options.url),
-            .client = .{ .allocator = gpa, .io = io, .ssl_cert_file = options.ssl_cert_file },
+            .client = .{ .allocator = gpa, .io = io, .roots = options.roots },
         };
     }
 
