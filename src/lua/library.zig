@@ -198,8 +198,13 @@ fn luaDofile(state_or_null: ?State) callconv(.c) c_int {
         unreachable;
     }
     const base = c.lua_gettop(state) - 1;
-    c.lua_callk(state, 0, c.LUA_MULTRET, 0, null);
-    return c.lua_gettop(state) - base;
+    c.lua_callk(state, 0, c.LUA_MULTRET, base, ranFile);
+    return ranFile(state, c.LUA_OK, base);
+}
+
+fn ranFile(state_or_null: ?State, _: c_int, base: c.lua_KContext) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    return c.lua_gettop(state) - @as(c_int, @intCast(base));
 }
 
 fn typeName(kind: std.Io.File.Kind) []const u8 {

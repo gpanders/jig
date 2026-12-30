@@ -13004,6 +13004,13 @@ test "init.lua loads from a file and requires modules from the module directorie
     try testLoadFile(&t, init_path);
     try testing.expectEqual(0, t.host.notices.items.len);
     try testing.expectEqualStrings("hello pack", t.call("greet", "{}").text);
+
+    const waits = try t.dir.write("waits.lua", "return jig.exec({ 'printf', 'one' }).stdout, 'two'");
+    try testLoadFile(&t, try t.dir.write("runs.lua", try t.dir.arena().print(
+        \\local one, two, three = dofile("{s}")
+        \\assert(one == "one" and two == "two" and three == nil, one)
+    , .{waits})));
+    try testing.expectEqual(0, t.host.notices.items.len);
     try testLoadFile(&t, try t.dir.write("local.lua", "require('local')"));
     try testing.expectEqual(0, t.host.notices.items.len);
 
