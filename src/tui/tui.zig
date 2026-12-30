@@ -10141,18 +10141,18 @@ test "subscriptions beyond the core's inbox wait for a free slot" {
     try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
-    const tabs = protocol.inbox_capacity;
+    const capacity = protocol.inbox_capacity;
     const subscribed = harness.sent.count(.subscribe);
     const replayed = harness.sent.count(.replay);
-    var ids: [tabs][8]u8 = undefined;
+    var ids: [capacity][8]u8 = undefined;
     for (&ids, 0..) |*buffer, index| {
         try tui.openPane(try std.mem.print(buffer, "s/{d}", .{index + 10}), .tab);
-        try testing.expect(tui.pending.items.len < protocol.inbox_capacity);
+        try testing.expect(tui.pending.items.len < capacity);
     }
 
     while (harness.answered < harness.sent.requests.items.len) try harness.respond(.ok);
-    try testing.expectEqual(subscribed + tabs, harness.sent.count(.subscribe));
-    try testing.expectEqual(replayed + tabs, harness.sent.count(.replay));
+    try testing.expectEqual(subscribed + capacity, harness.sent.count(.subscribe));
+    try testing.expectEqual(replayed + capacity, harness.sent.count(.replay));
     try testing.expectEqual(0, tui.pending.items.len);
 }
 

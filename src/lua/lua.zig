@@ -1167,10 +1167,10 @@ fn jsonEncode(state_or_null: ?State) callconv(.c) c_int {
     }.text };
     encoder.write(state, 1) catch |err| {
         out.deinit();
-        switch (err) {
-            error.WriteFailed => return outOfMemory(state),
-            error.Unsupported => return raise(state, "jig.json.encode: {s}", .{encoder.problem}),
-        }
+        return switch (err) {
+            error.WriteFailed => outOfMemory(state),
+            error.Unsupported => raise(state, "jig.json.encode: {s}", .{encoder.problem}),
+        };
     };
     if (c.lua_checkstack(state, 2) == 0) {
         out.deinit();
@@ -1202,10 +1202,10 @@ fn jsonDecode(state_or_null: ?State) callconv(.c) c_int {
     var scratch: std.heap.ArenaAllocator = .init(vm.allocator());
     var value = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), text, .{}) catch |err| {
         scratch.deinit();
-        switch (err) {
-            error.OutOfMemory => return outOfMemory(state),
-            else => return raise(state, "jig.json.decode: the text is not JSON", .{}),
-        }
+        return switch (err) {
+            error.OutOfMemory => outOfMemory(state),
+            else => raise(state, "jig.json.decode: the text is not JSON", .{}),
+        };
     };
     if (c.lua_checkstack(state, 2) == 0) {
         scratch.deinit();

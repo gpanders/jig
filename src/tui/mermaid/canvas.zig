@@ -197,9 +197,7 @@ pub const Cache = struct {
     ) (Allocator.Error || std.Io.Writer.Error)!void {
         for (self.retired.items) |id| {
             if (vx.hasImage(id)) {
-                images.freeImage(vx, writer, id, .next_render) catch |err| switch (err) {
-                    error.WriteFailed => return error.WriteFailed,
-                };
+                try images.freeImage(vx, writer, id, .next_render);
             }
             self.ids.release(id);
         }

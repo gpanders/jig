@@ -5882,13 +5882,7 @@ const Notices = struct {
             const now = Io.Clock.awake.now(self.io);
             if (now.nanoseconds >= deadline.nanoseconds) return error.Timeout;
             const rem: Io.Duration = .fromNanoseconds(deadline.nanoseconds - now.nanoseconds);
-            guard.waitTimeout(
-                self.io,
-                .{ .duration = .{ .raw = rem, .clock = .awake } },
-            ) catch |err| switch (err) {
-                error.Timeout => return error.Timeout,
-                error.Canceled => return error.Canceled,
-            };
+            try guard.waitTimeout(self.io, .{ .duration = .{ .raw = rem, .clock = .awake } });
         }
     }
 

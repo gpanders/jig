@@ -368,13 +368,11 @@ pub fn startModel(
     name: []const u8,
 ) !Start {
     if (name.len > 0) {
-        if (findModel(loaded, entries, name)) |index| return .{ .model = index } else |err| {
-            return .{
-                .model = firstUsable(loaded, entries),
-                .notice = try explainStart(arena, loaded, entries, name, err),
-                .unknown = err != error.ProviderUnavailable,
-            };
-        }
+        return if (findModel(loaded, entries, name)) |index| .{ .model = index } else |err| .{
+            .model = firstUsable(loaded, entries),
+            .notice = try explainStart(arena, loaded, entries, name, err),
+            .unknown = err != error.ProviderUnavailable,
+        };
     }
     return .{ .model = firstUsable(loaded, entries) };
 }
@@ -1171,9 +1169,7 @@ pub const Catalogs = struct {
         };
         errdefer self.deinit();
         self.merged = try arena.dupe(config.ProviderEntry, settings.providers);
-        if (self.global_source) |source| self.loadGlobal(gpa, arena, io, env, source) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        if (self.global_source) |source| try self.loadGlobal(gpa, arena, io, env, source);
         var states: std.ArrayList(State) = .empty;
         for (self.given, self.merged, 0..) |entry, *merged, index| {
             const source = entry.catalog orelse continue;

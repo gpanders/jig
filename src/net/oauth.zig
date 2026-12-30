@@ -208,13 +208,7 @@ pub const Flow = struct {
             return fail(diagnostics, "cannot start callback listener", .{});
         defer acceptor.cancel(self.io);
 
-        slot.ready.waitTimeout(
-            self.io,
-            .{ .duration = .{ .raw = timeout, .clock = .awake } },
-        ) catch |err| switch (err) {
-            error.Timeout => return error.Timeout,
-            error.Canceled => return error.Canceled,
-        };
+        try slot.ready.waitTimeout(self.io, .{ .duration = .{ .raw = timeout, .clock = .awake } });
         const found = slot.params.load(self.io) orelse return error.Timeout;
         return owned.dupe(arena, found);
     }
