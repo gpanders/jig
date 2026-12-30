@@ -265,6 +265,16 @@ const Body = struct {
 
     const Part = enum { call, result, both };
 
+    fn visuals(self: *const Body) view_markdown.Visuals {
+        return .{
+            .icons = self.icons,
+            .diagrams = self.diagrams,
+            .conversions = self.conversions,
+            .palette = self.palette,
+            .complete = !self.tool.streaming,
+        };
+    }
+
     fn sectionOptions(self: *const Body) view_sections.Options {
         return .{
             .theme = self.theme,
@@ -272,12 +282,7 @@ const Body = struct {
             .sources = self.sources,
             .diff_bg = diffBg(self.theme, self.palette),
             .place = self.place,
-            .visuals = .{
-                .icons = self.icons,
-                .diagrams = self.diagrams,
-                .conversions = self.conversions,
-                .palette = self.palette,
-            },
+            .visuals = self.visuals(),
         };
     }
 
@@ -306,12 +311,7 @@ const Body = struct {
                     .{},
                     .join,
                     self.sources,
-                    .{
-                        .icons = self.icons,
-                        .diagrams = self.diagrams,
-                        .conversions = self.conversions,
-                        .palette = self.palette,
-                    },
+                    self.visuals(),
                 ));
             } else if (tool.call_expanded.runs.len > 0) {
                 if (try view_text.layoutStyledWithDiffBg(
@@ -355,12 +355,7 @@ const Body = struct {
                             .{},
                             .join,
                             self.sources,
-                            .{
-                                .icons = self.icons,
-                                .diagrams = self.diagrams,
-                                .conversions = self.conversions,
-                                .palette = self.palette,
-                            },
+                            self.visuals(),
                         ));
                     } else if (try view_text.layoutStyledWithDiffBg(
                         arena,
@@ -2030,6 +2025,41 @@ test "an open call requests the deferred content that it shows" {
     const built = try widget(arena, tool, &themes.default, 0, .{ .conversions = &conversions });
     const bounds = context(arena).withConstraints(.{ .width = 30, .height = 1 }, .{ .width = 30, .height = null });
     _ = try built.draw(bounds);
+    try testing.expect(conversions.next() != null);
+}
+
+test "an open code block in a streaming call is requested once the call is complete" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var transcript: transcripts.Transcript = .init(arena);
+    transcript.apply(.{ .tool_call = .{
+        .call_id = "c1",
+        .name = "display",
+        .summary = try .init(arena, &.{.{ .text = "graph" }}),
+        .streaming = true,
+    } });
+    const tool = transcript.items.items[0].tool;
+    tool.open = true;
+    tool.call_markdown = true;
+    tool.call_expanded = try .init(arena, &.{.{ .text = "```dot\ndigraph {" }});
+    var conversions: Conversions = .init(testing.allocator);
+    defer conversions.deinit();
+    _ = try conversions.useActions(&.{.{
+        .name = "convert",
+        .label = "",
+        .params = &.{.{ .name = "lang", .options = &.{.{ .label = "dot" }} }},
+    }});
+    _ = conversions.setColors(.{ .theme_mode = .dark });
+    const bounds = context(arena).withConstraints(.{ .width = 30, .height = 1 }, .{ .width = 30, .height = null });
+
+    _ = try (try widget(arena, tool, &themes.default, 0, .{ .conversions = &conversions })).draw(bounds);
+    try testing.expectEqual(null, conversions.next());
+
+    tool.streaming = false;
+    _ = try (try widget(arena, tool, &themes.default, 0, .{ .conversions = &conversions })).draw(bounds);
     try testing.expect(conversions.next() != null);
 }
 
