@@ -510,12 +510,13 @@ jig.agents.reviewer = {
 | --- | --- |
 | `steps` | Maximum number of steps. A step is one model request with its reply and tool calls. Retried requests and compaction do not count. |
 | `time` | Maximum time in seconds. |
+| `cost` | Maximum cost in USD, including the agents below it. Compaction counts. Models without a price do not count. |
 
 ```lua
-jig.agents.scout = { description = "Find code.", limits = { steps = 20, time = 300 } }
+jig.agents.scout = { description = "Find code.", limits = { steps = 20, time = 300, cost = 0.5 } }
 ```
 
-Both limits apply from the time the agent becomes busy until it is quiescent. The next prompt starts the count again. So does a core restart. A step that is in progress at the step limit completes. When the agent reaches a limit, it stops as if by `ctx.stop`: its turn, its jobs, and the busy agents below it stop.
+The limits apply from the time the agent becomes busy until it is quiescent. The next prompt starts the count again. So does a core restart. A step that is in progress at the step limit completes. Jig checks the cost before each step of the agent and of the agents below it, so the total can pass `cost` by the steps that are in progress. When the agent reaches a limit, it stops as if by `ctx.stop`: its turn, its jobs, and the busy agents below it stop.
 
 A field that `ctx.spawn` sets replaces that field in the agent definition. Agents below an agent do not inherit its limits. Limits on `default` also apply to the root agent.
 

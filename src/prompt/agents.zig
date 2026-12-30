@@ -26,19 +26,26 @@ pub const WorkLimits = struct {
     steps: ?u32 = null,
     /// Seconds.
     time: ?f64 = null,
+    /// USD, with the agents below. Models without a price do not count.
+    cost: ?f64 = null,
 
-    pub const Kind = enum { steps, time };
+    pub const Kind = enum { steps, time, cost };
 
     /// A problem with the values, or null.
     pub fn check(self: WorkLimits) ?[]const u8 {
         if (self.steps) |steps| if (steps == 0) return "steps must be at least 1";
         if (self.time) |time| if (!(time > 0)) return "time must be more than 0";
+        if (self.cost) |cost| if (!(cost > 0)) return "cost must be more than 0";
         return null;
     }
 
     /// These limits with each field that `over` sets.
     pub fn with(self: WorkLimits, over: WorkLimits) WorkLimits {
-        return .{ .steps = over.steps orelse self.steps, .time = over.time orelse self.time };
+        return .{
+            .steps = over.steps orelse self.steps,
+            .time = over.time orelse self.time,
+            .cost = over.cost orelse self.cost,
+        };
     }
 };
 
@@ -438,7 +445,8 @@ test "jig.agents limits apply to the named agent and are not inherited" {
     try testing.expectEqual(WorkLimits{ .steps = 8, .time = 60 }, resolved.root.limits);
     const scout = try inherit(arena, resolved.definitions[1], resolved.root);
     try testing.expectEqual(WorkLimits{ .steps = 3 }, scout.limits);
-    try testing.expectEqual(WorkLimits{ .steps = 3, .time = 5 }, scout.limits.with(.{ .time = 5 }));
+    const over: WorkLimits = .{ .time = 5, .cost = 2 };
+    try testing.expectEqual(WorkLimits{ .steps = 3, .time = 5, .cost = 2 }, scout.limits.with(over));
 }
 
 test "an agent file gives its name, description, tools, model, level and prompt" {

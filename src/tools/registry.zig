@@ -83,6 +83,8 @@ pub const Prompt = struct {
     /// The step that the request belongs to. The first step after the agent
     /// was quiescent is 1.
     step: u32 = 0,
+    /// USD that the agent and the agents below it spent since it was quiescent.
+    cost: f64 = 0,
     /// Stops the hooks when the agent of the step stops. Null leaves them to
     /// the host's latch.
     abort: ?*const Latch = null,

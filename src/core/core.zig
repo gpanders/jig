@@ -1643,6 +1643,8 @@ pub const Core = struct {
             // ziglint-ignore: Z026 -- the usage still counts in memory
             meter.addUsed(self.gpa, &session.unsaved_used, name, usage) catch {};
         }
+        const prices = if (models.indexOf(entries, name)) |index| entries[index].cost else null;
+        const usd = if (prices) |known| meter.cost(known, usage) else 0;
         var each: ?*Session = session;
         while (each) |above| : (each = if (above.caller) |caller|
             status_guard.value.sessionWith(&self.root, caller)
@@ -1651,9 +1653,18 @@ pub const Core = struct {
         {
             // ziglint-ignore: Z026
             meter.addUsed(self.gpa, &above.used, name, usage) catch {};
+            above.spent_usd += usd;
         }
         session.keepLast(name, usage, context);
         return self.usageReportLocked(session, entries);
+    }
+
+    /// USD that `agent` and the agents below it spent since the core started.
+    pub fn spentUsd(self: *Core, agent: []const u8) f64 {
+        const status_guard = self.status.lock(self.io);
+        defer status_guard.unlock(self.io);
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return 0;
+        return session.spent_usd;
     }
 
     /// Takes the usage of `agent` that no journal on disk holds, as records for
@@ -6185,7 +6196,11 @@ pub const Core = struct {
         const place = parent.place;
         const name = loaded.meta.agent orelse agents.default.name;
         var inherited = try resolveRestoredAgent(arena, parent, place, name);
-        if (loaded.meta.limits) |saved| inherited.limits = .{ .steps = saved.steps, .time = saved.time };
+        if (loaded.meta.limits) |saved| inherited.limits = .{
+            .steps = saved.steps,
+            .time = saved.time,
+            .cost = saved.cost,
+        };
         const selection = self.restoredSelection(&inherited, caller, parent.selection, loaded.selection);
         const jobs = try owned_mem.dupe(gpa, loaded.jobsForRestart(self.restart_id));
         errdefer owned_mem.deinit(gpa, jobs);
@@ -22824,6 +22839,89 @@ test "a hidden agent is still hidden when the session resumes" {
     }
 }
 
+fn pricedCall(comptime text: []const u8) Scripted.Step {
+    return comptime .{
+        .text = &.{text},
+        .calls = &.{toolCall("a", "echo", "{}")},
+        .usage = .{ .input = 1_000_000 },
+        .finish = .tool_calls,
+    };
+}
+
+test "an agent stops before the next step once it reaches its cost limit" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const Costs = struct {
+            seen: [8]f64 = undefined,
+            len: usize = 0,
+
+            const Self = @This();
+
+            fn started(ctx: ?*anyopaque, _: std.mem.Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
+                const self: *Self = @ptrCast(@alignCast(ctx orelse return));
+                self.seen[self.len] = prompt.cost;
+                self.len += 1;
+            }
+        };
+        var costs: Costs = .{};
+        var registry = try agentRegistry(arena, &kinds);
+        registry.hooks = &.{.{ .name = "costs", .ctx = &costs, .step_start = Costs.started }};
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.models = &.{priced_model};
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{ pricedCall("one"), pricedCall("two") }, options);
+        defer harness.deinit();
+        const core = harness.core;
+        var never: Latch = .{};
+        const limited = core.spawnFrom(arena, core.id, .{ .title = "a", .prompt = "go", .limits = .{ .cost = 3 } });
+        const ended = core.waitOutcome(arena, null, limited.ok.agent, &never, null).ended;
+        try testing.expectEqual(agents.WorkEnd{ .limit = .cost }, ended.end);
+        try testing.expectEqualStrings("two", ended.text);
+        try testing.expectEqual(2, harness.script.count());
+        try testing.expectEqualSlices(f64, &.{ 0, 2 }, costs.seen[0..costs.len]);
+    }
+}
+
+test "the cost of the agents below an agent counts toward its cost limit" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.models = &.{priced_model};
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"slow"}, .wait_for_abort = true },
+            pricedCall("one"),
+            pricedCall("two"),
+        }, options);
+        defer harness.deinit();
+        const core = harness.core;
+        var never: Latch = .{};
+        const above = core.spawnFrom(arena, core.id, .{ .title = "a", .prompt = "go", .limits = .{ .cost = 3 } });
+        try harness.script.waitForCount(1);
+        const below = core.spawnFrom(arena, above.ok.agent, .{ .title = "b", .prompt = "go" });
+        const ended = core.waitOutcome(arena, null, above.ok.agent, &never, null).ended;
+        try testing.expectEqual(agents.WorkEnd{ .limit = .cost }, ended.end);
+        const child = core.waitOutcome(arena, null, below.ok.agent, &never, null).ended;
+        try testing.expectEqual(agents.WorkEnd.stopped, child.end);
+        try testing.expectEqual(3, harness.script.count());
+    }
+}
+
 test "an agent stops at its time limit" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
@@ -22934,7 +23032,7 @@ test "a spawned agent has its variables before its first turn and keeps them and
                 .title = "triage",
                 .prompt = "go",
                 .vars = &.{ .{ .name = "triage.event", .json = "7" }, .{ .name = "route", .json = "\"wake\"" } },
-                .limits = .{ .steps = 3, .time = 60 },
+                .limits = .{ .steps = 3, .time = 60, .cost = 0.5 },
             });
             try testing.expectEqualStrings(UnloadDir.sid ++ "/1", spawned.ok.agent);
             try harness.waitQuiescent(UnloadDir.sid ++ "/1");
@@ -22961,7 +23059,7 @@ test "a spawned agent has its variables before its first turn and keeps them and
         const seen = (try resumed.core.enterSessionSnapshot(arena, child)) orelse return error.TestUnexpectedResult;
         defer resumed.core.leave(seen.place);
         const definition = seen.metadata.agent orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(agents.WorkLimits{ .steps = 3, .time = 60 }, definition.limits);
+        try testing.expectEqual(agents.WorkLimits{ .steps = 3, .time = 60, .cost = 0.5 }, definition.limits);
         const plain = UnloadDir.sid ++ "/2";
         try resumed.waitQuiescent(plain);
         const plain_seen = (try resumed.core.enterSessionSnapshot(arena, plain)) orelse

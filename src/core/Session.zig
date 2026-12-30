@@ -137,6 +137,9 @@ last_prefix_tokens: u64 = 0,
 last_prompt: LastPrompt = .{},
 used: meter.Used = .{},
 agent_used: meter.Used = .{},
+/// USD that the agent and the agents below it spent since the core started, at
+/// the price of each request's time. Guarded by `core.status`.
+spent_usd: f64 = 0,
 /// The agent's last request that reported usage. Null until one did.
 /// Guarded by `core.status`.
 last: ?Core.Last = null,
@@ -168,6 +171,8 @@ call_id: []const u8 = "",
 depth: u32 = 0,
 /// The current step of the agent's work, from 1. 0 before the first step.
 step: u32 = 0,
+/// USD spent on the agent's work before the current step.
+work_cost: f64 = 0,
 /// Unix milliseconds when this session was last active, loaded from its journal.
 last_active_ms: i64 = 0,
 /// A child agent session's last problem, for its result.
@@ -619,8 +624,8 @@ fn record(self: *Session) u32 {
         .depth = self.depth,
         .call = self.call_id,
         .limits = if (self.agent) |def|
-            if (def.limits.steps != null or def.limits.time != null)
-                .{ .steps = def.limits.steps, .time = def.limits.time }
+            if (def.limits.steps != null or def.limits.time != null or def.limits.cost != null)
+                .{ .steps = def.limits.steps, .time = def.limits.time, .cost = def.limits.cost }
             else
                 null
         else
@@ -1541,6 +1546,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
         .tools = try self.toolSet(arena),
         .run = run,
         .step = self.step,
+        .cost = self.work_cost,
         .abort = &self.abort,
     };
     const initial_names: []const []const u8 = if (run_hooks)

@@ -7409,9 +7409,11 @@ const HookRun = struct {
     fn beforeStart(self: *HookRun, state: State) u16 {
         self.before = .{ .arena = self.arena, .prompt = self.prompt.? };
         const before = &self.before.?;
-        c.lua_createtable(state, 0, 1);
+        c.lua_createtable(state, 0, 2);
         c.lua_pushinteger(state, before.prompt.step);
         c.lua_setfield(state, -2, "step");
+        c.lua_pushnumber(state, before.prompt.cost);
+        c.lua_setfield(state, -2, "cost");
         _ = c.luaL_getmetatable(state, before_event_meta);
         _ = c.lua_setmetatable(state, -2);
         const raw = c.lua_newuserdatauv(state, @sizeOf(BeforeBox), 0);
@@ -21217,7 +21219,8 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
                 if (request.model) |model| {
                     if (!std.mem.eql(u8, model, "fake/small")) return .{ .err = "bad model" };
                     if (request.thinking != .low) return .{ .err = "bad thinking" };
-                    if (!std.meta.eql(request.limits, .{ .steps = 8, .time = 1.5 })) return .{ .err = "bad limits" };
+                    const limits: agents.WorkLimits = .{ .steps = 8, .time = 1.5, .cost = 0.5 };
+                    if (!std.meta.eql(request.limits, limits)) return .{ .err = "bad limits" };
                 }
                 if (request.ephemeral != request.hidden) return .{ .err = "bad flags" };
                 self.spawn_calls += 1;
@@ -21307,7 +21310,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\    assert(s1.number == nil and s1.agent == "s/1" and s1.job == nil)
             \\    local s2 = assert(ctx.spawn({ title = "task", agent = "scout", prompt = "go", cwd = "../other",
             \\      vars = { triage = { event = 7 }, skip = jig.json.null }, model = "fake/small", thinking = "low",
-            \\      limits = { steps = 8, time = 1.5 } }))
+            \\      limits = { steps = 8, time = 1.5, cost = 0.5 } }))
             \\    assert(s2.number == nil and s2.agent == "s/2" and s2.job == nil)
             \\    ctx.post({ text = "self prompt", delivery = "interrupt" })
             \\    assert(not pcall(ctx.spawn, "bad"))

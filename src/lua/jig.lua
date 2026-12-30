@@ -24,10 +24,11 @@ jig = {}
 ---@class jig.WorkLimits Limits on one period of an agent's work, from when it becomes busy until it is quiescent. When it reaches a limit, the agent stops as if by `ctx.stop`. Agents below it do not inherit the limits.
 ---@field steps? integer Maximum number of steps. A step is one model request with its reply and tool calls. Retried requests and compaction do not count.
 ---@field time? number Maximum duration in seconds.
+---@field cost? number Maximum cost in USD, including the agents below it. Models without a price do not count.
 
 ---@class jig.WorkResult How an agent's work ended.
 ---@field reason "completed"|"failed"|"stopped"|"limit"
----@field limit? "steps"|"time" The limit that ended the work. Set when `reason` is `"limit"`.
+---@field limit? "steps"|"time"|"cost" The limit that ended the work. Set when `reason` is `"limit"`.
 ---@field text string The agent's last reply, or an empty string. It can be incomplete when `reason` is not `"completed"`.
 ---@field error? string Why the work did not complete.
 
@@ -276,6 +277,7 @@ jig.tool.namespaces = {}
 
 ---@class jig.event.StepStart
 ---@field step integer The current step. The first step after the agent was quiescent is 1. `ctx.agent.limits.steps` holds the step limit, if any.
+---@field cost number USD that the agent and the agents below it spent since the agent was quiescent. `ctx.agent.limits.cost` holds the cost limit, if any.
 ---@field prompt table<string, jig.Section> System prompt sections for the step. `jig` contains Jig's own sections: lines are the base prompt and subsections are `agents`, `context`, `directory`, `docs`, `sandbox` and `skills`. After hooks run, Jig adds `tools` to `jig`.
 ---@field tools table<string, jig.event.Tool> Offered tools keyed by name. Set a tool to nil to omit it from the step. Hooks cannot add new tools.
 ---@field messages (string|jig.event.StepMessage)[] Messages appended at the tail of this step only. Never stored in history or shown in UIs. A string is a message without a name.
@@ -301,7 +303,7 @@ jig.tool.namespaces = {}
 
 ---@class jig.event.AgentQuiescent
 ---@field reason "completed"|"failed"|"stopped"|"limit" How the agent's work ended.
----@field limit? "steps"|"time" The limit that ended the work. Set when `reason` is `"limit"`.
+---@field limit? "steps"|"time"|"cost" The limit that ended the work. Set when `reason` is `"limit"`.
 
 ---@class jig.event.TurnStart
 

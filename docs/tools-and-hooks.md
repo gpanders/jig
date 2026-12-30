@@ -370,7 +370,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | --- | --- | --- |
 | `agent_spawn` | Empty | None. |
 | `turn_start` | Empty | None. |
-| `step_start` | `step`, `prompt`, `tools`, `messages` | Change `prompt`, `tools`, or `messages`. |
+| `step_start` | `step`, `cost`, `prompt`, `tools`, `messages` | Change `prompt`, `tools`, or `messages`. |
 | `tool_call` | `id`, `origin`, `name`, `args` | Return a reason or a dialog. |
 | `tool_result` | `call`, `details`, `output`, `is_error` | Change `output`, `details`, or `is_error`. |
 | `step_end` | `usage` when available | None. |
@@ -387,7 +387,7 @@ Tool hooks expose `id` when available and `origin` (`model`, `script`, or `exten
 
 A step is one model request, its reply, and any tool calls in that reply. These hooks run for steps in every agent, including child agents. Compaction requests are not steps and do not run step hooks.
 
-`step_start` runs before each step's model request. `event.prompt` maps section names to section values. Edits apply to that step only. `event.step` is the number of the current step. The first step after the agent was quiescent is 1.
+`step_start` runs before each step's model request. `event.prompt` maps section names to section values. Edits apply to that step only. `event.step` is the number of the current step. The first step after the agent was quiescent is 1. `event.cost` is the USD that the agent and the agents below it spent since then.
 
 A section is a string or a table. In a table, array elements are the section lines and string keys are nested subsections. Top-level sections render as `<section name="...">` tags. Shared `jig` subsections render first in order from most static to most dynamic (`docs`, `sandbox`, `skills`, `context`, `tools`, `agents`), followed by custom `jig` subsections sorted by name, then other top-level sections sorted by name, and finally a trailing `jig` section with `jig`'s lines and `directory`. This places the shared prefix before per-agent instructions and directory so child agents reuse the prompt cache. Other nested subsections render as Markdown headings sorted by name, one heading level deeper per level. Empty sections are omitted.
 

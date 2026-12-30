@@ -158,6 +158,8 @@ pub const WorkLimits = struct {
     steps: ?u32 = null,
     /// Seconds.
     time: ?f64 = null,
+    /// USD.
+    cost: ?f64 = null,
 };
 
 pub const AgentMeta = struct {
