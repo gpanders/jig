@@ -84,6 +84,24 @@ pub const Event = union(enum) {
     focus_out,
 };
 
+/// The events that concern the whole session and not one agent's transcript.
+const session_events = [_]protocol.Event{
+    .surface_updated,
+    .surface_removed,
+    .session_updated,
+    .selection,
+    .models,
+    .dialog_opened,
+    .dialog_closed,
+    .agent_started,
+    .agent_updated,
+    .agent_removed,
+    .job_started,
+    .job_ended,
+    .job_removed,
+    .vars,
+};
+
 /// An agent's turn state, as `running`, `idle`, `activity` and `retry`
 /// report it.
 const AgentTurn = struct {
@@ -1884,7 +1902,7 @@ pub const Tui = struct {
                     .notice => |notice| try self.showNotice(if (delivery.agent != null) feed else null, notice),
                     .messages_dropped => {
                         self.clearTranscript();
-                        for (self.workspace.feeds.items) |each| try self.requestReplay(each);
+                        for (self.workspace.feeds.items) |each| if (each.surface == null) try self.requestReplay(each);
                         self.clearJobs();
                         self.jobsChanged();
                         self.clearVars();
@@ -2109,6 +2127,7 @@ pub const Tui = struct {
                     self.clearVars();
                     try self.useVars(&self.vars, attached.snapshot.session.vars.text);
                     try self.useSnapshot(&rest);
+                    try self.subscribeSession();
                     for (self.workspace.feeds.items) |feed| if (feed.surface == null) try self.subscribe(feed);
                 },
                 .prompt_send => {
@@ -2393,6 +2412,13 @@ pub const Tui = struct {
         if (feed.failure) |text| self.gpa.free(text);
         feed.failure = if (agent_turn.failure) |text| try self.gpa.dupe(u8, text) else null;
         _ = try self.showActivity(feed);
+    }
+
+    /// Subscribes to the session's state, which also arrives when no pane shows
+    /// an agent.
+    fn subscribeSession(self: *Tui) !void {
+        const events = try self.gpa.dupe(protocol.Event, &session_events);
+        try self.enqueue(.{ .subscribe = .{ .events = events } });
     }
 
     fn subscribe(self: *Tui, feed: *Feed) !void {
@@ -9355,8 +9381,7 @@ const Harness = struct {
         try self.respond(.{ .attach = .{
             .snapshot = .{ .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } },
         } });
-        try self.respond(.ok);
-        try self.respond(.ok);
+        while (self.answered < self.sent.requests.items.len) try self.respond(.ok);
     }
 
     /// Draws a frame and returns when it changes without an event.
@@ -13213,7 +13238,15 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
         ),
     );
     try testing.expectEqualStrings("next", tui.session.?.model);
-    try testing.expectEqual(1, next.count(.subscribe));
+    try testing.expectEqual(2, next.count(.subscribe));
+    const session_wide = for (next.requests.items) |request| {
+        if (request.method == .subscribe) break request.method.subscribe;
+    } else unreachable;
+    try testing.expectEqual(null, session_wide.agent);
+    for ([_]protocol.Event{ .agent_updated, .surface_updated, .dialog_opened }) |event| {
+        try testing.expect(std.mem.findScalar(protocol.Event, session_wide.events.?, event) != null);
+    }
+    try testing.expect(std.mem.findScalar(protocol.Event, session_wide.events.?, .notice) == null);
     try testing.expectEqual(1, next.count(.replay));
     try harness.apply(.{ .replay_started = .{ .from = 0, .to = 60, .last = 60 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 0 } });
@@ -14525,11 +14558,12 @@ test "responses match requests by id out of order and ignore unknown ids" {
     try harness.key(vaxis.Key.enter);
     try tui.pane.editor.insert("b");
     try harness.key(vaxis.Key.enter);
-    const requests = harness.sent.requests.items;
+    const all = harness.sent.requests.items;
+    const requests = all[all.len - 2 ..];
 
-    try harness.apply(.{ .response = .{ .id = requests[4].id, .outcome = .{ .err = .{ .code = .refused } } } });
+    try harness.apply(.{ .response = .{ .id = requests[1].id, .outcome = .{ .err = .{ .code = .refused } } } });
     try harness.apply(.{ .response = .{ .id = 999, .outcome = .{ .result = .prompt_send } } });
-    try harness.apply(.{ .response = .{ .id = requests[3].id, .outcome = .{ .result = .prompt_send } } });
+    try harness.apply(.{ .response = .{ .id = requests[0].id, .outcome = .{ .result = .prompt_send } } });
 
     try testing.expectEqualStrings("b", tui.pane.editor.slice());
     try testing.expectEqual(0, tui.pane.feed.queued.items.len);
