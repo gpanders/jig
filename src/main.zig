@@ -888,6 +888,7 @@ test {
     _ = @import("tui/view/selection.zig");
     _ = @import("tui/view/body.zig");
     _ = @import("tui/view/sections.zig");
+    _ = @import("tui/view/box.zig");
     _ = @import("tui/view/tool.zig");
     _ = @import("tui/view/transcript.zig");
     _ = @import("tui/view/Memo.zig");

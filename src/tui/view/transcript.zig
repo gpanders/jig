@@ -27,6 +27,7 @@ const Look = tui_options.Look;
 const ui_spinner = @import("../spinner.zig");
 const syntax = @import("../text/syntax.zig");
 const transcripts = @import("../transcript.zig");
+const view_box = @import("box.zig");
 const CopyButton = @import("copy_button.zig");
 const gutters = @import("gutter.zig");
 const view_markdown = @import("markdown.zig");
@@ -1328,7 +1329,7 @@ const Item = struct {
                             .theme = self.theme,
                             .languages = self.languages(),
                             .sources = self.sources,
-                            .diff_bg = view_tool.diffBg(self.theme, self.palette),
+                            .diff_bg = view_box.diffBg(self.theme, self.palette),
                             .place = place,
                             .pictures = disp.pictures,
                             .visuals = .{
@@ -1416,7 +1417,7 @@ const Item = struct {
         const rows = if (self.look.open_call_rows == 0)
             0
         else
-            @min(self.look.open_call_rows, view_tool.max_box_height);
+            @min(self.look.open_call_rows, view_box.max_height);
         for (user.attachments, 0..) |*att, att_index| {
             const row = try arena.create(UserAttachmentRow);
             row.* = .{
@@ -1545,7 +1546,7 @@ const UserAttachmentRow = struct {
                 try segs.append(arena, .{ .text = " \u{b7} ", .style = self.theme.decoration });
             }
             const muted = self.theme.role(.muted);
-            const one = try view_tool.oneLineBlock(arena, self.att.summary);
+            const one = try view_box.oneLine(arena, self.att.summary);
             if (one.runs.len > 0) {
                 try segs.appendSlice(arena, try view_text.segmentsOfBase(arena, one, self.theme, muted));
             } else {
@@ -1605,9 +1606,9 @@ const UserAttachmentRow = struct {
         var used: usize = if (att_icon != null) 3 else 0;
         used += ctx.stringWidth(expander.text) + ctx.stringWidth(collapse_seg.text);
         const room = @as(usize, width) -| used -| if (summary_w > 0) summary_w + 2 else 0;
-        var fitted = view_tool.fitText(ctx, self.att.display, room);
+        var fitted = view_box.fit(ctx, self.att.display, room);
         const cut = fitted.len < self.att.display.len;
-        if (cut and room > 0) fitted = view_tool.fitText(ctx, self.att.display, room -| 1);
+        if (cut and room > 0) fitted = view_box.fit(ctx, self.att.display, room -| 1);
         try segs.append(arena, .{ .text = fitted, .style = self.theme.reference });
         if (cut and room > 0) try segs.append(arena, .{ .text = "…", .style = self.theme.decoration });
         var title_end: usize = if (att_icon != null) 3 else 0;
@@ -1751,13 +1752,13 @@ const UserAttachmentBox = struct {
 
     fn draw(self: *UserAttachmentBox, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const width = ctx.max.width orelse ctx.min.width;
-        if (width <= view_tool.box_columns) return vxfw.Surface.empty(self.widget());
-        const inner = width - view_tool.box_columns;
+        if (width <= view_box.columns) return vxfw.Surface.empty(self.widget());
+        const inner = width - view_box.columns;
         const body = try self.layoutBody(ctx, inner);
-        const cap: u16 = if (self.rows == 0) view_tool.max_box_height else self.rows;
+        const cap: u16 = if (self.rows == 0) view_box.max_height else self.rows;
         self.taller = self.rows > 0 and body.size.height > cap;
         const requested = if (self.full) body.size.height else @min(body.size.height, cap);
-        const visible = @min(requested, view_tool.max_box_height -| 2);
+        const visible = @min(requested, view_box.max_height -| 2);
         const height = body.size.height;
         self.visible = visible;
         self.max = height -| visible;
@@ -1767,12 +1768,12 @@ const UserAttachmentBox = struct {
         var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 10);
         children.appendAssumeCapacity(.{
             .origin = .{ .row = 0, .col = 0 },
-            .surface = try view_tool.drawBoxLine(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style),
+            .surface = try view_box.line(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style),
         });
         if (visible > 0) {
             children.appendAssumeCapacity(.{
                 .origin = .{ .row = 1, .col = 0 },
-                .surface = try view_tool.drawLeftBorder(ctx.arena, visible, style),
+                .surface = try view_box.leftBorder(ctx.arena, visible, style),
             });
         }
         const clipped = try ctx.arena.dupe(vxfw.SubSurface, &.{
@@ -1782,16 +1783,16 @@ const UserAttachmentBox = struct {
             .origin = .{ .row = 1, .col = 1 },
             .surface = selections.clip(.{ .width = width - 2, .height = visible }, clipped),
         });
-        const strip_col = width - 1 - view_tool.box_strip_columns;
+        const strip_col = width - 1 - view_box.strip_columns;
         const strip = try vxfw.Surface.init(
             ctx.arena,
-            view_tool.boxDecoration(),
-            .{ .width = view_tool.box_strip_columns, .height = visible },
+            view_box.decoration,
+            .{ .width = view_box.strip_columns, .height = visible },
         );
         children.appendAssumeCapacity(.{ .origin = .{ .row = 1, .col = strip_col }, .surface = strip });
         children.appendAssumeCapacity(.{
             .origin = .{ .row = 1, .col = width - 1 },
-            .surface = try view_tool.drawRightBorder(
+            .surface = try view_box.rightBorder(
                 ctx,
                 visible,
                 height,
@@ -1806,7 +1807,7 @@ const UserAttachmentBox = struct {
         if (visible > 0 and self.att.raw_text.len > 0) {
             children.appendAssumeCapacity(try self.drawCopyButton(ctx, strip_col));
         }
-        const bot_line = try view_tool.drawBoxLine(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style);
+        const bot_line = try view_box.line(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style);
         children.appendAssumeCapacity(.{ .origin = .{ .row = 1 + visible, .col = 0 }, .surface = bot_line });
         try self.drawFooter(ctx, &children, bot_line, 1 + visible);
         return .{
@@ -1878,7 +1879,7 @@ const UserAttachmentBox = struct {
                     .theme = self.theme,
                     .languages = self.languages,
                     .sources = self.sources,
-                    .diff_bg = view_tool.diffBg(self.theme, self.palette),
+                    .diff_bg = view_box.diffBg(self.theme, self.palette),
                     .visuals = .{
                         .icons = self.icons,
                         .diagrams = self.diagrams,
@@ -1911,7 +1912,7 @@ const UserAttachmentBox = struct {
                 self.att.rendered.block,
                 self.att.rendered.tokens,
                 self.theme,
-                view_tool.diffBg(self.theme, self.palette),
+                view_box.diffBg(self.theme, self.palette),
             )) |styled| return styled;
         }
         return textWidget(arena, self.att.raw_text, self.theme.role(.normal), true);
@@ -1962,7 +1963,7 @@ const UserAttachmentBox = struct {
             } else null) |toggle| {
                 const tw: u16 = @intCast(ctx.stringWidth(toggle));
                 const col = right_end - tw;
-                view_tool.writeBorderLabel(border, col, toggle, muted);
+                view_box.writeLabel(border, col, toggle, muted);
                 try children.append(ctx.arena, .{
                     .origin = .{ .row = row, .col = col },
                     .surface = .{
@@ -1980,7 +1981,7 @@ const UserAttachmentBox = struct {
         const remaining = right_end -| 2;
         if (raw_w <= remaining) {
             const col = right_end - raw_w;
-            view_tool.writeBorderLabel(border, col, raw_label, self.theme.role(.hint));
+            view_box.writeLabel(border, col, raw_label, self.theme.role(.hint));
             try children.append(ctx.arena, .{
                 .origin = .{ .row = row, .col = col },
                 .surface = .{
@@ -1997,7 +1998,7 @@ const UserAttachmentBox = struct {
             if (trimmed.len > 0) {
                 const lines = std.mem.countScalar(u8, trimmed, '\n') + 1;
                 const count = try ctx.arena.print(" {d} {s} ", .{ lines, if (lines == 1) "line" else "lines" });
-                if (count.len < right_end -| 2) view_tool.writeBorderLabel(border, 2, count, muted);
+                if (count.len < right_end -| 2) view_box.writeLabel(border, 2, count, muted);
             }
         }
     }

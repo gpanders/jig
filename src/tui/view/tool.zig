@@ -21,6 +21,7 @@ const Look = @import("../options.zig").Look;
 const syntax = @import("../text/syntax.zig");
 const transcripts = @import("../transcript.zig");
 const body_view = @import("body.zig");
+const view_box = @import("box.zig");
 const CopyButton = @import("copy_button.zig");
 const gutters = @import("gutter.zig");
 const keycaps = @import("keycaps.zig");
@@ -95,7 +96,7 @@ pub fn widget(
                 .palette = options.palette,
                 .place = options.place,
             },
-            .rows = if (options.rows == 0) 0 else @min(options.rows, max_box_height),
+            .rows = if (options.rows == 0) 0 else @min(options.rows, view_box.max_height),
             .scroll = tool.scroll,
             .full = tool.full or options.whole or options.rows == 0,
             .scope = options.scope,
@@ -191,17 +192,17 @@ const Framed = struct {
         const top = head.size.height;
         children.appendAssumeCapacity(.{
             .origin = .{ .row = top, .col = 0 },
-            .surface = try Region.line(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style),
+            .surface = try view_box.line(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style),
         });
         const body_row = top + 1;
         if (body.size.height > 0) {
-            try Region.sides(ctx.arena, &children, width, body_row, body.size.height, style);
+            try view_box.sides(ctx.arena, &children, width, body_row, body.size.height, style);
             children.appendAssumeCapacity(.{ .origin = .{ .row = body_row, .col = 2 }, .surface = body });
         }
         const bottom = body_row + body.size.height;
         children.appendAssumeCapacity(.{
             .origin = .{ .row = bottom, .col = 0 },
-            .surface = try Region.line(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style),
+            .surface = try view_box.line(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style),
         });
         return .{
             .size = .{ .width = width, .height = bottom + 1 },
@@ -211,85 +212,6 @@ const Framed = struct {
         };
     }
 };
-
-pub const box_strip_columns = Region.strip_columns;
-pub const box_columns = Region.columns;
-pub const max_box_height: u16 = std.math.maxInt(u16) - 2;
-
-pub fn drawBoxLine(
-    arena: std.mem.Allocator,
-    width: u16,
-    parts: [3][]const u8,
-    style: vaxis.Style,
-) std.mem.Allocator.Error!vxfw.Surface {
-    return Region.line(arena, width, parts, style);
-}
-
-pub fn drawLeftBorder(
-    arena: std.mem.Allocator,
-    visible: u16,
-    style: vaxis.Style,
-) std.mem.Allocator.Error!vxfw.Surface {
-    const left_side = try vxfw.Surface.init(arena, Region.decoration, .{ .width = 1, .height = visible });
-    @memset(left_side.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
-    return left_side;
-}
-
-pub fn drawRightBorder(
-    ctx: vxfw.DrawContext,
-    visible: u16,
-    height: u16,
-    scroll: u16,
-    max_scroll: u32,
-    theme: *const Theme,
-    icons: ?*tui_icons.Icons,
-    palette: *const vaxis.Palette,
-    style: vaxis.Style,
-) std.mem.Allocator.Error!vxfw.Surface {
-    var bar = try vxfw.Surface.init(ctx.arena, Region.decoration, .{ .width = 1, .height = visible });
-    @memset(bar.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
-    if (visible > 0 and max_scroll > 0) {
-        const thumb = Region.thumbOf(visible, height, scroll);
-        const painted = if (icons) |cache|
-            try tui_icons.paintScrollbar(
-                ctx.arena,
-                cache,
-                palette,
-                ctx.cell_size,
-                &bar,
-                0,
-                thumb.top,
-                thumb.len,
-                theme.scrollbar,
-                false,
-            )
-        else
-            false;
-        if (!painted) {
-            @memset(bar.buffer[thumb.top..][0..thumb.len], .{
-                .char = .{ .grapheme = "\u{2503}", .width = 1 },
-                .style = theme.scrollbar,
-            });
-        }
-    }
-    return bar;
-}
-
-pub fn writeBorderLabel(surface: vxfw.Surface, col: u16, label: []const u8, style: vaxis.Style) void {
-    Region.writeOn(surface, col, label, style);
-}
-
-pub fn fitText(ctx: vxfw.DrawContext, text_in: []const u8, columns: usize) []const u8 {
-    return fit(ctx, text_in, columns);
-}
-
-pub fn oneLineBlock(arena: std.mem.Allocator, block: Block) std.mem.Allocator.Error!Block {
-    return oneLine(arena, block);
-}
-
-pub fn boxDecoration() vxfw.Widget {
-    return Region.decoration;
-}
 
 /// Visible row slice of a boxed body: starting row offset and count.
 pub const Scrolled = struct {
@@ -359,7 +281,7 @@ const Body = struct {
             .theme = self.theme,
             .languages = self.languages,
             .sources = self.sources,
-            .diff_bg = diffBg(self.theme, self.palette),
+            .diff_bg = view_box.diffBg(self.theme, self.palette),
             .place = self.place,
             .visuals = self.visuals(),
         };
@@ -398,7 +320,7 @@ const Body = struct {
                     tool.call_expanded,
                     tool.call_tokens,
                     theme,
-                    diffBg(theme, self.palette),
+                    view_box.diffBg(theme, self.palette),
                 )) |call| try out.append(arena, call);
             } else if (longCall(tool)) {
                 // The row shows only the first line of a long call.
@@ -441,7 +363,7 @@ const Body = struct {
                         tool.expanded,
                         tool.tokens,
                         theme,
-                        diffBg(theme, self.palette),
+                        view_box.diffBg(theme, self.palette),
                     )) |expanded| try out.append(arena, expanded);
                     for (tool.pictures) |picture| {
                         if (picture.hidden) continue;
@@ -481,25 +403,6 @@ const Body = struct {
         ));
     }
 };
-
-/// The tints behind added and removed lines of a diff.
-pub fn diffBg(theme: *const Theme, palette: *const vaxis.Palette) view_text.DiffBg {
-    const bg = tui_icons.colorToRgb(tui_icons.styleBackground(theme.role(.normal), palette), palette);
-    const add = tui_icons.colorToRgb(tui_icons.styleForeground(theme.role(.added), palette), palette);
-    const rem = tui_icons.colorToRgb(tui_icons.styleForeground(theme.role(.removed), palette), palette);
-    return .{
-        .added = .{ .rgb = blendRgb(bg, add) },
-        .removed = .{ .rgb = blendRgb(bg, rem) },
-    };
-}
-
-fn blendRgb(bg: [3]u8, fg: [3]u8) [3]u8 {
-    return .{
-        @intCast((@as(u16, bg[0]) * 5 + fg[0]) / 6),
-        @intCast((@as(u16, bg[1]) * 5 + fg[1]) / 6),
-        @intCast((@as(u16, bg[2]) * 5 + fg[2]) / 6),
-    };
-}
 
 /// The row of an open call over its body. The body is laid out first, so
 /// the row can show whether the body is taller than its limit.
@@ -674,12 +577,6 @@ const Region = struct {
     /// The row of the box where the body starts, from the last layout.
     start: u16 = 1,
 
-    /// The columns between the body and the right border, which hold the copy
-    /// buttons.
-    const strip_columns = CopyButton.icon_cols + 1;
-    /// The columns of the box, its left padding, and the strip.
-    const columns = 3 + strip_columns;
-
     fn widget(self: *const Region) vxfw.Widget {
         return .{
             .userdata = @constCast(self),
@@ -731,8 +628,8 @@ const Region = struct {
     fn draw(self: *Region, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const plain: vxfw.Widget = .{ .userdata = self, .drawFn = typeErasedDrawFn };
         const width = ctx.max.width orelse return vxfw.Surface.empty(plain);
-        if (width <= columns) return vxfw.Surface.empty(plain);
-        const inner = width - columns;
+        if (width <= view_box.columns) return vxfw.Surface.empty(plain);
+        const inner = width - view_box.columns;
         const tool = self.body.tool;
         const shows_call = tool.call_expanded.runs.len > 0 or tool.call_sections.len > 0 or longCall(tool);
         const call = if (shows_call)
@@ -745,7 +642,7 @@ const Region = struct {
         const height: u32 = @as(u32, above) + result.size.height;
         if (height == 0) return vxfw.Surface.empty(plain);
         self.max = 0;
-        const cap: u16 = if (self.rows == 0) max_box_height else self.rows;
+        const cap: u16 = if (self.rows == 0) view_box.max_height else self.rows;
         if (above > 0 and result.size.height > 0) {
             const call_max: u16 = cap -| @min(result.size.height, cap / 2);
             const call_visible: u16 = if (self.full) above else @min(above, call_max);
@@ -812,14 +709,14 @@ const Region = struct {
         body_kind: transcripts.ToolResult.Part,
     ) std.mem.Allocator.Error!vxfw.Surface {
         const style = self.theme.decoration;
-        const strip_col = width - 1 - strip_columns;
+        const strip_col = width - 1 - view_box.strip_columns;
         var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 15);
-        const top_line = try line(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style);
+        const top_line = try view_box.line(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style);
         children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = top_line });
         var row: u16 = 1;
         if (head) |part| {
-            const head_visible = @min(part.visible, max_box_height -| 3);
-            try sides(ctx.arena, &children, width, row, head_visible, style);
+            const head_visible = @min(part.visible, view_box.max_height -| 3);
+            try view_box.sides(ctx.arena, &children, width, row, head_visible, style);
             if (head_visible < part.surface.size.height) {
                 const clipped_head = try ctx.arena.dupe(vxfw.SubSurface, &.{
                     .{ .origin = .{ .row = 0, .col = 1 }, .surface = part.surface },
@@ -837,19 +734,19 @@ const Region = struct {
                 }
             }
             row += head_visible;
-            const mid_line = try line(ctx.arena, width, .{ "\u{251c}", "\u{2500}", "\u{2524}" }, style);
+            const mid_line = try view_box.line(ctx.arena, width, .{ "\u{251c}", "\u{2500}", "\u{2524}" }, style);
             if (head_visible < part.surface.size.height) {
                 const hidden = part.surface.size.height - head_visible;
                 const label = try ctx.arena.print(" {d} more {s} ", .{
                     hidden,
                     if (hidden == 1) "line" else "lines",
                 });
-                if (label.len < width -| 4) writeOn(mid_line, 2, label, self.theme.role(.muted));
+                if (label.len < width -| 4) view_box.writeLabel(mid_line, 2, label, self.theme.role(.muted));
             }
             children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 0 }, .surface = mid_line });
             row += 1;
         }
-        const visible = @min(requested_visible, max_box_height -| (row + 1));
+        const visible = @min(requested_visible, view_box.max_height -| (row + 1));
         const height = body.size.height;
         self.visible = visible;
         self.max = height -| visible;
@@ -859,12 +756,25 @@ const Region = struct {
         });
         self.start = row;
         if (visible > 0) {
-            const left_side = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = visible });
-            @memset(left_side.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
+            const left_side = try view_box.leftBorder(ctx.arena, visible, style);
             children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 0 }, .surface = left_side });
         }
-        var strip = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = strip_columns, .height = visible });
-        const bar = try self.rightBorder(ctx, visible, height, scroll, style);
+        var strip = try vxfw.Surface.init(
+            ctx.arena,
+            view_box.decoration,
+            .{ .width = view_box.strip_columns, .height = visible },
+        );
+        const bar = try view_box.rightBorder(
+            ctx,
+            visible,
+            height,
+            scroll,
+            self.max,
+            self.theme,
+            self.icons,
+            self.palette,
+            style,
+        );
         try paintDiffMargins(
             ctx.arena,
             &children,
@@ -872,7 +782,7 @@ const Region = struct {
             scroll,
             visible,
             row,
-            diffBg(self.theme, self.palette),
+            view_box.diffBg(self.theme, self.palette),
             &strip,
         );
         children.appendAssumeCapacity(.{
@@ -887,7 +797,7 @@ const Region = struct {
                 children.appendAssumeCapacity(button);
             }
         }
-        const bot_line = try line(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style);
+        const bot_line = try view_box.line(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style);
         children.appendAssumeCapacity(.{ .origin = .{ .row = row + visible, .col = 0 }, .surface = bot_line });
         if (self.taller) try self.footer(ctx, &children, bot_line, row + visible);
         return .{
@@ -896,17 +806,6 @@ const Region = struct {
             .buffer = &.{},
             .children = children.items,
         };
-    }
-
-    fn rightBorder(
-        self: *const Region,
-        ctx: vxfw.DrawContext,
-        visible: u16,
-        height: u16,
-        scroll: u16,
-        style: vaxis.Style,
-    ) std.mem.Allocator.Error!vxfw.Surface {
-        return drawRightBorder(ctx, visible, height, scroll, self.max, self.theme, self.icons, self.palette, style);
     }
 
     /// Copy button for `part` in the strip on row `row` of the box.
@@ -956,21 +855,13 @@ const Region = struct {
         } else return;
         const toggle_width: u16 = @intCast(ctx.stringWidth(toggle));
         const toggle_col = border.size.width - 2 - toggle_width;
-        writeOn(border, toggle_col, toggle, muted);
+        view_box.writeLabel(border, toggle_col, toggle, muted);
         if (self.place) |place| children.appendAssumeCapacity(
             try Button.at(ctx.arena, place, .toggle_full, .{ .row = row, .col = toggle_col }, toggle_width),
         );
         const lines = lineCount(self.body.tool) orelse return;
         const count = try ctx.arena.print(" {d} {s} ", .{ lines, if (lines == 1) "line" else "lines" });
-        if (count.len + toggle_width < room) writeOn(border, 2, count, muted);
-    }
-
-    fn writeOn(surface: vxfw.Surface, col: u16, label: []const u8, style: vaxis.Style) void {
-        var at: usize = col;
-        var it = std.unicode.Utf8View.initUnchecked(label).iterator();
-        while (it.nextCodepointSlice()) |grapheme| : (at += 1) {
-            surface.buffer[at] = .{ .char = .{ .grapheme = grapheme, .width = 1 }, .style = style };
-        }
+        if (count.len + toggle_width < room) view_box.writeLabel(border, 2, count, muted);
     }
 
     /// Shown output line count, or null for a diff or empty output.
@@ -995,7 +886,7 @@ const Region = struct {
     ) std.mem.Allocator.Error!void {
         if (visible == 0) return;
         var has_tint = false;
-        var left = try vxfw.Surface.init(arena, decoration, .{ .width = 1, .height = visible });
+        var left = try vxfw.Surface.init(arena, view_box.decoration, .{ .width = 1, .height = visible });
         for (0..visible) |r| {
             const body_row = scroll + @as(u16, @intCast(r));
             const cell = surfaceCellAt(body, 0, body_row) orelse continue;
@@ -1004,7 +895,9 @@ const Region = struct {
             if (!is_diff) continue;
             has_tint = true;
             left.buffer[r] = .{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .bg = cell.style.bg } };
-            for (strip.buffer[r * strip_columns ..][0..strip_columns]) |*blank| blank.style.bg = cell.style.bg;
+            for (strip.buffer[r * view_box.strip_columns ..][0..view_box.strip_columns]) |*blank| {
+                blank.style.bg = cell.style.bg;
+            }
         }
         if (has_tint) out.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 1 }, .surface = left });
     }
@@ -1023,57 +916,6 @@ const Region = struct {
             if (surfaceCellAt(child.surface, @intCast(rx), @intCast(ry))) |inner| found = inner;
         }
         return found;
-    }
-
-    /// The left and right sides of a part of the box, `height` rows from `row`.
-    fn sides(
-        arena: std.mem.Allocator,
-        out: *std.ArrayList(vxfw.SubSurface),
-        width: u16,
-        row: u16,
-        height: u16,
-        style: vaxis.Style,
-    ) std.mem.Allocator.Error!void {
-        const side = try vxfw.Surface.init(arena, decoration, .{ .width = 1, .height = height });
-        @memset(side.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
-        out.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 0 }, .surface = side });
-        out.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = width - 1 }, .surface = side });
-    }
-
-    const decoration_tag: u8 = 0;
-    const decoration: vxfw.Widget = .{ .userdata = @constCast(&decoration_tag), .drawFn = drawNothing };
-
-    fn drawNothing(_: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        return .{ .size = .{}, .widget = decoration, .buffer = &.{}, .children = &.{} };
-    }
-
-    /// A row of `width` that starts, fills and ends with `parts`.
-    fn line(
-        arena: std.mem.Allocator,
-        width: u16,
-        parts: [3][]const u8,
-        style: vaxis.Style,
-    ) std.mem.Allocator.Error!vxfw.Surface {
-        const surface = try vxfw.Surface.init(arena, decoration, .{ .width = width, .height = 1 });
-        for (surface.buffer, 0..) |*cell, col| {
-            const part = if (col == 0) parts[0] else if (col == width - 1) parts[2] else parts[1];
-            cell.* = .{ .char = .{ .grapheme = part, .width = 1 }, .style = style };
-        }
-        return surface;
-    }
-
-    /// The rows of the box that mark the `visible` rows from `scroll` of
-    /// `height` rows.
-    fn thumbOf(visible: u16, height: u16, scroll: u16) struct { top: u16, len: u16 } {
-        std.debug.assert(visible > 0);
-        std.debug.assert(height > visible);
-        std.debug.assert(scroll <= height - visible);
-        const len: u16 = @intCast(
-            @max(1, std.math.divCeil(u32, @as(u32, visible) * visible, height) catch unreachable),
-        );
-        const max: u32 = height - visible;
-        const top: u16 = @intCast((2 * @as(u32, scroll) * (visible - len) + max) / (2 * max));
-        return .{ .top = top, .len = len };
     }
 };
 
@@ -1169,7 +1011,7 @@ const Header = struct {
                 if (tool.progress_display.text.len > 0) {
                     try summary_segments.appendSlice(
                         arena,
-                        try segmentsOfBase(arena, try oneLine(arena, tool.progress_display), theme, row_style),
+                        try segmentsOfBase(arena, try view_box.oneLine(arena, tool.progress_display), theme, row_style),
                     );
                 } else if (tool.progress.len > 0) {
                     try summary_segments.append(arena, .{
@@ -1241,7 +1083,7 @@ const Header = struct {
         } else {
             try summary_segments.appendSlice(
                 arena,
-                try segmentsOfBase(arena, try oneLine(arena, tool.summary), theme, theme.role(.muted)),
+                try segmentsOfBase(arena, try view_box.oneLine(arena, tool.summary), theme, theme.role(.muted)),
             );
             if (!tool.job_running) if (tool.elapsed_ms) |elapsed_ms| if (elapsed_ms >= 50) {
                 if (summary_segments.items.len > 0) {
@@ -1262,7 +1104,7 @@ const Header = struct {
                     }
                     try summary_segments.appendSlice(
                         arena,
-                        try segmentsOfBase(arena, try oneLine(arena, tool.progress_display), theme, row_style),
+                        try segmentsOfBase(arena, try view_box.oneLine(arena, tool.progress_display), theme, row_style),
                     );
                 } else if (tool.progress.len > 0) {
                     if (summary_segments.items.len > 0) {
@@ -1356,10 +1198,10 @@ const Header = struct {
         const room = @as(usize, width) -| used -| if (summary_width > 0) summary_width + 2 else 0;
 
         var call_width: usize = 0;
-        const call = try oneLine(arena, tool.call);
+        const call = try view_box.oneLine(arena, tool.call);
         const call_start = segments.items.len;
         for (try segmentsOfBase(arena, call, theme, row_style)) |segment| {
-            const fitted = fit(ctx, segment.text, room -| call_width);
+            const fitted = view_box.fit(ctx, segment.text, room -| call_width);
             if (fitted.len == 0) break;
             try segments.append(arena, .{
                 .text = fitted,
@@ -1378,7 +1220,7 @@ const Header = struct {
                     call_width -= last_width;
                     _ = segments.pop();
                 } else {
-                    last.text = fit(ctx, last.text, last_width - over);
+                    last.text = view_box.fit(ctx, last.text, last_width - over);
                     call_width -= last_width - ctx.stringWidth(last.text);
                 }
             }
@@ -1468,37 +1310,6 @@ fn appendAgentLine(
     if (tool.agent_line.len == 0) return;
     if (segments.items.len > 0) try segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
     try segments.append(arena, .{ .text = tool.agent_line, .style = theme.role(.muted) });
-}
-
-fn oneLine(arena: std.mem.Allocator, block: Block) std.mem.Allocator.Error!Block {
-    const end = std.mem.findScalar(u8, block.text, '\n') orelse return block;
-    var runs: std.ArrayList(Block.Run) = .empty;
-    for (block.runs) |run| {
-        if (run.start >= end) break;
-        try runs.append(
-            arena,
-            .{ .start = run.start, .len = @min(run.len, @as(u32, @intCast(end)) - run.start), .style = run.style },
-        );
-    }
-    return .{ .text = block.text[0..end], .runs = runs.items };
-}
-
-/// The longest start of `text` that is at most `columns` wide.
-fn fit(ctx: vxfw.DrawContext, text_in: []const u8, columns: usize) []const u8 {
-    if (ctx.stringWidth(text_in) <= columns) {
-        return text_in;
-    }
-    var iterator = ctx.graphemeIterator(text_in);
-    var width: usize = 0;
-    var end: usize = 0;
-    while (iterator.next()) |grapheme| {
-        const bytes = grapheme.bytes(text_in);
-        const next = width + ctx.stringWidth(bytes);
-        if (next > columns) break;
-        width = next;
-        end = grapheme.start + grapheme.len;
-    }
-    return text_in[0..end];
 }
 
 fn context(arena: std.mem.Allocator) vxfw.DrawContext {
@@ -1944,7 +1755,7 @@ test "the footer of a cut off body shows its line count and toggles its full hei
     });
     const diff = try (try widget(arena, tool, &themes.default, 0, .{ .place = place, .rows = 4 })).draw(bounds);
     try testing.expectEqualStrings("\u{251c}", cellAt(diff, 0, 3).?.char.grapheme);
-    try testing.expectEqual(diffBg(&themes.default, &.{}).removed, cellAt(diff, 1, 4).?.style.bg);
+    try testing.expectEqual(view_box.diffBg(&themes.default, &.{}).removed, cellAt(diff, 1, 4).?.style.bg);
     try testing.expectEqualStrings(
         "\u{2570}───────────────── show all \u{2195} ─\u{256f}",
         try rowText(arena, diff, diff.size.height - 1),
@@ -2711,7 +2522,7 @@ test "diff lines tint the full box interior and keep an unbroken left border" {
     const surface = try w.draw(
         context(arena).withConstraints(.{ .width = width, .height = 0 }, .{ .width = width, .height = null }),
     );
-    const expected = diffBg(default_theme, &.{});
+    const expected = view_box.diffBg(default_theme, &.{});
 
     try testing.expectEqual(@as(u16, 7), surface.size.height);
     for (2..6) |r| {
@@ -2762,7 +2573,7 @@ test "diff lines tint the full box interior and keep an unbroken left border" {
         }),
         .tokens = &.{ null, null, null, .keyword, null },
     };
-    const rgb_expected = diffBg(&rgb_theme, &.{});
+    const rgb_expected = view_box.diffBg(&rgb_theme, &.{});
     const rgb_surf = try (try widget(arena, &highlighted, &rgb_theme, 0, .{})).draw(
         context(arena).withConstraints(.{ .width = width, .height = 0 }, .{ .width = width, .height = null }),
     );
