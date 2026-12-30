@@ -45,6 +45,8 @@ const assert = std.debug.assert;
 const Peer = connection.Peer;
 const Tree = agent_tree.Tree(*Node);
 
+const log = std.log.scoped(.core);
+
 const Loop = @This();
 
 core: *Core,
@@ -131,6 +133,7 @@ idle_timer: IdleTimer = .{},
 quiescent_grace: GraceTimer = .{},
 /// Fires at the earliest time limit of an agent's work.
 work_timer: GraceTimer = .{},
+idle_limit_timer: GraceTimer = .{},
 /// How many agents in the tree leave it when their work ends.
 ephemeral_agents: u32 = 0,
 /// The highest agent number that `Journal.saveAgentNumber` saved.
@@ -1816,6 +1819,7 @@ pub fn main(core: *Core, root: *Session) void {
         self.unloadQuiescent();
         self.removeEphemeral();
         self.maybeReclaimReload();
+        self.syncIdleLimit();
         const queues = .{ .requests = &core.inbox, .events = &core.events };
         const taken = core.doorbell.select(core.io, queues) catch |err| switch (err) {
             error.Canceled => unreachable,
@@ -2177,6 +2181,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.onWarmPinged(pinged);
             },
             .idle_compress_fired => |fired| self.onIdleCompressFired(fired.generation),
+            .idle_limit_passed => |generation| self.onIdleLimitPassed(generation),
         }
         if (self.wait_progress_dirty) self.flushWaitProgress();
         if (self.restart_pending) self.tryPendingRestart();
@@ -2188,6 +2193,7 @@ pub fn main(core: *Core, root: *Session) void {
     self.disarmCacheWarm();
     self.disarmIdleCompress();
     self.disarmWorkTimer();
+    self.disarmIdleLimit();
     self.disarmQuiescentGrace();
     self.warm_workers.await(core.io);
     self.idle_group.cancel(core.io);
@@ -2228,6 +2234,7 @@ fn shouldContinue(self: *Loop) bool {
     if (self.warmer.cancel != null) self.disarmCacheWarm();
     if (self.idle_timer.cancel != null) self.disarmIdleCompress();
     if (self.work_timer.cancel != null) self.disarmWorkTimer();
+    self.disarmIdleLimit();
     if (!self.quiescent_workers.idle()) self.armQuiescentGrace();
     if (self.anyRuns() or self.functions > 0 or self.deliveries > 0 or
         !self.workers.idle() or !self.warm_workers.idle() or !self.quiescent_workers.idle())
@@ -4672,6 +4679,7 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     next_vars.setChanged(.{ .ctx = core, .notify = Core.published });
     self.flushVars(self.rootAgent());
     core.setSettings(ready.compaction, ready.limits, ready.lua);
+    self.disarmIdleLimit();
     self.disarmCacheWarm();
     switch (self.rootAgent().session.state) {
         .owned => |session| session.clearLastPrompt(),
@@ -5018,6 +5026,7 @@ fn restart(self: *Loop) void {
     self.disarmCacheWarm();
     self.disarmIdleCompress();
     self.disarmWorkTimer();
+    self.disarmIdleLimit();
     const grace_running = self.quiescent_grace.cancel != null;
     self.disarmQuiescentGrace();
     self.warm_workers.await(self.core.io);
@@ -6914,6 +6923,54 @@ fn syncWorkTimer(self: *Loop) void {
         return self.sendNotice(.err, failed);
     };
     self.work_timer.cancel = cancel;
+}
+
+fn disarmIdleLimit(self: *Loop) void {
+    const cancel = self.idle_limit_timer.cancel orelse return;
+    self.idle_limit_timer.generation +%= 1;
+    cancel.cancel(self.core.io);
+    cancel.release(self.core.gpa);
+    self.idle_limit_timer.cancel = null;
+}
+
+/// Whether no UI is attached and no turn, job, queued prompt, or dialog is active.
+fn mayEndIdle(self: *Loop) bool {
+    return !self.ending and !self.tree.stopping and !self.restart_pending and
+        self.clients.uis.items.len == 0 and
+        self.open_dialogs.open.items.len == 0 and
+        !self.busy();
+}
+
+/// Starts the idle limit's timer when the session becomes idle, and clears it
+/// when the session is not idle.
+fn syncIdleLimit(self: *Loop) void {
+    if (!self.mayEndIdle()) return self.disarmIdleLimit();
+    if (self.idle_limit_timer.cancel != null) return;
+    const core = self.core;
+    const limit = core.currentLimits().idle orelse return;
+    const cancel = Core.WarmCancel.create(core.gpa) catch return;
+    self.idle_group.concurrent(core.io, Core.idleLimitWorker, .{
+        core,
+        self.idle_limit_timer.generation,
+        limit,
+        cancel,
+    }) catch {
+        cancel.release(core.gpa);
+        cancel.release(core.gpa);
+        return;
+    };
+    self.idle_limit_timer.cancel = cancel;
+}
+
+/// Ends the core, unless a function, a worker, or an attach is in progress.
+/// The timer then starts again.
+fn onIdleLimitPassed(self: *Loop, generation: u64) void {
+    if (generation != self.idle_limit_timer.generation) return;
+    self.disarmIdleLimit();
+    if (!self.mayEndIdle() or !self.allQuiescent()) return;
+    log.info("the session was idle for its limit and stops", .{});
+    self.stop();
+    self.core.end();
 }
 
 /// Resolves the reply of `agent`, which is quiescent.

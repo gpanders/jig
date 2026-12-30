@@ -1566,10 +1566,7 @@ pub const Host = struct {
                         arena,
                         self.given(state, ?lua.Named(ServerFields), index) orelse .{},
                     ),
-                    agents.Limits => limits: {
-                        const fields = self.given(state, ?LimitFields, index) orelse LimitFields{};
-                        break :limits .{ .depth = fields.depth, .agents = fields.agents, .jobs = fields.jobs };
-                    },
+                    agents.Limits => (self.given(state, ?LimitFields, index) orelse LimitFields{}).limits(),
                     ModelsSettings => switch (kind) {
                         c.LUA_TNIL => .{ .catalog = null },
                         c.LUA_TTABLE => readModelsSettings(state, arena, index),
@@ -1591,7 +1588,20 @@ pub const Host = struct {
     }
 
     /// An omitted limit is unlimited.
-    const LimitFields = struct { depth: ?u32 = null, agents: ?u32 = null, jobs: ?u32 = null };
+    const LimitFields = struct {
+        depth: ?u32 = null,
+        agents: ?u32 = null,
+        jobs: ?u32 = null,
+        idle: ?u32 = null,
+
+        fn limits(self: LimitFields) agents.Limits {
+            return .{ .depth = self.depth, .agents = self.agents, .jobs = self.jobs, .idle = self.idle };
+        }
+
+        pub fn check(self: LimitFields) ?[]const u8 {
+            return self.limits().check();
+        }
+    };
 
     /// The rules of a sandbox or of one command in it.
     const RuleFields = struct {
@@ -12453,10 +12463,29 @@ test "jig.limits reads its defaults and updated limits" {
             \\jig.limits.depth = 3
             \\jig.limits.agents = 16
             \\jig.limits.jobs = 8
+            \\assert(jig.limits.idle == nil)
+            \\jig.limits.idle = 60
         );
         const read = try t.host.readSettings(t.dir.arena(), .{});
-        try testing.expectEqual(agents.Limits{ .depth = 3, .agents = 16, .jobs = 8 }, read.limits);
+        try testing.expectEqual(agents.Limits{ .depth = 3, .agents = 16, .jobs = 8, .idle = 60 }, read.limits);
         try testing.expectEqual(0, t.host.notices.items.len);
+    }
+}
+
+test "an idle limit of 0 gives a notice and keeps the default" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const defaults: Host.Settings = .{ .limits = .{ .idle = 90 } };
+        try t.host.setSettings(defaults);
+        try t.loadClean("jig.limits.idle = 0");
+        const read = try t.host.readSettings(t.dir.arena(), defaults);
+        try testing.expectEqual(90, read.limits.idle);
+        try testing.expect(std.mem.find(u8, t.lastNotice(), "idle must be at least 1") != null);
     }
 }
 

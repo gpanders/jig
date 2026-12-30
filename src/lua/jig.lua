@@ -624,10 +624,11 @@ jig.agents = { default = {} }
 ---@field depth? integer How many levels of agents the root agent can have below it. An agent at this depth does not get the `agent.spawn` tool. `0` turns off all `agent.*` tools; `nil` removes the limit.
 ---@field agents? integer Maximum active (non-quiescent) child agents in the session tree. `nil` removes the limit.
 ---@field jobs? integer Maximum running background jobs across the session. `nil` removes the limit.
+---@field idle? integer Seconds after which a session stops while no UI is attached and no turn, background job, queued prompt, or dialog is active. The minimum is `1`. The default is `14400` for a saved session and `nil` with `--no-session`. `nil` removes the limit.
 
----Limits for the whole agent tree.
+---Limits for the whole session.
 ---@type jig.Limits
-jig.limits = { depth = 2, agents = 64, jobs = 64 }
+jig.limits = { depth = 2, agents = 64, jobs = 64, idle = 14400 }
 
 ---@class jig.LuaLimits
 ---@field memory integer Memory cap in bytes for one `lua` VM. Defaults to `67108864` (64 MiB).

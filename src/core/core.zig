@@ -513,6 +513,8 @@ pub const Core = struct {
         warm_pinged: WarmResult,
         /// The shared per-agent idle compression timer expired.
         idle_compress_fired: struct { generation: u64 },
+        /// The session was idle for `jig.limits.idle`.
+        idle_limit_passed: u64,
     };
 
     /// Shared cancel handle between the loop and one idle cache-warming worker.
@@ -3232,6 +3234,7 @@ pub const Core = struct {
             .work_time_expired,
             .warm_fired,
             .idle_compress_fired,
+            .idle_limit_passed,
             => {},
             .warm_pinged => |res| res.deinit(self.gpa),
             .moved => |id| self.gpa.free(id),
@@ -4747,6 +4750,14 @@ pub const Core = struct {
         } };
         if (cancel.abort.wait(self.io, timeout)) return;
         self.postTimer(.{ .quiescent_grace_expired = generation });
+    }
+
+    /// Posts `idle_limit_passed` after `limit_s` seconds unless `cancel` is set first.
+    pub fn idleLimitWorker(self: *Core, generation: u64, limit_s: u32, cancel: *WarmCancel) void {
+        defer cancel.release(self.gpa);
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(limit_s), .clock = .awake } };
+        if (cancel.abort.wait(self.io, timeout)) return;
+        self.postTimer(.{ .idle_limit_passed = generation });
     }
 
     /// Posts `work_time_expired` after `wait_ns` unless `cancel` is set first.
@@ -15048,6 +15059,115 @@ test "a core that ends alone runs without a UI while its owner is connected" {
         try testing.expect(!harness.core.ending.isSet());
         try harness.unlink(owner.deliveries());
         try harness.core.ending.waitTimeout(io, ending_timeout);
+    }
+}
+
+test "a session stops after its idle limit without an attached UI" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var options = testOptions(&.{});
+        options.limits.idle = 60;
+        var watcher: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer watcher.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
+        defer harness.deinit();
+        const core = harness.core;
+
+        try harness.subscribeFrom(watcher.deliveries());
+        try watcher.waitFor(.replay_ended, 1);
+        try std.Io.sleep(io, .fromSeconds(600), .awake);
+        try testing.expect(!core.ending.isSet());
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+        try std.Io.sleep(io, .fromSeconds(50), .awake);
+        try harness.submit("go");
+        try harness.waitQuiescent(core.id);
+        try std.Io.sleep(io, .fromSeconds(50), .awake);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .status = .{} }));
+        try testing.expect(!core.ending.isSet());
+        try std.Io.sleep(io, .fromSeconds(11), .awake);
+        try core.ending.waitTimeout(io, ending_timeout);
+    }
+}
+
+test "a running turn keeps a session past its idle limit" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var options = testOptions(&.{});
+        options.limits.idle = 60;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{.{ .text = &.{"partial"}, .hold = true }}, options);
+        defer harness.deinit();
+        const core = harness.core;
+
+        try harness.submit("go");
+        try harness.log.waitFor(.text_delta, 1);
+        try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+        try std.Io.sleep(io, .fromSeconds(600), .awake);
+        try testing.expect(!core.ending.isSet());
+        harness.script.release();
+        try core.ending.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(70), .clock = .awake } });
+    }
+}
+
+test "a background job keeps a session past its idle limit" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        const Task = struct {
+            const Self = @This();
+            io: std.Io,
+            gate: std.Io.Event = .unset,
+
+            fn run(_: tools.job.Jobs.Handle, raw: *anyopaque) tools.job.Jobs.Outcome {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                self.gate.waitUncancelable(self.io);
+                return .{ .status = .completed, .text = "done" };
+            }
+            fn noop(_: std.mem.Allocator, _: std.Io, _: *anyopaque) void {}
+        };
+        var task: Task = .{ .io = io };
+        defer task.gate.set(io);
+        var options = testOptions(&.{});
+        options.limits.idle = 60;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{.{ .text = &.{"handled"} }}, options);
+        defer harness.deinit();
+        const core = harness.core;
+
+        _ = try core.jobs.startTask(core.root.id, .{
+            .tool = "lua",
+            .label = "watcher",
+            .started = std.Io.Clock.awake.now(io),
+            .state = &task,
+            .run = Task.run,
+            .deinit = Task.noop,
+        });
+        try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+        try std.Io.sleep(io, .fromSeconds(600), .awake);
+        try testing.expect(!core.ending.isSet());
+        task.gate.set(io);
+        try core.ending.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(70), .clock = .awake } });
+    }
+}
+
+test "a session without an idle limit keeps running" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, testOptions(&.{}));
+        defer harness.deinit();
+        try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+        try std.Io.sleep(io, .fromSeconds(7 * std.time.s_per_day), .awake);
+        try testing.expect(!harness.core.ending.isSet());
     }
 }
 

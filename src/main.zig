@@ -305,6 +305,7 @@ pub fn main(start: std.process.Init) !void {
         },
         .providers = config.builtin_providers,
         .auth = &auth.default_sources,
+        .limits = .{ .idle = if (parsed.session == .none) null else agents.Limits.saved_idle },
     };
     var settings = defaults;
 

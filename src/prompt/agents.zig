@@ -16,6 +16,17 @@ pub const Limits = struct {
     agents: ?u32 = 64,
     /// Maximum running background jobs across the session. Null means unlimited.
     jobs: ?u32 = 64,
+    /// Seconds after which an idle session stops. Null means that it does not stop.
+    idle: ?u32 = null,
+
+    /// The default of `idle` for a session with a journal.
+    pub const saved_idle = 4 * std.time.s_per_hour;
+
+    /// A problem with the values, or null.
+    pub fn check(self: Limits) ?[]const u8 {
+        if (self.idle) |idle| if (idle == 0) return "idle must be at least 1";
+        return null;
+    }
 };
 
 /// Limits on one period of an agent's work, from when it becomes busy until it

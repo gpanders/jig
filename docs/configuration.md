@@ -539,13 +539,16 @@ Jig does not save their conversations, so they do not resume with the session. T
 
 A `hidden` agent, and the agents below it, run as usual but do not appear among the other agents in the TUI and the web UI. To see them, select "Show N hidden agents…" at the end of the agent picker, or "N hidden" under the session in the web UI's sidebar. Hidden agents that are not ephemeral stay hidden when the session resumes.
 
-#### Tree limits
+#### Session limits
 
 | Field in `jig.limits` | Default | Description |
 | --- | --- | --- |
 | `depth` | `2` | How many levels of child agents the root agent can have below it. An agent at this depth does not get the `agent__spawn` tool. `0` turns off all `agent__*` tools; `nil` removes the limit. |
 | `agents` | `64` | Maximum active (non-quiescent) child agents in the session tree. Quiescent children do not count toward this limit. `nil` removes the limit. |
 | `jobs` | `64` | Maximum running background jobs across the session. `nil` removes the limit. |
+| `idle` | `14400` (4 hours), or `nil` with `--no-session` | Seconds after which an idle session stops. The minimum is `1`. `nil` removes the limit. |
+
+A session is idle while no UI is attached and no turn, background job, queued prompt, or dialog is active. Clients that only request status or subscribe to events do not keep it running, and neither do `jig.after` and `jig.every` timers. The time while the computer sleeps does not count. A saved session resumes when you open it again or run `jig session start --session ID`. A session started with `--no-session` loses its conversation when it stops.
 
 When session saving is active, Jig writes each child agent's conversation to `<session id>/agents/<number>.jsonl` beside the session file. Child agents get the numbers 1, 2, 3 and so on in each session. A number whose file exists is skipped. `agent__spawn` returns the child agent's ID at once. Resuming a session restores its saved child agents as quiescent agents that you or the model can inspect or message. A child agent's ID is `<session id>/<number>`.
 

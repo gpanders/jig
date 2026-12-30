@@ -10,7 +10,7 @@ A UI is a client of the core. The TUI and the web UI that ship with jig use the 
 
 This split has three reasons:
 
-- The core can run with no UI attached. A core started with `jig serve` runs until a client stops it, and UIs can attach to it and leave at any time.
+- The core can run with no UI attached. A core started with `jig serve` runs until a client stops it or its session has been idle for a set time. UIs can attach to it and leave at any time.
 - A new UI needs only the protocol. It does not need to change the core.
 - The core cannot depend on one UI's needs, because every UI reaches it the same way.
 
