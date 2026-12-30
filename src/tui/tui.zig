@@ -5001,10 +5001,25 @@ pub const Tui = struct {
         };
     }
 
-    /// Whether the core said that the action `name` can run now.
+    /// The core actions that keys can run in the focused pane. A surface pane
+    /// has only `interrupt`, for the surface's agent.
+    fn paneActions(self: *const Tui) []const protocol.Available {
+        const pane_feed = self.pane.feed;
+        if (pane_feed.surface == null) {
+            return if (pane_feed.available) |message| message.actions else &.{};
+        }
+        const agent = self.partActionAgent(pane_feed);
+        const message = (if (self.feedOf(agent)) |feed| feed.available else null) orelse
+            return if (self.turnOf(agent).started_ms != null) &.{actions.interrupt} else &.{};
+        for (message.actions, 0..) |action, index| {
+            if (std.mem.eql(u8, action.name, actions.interrupt.name)) return message.actions[index..][0..1];
+        }
+        return &.{};
+    }
+
+    /// Whether the action `name` can run now in the focused pane.
     fn canRun(self: *const Tui, name: []const u8) bool {
-        const message = self.pane.feed.available orelse return false;
-        for (message.actions) |action| {
+        for (self.paneActions()) |action| {
             if (std.mem.eql(u8, action.name, name)) return true;
         }
         return false;
@@ -5587,6 +5602,32 @@ pub const Tui = struct {
         self.dirty = true;
     }
 
+    /// Focuses `pane` and shows its tab.
+    fn revealPane(self: *Tui, pane: *Pane) !void {
+        for (self.workspace.tabs.items, 0..) |tab, idx| {
+            if (tab.layout.contains(pane)) {
+                try self.showTab(@intCast(idx));
+                break;
+            }
+        }
+        try self.focusPane(pane);
+    }
+
+    /// Focuses the prompt of the agent whose surface the focused pane shows, or
+    /// else the root agent's prompt. Returns false when the pane shows no
+    /// surface or no pane shows these agents.
+    fn leaveSurface(self: *Tui) !bool {
+        if (self.pane.feed.surface == null) return false;
+        const agent = self.partActionAgent(self.pane.feed);
+        const feed = self.feedOf(agent) orelse self.feedOf(self.rootId()) orelse return false;
+        const layout_shown = &self.currentTab().layout;
+        const pane = for (self.workspace.panes.items) |pane| {
+            if (pane.feed == feed and layout_shown.contains(pane)) break pane;
+        } else self.workspace.firstPaneOn(feed) orelse return false;
+        try self.revealPane(pane);
+        return true;
+    }
+
     pub fn showSurface(self: *Tui, surface_id: []const u8, split: ?Split) !void {
         const surf = self.findSurface(surface_id) orelse {
             try self.notify("Unknown surface");
@@ -5596,16 +5637,7 @@ pub const Tui = struct {
             try self.openSurface(surface_id, mode);
             return;
         }
-        if (self.workspace.firstPaneOnSurface(surface_id)) |existing| {
-            for (self.workspace.tabs.items, 0..) |tab, idx| {
-                if (tab.layout.contains(existing)) {
-                    try self.showTab(@intCast(idx));
-                    break;
-                }
-            }
-            try self.focusPane(existing);
-            return;
-        }
+        if (self.workspace.firstPaneOnSurface(surface_id)) |existing| return self.revealPane(existing);
         const target: ?*Pane = if (self.pane.feed.surface != null)
             self.pane
         else
@@ -5620,16 +5652,7 @@ pub const Tui = struct {
 
     pub fn openSurface(self: *Tui, surface_id: []const u8, split: Split) !void {
         self.clearSplitState();
-        if (self.workspace.firstPaneOnSurface(surface_id)) |existing| {
-            for (self.workspace.tabs.items, 0..) |tab, idx| {
-                if (tab.layout.contains(existing)) {
-                    try self.showTab(@intCast(idx));
-                    break;
-                }
-            }
-            try self.focusPane(existing);
-            return;
-        }
+        if (self.workspace.firstPaneOnSurface(surface_id)) |existing| return self.revealPane(existing);
         const area = self.screen.area(self.width, self.height);
         const opened = try self.workspace.openSurfacePane(
             self.gpa,
@@ -5795,10 +5818,8 @@ pub const Tui = struct {
 
     fn startCoreAction(self: *Tui, name: []const u8, args_json: []const u8, interactive: bool) !void {
         const params: []const actions.Param = blk: {
-            if (self.pane.feed.available) |message| {
-                for (message.actions) |action| {
-                    if (std.mem.eql(u8, action.name, name)) break :blk action.params;
-                }
+            for (self.paneActions()) |action| {
+                if (std.mem.eql(u8, action.name, name)) break :blk action.params;
             }
             break :blk &.{};
         };
@@ -6708,7 +6729,7 @@ pub const Tui = struct {
     }
 
     fn runCoreAction(self: *Tui, name: []const u8, args_json: []const u8) !void {
-        return self.runCoreActionFor(self.pane.feed, name, "", args_json);
+        return self.runCoreActionForAgent(self.partActionAgent(self.pane.feed), name, "", args_json);
     }
 
     fn switchSurfaceTab(
@@ -6927,7 +6948,7 @@ pub const Tui = struct {
             .split_tab = self.currentTab().layout.count() > 1,
             .multi_tabs = self.workspace.tabs.items.len > 1,
             .restart_pending = self.canCancelRestart(),
-            .available = if (self.pane.feed.available) |message| message.actions else &.{},
+            .available = self.paneActions(),
         };
     }
 
@@ -7747,7 +7768,9 @@ pub const Tui = struct {
                 const editor = self.editTarget().editor;
                 if (!editor.isEmpty()) {
                     editor.clear();
-                } else if (!self.pane.feed.transcript.blurPartInput()) return .passed;
+                } else if (!self.pane.feed.transcript.blurPartInput()) {
+                    if (!try self.leaveSurface()) return .passed;
+                }
             },
             .submit => if (self.pane.feed.transcript.hasFocusedPartInput())
                 try self.submitPartInput(self.pane)
@@ -19749,6 +19772,44 @@ test "alt enter submits a text field" {
     try testing.expectEqualStrings("{\"text\":\"answer\"}", sent.args.text);
     try testing.expect(!tui.pane.feed.transcript.hasFocusedPartInput());
     try testing.expectEqualStrings("prompt draft", tui.pane.editor.slice());
+}
+
+test "ctrl c in a surface pane interrupts the surface's agent, else focuses a prompt" {
+    const gpa = testing.allocator;
+    for ([_][]const u8{ "s1/2", "s1", "s1" }, [_]bool{ false, false, true }) |agent, listed| {
+        var harness: Harness = undefined;
+        try harness.init(testing.io);
+        defer harness.deinit();
+        const tui = harness.tui;
+        try harness.setSession("s1", "/tmp");
+        const prompt_pane = tui.pane;
+        try prompt_pane.editor.insert("prompt draft");
+        try harness.apply(.{ .surface_updated = .{
+            .id = try gpa.dupe(u8, "board"),
+            .agent = try gpa.dupe(u8, agent),
+            .title = try gpa.dupe(u8, "Board"),
+            .parts = try content.dupeBody(gpa, &.{}),
+            .version = 1,
+            .updated_ms = 1000,
+            .open = true,
+        } });
+        try tui.focusPane(tui.workspace.firstPaneOnSurface("board").?);
+
+        if (listed) try harness.allow(&.{"interrupt"}) else try harness.runAgent(agent, test_started_ms, "");
+        try testing.expect(tui.hintContext().available.len == 1);
+        try testing.expect(try tui.handle(ctrl('c')));
+        const sent = lastMethod(&harness).action_run;
+        try testing.expectEqualStrings("interrupt", sent.name);
+        try testing.expectEqualStrings(agent, sent.agent);
+        try testing.expect(tui.pane != prompt_pane);
+
+        if (listed) try harness.allow(&.{}) else try harness.idleAgent(agent);
+        const count = harness.sent.count(.action_run);
+        try testing.expect(try tui.handle(ctrl('c')));
+        try testing.expectEqual(count, harness.sent.count(.action_run));
+        try testing.expect(tui.pane == prompt_pane);
+        try testing.expectEqualStrings("prompt draft", tui.pane.editor.slice());
+    }
 }
 
 test "key sequences and modes work from a text field" {

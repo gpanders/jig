@@ -53,7 +53,7 @@ The TUI has these actions, with their default keys:
 - `tui.newline` (`shift+enter`, `ctrl+j`)
 - `tui.cursor_home` (`ctrl+a`), `tui.cursor_end` (`ctrl+e`), `tui.cursor_left` (`ctrl+b`), `tui.cursor_right` (`ctrl+f`), `tui.word_left` (`alt+b`), `tui.word_right` (`alt+f`)
 - `tui.delete_word_back` (`ctrl+w`), `tui.delete_word_forward` (`alt+d`), `tui.delete_to_start` (`ctrl+u`), `tui.delete_to_end` (`ctrl+k`), `tui.delete_forward` (`ctrl+d`)
-- `tui.clear_prompt` (`ctrl+c`): clears the editor or the focused text field. Leaves an empty text field.
+- `tui.clear_prompt` (`ctrl+c`): clears the editor or the focused text field. Leaves an empty text field. In a surface pane, focuses a prompt.
 - `tui.quit` (`ctrl+c`)
 - `tui.detach` (`ctrl+s>d`, also in the command palette): closes the TUI, even during a turn. The turn continues if another UI is connected to the core. See [Sessions](tui.md#sessions).
 - `tui.page_up`, `tui.page_down` (`pageup`, `pagedown`, `transcript/pageup`, `transcript/pagedown`)
@@ -122,7 +122,7 @@ table.insert(event.options.keys, {
 
 Core actions are available only in specific states:
 
-- `interrupt` (`ctrl+c`, `esc`): available during an active turn or while an extension action's function runs. Stops the active turn and returns queued prompts to the editor, while background jobs and child agents keep running.
+- `interrupt` (`ctrl+c`, `esc`): available during an active turn or while an extension action's function runs. Stops the active turn and returns queued prompts to the editor, while background jobs and child agents keep running. In a surface pane, stops the turn of the surface's agent, or of the root agent when no agent owns the surface.
 - `stop` (unbound): available while the agent or an agent below it runs or has running jobs. Ends their runs and stops their jobs. The agent's queued prompts return to the editor.
 - `recall` (`alt+up`): available while the user's prompts are queued. Returns them to the editor while the turn continues. Messages from other agents stay in the queue.
 - `send_now` (`alt+enter` when editor is empty): available while prompts are queued during an active turn. Interrupts the current step without a notice and sends queued prompts immediately in the same turn.
