@@ -1,0 +1,258 @@
+{
+  "description": "Shared behavioral test cases for prompt reference completion and annotation edits across TUI and Web UI.",
+  "debounce_ms": 120,
+  "providers": [
+    { "name": "file", "prefix": "@", "description": "Files", "can_complete": true, "can_resolve": true },
+    { "name": "task", "prefix": "#", "description": "Tasks", "can_complete": true, "can_resolve": true },
+    { "name": "snip", "prefix": "!", "description": "Snippets", "can_complete": true, "can_resolve": false },
+    { "name": "ticket", "prefix": "~", "description": "Tickets", "can_complete": false, "can_resolve": true },
+    { "name": "colon", "prefix": ":", "description": "Colon", "can_complete": true, "can_resolve": true },
+    { "name": "scope", "prefix": "::", "description": "Scope", "can_complete": true, "can_resolve": true }
+  ],
+  "trigger_cases": [
+    {
+      "name": "at_inserted_before_existing_token_preselects_exact",
+      "text": "check @src/main.zig please",
+      "cursor_utf8": 7,
+      "expect_active": true,
+      "expect_provider": "file",
+      "expect_query": "src/main.zig",
+      "expect_range": { "start": 6, "end": 19 },
+      "expect_request": true,
+      "reply": {
+        "items": [
+          { "value": "src/main.zig.bak" },
+          { "value": "src/main.zig" }
+        ],
+        "separators": ["/"],
+        "incomplete": false
+      },
+      "expect_selected": 1,
+      "action": "accept",
+      "expect_text": "check @src/main.zig please",
+      "expect_annotation": { "range": { "start": 6, "end": 19 }, "provider": "file", "value": "src/main.zig" },
+      "expect_navigated": false
+    },
+    {
+      "name": "intermediate_separator_item_navigates_without_annotation",
+      "text": "open @",
+      "cursor_utf8": 6,
+      "expect_active": true,
+      "expect_provider": "file",
+      "expect_query": "",
+      "expect_range": { "start": 5, "end": 6 },
+      "expect_request": true,
+      "reply": {
+        "items": [{ "value": "src/" }, { "value": "README.md" }],
+        "separators": ["/"],
+        "incomplete": false
+      },
+      "expect_selected": 0,
+      "action": "accept",
+      "expect_text": "open @src/",
+      "expect_annotation": null,
+      "expect_navigated": true,
+      "expect_next_query": "src/",
+      "expect_next_base": "src/"
+    },
+    {
+      "name": "completion_only_inserts_plain_text_without_annotation",
+      "text": "use !",
+      "cursor_utf8": 5,
+      "expect_active": true,
+      "expect_provider": "snip",
+      "expect_query": "",
+      "expect_range": { "start": 4, "end": 5 },
+      "expect_request": true,
+      "reply": {
+        "items": [{ "value": "hello_world" }],
+        "separators": [],
+        "incomplete": false
+      },
+      "expect_selected": 0,
+      "action": "accept",
+      "expect_text": "use !hello_world",
+      "expect_annotation": null,
+      "expect_navigated": false
+    },
+    {
+      "name": "resolve_only_uses_local_attach_item_without_complete_request",
+      "text": "see ~BUG-42",
+      "cursor_utf8": 11,
+      "expect_active": true,
+      "expect_provider": "ticket",
+      "expect_query": "BUG-42",
+      "expect_range": { "start": 4, "end": 11 },
+      "expect_request": false,
+      "expect_local_label": "Attach ~BUG-42",
+      "expect_selected": 0,
+      "action": "accept",
+      "expect_text": "see ~BUG-42",
+      "expect_annotation": { "range": { "start": 4, "end": 11 }, "provider": "ticket", "value": "BUG-42" },
+      "expect_navigated": false
+    },
+    {
+      "name": "multi_char_prefix_wins_over_single_char_prefix",
+      "text": "ref ::mod",
+      "cursor_utf8": 9,
+      "expect_active": true,
+      "expect_provider": "scope",
+      "expect_query": "mod",
+      "expect_range": { "start": 4, "end": 9 },
+      "expect_request": true,
+      "reply": {
+        "items": [{ "value": "mod::item" }],
+        "separators": [":", "::"],
+        "incomplete": false
+      },
+      "expect_selected": 0,
+      "action": "accept",
+      "expect_text": "ref ::mod::item",
+      "expect_annotation": { "range": { "start": 4, "end": 15 }, "provider": "scope", "value": "mod::item" },
+      "expect_navigated": false
+    },
+    {
+      "name": "overlapping_separator_prefers_longest_match",
+      "text": "::a::",
+      "cursor_utf8": 5,
+      "expect_active": true,
+      "expect_provider": "scope",
+      "expect_query": "a::",
+      "expect_range": { "start": 0, "end": 5 },
+      "expect_request": true,
+      "reply": {
+        "items": [{ "value": "a::b" }],
+        "separators": [":", "::"],
+        "incomplete": false
+      },
+      "expect_selected": 0,
+      "action": "accept",
+      "expect_text": "::a::b",
+      "expect_annotation": { "range": { "start": 0, "end": 6 }, "provider": "scope", "value": "a::b" },
+      "expect_navigated": false
+    },
+    {
+      "name": "filename_with_spaces_keeps_single_annotation",
+      "text": "@my",
+      "cursor_utf8": 3,
+      "expect_active": true,
+      "expect_provider": "file",
+      "expect_query": "my",
+      "expect_range": { "start": 0, "end": 3 },
+      "expect_request": true,
+      "reply": {
+        "items": [{ "value": "my file.txt" }],
+        "separators": ["/"],
+        "incomplete": false
+      },
+      "expect_selected": 0,
+      "action": "accept",
+      "expect_text": "@my file.txt",
+      "expect_annotation": { "range": { "start": 0, "end": 12 }, "provider": "file", "value": "my file.txt" },
+      "expect_navigated": false
+    },
+    {
+      "name": "directory_traversal_prefix_preserved",
+      "text": "@../notes.md",
+      "cursor_utf8": 12,
+      "expect_active": true,
+      "expect_provider": "file",
+      "expect_query": "../notes.md",
+      "expect_range": { "start": 0, "end": 12 },
+      "expect_request": true,
+      "reply": {
+        "items": [{ "value": "../notes.md" }],
+        "separators": ["/"],
+        "incomplete": false
+      },
+      "expect_selected": 0,
+      "action": "accept",
+      "expect_text": "@../notes.md",
+      "expect_annotation": { "range": { "start": 0, "end": 12 }, "provider": "file", "value": "../notes.md" },
+      "expect_navigated": false
+    },
+    {
+      "name": "escape_leaves_literal_text_without_annotation",
+      "text": "check @src",
+      "cursor_utf8": 10,
+      "expect_active": true,
+      "expect_provider": "file",
+      "expect_query": "src",
+      "expect_range": { "start": 6, "end": 10 },
+      "expect_request": true,
+      "action": "dismiss",
+      "expect_text": "check @src",
+      "expect_annotation": null,
+      "expect_navigated": false
+    },
+    {
+      "name": "mid_word_prefix_does_not_trigger",
+      "text": "user@host",
+      "cursor_utf8": 9,
+      "expect_active": false
+    },
+    {
+      "name": "braced_syntax_does_not_trigger_file_annotation",
+      "text": "@{a}",
+      "cursor_utf8": 4,
+      "expect_active": false
+    },
+    {
+      "name": "paste_marker_lookalike_does_not_trigger",
+      "text": "[paste #1 +11 lines]",
+      "cursor_utf8": 20,
+      "expect_active": false
+    }
+  ],
+  "edit_cases": [
+    {
+      "name": "insert_at_left_edge_shifts",
+      "prev": "@a.zig",
+      "next": "xx@a.zig",
+      "annotations": [{ "range": { "start": 0, "end": 6 }, "provider": "file", "value": "a.zig" }],
+      "expect": [{ "range": { "start": 2, "end": 8 }, "provider": "file", "value": "a.zig" }]
+    },
+    {
+      "name": "insert_at_right_edge_keeps",
+      "prev": "@a.zig",
+      "next": "@a.zig!",
+      "annotations": [{ "range": { "start": 0, "end": 6 }, "provider": "file", "value": "a.zig" }],
+      "expect": [{ "range": { "start": 0, "end": 6 }, "provider": "file", "value": "a.zig" }]
+    },
+    {
+      "name": "delete_before_shifts",
+      "prev": "hi @a.zig",
+      "next": " @a.zig",
+      "annotations": [{ "range": { "start": 3, "end": 9 }, "provider": "file", "value": "a.zig" }],
+      "expect": [{ "range": { "start": 1, "end": 7 }, "provider": "file", "value": "a.zig" }]
+    },
+    {
+      "name": "insert_inside_removes",
+      "prev": "@a.zig",
+      "next": "@ab.zig",
+      "annotations": [{ "range": { "start": 0, "end": 6 }, "provider": "file", "value": "a.zig" }],
+      "expect": []
+    },
+    {
+      "name": "delete_inside_removes",
+      "prev": "@a.zig",
+      "next": "@a.ig",
+      "annotations": [{ "range": { "start": 0, "end": 6 }, "provider": "file", "value": "a.zig" }],
+      "expect": []
+    },
+    {
+      "name": "paste_replacing_across_annotation_removes",
+      "prev": "one @a.zig two",
+      "next": "one [paste #1 +12 lines] two",
+      "annotations": [{ "range": { "start": 4, "end": 10 }, "provider": "file", "value": "a.zig" }],
+      "expect": []
+    },
+    {
+      "name": "emoji_and_combining_offsets_stay_exact",
+      "prev": "🚀 e\u0301 @a.zig",
+      "next": "🚀 e\u0301 hi @a.zig",
+      "annotations": [{ "range": { "start": 9, "end": 15 }, "provider": "file", "value": "a.zig" }],
+      "expect": [{ "range": { "start": 12, "end": 18 }, "provider": "file", "value": "a.zig" }]
+    }
+  ]
+}
