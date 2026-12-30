@@ -799,7 +799,7 @@ test "the client's end writes each request as one line and frees it" {
 
     try testing.expectEqualStrings(
         "{\"id\":4,\"method\":\"prompt_send\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"," ++
-            "\"images\":[],\"audio\":null,\"medium\":\"text\",\"interrupt\":false}}\n",
+            "\"attachments\":[],\"audio\":null,\"medium\":\"text\",\"interrupt\":false}}\n",
         out.written(),
     );
 }

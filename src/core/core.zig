@@ -8123,16 +8123,13 @@ test "prompt_send rejects invalid attachment ranges and unsupported descriptors 
         items[0] = try case.item.dupe(gpa);
         var method = try harness.rootPrompt(case.text);
         method.prompt_send.attachments = items;
-        const outcome = try harness.roundTrip(method);
-        switch (outcome) {
-            .err => |err| {
-                defer gpa.free(err.message);
-                try testing.expectEqual(case.code, err.code);
-            },
-            .ok => return error.TestUnexpectedResult,
+        const resp = try harness.call(method);
+        switch (resp.outcome) {
+            .err => |err| try testing.expectEqual(case.code, err.code),
+            .result => return error.TestUnexpectedResult,
         }
     }
-    try testing.expectEqual(@as(usize, 0), harness.provider.calls.items.len);
+    try testing.expectEqual(@as(usize, 0), harness.script.requests.items.len);
 }
 
 test "attach holds each agent's turn state, and a subscription starts with the actions and the queue" {
@@ -16312,14 +16309,14 @@ test "a running call lists its actions, which run only with its call id" {
         }, options);
         defer harness.deinit();
 
-        try expectActions(&harness, &.{"compact"});
+        try expectActions(&harness, &.{ "compact", "complete" });
         try testing.expectEqual(.unknown_action, try harness.roundTrip(try callAction("tool_stop", "call-1")));
         try testing.expect(!harness.core.triggerCall("", "call-1", "tool_stop"));
         try testing.expectEqual(0, (try harness.core.callList(arena, "")).len);
 
         try harness.submit("go");
         try harness.log.waitFor(.tool_started, 1);
-        try expectActions(&harness, &.{ "interrupt", "stop" });
+        try expectActions(&harness, &.{ "interrupt", "complete", "stop" });
         const calls = try harness.core.callList(arena, "");
         try testing.expectEqual(1, calls.len);
         try testing.expectEqualStrings("call-1", calls[0].id);
@@ -16349,7 +16346,7 @@ test "a running call lists its actions, which run only with its call id" {
         try testing.expectEqualStrings("call-2", second.call_id);
         try testing.expect(std.mem.find(u8, first.text, "stopped") != null);
         try testing.expect(std.mem.find(u8, second.text, "stopped") != null);
-        try expectActions(&harness, &.{"compact"});
+        try expectActions(&harness, &.{ "compact", "complete" });
     }
 }
 
@@ -36511,12 +36508,17 @@ test "convert is listed with the languages of the registered converters" {
         );
 
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
-        try expectActions(&harness, &.{ "compact", "convert" });
+        try expectActions(&harness, &.{ "compact", "convert", "complete" });
         try BlockConversions.attach(&harness, &log, "web", &.{"image/svg+xml"});
         try harness.subscribeFrom(log.deliveries());
         try log.waitFor(.actions, 1);
         const convert = for (log.events.items) |event| switch (event) {
-            .actions => |listed| break listed[listed.len - 1],
+            .actions => |listed| {
+                for (listed) |action| {
+                    if (std.mem.eql(u8, action.name, "convert")) break action;
+                }
+                continue;
+            },
             else => {},
         } else return error.TestExpectedEqual;
         try testing.expectEqualStrings("convert", convert.name);
@@ -36530,7 +36532,7 @@ test "convert is listed with the languages of the registered converters" {
 
         try harness.submit("go");
         try harness.log.waitFor(.text_delta, 1);
-        try expectActions(&harness, &.{ "interrupt", "convert", "stop" });
+        try expectActions(&harness, &.{ "interrupt", "convert", "complete", "stop" });
         try testing.expectEqual(
             .ok,
             try harness.roundTrip(try runAction("convert", "{\"lang\":\"dot\",\"data\":\"a\"}")),
@@ -37901,7 +37903,7 @@ test "attachment providers advertise on attach and reload, and complete runs asy
         .version = protocol.version,
         .name = try gpa.dupe(u8, "test"),
     } });
-    try log.waitForResponse(1);
+    try log.waitFor(.response, 1);
     log.collect();
     var saw_provider = false;
     for (log.events.items) |event| switch (event) {
@@ -37923,6 +37925,9 @@ test "attachment providers advertise on attach and reload, and complete runs asy
     };
     try testing.expect(saw_provider);
 
+    try harness.subscribeFrom(log.deliveries());
+    try log.waitFor(.actions, 1);
+    log.collect();
     var saw_complete_action = false;
     for (log.events.items) |event| switch (event) {
         .actions => |list| for (list) |action| {
@@ -37937,11 +37942,12 @@ test "attachment providers advertise on attach and reload, and complete runs asy
 
     const runComplete = struct {
         fn call(h: *Harness, alloc: std.mem.Allocator, args: []const u8) !protocol.Response.Outcome {
-            return h.roundTrip(.{ .action_run = .{
+            const resp = try h.call(.{ .action_run = .{
                 .agent = try alloc.dupe(u8, h.core.id),
                 .name = try alloc.dupe(u8, actions.complete.name),
                 .args = .{ .text = try alloc.dupe(u8, args) },
             } });
+            return resp.outcome;
         }
     }.call;
 
@@ -37949,7 +37955,6 @@ test "attachment providers advertise on attach and reload, and complete runs asy
     switch (ok) {
         .result => |res| switch (res) {
             .action_run => |json| {
-                defer gpa.free(json.text);
                 try testing.expect(std.mem.find(u8, json.text, "jig-ui/T-210") != null);
                 try testing.expect(std.mem.find(u8, json.text, "\"incomplete\":true") != null);
             },
@@ -37962,7 +37967,6 @@ test "attachment providers advertise on attach and reload, and complete runs asy
     const failed = try runComplete(&harness, gpa, "{\"provider\":\"task\",\"query\":\"boom\"}");
     switch (failed) {
         .err => |err| {
-            defer gpa.free(err.message);
             try testing.expectEqual(protocol.Response.Error.Code.action_failed, err.code);
             try testing.expectEqualStrings("fixture failure", err.message);
         },
@@ -37971,10 +37975,7 @@ test "attachment providers advertise on attach and reload, and complete runs asy
 
     const unknown = try runComplete(&harness, gpa, "{\"provider\":\"only_resolve\",\"query\":\"\"}");
     switch (unknown) {
-        .err => |err| {
-            defer gpa.free(err.message);
-            try testing.expectEqual(protocol.Response.Error.Code.unknown_action, err.code);
-        },
+        .err => |err| try testing.expectEqual(protocol.Response.Error.Code.unknown_action, err.code),
         .result => return error.TestUnexpectedResult,
     }
 
@@ -38039,9 +38040,7 @@ test "shutdown completes cleanly while a complete worker is blocked" {
     var stopped = false;
     defer if (!stopped) harness.deinit();
 
-    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
-    defer viewer.deinit();
-    try harness.sendFrom(viewer.deliveries(), .{ .action_run = .{
+    try harness.send(.{ .action_run = .{
         .agent = try gpa.dupe(u8, harness.core.id),
         .name = try gpa.dupe(u8, actions.complete.name),
         .args = .{ .text = try gpa.dupe(u8, "{\"provider\":\"slow\",\"query\":\"\"}") },
@@ -38117,7 +38116,8 @@ test "prompt_send deduplicates references, rejects failures atomically, and keep
 
     var harness: Harness = undefined;
     try harness.initOptions(io, &.{.{ .text = &.{"ok"} }}, options);
-    defer harness.deinit();
+    var harness_open = true;
+    defer if (harness_open) harness.deinit();
 
     const makeRef = struct {
         fn run(
@@ -38129,7 +38129,8 @@ test "prompt_send deduplicates references, rejects failures atomically, and keep
             const items = try ui_attachments.dupeSubmitted(alloc, refs);
             var method = try h.rootPrompt(text);
             method.prompt_send.attachments = items;
-            return h.roundTrip(method);
+            const resp = try h.call(method);
+            return resp.outcome;
         }
     }.run;
 
@@ -38139,14 +38140,13 @@ test "prompt_send deduplicates references, rejects failures atomically, and keep
     });
     switch (fail_second) {
         .err => |err| {
-            defer gpa.free(err.message);
             try testing.expectEqual(protocol.Response.Error.Code.action_failed, err.code);
             try testing.expect(std.mem.find(u8, err.message, "#bad") != null);
             try testing.expect(std.mem.find(u8, err.message, "missing task") != null);
         },
         .result => return error.TestUnexpectedResult,
     }
-    try testing.expectEqual(@as(usize, 0), harness.provider.calls.items.len);
+    try testing.expectEqual(@as(usize, 0), harness.script.requests.items.len);
 
     const no_resolver = try makeRef(gpa, &harness, "!x", &.{
         .{
@@ -38156,7 +38156,6 @@ test "prompt_send deduplicates references, rejects failures atomically, and keep
     });
     switch (no_resolver) {
         .err => |err| {
-            defer gpa.free(err.message);
             try testing.expectEqual(protocol.Response.Error.Code.invalid, err.code);
             try testing.expect(std.mem.find(u8, err.message, "!x") != null);
         },
@@ -38172,21 +38171,14 @@ test "prompt_send deduplicates references, rejects failures atomically, and keep
         .result => {},
         .err => return error.TestUnexpectedResult,
     }
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
     try testing.expectEqual(@as(usize, 1), fixture.resolves.load(.monotonic));
-    try testing.expectEqual(@as(usize, 1), harness.provider.calls.items.len);
+    try testing.expectEqual(@as(usize, 1), harness.script.requests.items.len);
 
-    const seen = harness.core.inspect(harness.core.id);
-    _ = seen;
-    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
-    defer viewer.deinit();
-    try harness.sendFrom(viewer.deliveries(), .{
-        .replay = .{ .agent = try gpa.dupe(u8, harness.core.id), .limit = 10 },
-    });
-    try viewer.waitFor(.user_message, 1);
-    viewer.collect();
+    try harness.log.waitFor(.user_message, 1);
+    harness.log.collect();
     var saw_user = false;
-    for (viewer.events.items) |event| switch (event) {
+    for (harness.log.events.items) |event| switch (event) {
         .user_message => |msg| {
             try testing.expectEqual(@as(usize, 2), msg.occurrences.len);
             try testing.expectEqual(@as(usize, 1), msg.payloads.len);
@@ -38235,14 +38227,8 @@ test "gated prompt resolution keeps writer responsive and does not interrupt unt
     try harness.sendFrom(viewer.deliveries(), method);
     fixture.reached.waitUncancelable(io);
 
-    switch (try harness.roundTrip(.{ .status = .{} })) {
-        .result => |res| switch (res) {
-            .status => |st| gpa.free(st.session.id),
-            else => return error.TestUnexpectedResult,
-        },
-        .err => return error.TestUnexpectedResult,
-    }
-    try testing.expectEqual(@as(usize, 0), harness.provider.calls.items.len);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .status = .{} }));
+    try testing.expectEqual(@as(usize, 0), harness.script.requests.items.len);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.stop));
     fixture.release.set(io);
@@ -38307,10 +38293,12 @@ test "journal resume preserves mixed attachments, externalized images, and custo
     options.journal = journal;
     options.session_dir = tmp.dir;
 
-    const src_path = try tmp.write("note.txt", "captured text </attachment>");
+    const src_path = "note.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = src_path, .data = "captured text </attachment>" });
     var harness: Harness = undefined;
     try harness.initOptions(io, &.{.{ .text = &.{"ok"} }}, options);
-    defer harness.deinit();
+    var harness_open = true;
+    defer if (harness_open) harness.deinit();
 
     const img_model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 256, .images = true };
     const prompt: provider.Prompt = .{
@@ -38352,25 +38340,16 @@ test "journal resume preserves mixed attachments, externalized images, and custo
     try testing.expectEqual(@as(usize, 2), ext.artifacts.len);
     _ = try journal.userWithPayloadArtifacts(prompt, ext.payloads, ext.artifacts, 100);
     try tmp.dir.deleteFile(io, src_path);
+    harness.deinit();
+    harness_open = false;
 
-    const snap = try journal.snapshot(gpa);
-    defer gpa.free(snap);
-    const loaded = try Journal.load(gpa, snap);
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(gpa, io, tmp.dir, session_id, null);
     defer loaded.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), loaded.records.len);
-    const user_rec = loaded.records[0].user;
-    const hydrated = try Journal.hydrateUserAttachments(gpa, io, tmp.dir, session_id, &user_rec);
-    defer {
-        ui_attachments.deinitOccurrences(gpa, hydrated.occurrences);
-        ui_attachments.deinitPayloads(gpa, hydrated.payloads);
-    }
-    const resumed: provider.Prompt = .{
-        .text = user_rec.text,
-        .occurrences = hydrated.occurrences,
-        .payloads = hydrated.payloads,
-        .medium = user_rec.medium,
-        .typed = user_rec.typed,
-    };
+    defer reopened.close();
+    const msgs = loaded.history.items(.message);
+    try testing.expectEqual(@as(usize, 1), msgs.len);
+    const resumed = msgs[0].user;
     const restored = try resumed.parts(arena, &img_model);
     try testing.expectEqualDeep(initial, restored);
     try testing.expectEqualStrings("AQID", restored[1].image.data);

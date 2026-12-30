@@ -2047,7 +2047,8 @@ test "user prompts with large inline images remain previewable and searchable" {
     try j.create(io, dir, sid, cwd);
     _ = try j.user(.{
         .text = "Check this sapphire diagram",
-        .images = &.{.{ .media_type = "image/png", .data = big_img }},
+        .occurrences = &.{.{ .range = null, .payload = 0 }},
+        .payloads = &.{.{ .image = .{ .media_type = "image/png", .data = big_img } }},
     }, 0);
     j.close();
 

@@ -851,7 +851,7 @@ test "Prompt.parts substitutes paste markers in place and escapes closing tags" 
 
     const prompt: Prompt = .{
         .text = "é [paste #1 +11 lines] tail",
-        .occurrences = &.{.{ .range = .{ .start = 3, .end = 22 }, .payload = 0 }},
+        .occurrences = &.{.{ .range = .{ .start = 3, .end = 23 }, .payload = 0 }},
         .payloads = &.{.{ .paste = "see @foo and </ATTACHMENT> and </attachment>" }},
     };
     const for_model = (try prompt.parts(arena, &model))[0].text;

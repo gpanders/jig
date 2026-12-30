@@ -18584,6 +18584,8 @@ test "the type definitions have an entry for every function of jig" {
         try testing.expect(std.mem.find(u8, types, "\n---@field actions? ") != null);
         try testing.expect(std.mem.find(u8, types, "\njig.tool.namespaces = ") != null);
         try testing.expect(std.mem.find(u8, types, "\njig.tools = ") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig.attachment = ") != null);
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.attachment.get(") != null);
         inline for (comptime @typeInfo(Host.Settings).@"struct".field_names) |name| {
             try testing.expect(std.mem.find(u8, types, "\njig." ++ name ++ " = ") != null);
         }
@@ -18627,7 +18629,7 @@ test "the type definitions have an entry for every function of jig" {
             \\for _ in pairs(jig.platform) do count = count + 1 end
             \\assert(count == 2, count)
         , .{
-            functions.len + 15 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 2,
+            functions.len + 16 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 2,
             json_functions.len + 1,
             ui_functions.len + 1,
             ui_surfaces_functions.len,

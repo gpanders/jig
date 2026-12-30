@@ -8456,8 +8456,8 @@ test "branched openPath hydrates image artifacts and missing artifacts skip empt
     reopened.close();
     const msgs = loaded.history.items(.message);
     try testing.expectEqual(@as(usize, 4), msgs.len);
-    try testing.expectEqual(@as(usize, 1), msgs[1].user.images.len);
-    try testing.expectEqualStrings(png_b64, msgs[1].user.images[0].data);
+    try testing.expectEqual(@as(usize, 1), msgs[1].user.payloads.len);
+    try testing.expectEqualStrings(png_b64, msgs[1].user.payloads[0].image.data);
     try testing.expectEqualStrings("", msgs[3].tool_result.text);
     try testing.expectEqual(@as(usize, 0), msgs[3].tool_result.images.len);
 

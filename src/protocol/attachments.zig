@@ -490,7 +490,7 @@ test "validateSubmitted checks ranges, overlap, direct images, and required posi
         .{ .range = .{ .start = 5, .end = 3 }, .kind = .{ .paste = "x" } },
     }) != null);
     try testing.expect(validateSubmitted(text, &.{
-        .{ .range = .{ .start = 3, .end = 8 }, .kind = .{ .paste = "x" } },
+        .{ .range = .{ .start = 3, .end = 9 }, .kind = .{ .paste = "x" } },
     }) != null);
 }
 

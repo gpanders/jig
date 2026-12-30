@@ -228,6 +228,7 @@ const testing = std.testing;
 
 fn testEnv(dir: *tools.TestDir, sb: ?*const sandbox.Sandbox) tools.Env {
     var env = dir.context().env;
+    env.metadata.cwd = dir.root;
     env.sandbox = sb;
     return env;
 }
@@ -251,7 +252,7 @@ test "file_attachment completes one level, sorts hidden last, handles spaces, an
     const spec: sandbox.Spec = .{
         .read = .{ .deny = &.{ secret_dir, secret_file } },
     };
-    var problems: std.ArrayList(sandbox.Problem) = .empty;
+    var problems: std.ArrayList([]const u8) = .empty;
     var sb: sandbox.Sandbox = .{
         .cwd = dir.root,
         .policy = try sandbox.build(arena, testing.io, &.{spec}, .{ .cwd = dir.root }, &problems),

@@ -381,7 +381,7 @@ function jig.converter(converter) end
 ---@field content string Raw UTF-8 text or image bytes (up to 256 KiB for text, 5 MiB for images).
 ---@field mime? string Optional concrete MIME type (supported image MIME types become native image blocks).
 ---@field icon? string Optional UI icon name or raw SVG string.
----@field summary? jig.ui.Title Optional UI summary shown alongside the reference identifier.
+---@field summary? jig.Segment Optional UI summary shown alongside the reference identifier.
 ---@field body? jig.Part[] Optional custom UI body rendered when expanded.
 
 ---@class jig.AttachmentProvider Attachment provider registered with `jig.attachment`.
