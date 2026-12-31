@@ -3564,6 +3564,28 @@ test "a place has the problems, skills, agents and default model of its director
 
 const testing = std.testing;
 
+test "MCP completion yields to another action and stops on shutdown" {
+    const io = testing.io;
+    var events: mcp.TestEvents = undefined;
+    try events.init(io, .{});
+    defer events.deinit();
+    var ext: extension.TestHost = undefined;
+    try ext.init(io, .{});
+    defer ext.deinit();
+    try ext.loadClean(
+        \\jig.attachment {
+        \\  name="slow", prefix="#",
+        \\  complete=function() return {assert(jig.tools.work.search({q="wait"}))[1].text} end,
+        \\}
+        \\jig.action {name="demo.ping", label="Ping", execute=function() return "pong" end}
+    );
+    ext.made = ext.builder.registry();
+    ext.made.dynamic = events.servers.dynamic();
+    ext.host.tool_registry = &ext.made;
+    defer ext.host.tool_registry = null;
+    try core_module.checkStalledCompletion(io, &ext.made, ext.host, &events.fake.waiting);
+}
+
 test "a wrapped MCP event remains in the outer job across coordinated restart" {
     const DeliveryGate = struct {
         const Self = @This();

@@ -59,7 +59,7 @@ jig.tool {
 
 Jig validates and applies namespace settings at the end of initialization. You can set them before or after registering the tools. If you use `extends`, register the base tool first.
 
-A model script calls `jig.tools.documents.guide {}`. An extension calls `ctx.tools.documents.guide.execute {}` or reads the definition from `jig.tools.documents.guide`. Use brackets for names such as `jig.tools.documents["release-notes"]`.
+A model script calls `jig.tools.documents.guide {}`. An extension can call jig.tools.documents.guide` or read its metadata. Use brackets for names such as `jig.tools.documents["release-notes"]`.
 
 Use the dotted string `"documents.guide"` in `extends`, agent tool lists, catalog queries and hooks. For example, set `event.tools["documents.guide"] = nil` in a `step_start` hook to remove the tool for one step.
 
@@ -312,10 +312,16 @@ The [changed-files example](../examples/hooks/changed-files.lua) adds a note for
 
 ## Call other tools
 
-`ctx.tools` maps tool names to `{ step, execute, rendercall, renderresult, renderprogress }`. Tools excluded from the current scope (for example, in a restricted child agent) are `nil`.
+Trusted extensions can call any registered tool through `jig.tools`, even when the current agent cannot. The same applies to `ctx.tools` during tool execution. These calls run inline, skip `tool_call` and `tool_result` hooks and produce no transcript entries. The calling agent’s sandbox applies. Model calls and scripts run by the `lua` tool still use the agent’s tool list and both hooks.
 
-- `ctx.tools[name].advance(args?, state?)` evaluates one stage and returns `result, err, next_state`. It never starts a job or saves a checkpoint, and does not accept a callback. Calling a replaced tool runs it directly without hooks. Calling another tool runs `tool_call` hooks (not `tool_result`). Calling `advance` from a render function or after the tool call ends raises an error.
-- `ctx.tools[name].execute(args?)` consumes every stage inline. If the enclosing stage repeats after restart, the entire nested call can repeat. It returns `result, err` without raising. `result` holds the fields listed in the table above, or the tool's text when it has none. Only the outer tool can save job state. The call's output is dropped. Wrap it in `assert(...)` if you want failures to raise. `tool_call` hooks run for the call, but `tool_result` hooks do not. The call is hidden in the UI. Maximum nesting depth is 16. Calling `execute` from a render function or after the tool call ends raises an error.
+Use `local result, err = jig.tools.work.search({ q = query })` in an action handler, an attachment provider’s `complete` or `resolve` function, a tool hook or a tool’s `advance` function. Arguments and optional callbacks work as for `ctx.tools[name].execute`. A successful call returns the structured result or plain text and `nil`. A failed call returns `nil` and an error string. See the [MCP example](../examples/tools/watch_pipeline.lua).
+
+Initialization and synchronous formatting can read metadata. Look up MCP tools inside the callback because servers can connect later. A saved entry calls the implementation from the original lookup. If a refresh removes or replaces that MCP tool, the saved call returns an error.
+
+`ctx.tools` maps tool names to `{ advance, execute, rendercall, renderresult, renderprogress }`.
+
+- `ctx.tools[name].advance(args?, state?)` evaluates one stage and returns `result, err, next_state`. It never starts a job or saves a checkpoint, and does not accept a callback. Calling `advance` from a render function or after the tool call ends raises an error.
+- `ctx.tools[name].execute(args?)` consumes every stage inline. If the enclosing stage repeats after restart, the entire nested call can repeat. It returns `result, err` without raising. `result` holds the fields listed in the table above, or the tool's text when it has none. Only the outer tool can save job state. The call's output is dropped. Wrap it in `assert(...)` if you want failures to raise. The call is hidden in the UI. Maximum nesting depth is 16. Calling `execute` from a render function or after the tool call ends raises an error.
 - `ctx.tools[name].execute(args, callback)` calls the function `callback` for each value that the tool outputs while it runs, until the function returns a value other than `nil`. That value ends the call and becomes its result. Pass `ctx.output` to forward the nested call's output to the calling tool's output. For a tool that writes no output, the function receives the text made from its result. It does not receive `err`. A tool for [MCP events](configuration.md#events) passes each event. The function can wait and call other tools. An error in it ends the call and is raised.
 - If a tool returns the unmodified result of its last `ctx.tools` call (such as `return ctx.tools.read.execute(args)`), any images from that result are forwarded.
 - `ctx.tools[name].rendercall(args?)` and `ctx.tools[name].renderresult({ result = result, output = output })` return the tool's formatted call or result (a span list for `summary` and a MIME-bundled part list for `body` on built-in tools, or the underlying function's return values for Lua tools).
@@ -460,7 +466,7 @@ end)
 
 ### `tool_call`
 
-Runs before a tool executes. `event` contains `origin`, optional `id`, `name` and `args` (check `type(event.args) == "table"` before indexing).
+Runs before a model or script call executes. `event` contains `origin`, optional `id`, `name` and `args` (check `type(event.args) == "table"` before indexing).
 
 - Return a string to block the call and send that string to the model as a failed result.
 - Return a dialog handle (from `jig.ui.dialog`) to pause the call until the user responds. The return value of the dialog's `execute` function becomes the hook's result. Without `execute`, any answer lets the call run. Cancelling the dialog blocks the call.

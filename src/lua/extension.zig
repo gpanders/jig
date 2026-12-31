@@ -265,6 +265,8 @@ pub const Host = struct {
         host: *Host,
         scratch: std.heap.ArenaAllocator,
         running: ?*Running = null,
+        callback: ?Running = null,
+        callback_agent: ?[]const u8 = null,
         rendering: ?Rendering = null,
         delivering: ?u32 = null,
         peer: ?u32 = null,
@@ -274,7 +276,6 @@ pub const Host = struct {
         blocks_agent: bool = true,
         arg: *anyopaque = undefined,
         owned: ?*Owned = null,
-        nested_seq: std.atomic.Value(u32) = .init(0),
 
         /// Background work that the job started. `end` stops the work and
         /// waits for it before the job's memory is freed.
@@ -282,6 +283,31 @@ pub const Host = struct {
             end: *const fn (work: *Owned, io: Io) void,
             next: ?*Owned = null,
         };
+
+        fn calls(self: *Job, state: State) ?*Running {
+            if (self.running) |running| return running;
+            const agent = self.callback_agent orelse return null;
+            if (self.callback == null) {
+                const host = self.host;
+                const arena = self.scratch.allocator();
+                const env = if (self.attachment_run) |run| run.attachment_env else null;
+                const abort = &self.request.cancel;
+                const ctx: tools.Context = if (host.core.extension_context) |get|
+                    (get(host.core.ctx, arena, agent, abort, env) catch outOfMemory(state)) orelse return null
+                else
+                    .{
+                        .env = if (env) |given| given.* else .{
+                            .io = host.io,
+                            .gpa = host.gpa,
+                            .metadata = .{ .cwd = host.cwd, .agent_id = agent },
+                        },
+                        .call = .{ .abort = abort },
+                        .runtime = .{ .tools = .{ .registry = host.tool_registry orelse return null } },
+                    };
+                self.callback = .{ .ctx = ctx, .arena = arena };
+            }
+            return if (self.callback) |*run| run else null;
+        }
 
         pub fn own(self: *Job, work: *Owned) void {
             assert(work.next == null);
@@ -314,6 +340,7 @@ pub const Host = struct {
 
         pub fn deinit(self: *Job) void {
             self.endOwned(self.host.io);
+            if (self.callback) |*run| run.watched.deinit(self.host.gpa);
             self.scratch.deinit();
             self.* = undefined;
         }
@@ -418,7 +445,7 @@ pub const Host = struct {
         const work = self.job() orelse return null;
         if (work.running) |running| {
             const rt = running.ctx.runtime orelse return null;
-            return (rt.tools orelse return null).find(name);
+            return (rt.tools orelse return null).registry.find(name);
         }
         const rendering = work.rendering orelse return null;
         if (rendering.ctx.tools) |limited| return limited.find(name);
@@ -429,7 +456,7 @@ pub const Host = struct {
         const work = self.job() orelse return false;
         if (work.running) |running| {
             const rt = running.ctx.runtime orelse return false;
-            return (rt.tools orelse return false).hasNamespace(arena, name);
+            return (rt.tools orelse return false).registry.hasNamespace(name);
         }
         const rendering = work.rendering orelse return false;
         if (rendering.ctx.tools) |limited| return limited.hasNamespace(arena, name);
@@ -596,6 +623,13 @@ pub const Host = struct {
             arena: Allocator,
             id: u32,
         ) Allocator.Error!?tools.Jobs.Inspect = null,
+        extension_context: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            abort: *Latch,
+            env: ?*const tools.Env,
+        ) Allocator.Error!?tools.Context = null,
         agent_metadata: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
@@ -646,6 +680,7 @@ pub const Host = struct {
                 .fill_usage = fillUsage,
                 .list_jobs = listJobs,
                 .get_job = getJob,
+                .extension_context = extensionContext,
                 .agent_metadata = getAgentMetadata,
                 .store = &core.store,
             };
@@ -893,6 +928,16 @@ pub const Host = struct {
             id: u32,
         ) Allocator.Error!?tools.Jobs.Inspect {
             return coreOf(ctx).getJob(arena, id);
+        }
+
+        fn extensionContext(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            abort: *Latch,
+            env: ?*const tools.Env,
+        ) Allocator.Error!?tools.Context {
+            return coreOf(ctx).extensionContext(arena, agent, abort, env);
         }
 
         fn getAgentMetadata(
@@ -2379,6 +2424,7 @@ pub const Host = struct {
             .done = done,
             .mode = mode,
         } };
+        if (mode == .execute) posted.work.callback_agent = posted.run.key.agent_id;
         self.post(posted, BoundRun, &posted.run.key);
     }
 
@@ -4508,7 +4554,8 @@ const HistorySubtreeRun = struct {
 fn renderToolProgress(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    const target, _ = methodOf(state);
+    const bound, _ = methodOf(state);
+    const target = bound orelse return pushFailure(state, "tool is no longer available");
     const work = host.job() orelse lua.raise(state, "ctx.tools works only while the call runs or shows", .{});
     if (work.running == null and work.rendering == null) {
         lua.raise(state, "ctx.tools works only while the call runs or shows", .{});
@@ -4775,10 +4822,20 @@ fn setTools(state: State, host: *const Host, own: *const tools.Tool, method: Met
     c.lua_setfield(state, -2, "tools");
 }
 
-/// The tool and the method of the closure that runs now, from its upvalues.
-fn methodOf(state: State) struct { *const tools.Tool, Method } {
-    const target: *const tools.Tool = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(2)).?));
+fn methodOf(state: State) struct { ?*const tools.Tool, Method } {
+    const target = boundTool(state);
     return .{ target, @fromBackingInt(@intCast(c.lua_tointegerx(state, c.lua_upvalueindex(4), null))) };
+}
+
+fn boundTool(state: State) ?*const tools.Tool {
+    const generation: u64 = @bitCast(c.lua_tointegerx(state, c.lua_upvalueindex(6), null));
+    if (generation != 0) {
+        const name = lua.string(state, c.lua_upvalueindex(5)) orelse unreachable;
+        const current = Host.of(state).registered(name) orelse return null;
+        return if (current.generation == generation) current else null;
+    }
+    const ptr = c.lua_touserdata(state, c.lua_upvalueindex(2)) orelse unreachable;
+    return @ptrCast(@alignCast(ptr));
 }
 
 fn pushMissing(state: State) ?[]const u8 {
@@ -4823,9 +4880,10 @@ fn lookupName(
 /// the place of, whose `execute` runs as part of the same call, without the
 /// hooks again.
 fn findTool(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
+    const state = state_or_null orelse return 0;
     const host = Host.of(state);
-    const own: *const tools.Tool = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(2)).?));
+    const ptr = c.lua_touserdata(state, c.lua_upvalueindex(2)) orelse unreachable;
+    const own: *const tools.Tool = @ptrCast(@alignCast(ptr));
     const own_base = if (luaTool(own)) |lt| lt.base else null;
     const method = c.lua_tointegerx(state, c.lua_upvalueindex(3), null);
     const name = lookupName(state, host, findTool, 3, own, own_base) orelse return 1;
@@ -4838,7 +4896,7 @@ fn findTool(state_or_null: ?State) callconv(.c) c_int {
         c.lua_pushnil(state);
         return 1;
     };
-    const is_base = target == own.previous or (own_base != null and target == own_base.?);
+    const is_base = target == own.previous or (if (own_base) |base| target == base else false);
     c.lua_createtable(state, 0, 5);
     inline for (.{
         .{ "execute", executeTool },
@@ -4851,15 +4909,14 @@ fn findTool(state_or_null: ?State) callconv(.c) c_int {
         c.lua_pushlightuserdata(state, @constCast(target));
         c.lua_pushboolean(state, @intFromBool(is_base));
         c.lua_pushinteger(state, method);
-        c.lua_pushcclosure(state, entry[1], 4);
+        lua.pushString(state, target.name);
+        c.lua_pushinteger(state, @bitCast(target.generation));
+        c.lua_pushcclosure(state, entry[1], 6);
         c.lua_setfield(state, -2, entry[0]);
     }
     return 1;
 }
 
-/// `ctx.tools.<name>.execute(args)`: runs the tool through the hooks, with
-/// nothing of the call in a UI. Returns `result`, or `nil, err` when the
-/// tool failed.
 fn executeTool(state_or_null: ?State) callconv(.c) c_int {
     return invokeTool(state_or_null, false);
 }
@@ -4869,9 +4926,11 @@ fn advanceTool(state_or_null: ?State) callconv(.c) c_int {
 }
 
 fn invokeTool(state_or_null: ?State, manual: bool) c_int {
-    const state = state_or_null.?;
+    const state = state_or_null orelse return 0;
     const host = Host.of(state);
-    const target, const method = methodOf(state);
+    const bound, const method = methodOf(state);
+    const target = bound orelse return pushFailure(state, "tool is no longer available");
+    const replaced = c.lua_toboolean(state, c.lua_upvalueindex(3)) != 0;
     if (method != .execute) {
         lua.raise(
             state,
@@ -4879,9 +4938,8 @@ fn invokeTool(state_or_null: ?State, manual: bool) c_int {
             .{ target.name, if (manual) "advance" else "execute", method.name() },
         );
     }
-    const replaced = c.lua_toboolean(state, c.lua_upvalueindex(3)) != 0;
-    const work = host.job() orelse lua.raise(state, "ctx.tools works only while the tool runs", .{});
-    const running = work.running orelse lua.raise(state, "ctx.tools works only while the tool runs", .{});
+    const work = host.job() orelse lua.raise(state, "tool calls are not available here", .{});
+    const running = work.calls(state) orelse lua.raise(state, "tool calls are not available here", .{});
     const rt = running.ctx.runtime orelse lua.raise(state, "ctx.tools works only while the tool runs", .{});
     var available = rt.tools orelse lua.raise(state, "ctx.tools works only while the tool runs", .{});
     if (!replaced) {
@@ -4891,12 +4949,13 @@ fn invokeTool(state_or_null: ?State, manual: bool) c_int {
     var ctx = running.ctx;
     ctx.runtime = rt.withTools(available);
     ctx.call = ctx.call.nestedCall();
-    const route: Route = if (replaced) .itself else .through_hooks;
+    ctx.call.script = false;
+    const route: Route = if (replaced) .itself else .nested;
     if (!replaced) {
         ctx.call.hidden = true;
         ctx.call.call_summary = "";
         ctx.call.output = null;
-        ctx.call.nested_seq = &work.nested_seq;
+        ctx.call.nested = null;
     }
     if (!manual) switch (c.lua_type(state, 2)) {
         c.LUA_TNONE, c.LUA_TNIL => {},
@@ -4928,7 +4987,7 @@ fn invokeTool(state_or_null: ?State, manual: bool) c_int {
     return host.lua_actor.wait(state, &nested.wait, executedTool, @intCast(@intFromPtr(nested)));
 }
 
-const Route = enum { itself, through_hooks };
+const Route = enum { itself, nested };
 
 /// A call of `ctx.tools` with a callback. The stack holds the arguments and
 /// the callback while the call runs.
@@ -4940,7 +4999,7 @@ const Watching = struct {
     wait: LuaActor.Wait,
 
     fn start(state: State, work: *Host.Job, ctx: tools.Context, target: *const tools.Tool, route: Route) c_int {
-        const running = work.running orelse lua.raise(state, "ctx.tools works only while the tool runs", .{});
+        const running = work.calls(state) orelse unreachable;
         c.lua_settop(state, 2);
         if (!work.host.lua_actor.canWait(state)) {
             lua.raise(state, "ctx.tools.{s}: cannot wait here", .{target.name});
@@ -4966,7 +5025,7 @@ const Watching = struct {
             .tool = target,
             .execute = switch (route) {
                 .itself => runItself,
-                .through_hooks => runThroughHooks,
+                .nested => runNested,
             },
         }) catch |err| lua.raise(state, "cannot start the tool call: {t}", .{err});
         self.* = .{
@@ -4987,7 +5046,7 @@ const Watching = struct {
         return registry.Registry.Forward.run(ctx, arena, target, request.args_json);
     }
 
-    fn runThroughHooks(
+    fn runNested(
         request: *const WatchedCall.Request,
         ctx: tools.Context,
         arena: Allocator,
@@ -5100,7 +5159,7 @@ const NestedCall = struct {
         const arena = self.arena;
         self.result = switch (self.replaced) {
             .itself => self.runItself(arena),
-            .through_hooks => blk: {
+            .nested => blk: {
                 const rt = self.ctx.runtime orelse unreachable;
                 const avail = rt.tools orelse unreachable;
                 if (self.manual)
@@ -5159,7 +5218,8 @@ fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callco
 fn renderToolCall(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    const target, _ = methodOf(state);
+    const bound, _ = methodOf(state);
+    const target = bound orelse return pushFailure(state, "tool is no longer available");
     const who = "rendercall";
     const work = host.job() orelse lua.raise(state, "ctx.tools works only while the call runs or shows", .{});
     if (work.running == null and work.rendering == null) {
@@ -5200,7 +5260,8 @@ fn renderToolCall(state_or_null: ?State) callconv(.c) c_int {
 fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    const target, _ = methodOf(state);
+    const bound, _ = methodOf(state);
+    const target = bound orelse return pushFailure(state, "tool is no longer available");
     const who = "renderresult";
     const work = host.job() orelse lua.raise(state, "ctx.tools works only while the call runs or shows", .{});
     if (work.running == null and work.rendering == null) {
@@ -5245,7 +5306,7 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
 /// visibility, background, annotations }` for the tool registered as `name`,
 /// constructed fresh, or nil.
 fn describeTool(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
+    const state = state_or_null orelse return 0;
     const host = Host.of(state);
     const name = lookupName(state, host, describeTool, 1, null, null) orelse return 1;
     const found = host.registered(name);
@@ -5281,7 +5342,23 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
             at = lt.base;
         }
     }
+    c.lua_createtable(state, 0, 1);
+    c.lua_pushlightuserdata(state, host);
+    c.lua_pushlightuserdata(state, @constCast(described));
+    c.lua_pushboolean(state, 0);
+    c.lua_pushinteger(state, @backingInt(Method.execute));
+    lua.pushString(state, described.name);
+    c.lua_pushinteger(state, @bitCast(described.generation));
+    c.lua_pushcclosure(state, callRegistered, 6);
+    c.lua_setfield(state, -2, "__call");
+    _ = c.lua_setmetatable(state, -2);
     return 1;
+}
+
+fn callRegistered(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    c.lua_remove(state, 1);
+    return invokeTool(state, false);
 }
 
 /// Pushes text as a list of spans, or nil when it is empty.
@@ -8422,6 +8499,10 @@ const HookRun = struct {
         defer work.deinit();
         work.blocks_agent = self.blocks_agent;
         if (self.attachment_env != null) work.attachment_run = self;
+        if (self.attachment_env != null or self.call != null) work.callback_agent = self.about.agent_id orelse "";
+        var listener: Latch.Listener = .{ .latch = &work.request.cancel };
+        if (self.abort()) |flag| flag.listen(host.io, &listener);
+        defer if (self.abort()) |flag| flag.unlisten(host.io, &listener);
         host.runWith(&work, Steps, self) catch |err| {
             if (self.diagnostics) |d| d.set(work.message());
             if (work.request.stopped) |stop| return switch (stop) {
@@ -10304,7 +10385,7 @@ test "replacement Lua tool for lua preserves nested call reporting and journal r
     }
 }
 
-test "repeated ctx.tools.lua calls emit distinct monotonic nested call ids" {
+test "trusted nested scripts keep calls out of the transcript" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -10355,15 +10436,11 @@ test "repeated ctx.tools.lua calls emit distinct monotonic nested call ids" {
         };
         const result = made.call(ctx, arena, "looper", "{}");
         try testing.expect(!result.is_error);
-        try testing.expectEqual(@as(usize, 2), rec.ids.items.len);
-        try testing.expectEqualStrings("call-loop/1", rec.ids.items[0]);
-        try testing.expectEqualStrings("call-loop/2", rec.ids.items[1]);
-        try testing.expectEqualStrings("call-loop", rec.parents.items[0]);
-        try testing.expectEqualStrings("call-loop", rec.parents.items[1]);
+        try testing.expectEqual(0, rec.ids.items.len);
     }
 }
 
-test "ctx.tools runs allowed tools through hooks without UI output" {
+test "trusted callbacks run registered tools without nested hooks or UI output" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -10383,25 +10460,30 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
         };
         try t.builder.register(.{ .name = "seen", .description = "", .parameters_json = "{}", .execute = Native.seen });
         try t.loadClean(
-            \\jig.on("tool_call", function(_, call) if call.name == "write" then return "no writing" end end)
+            \\jig.on("tool_call", function(_, call)
+            \\  assert(call.name == "probe")
+            \\  assert(jig.tools.seen() == "hidden {}")
+            \\end)
             \\jig.tool { name = "probe", advance = function(ctx, args)
             \\  local text
             \\  local result, err = ctx.tools.read.execute({ path = args.path }, function(out) text = out end)
             \\  assert(text:find("hello") and err == nil and result.content:find("hello"), err)
             \\  local failed, message = ctx.tools.read.execute({})
             \\  assert(failed == nil and message:find("invalid arguments for read"), message)
-            \\  local blocked, why = ctx.tools.write.execute({ path = args.path, content = "" })
-            \\  assert(blocked == nil and why == "no writing", why)
-            \\  assert(ctx.tools.seen.execute() == "hidden {}", ctx.tools.seen.execute())
-            \\  assert(ctx.tools.probe == nil and ctx.tools.nope == nil and ctx.tools.edit == nil)
-            \\  local ok, message = pcall(function() return ctx.tools.edit.execute({}) end)
-            \\  assert(not ok and message:find("edit"), message)
+            \\  assert(ctx.tools.seen.execute() == "hidden {}")
+            \\  assert(ctx.tools.probe == nil and ctx.tools.nope == nil and ctx.tools.edit ~= nil)
+            \\  assert(jig.tools.read({ path = args.path }).content:find("hello"))
+            \\  local script = 'assert(jig.tools.edit == nil); return "ok"'
+            \\  local result, err = jig.tools.lua({script=script})
+            \\  assert(result, err)
             \\  return "ok"
             \\end }
         );
         const made = t.builder.registry();
+        t.host.tool_registry = &made;
+        defer t.host.tool_registry = null;
         var ctx = t.dir.context();
-        ctx.runtime.?.tools = .{ .registry = &made, .policy = .{ .deny = &.{"edit"} } };
+        ctx.runtime = .{ .tools = .{ .registry = &made, .policy = .{ .deny = &.{"edit"} } } };
         const result = made.call(ctx, t.dir.arena(), "probe", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
         try testing.expectEqualStrings("ok", result.text);
         try testing.expectEqualStrings("hello\n", try t.dir.read("a.txt"));
@@ -10499,7 +10581,12 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\assert(jig.tools.read.annotations ~= jig.tools.read.annotations)
         \\jig.tool { name = "lookup", visibility = "lua",
         \\  advance = function() return "ok" end }
-        \\assert(jig.tools.lookup.read_only == nil and jig.tools.lookup.visibility == "lua")
+        \\local captured = jig.tools.lookup
+        \\jig.tool { name = "lookup", advance = function() return "new" end }
+        \\jig.tool { name = "saved", advance = function()
+        \\  return captured() .. ":" .. jig.tools.lookup()
+        \\end }
+        \\assert(captured.read_only == nil and captured.visibility == "lua")
         \\jig.tool { name = "plain", advance = function() return "ok" end }
         \\assert(jig.tools.plain.read_only == nil and next(jig.tools.plain.annotations) == nil)
         \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters,
@@ -10509,6 +10596,7 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\  end }
         \\assert(jig.tools.bash.parameters.properties.reason.type == "string")
     );
+    try testing.expectEqualStrings("ok:new", t.call("saved", "{}").text);
     const ran = t.call(
         "bash",
         try t.dir.arena().print(
@@ -14644,7 +14732,7 @@ test "namespace settings are validated at the end of init" {
     try testing.expectEqual(tools.Visibility.lua, t.builder.registry().find("valid__search").?.visibility);
 }
 
-test "ctx.tools hides namespaces without usable tools while keeping extends and replacement access" {
+test "trusted tools can use all namespaces and call replaced tools" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
@@ -14713,9 +14801,8 @@ test "ctx.tools hides namespaces without usable tools while keeping extends and 
     restricted_ctx.runtime = .{
         .tools = .{ .registry = &t.made, .policy = .{ .allow = &.{ "read", "probe", "wrapper" } } },
     };
-    const none_res = t.made.call(restricted_ctx, t.dir.arena(), "probe", "{}");
-    try testing.expect(!none_res.is_error);
-    try testing.expectEqualStrings("docs=false,remote=false,read=true", none_res.text);
+    const result = t.made.call(restricted_ctx, t.dir.arena(), "probe", "{}");
+    try testing.expectEqualStrings("docs=true,remote=true,read=true,search=true,list=true,ping=true", result.text);
 
     const wrap_res = t.made.call(restricted_ctx, t.dir.arena(), "wrapper", "{}");
     try testing.expect(!wrap_res.is_error);
@@ -14724,14 +14811,6 @@ test "ctx.tools hides namespaces without usable tools while keeping extends and 
     const repl_res = t.made.call(restricted_ctx, t.dir.arena(), "documents__search", "{}");
     try testing.expect(!repl_res.is_error);
     try testing.expectEqualStrings("replaced:base", repl_res.text);
-
-    var partial_ctx = t.dir.context();
-    partial_ctx.runtime = .{
-        .tools = .{ .registry = &t.made, .policy = .{ .allow = &.{ "probe", "documents__search", "remote__ping" } } },
-    };
-    const some_res = t.made.call(partial_ctx, t.dir.arena(), "probe", "{}");
-    try testing.expect(!some_res.is_error);
-    try testing.expectEqualStrings("docs=true,remote=true,read=false,search=true,list=false,ping=true", some_res.text);
 }
 
 test "jig.tool extends inherits all omitted fields, supports derived names, and rejects unknown base" {
@@ -15522,6 +15601,87 @@ test "jig.converter validates from" {
             \\end
         );
     }
+}
+
+test "trusted callbacks call live MCP tools and builtins inline" {
+    var events: mcp.TestEvents = undefined;
+    try events.init(testing.io, .{});
+    defer events.deinit();
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    t.host.cwd = t.dir.root;
+    _ = try t.dir.write("note", "hello");
+    try t.loadClean(
+        \\assert(jig.tools.work == nil)
+        \\local read = jig.tools.read
+        \\assert(not pcall(function() read({path="note"}) end))
+        \\jig.on("tool_call", function() error("unexpected hook") end)
+        \\jig.on("tool_result", function() error("unexpected result") end)
+        \\local saved
+        \\local function search(q)
+        \\  local tool = jig.tools.work.search
+        \\  saved = saved or tool
+        \\  local found, err = tool({q=q})
+        \\  assert(found, err)
+        \\  return found[1].text
+        \\end
+        \\jig.attachment {
+        \\  name = "task", prefix = "#",
+        \\  complete = function(_, query) return {search(query)} end,
+        \\  resolve = function(_, value) return search(value) .. ":" .. assert(read({path="note"})).content end,
+        \\}
+        \\jig.action {name="demo.find", label="Find", execute=function() return search("action") end}
+        \\jig.action {name="demo.stale", label="Saved", execute=function()
+        \\  local result, err = saved({q="wrong"})
+        \\  assert(not result and err:find("no longer available"), err)
+        \\  local next = assert(jig.tools.work.search({q="updated"}))
+        \\  assert(next[1].text == "search found updated")
+        \\end}
+    );
+    t.made = t.builder.registry();
+    t.made.dynamic = events.servers.dynamic();
+    t.host.tool_registry = &t.made;
+    defer t.host.tool_registry = null;
+    const task = t.made.attachmentProvider("task") orelse return error.TestUnexpectedResult;
+    const arena = t.dir.arena();
+    var diag: registry.Diagnostics = .{};
+    var env = t.dir.context().env;
+    env.metadata.cwd = t.dir.root;
+    const complete = task.complete orelse return error.TestUnexpectedResult;
+    const list = try complete(task.complete_ctx, arena, env, "topics", null, &diag);
+    try testing.expectEqual(1, list.items.len);
+    try testing.expectEqualStrings("search found topics", list.items[0].value);
+    const resolve = task.resolve orelse return error.TestUnexpectedResult;
+    const item = try resolve(task.resolve_ctx, arena, env, "issue", null, &diag);
+    try testing.expectEqualStrings("search found issue:hello", item.content.text);
+    const Response = struct {
+        const Self = @This();
+        io: Io,
+        event: Io.Event = .unset,
+        matches: bool = false,
+
+        fn done(raw: *anyopaque, outcome: actions.Caller.Outcome) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.matches = outcome == .ok and std.mem.eql(u8, outcome.ok, "\"search found action\"");
+            self.event.set(self.io);
+        }
+    };
+    var response: Response = .{ .io = testing.io };
+    const caller = t.host.caller();
+    const lookup = caller.lookup orelse return error.TestUnexpectedResult;
+    const function = lookup(caller.ctx, "demo.find") orelse return error.TestUnexpectedResult;
+    try caller.call(caller.ctx, function, "", null, "", .{ .ctx = &response, .run = Response.done });
+    try response.event.wait(testing.io);
+    try testing.expect(response.matches);
+    try testing.expectEqual(0, t.host.notices.items.len);
+
+    var updated: mcp.TestEvents = undefined;
+    try updated.init(testing.io, .{});
+    defer updated.deinit();
+    t.made.dynamic = updated.servers.dynamic();
+    try callAction(&t, lookup(caller.ctx, "demo.stale") orelse return error.TestUnexpectedResult, "");
+    try testing.expectEqual(0, t.host.notices.items.len);
 }
 
 test "jig.attachment validates registration, extends inheritance, wrapping, and collisions" {

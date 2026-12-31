@@ -13,11 +13,11 @@ jig.tool {
     required = { "id" },
   },
   advance = function(ctx, args)
-    local ci = ctx.tools.ci
-    local status, err = ci.watch_pipeline_changed.execute({ id = args.id }, function(event)
+    local ci = jig.tools.ci
+    local status, err = ci.watch_pipeline_changed({ id = args.id }, function(event)
       local pipeline = event.data
       if event.type == "active" then
-        pipeline = assert(ci.pipeline.execute { id = args.id })
+        pipeline = assert(ci.pipeline { id = args.id })
       end
       if finished[pipeline.status] then return pipeline.status end
       ctx.progress(pipeline.status)

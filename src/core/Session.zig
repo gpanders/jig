@@ -1480,7 +1480,15 @@ fn toolPolicy(
     arena: std.mem.Allocator,
     extra_deny: []const []const u8,
 ) std.mem.Allocator.Error!tools.Policy {
-    const limits = self.core.currentLimits();
+    return self.toolPolicyWith(arena, self.core.currentLimits(), extra_deny);
+}
+
+pub fn toolPolicyWith(
+    self: *const Session,
+    arena: std.mem.Allocator,
+    limits: agents.Limits,
+    extra_deny: []const []const u8,
+) std.mem.Allocator.Error!tools.Policy {
     const agent = self.agentDefinition();
     const deny_spawn = if (limits.depth) |limit| self.depth >= limit else false;
     const deny_agent_prefix = limits.depth == 0;
@@ -2217,7 +2225,11 @@ pub fn resumeContext(
     return raw.snapshot(arena);
 }
 
-fn toolEnv(self: *Session, run: tools.Context.Metadata) tools.Env {
+fn toolEnv(self: *const Session, run: tools.Context.Metadata) tools.Env {
+    return self.toolEnvWith(run, self.core.currentLua());
+}
+
+pub fn toolEnvWith(self: *const Session, run: tools.Context.Metadata, limits: tools.lua.Limits) tools.Env {
     const core = self.core;
     return .{
         .io = core.io,
@@ -2226,7 +2238,7 @@ fn toolEnv(self: *Session, run: tools.Context.Metadata) tools.Env {
         .sandbox = self.place.sandbox,
         .skills = if (self.place.prompt) |src| .{ .dirs = src.skills, .cache = src.skill_cache } else null,
         .spill = core.spill,
-        .lua = core.currentLua(),
+        .lua = limits,
         .depth = self.depth,
         .resumable = self.lifetime == .session,
         .metadata = run,

@@ -27,6 +27,8 @@ const registry = @import("registry.zig");
 const tools = @import("tools.zig");
 const Tool = tools.Tool;
 
+var next_generation: std.atomic.Value(u64) = .init(1);
+
 const cancel_wait: Io.Duration = .fromSeconds(2);
 const refresh_timeout: Io.Duration = .fromSeconds(30);
 const max_list_pages: u32 = 100;
@@ -2284,6 +2286,7 @@ const Connection = struct {
         try cat.by_name.ensureTotalCapacity(arena, @intCast(cat.tools.len));
         for (cat.tools, cat.remotes) |*tool, *remote| {
             tool.ctx = remote;
+            tool.generation = next_generation.fetchAdd(1, .monotonic);
             const entry = cat.by_name.getOrPutAssumeCapacity(tool.name);
             if (!entry.found_existing) entry.value_ptr.* = tool;
         }
@@ -5242,6 +5245,7 @@ const FakeServer = struct {
         down: bool = false,
     };
 
+    waiting: Io.Event = .unset,
     io: Io,
     server: Io.net.Server,
     task: Io.Future(void),
@@ -5689,7 +5693,10 @@ const FakeServer = struct {
                 "{\"name\":\"s\\u00fcche\",\"inputSchema\":{\"type\":\"object\"}}]}"
         else if (std.mem.eql(u8, method, "tools/call")) called: {
             const q = given.params.arguments.q;
-            if (std.mem.eql(u8, q, "wait")) try Io.sleep(self.io, .fromSeconds(10), .awake);
+            if (std.mem.eql(u8, q, "wait")) {
+                self.waiting.set(self.io);
+                try Io.sleep(self.io, .fromSeconds(10), .awake);
+            }
             if (std.mem.eql(u8, q, "ask")) break :called "{\"resultType\":\"input_required\",\"inputRequests\":[]}";
             break :called try arena.print(
                 "{{\"resultType\":\"complete\",\"content\":[{{\"type\":\"text\",\"text\":\"{s} found {s}{s}\"}}]}}",

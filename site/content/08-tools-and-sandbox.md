@@ -37,9 +37,13 @@ Steps make background work survive a restart (section 7). A job with a saved che
 
 A tool can be available to the model directly, through Lua, or both. An extension can also hide a tool until discovery. The `lua` tool lists the signatures available to scripts, including tools with Lua-only visibility.
 
-Register related tools with dotted names such as `documents.search`. Set optional shared defaults in `jig.tool.namespaces.documents`. A script calls `jig.tools.documents.search(args)`. An extension calls `ctx.tools.documents.search.execute(args)`.
+Register related tools with dotted names such as `documents.search`. Set optional shared defaults in `jig.tool.namespaces.documents`. A script calls `jig.tools.documents.search(args)`. An extension can call the same entry from a tool, a tool hook, an action handler or an attachment provider’s `complete` and `resolve` callbacks..
 
 For a large namespace, set `collapse = true` to show only its name and tool count. Scripts can look up individual signatures with `jig.catalog.describe("documents.search")`. MCP servers use this compact form by default.
+
+Look up an MCP tool inside the callback after the server connects. Each lookup returns a fresh description bound to the current implementation. A saved entry fails if a refresh replaces the MCP tool. Calls return the structured value or text and `nil` on success, or `nil` and an error string on failure.
+
+Extensions can call registered tools outside the agent’s list. Calls run inline without tool hooks or transcript entries. The agent’s sandbox still applies. The model and its scripts retain the agent’s restrictions and hooks.
 
 ## The sandbox
 

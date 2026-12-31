@@ -837,6 +837,8 @@ pub const Annotations = struct {
 };
 
 pub const Tool = struct {
+    /// Distinguishes refreshable implementations after the registry reclaims them.
+    generation: u64 = 0,
     name: []const u8,
     description: []const u8,
     parameters_json: []const u8,

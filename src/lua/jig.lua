@@ -227,8 +227,8 @@ function jig.history(opts) end
 ---@alias jig.Body jig.Segment|jig.Part[]
 
 ---@class jig.ToolMethods Tool helpers exposed via `ctx.tools`.
----@field advance fun(args: table?, state: any?): any, string?, any Evaluates one stage and returns its result, failure message, and next state without starting a job or saving a checkpoint. Calling a replaced tool runs it directly without hooks; calling another tool runs `tool_call` hooks (not `tool_result`). Raises an error inside `rendercall`, `renderresult`, and `renderprogress`.
----@field execute fun(args: table?, callback: (fun(value: any): any)?): any, string? Runs every stage inline and returns the result and failure message. The result holds the tool's fields, or its text when it has none. Does not raise on tool failure. Calling a replaced tool runs it directly without re-running hooks. Calling a different tool runs `tool_call` hooks (not `tool_result`) without showing it in the UI. Raises an error inside `rendercall`, `renderresult`, and `renderprogress`. `callback` receives each value that the tool outputs, or each event of a tool for MCP events, until it returns a value other than nil. That value ends the call and is its result. Without `callback`, the output is dropped.
+---@field advance fun(args: table?, state: any?): any, string?, any Evaluates one stage and returns its result, failure message, and next state without starting a job or saving a checkpoint. Extension calls skip both tool hooks. Raises an error inside `rendercall`, `renderresult`, and `renderprogress`.
+---@field execute fun(args: table?, callback: (fun(value: any): any)?): any, string? Runs every stage inline and returns the result and failure message. The result holds the tool's fields, or its text when it has none. Does not raise on tool failure. Extension calls skip both tool hooks. without showing it in the UI. Raises an error inside `rendercall`, `renderresult`, and `renderprogress`. `callback` receives each value that the tool outputs, or each event of a tool for MCP events, until it returns a value other than nil. That value ends the call and is its result. Without `callback`, the output is dropped.
 ---@field rendercall fun(args: table?): jig.Segment?, jig.Body? Returns the summary and body for `args` (a span list and a MIME-bundled part list for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `rendercall`, returns the raw arguments.
 ---@field renderresult fun(result: { result: any, output: string }): jig.Segment?, jig.Body? Returns the summary and body for `result` (a span list and a MIME-bundled part list for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `renderresult`, returns nil and a plain-text part list.
 ---@field renderprogress fun(info: { summary: string, progress: string }): jig.Segment? Formats live progress for a running call. Returns a span list or `nil`.
@@ -1049,6 +1049,7 @@ jig.platform.arch = ""
 ---@field open_world? boolean
 
 ---@class jig.ToolInfo
+---@operator call(table?, (fun(value: any): any)?): any, string?
 ---@field name string
 ---@field description string
 ---@field icon? string Opaque UI icon name for calls of this tool, or nil when unset.
@@ -1059,8 +1060,11 @@ jig.platform.arch = ""
 ---@field background boolean Whether calls of the tool can run as background jobs.
 ---@field annotations jig.ToolAnnotations Semantic hints about the tool's effects.
 
----Registered tools (built-in and custom) keyed by name, or nil if missing.
----Each access returns a fresh copy safe to mutate.
+---Each lookup returns a fresh description bound to the registered implementation.
+---Look up MCP tools inside the callback once their server connects.
+---Actions, attachment completion and resolution, tool hooks and tool bodies may
+---call entries inline. Calls return a value and nil, or nil and an error string.
+---Extension calls bypass agent tool lists and tool hooks. Sandbox rules apply.
 ---@type table<string, jig.ToolInfo|table<string, jig.ToolInfo>>
 jig.tools = {}
 

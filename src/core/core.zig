@@ -1865,6 +1865,31 @@ pub const Core = struct {
         return try self.snapshotMetadataLocked(status_guard.value, arena, session);
     }
 
+    pub fn extensionContext(
+        self: *Core,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+        abort: *Latch,
+        env: ?*const tools.Env,
+    ) std.mem.Allocator.Error!?tools.Context {
+        const runtime_handle = self.runtime(agent) orelse return null;
+        const status_guard = self.status.lock(self.io);
+        defer status_guard.unlock(self.io);
+        const session = status_guard.value.sessionWith(&self.root, agent) orelse return null;
+        var context: tools.Context = .{
+            .env = if (env) |given| given.* else blk: {
+                const metadata = try self.snapshotMetadataLocked(status_guard.value, arena, session);
+                break :blk try session.toolEnvWith(metadata, status_guard.value.lua).dupe(arena);
+            },
+            .call = .{ .abort = abort },
+        };
+        context.runtime = runtime_handle.withTools(.{
+            .registry = self.currentRegistry(),
+            .policy = try session.toolPolicyWith(arena, status_guard.value.limits, &.{}),
+        });
+        return context;
+    }
+
     fn snapshotMetadataLocked(
         _: *const Core,
         status: *const StatusState,
@@ -38063,6 +38088,38 @@ const CompleteGate = struct {
         return .{};
     }
 };
+
+pub fn checkStalledCompletion(
+    io: std.Io,
+    registry: *const Registry,
+    host: anytype,
+    entered: *std.Io.Event,
+) !void {
+    const gpa = testing.allocator;
+    var options = testOptions(&.{});
+    options.registry = registry;
+    options.caller = host.caller();
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, options);
+    defer host.core = .{};
+    defer harness.deinit();
+    host.core = .from(harness.core);
+    try harness.send(.{ .action_run = .{
+        .agent = try gpa.dupe(u8, harness.core.id),
+        .name = try gpa.dupe(u8, actions.complete.name),
+        .args = .{ .text = try gpa.dupe(u8, "{\"provider\":\"slow\",\"query\":\"\"}") },
+    } });
+    try entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    const response = try harness.call(.{ .action_run = .{
+        .agent = try gpa.dupe(u8, harness.core.id),
+        .name = try gpa.dupe(u8, "demo.ping"),
+    } });
+    switch (response.outcome) {
+        .result => |res| try testing.expectEqualStrings("\"pong\"", res.action_run.text),
+        .err => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(.ok, try harness.roundTrip(.stop));
+}
 
 test "shutdown completes cleanly while a complete worker is blocked" {
     const gpa = testing.allocator;

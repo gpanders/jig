@@ -473,7 +473,7 @@ pub const Registry = struct {
         return self.run(ctx, arena, name, self.find(name), args_json, .launch);
     }
 
-    /// Executes a nested tool inline after its call hooks.
+    /// Executes a nested tool inline.
     pub fn callTool(
         self: *const Registry,
         ctx: tools.Context,
@@ -515,7 +515,9 @@ pub const Registry = struct {
             .abort = ctx.call.abort,
         };
         const notify: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
-        if (self.checkCall(notify, arena, made)) |blocked| return blocked;
+        if (mode == .launch or made.origin == .script) {
+            if (self.checkCall(notify, arena, made)) |blocked| return blocked;
+        }
         if (ctx.call.abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
         if (made.origin == .script and ctx.call.callback != null) {
             return self.executeWithResultHook(notify, arena, ctx, name, found, args_json, made);
