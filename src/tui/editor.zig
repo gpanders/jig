@@ -39,6 +39,21 @@ pub const Paste = struct {
     }
 };
 
+/// The edits that keys can be bound to, named like their TUI actions.
+pub const Edit = enum {
+    cursor_home,
+    cursor_end,
+    cursor_left,
+    cursor_right,
+    word_left,
+    word_right,
+    delete_word_back,
+    delete_word_forward,
+    delete_to_start,
+    delete_to_end,
+    delete_forward,
+};
+
 pub const Editor = struct {
     gpa: std.mem.Allocator,
     /// Scratch space for the wrapping done while a key moves the cursor; reset per key.
@@ -193,11 +208,28 @@ pub const Editor = struct {
         self.deleteRange(self.cursor, if (joined) end + 1 else end);
     }
 
-    /// Applies `key` with the full built-in editor key set (used by dialogs
-    /// and standalone editor instances).
-    pub fn handleKey(self: *Editor, key: vaxis.Key, width: u16) !bool {
-        if (try self.handleEmacsKey(key, width)) return true;
-        return self.handleUnboundKey(key, width);
+    /// Runs `edit`, or applies a `key` that no edit is bound to. Returns whether
+    /// the editor took the key.
+    pub fn handleKey(self: *Editor, key: vaxis.Key, edit: ?Edit, width: u16) !bool {
+        const bound = edit orelse return self.handleUnboundKey(key, width);
+        try self.apply(bound, width);
+        return true;
+    }
+
+    pub fn apply(self: *Editor, edit: Edit, width: u16) !void {
+        switch (edit) {
+            .cursor_home => try self.cursorHome(width),
+            .cursor_end => try self.cursorEnd(width),
+            .cursor_left => self.left(),
+            .cursor_right => self.right(),
+            .word_left => self.wordLeft(),
+            .word_right => self.wordRight(),
+            .delete_word_back => self.deleteWordBack(),
+            .delete_word_forward => self.deleteWordForward(),
+            .delete_to_start => self.deleteToStart(),
+            .delete_to_end => self.deleteToEnd(),
+            .delete_forward => self.delete(),
+        }
     }
 
     /// Applies hardware navigation, deletion, and printable input that are not
@@ -254,36 +286,6 @@ pub const Editor = struct {
             try self.insert(text);
             return true;
         };
-        return false;
-    }
-
-    fn handleEmacsKey(self: *Editor, key: vaxis.Key, width: u16) !bool {
-        if (key.matches('a', .{ .ctrl = true })) {
-            try self.cursorHome(width);
-            return true;
-        }
-        if (key.matches('e', .{ .ctrl = true })) {
-            try self.cursorEnd(width);
-            return true;
-        }
-        const Bind = struct { u21, vaxis.Key.Modifiers, *const fn (*Editor) void };
-        const bindings = [_]Bind{
-            .{ 'd', .{ .ctrl = true }, delete },
-            .{ 'b', .{ .ctrl = true }, left },
-            .{ 'f', .{ .ctrl = true }, right },
-            .{ 'b', .{ .alt = true }, wordLeft },
-            .{ 'f', .{ .alt = true }, wordRight },
-            .{ 'w', .{ .ctrl = true }, deleteWordBack },
-            .{ 'd', .{ .alt = true }, deleteWordForward },
-            .{ 'u', .{ .ctrl = true }, deleteToStart },
-            .{ 'k', .{ .ctrl = true }, deleteToEnd },
-        };
-        for (bindings) |b| {
-            if (key.matches(b[0], b[1])) {
-                b[2](self);
-                return true;
-            }
-        }
         return false;
     }
 
@@ -1068,32 +1070,32 @@ test "arrow keys move by grapheme" {
 }
 
 fn press(editor: *Editor, codepoint: u21, mods: vaxis.Key.Modifiers) !void {
-    _ = try editor.handleKey(.{ .codepoint = codepoint, .mods = mods }, 80);
+    _ = try editor.handleUnboundKey(.{ .codepoint = codepoint, .mods = mods }, 80);
 }
 
-test "alt+b and alt+f move by word, as do alt+left and alt+right" {
+test "word edits move by word, as do alt+left and alt+right" {
     var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("foo bar_baz, qux");
 
-    try press(&editor, 'b', .{ .alt = true });
+    try editor.apply(.word_left, 80);
     try testing.expectEqual(@as(usize, 13), editor.cursor);
     try press(&editor, vaxis.Key.left, .{ .alt = true });
     try testing.expectEqual(@as(usize, 4), editor.cursor);
-    try press(&editor, 'f', .{ .alt = true });
+    try editor.apply(.word_right, 80);
     try testing.expectEqual(@as(usize, 11), editor.cursor);
     try press(&editor, vaxis.Key.right, .{ .alt = true });
     try testing.expectEqual(@as(usize, 16), editor.cursor);
 }
 
-test "word keys never split a grapheme" {
+test "word edits never split a grapheme" {
     var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("a #\u{fe0f}\u{20e3}");
 
-    try press(&editor, 'b', .{ .alt = true });
+    try editor.apply(.word_left, 80);
     try testing.expectEqual(@as(usize, 2), editor.cursor);
-    try press(&editor, 'd', .{ .alt = true });
+    try editor.apply(.delete_word_forward, 80);
     try testing.expectEqualStrings("a ", editor.slice());
 
     try editor.insert("#\u{fe0f}\u{20e3}");
@@ -1101,48 +1103,48 @@ test "word keys never split a grapheme" {
     try testing.expectEqualStrings("a ", editor.slice());
 }
 
-test "word and line keys change nothing at the buffer edges" {
+test "word and line edits change nothing at the buffer edges" {
     var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("ab");
 
-    try press(&editor, 'f', .{ .alt = true });
-    try press(&editor, 'd', .{ .alt = true });
-    try press(&editor, 'k', .{ .ctrl = true });
+    try editor.apply(.word_right, 80);
+    try editor.apply(.delete_word_forward, 80);
+    try editor.apply(.delete_to_end, 80);
     try testing.expectEqualStrings("ab", editor.slice());
     try testing.expectEqual(@as(usize, 2), editor.cursor);
 
     editor.cursor = 0;
-    try press(&editor, 'b', .{ .alt = true });
-    try press(&editor, 'u', .{ .ctrl = true });
-    try press(&editor, 'w', .{ .ctrl = true });
+    try editor.apply(.word_left, 80);
+    try editor.apply(.delete_to_start, 80);
+    try editor.apply(.delete_word_back, 80);
     try testing.expectEqualStrings("ab", editor.slice());
     try testing.expectEqual(@as(usize, 0), editor.cursor);
 }
 
-test "ctrl+a, ctrl+e, ctrl+b, ctrl+f and ctrl+d act as home, end, left, right and delete" {
+test "cursor edits move to the line edges and by one grapheme" {
     var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("abc");
 
-    try press(&editor, 'a', .{ .ctrl = true });
+    try editor.apply(.cursor_home, 80);
     try testing.expectEqual(@as(usize, 0), editor.cursor);
-    try press(&editor, 'f', .{ .ctrl = true });
+    try editor.apply(.cursor_right, 80);
     try testing.expectEqual(@as(usize, 1), editor.cursor);
-    try press(&editor, 'd', .{ .ctrl = true });
+    try editor.apply(.delete_forward, 80);
     try testing.expectEqualStrings("ac", editor.slice());
-    try press(&editor, 'e', .{ .ctrl = true });
+    try editor.apply(.cursor_end, 80);
     try testing.expectEqual(@as(usize, 2), editor.cursor);
-    try press(&editor, 'b', .{ .ctrl = true });
+    try editor.apply(.cursor_left, 80);
     try testing.expectEqual(@as(usize, 1), editor.cursor);
 }
 
-test "ctrl+w deletes back to a space, alt+backspace and alt+d delete a word" {
+test "delete_word_back stops at a space, alt+backspace and delete_word_forward delete a word" {
     var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insert("foo bar.baz ");
-    try press(&editor, 'w', .{ .ctrl = true });
+    try editor.apply(.delete_word_back, 80);
     try testing.expectEqualStrings("foo ", editor.slice());
 
     try editor.insert("bar.baz");
@@ -1151,32 +1153,32 @@ test "ctrl+w deletes back to a space, alt+backspace and alt+d delete a word" {
     try testing.expectEqual(@as(usize, 8), editor.cursor);
 
     editor.cursor = 3;
-    try press(&editor, 'd', .{ .alt = true });
+    try editor.apply(.delete_word_forward, 80);
     try testing.expectEqualStrings("foo.", editor.slice());
     try testing.expectEqual(@as(usize, 3), editor.cursor);
 }
 
-test "ctrl+k and ctrl+u delete to line edge or join lines at edge" {
+test "delete_to_end and delete_to_start delete to the line edge or join lines at the edge" {
     var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("one\ntwo three\nfour");
 
     editor.cursor = 8;
-    try press(&editor, 'k', .{ .ctrl = true });
+    try editor.apply(.delete_to_end, 80);
     try testing.expectEqualStrings("one\ntwo \nfour", editor.slice());
-    try press(&editor, 'k', .{ .ctrl = true });
+    try editor.apply(.delete_to_end, 80);
     try testing.expectEqualStrings("one\ntwo four", editor.slice());
     try testing.expectEqual(@as(usize, 8), editor.cursor);
 
-    try press(&editor, 'u', .{ .ctrl = true });
+    try editor.apply(.delete_to_start, 80);
     try testing.expectEqualStrings("one\nfour", editor.slice());
     try testing.expectEqual(@as(usize, 4), editor.cursor);
-    try press(&editor, 'u', .{ .ctrl = true });
+    try editor.apply(.delete_to_start, 80);
     try testing.expectEqualStrings("onefour", editor.slice());
     try testing.expectEqual(@as(usize, 3), editor.cursor);
 }
 
-test "word and line keys treat a marker as one word" {
+test "word and line edits treat a marker as one word" {
     var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("ab ");
@@ -1184,24 +1186,24 @@ test "word and line keys treat a marker as one word" {
     try editor.insert(" cd");
     const marker_end = editor.slice().len - 3;
 
-    try press(&editor, 'b', .{ .alt = true });
-    try press(&editor, 'b', .{ .alt = true });
+    try editor.apply(.word_left, 80);
+    try editor.apply(.word_left, 80);
     try testing.expectEqual(@as(usize, 3), editor.cursor);
-    try press(&editor, 'f', .{ .alt = true });
+    try editor.apply(.word_right, 80);
     try testing.expectEqual(marker_end, editor.cursor);
 
-    try press(&editor, 'w', .{ .ctrl = true });
+    try editor.apply(.delete_word_back, 80);
     try testing.expectEqualStrings("ab  cd", editor.slice());
     try testing.expectEqual(@as(usize, 0), editor.pasteCount());
 
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
     editor.cursor = 3;
-    try press(&editor, 'd', .{ .alt = true });
+    try editor.apply(.delete_word_forward, 80);
     try testing.expectEqualStrings("ab  cd", editor.slice());
     try testing.expectEqual(@as(usize, 0), editor.pasteCount());
 
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
-    try press(&editor, 'u', .{ .ctrl = true });
+    try editor.apply(.delete_to_start, 80);
     try testing.expectEqualStrings(" cd", editor.slice());
     try testing.expectEqual(@as(usize, 0), editor.pasteCount());
 }
@@ -1212,7 +1214,7 @@ test "a deletion next to a marker keeps its paste" {
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
     try editor.insert(" cd");
 
-    try press(&editor, 'w', .{ .ctrl = true });
+    try editor.apply(.delete_word_back, 80);
     editor.backspace();
     try testing.expectEqual(@as(usize, 1), editor.pasteCount());
 

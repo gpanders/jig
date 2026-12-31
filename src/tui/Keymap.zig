@@ -6,6 +6,7 @@ const testing = std.testing;
 const vaxis = @import("vaxis");
 
 const protocol = @import("../protocol/protocol.zig");
+const editors = @import("editor.zig");
 const keys = @import("keys.zig");
 const tui_options = @import("options.zig");
 const Screen = @import("view/Screen.zig");
@@ -641,6 +642,19 @@ pub fn runsGlobally(self: *const Keymap, key: vaxis.Key, action: []const u8) boo
         .action => |bound| std.mem.eql(u8, bound.name, action),
         .prefix, .blocked => false,
     };
+}
+
+/// The edit that a single `key` runs in a text field outside the panes, where
+/// extension and core actions do not run. Null if a newer binding blocks the
+/// key or runs another TUI action.
+pub fn editOf(self: *const Keymap, key: vaxis.Key) ?editors.Edit {
+    if (self.pending_keys_len > 0) return null;
+    var iter = self.matchScope(key, null, true);
+    while (iter.next()) |hit| switch (hit) {
+        .action => |bound| if (ownAction(bound.name)) |name| return std.meta.stringToEnum(editors.Edit, name),
+        .prefix, .blocked => return null,
+    };
+    return null;
 }
 
 pub fn formatPending(self: *const Keymap, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {

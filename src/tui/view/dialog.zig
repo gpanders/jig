@@ -338,7 +338,8 @@ pub const Dialogs = struct {
         return null;
     }
 
-    pub fn handleKey(self: *Dialogs, key: vaxis.Key) !Outcome {
+    /// `edit` is the edit that `key` is bound to in a text field.
+    pub fn handleKey(self: *Dialogs, key: vaxis.Key, edit: ?editors.Edit) !Outcome {
         _ = self.replies.reset(.retain_capacity);
         self.open.lockPointers();
         defer self.open.unlockPointers();
@@ -362,7 +363,7 @@ pub const Dialogs = struct {
                 return self.advance(open);
             }
             if (key.matches(vaxis.Key.up, .{}) or key.matches(vaxis.Key.down, .{})) return .ignored;
-            if (!try text.handleKey(key, std.math.maxInt(u16))) return .ignored;
+            if (!try text.handleKey(key, edit, std.math.maxInt(u16))) return .ignored;
             return .handled;
         }
 
@@ -403,7 +404,7 @@ pub const Dialogs = struct {
         }
         if (typing) {
             const text = &asked.texts[asked.selected];
-            if (!try text.handleKey(key, std.math.maxInt(u16))) return .ignored;
+            if (!try text.handleKey(key, edit, std.math.maxInt(u16))) return .ignored;
             if (question.multiple) asked.chosen[asked.selected] = text.slice().len > 0;
             return .handled;
         }
@@ -413,7 +414,7 @@ pub const Dialogs = struct {
         }
         if (isFilterable(question)) {
             const before_len = asked.filter.text.items.len;
-            if (!try asked.filter.handleKey(key, std.math.maxInt(u16))) return .ignored;
+            if (!try asked.filter.handleKey(key, edit, std.math.maxInt(u16))) return .ignored;
             if (asked.filter.text.items.len != before_len) {
                 asked.selected = firstMatch(options, asked.filter.slice()) orelse asked.selected;
                 asked.top = 0;
@@ -2032,7 +2033,7 @@ fn owned(dialog: Dialog) !Dialog {
 }
 
 fn press(set: *Dialogs, key: vaxis.Key) !Outcome {
-    return set.handleKey(key);
+    return set.handleKey(key, null);
 }
 
 fn typed(text: []const u8) vaxis.Key {
@@ -2426,7 +2427,7 @@ test "a dialog that is already open from its source stays as it is" {
     try testing.expectEqualStrings("b", set.open.items[0].asked[0].filter.slice());
 }
 
-test "select filter supports readline editing, cursor placement, padding and bold match highlights" {
+test "select filter supports the bound edits, cursor placement, padding and bold match highlights" {
     var set: Dialogs = .init(testing.allocator);
     defer set.deinit();
     try set.show(try owned(fruit), .session_picker);
@@ -2436,23 +2437,23 @@ test "select filter supports readline editing, cursor placement, padding and bol
     );
     const filter = &set.open.items[0].asked[0].filter;
 
-    // Type "foo yellow", delete word with ctrl+w, clear with ctrl+u.
+    // Type "foo yellow", delete a word, clear the filter.
     for ("foo yellow") |ch| {
         const buf = [_]u8{ch};
         try testing.expectEqual(Outcome.handled, try press(&set, typed(&buf)));
     }
-    try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'w', .mods = .{ .ctrl = true } }));
+    try testing.expectEqual(Outcome.handled, try set.handleKey(.{ .codepoint = 0 }, .delete_word_back));
     try testing.expectEqualStrings("foo ", filter.slice());
-    try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'u', .mods = .{ .ctrl = true } }));
+    try testing.expectEqual(Outcome.handled, try set.handleKey(.{ .codepoint = 0 }, .delete_to_start));
     try testing.expectEqualStrings("", filter.slice());
 
     for ("ELL") |ch| {
         const buf = [_]u8{ch};
         try testing.expectEqual(Outcome.handled, try press(&set, typed(&buf)));
     }
-    try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'a', .mods = .{ .ctrl = true } }));
+    try testing.expectEqual(Outcome.handled, try set.handleKey(.{ .codepoint = 0 }, .cursor_home));
     try testing.expectEqual(@as(usize, 0), filter.cursor);
-    try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'e', .mods = .{ .ctrl = true } }));
+    try testing.expectEqual(Outcome.handled, try set.handleKey(.{ .codepoint = 0 }, .cursor_end));
     try testing.expectEqual(@as(usize, 3), filter.cursor);
 
     // Draw and verify cursor, 1-row padding below filter, and bold match highlight on detail.
@@ -2563,7 +2564,7 @@ test "modal picker uses top-anchored Option A layout, multi-token filter, right-
     try testing.expect(std.mem.find(u8, footer_row, "Enter") != null);
     try testing.expect(std.mem.find(u8, footer_row, "Esc") != null);
 
-    try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'u', .mods = .{ .ctrl = true } }));
+    try testing.expectEqual(Outcome.handled, try set.handleKey(.{ .codepoint = 0 }, .delete_to_start));
     const reset = try set.drawModals(ctx, owner, &nord, .beam_blink, .{ .width = 100, .height = 30 });
     const box_top: u16 = @intCast(reset[0].origin.row);
     const box_left: u16 = @intCast(reset[0].origin.col);

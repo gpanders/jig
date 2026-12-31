@@ -5270,7 +5270,7 @@ pub const Tui = struct {
         if (self.dialogs.isEmpty()) {
             if (self.search.open) return self.searchKey(key);
         }
-        const outcome = try self.dialogs.handleKey(key);
+        const outcome = try self.dialogs.handleKey(key, self.keymap.editOf(key));
         switch (outcome) {
             .none, .ignored => {},
             .handled => return .handled,
@@ -8190,59 +8190,20 @@ pub const Tui = struct {
                 try target.editor.newline();
                 if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
             },
-            .cursor_home => {
+            inline .cursor_home,
+            .cursor_end,
+            .cursor_left,
+            .cursor_right,
+            .word_left,
+            .word_right,
+            .delete_word_back,
+            .delete_word_forward,
+            .delete_to_start,
+            .delete_to_end,
+            .delete_forward,
+            => |edit| {
                 const target = self.editTarget();
-                try target.editor.cursorHome(target.width);
-                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
-            },
-            .cursor_end => {
-                const target = self.editTarget();
-                try target.editor.cursorEnd(target.width);
-                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
-            },
-            .cursor_left => {
-                const target = self.editTarget();
-                target.editor.left();
-                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
-            },
-            .cursor_right => {
-                const target = self.editTarget();
-                target.editor.right();
-                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
-            },
-            .word_left => {
-                const target = self.editTarget();
-                target.editor.wordLeft();
-                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
-            },
-            .word_right => {
-                const target = self.editTarget();
-                target.editor.wordRight();
-                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
-            },
-            .delete_word_back => {
-                const target = self.editTarget();
-                target.editor.deleteWordBack();
-                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
-            },
-            .delete_word_forward => {
-                const target = self.editTarget();
-                target.editor.deleteWordForward();
-                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
-            },
-            .delete_to_start => {
-                const target = self.editTarget();
-                target.editor.deleteToStart();
-                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
-            },
-            .delete_to_end => {
-                const target = self.editTarget();
-                target.editor.deleteToEnd();
-                if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
-            },
-            .delete_forward => {
-                const target = self.editTarget();
-                target.editor.delete();
+                try target.editor.apply(@field(editors.Edit, @tagName(edit)), target.width);
                 if (target.editor == &self.pane.editor) try self.syncCompletion(self.pane);
             },
             .cycle_tools => {
@@ -8832,7 +8793,7 @@ pub const Tui = struct {
                 self.cancelPendingKeys();
                 const before = try self.gpa.dupe(u8, state.editor.slice());
                 defer self.gpa.free(before);
-                _ = try state.editor.handleKey(key, std.math.maxInt(u16));
+                _ = try state.editor.handleKey(key, self.keymap.editOf(key), std.math.maxInt(u16));
                 if (!std.mem.eql(u8, before, state.editor.slice())) try self.runSearch(false);
             },
         }
@@ -14500,6 +14461,47 @@ test "a paste goes to the dialog that is open over a search" {
     try search.enter("answer");
     try testing.expectEqualStrings("answer", tui.dialogs.open.items[0].asked[0].texts[0].slice());
     try testing.expect(tui.search.editor.isEmpty());
+}
+
+test "dialogs and the search edit text with the configured keys" {
+    var search: SearchHarness = undefined;
+    try search.init(testing.io);
+    defer search.deinit();
+    const tui = search.harness.tui;
+    try tui.useOptions(
+        \\{"keys": [
+        \\  {"key": "ctrl+shift+f", "action": "tui.search"},
+        \\  {"key": "ctrl+w", "action": "tui.delete_word_back"},
+        \\  {"key": "ctrl+u", "action": "tui.delete_to_start"},
+        \\  {"key": "ctrl+u", "action": "tui.scroll_bottom"},
+        \\  {"key": "ctrl+g", "action": "tui.delete_word_back"},
+        \\  {"key": "ctrl+g", "action": "compact"},
+        \\  {"key": "ctrl+w", "action": null}
+        \\]}
+    );
+    try tui.pane.editor.insert("draft text");
+    try search.openKey();
+    try search.enter("foo bar");
+    try search.harness.apply(try dialogOpen(.{ .id = 5, .questions = &.{.{
+        .header = "Name",
+        .options = &.{.{ .label = "", .input = .{} }},
+    }} }));
+    const field = &tui.dialogs.top().?.asked[0].texts[0];
+    for ("foo bar") |char| {
+        try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = char, .text = &.{char} } }));
+    }
+    for ([_]struct { u21, []const u8 }{ .{ 'w', "foo bar" }, .{ 'u', "foo bar" }, .{ 'g', "foo " } }) |case| {
+        try testing.expect(try tui.handle(ctrl(case[0])));
+        try testing.expectEqualStrings(case[1], field.slice());
+        try testing.expectEqualStrings("foo bar", tui.search.editor.slice());
+    }
+    try search.harness.key(vaxis.Key.escape);
+    try testing.expect(tui.dialogs.isEmpty());
+    for ([_]struct { u21, []const u8 }{ .{ 'w', "foo bar" }, .{ 'u', "foo bar" }, .{ 'g', "foo " } }) |case| {
+        try testing.expect(try tui.handle(ctrl(case[0])));
+        try testing.expectEqualStrings(case[1], tui.search.editor.slice());
+    }
+    try testing.expectEqualStrings("draft text", tui.pane.editor.slice());
 }
 
 test "a search runs the keys that show the key hints, and that quit" {

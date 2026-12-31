@@ -53,6 +53,7 @@ The TUI has these actions, with their default keys:
 - `tui.newline` (`shift+enter`, `ctrl+j`)
 - `tui.cursor_home` (`ctrl+a`), `tui.cursor_end` (`ctrl+e`), `tui.cursor_left` (`ctrl+b`), `tui.cursor_right` (`ctrl+f`), `tui.word_left` (`alt+b`), `tui.word_right` (`alt+f`)
 - `tui.delete_word_back` (`ctrl+w`), `tui.delete_word_forward` (`alt+d`), `tui.delete_to_start` (`ctrl+u`), `tui.delete_to_end` (`ctrl+k`), `tui.delete_forward` (`ctrl+d`)
+- The cursor and delete actions also edit text in dialogs and in the search. There, only single keys run them.
 - `tui.clear_prompt` (`ctrl+c`): clears the editor or the focused text field. Leaves an empty text field. In a surface pane, focuses a prompt, and opens a pane if none shows one.
 - `tui.quit` (`ctrl+c`)
 - `tui.detach` (`ctrl+s>d`, also in the command palette): closes the TUI, even during a turn. The turn continues if another UI is connected to the core. See [Sessions](tui.md#sessions).
