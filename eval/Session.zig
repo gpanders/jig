@@ -448,6 +448,48 @@ test "normalize reads text and details from both result formats" {
     }
 }
 
+test "load reads active and compressed journals of both versions" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const id = "20261231T205726-ab574653";
+    const compressed = "test/fixtures/journal-v1/" ++ id ++ ".jsonl.gz";
+    const active = try std.Io.Dir.path.join(arena, &.{ root, id ++ ".jsonl" });
+    {
+        const file = try std.Io.Dir.cwd().openFile(io, compressed, .{});
+        defer file.close(io);
+        const text = try Journal.readGzipFile(arena, io, file);
+        try tmp.dir.writeFile(io, .{ .sub_path = id ++ ".jsonl", .data = text });
+    }
+    const expected = try load(arena, io, compressed);
+    try testing.expect(expected.steps.len > 0);
+    try testing.expectEqualDeep(expected, try load(arena, io, active));
+    {
+        var journal: Journal = undefined;
+        const loaded = try journal.open(testing.allocator, io, tmp.dir, id, null);
+        defer loaded.deinit(testing.allocator);
+        defer journal.close();
+        _ = try journal.assistant("m", .{ .text = "", .tool_calls = &.{
+            .{ .id = "new", .name = "read", .args_json = "{}" },
+        } }, &.{null}, 1);
+        _ = try journal.toolResultRecord(&.{
+            .call_id = "new",
+            .is_error = false,
+            .result = .{ .content = .{ .text = "new" } },
+            .time = 1,
+        });
+    }
+    const upgraded = try load(arena, io, active);
+    try testing.expectEqual(expected.steps.len + 1, upgraded.steps.len);
+    try Journal.compressSession(testing.allocator, io, tmp.dir, id);
+    const upgraded_gz = try std.Io.Dir.path.join(arena, &.{ root, id ++ ".jsonl.gz" });
+    try testing.expectEqualDeep(upgraded, try load(arena, io, upgraded_gz));
+}
+
 test "normalize retains legacy counts without attributing a request" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();

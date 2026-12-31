@@ -8292,6 +8292,11 @@ test "history holds a shared result's text, images, and details" {
             .text = "{\"a\":[1]}",
             .details = "false",
         },
+        .{
+            .line = "{\"content\":{\"text\":\"found\"},\"details\":{\"n\":1}}",
+            .text = "found",
+            .details = "{\"n\":1}",
+        },
         .{ .line = "{\"content\":" ++ image ++ ",\"details\":\"\"}", .text = "", .images = 1, .details = "\"\"" },
         .{
             .line = "{\"content\":{\"sequence\":[{\"text\":\"a\"}," ++ image ++ ",{\"text\":\"b\"}]}}",

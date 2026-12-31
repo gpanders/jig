@@ -1220,6 +1220,123 @@ test "replay shows a shared result's content unless its presentation replaces or
     }
 }
 
+test "a version 1 session replays the same after version 2 records and compression" {
+    const io = testing.io;
+    const id = "20261231T205726-ab574653";
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var fixture = try std.Io.Dir.cwd().openDir(io, "test/fixtures/journal-v1", .{});
+        defer fixture.close(io);
+        for ([_][]const u8{ id ++ ".jsonl.gz", id ++ "/artifacts/a1.png" }) |path| {
+            try fixture.copyFile(path, tmp.dir, path, io, .{ .make_path = true });
+        }
+    }
+    const old_text = text: {
+        const file = try tmp.dir.openFile(io, id ++ ".jsonl.gz", .{});
+        defer file.close(io);
+        break :text try Journal.readGzipFile(arena, io, file);
+    };
+    {
+        var journal: Journal = undefined;
+        const loaded = try journal.open(testing.allocator, io, tmp.dir, id, null);
+        defer loaded.deinit(testing.allocator);
+        defer journal.close();
+        try testing.expectEqualStrings(old_text, try journal.snapshot(arena));
+        try expectVersion1History(loaded.history.items(.message));
+        _ = try journal.assistant("m", .{ .text = "", .tool_calls = &.{
+            .{ .id = "new", .name = "read", .args_json = "{}" },
+        } }, &.{.{ .view = .{ .icon = "file", .summary = null, .body = null } }}, 1);
+        _ = try journal.toolResultRecord(&.{
+            .call_id = "new",
+            .is_error = false,
+            .result = .{
+                .content = .{ .text = "for the model" },
+                .details = .{ .text = "null" },
+                .presentation = .{ .shown = .{ .summary = .{ .text = "Custom" } } },
+            },
+            .time = 1,
+        });
+    }
+    try Journal.compressSession(testing.allocator, io, tmp.dir, id);
+
+    var journal: Journal = undefined;
+    const loaded = try journal.open(testing.allocator, io, tmp.dir, id, null);
+    defer loaded.deinit(testing.allocator);
+    defer journal.close();
+    const history = loaded.history.items(.message);
+    try expectVersion1History(history);
+    try testing.expectEqualStrings("for the model", history[history.len - 1].tool_result.text);
+    const mixed_text = try journal.snapshot(arena);
+    try testing.expect(std.mem.find(u8, mixed_text, "\"version\":2,") != null);
+    const first_line = std.mem.findScalar(u8, old_text, '\n').?;
+    const mixed_first_line = std.mem.findScalar(u8, mixed_text, '\n').?;
+    try testing.expectStringStartsWith(mixed_text[mixed_first_line..], old_text[first_line..]);
+
+    const options: Options = .{ .io = io, .dir = tmp.dir, .session_id = id, .page_bytes = std.math.maxInt(usize) };
+    var old: Collector = .{ .gpa = testing.allocator };
+    defer old.deinit();
+    _ = try fromText(testing.allocator, old_text, .{}, options, &old);
+    try expectVersion1Messages(arena, old.items.items);
+    var mixed: Collector = .{ .gpa = testing.allocator };
+    defer mixed.deinit();
+    _ = try fromText(testing.allocator, mixed_text, .{}, options, &mixed);
+    try testing.expectEqual(old.items.items.len + 3, mixed.items.items.len);
+    try testing.expectEqualDeep(old.items.items, mixed.items.items[0..old.items.items.len]);
+    const call = mixed.items.items[old.items.items.len + 1].tool_call;
+    try testing.expectEqualStrings("file", call.icon orelse "");
+    try testing.expectEqualStrings("{}", call.summary.text);
+    const added = mixed.items.items[old.items.items.len + 2].tool_result;
+    try testing.expectEqualStrings("Custom", added.summary.text);
+    try testing.expectEqualStrings("for the model", try content.bodyText(arena, added.body));
+}
+
+fn expectVersion1History(history: anytype) !void {
+    try testing.expectEqualStrings("[paste]", history[0].user.text);
+    try testing.expectEqualStrings("pasted text", history[0].user.payloads[0].paste);
+    try testing.expectEqual(1, history[0].user.imageCount());
+    const expected = [_][]const u8{ "partial\nfailed", "rich" };
+    var next: usize = 0;
+    for (history) |message| {
+        if (message != .tool_result or next == expected.len) continue;
+        const result = message.tool_result;
+        try testing.expectStringStartsWith(result.text, expected[next]);
+        next += 1;
+    }
+    try testing.expectEqual(expected.len, next);
+    var for_agent: usize = 0;
+    for (history) |message| {
+        if (message != .post) continue;
+        try testing.expect(std.mem.find(u8, message.post.text, "for user") == null);
+        if (std.mem.find(u8, message.post.text, "for agent") != null) for_agent += 1;
+    }
+    try testing.expectEqual(1, for_agent);
+}
+
+fn expectVersion1Messages(arena: Allocator, items: []const protocol.Message) !void {
+    const user = items[0].user_message;
+    try testing.expectEqualStrings("[paste]", user.text orelse "");
+    try testing.expectEqualStrings("pasted text", user.payloads[0].paste);
+    try testing.expectEqual(68, try std.base64.standard.Decoder.calcSizeForSlice(user.payloads[1].image.data));
+    var shown: usize = 0;
+    var posts: std.ArrayList(u8) = .empty;
+    for (items) |item| switch (item) {
+        .tool_result => |result| if (result.id == 5 or result.id == 9 or result.id == 34) {
+            try testing.expectEqual(result.id == 5, result.is_error);
+            try testing.expectEqualStrings("Sample", result.summary.text);
+            try testing.expectEqualStrings("Rendered body", try content.bodyText(arena, result.body));
+            shown += 1;
+        },
+        .post => |post| try posts.print(arena, "{s};", .{post.text orelse ""}),
+        else => {},
+    };
+    try testing.expectEqual(3, shown);
+    try testing.expectEqualStrings("for user;for both;", posts.items);
+}
+
 test "fromTextAfter suppresses hidden tool results from an earlier pass and guards maxInt" {
     const head = "{\"type\":\"session\",\"version\":1,\"id\":\"20260102T030405-0123abcd\",\"cwd\":\"/w\",\"time\":1}\n";
     const prefix = head ++
