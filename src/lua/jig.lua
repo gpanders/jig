@@ -290,7 +290,7 @@ jig.tool.namespaces = {}
 ---@field step integer The current step. The first step after the agent was quiescent is 1. `ctx.agent.limits.steps` holds the step limit, if any.
 ---@field cost number USD that the agent and the agents below it spent since the agent was quiescent. `ctx.agent.limits.cost` holds the cost limit, if any.
 ---@field prompt table<string, jig.Section> System prompt sections for the step. `jig` contains Jig's own sections: lines are the base prompt and subsections are `agents`, `context`, `directory`, `docs`, `sandbox` and `skills`. After hooks run, Jig adds `tools` to `jig`.
----@field tools table<string, jig.event.Tool> Offered tools keyed by name. Set a tool to nil to omit it from the step. Hooks cannot add new tools.
+---@field tools table<string, jig.event.Tool|table<string, jig.event.Tool>> Offered tools keyed by name. The tools of a namespace are in a nested table, such as `tools.job.stop`. Set a tool or a namespace to nil to omit it from the step. Hooks cannot add new tools.
 ---@field messages (string|jig.event.StepMessage)[] Messages appended at the tail of this step only. Never stored in history or shown in UIs. A string is a message without a name.
 
 ---@class jig.event.StepEnd

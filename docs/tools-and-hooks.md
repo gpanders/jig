@@ -61,7 +61,7 @@ Jig validates and applies namespace settings at the end of initialization. You c
 
 A model script calls `jig.tools.documents.guide {}`. An extension can call jig.tools.documents.guide` or read its metadata. Use brackets for names such as `jig.tools.documents["release-notes"]`.
 
-Use the dotted string `"documents.guide"` in `extends`, agent tool lists, catalog queries and hooks. For example, set `event.tools["documents.guide"] = nil` in a `step_start` hook to remove the tool for one step.
+Use the dotted string `"documents.guide"` in `extends`, agent tool lists, and catalog queries. In a `step_start` hook, `event.tools.documents` holds the tools of the namespace. Set `event.tools.documents.guide = nil` to remove one tool for the step, or `event.tools.documents = nil` to remove all of them.
 
 A namespace cannot share a name with a standalone tool or end in an underscore. Use one dot between the namespace and the local name. Neither part can contain `__`. A member can override the namespace's `visibility` and `icon` (or pass `icon = false` to clear it). Jig includes up to 4 KiB of the shared `description` once in the system prompt.
 
@@ -426,14 +426,14 @@ Today is Monday.
 
 `event.prompt.jig` contains Jig's built-in sections. Its array lines hold the base prompt. Its subsections are `agents` (omitted when the agent cannot use the `agent__spawn` tool), `context`, `directory`, `docs`, `sandbox`, and `skills` (omitted when empty or when the agent cannot use the `skill` tool). Jig re-checks context files and skills on every step. After `step_start` hooks finish, Jig adds `event.prompt.jig.tools` with the guidelines for the offered tools. `event.prompt` also includes sections from [`jig.prompt`](configuration.md#context-files-and-system-prompt).
 
-`event.tools` maps each tool name in the step to a copy of the tool definition sent to the model: `{ description, parameters, prompt }`. Set a tool to `nil` to omit it and its guidelines from the step. Calls to an omitted tool are rejected. A hook can edit tool fields, but cannot add new tools. The tool still receives the model's raw arguments, so narrowing a schema is safe. Unknown parameters fail if the model uses them. Changing the tool list across steps invalidates the provider's prompt cache.
+`event.tools` maps each tool name in the step to a copy of the tool definition sent to the model: `{ description, parameters, prompt }`. The tools of a namespace are in a nested table, such as `event.tools.job.stop`. Set a tool or a namespace to `nil` to omit it and its guidelines from the step. Calls to an omitted tool are rejected. A hook can edit tool fields, but cannot add new tools. The tool still receives the model's raw arguments, so narrowing a schema is safe. Unknown parameters fail if the model uses them. Changing the tool list across steps invalidates the provider's prompt cache.
 
 ```lua
 jig.on("step_start", function(_, event)
   if event.tools.edit and event.tools.write then
     event.prompt.notes = "Keep notes in NOTES.md."
   end
-  event.tools["job.stop"] = nil
+  event.tools.job.stop = nil
 end)
 ```
 
