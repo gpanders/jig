@@ -44,11 +44,11 @@ local function clean(raw)
 end
 
 jig.on("turn_start", function(ctx)
-  if not M.enabled or not ctx.agent or ctx.agent.parent or ctx.title ~= "" then return end
+  if not M.enabled or not ctx.agent or ctx.agent.parent or ctx.agent.title ~= "" then return end
   local entries, total = jig.history({ agent = ctx.agent.id, kind = "user", from = 1, to = 1 })
   if not entries or total ~= 1 or not entries[1] then return end
 
-  local model = M.model or ctx.model
+  local model = M.model or ctx.agent.model
   if not model or model == "" then return end
 
   ctx.async.start(function(task_ctx)
@@ -63,7 +63,7 @@ jig.on("turn_start", function(ctx)
     if not reply then return end
 
     local title = clean(reply.text)
-    if title ~= "" and task_ctx.title == "" then task_ctx.set("title", title) end
+    if title ~= "" and task_ctx.agent and task_ctx.agent.title == "" then task_ctx.set("title", title) end
   end)
 end)
 

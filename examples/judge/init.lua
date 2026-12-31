@@ -569,7 +569,7 @@ local function build_live_eval_ctx(ctx, call)
   return {
     name = call.name,
     args = call.args,
-    model = ctx.model,
+    model = ctx.agent and ctx.agent.model,
     cwd = ctx.cwd or "",
     session = ctx.session or "",
     is_subagent = is_subagent,

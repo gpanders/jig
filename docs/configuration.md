@@ -69,7 +69,7 @@ When `--model` names an unknown or ambiguous model for a new session, Jig exits 
 
 Thinking levels are `off`, `low`, `medium` (default), `high`, and `max`. If a model does not support the requested level, Jig selects the next higher supported level. If no higher level is supported, Jig selects the highest lower level. A model without thinking uses `off`.
 
-During a session, a callback reads its agent's selection from `ctx.model` and `ctx.thinking`. It changes them with `ctx.set("model", ...)` and `ctx.set("thinking", ...)`. See [Callback context](tools-and-hooks.md#callback-context).
+During a session, a callback reads its agent's selection from `ctx.agent.model` and `ctx.agent.thinking`. It changes them with `ctx.set("model", ...)` and `ctx.set("thinking", ...)`. See [Callback context](tools-and-hooks.md#callback-context).
 
 ## Providers
 

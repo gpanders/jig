@@ -62,11 +62,8 @@ jig = {}
 ---@field now number Unix time in seconds (with fraction).
 ---@field cwd string The agent's working directory, or Jig's startup directory when the context has no agent.
 ---@field session? string The agent's session ID, or nil without an agent or with `--no-session`.
----@field title? string The agent's current title, or `""` when unset. Each read returns the title at that time. Nil when the context has no agent.
----@field model? string The agent's model as `provider/name`, or nil without an agent or when no model is usable.
----@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level for `model`, or nil if the model does not support thinking.
 ---@field agent? jig.AgentView The callback's agent, or nil in callbacks without an agent. Changes to the table have no effect.
----@field set (fun(key: "title", value: string?)) | (fun(key: "activity", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"activity"`, `"model"`, or `"thinking"` for this context's agent. Raises an error when the context has no agent. `ctx.title` returns the new title at once. `ctx.model` and `ctx.thinking` do not change in the current callback.
+---@field set (fun(key: "title", value: string?)) | (fun(key: "activity", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"activity"`, `"model"`, or `"thinking"` for this context's agent. Raises an error when the context has no agent. `ctx.agent.title` returns the new title at once. `ctx.agent.model` and `ctx.agent.thinking` do not change in the current callback.
 ---@field post fun(options: jig.PostOptions): boolean?, string? Posts a session entry to one or more agents. Raises on invalid options; returns `true` on delivery or `nil` and an error string when delivery is refused.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
 ---@field spawn fun(options: jig.SpawnOptions): jig.Spawned?, string? Spawns a child agent under this context's agent with its initial prompt and returns `{ agent }`, or nil and an error string. It opens no job. Use `ctx.wait` to wait for the agent.
@@ -172,10 +169,11 @@ function jig.history(opts) end
 ---@field parent? string The id of the agent that started it, or nil for the root.
 ---@field name string The agent's name.
 ---@field description string When to use the agent.
+---@field title string The agent's current title, or `""` when unset. Each read returns the title at that time.
 ---@field tools? string[] The tools that it may use, or nil for the session tools less those in `without`.
 ---@field without string[] The session tools that it may not use when `tools` is nil.
----@field model? string The model that its definition sets or takes from its parent agent.
----@field thinking? "off"|"low"|"medium"|"high"|"max" The thinking level that its definition sets or takes from its parent agent.
+---@field model? string The agent's active model as `provider/name`, or nil when no model is usable.
+---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level for `model`, or nil if the model does not support thinking.
 ---@field limits jig.WorkLimits The limits on its work. Empty when it has none.
 
 ---@class jig.RenderContext: jig.Context
@@ -1341,7 +1339,7 @@ function jig.fs.path.temp() end
 ---@field text string
 
 ---@class jig.ModelTextRequest Input table for `jig.models.text`.
----@field model string `"provider/name"` or unique model name. Pass `ctx.model` (or `jig.agent.model` in `lua` scripts) to use the calling agent's model.
+---@field model string `"provider/name"` or unique model name. Pass `ctx.agent.model` (or `jig.agent.model` in `lua` scripts) to use the calling agent's model.
 ---@field system? string Optional system prompt.
 ---@field prompt? string Shorthand for a single user message. Mutually exclusive with `messages`.
 ---@field messages? jig.ModelMessage[] Non-empty conversation messages. Mutually exclusive with `prompt`.

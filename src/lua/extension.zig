@@ -1316,6 +1316,11 @@ pub const Host = struct {
         c.lua_pushcclosure(state, ctxIndex, 1);
         c.lua_setfield(state, -2, "__index");
         c.lua_setfield(state, c.LUA_REGISTRYINDEX, ctx_meta);
+        c.lua_createtable(state, 0, 1);
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, agentIndex, 1);
+        c.lua_setfield(state, -2, "__index");
+        c.lua_rawsetp(state, c.LUA_REGISTRYINDEX, &agent_meta_key);
         initBeforeMeta(state);
         c.lua_createtable(state, 0, 0);
         c.lua_rawsetp(state, c.LUA_REGISTRYINDEX, &custom_events_key);
@@ -3832,34 +3837,41 @@ fn renderBase(ctx: tools.RenderContext) tools.Context.Metadata {
 }
 
 const ctx_meta = "jig.ctx";
-/// The key of the agent id in a ctx table.
+/// The key of the agent metatable in the registry.
+var agent_meta_key: u8 = 0;
+/// The key of the agent id in a ctx or ctx.agent table.
 var ctx_agent_key: u8 = 0;
 
-/// `ctx.emit`, `ctx.async`, `ctx.actions`, and `ctx.calls`, made on first use,
-/// and `ctx.title`, read on each use.
-fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
+/// `ctx.agent.title`, read on each use.
+fn agentIndex(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
     if (c.lua_type(state, 2) != c.LUA_TSTRING) return 0;
-    const key = lua.string(state, 2).?;
+    const key = lua.string(state, 2) orelse return 0;
+    if (!std.mem.eql(u8, key, "title")) return 0;
+    if (c.lua_rawgetp(state, 1, &ctx_agent_key) != c.LUA_TSTRING) return 0;
+    const host = Host.of(state);
+    const agent = lua.string(state, -1) orelse return 0;
+    const title = if (host.core.title) |get_title|
+        get_title(host.core.ctx, host.jobArena(), agent)
+    else
+        "";
+    lua.pushString(state, title);
+    return 1;
+}
+
+/// `ctx.emit`, `ctx.async`, `ctx.actions`, and `ctx.calls`, made on first use.
+fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    if (c.lua_type(state, 2) != c.LUA_TSTRING) return 0;
+    const key = lua.string(state, 2) orelse return 0;
     const is_calls = std.mem.eql(u8, key, "calls");
     if (is_calls or std.mem.eql(u8, key, "actions")) {
         if (c.lua_rawgetp(state, 1, &ctx_agent_key) != c.LUA_TSTRING) return 0;
-        const agent = lua.string(state, -1).?;
+        const agent = lua.string(state, -1) orelse return 0;
         if (is_calls) pushCalls(state, Host.of(state), agent) else pushActions(state, Host.of(state), agent);
         c.lua_pushvalue(state, 2);
         c.lua_pushvalue(state, -2);
         c.lua_rawset(state, 1);
-        return 1;
-    }
-    if (std.mem.eql(u8, key, "title")) {
-        if (c.lua_rawgetp(state, 1, &ctx_agent_key) != c.LUA_TSTRING) return 0;
-        const host = Host.of(state);
-        const agent = lua.string(state, -1) orelse return 0;
-        const title = if (host.core.title) |get_title|
-            get_title(host.core.ctx, host.jobArena(), agent)
-        else
-            "";
-        lua.pushString(state, title);
         return 1;
     }
     if (std.mem.eql(u8, key, "emit")) {
@@ -3912,15 +3924,9 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     lua.pushString(state, agent_id);
     c.lua_rawsetp(state, -2, &ctx_agent_key);
     const arena = @constCast(host).jobArena();
-    if (run.agent) |agent| {
-        pushAgent(state, arena, agent, run);
-        c.lua_setfield(state, -2, "agent");
-    }
+    pushAgent(state, arena, agent_id, run);
+    c.lua_setfield(state, -2, "agent");
     setAgentClosure(state, host, agent_id, ctxAfter, "after");
-    if (run.model) |model| {
-        setString(state, "model", model);
-        if (run.thinking) |level| setString(state, "thinking", level);
-    }
 }
 
 fn bindContextMethods(state: State, host: *const Host, run: tools.Context.Metadata) void {
@@ -4779,19 +4785,25 @@ fn pushMissingAgent(state: State, agent: ?[]const u8) c_int {
     return 2;
 }
 
-/// Pushes a new table with the fields of `agent`.
-fn pushAgent(state: State, arena: Allocator, agent: *const agents.Definition, run: tools.Context.Metadata) void {
+/// Pushes a new table with the live state and definition fields of `run`'s agent.
+fn pushAgent(state: State, arena: Allocator, agent_id: []const u8, run: tools.Context.Metadata) void {
+    const agent = run.agent orelse &agents.default;
+    const thinking: ?[]const u8 = if (run.model != null) run.thinking else null;
     lua.push(state, .{
-        .id = run.agent_id,
+        .id = agent_id,
         .parent = run.parent,
         .name = agent.name,
         .description = agent.description,
         .tools = if (agent.tools) |items| lua.dottedToolNames(arena, items) catch outOfMemory(state) else null,
         .without = lua.dottedToolNames(arena, agent.without) catch outOfMemory(state),
-        .model = agent.model,
-        .thinking = agent.thinking,
+        .model = run.model,
+        .thinking = thinking,
         .limits = agent.limits,
     });
+    lua.pushString(state, agent_id);
+    c.lua_rawsetp(state, -2, &ctx_agent_key);
+    _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &agent_meta_key);
+    _ = c.lua_setmetatable(state, -2);
 }
 
 /// Sets `now` of the table on top of the stack: Unix time in seconds.
@@ -13258,7 +13270,7 @@ test "jig.auth seeds core sources and lets Lua add or edit them" {
     }
 }
 
-test "ctx.set updates title, model, and thinking for the agent and ctx.title reads it back" {
+test "ctx.set updates title, model, and thinking for the agent and ctx.agent.title reads it back" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -13322,11 +13334,12 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
             \\  ctx.set("model", args.model)
             \\  ctx.set("thinking", "low")
             \\  if args.title ~= nil then ctx.set("title", args.title) end
-            \\  return ctx.model .. "|" .. ctx.title
+            \\  assert(ctx.model == nil and ctx.thinking == nil and ctx.title == nil)
+            \\  return ctx.agent.model .. "|" .. ctx.agent.title
             \\end }
             \\jig.tool { name = "clear_title", advance = function(ctx)
             \\  ctx.set("title", nil)
-            \\  return ctx.title
+            \\  return ctx.agent.title
             \\end }
             \\jig.on("turn_end", function(ctx) ctx.set("thinking", "max") end)
         );
@@ -15557,7 +15570,16 @@ test "callbacks receive context with time, cwd, session and model" {
     try t.loadClean(
         \\seen = {}
         \\local function see(name, ctx)
-        \\  seen[name] = string.format("%s %s %s %s %s", ctx.cwd, ctx.session, ctx.now > 1.7e9, ctx.model, ctx.thinking)
+        \\  assert(ctx.model == nil and ctx.thinking == nil and ctx.title == nil)
+        \\  local a = ctx.agent
+        \\  seen[name] = string.format(
+        \\    "%s %s %s %s %s",
+        \\    ctx.cwd,
+        \\    ctx.session,
+        \\    ctx.now > 1.7e9,
+        \\    a and a.model,
+        \\    a and a.thinking
+        \\  )
         \\end
         \\jig.on("step_start", function(ctx) see("step_start", ctx) end)
         \\jig.on("step_end", function(ctx) see("step_end", ctx) end)
@@ -15632,8 +15654,18 @@ test "ctx.agent is a copy of the agent of the call" {
             \\  name = "who",
             \\  advance = function(ctx)
             \\    local a = ctx.agent
-            \\    local text = table.concat({ a.name, a.description, a.tools[1], a.model, a.thinking }, " ")
+            \\    local text = table.concat({
+            \\      a.name,
+            \\      a.description,
+            \\      a.tools[1],
+            \\      tostring(a.model),
+            \\      tostring(a.thinking),
+            \\      a.title,
+            \\    }, " ")
             \\    a.name = "changed"
+            \\    a.id = "changed"
+            \\    assert(a.title == "")
+            \\    assert(a[1] == nil and a.unknown == nil)
             \\    return text .. " " .. tostring(a.tools[2])
             \\  end,
             \\}
@@ -15656,9 +15688,11 @@ test "ctx.agent is a copy of the agent of the call" {
             .model = "a/b",
             .thinking = .high,
         };
-        t.dir.metadata = .{ .agent = &agent, .agent_id = "s1" };
-        try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
-        try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
+        t.dir.metadata = .{ .agent = &agent, .agent_id = "s1", .model = "live/m", .thinking = "low" };
+        try testing.expectEqualStrings("reviewer Reviews. read live/m low  nil", t.call("who", "{}").text);
+        try testing.expectEqualStrings("reviewer Reviews. read live/m low  nil", t.call("who", "{}").text);
+        t.dir.metadata = .{ .agent = &agent, .agent_id = "s1", .thinking = "low" };
+        try testing.expectEqualStrings("reviewer Reviews. read nil nil  nil", t.call("who", "{}").text);
 
         t.dir.metadata = .{ .agent = &agent, .agent_id = "2", .parent = "1" };
         try testing.expectEqualStrings("2 1", t.call("ids", "{}").text);
@@ -15742,8 +15776,8 @@ test "custom events run namespaced handlers in order, isolate errors, yield, and
         \\jig.on("demo.agent", function(ctx, event)
         \\  saw_ctx.cwd = ctx.cwd
         \\  saw_ctx.session = ctx.session
-        \\  saw_ctx.model = ctx.model
-        \\  event.tag = ctx.session .. ":" .. ctx.model
+        \\  saw_ctx.model = ctx.agent and ctx.agent.model
+        \\  event.tag = ctx.session .. ":" .. ctx.agent.model
         \\end)
         \\jig.tool {
         \\  name = "fire",
@@ -17401,7 +17435,7 @@ test "the function of an action gets the context of the agent that runs it" {
         t.host.core = .{ .ctx = &fake, .agent_metadata = Agents.metadata };
         try t.loadClean(
             \\jig.action { name = 'demo.who', label = 'Who', execute = function(ctx)
-            \\  seen = { id = ctx.agent and ctx.agent.id, cwd = ctx.cwd, model = ctx.model }
+            \\  seen = { id = ctx.agent and ctx.agent.id, cwd = ctx.cwd, model = ctx.agent and ctx.agent.model }
             \\end }
         );
         var ended: EndedEvent = .{ .io = io };
@@ -21754,7 +21788,7 @@ test "ctx.after is absent without an agent and delivers agent context when bound
             \\    seen[id] = {
             \\      agent_id = tctx.agent and tctx.agent.id,
             \\      cwd = tctx.cwd,
-            \\      model = tctx.model,
+            \\      model = tctx.agent and tctx.agent.model,
             \\      has_after = type(tctx.after) == "function",
             \\    }
             \\    jig.notify("bound:" .. id)

@@ -143,7 +143,7 @@ jig.platform.arch  -- "aarch64", "x86_64", ...
 ```lua
 local catalog = jig.models.list()
 local reply, err = jig.models.text({
-  model = "anthropic/claude-haiku-4-5", -- required; pass ctx.model to use the calling agent's model
+  model = "anthropic/claude-haiku-4-5", -- required; pass ctx.agent.model to use the calling agent's model
   system = "Write a concise title of at most 6 words.",
   prompt = "Fix session title persistence",
   thinking = "off",
@@ -159,7 +159,7 @@ if reply then print(reply.text) end
 - `max_output` overrides the model's output token limit for this request. `timeout` defaults to 60 seconds.
 - `schema` is a JSON Schema for the reply. See [Structured replies](#structured-replies).
 - On success, returns `{ text, thinking, finish, model, usage = { input, output, cache_read, cache_write } }`. With a `schema`, the reply also has `data`.
-- `model` is required (`"provider/name"` or a unique model name). Pass `ctx.model` in extensions, or the current agent's `model` field in the `lua` tool, to use the calling agent's model.
+- `model` is required (`"provider/name"` or a unique model name). Pass `ctx.agent.model` in extensions, or the current agent's `model` field in the `lua` tool, to use the calling agent's model.
 - When called from an agent context, the reply's usage counts toward the calling agent without changing its context window. Outside an agent, such as a `ui_attach` hook, usage is not counted toward any agent.
 - Invalid argument types or values raise. Runtime and provider failures (such as no model, unknown or unavailable model, HTTP error, timeout, or abort) return `nil, err`.
 - In extensions, `jig.models.text`, `jig.models.classify`, and `jig.models.transcribe` yield while waiting so other Lua hooks and tasks keep running. In the `lua` tool, calls run concurrently inside `jig.async` tasks and are capped by `jig.lua.model_calls` (default 50).
@@ -256,7 +256,7 @@ Extensions use `ctx.async`, which every callback context has. Scripts of the `lu
 jig.on("turn_start", function(ctx)
   local results, errors = ctx.async.all(
     function() return jig.time.sleep(0.1) end,
-    function() return jig.models.text({ model = ctx.model, prompt = "summarize" }) end
+    function() return jig.models.text({ model = ctx.agent.model, prompt = "summarize" }) end
   )
 
   local winner, ok, val = ctx.async.race(
@@ -269,7 +269,7 @@ jig.on("turn_start", function(ctx)
   end)
 
   ctx.async.start(function(ctx)
-    local reply = jig.models.text({ model = ctx.model, prompt = "Write a title" })
+    local reply = jig.models.text({ model = ctx.agent.model, prompt = "Write a title" })
     if reply then ctx.set("title", reply.text) end
   end)
 end)
