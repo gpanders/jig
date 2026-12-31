@@ -1995,6 +1995,15 @@ test("mobile header keeps title readable, surfaces menu in viewport, and pane he
     assert.ok(menuRect.right <= 390, `expected surface menu right <= 390, got ${menuRect.right}`);
     assert.ok(menuRect.width >= 200, `expected surface menu width >= 200, got ${menuRect.width}`);
 
+    // Closing the sheet ends the delete confirmation in it.
+    await evaluate(`document.querySelector(".surface-menu .surface-delete").click()`);
+    await until(`document.activeElement?.matches(".surface-menu .confirm-no")`);
+    await evaluate(`document.activeElement.closest("dialog").querySelector(".handle").click()`);
+    await until(`!document.querySelector("dialog[open] .surface-menu")`);
+    await evaluate(`document.querySelector("header .surface-pill").click()`);
+    await until(`document.querySelector("dialog[open] .surface-menu")`);
+    assert.equal(await evaluate(`document.querySelectorAll(".surface-menu .confirm").length`), 0);
+
     // Open a surface and check that PaneHeader's Close pane button stays within the mobile viewport.
     await evaluate(`document.querySelector(".surface-item").click()`);
     await until(`document.querySelector(".pane .header button[aria-label='Close pane']")`);
@@ -2046,6 +2055,36 @@ test("mobile header keeps title readable, surfaces menu in viewport, and pane he
   }
 });
 
+test("each delete confirmation focuses Cancel, and Escape returns to its button", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "ping")`);
+  await until(`paneText(0).includes("pong") && document.querySelector(".unload-session")`);
+  await evaluate(`document.querySelector(".unload-session").click()`);
+  await until(`document.querySelector('.session-row button[aria-label="Delete session"]')`);
+  await load();
+  await evaluate(`send(0, ${JSON.stringify('lua jig.ui.surfaces.set("esc-a", { title = "Alpha", body = "alpha" }, { persist = true, open = true })')})`);
+  await until(`document.querySelector(".pane .header .surface-delete")`);
+  const escape = async () => {
+    for (const type of ["keyDown", "keyUp"]) {
+      await devtools.send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, session);
+    }
+  };
+  for (const [open, trash] of [
+    ["", '.session-row button[aria-label="Delete session"]'],
+    ["", ".pane .header .surface-delete"],
+    ["header .surface-pill", "header .surface-menu .surface-delete"],
+  ]) {
+    if (open) await evaluate(`document.querySelector(${JSON.stringify(open)}).click()`);
+    await until(`document.querySelector(${JSON.stringify(trash)})`);
+    await evaluate(`(window.trash = document.querySelector(${JSON.stringify(trash)})).focus(), window.trash.click()`);
+    await until(`document.activeElement?.matches(".confirm .confirm-no")`);
+    await escape();
+    await until(`!document.querySelector(".confirm")`);
+    assert.equal(await evaluate(`document.activeElement === window.trash`), true, trash);
+  }
+  assert.ok(await evaluate(`Boolean(document.querySelector("header .surface-menu"))`), "the menu stays open");
+});
+
 test("surfaces menu and pane header trash buttons confirm before deleting a surface and close its pane", { skip }, async () => {
   await load();
   await evaluate(`send(0, ${JSON.stringify('lua jig.ui.surfaces.set("trash-a", { title = "Alpha Surface", body = "alpha" }, { persist = true, open = true }); jig.ui.surfaces.set("trash-b", { title = "Beta Surface", body = "beta" }, { persist = true, open = true })')})`);
@@ -2054,15 +2093,15 @@ test("surfaces menu and pane header trash buttons confirm before deleting a surf
 
   // Clicking the pane header trash button confirms inline; Cancel keeps the surface.
   await evaluate(`document.querySelector('.pane .header .surface-delete[aria-label="Delete surface Beta Surface"]').click()`);
-  await until(`document.querySelector(".pane .header .surface-confirm")`);
-  await evaluate(`document.querySelector(".pane .header .surface-confirm .confirm-no").click()`);
-  await until(`!document.querySelector(".pane .header .surface-confirm")`);
+  await until(`document.querySelector(".pane .header .confirm")`);
+  await evaluate(`document.querySelector(".pane .header .confirm .confirm-no").click()`);
+  await until(`!document.querySelector(".pane .header .confirm")`);
   assert.equal(await evaluate(`document.querySelector("header .surface-pill")?.textContent?.includes("(2)")`), true);
 
   // Confirming Delete in the pane header removes Beta Surface and closes its pane.
   await evaluate(`document.querySelector('.pane .header .surface-delete[aria-label="Delete surface Beta Surface"]').click()`);
-  await until(`document.querySelector(".pane .header .surface-confirm .confirm-yes")`);
-  await evaluate(`document.querySelector(".pane .header .surface-confirm .confirm-yes").click()`);
+  await until(`document.querySelector(".pane .header .confirm .confirm-yes")`);
+  await evaluate(`document.querySelector(".pane .header .confirm .confirm-yes").click()`);
   await until(`document.querySelector("header .surface-pill")?.textContent?.includes("(1)")`);
   await until(`!document.querySelector(".surface-view")`);
 
@@ -2070,14 +2109,14 @@ test("surfaces menu and pane header trash buttons confirm before deleting a surf
   await evaluate(`document.querySelector("header .surface-pill").click()`);
   await until(`document.querySelectorAll("header .surface-row").length === 1`);
   await evaluate(`document.querySelector('header .surface-delete[aria-label="Delete surface Alpha Surface"]').click()`);
-  await until(`document.querySelector("header .surface-confirm")`);
-  await evaluate(`document.querySelector("header .surface-confirm .confirm-no").click()`);
-  await until(`!document.querySelector("header .surface-confirm")`);
+  await until(`document.querySelector("header .confirm")`);
+  await evaluate(`document.querySelector("header .confirm .confirm-no").click()`);
+  await until(`!document.querySelector("header .confirm")`);
   assert.equal(await evaluate(`document.querySelectorAll("header .surface-row").length`), 1);
 
   await evaluate(`document.querySelector('header .surface-delete[aria-label="Delete surface Alpha Surface"]').click()`);
-  await until(`document.querySelector("header .surface-confirm .confirm-yes")`);
-  await evaluate(`document.querySelector("header .surface-confirm .confirm-yes").click()`);
+  await until(`document.querySelector("header .confirm .confirm-yes")`);
+  await evaluate(`document.querySelector("header .confirm .confirm-yes").click()`);
   await until(`!document.querySelector("header .surface-pill")`);
   await until(`!document.querySelector("header .surface-menu")`);
 });

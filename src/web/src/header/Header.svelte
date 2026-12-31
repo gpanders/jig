@@ -7,6 +7,7 @@
   import { jobsRunning } from "../live.ts";
   import { hasBlockedSession, sidebar } from "../sidebar/store.svelte.ts";
   import { backToAgent } from "../screens.ts";
+  import Confirm from "../Confirm.svelte";
   import JobRows from "../footer/JobRows.svelte";
   import Sheet from "../Sheet.svelte";
   import StatusMark from "../StatusMark.svelte";
@@ -33,7 +34,6 @@
   let jobsOpen = $state(false);
   let nameButton = $state<HTMLButtonElement>();
   let surfacesOpen = $state(false);
-  let confirmingSurface = $state<string | null>(null);
   let moreOpen = $state(false);
   let surfaceMenu = $state<HTMLDivElement>();
   let moreMenu = $state<HTMLDivElement>();
@@ -42,16 +42,6 @@
     if (jobs.length > 0 || !jobsOpen) return;
     jobsOpen = false;
     void tick().then(() => nameButton?.focus());
-  });
-
-  $effect(() => {
-    if (!surfacesOpen) confirmingSurface = null;
-  });
-
-  $effect(() => {
-    if (confirmingSurface != null && !surfaceList.some((item) => item.id === confirmingSurface)) {
-      confirmingSurface = null;
-    }
   });
 
   $effect(() => {
@@ -71,10 +61,6 @@
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        if (confirmingSurface != null) {
-          cancelRemoveSurface(confirmingSurface);
-          return;
-        }
         surfacesOpen = false;
         moreOpen = false;
       }
@@ -140,29 +126,6 @@
     workspace.openSurface(connection.root || agent, id);
   }
 
-  async function askRemoveSurface(id: string) {
-    confirmingSurface = id;
-    await tick();
-    surfaceMenu?.querySelector<HTMLButtonElement>(".surface-confirm .confirm-no")?.focus();
-  }
-
-  async function cancelRemoveSurface(id: string) {
-    confirmingSurface = null;
-    await tick();
-    const buttons = surfaceMenu?.querySelectorAll<HTMLButtonElement>(".surface-delete") ?? [];
-    for (const button of buttons) {
-      if (button.dataset.surface === id) {
-        button.focus();
-        return;
-      }
-    }
-  }
-
-  function removeSurface(id: string) {
-    confirmingSurface = null;
-    connection?.request("surface_remove", id);
-  }
-
   function keydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -180,63 +143,50 @@
   {#each surfaceList as item (item.id)}
     {@const itemOpen = openSurfaceIds.has(item.id)}
     {@const itemCurrent = surfaceId === item.id}
-    {#if confirmingSurface === item.id}
-      <div class="surface-confirm">
-        <span class="confirm-text">Delete "{item.title || item.id}"?</span>
-        <button
-          type="button"
-          class="confirm-yes"
-          onclick={() => removeSurface(item.id)}
-        >Delete</button>
-        <button
-          type="button"
-          class="confirm-no"
-          onclick={() => cancelRemoveSurface(item.id)}
-        >Cancel</button>
-      </div>
-    {:else}
-      <div class="surface-row">
-        <button
-          class="surface-item"
-          class:current={itemCurrent}
-          onclick={() => pickSurface(item.id)}
-          {@attach !small.current && listen("pointerdown", (event) => dragSurface(event, item))}
-        >
-          <span class="surface-item-head">
-            <span class="surface-item-title">{item.title || item.id}</span>
-            {#if itemCurrent}
-              <span class="surface-badge">current</span>
-            {:else if itemOpen}
-              <span class="surface-badge">open</span>
-            {/if}
-          </span>
-          <span class="surface-item-meta">{item.title && item.title !== item.id ? `${item.id} · ` : ""}v{item.version}</span>
-        </button>
-        {#if !itemOpen && !small.current}
+    <Confirm question={`Delete "${item.title || item.id}"?`} confirm={() => void connection?.request("surface_remove", item.id)}>
+      {#snippet children(ask)}
+        <div class="surface-row">
           <button
-            class="icon-button surface-split"
-            title={`Open "${item.title || item.id}" in a split`}
-            aria-label={`Open ${item.title || item.id} in a split`}
-            onclick={() => splitSurface(item.id)}
+            class="surface-item"
+            class:current={itemCurrent}
+            onclick={() => pickSurface(item.id)}
+            {@attach !small.current && listen("pointerdown", (event) => dragSurface(event, item))}
           >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-              <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" />
+            <span class="surface-item-head">
+              <span class="surface-item-title">{item.title || item.id}</span>
+              {#if itemCurrent}
+                <span class="surface-badge">current</span>
+              {:else if itemOpen}
+                <span class="surface-badge">open</span>
+              {/if}
+            </span>
+            <span class="surface-item-meta">{item.title && item.title !== item.id ? `${item.id} · ` : ""}v{item.version}</span>
+          </button>
+          {#if !itemOpen && !small.current}
+            <button
+              class="icon-button surface-split"
+              title={`Open "${item.title || item.id}" in a split`}
+              aria-label={`Open ${item.title || item.id} in a split`}
+              onclick={() => splitSurface(item.id)}
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" />
+              </svg>
+            </button>
+          {/if}
+          <button
+            class="icon-button surface-delete"
+            title={`Delete surface "${item.title || item.id}"`}
+            aria-label={`Delete surface ${item.title || item.id}`}
+            onclick={ask}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13" />
             </svg>
           </button>
-        {/if}
-        <button
-          class="icon-button surface-delete"
-          data-surface={item.id}
-          title={`Delete surface "${item.title || item.id}"`}
-          aria-label={`Delete surface ${item.title || item.id}`}
-          onclick={() => askRemoveSurface(item.id)}
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13" />
-          </svg>
-        </button>
-      </div>
-    {/if}
+        </div>
+      {/snippet}
+    </Confirm>
   {/each}
 {/snippet}
 
@@ -323,7 +273,7 @@
       {#if small.current}
         <Sheet open={surfacesOpen} label="Session surfaces" close={() => (surfacesOpen = false)}>
           <h2 class="sheet-title">Surfaces</h2>
-          <div class="surface-menu">{@render surfaceItems()}</div>
+          {#key surfacesOpen}<div class="surface-menu">{@render surfaceItems()}</div>{/key}
         </Sheet>
       {:else if surfacesOpen}
         <div class="surface-menu" role="region" aria-label="Session surfaces">{@render surfaceItems()}</div>
@@ -527,29 +477,6 @@
   }
   .surface-split, .surface-delete { flex-shrink: 0; }
   .surface-delete:hover { color: var(--error); }
-  .surface-confirm {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 8px;
-    border-radius: 7px;
-    background: var(--soft);
-    font-size: var(--smaller);
-  }
-  .confirm-text {
-    flex: 1;
-    min-width: 0;
-    color: var(--error);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .confirm-yes, .confirm-no {
-    flex-shrink: 0;
-    padding: 3px 9px;
-    font-size: var(--smaller);
-  }
-  .confirm-yes { border-color: var(--error); color: var(--error); }
   @media (max-width: 760px) {
     header { gap: 0; padding: 4px 6px; border-bottom: 1px solid var(--line); }
     header .icon-button { position: relative; display: grid; place-items: center; width: 44px; height: 44px; flex-shrink: 0; color: var(--fg); }

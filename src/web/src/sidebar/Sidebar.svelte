@@ -1,5 +1,6 @@
 <script lang="ts">
   import { SvelteSet } from "svelte/reactivity";
+  import Confirm from "../Confirm.svelte";
   import Icon from "../Icon.svelte";
   import { rootId } from "../ids.ts";
   import { listen } from "../listen.ts";
@@ -113,8 +114,6 @@
   const filterWords = $derived(search.words);
   const transcriptHits = $derived(search.hits);
   const archivedCount = $derived(sidebar.list.filter((entry) => sidebar.archived.has(entry.id)).length);
-  let confirmingDelete = $state<string | null>(null);
-  let deleting = $state<string | null>(null);
   let unloading = $state<string | null>(null);
 
   const groups = $derived.by((): ProjectGroup[] => {
@@ -202,11 +201,8 @@
     act().open("new", { cwd });
   }
 
-  async function confirmDelete(id: string) {
-    deleting = id;
+  async function remove(id: string) {
     const err = await deleteSession(id);
-    deleting = null;
-    confirmingDelete = null;
     if (err) act().fail(`cannot delete session: ${err}`);
   }
 
@@ -424,173 +420,162 @@
             {@const pinnedSession = sidebar.pinnedSessions.has(entry.id)}
             {@const archived = sidebar.archived.has(entry.id)}
             {@const canDelete = !status && !entry.locked && !current}
-            {#if confirmingDelete === entry.id}
-              <div class="confirm-row">
-                <span class="confirm-text">Delete session?</span>
-                <button
-                  type="button"
-                  class="confirm-yes"
-                  disabled={deleting === entry.id}
-                  onclick={() => confirmDelete(entry.id)}
+            <Confirm question="Delete session?" confirm={() => remove(entry.id)}>
+              {#snippet children(ask)}
+                <div
+                  class="session-row"
+                  class:current={current && !sidebar.viewing}
+                  class:blocked={program.state === "blocked"}
+                  class:unloaded={!status}
+                  class:archived
                 >
-                  {deleting === entry.id ? "Deleting…" : "Delete"}
-                </button>
-                <button type="button" class="confirm-no" onclick={() => (confirmingDelete = null)}>Cancel</button>
-              </div>
-            {:else}
-              <div
-                class="session-row"
-                class:current={current && !sidebar.viewing}
-                class:blocked={program.state === "blocked"}
-                class:unloaded={!status}
-                class:archived
-              >
-                <button
-                  type="button"
-                  class="session"
-                  data-session={entry.id}
-                  title={entry.older_core ? `${entry.id} (held by an older jig)` : entry.cwd || entry.id}
-                  onclick={(event) => choose(entry, event)}
-                  onauxclick={(event) => {
-                    if (event.button === 1) {
-                      event.preventDefault();
-                      openInTab(entry);
-                    }
-                  }}
-                >
-                  {#if program.state === "idle"}<span class="live none"></span>{:else}{@render dot(program.state)}{/if}
-                  <span class="text">
-                    <span class="name" class:untitled={!entry.title && !entry.preview}
-                      >{entry.title || entry.preview || "Untitled"}</span
-                    >
-                    {#if program.activity}
-                      <span class="activity" class:error={program.state === "error"} class:blocked={program.state === "blocked"}>{program.activity}</span>
-                    {/if}
-                    {#if snippet}
-                      <span class="snippet" title={snippet}>{snippet}</span>
-                    {/if}
-                    {#if ws}
-                      <span class="where" title={entry.cwd}>{ws}</span>
-                    {/if}
-                  </span>
-                  {#if hasChildren}
-                    <span
-                      class="twisty"
-                      role="button"
-                      tabindex="0"
-                      title={agentsOpen ? "Hide child agents" : "Show child agents"}
-                      onclick={(event) => toggleAgents(event, entry.id)}
-                      onkeydown={(event) => (event.key === "Enter" || event.key === " ") && toggleAgents(event, entry.id)}
-                    ><Icon name={agentsOpen ? "chevron-down" : "chevron-right"} class="chevron" /></span>
-                  {/if}
-                  {#if pinnedSession}
-                    <svg class="pin-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                      <path d="M12 17v5M9 4h6l-1 6 3 3v1H7v-1l3-3Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-                    </svg>
-                  {/if}
-                  <span class="when">{sessionWhen(entryTimestamp(entry))}</span>
-                </button>
-                <div class="session-actions">
-                  {#if !entry.older_core}
-                    <button
-                      type="button"
-                      class="icon-button row-action tab-session"
-                      title="Open in new tab"
-                      aria-label="Open in new tab"
-                      onclick={() => openInTab(entry)}
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <rect x="3" y="4" width="18" height="16" rx="2" />
-                        <path d="M3 9h18M12 12v5M9.5 14.5h5" />
-                      </svg>
-                    </button>
-                  {/if}
-                  {#if !entry.older_core}
-                    <button
-                      type="button"
-                      class="icon-button row-action split-session"
-                      title="Open in split"
-                      aria-label="Open in split"
-                      onclick={() => {
-                        act().open(entry.id, { inSplit: true });
-                      }}
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-                        <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" />
-                      </svg>
-                    </button>
-                  {/if}
                   <button
                     type="button"
-                    class="icon-button row-action"
-                    class:pinned={pinnedSession}
-                    title={pinnedSession ? "Unpin session" : "Pin session"}
-                    aria-label={pinnedSession ? "Unpin session" : "Pin session"}
-                    aria-pressed={pinnedSession}
-                    onclick={() => togglePinSession(entry.id)}
+                    class="session"
+                    data-session={entry.id}
+                    title={entry.older_core ? `${entry.id} (held by an older jig)` : entry.cwd || entry.id}
+                    onclick={(event) => choose(entry, event)}
+                    onauxclick={(event) => {
+                      if (event.button === 1) {
+                        event.preventDefault();
+                        openInTab(entry);
+                      }
+                    }}
                   >
-                    <svg viewBox="0 0 24 24" fill={pinnedSession ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                      <path d="M12 17v5M9 4h6l-1 6 3 3v1H7v-1l3-3Z" />
-                    </svg>
+                    {#if program.state === "idle"}<span class="live none"></span>{:else}{@render dot(program.state)}{/if}
+                    <span class="text">
+                      <span class="name" class:untitled={!entry.title && !entry.preview}
+                        >{entry.title || entry.preview || "Untitled"}</span
+                      >
+                      {#if program.activity}
+                        <span class="activity" class:error={program.state === "error"} class:blocked={program.state === "blocked"}>{program.activity}</span>
+                      {/if}
+                      {#if snippet}
+                        <span class="snippet" title={snippet}>{snippet}</span>
+                      {/if}
+                      {#if ws}
+                        <span class="where" title={entry.cwd}>{ws}</span>
+                      {/if}
+                    </span>
+                    {#if hasChildren}
+                      <span
+                        class="twisty"
+                        role="button"
+                        tabindex="0"
+                        title={agentsOpen ? "Hide child agents" : "Show child agents"}
+                        onclick={(event) => toggleAgents(event, entry.id)}
+                        onkeydown={(event) => (event.key === "Enter" || event.key === " ") && toggleAgents(event, entry.id)}
+                      ><Icon name={agentsOpen ? "chevron-down" : "chevron-right"} class="chevron" /></span>
+                    {/if}
+                    {#if pinnedSession}
+                      <svg class="pin-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <path d="M12 17v5M9 4h6l-1 6 3 3v1H7v-1l3-3Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    {/if}
+                    <span class="when">{sessionWhen(entryTimestamp(entry))}</span>
                   </button>
-                  {#if archived}
+                  <div class="session-actions">
+                    {#if !entry.older_core}
+                      <button
+                        type="button"
+                        class="icon-button row-action tab-session"
+                        title="Open in new tab"
+                        aria-label="Open in new tab"
+                        onclick={() => openInTab(entry)}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <rect x="3" y="4" width="18" height="16" rx="2" />
+                          <path d="M3 9h18M12 12v5M9.5 14.5h5" />
+                        </svg>
+                      </button>
+                    {/if}
+                    {#if !entry.older_core}
+                      <button
+                        type="button"
+                        class="icon-button row-action split-session"
+                        title="Open in split"
+                        aria-label="Open in split"
+                        onclick={() => {
+                          act().open(entry.id, { inSplit: true });
+                        }}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                          <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" />
+                        </svg>
+                      </button>
+                    {/if}
                     <button
                       type="button"
                       class="icon-button row-action"
-                      title="Unarchive session"
-                      aria-label="Unarchive session"
-                      onclick={() => unarchiveSession(entry.id)}
+                      class:pinned={pinnedSession}
+                      title={pinnedSession ? "Unpin session" : "Pin session"}
+                      aria-label={pinnedSession ? "Unpin session" : "Pin session"}
+                      aria-pressed={pinnedSession}
+                      onclick={() => togglePinSession(entry.id)}
                     >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                        <rect x="3" y="4" width="18" height="4" rx="1" /><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" />
-                        <path d="M12 17v-5M9.5 14.5 12 12l2.5 2.5" />
+                      <svg viewBox="0 0 24 24" fill={pinnedSession ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 17v5M9 4h6l-1 6 3 3v1H7v-1l3-3Z" />
                       </svg>
                     </button>
-                  {:else}
-                    <button
-                      type="button"
-                      class="icon-button row-action"
-                      title="Archive session"
-                      aria-label="Archive session"
-                      onclick={() => archiveSession(entry.id)}
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                        <rect x="3" y="4" width="18" height="4" rx="1" /><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" />
-                        <path d="M10 12h4" />
-                      </svg>
-                    </button>
-                  {/if}
-                  {#if status && !entry.older_core}
-                    <button
-                      type="button"
-                      class="icon-button row-action unload-session"
-                      title="Unload session"
-                      aria-label="Unload session"
-                      disabled={unloading === entry.id}
-                      onclick={() => unload(entry.id)}
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d="M12 3v9" />
-                        <path d="M6.8 6.8a8 8 0 1 0 10.4 0" />
-                      </svg>
-                    </button>
-                  {/if}
-                  {#if canDelete}
-                    <button
-                      type="button"
-                      class="icon-button row-action danger"
-                      title="Delete session"
-                      aria-label="Delete session"
-                      onclick={() => (confirmingDelete = entry.id)}
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13" />
-                      </svg>
-                    </button>
-                  {/if}
+                    {#if archived}
+                      <button
+                        type="button"
+                        class="icon-button row-action"
+                        title="Unarchive session"
+                        aria-label="Unarchive session"
+                        onclick={() => unarchiveSession(entry.id)}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                          <rect x="3" y="4" width="18" height="4" rx="1" /><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" />
+                          <path d="M12 17v-5M9.5 14.5 12 12l2.5 2.5" />
+                        </svg>
+                      </button>
+                    {:else}
+                      <button
+                        type="button"
+                        class="icon-button row-action"
+                        title="Archive session"
+                        aria-label="Archive session"
+                        onclick={() => archiveSession(entry.id)}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                          <rect x="3" y="4" width="18" height="4" rx="1" /><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" />
+                          <path d="M10 12h4" />
+                        </svg>
+                      </button>
+                    {/if}
+                    {#if status && !entry.older_core}
+                      <button
+                        type="button"
+                        class="icon-button row-action unload-session"
+                        title="Unload session"
+                        aria-label="Unload session"
+                        disabled={unloading === entry.id}
+                        onclick={() => unload(entry.id)}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M12 3v9" />
+                          <path d="M6.8 6.8a8 8 0 1 0 10.4 0" />
+                        </svg>
+                      </button>
+                    {/if}
+                    {#if canDelete}
+                      <button
+                        type="button"
+                        class="icon-button row-action danger"
+                        title="Delete session"
+                        aria-label="Delete session"
+                        onclick={ask}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13" />
+                        </svg>
+                      </button>
+                    {/if}
+                  </div>
                 </div>
-              </div>
-            {/if}
+              {/snippet}
+            </Confirm>
             {#if agentGroups && info}
               {@const isFinishedOpen = finishedOpen.has(entry.id)}
               {@const isFinishedExpanded = finishedExpanded.has(entry.id)}
@@ -775,14 +760,6 @@
   @media (hover: none) {
     .session-actions { display: flex; }
   }
-  .confirm-row {
-    display: flex; align-items: center; gap: 6px; padding: 5px 8px;
-    border-radius: 6px; background: var(--soft); font-size: var(--tiny);
-  }
-  .confirm-text { flex: 1; color: var(--error); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .confirm-yes { border-color: var(--error); color: var(--error); padding: 1px 7px; font-size: var(--tiny); }
-  .confirm-yes:hover { background: var(--removed-bg); }
-  .confirm-no { border: 0; color: var(--muted); padding: 1px 6px; font-size: var(--tiny); }
   .archived-toggle {
     display: block; width: 100%; margin-top: 10px; text-align: left; border: 0; border-radius: 6px;
     padding: 5px 8px; color: var(--muted); font-size: var(--tiny);
