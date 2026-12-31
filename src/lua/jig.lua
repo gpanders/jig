@@ -210,7 +210,7 @@ function jig.history(opts) end
 ---@field parts? jig.Part[] Nested child parts shown under this part, after its `bundle`. Parts nest at most 16 levels deep.
 ---@field file? jig.PartFile The file on disk that this part shows.
 ---@field actions? jig.PartAction[] Declarative action buttons attached to this part (at most 16).
----@field bundle? table<string, any> Map from MIME type (such as `"text/plain"`, `"text/x-diff"`, `"text/x-lua"`, `"image/png"`, `"application/vnd.jig.segments+json"`, or `"application/vnd.jig.input+json"`) to its payload.
+---@field bundle? table<string, any> Map from MIME type (such as `"text/plain"`, `"text/x-diff"`, `"text/x-lua"`, `"image/png"`, `"application/vnd.jig.segments+json"`, or `"application/vnd.jig.input+json"`) to its payload. An image type accepts Base64 text, or a `jig.Media` of the same type.
 
 ---@class jig.PartFile A file on disk that a part shows.
 ---@field path string Absolute path.
@@ -1093,6 +1093,24 @@ function jig.json.array(table) end
 ---@param key any
 ---@return boolean
 function jig.json.isnull(table, key) end
+
+---Images for models and UIs.
+jig.content = {}
+
+---@class jig.Media An immutable image. It has no JSON form.
+---@field kind "image"
+---@field mime "image/png"|"image/jpeg"|"image/gif"|"image/webp" MIME type.
+---@field size integer Size in bytes.
+local Media = {}
+
+---Returns the image's bytes. Each call returns the same string without copying it.
+---@return string
+function Media:bytes() end
+
+---Creates an image from the bytes of a PNG, JPEG, GIF, or WebP file. Raises an error for any other format.
+---@param bytes string
+---@return jig.Media
+function jig.content.image(bytes) end
 
 ---Files and directories. Relative paths start at the directory where jig started. A function that fails returns `nil` and `"<path>: <reason>"`.
 jig.fs = {}

@@ -24,6 +24,7 @@
         .edges = .{
             .{ .from = "tools/mcp.zig", .to = "net" },
             .{ .from = "tools/mcp.zig", .to = "providers/auth.zig" },
+            .{ .from = "tools/lua.zig", .to = "lua/content.zig" },
             .{ .from = "tools/lua.zig", .to = "lua/lua.zig" },
             .{ .from = "tools/lua.zig", .to = "lua/library.zig" },
             .{ .from = "tools/lua.zig", .to = "lua/store.zig" },

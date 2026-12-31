@@ -803,6 +803,7 @@ test {
     _ = @import("tui/editor.zig");
     _ = @import("tui/clipboard.zig");
     _ = @import("lua/extension.zig");
+    _ = @import("lua/content.zig");
     _ = @import("lua/lua.zig");
     _ = @import("lua/read.zig");
     _ = @import("lua/LuaActor.zig");

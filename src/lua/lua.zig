@@ -8,6 +8,7 @@ const Latch = @import("../base/Latch.zig");
 const trace = @import("../base/trace.zig");
 const protocol = @import("../protocol/protocol.zig");
 const helpers = @import("../testing.zig");
+const content = @import("content.zig");
 const reading = @import("read.zig");
 
 pub const c = @import("lua_c");
@@ -75,6 +76,11 @@ pub const Vm = struct {
     main: State,
     limit: usize,
     used: usize = 0,
+    /// The bytes that binary data can still take. Binary data does not count
+    /// against `limit`.
+    binary_room: usize,
+    /// Whether the VM ever held binary data.
+    holds_binary: bool = false,
     abort: ?*const Latch = null,
     cancel: ?*const Latch = null,
     deadline: ?Io.Timestamp = null,
@@ -92,7 +98,8 @@ pub const Vm = struct {
     pub const Stop = enum { interrupted, timed_out };
 
     /// Creates a Lua VM with the standard libraries (excluding `io` and C
-    /// module loading), capped at `limit` bytes.
+    /// module loading), capped at `limit` bytes. Binary data has a separate
+    /// limit of the same size.
     pub fn create(gpa: Allocator, io: Io, limit: usize) error{OutOfMemory}!*Vm {
         return createWith(setUp, gpa, io, limit, instructions_per_check);
     }
@@ -118,7 +125,7 @@ pub const Vm = struct {
     ) error{OutOfMemory}!*Vm {
         const self = try gpa.create(Vm);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .io = io, .state = undefined, .main = undefined, .limit = limit };
+        self.* = .{ .gpa = gpa, .io = io, .state = undefined, .main = undefined, .limit = limit, .binary_room = limit };
         self.state = c.lua_newstate(alloc, self, 0) orelse return error.OutOfMemory;
         self.main = self.state;
         waits(self.main).* = false;
@@ -536,6 +543,34 @@ pub const Vm = struct {
         self.used -= memory.len;
     }
 
+    /// Pushes a string of the bytes in Base64 `data`, which counts against the
+    /// binary budget until it is collected. Pushes nothing and returns false
+    /// if `data` is invalid.
+    pub fn pushBase64(self: *Vm, state: State, data: []const u8) bool {
+        const decoder = std.base64.standard.Decoder;
+        const len = decoder.calcSizeForSlice(data) catch return false;
+        takeBinaryRoom(self, state, len + 1);
+        const bytes = self.gpa.allocSentinel(u8, len, 0) catch {
+            self.binary_room += len + 1;
+            outOfMemory(state);
+        };
+        decoder.decode(bytes, data) catch {
+            _ = freeBinary(self, bytes.ptr, len + 1, 0);
+            return false;
+        };
+        _ = c.lua_pushexternalstring(state, bytes.ptr, len, freeBinary, self);
+        return true;
+    }
+
+    /// Lua calls this when it collects the string, and when it cannot create it.
+    fn freeBinary(ud: ?*anyopaque, ptr: ?*anyopaque, size: usize, _: usize) callconv(.c) ?*anyopaque {
+        const self: *Vm = @ptrCast(@alignCast(ud orelse return null));
+        const bytes: [*]u8 = @ptrCast(ptr orelse return null);
+        self.gpa.rawFree(bytes[0..size], .of(u8), @returnAddress());
+        self.binary_room += size;
+        return null;
+    }
+
     fn checkAbort(state: ?State, _: [*c]c.lua_Debug) callconv(.c) void {
         const self = of(state.?);
         if (self.hook_cost) |cost| self.io.sleep(cost, .awake) catch |err| switch (err) {
@@ -718,6 +753,14 @@ pub fn push(state: State, value: anytype) void {
         },
         else => @compileError("lua.push does not support " ++ @typeName(T)),
     }
+}
+
+/// Takes `len` bytes from the binary budget, after a collection if needed.
+/// Raises when the budget is used up.
+fn takeBinaryRoom(vm: *Vm, state: State, len: usize) void {
+    if (len > vm.binary_room) _ = c.lua_gc(state, c.LUA_GCCOLLECT);
+    if (len > vm.binary_room) raise(state, "too much binary data is in use", .{});
+    vm.binary_room -= len;
 }
 
 pub fn raise(state: State, comptime format: []const u8, args: anytype) noreturn {
@@ -948,20 +991,16 @@ pub const Binary = struct {
 
     const meta = "jig.binary";
 
-    const Box = struct {
-        gpa: Allocator,
-        room: *usize,
-        value: ?Binary,
-    };
+    const Box = struct { value: ?Binary };
 
-    /// Pushes a copy of `value` that counts against `room` until it is
-    /// collected. `gpa` and `room` must outlive the VM. Raises when `room` is used up.
-    pub fn push(state: State, gpa: Allocator, room: *usize, value: Binary) void {
-        if (value.data.len > room.*) _ = c.lua_gc(state, c.LUA_GCCOLLECT);
-        if (value.data.len > room.*) raise(state, "the script holds too much binary data", .{});
+    /// Pushes a copy of `value` that counts against the binary budget until it
+    /// is collected. Raises when the budget is used up.
+    pub fn push(state: State, value: Binary) void {
+        const vm = Vm.of(state);
+        const gpa = vm.gpa;
         const raw = c.lua_newuserdatauv(state, @sizeOf(Box), 0) orelse outOfMemory(state);
         const box: *Box = @ptrCast(@alignCast(raw));
-        box.* = .{ .gpa = gpa, .room = room, .value = null };
+        box.* = .{ .value = null };
         if (c.luaL_newmetatable(state, meta) != 0) {
             c.lua_pushcclosure(state, release, 0);
             c.lua_setfield(state, -2, "__gc");
@@ -971,13 +1010,18 @@ pub const Binary = struct {
             c.lua_setfield(state, -2, "__metatable");
         }
         _ = c.lua_setmetatable(state, -2);
-        const media_type = gpa.dupe(u8, value.media_type) catch outOfMemory(state);
+        takeBinaryRoom(vm, state, value.data.len);
+        const media_type = gpa.dupe(u8, value.media_type) catch {
+            vm.binary_room += value.data.len;
+            outOfMemory(state);
+        };
         const data = gpa.dupe(u8, value.data) catch {
             gpa.free(media_type);
+            vm.binary_room += value.data.len;
             outOfMemory(state);
         };
         box.value = .{ .media_type = media_type, .data = data };
-        room.* -= data.len;
+        vm.holds_binary = true;
     }
 
     pub fn at(state: State, index: c_int) ?Binary {
@@ -992,13 +1036,15 @@ pub const Binary = struct {
         return std.mem.print(buffer, "[{s}, {d} bytes]", .{ self.media_type, size }) catch "[binary data]";
     }
 
-    fn release(state: ?State) callconv(.c) c_int {
+    fn release(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
         const box: *Box = @ptrCast(@alignCast(c.lua_touserdata(state, 1) orelse return 0));
         const value = box.value orelse return 0;
         box.value = null;
-        box.room.* += value.data.len;
-        box.gpa.free(value.media_type);
-        box.gpa.free(value.data);
+        const vm = Vm.of(state);
+        vm.binary_room += value.data.len;
+        vm.gpa.free(value.media_type);
+        vm.gpa.free(value.data);
         return 0;
     }
 
@@ -1015,12 +1061,13 @@ pub const Binary = struct {
 pub const Encoder = struct {
     json: std.json.Stringify,
     problem: []const u8 = "",
-    /// Writes binary data as text. Null rejects it.
+    /// Writes values that hold binary data as text. Null rejects them.
     binary: ?BinaryText = null,
 
     pub const BinaryText = struct {
         ctx: *anyopaque,
-        text: *const fn (ctx: *anyopaque, value: Binary) Allocator.Error![]const u8,
+        /// Returns null if the value at `index` has no text form.
+        text: *const fn (ctx: *anyopaque, state: State, index: c_int) Allocator.Error!?[]const u8,
     };
 
     const max_depth = 64;
@@ -1108,9 +1155,12 @@ pub const Encoder = struct {
                 try self.json.endObject();
             },
             c.LUA_TUSERDATA => {
-                const held = Binary.at(state, index) orelse return self.fail("a userdata has no JSON form");
-                const form = self.binary orelse return self.fail("binary data has no JSON form");
-                try self.json.write(form.text(form.ctx, held) catch return error.WriteFailed);
+                if (self.binary) |form| {
+                    const text = form.text(form.ctx, state, index) catch return error.WriteFailed;
+                    if (text) |shown| return self.json.write(shown);
+                }
+                if (Binary.at(state, index) != null) return self.fail("binary data has no JSON form");
+                return self.fail(content.noJsonForm(state, index) orelse "a userdata has no JSON form");
             },
             else => return self.fail("a function, a thread or a userdata has no JSON form"),
         }
@@ -1259,8 +1309,9 @@ fn jsonEncode(state_or_null: ?State) callconv(.c) c_int {
     var encoder: Encoder = .init(&out.writer);
     var buffer: [128]u8 = undefined;
     encoder.binary = .{ .ctx = &buffer, .text = struct {
-        fn text(ctx: *anyopaque, value: Binary) Allocator.Error![]const u8 {
+        fn text(ctx: *anyopaque, at: State, index: c_int) Allocator.Error!?[]const u8 {
             const space: *[128]u8 = @ptrCast(ctx);
+            const value = Binary.at(at, index) orelse return null;
             return value.describe(space);
         }
     }.text };

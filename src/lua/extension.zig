@@ -43,6 +43,7 @@ const registry = @import("../tools/registry.zig");
 const tools = @import("../tools/tools.zig");
 const CallOutput = tools.CallOutput;
 const WatchedCall = @import("../tools/WatchedCall.zig");
+const lua_content = @import("content.zig");
 const library = @import("library.zig");
 const lua = @import("lua.zig");
 const c = lua.c;
@@ -1181,6 +1182,8 @@ pub const Host = struct {
         c.lua_setfield(state, -2, "attachments");
         lua.pushJsonTable(state);
         c.lua_setfield(state, -2, "json");
+        lua_content.pushTable(state);
+        c.lua_setfield(state, -2, "content");
         c.lua_createtable(state, 0, ui_functions.len + 1);
         registerFunctions(state, self, ui_functions);
         c.lua_createtable(state, 0, ui_surfaces_functions.len);
@@ -19272,6 +19275,24 @@ test "wrapper failing after calling wrapped tool stops without re-running" {
     }
 }
 
+test "an extension creates an image and shows it in a part" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\local png = "\137PNG\r\n\26\n\0\255"
+        \\local image = jig.content.image(png)
+        \\assert(image.kind == "image" and image.mime == "image/png" and image.size == #png)
+        \\assert(image:bytes() == png)
+        \\jig.tool { name = "show", description = "Shows an image.", parameters = { type = "object" },
+        \\  advance = function() return "shown" end,
+        \\  renderresult = function() return "Shown", { { bundle = { [image.mime] = image } } } end }
+    );
+    const result = t.call("show", "{}");
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("iVBORw0KGgoA/w==", result.body[0].bundle.get("image/png").?.text);
+}
+
 test "the type definitions have an entry for every function of jig" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
@@ -19282,6 +19303,9 @@ test "the type definitions have an entry for every function of jig" {
         }
         inline for (json_functions) |entry| {
             try testing.expect(std.mem.find(u8, types, "\nfunction jig.json." ++ entry[0] ++ "(") != null);
+        }
+        inline for (lua_content.functions) |entry| {
+            try testing.expect(std.mem.find(u8, types, "\nfunction jig.content." ++ entry[0] ++ "(") != null);
         }
         inline for (ui_functions) |entry| {
             try testing.expect(std.mem.find(u8, types, "\nfunction jig.ui." ++ entry[0] ++ "(") != null);
@@ -19371,7 +19395,7 @@ test "the type definitions have an entry for every function of jig" {
             \\for _ in pairs(jig.platform) do count = count + 1 end
             \\assert(count == 2, count)
         , .{
-            functions.len + 17 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 2,
+            functions.len + 18 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 2,
             json_functions.len + 1,
             ui_functions.len + 1,
             ui_surfaces_functions.len,

@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 
 const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
+const lua_content = @import("content.zig");
 const lua = @import("lua.zig");
 const c = lua.c;
 const State = lua.State;
@@ -291,6 +292,12 @@ const Bundle = struct {
         /// The name in `path` is the MIME type.
         pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Value {
             const mime = path.field.name;
+            if (lua_content.Media.at(reader.state, index)) |media| {
+                if (!std.mem.eql(u8, mime, media.mime)) {
+                    reader.fail("{f} has an image of type {s}", .{ path.*, media.mime });
+                }
+                return .{ .value = .{ .text = media.read(reader).data } };
+            }
             if (std.mem.eql(u8, mime, content.mime_input)) {
                 return .{ .value = .{ .json = reader.value(Input, path, index).json(reader) } };
             }

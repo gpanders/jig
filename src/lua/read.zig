@@ -53,6 +53,8 @@ pub const Reader = struct {
     /// The largest `Json` value in bytes, or null for no limit.
     max_json_bytes: ?usize = null,
     functions: std.ArrayList(c_int) = .empty,
+    /// The size of the images that were read, in bytes.
+    image_bytes: usize = 0,
 
     /// Raises a Lua error and releases the functions that were read.
     pub fn fail(self: *Reader, comptime format: []const u8, args: anytype) noreturn {
