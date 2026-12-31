@@ -83,6 +83,7 @@ input, select {
   /* iOS zooms into a field whose text is smaller than 16px. */
   input, select, textarea { font-size: max(16px, 1em); }
 }
+[data-standalone], [data-standalone] body { touch-action: pan-x pan-y; }
 
 pre { font: var(--code-size)/1.5 var(--mono); margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .line { display: block; min-height: 1.5em; }
