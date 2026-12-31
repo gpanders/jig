@@ -160,10 +160,11 @@ pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.R
             try json.objectField("tool_call_id");
             try json.write(result.call_id);
             try json.objectField("content");
-            if (provider.sendsImages(
-                result,
-                request.model,
-            )) try json.write(result.text) else try http.writeString(&json, &provider.textParts(result));
+            const images = provider.sendsImages(result, request.model);
+            if (images and !result.interleaved())
+                try json.write(result.text)
+            else
+                try http.writeResultText(&json, &result, if (images) .numbered else .left_out);
             try json.endObject();
             const next = index + 1;
             if (next == request.messages.len or request.messages[next] != .tool_result) {
@@ -1182,5 +1183,28 @@ test "chat_completions serializes mixed attachments and preserves prompt regress
     try testing.expectEqual(
         @as(usize, 3),
         img_only.get("messages").?.array.items[1].object.get("content").?.array.items.len,
+    );
+}
+
+test "a tool result keeps the order of its text and images" {
+    const fx = @import("testing.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sent = try fx.orderedRequests(@This(), arena, test_model, "messages");
+    const unseen = sent[0][sent[0].len - 1].object;
+    try testing.expectEqualStrings(fx.ordered_left_out, unseen.get("content").?.string);
+    const seen = sent[1];
+    try testing.expectEqualStrings(
+        fx.ordered_numbered,
+        seen[seen.len - 2].object.get("content").?.string,
+    );
+    const image = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/";
+    try http.expectJson(
+        "{\"role\":\"user\",\"content\":[" ++
+            "{\"type\":\"text\",\"text\":\"The images of the result of call_1:\"}," ++
+            image ++ "png;base64,AAAA\"}}," ++ image ++ "png;base64,BBBB\"}}," ++
+            image ++ "jpeg;base64,CCCC\"}}]}",
+        seen[seen.len - 1],
     );
 }

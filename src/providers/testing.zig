@@ -4,6 +4,8 @@ const std = @import("std");
 
 const Latch = @import("../base/Latch.zig");
 const protocol = @import("../protocol/protocol.zig");
+const http = @import("http.zig");
+const models = @import("models.zig");
 const provider = @import("provider.zig");
 
 /// A provider that plays one step per request and keeps a copy of each request.
@@ -336,4 +338,50 @@ pub const Scripted = struct {
 /// A tool call for a scripted step.
 pub fn toolCall(id: []const u8, name: []const u8, args_json: []const u8) provider.ToolCall {
     return .{ .id = id, .name = name, .args_json = args_json };
+}
+
+/// A model result with an image between texts and two adjacent labeled images.
+pub const ordered_result: provider.ToolResult = .{
+    .call_id = "call_1",
+    .text = "Before{\"a\":false}\nLast:",
+    .images = &.{
+        .{ .media_type = "image/png", .data = "AAAA" },
+        .{ .media_type = "image/png", .data = "BBBB" },
+        .{ .media_type = "image/jpeg", .data = "CCCC" },
+    },
+    .image_offsets = &.{ 6, 23, 23 },
+};
+
+/// The text of `ordered_result` with a number for each image.
+pub const ordered_numbered = "Before\n[image 1]\n{\"a\":false}\nLast:\n[image 2]\n[image 3]";
+
+/// The text of `ordered_result` for a model without vision.
+pub const ordered_left_out = "Before\n" ++ provider.image_left_out ++ "\n{\"a\":false}\nLast:\n" ++
+    provider.image_left_out;
+
+/// Sends `ordered_result` to a model without vision and then to one with
+/// vision. Returns both values that `key` contains in the serialized request.
+pub fn orderedRequests(
+    comptime Adapter: type,
+    arena: std.mem.Allocator,
+    model: models.Entry,
+    key: []const u8,
+) ![2][]const std.json.Value {
+    const messages = [_]provider.Message{
+        .{ .user = .{ .text = "look" } },
+        .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call_1", "read", "{}")} } },
+        .{ .tool_result = ordered_result },
+    };
+    var found: [2][]const std.json.Value = undefined;
+    for (&found, [_]bool{ false, true }) |*items, vision| {
+        var entry = model;
+        entry.images = vision;
+        const body = try http.bodyOf(
+            Adapter,
+            arena,
+            .{ .system = "", .messages = &messages, .tools = .empty, .model = &entry },
+        );
+        items.* = body.get(key).?.array.items;
+    }
+    return found;
 }

@@ -1069,6 +1069,9 @@ fn negotiateBodyDepth(
 pub const ModelView = struct {
     text: []const u8,
     images: []const Image,
+    /// The byte offset in `text` where each image belongs. Empty when all
+    /// images follow the text.
+    image_offsets: []const usize = &.{},
 };
 
 pub fn projectForModel(arena: std.mem.Allocator, parts: Body) std.mem.Allocator.Error!ModelView {

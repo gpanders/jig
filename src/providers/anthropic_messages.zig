@@ -704,14 +704,17 @@ fn writeBlocks(
             try json.objectField("content");
             if (provider.sendsImages(result, model)) {
                 try json.beginArray();
-                if (result.text.len > 0) try json.write(.{ .type = "text", .text = result.text });
-                for (result.images) |image| try json.write(.{
-                    .type = "image",
-                    .source = .{ .type = "base64", .media_type = image.media_type, .data = image.data },
-                });
+                var items = result.items();
+                while (items.next()) |item| switch (item) {
+                    .text => |text| if (!isBlank(text)) try json.write(.{ .type = "text", .text = text }),
+                    .image => |image| try json.write(.{
+                        .type = "image",
+                        .source = .{ .type = "base64", .media_type = image.media_type, .data = image.data },
+                    }),
+                };
                 try json.endArray();
             } else {
-                try http.writeString(json, &provider.textParts(result));
+                try http.writeResultText(json, &result, .left_out);
             }
             try cacheControl(json, cache);
             try json.endObject();
@@ -2539,4 +2542,22 @@ test "anthropic_messages serializes mixed attachments and preserves prompt regre
     const img_parts = img_only.get("messages").?.array.items[0].object.get("content").?.array.items;
     try testing.expectEqual(@as(usize, 3), img_parts.len);
     try testing.expectEqualStrings("image", img_parts[1].object.get("type").?.string);
+}
+
+test "a tool result keeps the order of its text and images" {
+    const fx = @import("testing.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sent = try fx.orderedRequests(@This(), arena, test_model, "messages");
+    const unseen = sent[0][2].object.get("content").?.array.items[0].object;
+    try testing.expectEqualStrings(fx.ordered_left_out, unseen.get("content").?.string);
+    const seen = sent[1][2].object.get("content").?.array.items[0].object;
+    const image = "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/";
+    try expectJson(
+        "[{\"type\":\"text\",\"text\":\"Before\"}," ++ image ++ "png\",\"data\":\"AAAA\"}}," ++
+            "{\"type\":\"text\",\"text\":\"{\\\"a\\\":false}\\nLast:\"}," ++
+            image ++ "png\",\"data\":\"BBBB\"}}," ++ image ++ "jpeg\",\"data\":\"CCCC\"}}]",
+        seen.get("content").?,
+    );
 }

@@ -1791,6 +1791,50 @@ pub fn writeString(json: *std.json.Stringify, parts: []const []const u8) std.Io.
     json.endWriteRaw();
 }
 
+/// Text that stands for images where a request can hold only text.
+pub const ImageText = enum {
+    /// One notice for each run of images.
+    left_out,
+    /// The number of each image, from 1.
+    numbered,
+};
+
+/// Writes the text of `result` as one JSON string, with `images` in place of
+/// its images. Each placeholder is on a separate line.
+pub fn writeResultText(
+    json: *std.json.Stringify,
+    result: *const provider.ToolResult,
+    images: ImageText,
+) std.Io.Writer.Error!void {
+    try json.beginWriteRaw();
+    try json.writer.writeByte('"');
+    var items = result.items();
+    var number: usize = 0;
+    var line_open = false;
+    var after_image = false;
+    while (items.next()) |item| switch (item) {
+        .text => |text| {
+            if (after_image and text[0] != '\n') try json.writer.writeAll("\\n");
+            try std.json.Stringify.encodeJsonStringChars(text, .{}, json.writer);
+            line_open = text[text.len - 1] != '\n';
+            after_image = false;
+        },
+        .image => {
+            number += 1;
+            if (images == .left_out and after_image) continue;
+            if (line_open) try json.writer.writeAll("\\n");
+            switch (images) {
+                .left_out => try json.writer.writeAll(provider.image_left_out),
+                .numbered => try json.writer.print("[image {d}]", .{number}),
+            }
+            line_open = true;
+            after_image = true;
+        },
+    };
+    try json.writer.writeByte('"');
+    json.endWriteRaw();
+}
+
 /// Writes `image` as a `data:<media_type>;base64,<data>` JSON string.
 pub fn writeDataUrl(json: *std.json.Stringify, image: anytype) std.Io.Writer.Error!void {
     return writeString(json, &.{ "data:", image.media_type, ";base64,", image.data });

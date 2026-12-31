@@ -1863,6 +1863,7 @@ fn recordToMessage(
                     .call_id = r.call_id,
                     .text = model.text,
                     .images = model.images,
+                    .image_offsets = model.image_offsets,
                 } },
             };
         },
@@ -3254,6 +3255,7 @@ const UnparsedMessages = struct {
                         .call_id = raw.call_id,
                         .text = model.text,
                         .images = model.images,
+                        .image_offsets = model.image_offsets,
                     } }),
                 };
             },
@@ -6178,11 +6180,15 @@ pub fn projectToolResultForModel(
     if (try sharedItems(arena, source, record)) |items| {
         var text: std.ArrayList(u8) = .empty;
         var images: std.ArrayList(content.Image) = .empty;
+        var offsets: std.ArrayList(usize) = .empty;
         for (items) |item| switch (item) {
             .text => |part| try text.appendSlice(arena, part),
-            .image => |image| try images.append(arena, image),
+            .image => |image| {
+                try images.append(arena, image);
+                try offsets.append(arena, text.items.len);
+            },
         };
-        return .{ .text = text.items, .images = images.items };
+        return .{ .text = text.items, .images = images.items, .image_offsets = offsets.items };
     }
     const parts = record.parts;
     const artifacts = record.artifacts;
@@ -8340,6 +8346,35 @@ test "history holds a shared result's text, images, and details" {
             }
         }
     }
+}
+
+test "history keeps the position of each image in a shared result" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const image: content.Image = .{ .media_type = "image/png", .data = protocol_fixtures.result_png };
+    var journal: Journal = undefined;
+    try journal.createMemory(testing.allocator, testing.io, "/work");
+    defer journal.close();
+    _ = try journal.assistant("m", .{ .text = "", .tool_calls = &.{
+        .{ .id = "c1", .name = "read", .args_json = "{}" },
+    } }, &.{}, 1);
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "c1",
+        .is_error = false,
+        .yielded = .{ .sequence = &.{ .{ .text = "one" }, .{ .image = image } } },
+        .result = .{
+            .content = .{ .sequence = &.{ .{ .text = "two" }, .{ .image = image }, .{ .image = image } } },
+            .details = .{ .text = "\"details\"" },
+            .presentation = .{ .shown = .{ .summary = .{ .text = "summary" } } },
+        },
+        .time = 2,
+    });
+    const loaded = try parse(testing.allocator, try journal.snapshot(arena));
+    defer loaded.deinit(testing.allocator);
+    const result = loaded.history.items(.message)[1].tool_result;
+    try testing.expectEqualStrings("onetwo", result.text);
+    try testing.expectEqualSlices(usize, &.{ 3, 6, 6 }, result.image_offsets);
 }
 
 test "a yielded value is joined with the final content for the model and UIs" {

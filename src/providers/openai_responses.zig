@@ -283,11 +283,14 @@ fn writeItems(
             try json.objectField("output");
             if (provider.sendsImages(result, model)) {
                 try json.beginArray();
-                try json.write(.{ .type = "input_text", .text = result.text });
-                for (result.images) |image| try writeImage(json, image);
+                var items = result.items();
+                while (items.next()) |item| switch (item) {
+                    .text => |text| try json.write(.{ .type = "input_text", .text = text }),
+                    .image => |image| try writeImage(json, image),
+                };
                 try json.endArray();
             } else {
-                try http.writeString(json, &provider.textParts(result));
+                try http.writeResultText(json, &result, .left_out);
             }
             try json.endObject();
         },
@@ -2643,4 +2646,21 @@ test "openai_responses serializes mixed attachments and preserves prompt regress
     });
     const img_parts = img_only.get("input").?.array.items[0].object.get("content").?.array.items;
     try testing.expectEqual(@as(usize, 3), img_parts.len);
+}
+
+test "a tool result keeps the order of its text and images" {
+    const fx = @import("testing.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sent = try fx.orderedRequests(@This(), arena, test_model, "input");
+    const unseen = sent[0][sent[0].len - 1].object;
+    try testing.expectEqualStrings(fx.ordered_left_out, unseen.get("output").?.string);
+    const seen = sent[1][sent[1].len - 1].object.get("output").?.array.items;
+    try testing.expectEqual(5, seen.len);
+    try testing.expectEqualStrings("Before", seen[0].object.get("text").?.string);
+    try testing.expectEqualStrings("data:image/png;base64,AAAA", seen[1].object.get("image_url").?.string);
+    try testing.expectEqualStrings("{\"a\":false}\nLast:", seen[2].object.get("text").?.string);
+    try testing.expectEqualStrings("data:image/png;base64,BBBB", seen[3].object.get("image_url").?.string);
+    try testing.expectEqualStrings("data:image/jpeg;base64,CCCC", seen[4].object.get("image_url").?.string);
 }

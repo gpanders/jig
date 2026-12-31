@@ -156,7 +156,10 @@ fn writeParts(scratch: Allocator, json: *std.json.Stringify, request: provider.R
             try json.beginObject();
             try json.objectField("output");
             const images = provider.sendsImages(result, request.model);
-            if (images) try json.write(result.text) else try http.writeString(json, &provider.textParts(result));
+            if (images and !result.interleaved())
+                try json.write(result.text)
+            else
+                try http.writeResultText(json, &result, if (images) .numbered else .left_out);
             try json.endObject();
             if (images) {
                 try json.objectField("parts");
@@ -965,4 +968,24 @@ test "gemini serializes mixed attachments and preserves prompt regressions" {
     const img_parts = img_only.get("contents").?.array.items[0].object.get("parts").?.array.items;
     try testing.expectEqual(@as(usize, 3), img_parts.len);
     try testing.expect(img_parts[1].object.get("inlineData") != null);
+}
+
+test "a tool result keeps the order of its text and images" {
+    const fx = @import("testing.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sent = try fx.orderedRequests(@This(), arena, test_model, "contents");
+    for (sent, [_][]const u8{
+        fx.ordered_left_out,
+        fx.ordered_numbered,
+    }) |contents, expected| {
+        const part = contents[contents.len - 1].object.get("parts").?.array.items[0].object;
+        const response = part.get("functionResponse").?.object;
+        try testing.expectEqualStrings(expected, response.get("response").?.object.get("output").?.string);
+        const parts = response.get("parts") orelse continue;
+        for ([_][]const u8{ "AAAA", "BBBB", "CCCC" }, parts.array.items) |data, image| {
+            try testing.expectEqualStrings(data, image.object.get("inlineData").?.object.get("data").?.string);
+        }
+    }
 }

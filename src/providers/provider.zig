@@ -105,15 +105,48 @@ pub const ToolResult = struct {
     call_id: []const u8,
     text: []const u8,
     images: []const content.Image = &.{},
+    /// The byte offset in `text` where each image belongs, in ascending order.
+    /// Empty when all images follow the text.
+    image_offsets: []const usize = &.{},
+
+    /// The text and images in order. No text is empty.
+    pub fn items(self: *const ToolResult) Items {
+        std.debug.assert(self.image_offsets.len == 0 or self.image_offsets.len == self.images.len);
+        return .{ .result = self };
+    }
+
+    /// Whether text follows an image.
+    pub fn interleaved(self: *const ToolResult) bool {
+        return self.image_offsets.len > 0 and self.image_offsets[0] < self.text.len;
+    }
+
+    pub const Items = struct {
+        result: *const ToolResult,
+        text_at: usize = 0,
+        image_at: usize = 0,
+
+        pub const Item = union(enum) { text: []const u8, image: content.Image };
+
+        pub fn next(self: *Items) ?Item {
+            const result = self.result;
+            const more = self.image_at < result.images.len;
+            const end = if (more and result.image_offsets.len > 0)
+                result.image_offsets[self.image_at]
+            else
+                result.text.len;
+            if (self.text_at < end) {
+                defer self.text_at = end;
+                return .{ .text = result.text[self.text_at..end] };
+            }
+            if (!more) return null;
+            defer self.image_at += 1;
+            return .{ .image = result.images[self.image_at] };
+        }
+    };
 };
 
 /// Placeholder text sent to models that do not support images.
 pub const image_left_out = "[image left out: the model cannot see images]";
-
-/// The text of `result` for a model that does not get its images.
-pub fn textParts(result: ToolResult) [2][]const u8 {
-    return .{ result.text, if (result.images.len > 0) "\n" ++ image_left_out else "" };
-}
 
 /// A copy of `images` that `gpa` owns.
 pub fn dupeImages(gpa: std.mem.Allocator, images: []const content.Image) std.mem.Allocator.Error![]const content.Image {
@@ -415,6 +448,7 @@ pub const Message = union(enum) {
                     gpa.free(image.data);
                 }
                 gpa.free(result.images);
+                gpa.free(result.image_offsets);
             },
             .post => |post| post.deinit(gpa),
         }
