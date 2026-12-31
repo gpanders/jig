@@ -1,16 +1,16 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import type { Part } from "$protocol";
   import type { Snippet } from "svelte";
   import CopyButton from "../CopyButton.svelte";
   import Icon from "../Icon.svelte";
   import { usePane } from "../context.ts";
 
-  let { kind, text, lines = 0, follow, failed = false, full = $bindable(false), children }: {
+  let { kind, text, copyText = text, parts = [], follow, failed = false, full = $bindable(false), children }: {
     kind: "input" | "output";
-    /** The text that the copy button copies. */
     text: string;
-    /** How many lines the content has, or 0 when that is unknown. */
-    lines?: number;
+    copyText?: string;
+    parts?: Part[];
     /** Whether the region stays at the end of growing content until the user scrolls up. */
     follow: boolean;
     failed?: boolean;
@@ -26,6 +26,23 @@
   let taller = $state(false);
   let pinned = true;
   let lastTop = 0;
+
+  function hasStructuredPart(parts: Part[], depth = 0): boolean {
+    if (depth >= 16) return false;
+    return parts.some(
+      (part) =>
+        part.fold != null ||
+        part.layout === "tabs" ||
+        part.bundle?.["text/x-diff"] != null ||
+        (part.parts != null && part.parts.length > 0 && hasStructuredPart(part.parts, depth + 1)),
+    );
+  }
+
+  const lines = $derived.by(() => {
+    if ((!taller && !full) || hasStructuredPart(parts)) return 0;
+    const trimmed = text.replace(/\n+$/, "");
+    return trimmed ? trimmed.split("\n").length : 0;
+  });
 
   function resized() {
     taller = view.scrollHeight > view.clientHeight + 1;
@@ -60,7 +77,7 @@
   <div class="view" bind:this={view} onscroll={scrolled}>
     <pre bind:this={content}>{@render children()}</pre>
   </div>
-  {#if text}<div class="copy-corner"><CopyButton label={kind} value={text} /></div>{/if}
+  {#if copyText}<div class="copy-corner"><CopyButton label={kind} value={copyText} /></div>{/if}
   {#if full || taller}
     <div class="footer">
       {#if lines > 0}<span>{lines} lines</span>{/if}

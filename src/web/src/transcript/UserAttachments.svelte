@@ -9,6 +9,7 @@
   import { app } from "../state.svelte.ts";
   import Body from "./Body.svelte";
   import Region from "./Region.svelte";
+  import { partsText } from "./model.svelte.ts";
 
   let { payloads = [] }: { payloads?: AttachmentPayload[] } = $props();
 
@@ -79,12 +80,6 @@
     const { media_type, data } = ref.content.image;
     return `${media_type} (${decodedImageBytes(data)} bytes)`;
   }
-
-  function lineCountOf(text: string): number {
-    const trimmed = text.replace(/\n+$/, "");
-    return trimmed ? trimmed.split("\n").length : 0;
-  }
-
 </script>
 
 {#if refs.length > 0}
@@ -94,6 +89,8 @@
       {@const isOpen = openSet.has(key)}
       {@const rawText = rawTextOf(ref)}
       {@const summary = ref.summary}
+      {@const parts = isRaw ? [] : ref.body}
+      {@const image = !isRaw && "image" in ref.content ? ref.content.image : null}
       {@const hasIcon = Boolean(ref.icon && resolveIcon(ref.icon, app.options.icons))}
       <details class="user-attachment" ontoggle={(event) => toggleOpen(key, event.currentTarget.open)}>
         <summary>
@@ -119,20 +116,18 @@
                 onclick={() => toggleRaw(key)}
               >{isRaw ? "Formatted" : "Raw"}</button>
             </div>
-            {#if !isRaw && "image" in ref.content}
+            {#if image}
               <div class="att-image-wrap">
                 <CopyButton label="raw content" value={rawText} />
                 <img
                   class="att-image"
-                  src={`data:${ref.content.image.media_type};base64,${ref.content.image.data}`}
+                  src={`data:${image.media_type};base64,${image.data}`}
                   alt={ref.display}
                 />
               </div>
-              {#if ref.body && ref.body.length > 0}
-                <Region kind="output" text={rawText} lines={lineCountOf(rawText)} follow={false} bind:full={fullByKey[key]}><Body parts={ref.body} folds={foldsFor(key)} tabs={tabsFor(key)} /></Region>
-              {/if}
-            {:else}
-              <Region kind="output" text={rawText} lines={"text" in ref.content ? lineCountOf(rawText) : 0} follow={false} bind:full={fullByKey[key]}>{#if isRaw}{rawText}{:else if ref.body && ref.body.length > 0}<Body parts={ref.body} folds={foldsFor(key)} tabs={tabsFor(key)} />{:else}<Body parts={[{ file: ref.path_only ? null : (ref.file ?? null), bundle: { [ref.mime || "text/plain"]: rawText } }]} folds={foldsFor(key)} tabs={tabsFor(key)} />{/if}</Region>
+            {/if}
+            {#if !image || parts.length > 0}
+              <Region kind="output" text={parts.length ? partsText(parts) : rawText} copyText={rawText} {parts} follow={false} bind:full={fullByKey[key]}>{#if isRaw}{rawText}{:else if parts.length > 0}<Body {parts} folds={foldsFor(key)} tabs={tabsFor(key)} />{:else}<Body parts={[{ file: ref.path_only ? null : (ref.file ?? null), bundle: { [ref.mime || "text/plain"]: rawText } }]} folds={foldsFor(key)} tabs={tabsFor(key)} />{/if}</Region>
             {/if}
           </div>
         {/if}

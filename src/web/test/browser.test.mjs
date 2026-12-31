@@ -245,18 +245,24 @@ before(async () => {
       "  complete = function(_, query)",
       '    if query:match("^jig%-ui/") then',
       "      return {",
-      '        items = { { value = "jig-ui/T-210", label = "T-210", description = "Spec", icon = "file" } },',
+      '        items = { { value = "jig-ui/T-210", label = "T-210", description = "Spec", icon = "file" }, "jig-ui/log" },',
       '        separators = { "/" },',
       "      }",
       "    end",
       '    return { items = { "jig-ui/", { value = "notes/", label = "notes/", description = "Notes" } }, separators = { "/" } }',
       "  end,",
       "  resolve = function(_, value)",
+      '    if value == "jig-ui/log" then',
+      '      return { content = string.rep("source\\n", 32), body = { { layout = "tabs", parts = {',
+      '        { title = "Preview", bundle = { ["text/plain"] = "short" } },',
+      '        { title = "Log", bundle = { ["text/plain"] = string.rep("line\\n", 60) } },',
+      "      } } } }",
+      "    end",
       "    return {",
       '      content = "Task " .. value,',
       '      mime = "text/markdown",',
       '      summary = "Summary " .. value,',
-      '      body = { { bundle = { ["text/plain"] = "Body " .. value } } },',
+      '      body = { { bundle = { ["text/plain"] = "Body " .. value .. string.rep("\\nrow", 40) } } },',
       "    }",
       "  end,",
       "}",
@@ -706,6 +712,21 @@ test("only the text and chevron of a tool row or group row toggle it", { skip },
   }
 });
 
+async function checkRegionCopy(section, expected) {
+  const selected = await evaluate(`(() => {
+    const region = document.querySelector("${section}");
+    const selection = getSelection();
+    selection.selectAllChildren(region.querySelector("pre"));
+    const text = selection.toString();
+    selection.removeAllRanges();
+    navigator.clipboard.writeText = async (value) => { window.copied = value; };
+    region.querySelector(".copy").click();
+    return text;
+  })()`);
+  assert.equal(selected.trimEnd(), expected.trimEnd());
+  assert.equal(await evaluate("window.copied"), expected);
+}
+
 test("tall tool output scrolls in a region with a footer that shows all of it", { skip }, async () => {
   await load();
   await evaluate(`send(0, "$ seq 1 200")`);
@@ -721,6 +742,7 @@ test("tall tool output scrolls in a region with a footer that shows all of it", 
   })()`);
   await until(`${footer}?.innerText.replace(/\\s+/g, " ").trim() === "200 lines Show all"`);
   assert.equal(await evaluate(`document.querySelector(".tool .input .footer")`), null);
+  await checkRegionCopy(".tool .output", Array.from({ length: 200 }, (_, i) => i + 1).join("\n"));
   const limit = await evaluate(height);
   assert.ok(limit < 500, `the region is ${limit}px tall`);
   assert.ok(await evaluate(full) > 2000);
@@ -3606,6 +3628,43 @@ test("an open page explains that its token is no longer valid and reloads when i
   }
 });
 
+test("attachment regions preserve tabs and expansion across Raw and collapse", { skip }, async () => {
+  await load();
+  await evaluate(`draft(0, "#jig-ui/log")`);
+  await until(`document.querySelector(".completion-menu")?.textContent.includes("log")`);
+  const enter = `composer(0).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))`;
+  await evaluate(enter);
+  await until(`document.querySelector(".ref-highlight") && !document.querySelector(".completion-menu")`);
+  await evaluate(enter);
+  const row = `document.querySelector(".user-attachment")`;
+  const view = `${row}.querySelector(".view")`;
+  const footer = `${row}.querySelector(".footer")`;
+  const toggle = `${row}.querySelector("summary").click()`;
+  const raw = `${row}.querySelector(".att-raw-toggle").click()`;
+  await until(`${row}?.querySelector("summary")`);
+  await evaluate(toggle);
+  await until(`${view}?.innerText.includes("short")`);
+  assert.equal(await evaluate(footer), null);
+  await evaluate(`${row}.querySelectorAll('[role="tab"]')[1].click()`);
+  await until(`${footer}?.textContent.includes("Show all")`);
+  assert.equal(await evaluate(`${footer}.textContent.trim()`), "Show all");
+  await evaluate(`${view}.scrollTop = 80`);
+  await until(`${view}.scrollTop === 80`);
+  await evaluate(`${footer}.querySelector("button").click()`);
+  await until(`${view}.scrollHeight === ${view}.clientHeight`);
+  await evaluate(raw);
+  await until(`${footer}.textContent.includes("32 lines")`);
+  await checkRegionCopy(".user-attachment .output", "source\n".repeat(32));
+  await evaluate(toggle);
+  await until(`!${row}.open`);
+  await evaluate(toggle);
+  await until(`${footer}.textContent.includes("Show less")`);
+  await evaluate(raw);
+  await until(`${view}.querySelectorAll('[role="tab"]')[1]?.ariaSelected === "true"`);
+  await evaluate(`${footer}.querySelector("button").click()`);
+  await until(`${view}.scrollHeight > ${view}.clientHeight`);
+});
+
 test("reference completion and expandable attachment rows work on desktop and phone widths", { skip }, async () => {
   await load();
   await evaluate(`(() => {
@@ -3678,15 +3737,11 @@ test("reference completion and expandable attachment rows work on desktop and ph
   assert.match(summaryText, /#jig-ui\/T-210/);
   assert.match(summaryText, /Summary jig-ui\/T-210/);
 
-  await evaluate(`(() => {
-    const taskRow = [...document.querySelectorAll(".user-attachment")].find((el) => el.textContent.includes("#jig-ui/T-210"));
-    taskRow.querySelector("summary").click();
-  })()`);
-  await until(`document.body.innerText.includes("Body jig-ui/T-210")`);
-  await evaluate(`(() => {
-    const taskRow = [...document.querySelectorAll(".user-attachment")].find((el) => el.textContent.includes("#jig-ui/T-210"));
-    taskRow.querySelector(".att-raw-toggle").click();
-  })()`);
+  const task = `[...document.querySelectorAll(".user-attachment")].find((el) => el.textContent.includes("#jig-ui/T-210"))`;
+  await evaluate(`${task}.querySelector("summary").click()`);
+  await until(`${task}.querySelector(".footer")?.textContent.includes("41 lines")`);
+  assert.ok(await evaluate(`${task}.innerText.includes("Body jig-ui/T-210")`));
+  await evaluate(`${task}.querySelector(".att-raw-toggle").click()`);
   await until(`document.body.innerText.includes("Task jig-ui/T-210")`);
   assert.equal(await evaluate(`document.querySelectorAll(".user-attachment .copy").length >= 1`), true);
 
