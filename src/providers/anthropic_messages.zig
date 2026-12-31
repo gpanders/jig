@@ -479,12 +479,6 @@ const ThinkingPlan = struct {
     prefix: [Sha256.digest_length]u8,
 };
 
-const EvalResult = struct {
-    prefix: [Sha256.digest_length]u8,
-    digested_matched: usize,
-    digested_mismatched_after_undigested: bool,
-};
-
 fn basePrefix(
     request: provider.Request,
     prepared_tools: PreparedTools,
@@ -515,51 +509,31 @@ fn nextEmittedIndex(current_role: ?Role, current_index: usize, wanted: Role) usi
     return if (role == wanted) current_index else current_index + 1;
 }
 
-fn evalPrefix(
+/// Keeps each thinking block that has the prefix it was signed with, except
+/// the block of message `drop_from`.
+fn planThinking(
     scratch: Allocator,
     request: provider.Request,
-    base: Sha256,
+    prepared_tools: PreparedTools,
     drop_from: ?usize,
-    undigested_drop_from: ?usize,
-    undigested_indices: ?*std.ArrayList(usize),
-    keep_out: []bool,
-) chaining.Error!EvalResult {
+) chaining.Error!ThinkingPlan {
+    const keep_out = try scratch.alloc(bool, request.messages.len);
     var buffer: [1024]u8 = undefined;
-    var hashing: std.Io.Writer.Hashing(Sha256) = .initHasher(base, &buffer);
+    var hashing: std.Io.Writer.Hashing(Sha256) = .initHasher(try basePrefix(request, prepared_tools), &buffer);
     var emitted_role: ?Role = null;
     var emitted_index: usize = 0;
-    var undigested_seen = false;
-    var digested_matched: usize = 0;
-    var digested_mismatched_after_undigested = false;
-    for (request.messages, 0..) |message, at| {
-        var keep = true;
+    for (request.messages, keep_out) |message, *keep| {
+        keep.* = true;
         if (message == .assistant) {
             const info = thinkingInfo(scratch, message.assistant, request.model);
             if (info.has_thinking) {
                 try hashing.writer.flush();
-                const msg_idx = nextEmittedIndex(emitted_role, emitted_index, .assistant);
-                if (info.prefix) |stored| {
-                    const current = hashHex(hashing.hasher);
-                    const explicitly_dropped = if (drop_from) |from| msg_idx == from else false;
-                    keep = !explicitly_dropped and std.mem.eql(u8, &current, stored);
-                    if (keep) {
-                        digested_matched += 1;
-                    } else if (undigested_seen) {
-                        digested_mismatched_after_undigested = true;
-                    }
-                } else {
-                    undigested_seen = true;
-                    if (undigested_indices) |list| try list.append(scratch, msg_idx);
-                    const cutoff = if (drop_from) |from|
-                        if (undigested_drop_from) |u| @min(from, u) else from
-                    else
-                        undigested_drop_from;
-                    keep = if (cutoff) |from| msg_idx < from else true;
-                }
+                const index = nextEmittedIndex(emitted_role, emitted_index, .assistant);
+                keep.* = index != drop_from and
+                    std.mem.eql(u8, &hashHex(hashing.hasher), info.prefix orelse "");
             }
         }
-        keep_out[at] = keep;
-        if (!hasContent(scratch, message, request.model, keep)) continue;
+        if (!hasContent(scratch, message, request.model, keep.*)) continue;
         const wanted: Role = if (message == .assistant) .assistant else .user;
         if (emitted_role != wanted) {
             try hashing.writer.flush();
@@ -569,41 +543,13 @@ fn evalPrefix(
         }
         var json: std.json.Stringify = .{ .writer = &hashing.writer };
         try json.beginArray();
-        try writeBlocks(scratch, &json, message, request.model, keep, false);
+        try writeBlocks(scratch, &json, message, request.model, keep.*, false);
         try json.endArray();
     }
     try hashing.writer.flush();
     var digest: [Sha256.digest_length]u8 = undefined;
     hashing.hasher.final(&digest);
-    return .{
-        .prefix = digest,
-        .digested_matched = digested_matched,
-        .digested_mismatched_after_undigested = digested_mismatched_after_undigested,
-    };
-}
-
-fn planThinking(
-    scratch: Allocator,
-    request: provider.Request,
-    prepared_tools: PreparedTools,
-    drop_from: ?usize,
-) chaining.Error!ThinkingPlan {
-    const base = try basePrefix(request, prepared_tools);
-    const keep = try scratch.alloc(bool, request.messages.len);
-    var undigested: std.ArrayList(usize) = .empty;
-    const first = try evalPrefix(scratch, request, base, drop_from, null, &undigested, keep);
-    if (drop_from == null and first.digested_mismatched_after_undigested) {
-        const alt = try scratch.alloc(bool, request.messages.len);
-        var idx = undigested.items.len;
-        while (idx > 0) {
-            idx -= 1;
-            const candidate = try evalPrefix(scratch, request, base, null, undigested.items[idx], null, alt);
-            if (candidate.digested_matched > first.digested_matched) {
-                return .{ .keep = alt, .prefix = candidate.prefix };
-            }
-        }
-    }
-    return .{ .keep = keep, .prefix = first.prefix };
+    return .{ .keep = keep_out, .prefix = digest };
 }
 
 const ephemeral = .{ .type = "ephemeral" };
@@ -1242,6 +1188,17 @@ test "tool result images follow text for vision models or become notes otherwise
     );
 }
 
+/// Returns `state` as the reply to `request` would record it.
+fn signedState(arena: Allocator, request: provider.Request, state: provider.State) !provider.State {
+    const plan = try planThinking(arena, request, try .init(arena, request), null);
+    var signed = state;
+    signed.json = try arena.print("{s},{{\"type\":\"prefix\",\"digest\":\"{s}\"}}]", .{
+        state.json[0 .. state.json.len - 1],
+        &std.fmt.bytesToHex(plan.prefix, .lower),
+    });
+    return signed;
+}
+
 test "request body includes model, cached system prompt, turns and tools" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1256,9 +1213,17 @@ test "request body includes model, cached system prompt, turns and tools" {
         .model = "fake/claude",
         .json = "[{\"type\":\"thinking\",\"thinking\":\"hm\",\"signature\":\"sig\"}]",
     };
+    const offered = try tools.definitionsOf(arena, &tools.builtin);
+    const prompt: provider.Message = .{ .user = .{ .text = "read them" } };
+    const signed = try signedState(arena, .{
+        .system = "be brief",
+        .messages = &.{prompt},
+        .tools = offered,
+        .model = &test_model,
+    }, state);
     const messages = [_]provider.Message{
-        .{ .user = .{ .text = "read them" } },
-        .{ .assistant = .{ .text = "", .thinking = "hm", .tool_calls = &calls, .state = state } },
+        prompt,
+        .{ .assistant = .{ .text = "", .thinking = "hm", .tool_calls = &calls, .state = signed } },
         .{ .tool_result = .{ .call_id = "toolu_1", .text = "A" } },
         .{ .tool_result = .{ .call_id = "toolu_2", .text = "B" } },
         .{ .post = .{ .name = "job_end", .text = "job 1 \"x\" ended" } },
@@ -1269,7 +1234,7 @@ test "request body includes model, cached system prompt, turns and tools" {
         .{
             .system = "be brief",
             .messages = &messages,
-            .tools = try tools.definitionsOf(arena, &tools.builtin),
+            .tools = offered,
             .model = &test_model,
         },
     );
@@ -1386,18 +1351,18 @@ test "whitespace-only text of a reply is not sent" {
         },
     };
     for (cases) |case| {
-        const messages = [_]provider.Message{
+        const before = [_]provider.Message{
             .{ .user = .{ .text = "a" } },
             .{ .assistant = .{ .text = " \n", .tool_calls = &.{} } },
             .{ .user = .{ .text = "b" } },
-            .{ .assistant = .{
-                .text = case.text,
-                .tool_calls = &calls,
-                .state = if (case.state) |json|
-                    .{ .shape = .anthropic_messages, .model = "fake/claude", .json = json }
-                else
-                    null,
-            } },
+        };
+        const state: ?provider.State = if (case.state) |json| try signedState(
+            arena,
+            .{ .system = "", .messages = &before, .tools = .empty, .model = &test_model },
+            .{ .shape = .anthropic_messages, .model = "fake/claude", .json = json },
+        ) else null;
+        const messages = before ++ [_]provider.Message{
+            .{ .assistant = .{ .text = case.text, .tool_calls = &calls, .state = state } },
             .{ .user = .{ .text = "c" } },
         };
         const body = try http.bodyOf(
@@ -1562,8 +1527,14 @@ test "thinking streams to sink while signed and redacted blocks persist in state
     defer arena_state.deinit();
     var kept = state;
     kept.model = "fake/claude";
+    const prompt: provider.Message = .{ .user = .{ .text = "a" } };
+    kept = try signedState(
+        arena_state.allocator(),
+        .{ .system = "", .messages = &.{prompt}, .tools = .empty, .model = &test_model },
+        kept,
+    );
     const messages = [_]provider.Message{
-        .{ .user = .{ .text = "a" } },
+        prompt,
         .{ .assistant = .{ .text = "391", .tool_calls = &.{}, .state = kept } },
     };
     const body = try http.bodyOf(
@@ -2175,8 +2146,14 @@ test "interleaved thinking, text, and tool_use blocks replay in exact stream ord
     ));
     var state = recorder.state.?;
     state.model = "fake/claude";
+    const prompt: provider.Message = .{ .user = .{ .text = "go" } };
+    state = try signedState(
+        arena,
+        .{ .system = "", .messages = &.{prompt}, .tools = .empty, .model = &test_model },
+        state,
+    );
     const messages = [_]provider.Message{
-        .{ .user = .{ .text = "go" } },
+        prompt,
         .{ .assistant = .{ .text = recorder.text.items, .tool_calls = recorder.calls.items, .state = state } },
         .{ .tool_result = .{ .call_id = "call_1", .text = "A" } },
         .{ .tool_result = .{ .call_id = "call_2", .text = "B" } },

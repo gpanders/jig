@@ -3496,27 +3496,25 @@ test "a thread that the server cannot continue is created again, with the beta h
     try testing.expectEqual(null, std.mem.find(u8, requests.items[3], "\"thread\""));
 }
 
-test "rejected Anthropic thinking signature retries without invalid thinking and remembers on later turns" {
+/// A reply of `text` after thinking with the signature `signature`.
+fn signedReply(comptime id: []const u8, comptime signature: []const u8, comptime text: []const u8) []const u8 {
+    return stream_head ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"" ++ id ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0," ++
+        "\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"" ++ signature ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1," ++
+        "\"content_block\":{\"type\":\"text\",\"text\":\"" ++ text ++ "\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+}
+
+test "a request is sent again without the thinking block whose signature the provider rejects" {
     const mismatch = rejection(
         "400 Bad Request",
         "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\"," ++
             "\"message\":\"messages.3.content.0: Invalid `signature` in `thinking` block. " ++
             "The block is bound to a different conversation.\"}}",
     );
-    const reply_ok = stream_head ++
-        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\"}}\n\n" ++
-        "data: {\"type\":\"content_block_start\",\"index\":0," ++
-        "\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig3\"}}\n\n" ++
-        "data: {\"type\":\"content_block_start\",\"index\":1," ++
-        "\"content_block\":{\"type\":\"text\",\"text\":\"recovered\"}}\n\n" ++
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
-        "data: {\"type\":\"message_stop\"}\n\n";
-    const follow_ok = stream_head ++
-        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_4\"}}\n\n" ++
-        "data: {\"type\":\"content_block_start\",\"index\":0," ++
-        "\"content_block\":{\"type\":\"text\",\"text\":\"next\"}}\n\n" ++
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
-        "data: {\"type\":\"message_stop\"}\n\n";
     var server = try listen(testing.io);
     defer server.deinit(testing.io);
     var requests: std.ArrayList([]u8) = .empty;
@@ -3526,7 +3524,12 @@ test "rejected Anthropic thinking signature retries without invalid thinking and
     }
     var task = try testing.io.concurrent(
         serveKept,
-        .{ testing.io, &server, &.{ mismatch, reply_ok, follow_ok }, &requests },
+        .{ testing.io, &server, &.{
+            signedReply("msg_1", "sig1", "a1"),
+            signedReply("msg_2", "sig2", "a2"),
+            mismatch,
+            signedReply("msg_3", "sig3", "recovered"),
+        }, &requests },
     );
     defer task.cancel(testing.io) catch {};
     var url_buffer: [64]u8 = undefined;
@@ -3538,76 +3541,37 @@ test "rejected Anthropic thinking signature retries without invalid thinking and
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    const legacy_1: provider.State = .{
-        .shape = .anthropic_messages,
-        .model = "fake/model",
-        .json = "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig1\"}]",
-    };
-    const legacy_2: provider.State = .{
-        .shape = .anthropic_messages,
-        .model = "fake/model",
-        .json = "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig2\"}]",
-    };
-    const history = [_]provider.Message{
-        .{ .user = .{ .text = "one" } },
-        .{ .assistant = .{ .text = "a1", .tool_calls = &.{}, .state = legacy_1 } },
-        .{ .user = .{ .text = "two" } },
-        .{ .assistant = .{ .text = "a2", .tool_calls = &.{}, .state = legacy_2 } },
-        .{ .user = .{ .text = "three" } },
-    };
-
-    var first: Recorder = .{ .gpa = testing.allocator };
-    defer first.deinit();
-    try testing.expectEqual(
-        provider.Finish.stop,
-        try client.asProvider().stream(
-            .{ .system = "sys", .messages = &history, .tools = .empty, .model = &model },
-            first.sink(),
-            &abort,
-            &diagnostics,
-        ),
-    );
-    try testing.expectEqualStrings("recovered", first.text.items);
-
-    var state3 = first.state.?;
-    state3.model = "fake/model";
-    const next_history = history ++ [_]provider.Message{
-        .{ .assistant = .{ .text = "recovered", .tool_calls = &.{}, .state = state3 } },
-        .{ .user = .{ .text = "four" } },
-    };
-    var second: Recorder = .{ .gpa = testing.allocator };
-    defer second.deinit();
-    try testing.expectEqual(
-        provider.Finish.stop,
-        try client.asProvider().stream(
-            .{ .system = "sys", .messages = &next_history, .tools = .empty, .model = &model },
-            second.sink(),
-            &abort,
-            &diagnostics,
-        ),
-    );
-    try testing.expectEqualStrings("next", second.text.items);
+    var recorders: [3]Recorder = @splat(.{ .gpa = testing.allocator });
+    defer for (&recorders) |*recorder| recorder.deinit();
+    var history: std.ArrayList(provider.Message) = .empty;
+    defer history.deinit(testing.allocator);
+    for (&recorders, [_][]const u8{ "one", "two", "three" }) |*recorder, prompt| {
+        try history.append(testing.allocator, .{ .user = .{ .text = prompt } });
+        try testing.expectEqual(
+            provider.Finish.stop,
+            try client.asProvider().stream(
+                .{ .system = "sys", .messages = history.items, .tools = .empty, .model = &model },
+                recorder.sink(),
+                &abort,
+                &diagnostics,
+            ),
+        );
+        var state = recorder.state.?;
+        state.model = "fake/model";
+        const answer: provider.Assistant = .{ .text = recorder.text.items, .tool_calls = &.{}, .state = state };
+        try history.append(testing.allocator, .{ .assistant = answer });
+    }
+    try testing.expectEqualStrings("recovered", recorders[2].text.items);
 
     task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
-    try testing.expectEqual(@as(usize, 3), requests.items.len);
-    try testing.expect(std.mem.find(u8, requests.items[0], "\"signature\":\"sig1\"") != null);
-    try testing.expect(std.mem.find(u8, requests.items[0], "\"signature\":\"sig2\"") != null);
-    try testing.expect(std.mem.find(u8, requests.items[1], "\"signature\":\"sig1\"") != null);
-    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, requests.items[1], "\"signature\":\"sig2\""));
+    try testing.expectEqual(4, requests.items.len);
     try testing.expect(std.mem.find(u8, requests.items[2], "\"signature\":\"sig1\"") != null);
-    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, requests.items[2], "\"signature\":\"sig2\""));
-    try testing.expect(std.mem.find(u8, requests.items[2], "\"signature\":\"sig3\"") != null);
+    try testing.expect(std.mem.find(u8, requests.items[2], "\"signature\":\"sig2\"") != null);
+    try testing.expect(std.mem.find(u8, requests.items[3], "\"signature\":\"sig1\"") != null);
+    try testing.expectEqual(null, std.mem.find(u8, requests.items[3], "\"signature\":\"sig2\""));
 }
 
 test "rejected thread continuation followed by rejected thinking signature retries full history without invalid block" {
-    const created = stream_head ++
-        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\n" ++
-        "data: {\"type\":\"content_block_start\",\"index\":0," ++
-        "\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig1\"}}\n\n" ++
-        "data: {\"type\":\"content_block_start\",\"index\":1," ++
-        "\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\n" ++
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
-        "data: {\"type\":\"message_stop\"}\n\n";
     const already_continued = rejection(
         "400 Bad Request",
         "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"continued\"," ++
@@ -3619,12 +3583,6 @@ test "rejected thread continuation followed by rejected thinking signature retri
             "\"message\":\"messages.3.content.0: Invalid `signature` in `thinking` block. " ++
             "The block is bound to a different conversation.\"}}",
     );
-    const recovered = stream_head ++
-        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\"}}\n\n" ++
-        "data: {\"type\":\"content_block_start\",\"index\":0," ++
-        "\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n" ++
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
-        "data: {\"type\":\"message_stop\"}\n\n";
     var server = try listen(testing.io);
     defer server.deinit(testing.io);
     var requests: std.ArrayList([]u8) = .empty;
@@ -3634,7 +3592,13 @@ test "rejected thread continuation followed by rejected thinking signature retri
     }
     var task = try testing.io.concurrent(
         serveKept,
-        .{ testing.io, &server, &.{ created, already_continued, bad_sig, recovered }, &requests },
+        .{ testing.io, &server, &.{
+            signedReply("msg_1", "sig1", "hi"),
+            signedReply("msg_2", "sig2", "mid"),
+            already_continued,
+            bad_sig,
+            signedReply("msg_3", "sig3", "ok"),
+        }, &requests },
     );
     defer task.cancel(testing.io) catch {};
     var url_buffer: [64]u8 = undefined;
@@ -3647,53 +3611,36 @@ test "rejected thread continuation followed by rejected thinking signature retri
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    var r1: Recorder = .{ .gpa = testing.allocator };
-    defer r1.deinit();
-    const first_prompt = [_]provider.Message{.{ .user = .{ .text = "one" } }};
-    try testing.expectEqual(
-        provider.Finish.stop,
-        try client.asProvider().stream(
-            .{ .system = "", .messages = &first_prompt, .tools = .empty, .model = &model },
-            r1.sink(),
-            &abort,
-            &diagnostics,
-        ),
-    );
-    var state1 = r1.state.?;
-    state1.model = "fake/model";
-    const legacy_2: provider.State = .{
-        .shape = .anthropic_messages,
-        .model = "fake/model",
-        .json = "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig2\"}]",
-    };
-    const history = [_]provider.Message{
-        first_prompt[0],
-        .{ .assistant = .{ .text = "hi", .tool_calls = &.{}, .state = state1 } },
-        .{ .user = .{ .text = "two" } },
-        .{ .assistant = .{ .text = "mid", .tool_calls = &.{}, .state = legacy_2 } },
-        .{ .user = .{ .text = "three" } },
-    };
-    var r2: Recorder = .{ .gpa = testing.allocator };
-    defer r2.deinit();
-    try testing.expectEqual(
-        provider.Finish.stop,
-        try client.asProvider().stream(
-            .{ .system = "", .messages = &history, .tools = .empty, .model = &model },
-            r2.sink(),
-            &abort,
-            &diagnostics,
-        ),
-    );
-    try testing.expectEqualStrings("ok", r2.text.items);
+    var recorders: [3]Recorder = @splat(.{ .gpa = testing.allocator });
+    defer for (&recorders) |*recorder| recorder.deinit();
+    var history: std.ArrayList(provider.Message) = .empty;
+    defer history.deinit(testing.allocator);
+    for (&recorders, [_][]const u8{ "one", "two", "three" }) |*recorder, prompt| {
+        try history.append(testing.allocator, .{ .user = .{ .text = prompt } });
+        try testing.expectEqual(
+            provider.Finish.stop,
+            try client.asProvider().stream(
+                .{ .system = "", .messages = history.items, .tools = .empty, .model = &model },
+                recorder.sink(),
+                &abort,
+                &diagnostics,
+            ),
+        );
+        var state = recorder.state.?;
+        state.model = "fake/model";
+        const answer: provider.Assistant = .{ .text = recorder.text.items, .tool_calls = &.{}, .state = state };
+        try history.append(testing.allocator, .{ .assistant = answer });
+    }
+    try testing.expectEqualStrings("ok", recorders[2].text.items);
 
     task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
-    try testing.expectEqual(@as(usize, 4), requests.items.len);
-    try testing.expect(std.mem.find(u8, requests.items[1], "\"type\":\"continue\"") != null);
-    try testing.expect(std.mem.find(u8, requests.items[2], "\"type\":\"create\"") != null);
-    try testing.expect(std.mem.find(u8, requests.items[2], "\"signature\":\"sig2\"") != null);
+    try testing.expectEqual(5, requests.items.len);
+    try testing.expect(std.mem.find(u8, requests.items[2], "\"type\":\"continue\"") != null);
     try testing.expect(std.mem.find(u8, requests.items[3], "\"type\":\"create\"") != null);
-    try testing.expect(std.mem.find(u8, requests.items[3], "\"signature\":\"sig1\"") != null);
-    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, requests.items[3], "\"signature\":\"sig2\""));
+    try testing.expect(std.mem.find(u8, requests.items[3], "\"signature\":\"sig2\"") != null);
+    try testing.expect(std.mem.find(u8, requests.items[4], "\"type\":\"create\"") != null);
+    try testing.expect(std.mem.find(u8, requests.items[4], "\"signature\":\"sig1\"") != null);
+    try testing.expectEqual(null, std.mem.find(u8, requests.items[4], "\"signature\":\"sig2\""));
 }
 
 test "rejected continuation retries full history once" {
