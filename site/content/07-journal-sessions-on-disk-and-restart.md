@@ -8,6 +8,8 @@ Each agent has a journal: a file of JSON lines. Each line is one record, such as
 
 During active turns, jig only appends to a journal. A new write never modifies a record that is already on disk.
 
+The header holds the lowest format version that can read the file. Before jig appends the first record that needs a newer version, it raises the version in the header. An older jig then refuses the file instead of losing data that it cannot read.
+
 Some records are for UIs only. A tool call made inside a `lua` script, or an image shown with the `display` tool, is in the journal so that a UI can replay it. It is never sent to the model.
 
 ## A crash loses at most one record

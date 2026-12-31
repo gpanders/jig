@@ -286,8 +286,12 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
             call.failed = r.is_error;
             call.result = r.id;
             call.elapsed_ms = r.elapsed_ms;
-            call.text = try bodyText(arena, r.parts);
-            if (r.details.text.len > 0) call.facts = parseFacts(arena, r.details.text);
+            call.text = if (r.result == null)
+                try bodyText(arena, r.parts)
+            else
+                (try Journal.projectToolResultForModel(arena, null, &r)).text;
+            const details = r.detailsText();
+            if (details.len > 0) call.facts = parseFacts(arena, details);
         },
         else => {},
     };
@@ -412,6 +416,37 @@ const JobEnd = struct {
     text: Str,
     tool: ?Str = null,
 };
+
+test "normalize reads text and details from both result formats" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var journal: Journal = undefined;
+    try journal.createMemory(arena, testing.io, "/tmp");
+    defer journal.close();
+    _ = try journal.assistant("a", .{ .text = "", .tool_calls = &.{
+        .{ .id = "old", .name = "bash", .args_json = "{}" },
+        .{ .id = "new", .name = "bash", .args_json = "{}" },
+    } }, &.{}, 1);
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "old",
+        .is_error = false,
+        .parts = &.{.{ .bundle = .{ .entries = &.{.{ .mime = "text/plain", .value = .{ .text = "out" } }} } }},
+        .details = "{\"code\":3}",
+        .time = 2,
+    });
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "new",
+        .is_error = false,
+        .result = .{ .content = .{ .text = "out" }, .details = .{ .text = "{\"code\":3}" } },
+        .time = 2,
+    });
+    const session = try normalize(arena, try Journal.read(arena, try journal.snapshot(arena)));
+    for (session.calls) |call| {
+        try testing.expectEqualStrings("out", call.text);
+        try testing.expectEqual(3, call.facts.code.?);
+    }
+}
 
 test "normalize retains legacy counts without attributing a request" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);

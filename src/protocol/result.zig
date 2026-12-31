@@ -164,7 +164,7 @@ pub const Result = struct {
 
     /// `std.json` parses null as an omitted optional before the payload's own
     /// parser runs, so the field itself must not be optional.
-    const Details = struct {
+    pub const Details = struct {
         json: ?protocol.Json = null,
 
         pub fn jsonParse(

@@ -21,6 +21,8 @@ const attachments = @import("../protocol/attachments.zig");
 const content = @import("../protocol/content.zig");
 const meter = @import("../protocol/meter.zig");
 const protocol = @import("../protocol/protocol.zig");
+const shared_results = @import("../protocol/result.zig");
+const protocol_fixtures = @import("../protocol/testing.zig");
 const provider = @import("../providers/provider.zig");
 const Message = provider.Message;
 const helpers = @import("../testing.zig");
@@ -39,6 +41,8 @@ io: Io,
 buffer: [4096]u8 = undefined,
 /// Writes to the `open` file. Only the task that appends records uses it.
 file_writer: Io.File.Writer = undefined,
+/// The lowest header version that the journal is known to have.
+known_version: u8 = 1,
 next_id: u32,
 next_id_atomic: std.atomic.Value(u32) = .init(0),
 leaf: ?u32,
@@ -141,7 +145,13 @@ pub fn serializeVarMap(gpa: Allocator, map: *const VarMap) Allocator.Error![]u8 
     return out.toOwnedSlice();
 }
 
-pub const version = 1;
+/// The newest session file version that this build reads. A header holds the
+/// lowest version whose readers accept every record in its file.
+pub const version = 2;
+/// The version of a new file.
+const first_version = 1;
+/// The first version with shared results.
+const shared_result_version = 2;
 
 /// The length of a session id.
 pub const id_len = "20260102T030405-0123abcd".len;
@@ -346,6 +356,11 @@ pub const ToolResult = struct {
     artifacts: []const PartArtifact = &.{},
     elapsed_ms: ?u64 = null,
     details: protocol.Json = .{},
+    /// Replaces `summary`, `parts`, and `details`. `artifacts` then refers to
+    /// the parts of its presentation.
+    result: ?shared_results.Result = null,
+    /// Images of `result.content` whose bytes are in files.
+    content_artifacts: []const ContentArtifact = &.{},
 
     pub const PartArtifact = struct {
         part: u32,
@@ -353,6 +368,89 @@ pub const ToolResult = struct {
         file: []const u8,
         bytes: u64 = 0,
     };
+
+    pub const ContentArtifact = struct {
+        /// Position in a sequence, or 0 for a single image.
+        item: u32,
+        mime: []const u8,
+        file: []const u8,
+        bytes: u64 = 0,
+    };
+
+    /// The details as JSON text. Empty when the result has none.
+    pub fn detailsText(self: *const ToolResult) []const u8 {
+        const result = self.result orelse return self.details.text;
+        const details = result.details orelse return "";
+        return details.written();
+    }
+
+    /// `content` is in every record that stores a shared result.
+    const StoredContent = struct {
+        present: bool = false,
+        value: ?shared_results.ResultContent = null,
+
+        pub fn jsonParse(
+            arena: Allocator,
+            source: anytype,
+            options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!StoredContent {
+            return .{
+                .present = true,
+                .value = try std.json.innerParse(?shared_results.ResultContent, arena, source, options),
+            };
+        }
+    };
+
+    const Fields = struct {
+        type: []const u8 = "tool_result",
+        id: u32,
+        parent: ?u32,
+        time: i64,
+        call_id: []const u8,
+        parent_call_id: ?[]const u8 = null,
+        is_error: bool,
+        summary: content.Block = .{},
+        parts: ?content.Body = null,
+        artifacts: []const PartArtifact = &.{},
+        elapsed_ms: ?u64 = null,
+        content: StoredContent = .{},
+        details: shared_results.Result.Details = .{},
+        presentation: ?shared_results.Presentation.Setting = null,
+        content_artifacts: []const ContentArtifact = &.{},
+    };
+
+    pub fn jsonParse(
+        arena: Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!ToolResult {
+        const fields = try std.json.innerParse(Fields, arena, source, options);
+        var record: ToolResult = .{
+            .type = fields.type,
+            .id = fields.id,
+            .parent = fields.parent,
+            .time = fields.time,
+            .call_id = fields.call_id,
+            .parent_call_id = fields.parent_call_id,
+            .is_error = fields.is_error,
+            .parts = &.{},
+            .artifacts = fields.artifacts,
+            .elapsed_ms = fields.elapsed_ms,
+        };
+        if (fields.content.present) {
+            record.result = .{
+                .content = fields.content.value,
+                .details = fields.details.json,
+                .presentation = fields.presentation,
+            };
+            record.content_artifacts = fields.content_artifacts;
+        } else {
+            record.summary = fields.summary;
+            record.parts = fields.parts orelse return error.MissingField;
+            record.details = fields.details.json orelse .{};
+        }
+        return record;
+    }
 
     pub fn jsonStringify(self: ToolResult, json: *std.json.Stringify) Io.Writer.Error!void {
         try json.beginObject();
@@ -364,7 +462,20 @@ pub const ToolResult = struct {
             try json.objectField("parent_call_id");
             try json.write(parent_call_id);
         }
-        inline for (.{ "is_error", "summary", "parts" }) |name| {
+        try json.objectField("is_error");
+        try json.write(self.is_error);
+        if (self.result) |result| {
+            try json.objectField("content");
+            try json.write(result.content);
+            if (result.presentation) |presentation| {
+                try json.objectField("presentation");
+                try json.write(presentation);
+            }
+            if (self.content_artifacts.len > 0) {
+                try json.objectField("content_artifacts");
+                try json.write(self.content_artifacts);
+            }
+        } else inline for (.{ "summary", "parts" }) |name| {
             try json.objectField(name);
             try json.write(@field(self, name));
         }
@@ -372,9 +483,10 @@ pub const ToolResult = struct {
             try json.objectField("elapsed_ms");
             try json.write(ms);
         }
-        if (self.details.text.len > 0) {
+        const details = self.detailsText();
+        if (details.len > 0) {
             try json.objectField("details");
-            try json.write(self.details);
+            try json.write(protocol.Json{ .text = details });
         }
         if (self.artifacts.len > 0) {
             try json.objectField("artifacts");
@@ -1705,12 +1817,12 @@ fn recordToMessage(
             } } };
         },
         .tool_result => |r| if (r.parent_call_id != null) null else blk: {
-            const model = try projectToolResultForModel(arena, source, r.parts, r.artifacts);
+            const model = try projectToolResultForModel(arena, source, &r);
             break :blk .{
                 .id = r.id,
                 .time = r.time,
                 .is_error = r.is_error,
-                .details = r.details.text,
+                .details = r.detailsText(),
                 .message = .{ .tool_result = .{
                     .call_id = r.call_id,
                     .text = model.text,
@@ -1790,7 +1902,7 @@ pub fn branchSnapshots(
         if (record == .tool_result and record.tool_result.parent_call_id != null) {
             if (context) continue;
             const r = record.tool_result;
-            const model = try projectToolResultForModel(arena, source, r.parts, r.artifacts);
+            const model = try projectToolResultForModel(arena, source, &r);
             const images = try arena.alloc(Snapshot.Image, model.images.len);
             for (images, model.images) |*dst, src| dst.* = .{
                 .media_type = try arena.dupe(u8, src.media_type),
@@ -1804,7 +1916,7 @@ pub fn branchSnapshots(
                     .parent_call_id = r.parent_call_id,
                     .is_error = r.is_error,
                     .text = model.text,
-                    .details = r.details.text,
+                    .details = r.detailsText(),
                     .images = images,
                 } },
             });
@@ -2630,8 +2742,8 @@ fn parseSnapshotLine(
             return try dupeSnapshot(arena, snap);
         },
         .tool_result => {
-            const raw = try parseLine(HistoryToolResult, scratch, line);
-            const model = try projectToolResultForModel(scratch, source, raw.parts, raw.artifacts);
+            const raw = try HistoryToolResult.parse(scratch, line);
+            const model = try projectToolResultForModel(scratch, source, &raw);
             const images = try arena.alloc(Snapshot.Image, model.images.len);
             var made: usize = 0;
             errdefer {
@@ -2653,7 +2765,7 @@ fn parseSnapshotLine(
                     .parent_call_id = if (raw.parent_call_id) |p| try arena.dupe(u8, p) else null,
                     .is_error = raw.is_error,
                     .text = try arena.dupe(u8, model.text),
-                    .details = if (raw.details.text.len > 0) try arena.dupe(u8, raw.details.text) else "",
+                    .details = try arena.dupe(u8, raw.detailsText()),
                     .images = images,
                 } },
             };
@@ -2928,6 +3040,7 @@ const HistoryToolCall = struct {
     }
 };
 
+/// The fields of a tool result that history reads.
 const HistoryToolResult = struct {
     id: u32,
     parent: ?u32,
@@ -2935,11 +3048,15 @@ const HistoryToolResult = struct {
     call_id: []const u8,
     parent_call_id: ?[]const u8 = null,
     is_error: bool = false,
-    parts: content.Body,
+    parts: ?content.Body = null,
     artifacts: []const ToolResult.PartArtifact = &.{},
-    details: protocol.Json = .{},
+    content: ToolResult.StoredContent = .{},
+    details: shared_results.Result.Details = .{},
+    content_artifacts: []const ToolResult.ContentArtifact = &.{},
 
-    fn toToolResult(self: HistoryToolResult) ToolResult {
+    fn parse(arena: Allocator, line: []const u8) ParseError!ToolResult {
+        const self = try parseLine(HistoryToolResult, arena, line);
+        const shared = self.content.present;
         return .{
             .id = self.id,
             .parent = self.parent,
@@ -2947,9 +3064,11 @@ const HistoryToolResult = struct {
             .call_id = self.call_id,
             .parent_call_id = self.parent_call_id,
             .is_error = self.is_error,
-            .parts = self.parts,
+            .parts = if (shared) &.{} else self.parts orelse return error.Invalid,
             .artifacts = self.artifacts,
-            .details = self.details,
+            .details = if (shared) .{} else self.details.json orelse .{},
+            .result = if (shared) .{ .content = self.content.value, .details = self.details.json } else null,
+            .content_artifacts = self.content_artifacts,
         };
     }
 };
@@ -3085,9 +3204,9 @@ const UnparsedMessages = struct {
                 };
             },
             .tool_result => {
-                const raw = try parseLine(HistoryToolResult, arena, line);
-                const model = try projectToolResultForModel(arena, source, raw.parts, raw.artifacts);
-                const details = if (raw.details.text.len > 0) try gpa.dupe(u8, raw.details.text) else "";
+                const raw = try HistoryToolResult.parse(arena, line);
+                const model = try projectToolResultForModel(arena, source, &raw);
+                const details = if (raw.detailsText().len > 0) try gpa.dupe(u8, raw.detailsText()) else "";
                 errdefer if (details.len > 0) gpa.free(details);
                 return .{
                     .time = raw.time,
@@ -3144,10 +3263,10 @@ fn readLines(
                 break :blk .{ .parent = record.parent, .record = .{ .assistant = record } };
             },
             .tool_result => if (!include_views) blk: {
-                const raw = try parseLine(HistoryToolResult, arena, line);
+                const raw = try HistoryToolResult.parse(arena, line);
                 if (raw.id != nodes.items.len) return error.Invalid;
                 if (raw.parent) |parent| if (parent >= raw.id) return error.Invalid;
-                break :blk .{ .parent = raw.parent, .record = .{ .tool_result = raw.toToolResult() } };
+                break :blk .{ .parent = raw.parent, .record = .{ .tool_result = raw } };
             } else blk: {
                 const record = try parseLine(ToolResult, arena, line);
                 if (record.id != nodes.items.len) return error.Invalid;
@@ -3248,7 +3367,7 @@ pub fn checkHeader(header: Header) ParseError!void {
     if (!std.mem.eql(u8, header.type, "session")) {
         return error.Invalid;
     }
-    if (header.version != version) {
+    if (header.version < first_version or header.version > version) {
         return error.UnsupportedVersion;
     }
 }
@@ -4262,7 +4381,7 @@ pub fn createMemory(self: *Journal, gpa: Allocator, io: Io, cwd: []const u8) Err
         .storage = .init(.{ .memory = .{ .writer = .init(gpa), .header_len = 0 } }),
     };
     errdefer self.close();
-    try self.write(Header{ .type = "session", .version = version, .id = "", .cwd = cwd, .time = self.now() });
+    try self.write(Header{ .type = "session", .version = first_version, .id = "", .cwd = cwd, .time = self.now() });
     const guard = self.storage.lock(self.io);
     defer guard.unlock(self.io);
     guard.value.memory.header_len = guard.value.memory.writer.written().len;
@@ -4311,7 +4430,7 @@ pub fn create(self: *Journal, io: Io, dir: Io.Dir, id: []const u8, cwd: []const 
         self.storage = .init(.closed);
     }
     self.begin(io, file, 0, null);
-    try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
+    try self.write(Header{ .type = "session", .version = first_version, .id = id, .cwd = cwd, .time = self.now() });
     try syncParents(io, dir, name);
 }
 
@@ -4390,7 +4509,7 @@ pub fn createAgent(
     try create_agent_tw.check(.write_header);
     try self.write(Header{
         .type = "session",
-        .version = version,
+        .version = first_version,
         .id = id,
         .cwd = cwd,
         .time = self.now(),
@@ -4806,21 +4925,21 @@ fn collectArtifactsFromReader(
         }
         const meta = scanPrefixMeta(line) orelse try scanLineMeta(scratch, line);
         switch (meta.tag) {
-            .user, .tool_result => if (std.mem.find(u8, line, "\"artifacts\":[") != null or
-                std.mem.find(u8, line, "\"payload_artifacts\":[") != null)
-            {
+            .user, .tool_result => if (hasArtifacts(line)) {
                 const Ref = struct { file: []const u8 = "" };
                 const Refs = struct {
                     artifacts: []const Ref = &.{},
                     payload_artifacts: []const Ref = &.{},
+                    content_artifacts: []const Ref = &.{},
                 };
                 const record = try parseLine(Refs, scratch, line);
-                for (record.artifacts) |art| {
+                for ([_][]const Ref{
+                    record.artifacts,
+                    record.payload_artifacts,
+                    record.content_artifacts,
+                }) |refs| for (refs) |art| {
                     if (art.file.len > 0) try referenced.put(arena, try arena.dupe(u8, art.file), {});
-                }
-                for (record.payload_artifacts) |art| {
-                    if (art.file.len > 0) try referenced.put(arena, try arena.dupe(u8, art.file), {});
-                }
+                };
             },
             .display => {
                 const record = try parseLine(Display, scratch, line);
@@ -4842,6 +4961,11 @@ fn collectArtifactsFromReader(
         if (item.data_file.len > 0) try referenced.put(arena, try arena.dupe(u8, item.data_file), {});
         try addDisplayPartArtifacts(arena, item.parts, referenced);
     }
+}
+
+/// Whether the `user` or `tool_result` record in `line` can refer to artifact files.
+pub fn hasArtifacts(line: []const u8) bool {
+    return std.mem.find(u8, line, "artifacts\":[") != null;
 }
 
 fn addDisplayPartArtifacts(
@@ -5241,7 +5365,7 @@ pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
             errdefer out.deinit();
             try writeLine(&out.writer, Header{
                 .type = "session",
-                .version = version,
+                .version = first_version,
                 .id = &pending.id,
                 .cwd = pending.cwd,
                 .time = pending.time,
@@ -5303,7 +5427,7 @@ pub fn querySnapshots(
                     var out: Io.Writer.Allocating = .init(scratch.allocator());
                     try writeLine(&out.writer, Header{
                         .type = "session",
-                        .version = version,
+                        .version = first_version,
                         .id = &pending.id,
                         .cwd = pending.cwd,
                         .time = pending.time,
@@ -6007,12 +6131,18 @@ fn countBodyParts(parts: content.Body, depth: usize) u32 {
     return count;
 }
 
-fn projectToolResultForModel(
+/// The text and images of `record` that the model receives.
+pub fn projectToolResultForModel(
     arena: Allocator,
     source: ?ArtifactSource,
-    parts: content.Body,
-    artifacts: []const ToolResult.PartArtifact,
+    record: *const ToolResult,
 ) Allocator.Error!content.ModelView {
+    if (record.result) |result| {
+        const value = result.content orelse return .{ .text = "", .images = &.{} };
+        return projectContentForModel(arena, try hydrateContent(arena, source, value, record.content_artifacts));
+    }
+    const parts = record.parts;
+    const artifacts = record.artifacts;
     if (artifacts.len == 0) return content.projectForModel(arena, parts);
     var text_out: std.ArrayList(u8) = .empty;
     var images: std.ArrayList(content.Image) = .empty;
@@ -6022,6 +6152,150 @@ fn projectToolResultForModel(
         .text = try text_out.toOwnedSlice(arena),
         .images = try images.toOwnedSlice(arena),
     };
+}
+
+/// Leaves out images without data.
+fn projectContentForModel(arena: Allocator, value: shared_results.ResultContent) Allocator.Error!content.ModelView {
+    switch (value) {
+        .text => |text| return .{ .text = text, .images = &.{} },
+        .json => |json| return .{ .text = if (json.text.len > 0) json.text else "null", .images = &.{} },
+        .image => |image| return .{
+            .text = "",
+            .images = if (image.data.len > 0) try arena.dupe(content.Image, &.{image}) else &.{},
+        },
+        .sequence => |items| {
+            var text: std.ArrayList(u8) = .empty;
+            var images: std.ArrayList(content.Image) = .empty;
+            for (items) |item| switch (item) {
+                .text => |part| try text.appendSlice(arena, part),
+                .image => |image| if (image.data.len > 0) try images.append(arena, image),
+            };
+            return .{ .text = text.items, .images = images.items };
+        },
+    }
+}
+
+/// The shared result of `record` with its images read from their files, or
+/// null for a record without one. An image has no data when its file is
+/// missing.
+pub fn hydrateResult(
+    arena: Allocator,
+    source: ?ArtifactSource,
+    record: *const ToolResult,
+) Allocator.Error!?shared_results.Result {
+    var result = record.result orelse return null;
+    if (result.content) |value| {
+        result.content = try hydrateContent(arena, source, value, record.content_artifacts);
+    }
+    if (result.presentation) |*setting| switch (setting.*) {
+        .hidden => {},
+        .shown => |*shown| if (shown.body) |body| {
+            var next_index: u32 = 0;
+            shown.body = try hydrateToolResultPartsDepth(
+                arena,
+                if (source) |src| src.io else null,
+                if (source) |src| src.dir else null,
+                if (source) |src| src.session_id else "",
+                body,
+                record.artifacts,
+                &next_index,
+                0,
+            );
+        },
+    };
+    return result;
+}
+
+/// The summary and body that UIs display for a result.
+pub const ResultView = struct {
+    summary: content.Block = .{},
+    body: content.Body = &.{},
+};
+
+/// Derives the view of the shared result of `record`, or returns null for a
+/// record without one. An omitted body shows the content. A hidden
+/// presentation has an empty view.
+pub fn viewResult(
+    arena: Allocator,
+    source: ?ArtifactSource,
+    record: *const ToolResult,
+) Allocator.Error!?ResultView {
+    const result = (try hydrateResult(arena, source, record)) orelse return null;
+    const shown: shared_results.Presentation = if (result.presentation) |setting| switch (setting) {
+        .hidden => return .{},
+        .shown => |shown| shown,
+    } else .{};
+    return .{
+        .summary = shown.summary orelse .{},
+        .body = if (shown.body) |body|
+            try content.uiBody(arena, body)
+        else if (result.content) |value|
+            try contentBody(arena, value)
+        else
+            &.{},
+    };
+}
+
+/// Leaves out images without data.
+fn contentBody(arena: Allocator, value: shared_results.ResultContent) Allocator.Error!content.Body {
+    switch (value) {
+        .text => |text| return content.plainBody(arena, text),
+        .json => |json| return content.plainBody(arena, if (json.text.len > 0) json.text else "null"),
+        .image => |image| return contentBody(arena, .{ .sequence = &.{.{ .image = image }} }),
+        .sequence => |items| {
+            var parts: std.ArrayList(content.Part) = .empty;
+            for (items) |item| switch (item) {
+                .text => |text| try parts.append(arena, try content.plainPart(arena, text)),
+                .image => |image| if (image.data.len > 0) {
+                    try parts.append(arena, try content.imagePart(arena, image.media_type, image.data, null));
+                },
+            };
+            return parts.items;
+        },
+    }
+}
+
+fn hydrateContent(
+    arena: Allocator,
+    source: ?ArtifactSource,
+    value: shared_results.ResultContent,
+    artifacts: []const ToolResult.ContentArtifact,
+) Allocator.Error!shared_results.ResultContent {
+    const src = source orelse return value;
+    if (artifacts.len == 0) return value;
+    switch (value) {
+        .text, .json => return value,
+        .image => |image| return .{ .image = try hydrateContentImage(arena, src, image, &artifacts[0]) },
+        .sequence => |stored| {
+            const items = try arena.dupe(shared_results.ResultContent.Item, stored);
+            for (artifacts) |*artifact| {
+                if (artifact.item >= items.len) continue;
+                const item = &items[artifact.item];
+                if (item.* != .image) continue;
+                item.image = try hydrateContentImage(arena, src, item.image, artifact);
+            }
+            return .{ .sequence = items };
+        },
+    }
+}
+
+fn hydrateContentImage(
+    arena: Allocator,
+    source: ArtifactSource,
+    image: content.Image,
+    artifact: *const ToolResult.ContentArtifact,
+) Allocator.Error!content.Image {
+    const raw = (try readArtifactOrNull(
+        arena,
+        source.io,
+        source.dir,
+        source.session_id,
+        artifact.file,
+        content.max_image_bytes,
+    )) orelse return image;
+    const data = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+    _ = std.base64.standard.Encoder.encode(data, raw);
+    return .{ .media_type = artifact.mime, .data = data };
 }
 
 fn projectToolResultParts(
@@ -6409,6 +6683,9 @@ pub const ToolResultInput = struct {
     time: i64,
     elapsed_ms: ?u64 = null,
     details: []const u8 = "",
+    /// Replaces `summary`, `parts`, and `details`.
+    result: ?shared_results.Result = null,
+    content_artifacts: []const ToolResult.ContentArtifact = &.{},
 };
 
 pub fn toolResultRecord(self: *Journal, entry: *const ToolResultInput) Error!u32 {
@@ -6424,6 +6701,8 @@ pub fn toolResultRecord(self: *Journal, entry: *const ToolResultInput) Error!u32
         .artifacts = entry.artifacts,
         .elapsed_ms = entry.elapsed_ms,
         .details = .{ .text = entry.details },
+        .result = entry.result,
+        .content_artifacts = entry.content_artifacts,
     });
 }
 
@@ -6682,6 +6961,9 @@ fn appendRecord(self: *Journal, comptime tag: std.meta.Tag(Record), value: anyty
     };
     if (state == .pending) try self.materialize();
     if (state == .compressed) try self.inflateCompressed();
+    if (tag == .tool_result) {
+        if (value.result != null) try self.requireVersion(shared_result_version);
+    }
     var record = value;
     record.id = self.next_id;
     record.parent = self.leaf;
@@ -6696,6 +6978,43 @@ fn appendRecord(self: *Journal, comptime tag: std.meta.Tag(Record), value: anyty
     return id;
 }
 
+/// Raises the version in the header to at least `needed` and syncs it, so that
+/// a build that cannot read the next record refuses the whole file.
+fn requireVersion(self: *Journal, needed: u8) Error!void {
+    comptime std.debug.assert(version <= 9);
+    if (self.known_version >= needed) return;
+    const prefix = "{\"type\":\"session\",\"version\":";
+    const guard = self.storage.lock(self.io);
+    defer guard.unlock(self.io);
+    var start: [prefix.len + 2]u8 = undefined;
+    switch (guard.value.*) {
+        .memory => |*mem| {
+            const written = mem.writer.written();
+            if (written.len < start.len) return error.WriteFailed;
+            @memcpy(&start, written[0..start.len]);
+        },
+        .open => |file| {
+            const len = file.readPositionalAll(self.io, &start, 0) catch return error.WriteFailed;
+            if (len < start.len) return error.WriteFailed;
+        },
+        .closed, .pending, .compressed => return error.WriteFailed,
+    }
+    if (!std.mem.startsWith(u8, &start, prefix) or start[prefix.len + 1] != ',') return error.WriteFailed;
+    const found = std.fmt.charToDigit(start[prefix.len], 10) catch return error.WriteFailed;
+    const digit = [1]u8{'0' + @max(found, needed)};
+    switch (guard.value.*) {
+        .memory => |*mem| mem.writer.written()[prefix.len] = digit[0],
+        .open => |file| {
+            if (found < needed) {
+                file.writePositionalAll(self.io, &digit, prefix.len) catch return error.WriteFailed;
+            }
+            file.sync(self.io) catch return error.WriteFailed;
+        },
+        .closed, .pending, .compressed => return error.WriteFailed,
+    }
+    self.known_version = @max(found, needed);
+}
+
 fn materialize(self: *Journal) Error!void {
     return self.materializeWith(writePendingHeader);
 }
@@ -6703,7 +7022,7 @@ fn materialize(self: *Journal) Error!void {
 fn writePendingHeader(self: *Journal, pending: *const Pending, out: *Io.Writer) Error!void {
     try writeLine(out, Header{
         .type = "session",
-        .version = version,
+        .version = first_version,
         .id = &pending.id,
         .cwd = pending.cwd,
         .time = pending.time,
@@ -7556,7 +7875,7 @@ test "text that is not a session file of this version is refused" {
         .{ error.Invalid, "" },
         .{ error.Invalid, header[0 .. header.len - 1] },
         .{ error.Invalid, "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2,\"text\":\"root\"}\n" },
-        .{ error.UnsupportedVersion, "{\"type\":\"session\",\"version\":2,\"id\":\"x\",\"cwd\":\"/\",\"time\":1}\n" },
+        .{ error.UnsupportedVersion, "{\"type\":\"session\",\"version\":3,\"id\":\"x\",\"cwd\":\"/\",\"time\":1}\n" },
         .{ error.Invalid, header ++ "not json\n" },
         .{ error.Invalid, header ++ "\n" },
         .{ error.Invalid, header ++ "{\"type\":\"summary\",\"parent\":null,\"time\":2}\n" },
@@ -7862,7 +8181,193 @@ test "legacy tool_result without parts fails cleanly" {
         "{\"type\":\"tool_result\",\"id\":1,\"parent\":0,\"time\":1,\"call_id\":\"c1\"," ++
         "\"is_error\":false,\"text\":\"hello\",\"body\":[{\"bundle\":{\"text/plain\":\"hello\"}}]}";
     try testing.expectError(error.Invalid, parseLine(ToolResult, arena, old_result));
-    try testing.expectError(error.Invalid, parseLine(HistoryToolResult, arena, old_result));
+    try testing.expectError(error.Invalid, HistoryToolResult.parse(arena, old_result));
+}
+
+fn sharedResult(arena: Allocator, line: []const u8) !shared_results.Result {
+    return std.json.parseFromSliceLeaky(shared_results.Result, arena, line, .{});
+}
+
+test "a shared result keeps omitted, null, and false fields after it is stored" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var journal: Journal = undefined;
+    try journal.createMemory(testing.allocator, testing.io, "/work");
+    defer journal.close();
+    for (protocol_fixtures.results) |line| _ = try journal.toolResultRecord(&.{
+        .call_id = "c1",
+        .is_error = true,
+        .result = try sharedResult(arena, line),
+        .time = 3,
+    });
+    const file = try read(arena, try journal.snapshot(arena));
+    try testing.expectEqual(protocol_fixtures.results.len, file.path.len);
+    for (protocol_fixtures.results, file.path) |line, record| {
+        try testing.expect(record.tool_result.is_error);
+        const stored = record.tool_result.result orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(line, try std.json.Stringify.valueAlloc(arena, stored, .{}));
+    }
+}
+
+test "history holds a shared result's text, images, and details" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const png = protocol_fixtures.result_png;
+    const image = "{\"image\":{\"media_type\":\"image/png\",\"data\":\"" ++ png ++ "\"}}";
+    const cases = [_]struct { line: []const u8, text: []const u8, images: usize = 0, details: []const u8 = "" }{
+        .{ .line = "{}", .text = "" },
+        .{ .line = "{\"content\":{\"text\":\"{}\"},\"presentation\":false}", .text = "{}" },
+        .{ .line = "{\"content\":{\"json\":null},\"details\":null}", .text = "null", .details = "null" },
+        .{
+            .line = "{\"content\":{\"json\":{\"a\":[1]}},\"details\":false}",
+            .text = "{\"a\":[1]}",
+            .details = "false",
+        },
+        .{ .line = "{\"content\":" ++ image ++ ",\"details\":\"\"}", .text = "", .images = 1, .details = "\"\"" },
+        .{
+            .line = "{\"content\":{\"sequence\":[{\"text\":\"a\"}," ++ image ++ ",{\"text\":\"b\"}]}}",
+            .text = "ab",
+            .images = 1,
+        },
+    };
+    for (cases) |case| {
+        var journal: Journal = undefined;
+        try journal.createMemory(testing.allocator, testing.io, "/work");
+        defer journal.close();
+        _ = try journal.assistant("m", .{ .text = "", .tool_calls = &.{
+            .{ .id = "c1", .name = "read", .args_json = "{}" },
+        } }, &.{}, 1);
+        for ([_]?[]const u8{ "c1", null }) |parent| _ = try journal.toolResultRecord(&.{
+            .call_id = if (parent == null) "c1" else "c1/1",
+            .parent_call_id = parent,
+            .is_error = false,
+            .result = try sharedResult(arena, case.line),
+            .time = 2,
+        });
+        const text = try journal.snapshot(arena);
+        const loaded = try parse(testing.allocator, text);
+        defer loaded.deinit(testing.allocator);
+        const message = loaded.history.items(.message)[1].tool_result;
+        try testing.expectEqualStrings(case.text, message.text);
+        try testing.expectEqual(case.images, message.images.len);
+        for (message.images) |found| try testing.expectEqualStrings(png, found.data);
+        try testing.expectEqualStrings(case.details, loaded.history.items(.details)[1]);
+
+        var index: HistoryIndex = .{};
+        defer index.deinit(testing.allocator);
+        const page = try journal.querySnapshots(testing.allocator, arena, &index, .{}, null);
+        const branch = try branchSnapshots(arena, text, null, false, null);
+        for ([_][]const Snapshot{ page.entries, branch }) |entries| {
+            try testing.expectEqual(3, entries.len);
+            for (entries[1..]) |entry| {
+                try testing.expectEqualStrings(case.text, entry.body.tool_result.text);
+                try testing.expectEqual(case.images, entry.body.tool_result.images.len);
+                try testing.expectEqualStrings(case.details, entry.body.tool_result.details);
+            }
+        }
+    }
+}
+
+test "a session file changes to version 2 with its first shared result" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = test_id ++ extension;
+    const shared: ToolResultInput = .{
+        .call_id = "c1",
+        .is_error = false,
+        .result = .{ .content = .{ .text = "new" } },
+        .time = 3,
+    };
+    {
+        var journal: Journal = undefined;
+        try journal.create(io, tmp.dir, test_id, "/work");
+        defer journal.close();
+        _ = try journal.assistant("m", .{ .text = "", .tool_calls = &.{
+            .{ .id = "c0", .name = "read", .args_json = "{}" },
+        } }, &.{}, 1);
+        _ = try journal.toolResult("c0", false, .{}, &plainParts("old"), 2);
+    }
+    const before = try tmp.dir.readFileAlloc(io, path, arena, .unlimited);
+    {
+        var journal: Journal = undefined;
+        const loaded = try journal.open(testing.allocator, io, tmp.dir, test_id, null);
+        defer loaded.deinit(testing.allocator);
+        defer journal.close();
+        try testing.expectEqualStrings(before, try tmp.dir.readFileAlloc(io, path, arena, .unlimited));
+        _ = try journal.assistant("m", .{ .text = "", .tool_calls = &.{
+            .{ .id = "c1", .name = "read", .args_json = "{}" },
+        } }, &.{}, 3);
+        const plain = try tmp.dir.readFileAlloc(io, path, arena, .unlimited);
+        try testing.expectEqualStrings(before, plain[0..before.len]);
+        _ = try journal.toolResultRecord(&shared);
+    }
+    const after = try tmp.dir.readFileAlloc(io, path, arena, .unlimited);
+    const digit = std.mem.find(u8, before, "\"version\":1,").? + "\"version\":".len;
+    try testing.expectEqual('2', after[digit]);
+    try testing.expectEqualStrings(before[0..digit], after[0..digit]);
+    try testing.expectEqualStrings(before[digit + 1 ..], after[digit + 1 .. before.len]);
+
+    try compressSession(testing.allocator, io, tmp.dir, test_id);
+    var journal: Journal = undefined;
+    const loaded = try journal.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    defer journal.close();
+    const messages = loaded.history.items(.message);
+    try testing.expectEqualStrings("old", messages[1].tool_result.text);
+    try testing.expectEqualStrings("new", messages[3].tool_result.text);
+    try testing.expect(std.mem.find(u8, try journal.snapshot(arena), "\"version\":2,") != null);
+}
+
+test "a shared result's image artifacts are restored in order and are not deleted" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "a1.png", "a2.png", "a3.png", "a4.png" }) |name| {
+        try writeArtifact(io, tmp.dir, test_id, name, name);
+    }
+    const stored: content.Image = .{ .media_type = "image/png", .data = "" };
+    {
+        var journal: Journal = undefined;
+        try journal.create(io, tmp.dir, test_id, "/work");
+        defer journal.close();
+        _ = try journal.toolResultRecord(&.{
+            .call_id = "c1",
+            .is_error = false,
+            .result = .{
+                .content = .{ .sequence = &.{
+                    .{ .image = stored }, .{ .text = "between" }, .{ .image = stored },
+                } },
+                .presentation = .{ .shown = .{ .body = &.{.{}} } },
+            },
+            .content_artifacts = &.{
+                .{ .item = 0, .mime = "image/png", .file = "a1.png", .bytes = 6 },
+                .{ .item = 2, .mime = "image/png", .file = "a2.png", .bytes = 6 },
+            },
+            .artifacts = &.{.{ .part = 0, .mime = "image/png", .file = "a3.png", .bytes = 6 }},
+            .time = 1,
+        });
+    }
+    try testing.expectEqual(1, try pruneArtifacts(testing.allocator, io, tmp.dir, test_id));
+    const text = try tmp.dir.readFileAlloc(io, test_id ++ extension, arena, .unlimited);
+    const file = try read(arena, text);
+    const source: ArtifactSource = .{ .io = io, .dir = tmp.dir, .session_id = test_id };
+    const result = try hydrateResult(arena, source, &file.path[0].tool_result);
+    const items = result.?.content.?.sequence;
+    try testing.expectEqualStrings("YTEucG5n", items[0].image.data);
+    try testing.expectEqualStrings("between", items[1].text);
+    try testing.expectEqualStrings("YTIucG5n", items[2].image.data);
+    const body = result.?.presentation.?.shown.body.?;
+    try testing.expectEqualStrings("image/png", body[0].bundle.entries[0].mime);
+    try testing.expectEqualStrings("YTMucG5n", body[0].bundle.entries[0].value.text);
 }
 
 test "trim preserves active assistant state across multiple compactions and skips empty preview" {

@@ -87,14 +87,17 @@ pub fn transcriptEntries(arena: Allocator, record: *const Journal.Record) Alloca
             arena.dupe(Entry, &.{entry})
         else
             &.{},
-        .tool_result => |*result| arena.dupe(Entry, &.{.{
-            .kind = .tool_result,
-            .call_id = result.call_id,
-            .texts = .{
-                result.summary.text,
-                try content.bodyText(arena, try content.uiBody(arena, result.parts)),
-            },
-        }}),
+        .tool_result => |*result| blk: {
+            const view = (try Journal.viewResult(arena, null, result)) orelse Journal.ResultView{
+                .summary = result.summary,
+                .body = try content.uiBody(arena, result.parts),
+            };
+            break :blk arena.dupe(Entry, &.{.{
+                .kind = .tool_result,
+                .call_id = result.call_id,
+                .texts = .{ view.summary.text, try content.bodyText(arena, view.body) },
+            }});
+        },
         .event => |event| postEntries(arena, Journal.eventPost(event)),
         .post => |post| postEntries(arena, post),
         .compaction => arena.dupe(Entry, &.{.{ .kind = .compaction }}),

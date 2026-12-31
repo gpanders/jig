@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const CountingAllocator = @import("../base/CountingAllocator.zig");
 const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
+const fixtures = @import("../protocol/testing.zig");
 const wire = @import("../protocol/wire.zig");
 const Journal = @import("../session/Journal.zig");
 const DeferredContent = @import("DeferredContent.zig");
@@ -395,7 +396,12 @@ fn emitRecord(
                 if (std.mem.eql(u8, id, result.call_id)) return;
             }
             const wire_id = try scopedId(arena, options.call_id_prefix, result.call_id);
-            if (result.artifacts.len > 0) {
+            const source: ?Journal.ArtifactSource = if (io) |disk|
+                if (options.dir) |dir| .{ .io = disk, .dir = dir, .session_id = options.session_id } else null
+            else
+                null;
+            const shared = try Journal.viewResult(arena, source, result);
+            if (shared == null and result.artifacts.len > 0) {
                 const hydrated = try Journal.hydrateToolResultParts(
                     gpa,
                     io,
@@ -423,13 +429,16 @@ fn emitRecord(
                 } });
                 return;
             }
-            const ui_body = try content.uiBody(arena, result.parts);
+            const view = shared orelse Journal.ResultView{
+                .summary = result.summary,
+                .body = try content.uiBody(arena, result.parts),
+            };
             try sink.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
                 .id = result.id,
                 .call_id = wire_id,
                 .is_error = result.is_error,
-                .summary = result.summary,
-                .body = ui_body,
+                .summary = view.summary,
+                .body = view.body,
                 .time = result.time,
                 .elapsed_ms = result.elapsed_ms,
             }) });
@@ -534,19 +543,18 @@ fn artifactWireBytes(mime: []const u8, bytes: u64) usize {
 
 fn recordArtifactWireBytes(arena: Allocator, tag: std.meta.Tag(Journal.Record), line: []const u8) !usize {
     return switch (tag) {
-        .user => if (std.mem.find(u8, line, "\"artifacts\":[") != null or
-            std.mem.find(u8, line, "\"payload_artifacts\":[") != null)
-        blk: {
+        .user => if (Journal.hasArtifacts(line)) blk: {
             const rec = try Journal.parseRecord(arena, .user, line);
             var total: usize = 0;
             for (rec.user.artifacts) |art| total +|= artifactWireBytes(art.mime, art.bytes);
             for (rec.user.payload_artifacts) |art| total +|= artifactWireBytes(art.mime, art.bytes);
             break :blk total;
         } else 0,
-        .tool_result => if (std.mem.find(u8, line, "\"artifacts\":[") != null) blk: {
+        .tool_result => if (Journal.hasArtifacts(line)) blk: {
             const rec = try Journal.parseRecord(arena, .tool_result, line);
             var total: usize = 0;
             for (rec.tool_result.artifacts) |art| total +|= artifactWireBytes(art.mime, art.bytes);
+            for (rec.tool_result.content_artifacts) |art| total +|= artifactWireBytes(art.mime, art.bytes);
             break :blk total;
         } else 0,
         else => 0,
@@ -1159,6 +1167,59 @@ test "a page covers whole steps around the requested ids and reports the ids it 
         const page = try fromText(testing.allocator, text, case.range, .{ .page_bytes = case.budget }, &out);
         try testing.expectEqual(Page{ .from = case.from, .to = case.to, .last = 6 }, page);
         try testing.expectEqual(page, out.started.?);
+    }
+}
+
+test "replay shows a shared result's content unless its presentation replaces or hides it" {
+    const png = fixtures.result_png;
+    const image = "{\"image\":{\"media_type\":\"image/png\",\"data\":\"" ++ png ++ "\"}}";
+    const head = "{\"type\":\"session\",\"version\":2,\"id\":\"20260102T030405-0123abcd\"," ++
+        "\"cwd\":\"/w\",\"time\":1}\n" ++
+        "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":1,\"text\":\"u1\"}\n" ++
+        "{\"type\":\"tool_result\",\"id\":1,\"parent\":0,\"time\":2,\"call_id\":\"c1\",\"is_error\":true,";
+    const cases = [_]struct { fields: []const u8, summary: []const u8 = "", body: []const u8 = "", images: usize = 0 }{
+        .{ .fields = "\"content\":null" },
+        .{ .fields = "\"content\":{\"text\":\"out\"},\"details\":7", .body = "out" },
+        .{ .fields = "\"content\":{\"json\":false}", .body = "false" },
+        .{ .fields = "\"content\":{\"text\":\"out\"},\"presentation\":false" },
+        .{
+            .fields = "\"content\":{\"text\":\"out\"},\"presentation\":" ++
+                "{\"summary\":{\"text\":\"3 matches\",\"runs\":[]}}",
+            .summary = "3 matches",
+            .body = "out",
+        },
+        .{
+            .fields = "\"content\":{\"text\":\"out\"},\"presentation\":" ++
+                "{\"body\":[{\"bundle\":{\"text/plain\":\"shown\"}}]}",
+            .body = "shown",
+        },
+        .{ .fields = "\"content\":{\"text\":\"out\"},\"presentation\":{\"body\":[]}" },
+        .{
+            .fields = "\"content\":{\"sequence\":[{\"text\":\"a\"}," ++ image ++ ",{\"text\":\"b\"}]}",
+            .body = "a\nb",
+            .images = 1,
+        },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.fields});
+        const text = try std.mem.concat(arena, u8, &.{ head, case.fields, "}\n" });
+        var out: Collector = .{ .gpa = testing.allocator };
+        defer out.deinit();
+        _ = try fromText(testing.allocator, text, .{}, .{}, &out);
+        const result = out.items.items[1].tool_result;
+        try testing.expect(result.is_error);
+        try testing.expectEqualStrings(case.summary, result.summary.text);
+        try testing.expectEqualStrings(case.body, try content.bodyText(arena, result.body));
+        var images: usize = 0;
+        for (result.body) |part| for (part.bundle.entries) |entry| {
+            if (!std.mem.eql(u8, entry.mime, "image/png")) continue;
+            try testing.expectEqualStrings(png, entry.value.text);
+            images += 1;
+        };
+        try testing.expectEqual(case.images, images);
     }
 }
 

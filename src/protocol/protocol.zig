@@ -22,6 +22,11 @@ pub const version: u32 = 1;
 pub const Json = struct {
     text: []const u8 = "",
 
+    /// The value as JSON text. Null is `null`.
+    pub fn written(self: Json) []const u8 {
+        return if (self.text.len > 0) self.text else "null";
+    }
+
     pub fn jsonStringify(self: Json, json: *std.json.Stringify) std.Io.Writer.Error!void {
         if (self.text.len == 0) return json.write(null);
         try json.beginWriteRaw();

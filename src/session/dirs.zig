@@ -1347,7 +1347,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         for ([_][]const u8{
             "{\"type\":\"session\"}\nnot json\n",
             "not json\n",
-            "{\"type\":\"session\",\"version\":2,\"id\":\"" ++ newer ++ "\",\"cwd\":\"/w\",\"time\":1}\n",
+            "{\"type\":\"session\",\"version\":3,\"id\":\"" ++ newer ++ "\",\"cwd\":\"/w\",\"time\":1}\n",
             "{\"version\":1,\"id\":\"" ++ newer ++ "\",\"cwd\":\"/w\",\"time\":1}\n",
             long_header,
         }) |data| {
