@@ -394,7 +394,7 @@ function jig.converter(converter) end
 ---@field complete? (fun(ctx: jig.Context, query: string): (string|jig.AttachmentItem)[]|jig.AttachmentCompletion)|false Completion callback, or `false` to clear an inherited callback.
 ---@field resolve? (fun(ctx: jig.Context, value: string): (string|jig.Attachment)?, string?)|false Reference resolution callback, or `false` to clear an inherited callback.
 
----@class jig.AttachmentHandle Handle returned by `jig.attachment.get(name)`.
+---@class jig.AttachmentHandle Provider captured by `jig.attachments[name]`.
 ---@field name string Provider name.
 ---@field prefix string Trigger prefix.
 ---@field description string Provider description.
@@ -402,14 +402,13 @@ function jig.converter(converter) end
 ---@field complete? fun(ctx: jig.Context, query: string): (string|jig.AttachmentItem)[]|jig.AttachmentCompletion Captured original `complete` callback.
 ---@field resolve? fun(ctx: jig.Context, value: string): (string|jig.Attachment)?, string? Captured original `resolve` callback.
 
----@class jig.AttachmentRegistration
----@overload fun(provider: jig.AttachmentProvider)
-jig.attachment = {}
+---Registers an attachment provider during init.
+---@param provider jig.AttachmentProvider
+function jig.attachment(provider) end
 
----Returns a handle to a registered attachment provider captured at call time, or `nil` if unknown.
----@param name string
----@return jig.AttachmentHandle?
-function jig.attachment.get(name) end
+---Capture a provider before extending it. Lua callbacks can suspend in the caller's context.
+---@type table<string, jig.AttachmentHandle?>
+jig.attachments = {}
 
 ---Adds a hook during init. Hooks run in registration order. Mutate `event` to
 ---change the outcome; each hook gets the changes from earlier hooks.

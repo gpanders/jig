@@ -1173,12 +1173,12 @@ pub const Host = struct {
         registerFunctions(state, self, .{.{ "__call", tool }});
         _ = c.lua_setmetatable(state, -2);
         c.lua_setfield(state, -2, "tool");
+        registerFunctions(state, self, .{.{ "attachment", attachment }});
+        c.lua_createtable(state, 0, 0);
         c.lua_createtable(state, 0, 1);
-        registerFunctions(state, self, .{.{ "get", attachmentGet }});
-        c.lua_createtable(state, 0, 1);
-        registerFunctions(state, self, .{.{ "__call", attachment }});
+        registerFunctions(state, self, .{.{ "__index", describeAttachment }});
         _ = c.lua_setmetatable(state, -2);
-        c.lua_setfield(state, -2, "attachment");
+        c.lua_setfield(state, -2, "attachments");
         lua.pushJsonTable(state);
         c.lua_setfield(state, -2, "json");
         c.lua_createtable(state, 0, ui_functions.len + 1);
@@ -7026,7 +7026,6 @@ fn validAttachmentPrefix(prefix: []const u8) bool {
 
 fn attachment(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null orelse return 0;
-    c.lua_remove(state, 1);
     const host = Host.of(state);
     const builder = host.builder orelse lua.raise(state, "jig.attachment: only available during init", .{});
     const arena = host.kept.allocator();
@@ -7134,10 +7133,10 @@ fn luaAttachmentOf(ctx: ?*anyopaque) ?*const LuaAttachment {
     return @ptrCast(@alignCast(raw));
 }
 
-fn attachmentGet(state_or_null: ?State) callconv(.c) c_int {
+fn describeAttachment(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null orelse return 0;
     const host = Host.of(state);
-    const name = lua.string(state, 1) orelse lua.raise(state, "jig.attachment.get: name must be a string", .{});
+    const name = lua.string(state, 2) orelse return 0;
     const entry = if (host.builder) |builder|
         builder.attachmentProvider(name)
     else if (host.tool_registry) |reg|
@@ -7154,15 +7153,23 @@ fn attachmentGet(state_or_null: ?State) callconv(.c) c_int {
     setString(state, "description", found.description);
     if (found.icon) |icon| setString(state, "icon", icon);
     if (found.complete != null) {
-        c.lua_pushlightuserdata(state, host);
-        c.lua_pushlightuserdata(state, @constCast(found));
-        c.lua_pushcclosure(state, attachmentBaseComplete, 2);
+        if (inheritedLuaRef(found, true)) |ref| {
+            _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, ref);
+        } else {
+            c.lua_pushlightuserdata(state, host);
+            c.lua_pushlightuserdata(state, @constCast(found));
+            c.lua_pushcclosure(state, attachmentBaseComplete, 2);
+        }
         c.lua_setfield(state, -2, "complete");
     }
     if (found.resolve != null) {
-        c.lua_pushlightuserdata(state, host);
-        c.lua_pushlightuserdata(state, @constCast(found));
-        c.lua_pushcclosure(state, attachmentBaseResolve, 2);
+        if (inheritedLuaRef(found, false)) |ref| {
+            _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, ref);
+        } else {
+            c.lua_pushlightuserdata(state, host);
+            c.lua_pushlightuserdata(state, @constCast(found));
+            c.lua_pushcclosure(state, attachmentBaseResolve, 2);
+        }
         c.lua_setfield(state, -2, "resolve");
     }
     return 1;
@@ -7177,19 +7184,6 @@ fn attachmentBaseComplete(state_or_null: ?State) callconv(.c) c_int {
     const complete_fn = entry.complete orelse lua.raise(state, "attachment '{s}' has no complete callback", .{
         entry.name,
     });
-    if (complete_fn == completeWithLua) {
-        const la = luaAttachmentOf(entry.complete_ctx) orelse lua.raise(state, "attachment '{s}' missing context", .{
-            entry.name,
-        });
-        const ref = la.complete_ref orelse lua.raise(state, "attachment '{s}' has no complete callback", .{
-            entry.name,
-        });
-        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, ref);
-        c.lua_pushvalue(state, 1);
-        c.lua_pushvalue(state, 2);
-        c.lua_callk(state, 2, 1, 0, null);
-        return 1;
-    }
     var len: usize = 0;
     const query = c.luaL_checklstring(state, 2, &len)[0..len];
     var diagnostics: registry.Diagnostics = .{};
@@ -7216,19 +7210,6 @@ fn attachmentBaseResolve(state_or_null: ?State) callconv(.c) c_int {
     const resolve_fn = entry.resolve orelse lua.raise(state, "attachment '{s}' has no resolve callback", .{
         entry.name,
     });
-    if (resolve_fn == resolveWithLua) {
-        const la = luaAttachmentOf(entry.resolve_ctx) orelse lua.raise(state, "attachment '{s}' missing context", .{
-            entry.name,
-        });
-        const ref = la.resolve_ref orelse lua.raise(state, "attachment '{s}' has no resolve callback", .{
-            entry.name,
-        });
-        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, ref);
-        c.lua_pushvalue(state, 1);
-        c.lua_pushvalue(state, 2);
-        c.lua_callk(state, 2, 2, 0, null);
-        return 2;
-    }
     const host_raw = c.lua_touserdata(state, c.lua_upvalueindex(1)) orelse return 0;
     const run = attachmentRun(state, @ptrCast(@alignCast(host_raw)));
     const env = run.attachment_env orelse lua.raise(state, "missing attachment environment", .{});
@@ -16070,12 +16051,39 @@ test "trusted callbacks call live MCP tools and builtins inline" {
         \\  assert(found, err)
         \\  return found[1].text
         \\end
+        \\local canceled = false
         \\jig.attachment {
         \\  name = "task", prefix = "#",
-        \\  complete = function(_, query) return {search(query)} end,
-        \\  resolve = function(_, value) return search(value) .. ":" .. assert(read({path="note"})).content end,
+        \\  complete = function(ctx, query)
+        \\    local results = ctx.async.all(function() return search(query) end)
+        \\    return {assert(results[1])}
+        \\  end,
+        \\  resolve = function(ctx, value)
+        \\    if value == "cancel" then
+        \\      local guard <close> = setmetatable({}, { __close = function() canceled = true end })
+        \\      jig.time.sleep(60)
+        \\      error("continued after cancellation")
+        \\    end
+        \\    if value == "missing" then return nil, "missing task" end
+        \\    return search(value) .. ":" .. assert(read({path="note"})).content end,
         \\}
-        \\jig.action {name="demo.find", label="Find", execute=function() return search("action") end}
+        \\local original = jig.attachments.task
+        \\jig.attachment {
+        \\  extends = "task",
+        \\  complete = function(ctx, query) return original.complete(ctx, query) end,
+        \\  resolve = function(ctx, value) return original.resolve(ctx, value) end,
+        \\}
+        \\jig.action {name="demo.find", label="Find", execute=function(ctx)
+        \\  local task = jig.attachments.task
+        \\  local value, err = task.resolve(ctx, "missing")
+        \\  assert(value == nil and err == "missing task")
+        \\  assert(task.complete(ctx, "find")[1] == "search found find")
+        \\  local index = ctx.async.race(
+        \\    function() task.resolve(ctx, "cancel") end,
+        \\    function() return "done" end)
+        \\  assert(index == 2 and canceled)
+        \\  return task.resolve(ctx, "action")
+        \\end}
         \\jig.action {name="demo.stale", label="Saved", execute=function()
         \\  local result, err = saved({q="wrong"})
         \\  assert(not result and err:find("no longer available"), err)
@@ -16107,7 +16115,7 @@ test "trusted callbacks call live MCP tools and builtins inline" {
 
         fn done(raw: *anyopaque, outcome: actions.Caller.Outcome) void {
             const self: *Self = @ptrCast(@alignCast(raw));
-            self.matches = outcome == .ok and std.mem.eql(u8, outcome.ok, "\"search found action\"");
+            self.matches = outcome == .ok and std.mem.eql(u8, outcome.ok, "\"search found action:hello\"");
             self.event.set(self.io);
         }
     };
@@ -16159,8 +16167,8 @@ test "jig.attachment validates registration, extends inheritance, wrapping, and 
             \\}
             \\jig.attachment { name = "only_complete", prefix = "!", complete = function() return {} end }
             \\jig.attachment { name = "only_resolve", prefix = "~", resolve = function(_, v) return v end }
-            \\assert(jig.attachment.get("missing") == nil)
-            \\local orig = jig.attachment.get("task")
+            \\assert(jig.attachments.missing == nil)
+            \\local orig = jig.attachments.task
             \\assert(orig ~= nil and orig.name == "task" and orig.prefix == "#" and orig.icon == "file")
             \\jig.attachment {
             \\  extends = "task",
@@ -16338,7 +16346,7 @@ test "jig.attachment resolve validates strings, rich tables, images, errors, bud
             \\    return "base:" .. value
             \\  end,
             \\}
-            \\local orig = jig.attachment.get("res")
+            \\local orig = jig.attachments.res
             \\jig.attachment {
             \\  extends = "res",
             \\  resolve = function(ctx, value)
@@ -19188,8 +19196,8 @@ test "the type definitions have an entry for every function of jig" {
         try testing.expect(std.mem.find(u8, types, "\n---@field actions? ") != null);
         try testing.expect(std.mem.find(u8, types, "\njig.tool.namespaces = ") != null);
         try testing.expect(std.mem.find(u8, types, "\njig.tools = ") != null);
-        try testing.expect(std.mem.find(u8, types, "\njig.attachment = ") != null);
-        try testing.expect(std.mem.find(u8, types, "\nfunction jig.attachment.get(") != null);
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.attachment(") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig.attachments = ") != null);
         inline for (comptime @typeInfo(Host.Settings).@"struct".field_names) |name| {
             try testing.expect(std.mem.find(u8, types, "\njig." ++ name ++ " = ") != null);
         }
@@ -19233,7 +19241,7 @@ test "the type definitions have an entry for every function of jig" {
             \\for _ in pairs(jig.platform) do count = count + 1 end
             \\assert(count == 2, count)
         , .{
-            functions.len + 16 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 2,
+            functions.len + 17 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 2,
             json_functions.len + 1,
             ui_functions.len + 1,
             ui_surfaces_functions.len,
@@ -25290,7 +25298,7 @@ test "wrapped file attachment callbacks use the agent directory and sandbox" {
     try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
-        \\local orig = jig.attachment.get("file")
+        \\local orig = jig.attachments.file
         \\jig.attachment {
         \\  extends = "file",
         \\  complete = function(ctx, query) return orig.complete(ctx, query) end,

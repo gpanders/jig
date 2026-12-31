@@ -707,10 +707,13 @@ Fields for `jig.attachment`:
 
 At least one of `complete` or `resolve` must be present after inheritance. Registration outside `init.lua`, duplicate names (without same-name `extends`), and colliding prefixes fail immediately.
 
-Use `jig.attachment.get(name)` to capture the current provider handle before replacing it with `extends`:
+Replace the `get(name)` method on `jig.attachment` with `jig.attachments[name]`. Unknown names return `nil`.
+Capture the provider before extending it. Later lookups return the replacement.
+Lua callbacks can wait for `ctx.async` tasks and MCP tools when called from actions or other providers.
+Call builtin callbacks from attachment callbacks so they use the agent’s directory and sandbox.
 
 ```lua
-local orig = jig.attachment.get("task")
+local orig = assert(jig.attachments["task"])
 jig.attachment {
   extends = "task",
   complete = function(ctx, query)
