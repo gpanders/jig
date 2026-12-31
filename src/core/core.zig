@@ -16472,6 +16472,27 @@ test "auto-compaction summarizes history above the token limit before the next r
     }
 }
 
+test "automatic compaction with nothing to summarize shows no notice" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var options = compactingOptions();
+        options.compaction = .{ .reserve = 200, .keep_recent = 400 };
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"answer"}, .usage = .{ .input = 900 } },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+
+        try harness.run("first");
+        try harness.run("second");
+        try testing.expectEqual(2, harness.script.requests.items.len);
+        try testing.expect(!hasNotice(&harness, "Nothing to compact"));
+    }
+}
+
 test "compact action summarizes with its instructions for subsequent prompts" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();

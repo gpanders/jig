@@ -24,11 +24,18 @@ pub const Settings = struct {
     prompt: ?[]const u8 = null,
 };
 
-/// The limits of `model`: its own fields, else those of `settings`.
+/// The limits of `model`: its own fields, else those of `settings`. For a known
+/// context window, `reserve` is at most half of the window, and `keep_recent`
+/// at most half of the rest.
 pub fn limits(settings: Settings, model: *const models.Entry) struct { reserve: u32, keep_recent: u32 } {
+    const reserve = model.compaction.reserve orelse settings.reserve;
+    const keep_recent = model.compaction.keep_recent orelse settings.keep_recent;
+    const window = model.context_window;
+    if (window == 0) return .{ .reserve = reserve, .keep_recent = keep_recent };
+    const reserve_capped = @min(reserve, window / 2);
     return .{
-        .reserve = model.compaction.reserve orelse settings.reserve,
-        .keep_recent = model.compaction.keep_recent orelse settings.keep_recent,
+        .reserve = reserve_capped,
+        .keep_recent = @min(keep_recent, (window - reserve_capped) / 2),
     };
 }
 
@@ -36,9 +43,7 @@ pub fn limits(settings: Settings, model: *const models.Entry) struct { reserve: 
 /// whose context window is unknown.
 pub fn overLimit(settings: Settings, model: *const models.Entry, tokens: u64) bool {
     if (model.context_window == 0) return false;
-    const reserve = limits(settings, model).reserve;
-    if (reserve >= model.context_window) return true;
-    return tokens > model.context_window - reserve;
+    return tokens > model.context_window - limits(settings, model).reserve;
 }
 
 /// Rough token estimate per attached image when computing context size.
@@ -90,17 +95,17 @@ pub fn estimateAll(messages: []const Message) u64 {
 }
 
 /// Returns the split index in `history` for compaction: messages before it are
-/// summarized while messages from it onward stay intact (keeping at least
-/// `keep_recent` tokens and starting on a non-tool-result message). Returns
+/// summarized while messages from it onward stay intact (keeping at least one
+/// message and `keep_recent` tokens, and starting on a non-tool-result message). Returns
 /// null if only a prior summary precedes the cut.
 pub fn cut(history: []const Message, keep_recent: u64) ?usize {
     var kept: u64 = 0;
     var index = history.len;
-    while (index > 0 and kept < keep_recent) {
+    while (index > 0 and (kept < keep_recent or index == history.len)) {
         index -= 1;
         kept += estimate(history[index]);
     }
-    if (kept < keep_recent) return null;
+    if (kept < keep_recent or index == history.len) return null;
     while (index > 0 and history[index] == .tool_result) index -= 1;
     if (index == 0) return null;
     if (index == 1 and history[0] == .summary) return null;
@@ -164,6 +169,8 @@ test "a cut keeps at least the recent tokens and starts at a message that is not
     try testing.expectEqual(@as(?usize, 3), cut(&history, 210));
     // The first prompt is never kept alone: something must be before the cut.
     try testing.expectEqual(@as(?usize, 1), cut(&history, 400));
+    try testing.expectEqual(3, cut(&history, 0));
+    try testing.expectEqual(null, cut(&.{}, 0));
     try testing.expectEqual(@as(?usize, null), cut(&history, 600));
 }
 
@@ -182,6 +189,36 @@ test "per-model compaction limits override defaults while unknown window skips c
     try testing.expect(overLimit(settings, &model, 501));
     model.context_window = 0;
     try testing.expect(!overLimit(settings, &model, 1 << 40));
+}
+
+test "compaction leaves a context below the limit for every window size" {
+    for ([_]u32{ 1, 1000, 8192, 16384, 32768, 200_000 }) |window| {
+        const model: models.Entry = .{
+            .name = "m",
+            .id = "m",
+            .provider = "p",
+            .max_output = 0,
+            .context_window = window,
+            .compaction = .{ .reserve = 1 << 20, .keep_recent = 1 << 20 },
+        };
+        for ([_]models.Entry{ model, blk: {
+            var defaults = model;
+            defaults.compaction = .{};
+            break :blk defaults;
+        } }) |entry| {
+            try testing.expect(!overLimit(.{}, &entry, window / 2));
+            try testing.expect(!overLimit(.{}, &entry, limits(.{}, &entry).keep_recent));
+        }
+    }
+    const large: models.Entry = .{
+        .name = "m",
+        .id = "m",
+        .provider = "p",
+        .max_output = 0,
+        .context_window = 200_000,
+    };
+    try testing.expectEqual(16384, limits(.{}, &large).reserve);
+    try testing.expectEqual(20000, limits(.{}, &large).keep_recent);
 }
 
 test "a request adds what the user asked to the instructions" {

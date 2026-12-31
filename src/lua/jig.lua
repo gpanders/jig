@@ -719,7 +719,8 @@ jig.lua = {
 ---@field prompt? string Replaces the instructions that ask for the summary.
 
 ---When and how a summary takes the place of the older part of the
----conversation. A model can set its own `reserve` and `keep_recent`.
+---conversation. A model can set its own `reserve` and `keep_recent`. Jig lowers
+---both for a model with a small context window.
 ---@type jig.Compaction
 jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 

@@ -2907,10 +2907,12 @@ fn summarize(self: *Session, ctx: *TurnContext, why: Turn.Compaction) !bool {
     const comp = core.currentCompaction();
     const limits = compaction.limits(comp, now.entry);
     const at = compaction.cut(self.history_state.inner.history.items(.message), limits.keep_recent) orelse {
-        self.notify(
-            if (why == .manual) .info else .err,
-            "Nothing to compact: the conversation is not longer than what compaction keeps",
-        );
+        const text = "Nothing to compact: the conversation is not longer than what compaction keeps";
+        switch (why) {
+            .auto => {},
+            .overflow => self.notify(.err, text),
+            .manual => self.notify(.info, text),
+        }
         return false;
     };
     const writer = switch (core.summaryWriter(now)) {

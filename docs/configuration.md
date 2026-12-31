@@ -389,6 +389,8 @@ Compaction runs in three cases:
 | `thinking` | Session level | Thinking level used to write the summary. |
 | `prompt` | Built-in prompt | Custom instructions for writing the summary. |
 
+For a model with a small context window, Jig lowers both values: `reserve` to at most half of the window, and `keep_recent` to at most half of the rest.
+
 Override `reserve` or `keep_recent` per model:
 
 ```lua
