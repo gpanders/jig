@@ -114,7 +114,6 @@
   class:dragging
   role="presentation"
   style:transform={dragY > 0 ? `translateY(${dragY}px)` : undefined}
-  style:opacity={dragY > 0 ? Math.max(0.65, 1 - dragY / 280) : undefined}
   {@attach listen("touchstart", onTouchStart)}
   {@attach listen("touchmove", onTouchMove)}
   {@attach listen("touchend", onTouchEnd)}
@@ -207,7 +206,7 @@
     border-radius: 14px 14px 0 0;
     background: var(--panel);
     overflow: hidden;
-    transition: transform .18s ease-out, opacity .18s ease-out;
+    transition: transform .18s ease-out;
   }
   .completion-menu.dragging { transition: none; }
   :global([data-theme="warm"]) .completion-menu {
