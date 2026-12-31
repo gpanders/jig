@@ -160,18 +160,6 @@ const Scene = struct {
             .fill = if (neutral) .{ .ink = .surface, .alpha = 0.42 } else .{ .ink = ink, .alpha = 0.12 },
             .stroke = .{ .paint = .{ .ink = ink, .alpha = 0.86 }, .width = 1.4 * self.scale },
         });
-        if (!box.linked or shape == .diamond) return;
-        const inset = @min(rect.h * 0.2, 5 * self.scale);
-        const bar: PixelRect = .{
-            .x = rect.x + self.scale,
-            .y = rect.y + inset,
-            .w = 2.2 * self.scale,
-            .h = @max(2, rect.h - 2 * inset),
-        };
-        try self.add(.{
-            .steps = try self.rounded(bar, bar.w / 2, bar.w / 2),
-            .fill = .{ .ink = ink, .alpha = 0.92 },
-        });
     }
 
     fn addMarker(

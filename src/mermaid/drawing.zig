@@ -58,7 +58,6 @@ pub const Box = struct {
     rect: Rect,
     kind: Kind,
     role: Role = .normal,
-    linked: bool = false,
 
     pub const Kind = union(enum) {
         node: graph.Shape,
@@ -136,6 +135,13 @@ pub const Text = struct {
     first: Tone,
     rest: Tone = .{ .plain = .normal },
     backing: Backing = .none,
+    link: ?Link = null,
+
+    pub const Link = struct {
+        url: []const u8,
+        /// The box that opens the URL.
+        rect: Rect,
+    };
 
     pub const Backing = enum {
         none,

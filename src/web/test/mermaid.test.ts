@@ -41,6 +41,18 @@ test("the text of a diagram cannot add markup", () => {
   assert.doesNotMatch(svg!, /<img/);
 });
 
+test("a click statement makes a box with a safe URL a link", () => {
+  const draw = (click: string) => render(`flowchart LR\n  A[Parse] --> B\n  click A ${click}`)!;
+  for (const click of ['"https://example.com/a?b=1&c=2"', 'href "https://example.com/a?b=1&c=2" "Open" _blank']) {
+    const link = /<a href="https:\/\/example\.com\/a\?b=1&amp;c=2" target="_blank" rel="noopener noreferrer">(.*?)<\/a>/s.exec(draw(click));
+    assert.match(link![1], /^<rect .*fill="transparent"\/><text>.*>Parse<\/tspan><\/text>$/s);
+  }
+  for (const click of [
+    '"javascript:alert(1)"', '"JavaScript:alert(1)"', '"java\tscript:alert(1)"', '"\u0001javascript:alert(1)"', '"data:text/html,x"',
+    '"file:///etc/passwd"', 'callback "Tooltip"', 'call callback() "Tooltip"', '""',
+  ]) assert.doesNotMatch(draw(click), /<a /, click);
+});
+
 test("boxes grow with the measured width of their text", () => {
   const width = (svg: string | null) => Number(/width="([\d.]+)"/.exec(svg!)![1]);
   const source = "flowchart LR\n  A[漢字漢字漢字] --> B";

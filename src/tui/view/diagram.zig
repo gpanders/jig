@@ -84,6 +84,18 @@ pub const Diagram = struct {
             try line_art.draw(ctx.arena, &surface, &drawn, self.theme);
         }
 
+        for (drawn.texts) |text| {
+            const link = text.link orelse continue;
+            const target = try hyperlink(ctx.arena, link);
+            for (link.rect.row..@min(link.rect.bottom(), surf_h)) |row| {
+                for (link.rect.col..@min(link.rect.right(), surf_w)) |col| {
+                    var cell = surface.readCell(col, row);
+                    cell.link = target;
+                    surface.writeCell(@intCast(col), @intCast(row), cell);
+                }
+            }
+        }
+
         surface.children = try buildTextChildren(ctx, &drawn, self.theme, surf_w, surf_h);
         return surface;
     }
@@ -131,6 +143,15 @@ fn toneStyle(theme: *const Theme, tone: mermaid.drawing.Tone) vaxis.Style {
     };
 }
 
+/// The ID makes a terminal treat all cells of the box as one link.
+fn hyperlink(arena: Allocator, link: Text.Link) Allocator.Error!vaxis.Cell.Hyperlink {
+    const seed = @as(u64, link.rect.row) << 16 | link.rect.col;
+    return .{
+        .uri = link.url,
+        .params = try arena.print("id={x}", .{std.hash.Wyhash.hash(seed, link.url)}),
+    };
+}
+
 fn buildTextChildren(
     ctx: vxfw.DrawContext,
     drawn: *const Drawing,
@@ -152,12 +173,14 @@ fn buildTextChildren(
     var children = try ctx.arena.alloc(vxfw.SubSurface, specs.items.len);
     for (specs.items, 0..) |spec, i| {
         const text_box = try ctx.arena.create(LinesBox);
+        const linked: vaxis.Style = if (spec.link != null) theme.link else .{};
         text_box.* = .{
             .width = spec.rect.width,
             .height = spec.rect.height,
             .lines = spec.lines,
-            .first_style = toneStyle(theme, spec.first),
-            .rest_style = toneStyle(theme, spec.rest),
+            .first_style = themes.merge(toneStyle(theme, spec.first), linked),
+            .rest_style = themes.merge(toneStyle(theme, spec.rest), linked),
+            .link = if (spec.link) |link| try hyperlink(ctx.arena, link) else .{},
         };
         const region_widget = try selections.region(ctx.arena, spec.source, text_box.widget(), null);
         const child_ctx = ctx.withConstraints(
@@ -179,6 +202,7 @@ const LinesBox = struct {
     lines: []const []const u8,
     first_style: vaxis.Style,
     rest_style: vaxis.Style,
+    link: vaxis.Cell.Hyperlink,
 
     fn widget(self: *const LinesBox) vxfw.Widget {
         return .{
@@ -208,6 +232,7 @@ const LinesBox = struct {
                 surf.writeCell(col, @intCast(row_idx), .{
                     .char = .{ .grapheme = bytes, .width = @intCast(w) },
                     .style = style,
+                    .link = self.link,
                 });
                 col += w;
             }
@@ -325,6 +350,40 @@ test "Diagram underlay spans full diagram cells when canvas downscales pixels" {
     try testing.expect(entry.source.width < @as(u32, surf.size.width) * cell_size.width);
     try testing.expectEqual(surf.size.width, entry.cols);
     try testing.expectEqual(surf.size.height, entry.rows);
+}
+
+test "each cell of a box with a link opens the link, with or without an image" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var cache: canvas.Cache = .init(testing.allocator);
+    defer cache.deinit();
+    const source =
+        \\flowchart LR
+        \\  A[One] --> B[Two]
+        \\  click A "https://example.com"
+    ;
+    for ([_]Resources{ .{}, .{ .cache = &cache } }) |resources| {
+        const widget = (try parseWidget(arena.allocator(), source, .{}, &themes.default, resources)).?;
+        const surf = try widget.draw(.{
+            .arena = arena.allocator(),
+            .min = .{},
+            .max = .{ .width = 60 },
+            .cell_size = .{ .width = 10, .height = 20 },
+            .now = .{ .nanoseconds = 0 },
+        });
+        const parsed = (try mermaid.parse(arena.allocator(), source, .{})).?;
+        const drawn = try parsed.layout(arena.allocator(), 60, measureOf(.unicode));
+        const box = drawn.boxes[0].rect;
+        for (0..surf.size.height) |row| for (0..surf.size.width) |col| {
+            const inside = row >= box.row and row < box.bottom() and col >= box.col and col < box.right();
+            const cell = surf.readCell(col, row);
+            try testing.expectEqualStrings(if (inside) "https://example.com" else "", cell.link.uri);
+        };
+        const label = surf.children[0].surface;
+        const shown = if (label.children.len > 0) label.children[0].surface else label;
+        try testing.expectEqualStrings("https://example.com", shown.readCell(0, 0).link.uri);
+        try testing.expectEqual(themes.default.link.ul_style, shown.readCell(0, 0).style.ul_style);
+    }
 }
 
 test "each type of diagram has its texts as selection regions" {

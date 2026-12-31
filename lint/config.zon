@@ -6,7 +6,7 @@
             .{ .name = "base" },
             .{ .name = "protocol", .may_import = .{"base"} },
             .{ .name = "markdown", .may_import = .{"base"} },
-            .{ .name = "mermaid", .may_import = .{"protocol"} },
+            .{ .name = "mermaid", .may_import = .{ "base", "protocol" } },
             .{ .name = "net", .may_import = .{"base"} },
             .{ .name = "runtime", .may_import = .{ "base", "protocol" } },
             .{ .name = "providers", .may_import = .{ "base", "protocol", "net", "runtime" } },

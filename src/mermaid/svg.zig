@@ -24,6 +24,7 @@ pub fn write(
     );
     for (try scene.build(arena, drawn, cell)) |path| try writePath(out, path);
     for (drawn.texts) |text| {
+        if (text.link) |link| try writeLinkStart(out, link, cell);
         try out.writeAll("<text>");
         for (text.lines, 0..) |line, i| {
             const x = (@as(f32, @floatFromInt(text.rect.col)) + text.offset) * cell.width;
@@ -40,8 +41,25 @@ pub fn write(
             try out.writeAll(if (i + 1 < text.lines.len) "\n</tspan>" else "</tspan>");
         }
         try out.writeAll("</text>");
+        if (text.link != null) try out.writeAll("</a>");
     }
     try out.writeAll("</svg>");
+}
+
+/// Opens an `<a>` element that covers the box of `link`.
+fn writeLinkStart(out: *Writer, link: drawing.Text.Link, cell: scene.Cell) Writer.Error!void {
+    try out.writeAll("<a href=\"");
+    try writeEscaped(out, link.url);
+    try out.print(
+        "\" target=\"_blank\" rel=\"noopener noreferrer\">" ++
+            "<rect x=\"{f}\" y=\"{f}\" width=\"{f}\" height=\"{f}\" fill=\"transparent\"/>",
+        .{
+            number(@as(f32, @floatFromInt(link.rect.col)) * cell.width),
+            number(@as(f32, @floatFromInt(link.rect.row)) * cell.height),
+            number(@as(f32, @floatFromInt(link.rect.width)) * cell.width),
+            number(@as(f32, @floatFromInt(link.rect.height)) * cell.height),
+        },
+    );
 }
 
 fn writePath(out: *Writer, path: scene.Path) Writer.Error!void {

@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const urls = @import("../base/url.zig");
 const Role = @import("../protocol/content.zig").Role;
 const Head = @import("drawing.zig").Head;
 const lex = @import("lex.zig");
@@ -71,6 +72,7 @@ pub const Node = struct {
     shape: Shape = .rect,
     role: Role = .normal,
     group: ?u16 = null,
+    /// A URL that a browser can open safely.
     link: ?[]const u8 = null,
 };
 
@@ -307,9 +309,11 @@ pub const Builder = struct {
         const id = lex.firstWord(rest);
         const node = self.findNode(id) orelse return;
         var quoted = std.mem.splitScalar(u8, rest[id.len..], '"');
-        _ = quoted.next();
+        const kind = lex.trimSpace(quoted.first());
+        if (kind.len > 0 and !std.mem.eql(u8, kind, "href")) return;
         const link = quoted.next() orelse return;
-        if (link.len > 0 and quoted.next() != null) self.nodes.items[node].link = link;
+        if (link.len == 0 or quoted.next() == null) return;
+        if (!hasIgnoredByte(link) and urls.isSafe(link)) self.nodes.items[node].link = link;
     }
 
     /// Returns the graph, or null when it is empty or exceeds a limit. An edge
@@ -347,3 +351,9 @@ pub const Builder = struct {
         };
     }
 };
+
+/// Whether `url` has a byte that a browser ignores when it reads the scheme.
+fn hasIgnoredByte(url: []const u8) bool {
+    for (url) |byte| if (byte == ' ' or std.ascii.isControl(byte)) return true;
+    return false;
+}

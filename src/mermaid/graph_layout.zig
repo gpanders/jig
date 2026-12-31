@@ -311,7 +311,6 @@ const Layout = struct {
                 .rect = self.node_rects[index],
                 .kind = .{ .node = self.graph.nodes[index].shape },
                 .role = self.graph.nodes[index].role,
-                .linked = self.graph.nodes[index].link != null,
             },
             .group => |index| .{
                 .rect = self.group_rects[index],
@@ -362,6 +361,7 @@ const Layout = struct {
                 .source = try std.mem.join(arena, "\n", node.lines),
                 .first = if (node.shape == .note) .{ .plain = .normal } else .{ .strong = node.role },
                 .rest = .{ .plain = .normal },
+                .link = if (node.link) |target| .{ .url = target, .rect = box.rect } else null,
             });
         }
         for (self.graph.edges, self.label_lines, self.routes) |edge, lines, route| {

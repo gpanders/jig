@@ -22,6 +22,7 @@ const STYLE = `
   .diagram { overflow-x: auto; font: var(--code-size)/1.5 var(--mono); }
   svg { display: block; }
   text { white-space: pre; }
+  a tspan { text-decoration: underline; }
   .converted { overflow-x: auto; margin: 6px 0; user-select: none; -webkit-user-select: none; }
   .converted > pre { margin: 0; font: var(--code-size)/1.5 var(--mono); }
   img { display: block; max-width: 100%; }

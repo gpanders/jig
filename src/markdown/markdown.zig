@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const urls = @import("../base/url.zig");
 const helpers = @import("../testing.zig");
 const source = @import("source.zig");
 const Builder = source.Builder;
@@ -1995,7 +1996,7 @@ const Html = struct {
             .link => |link| try self.writeLink(link),
             .image => |image| {
                 const embedded = std.ascii.startsWithIgnoreCase(image.url, "data:image/");
-                if (!embedded and (!self.options.remote_images or !isSafe(image.url))) {
+                if (!embedded and (!self.options.remote_images or !urls.isSafe(image.url))) {
                     const url: []const Inline = &.{.{ .text = .{ .text = image.url, .pieces = &.{} } }};
                     const shown = if (image.content.len > 0) image.content else url;
                     if (self.in_link) {
@@ -2019,7 +2020,7 @@ const Html = struct {
     }
 
     fn writeLink(self: Html, link: Inline.Link) Allocator.Error!void {
-        if (!isSafe(link.url)) return self.writeInlines(link.content);
+        if (!urls.isSafe(link.url)) return self.writeInlines(link.content);
         try self.out.appendSlice(self.arena, "<a href=\"");
         try escape(self.arena, self.out, link.url);
         try self.out.append(self.arena, '"');
@@ -2056,15 +2057,6 @@ const Html = struct {
         try out.print(arena, "</{s}>", .{tag});
     }
 };
-
-/// Whether a browser can open `url` without running a script from it or
-/// reading a local file.
-fn isSafe(url: []const u8) bool {
-    for ([_][]const u8{ "javascript:", "vbscript:", "file:", "data:" }) |scheme| {
-        if (std.ascii.startsWithIgnoreCase(url, scheme)) return false;
-    }
-    return true;
-}
 
 fn escape(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
     for (text) |char| switch (char) {
