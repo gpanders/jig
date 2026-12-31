@@ -805,6 +805,7 @@ test {
     _ = @import("lua/extension.zig");
     _ = @import("lua/content.zig");
     _ = @import("lua/lua.zig");
+    _ = @import("lua/result.zig");
     _ = @import("lua/read.zig");
     _ = @import("lua/LuaActor.zig");
     _ = @import("providers/models.zig");

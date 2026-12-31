@@ -347,19 +347,20 @@ fn pushPart(state: State, arena: Allocator, part: Part) void {
         c.lua_setfield(state, -2, "bundle");
     }
     if (part.heading()) |title| {
-        pushTitle(state, title);
+        pushBlock(state, title);
         c.lua_setfield(state, -2, "title");
     }
 }
 
-fn pushTitle(state: State, title: content.Block) void {
-    const plain = for (title.runs) |run| {
+/// Pushes `block` as a `jig.Segment`: a string, or a list of spans.
+pub fn pushBlock(state: State, block: content.Block) void {
+    const plain = for (block.runs) |run| {
         if (!std.meta.eql(run.style, .{})) break false;
     } else true;
-    if (plain) return lua.pushString(state, title.text);
-    c.lua_createtable(state, @intCast(title.runs.len), 0);
-    for (title.runs, 1..) |run, number| {
-        lua_ui.pushSpan(state, .{ .text = title.slice(run), .style = run.style });
+    if (plain) return lua.pushString(state, block.text);
+    c.lua_createtable(state, @intCast(block.runs.len), 0);
+    for (block.runs, 1..) |run, number| {
+        lua_ui.pushSpan(state, .{ .text = block.slice(run), .style = run.style });
         c.lua_rawseti(state, -2, @intCast(number));
     }
 }

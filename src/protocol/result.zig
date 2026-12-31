@@ -7,6 +7,7 @@ const owned = @import("../base/owned.zig");
 const attachments = @import("attachments.zig");
 const content = @import("content.zig");
 const protocol = @import("protocol.zig");
+const fixtures = @import("testing.zig");
 
 /// The primary value of a result, for the model and for other readers.
 pub const ResultContent = union(enum) {
@@ -26,6 +27,24 @@ pub const ResultContent = union(enum) {
         /// One image.
         image: content.Image,
     };
+
+    /// Joins texts and images in order. Returns null for no items, text for
+    /// only text, an image for one image, and otherwise a sequence.
+    pub fn join(arena: Allocator, items: []const Item) Allocator.Error!?ResultContent {
+        var joined: std.ArrayList(Item) = .empty;
+        var text: std.ArrayList(u8) = .empty;
+        for (items) |item| switch (item) {
+            .text => |part| try text.appendSlice(arena, part),
+            .image => {
+                if (text.items.len > 0) try joined.append(arena, .{ .text = try text.toOwnedSlice(arena) });
+                try joined.append(arena, item);
+            },
+        };
+        if (joined.items.len == 0) return if (items.len == 0) null else .{ .text = text.items };
+        if (text.items.len > 0) try joined.append(arena, .{ .text = text.items });
+        if (joined.items.len == 1) return .{ .image = joined.items[0].image };
+        return .{ .sequence = joined.items };
+    }
 
     /// Returns the reason that the content is invalid, or null if it is valid.
     pub fn validate(self: ResultContent) ?[]const u8 {
@@ -188,42 +207,13 @@ fn writePresent(value: anytype, json: *std.json.Stringify) std.Io.Writer.Error!v
 
 const testing = std.testing;
 
-const png = "iVBORw0KGgoA/w==";
-
-const round_trips = [_][]const u8{
-    "{}",
-    "{\"content\":{\"text\":\"\"}}",
-    "{\"content\":{\"text\":\"{\\\"a\\\":1}\"}}",
-    "{\"content\":{\"json\":null}}",
-    "{\"content\":{\"json\":false}}",
-    "{\"content\":{\"json\":0}}",
-    "{\"content\":{\"json\":[]}}",
-    "{\"content\":{\"json\":[{\"text\":\"a\"},{\"text\":\"b\"}]}}",
-    "{\"content\":{\"json\":{\"image\":{\"media_type\":\"image/png\",\"data\":\"" ++ png ++ "\"}}}}",
-    "{\"content\":{\"image\":{\"media_type\":\"image/png\",\"data\":\"" ++ png ++ "\"}}}",
-    "{\"content\":{\"sequence\":[{\"text\":\"Before\"},{\"image\":{\"media_type\":\"image/png\",\"data\":\"" ++
-        png ++ "\"}},{\"text\":\"After\"}]}}",
-    "{\"details\":null}",
-    "{\"details\":false}",
-    "{\"details\":0}",
-    "{\"details\":\"\"}",
-    "{\"details\":{}}",
-    "{\"details\":[]}",
-    "{\"details\":{\"exit\":1,\"gone\":null}}",
-    "{\"presentation\":false}",
-    "{\"presentation\":{}}",
-    "{\"presentation\":{\"body\":[]}}",
-    "{\"presentation\":{\"icon\":\"search\",\"summary\":{\"text\":\"3 matches\",\"runs\":[{\"start\":0,\"len\":9}]}," ++
-        "\"body\":[{\"title\":{\"text\":\"a\",\"runs\":[{\"start\":0,\"len\":1}]},\"bundle\":{}," ++
-        "\"parts\":[{\"bundle\":{\"text/plain\":\"b\"}}]}]}}",
-    "{\"content\":{\"text\":\"a\"},\"details\":1,\"presentation\":false}",
-};
+const png = fixtures.result_png;
 
 test "a result keeps omitted, null, and false fields distinct in JSON" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    for (round_trips) |line| {
+    for (fixtures.results) |line| {
         const streamed = try std.json.parseFromSliceLeaky(Result, arena, line, .{});
         try testing.expectEqualStrings(line, try std.json.Stringify.valueAlloc(arena, streamed, .{}));
         const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
@@ -262,7 +252,7 @@ test "a result with an unknown content type or a wrong presentation is refused" 
 test "a copied result does not depend on the original" {
     const run = struct {
         fn run(gpa: Allocator) !void {
-            for (round_trips) |line| {
+            for (fixtures.results) |line| {
                 const copy = copy: {
                     const parsed = try std.json.parseFromSlice(Result, gpa, line, .{ .allocate = .alloc_always });
                     defer parsed.deinit();
@@ -299,4 +289,27 @@ test "content is invalid with an unsupported image, a JSON string, or empty or a
         .{ .sequence = &.{.{ .image = .{ .media_type = "audio/wav", .data = png } }} },
     };
     for (invalid) |value| try testing.expect(value.validate() != null);
+}
+
+test "joined text and images become the simplest content" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const image: ResultContent.Item = .{ .image = .{ .media_type = "image/png", .data = png } };
+    const image_json = "{\"image\":{\"media_type\":\"image/png\",\"data\":\"" ++ png ++ "\"}}";
+    const cases = [_]struct { []const ResultContent.Item, []const u8 }{
+        .{ &.{}, "null" },
+        .{ &.{.{ .text = "" }}, "{\"text\":\"\"}" },
+        .{ &.{ .{ .text = "a" }, .{ .text = "b" } }, "{\"text\":\"ab\"}" },
+        .{ &.{ .{ .text = "" }, image }, image_json },
+        .{
+            &.{ .{ .text = "a" }, .{ .text = "b" }, image, .{ .text = "" }, image, .{ .text = "c" } },
+            "{\"sequence\":[{\"text\":\"ab\"}," ++ image_json ++ "," ++ image_json ++ ",{\"text\":\"c\"}]}",
+        },
+    };
+    for (cases) |case| {
+        const joined = try ResultContent.join(arena, case[0]);
+        if (joined) |content_value| try testing.expectEqual(null, content_value.validate());
+        try testing.expectEqualStrings(case[1], try std.json.Stringify.valueAlloc(arena, joined, .{}));
+    }
 }

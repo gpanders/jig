@@ -1,8 +1,42 @@
-//! Protocol test helpers: blocking event log and message state predicates.
+//! Protocol test helpers: blocking event log, message state predicates, and
+//! result fixtures.
 
 const std = @import("std");
 
 const protocol = @import("protocol.zig");
+
+/// A PNG signature, a zero byte, and a byte that is not valid UTF-8, in Base64.
+pub const result_png = "iVBORw0KGgoA/w==";
+
+/// Results as JSON, in the form that a result is written.
+pub const results = [_][]const u8{
+    "{}",
+    "{\"content\":{\"text\":\"\"}}",
+    "{\"content\":{\"text\":\"{\\\"a\\\":1}\"}}",
+    "{\"content\":{\"json\":null}}",
+    "{\"content\":{\"json\":false}}",
+    "{\"content\":{\"json\":0}}",
+    "{\"content\":{\"json\":[]}}",
+    "{\"content\":{\"json\":[{\"text\":\"a\"},{\"text\":\"b\"}]}}",
+    "{\"content\":{\"json\":{\"image\":{\"media_type\":\"image/png\",\"data\":\"" ++ result_png ++ "\"}}}}",
+    "{\"content\":{\"image\":{\"media_type\":\"image/png\",\"data\":\"" ++ result_png ++ "\"}}}",
+    "{\"content\":{\"sequence\":[{\"text\":\"Before\"},{\"image\":{\"media_type\":\"image/png\",\"data\":\"" ++
+        result_png ++ "\"}},{\"text\":\"After\"}]}}",
+    "{\"details\":null}",
+    "{\"details\":false}",
+    "{\"details\":0}",
+    "{\"details\":\"\"}",
+    "{\"details\":{}}",
+    "{\"details\":[]}",
+    "{\"details\":{\"exit\":1,\"gone\":null}}",
+    "{\"presentation\":false}",
+    "{\"presentation\":{}}",
+    "{\"presentation\":{\"body\":[]}}",
+    "{\"presentation\":{\"icon\":\"search\",\"summary\":{\"text\":\"3 matches\",\"runs\":[{\"start\":0,\"len\":9}]}," ++
+        "\"body\":[{\"title\":{\"text\":\"a\",\"runs\":[{\"start\":0,\"len\":1}]},\"bundle\":{}," ++
+        "\"parts\":[{\"bundle\":{\"text/plain\":\"b\"}}]}]}}",
+    "{\"content\":{\"text\":\"a\"},\"details\":1,\"presentation\":false}",
+};
 
 /// How long a test waits for an event before it fails.
 const event_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };

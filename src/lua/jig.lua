@@ -1118,6 +1118,16 @@ function Media:bytes() end
 ---@return jig.Media
 function jig.content.image(bytes) end
 
+---@class jig.Presentation How UIs show a value. UIs derive each omitted field from the content.
+---@field icon? string Icon name or raw SVG.
+---@field summary? jig.Segment One-line summary.
+---@field body? jig.Body Shown when the value is expanded.
+
+---@class jig.Result The result of a tool. Every field is optional. Jig reserves the name `job`.
+---@field content? jig.Content Primary value. Omit it if there is none.
+---@field details? any JSON value that is not shown and not sent to the model. `jig.json.null` is an explicit null.
+---@field presentation? jig.Presentation|false How UIs show the result. `false` hides it.
+
 ---Iterates over the items of content. A string is one `"text"` item, an image is one `"image"` item, and any other JSON value, such as an array, is one `"json"` item. A sequence has an item for each text and image. `nil` has no items.
 ---@param content jig.Content?
 ---@return fun(): ("text"|"image"|"json")?, any

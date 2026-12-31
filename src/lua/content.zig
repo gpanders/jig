@@ -111,8 +111,8 @@ pub const Media = struct {
 pub const Sequence = struct {
     const meta = "jig.ContentSequence";
 
-    /// Replaces the list on top of the stack with a sequence of its items.
-    fn wrap(state: State) void {
+    /// Replaces the list of valid items on top of the stack with a sequence.
+    pub fn wrap(state: State) void {
         _ = c.lua_newuserdatauv(state, 0, 1);
         c.lua_rotate(state, -2, 1);
         _ = c.lua_setiuservalue(state, -2, 1);
