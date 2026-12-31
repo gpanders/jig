@@ -39,6 +39,7 @@ const searching = @import("search.zig");
 const ui_spinner = @import("spinner.zig");
 const syntax = @import("text/syntax.zig");
 const transcripts = @import("transcript.zig");
+const view_box = @import("view/box.zig");
 const dialog_view = @import("view/dialog.zig");
 const Dialogs = dialog_view.Dialogs;
 const gutters = @import("view/gutter.zig");
@@ -4303,23 +4304,7 @@ pub const Tui = struct {
         }
     }
 
-    const WheelTarget = union(enum) {
-        tool: usize,
-        attachment: transcript_view.AttachmentPlace,
-
-        fn eql(a: WheelTarget, b: WheelTarget) bool {
-            return switch (a) {
-                .tool => |ai| switch (b) {
-                    .tool => |bi| ai == bi,
-                    .attachment => false,
-                },
-                .attachment => |ap| switch (b) {
-                    .tool => false,
-                    .attachment => |bp| ap.eql(bp),
-                },
-            };
-        }
-    };
+    const WheelTarget = view_box.Target;
 
     fn wheelCall(self: *Tui, mouse: vaxis.Mouse, only: ?WheelTarget, rows: u8) !?WheelTarget {
         if (mouse.row < 0 or mouse.col < 0) return null;
@@ -4327,13 +4312,8 @@ pub const Tui = struct {
         defer hits.deinit(self.gpa);
         try self.screen.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
         for (hits.items) |hit| {
-            const target: WheelTarget = if (view_tool.callOf(hit.widget, rows)) |index|
-                .{ .tool = index }
-            else if (transcript_view.attachmentBoxOf(hit.widget, rows)) |place|
-                .{ .attachment = place }
-            else
-                continue;
-            if (only) |wanted| if (!target.eql(wanted)) return null;
+            const target = view_box.ScrollBox.wheelTarget(hit.widget, rows) orelse continue;
+            if (only) |wanted| if (!std.meta.eql(target, wanted)) return null;
             self.ctx.consume_event = false;
             try hit.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, hit) });
             return if (self.ctx.consume_event) target else null;

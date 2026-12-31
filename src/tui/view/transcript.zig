@@ -1443,24 +1443,7 @@ const Item = struct {
     }
 };
 
-/// Identifies a user prompt attachment row inside a transcript.
-pub const AttachmentPlace = struct {
-    index: usize,
-    att_index: usize,
-
-    pub fn eql(a: AttachmentPlace, b: AttachmentPlace) bool {
-        return a.index == b.index and a.att_index == b.att_index;
-    }
-};
-
-/// Returns the attachment place when `widget_in` is an open user attachment box
-/// that the mouse wheel scrolls.
-pub fn attachmentBoxOf(widget_in: vxfw.Widget, rows: u8) ?AttachmentPlace {
-    if (widget_in.drawFn != UserAttachmentBox.typeErasedDrawFn) return null;
-    const box: *UserAttachmentBox = @ptrCast(@alignCast(widget_in.userdata));
-    box.wheel_rows = rows;
-    return box.place;
-}
+const AttachmentPlace = view_box.AttachmentPlace;
 
 const UserAttachmentRow = struct {
     transcript: *transcripts.Transcript,
@@ -1505,6 +1488,11 @@ const UserAttachmentRow = struct {
 
         const box = try ctx.arena.create(UserAttachmentBox);
         box.* = .{
+            .viewport = .{
+                .transcript = self.transcript,
+                .target = .{ .attachment = self.place },
+                .scroll = self.att.scroll,
+            },
             .transcript = self.transcript,
             .place = self.place,
             .att = self.att,
@@ -1692,46 +1680,8 @@ const UserAttachmentBox = struct {
     diagrams: ?*mermaid_canvas.Cache,
     conversions: ?*Conversions,
     palette: *const vaxis.Palette,
-    max: u32 = 0,
-    wheel_rows: u8 = mouse_view.wheel_scroll.amount,
+    viewport: view_box.ScrollBox,
     taller: bool = false,
-    visible: u16 = 0,
-    start: u16 = 1,
-
-    fn widget(self: *const UserAttachmentBox) vxfw.Widget {
-        return .{
-            .userdata = @constCast(self),
-            .drawFn = typeErasedDrawFn,
-            .eventHandler = typeErasedEventHandler,
-        };
-    }
-
-    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *UserAttachmentBox = @ptrCast(@alignCast(ptr));
-        return self.draw(ctx);
-    }
-
-    fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *const UserAttachmentBox = @ptrCast(@alignCast(ptr));
-        const mouse = switch (event) {
-            .mouse => |m| m,
-            else => return,
-        };
-        if (self.max == 0) return;
-        const items = self.transcript.items.items;
-        if (self.place.index >= items.len or items[self.place.index] != .user) return;
-        const user = &items[self.place.index].user;
-        if (self.place.att_index >= user.attachments.len) return;
-        const now = @min(user.attachments[self.place.att_index].scroll, self.max);
-        const next: u32 = switch (mouse.button) {
-            .wheel_up => now -| self.wheel_rows,
-            .wheel_down => @min(now +| self.wheel_rows, self.max),
-            else => return,
-        };
-        if (next == now) return;
-        _ = self.transcript.scrollUserAttachment(self.place.index, self.place.att_index, next);
-        ctx.consumeAndRedraw();
-    }
 
     fn rawClick(self: *UserAttachmentBox, _: *vxfw.EventContext) !void {
         self.transcript.toggleUserAttachmentRaw(self.place.index, self.place.att_index);
@@ -1750,69 +1700,26 @@ const UserAttachmentBox = struct {
         self.transcript.markUserAttachmentCopied(self.place.index, self.place.att_index);
     }
 
-    fn draw(self: *UserAttachmentBox, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    pub fn draw(self: *UserAttachmentBox, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const width = ctx.max.width orelse ctx.min.width;
-        if (width <= view_box.columns) return vxfw.Surface.empty(self.widget());
+        if (width <= view_box.columns) return vxfw.Surface.empty(self.viewport.widget(UserAttachmentBox));
         const inner = width - view_box.columns;
         const body = try self.layoutBody(ctx, inner);
         const cap: u16 = if (self.rows == 0) view_box.max_height else self.rows;
         self.taller = self.rows > 0 and body.size.height > cap;
         const requested = if (self.full) body.size.height else @min(body.size.height, cap);
-        const visible = @min(requested, view_box.max_height -| 2);
-        const height = body.size.height;
-        self.visible = visible;
-        self.max = height -| visible;
-        self.start = 1;
-        const scroll: u16 = @intCast(@min(self.att.scroll, self.max));
         const style = self.theme.decoration;
-        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 10);
-        children.appendAssumeCapacity(.{
-            .origin = .{ .row = 0, .col = 0 },
-            .surface = try view_box.line(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style),
-        });
-        if (visible > 0) {
-            children.appendAssumeCapacity(.{
-                .origin = .{ .row = 1, .col = 0 },
-                .surface = try view_box.leftBorder(ctx.arena, visible, style),
-            });
-        }
-        const clipped = try ctx.arena.dupe(vxfw.SubSurface, &.{
-            .{ .origin = .{ .row = -@as(i17, scroll), .col = 1 }, .surface = body },
-        });
-        children.appendAssumeCapacity(.{
-            .origin = .{ .row = 1, .col = 1 },
-            .surface = selections.clip(.{ .width = width - 2, .height = visible }, clipped),
-        });
-        const strip_col = width - 1 - view_box.strip_columns;
-        const strip = try vxfw.Surface.init(
-            ctx.arena,
-            view_box.decoration,
-            .{ .width = view_box.strip_columns, .height = visible },
-        );
-        children.appendAssumeCapacity(.{ .origin = .{ .row = 1, .col = strip_col }, .surface = strip });
-        children.appendAssumeCapacity(.{
-            .origin = .{ .row = 1, .col = width - 1 },
-            .surface = try view_box.rightBorder(
-                ctx,
-                visible,
-                height,
-                scroll,
-                self.max,
-                self.theme,
-                self.icons,
-                self.palette,
-                style,
-            ),
-        });
+        var children = try view_box.ScrollBox.begin(ctx.arena, width, style);
+        _ = try self.viewport.bodyRows(ctx, &children, body, 1, requested, self.theme, self.icons, self.palette, false);
+        const visible = self.viewport.visible;
         if (visible > 0 and self.att.raw_text.len > 0) {
-            children.appendAssumeCapacity(try self.drawCopyButton(ctx, strip_col));
+            children.appendAssumeCapacity(try self.drawCopyButton(ctx, width - 1 - view_box.strip_columns));
         }
-        const bot_line = try view_box.line(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style);
-        children.appendAssumeCapacity(.{ .origin = .{ .row = 1 + visible, .col = 0 }, .surface = bot_line });
+        const bot_line = try self.viewport.finish(ctx.arena, &children, style);
         try self.drawFooter(ctx, &children, bot_line, 1 + visible);
         return .{
             .size = .{ .width = width, .height = visible + 2 },
-            .widget = self.widget(),
+            .widget = self.viewport.widget(UserAttachmentBox),
             .buffer = &.{},
             .children = children.items,
         };
@@ -4562,8 +4469,13 @@ test "expanded user file attachment uses bounded scroll box, full toggle, and re
     try clamped.hitTest(gpa, &hits, .{ .row = 5, .col = 10 });
     var found_place: ?AttachmentPlace = null;
     for (hits.items) |hit| {
-        if (attachmentBoxOf(hit.widget, 2)) |place| {
+        const target = view_box.ScrollBox.wheelTarget(hit.widget, 2) orelse continue;
+        if (target == .attachment) {
+            const place = target.attachment;
             found_place = place;
+            const box = view_box.ScrollBox.from(hit.widget) orelse return error.MissingScrollBox;
+            try testing.expectEqual(4, box.visible);
+            try testing.expectEqual(0, box.scroll);
             var wheel_ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = arena, .cmds = .empty, .redraw = false };
             try hit.widget.handleEvent(&wheel_ctx, .{
                 .mouse = .{ .row = 0, .col = 0, .button = .wheel_down, .mods = .{}, .type = .press },

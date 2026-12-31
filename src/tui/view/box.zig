@@ -9,7 +9,10 @@ const vxfw = vaxis.vxfw;
 const content = @import("../../protocol/content.zig");
 const Block = content.Block;
 const tui_icons = @import("../icons.zig");
+const transcripts = @import("../transcript.zig");
 const CopyButton = @import("copy_button.zig");
+const mouse_view = @import("mouse.zig");
+const selections = @import("selection.zig");
 const view_text = @import("text.zig");
 const themes = @import("theme.zig");
 const Theme = themes.Theme;
@@ -247,3 +250,217 @@ test "fit, oneLine, and diffBg preserve widths, run bounds, and distinct tints" 
     try testing.expect(tints.removed == .rgb);
     try testing.expect(!std.meta.eql(tints.added, tints.removed));
 }
+
+pub const AttachmentPlace = struct {
+    index: usize,
+    att_index: usize,
+};
+
+pub const Target = union(enum) {
+    tool: usize,
+    attachment: AttachmentPlace,
+};
+
+pub const ScrollBox = struct {
+    transcript: ?*transcripts.Transcript = null,
+    target: ?Target = null,
+    scroll: u32 = 0,
+    max: u32 = 0,
+    visible: u16 = 0,
+    start: u16 = 1,
+    wheel_rows: u8 = mouse_view.wheel_scroll.amount,
+
+    pub fn widget(self: *ScrollBox, comptime Owner: type) vxfw.Widget {
+        return .{
+            .userdata = self,
+            .drawFn = struct {
+                fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+                    const box: *ScrollBox = @ptrCast(@alignCast(ptr));
+                    const owner: *Owner = @fieldParentPtr("viewport", box);
+                    return owner.draw(ctx);
+                }
+            }.draw,
+            .eventHandler = handle,
+        };
+    }
+
+    pub fn from(w: vxfw.Widget) ?*ScrollBox {
+        if (w.eventHandler != handle) return null;
+        return @ptrCast(@alignCast(w.userdata));
+    }
+
+    pub fn wheelTarget(w: vxfw.Widget, rows: u8) ?Target {
+        const box = from(w) orelse return null;
+        box.wheel_rows = rows;
+        return box.target;
+    }
+
+    fn handle(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *const ScrollBox = @ptrCast(@alignCast(ptr));
+        if (event != .mouse or self.max == 0) return;
+        const transcript = self.transcript orelse return;
+        const items = transcript.items.items;
+        const target = self.target orelse return;
+        const current, const running = switch (target) {
+            .tool => |index| blk: {
+                if (index >= items.len or items[index] != .tool) return;
+                const tool = items[index].tool;
+                break :blk .{ tool.scroll, tool.state == .running };
+            },
+            .attachment => |place| blk: {
+                if (place.index >= items.len or items[place.index] != .user) return;
+                const attachments = items[place.index].user.attachments;
+                if (place.att_index >= attachments.len) return;
+                break :blk .{ attachments[place.att_index].scroll, false };
+            },
+        };
+        const now = @min(current, self.max);
+        const next: u32 = switch (event.mouse.button) {
+            .wheel_up => now -| self.wheel_rows,
+            .wheel_down => if (running and now +| self.wheel_rows >= self.max)
+                std.math.maxInt(u32)
+            else
+                @min(now +| self.wheel_rows, self.max),
+            else => return,
+        };
+        if (next == current or (next == now and !running)) return;
+        switch (target) {
+            .tool => |index| items[index].tool.scroll = next,
+            .attachment => |place| _ = transcript.scrollUserAttachment(place.index, place.att_index, next),
+        }
+        ctx.consumeAndRedraw();
+    }
+
+    pub fn begin(
+        arena: std.mem.Allocator,
+        width: u16,
+        style: vaxis.Style,
+    ) std.mem.Allocator.Error!std.ArrayList(vxfw.SubSurface) {
+        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(arena, 15);
+        const top_line = try line(arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style);
+        children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = top_line });
+        return children;
+    }
+
+    pub fn bodyRows(
+        self: *ScrollBox,
+        ctx: vxfw.DrawContext,
+        children: *std.ArrayList(vxfw.SubSurface),
+        body: vxfw.Surface,
+        row: u16,
+        requested_visible: u16,
+        theme: *const Theme,
+        icons: ?*tui_icons.Icons,
+        palette: *const vaxis.Palette,
+        tint: bool,
+    ) std.mem.Allocator.Error!vaxis.Color {
+        const width = children.items[0].surface.size.width;
+        const strip_col = width - 1 - strip_columns;
+        const style = theme.decoration;
+        const visible = @min(requested_visible, max_height -| (row + 1));
+        const height = body.size.height;
+        self.visible = visible;
+        self.max = height -| visible;
+        const scroll: u16 = @intCast(@min(self.scroll, self.max));
+        const clipped = try ctx.arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = -@as(i17, scroll), .col = 1 }, .surface = body },
+        });
+        self.start = row;
+        if (visible > 0) {
+            const left_side = try leftBorder(ctx.arena, visible, style);
+            children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 0 }, .surface = left_side });
+        }
+        var strip = try vxfw.Surface.init(
+            ctx.arena,
+            decoration,
+            .{ .width = strip_columns, .height = visible },
+        );
+        const bar = try rightBorder(
+            ctx,
+            visible,
+            height,
+            scroll,
+            self.max,
+            theme,
+            icons,
+            palette,
+            style,
+        );
+        if (tint) try paintDiffMargins(
+            ctx.arena,
+            children,
+            body,
+            scroll,
+            visible,
+            row,
+            diffBg(theme, palette),
+            &strip,
+        );
+        children.appendAssumeCapacity(.{
+            .origin = .{ .row = row, .col = 1 },
+            .surface = selections.clip(.{ .width = width - 2, .height = visible }, clipped),
+        });
+        children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = strip_col }, .surface = strip });
+        children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = width - 1 }, .surface = bar });
+        return if (visible > 0) strip.buffer[0].style.bg else .default;
+    }
+
+    pub fn finish(
+        self: *const ScrollBox,
+        arena: std.mem.Allocator,
+        children: *std.ArrayList(vxfw.SubSurface),
+        style: vaxis.Style,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const width = children.items[0].surface.size.width;
+        const bot_line = try line(arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style);
+        children.appendAssumeCapacity(.{
+            .origin = .{ .row = self.start + self.visible, .col = 0 },
+            .surface = bot_line,
+        });
+        return bot_line;
+    }
+
+    fn paintDiffMargins(
+        arena: std.mem.Allocator,
+        out: *std.ArrayList(vxfw.SubSurface),
+        body: vxfw.Surface,
+        scroll: u16,
+        visible: u16,
+        row: u16,
+        diff_bg: view_text.DiffBg,
+        strip: *vxfw.Surface,
+    ) std.mem.Allocator.Error!void {
+        if (visible == 0) return;
+        var has_tint = false;
+        var left = try vxfw.Surface.init(arena, decoration, .{ .width = 1, .height = visible });
+        for (0..visible) |r| {
+            const body_row = scroll + @as(u16, @intCast(r));
+            const cell = surfaceCellAt(body, 0, body_row) orelse continue;
+            const is_diff = std.meta.eql(cell.style.bg, diff_bg.added) or
+                std.meta.eql(cell.style.bg, diff_bg.removed);
+            if (!is_diff) continue;
+            has_tint = true;
+            left.buffer[r] = .{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .bg = cell.style.bg } };
+            for (strip.buffer[r * strip_columns ..][0..strip_columns]) |*blank| {
+                blank.style.bg = cell.style.bg;
+            }
+        }
+        if (has_tint) out.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 1 }, .surface = left });
+    }
+
+    fn surfaceCellAt(surface: vxfw.Surface, col: u16, row: u16) ?vaxis.Cell {
+        if (col >= surface.size.width or row >= surface.size.height) return null;
+        var found: ?vaxis.Cell = null;
+        if (surface.buffer.len > 0) {
+            const idx = @as(usize, row) * surface.size.width + col;
+            if (idx < surface.buffer.len) found = surface.buffer[idx];
+        }
+        for (surface.children) |child| {
+            const rx = @as(i32, col) - child.origin.col;
+            const ry = @as(i32, row) - child.origin.row;
+            if (rx < 0 or ry < 0) continue;
+            if (surfaceCellAt(child.surface, @intCast(rx), @intCast(ry))) |inner| found = inner;
+        }
+        return found;
+    }
+};

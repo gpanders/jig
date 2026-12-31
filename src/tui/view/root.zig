@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
+const attachments = @import("../../protocol/attachments.zig");
 const content = @import("../../protocol/content.zig");
 const protocol = @import("../../protocol/protocol.zig");
 const clipboard = @import("../clipboard.zig");
@@ -18,6 +19,7 @@ const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
 const transcripts = @import("../transcript.zig");
 const view_body = @import("body.zig");
+const ScrollBox = @import("box.zig").ScrollBox;
 const dialog_view = @import("dialog.zig");
 const gutters = @import("gutter.zig");
 const Info = @import("Info.zig");
@@ -31,7 +33,6 @@ const selections = @import("selection.zig");
 const Fixture = @import("testing.zig").Fixture;
 const view_text = @import("text.zig");
 const themes = @import("theme.zig");
-const view_tool = @import("tool.zig");
 const transcript_view = @import("transcript.zig");
 
 /// The prompt text area: the wrapped editor rows that fit between the prompt
@@ -130,8 +131,30 @@ const Shown = struct {
     col: i32,
     height: i32,
     width: u16,
-    /// The box of an open call that scrolls.
-    box: ?Box = null,
+    boxes: []const Box = &.{},
+
+    fn wholeRow(self: Shown, local: i32, col: u16) struct { i32, u16 } {
+        var offset: i32 = 0;
+        for (self.boxes) |box| {
+            if (local <= box.top + box.rows + 1) {
+                const row, const column = box.wholeRow(local, col);
+                return .{ row + offset, column };
+            }
+            offset += @intCast(box.max);
+        }
+        return .{ local + offset, col };
+    }
+
+    fn shownRow(self: Shown, whole: i32, col: u16) struct { i32, u16 } {
+        var local = whole;
+        for (self.boxes) |box| {
+            if (local <= box.top + box.rows + 1 + @as(i32, @intCast(box.max))) {
+                return box.shownRow(local, col);
+            }
+            local -= @intCast(box.max);
+        }
+        return .{ local, col };
+    }
 };
 
 /// A section of an item's body and its row on the screen.
@@ -142,8 +165,7 @@ const Held = struct {
     row: i32,
 };
 
-/// Visible bounds of a scrolled tool box: top row within the item and visible
-/// body row range.
+/// Position and visible rows of a tool or attachment box within an item.
 const Box = struct {
     top: i32,
     scroll: u32,
@@ -204,7 +226,12 @@ fn collectShown(
     if (transcript_view.indexOf(surface)) |index| {
         if (surface.size.height == 0) return;
         const items = transcript.items.items;
-        const open_call = index < items.len and items[index] == .tool and items[index].tool.open;
+        var boxes: std.ArrayList(Box) = .empty;
+        if (index < items.len) switch (items[index]) {
+            .tool => |tool| if (tool.open) try collectBoxes(arena, surface, 0, &boxes),
+            .user => |user| if (user.attachments.len > 0) try collectBoxes(arena, surface, 0, &boxes),
+            else => {},
+        };
         try out.append(arena, .{
             .surface = surface,
             .index = index,
@@ -212,7 +239,7 @@ fn collectShown(
             .col = col,
             .height = surface.size.height,
             .width = surface.size.width,
-            .box = if (open_call) boxOf(surface, 0) else null,
+            .boxes = boxes.items,
         });
         return;
     }
@@ -221,12 +248,17 @@ fn collectShown(
     }
 }
 
-fn boxOf(surface: vxfw.Surface, row: i32) ?Box {
-    if (view_tool.scrolledOf(surface)) |scrolled| {
-        return .{ .top = row + scrolled.top, .scroll = scrolled.scroll, .max = scrolled.max, .rows = scrolled.rows };
+fn collectBoxes(arena: std.mem.Allocator, surface: vxfw.Surface, row: i32, boxes: *std.ArrayList(Box)) !void {
+    if (ScrollBox.from(surface.widget)) |box| {
+        if (box.max > 0) try boxes.append(arena, .{
+            .top = row + box.start - 1,
+            .scroll = @min(box.scroll, box.max),
+            .max = box.max,
+            .rows = box.visible,
+        });
+        return;
     }
-    for (surface.children) |child| if (boxOf(child.surface, row + child.origin.row)) |found| return found;
-    return null;
+    for (surface.children) |child| try collectBoxes(arena, child.surface, row + child.origin.row, boxes);
 }
 
 /// Maps a screen coordinate to a transcript position, clamping above to the
@@ -237,14 +269,11 @@ fn spotAt(shown: []const Shown, point: selections.Point) ?Spot {
     for (shown) |item| {
         if (point.row >= item.row + item.height) continue;
         const local = point.row - item.row;
-        const row, const col = if (item.box) |box| box.wholeRow(local, point.col) else .{ local, point.col };
+        const row, const col = item.wholeRow(local, point.col);
         return .{ .item = item.index, .row = row, .col = col };
     }
     const last = shown[shown.len - 1];
-    const row, const col = if (last.box) |box|
-        box.wholeRow(last.height - 1, std.math.maxInt(u16))
-    else
-        .{ last.height - 1, std.math.maxInt(u16) };
+    const row, const col = last.wholeRow(last.height - 1, std.math.maxInt(u16));
     return .{ .item = last.index, .row = row, .col = col };
 }
 
@@ -254,7 +283,7 @@ fn pointOf(shown: []const Shown, spot: Spot) ?selections.Point {
     if (shown.len == 0) return null;
     for (shown) |item| {
         if (item.index != spot.item) continue;
-        const row, const col = if (item.box) |box| box.shownRow(spot.row, spot.col) else .{ spot.row, spot.col };
+        const row, const col = item.shownRow(spot.row, spot.col);
         return .{ .row = item.row + row, .col = col };
     }
     if (spot.item < shown[0].index) return .{ .row = shown[0].row - 1, .col = 0 };
@@ -2152,7 +2181,7 @@ pub const View = struct {
                 const wanted = if (row < clip.top) clip.top else clip.bottom - 1;
                 switch (self.builder.transcript.items.items[item.index]) {
                     .tool => |tool| {
-                        const now = if (item.box) |box| box.scroll else tool.scroll;
+                        const now = if (item.boxes.len > 0) item.boxes[0].scroll else tool.scroll;
                         tool.scroll = @intCast(@max(@as(i64, now) + row - wanted, 0));
                     },
                     else => {},
@@ -2320,7 +2349,7 @@ pub const View = struct {
             if (shownItems(arena_state.allocator(), surface, transcript)) |shown| {
                 for (shown) |item| {
                     if (item.index == focused.index) {
-                        if (item.box) |box| max_scroll = box.max;
+                        if (item.boxes.len > 0) max_scroll = item.boxes[0].max;
                         break;
                     }
                 }
@@ -3562,6 +3591,69 @@ test "the text regions of a drawn transcript come in the order of their rows" {
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 30, .col = 9, .button = .left, .mods = .{}, .type = .drag } });
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 30, .col = 9, .button = .left, .mods = .{}, .type = .release } });
     try testing.expect(std.mem.find(u8, copiedText(&ctx, 0), "after") != null);
+}
+
+test "selection accounts for hidden rows across two attachment boxes" {
+    const item: Shown = .{
+        .surface = undefined,
+        .index = 0,
+        .row = 0,
+        .col = 0,
+        .width = 40,
+        .height = 18,
+        .boxes = &.{
+            .{ .top = 2, .rows = 3, .scroll = 1, .max = 4 },
+            .{ .top = 9, .rows = 3, .scroll = 2, .max = 5 },
+        },
+    };
+    for ([_]struct { i32, i32 }{ .{ 11, 17 }, .{ 15, 24 } }) |case| {
+        const row, const col = item.wholeRow(case[0], 6);
+        try testing.expectEqual(case[1], row);
+        const local, const column = item.shownRow(row, col);
+        try testing.expectEqual(case[0], local);
+        try testing.expectEqual(6, column);
+    }
+}
+
+test "selection copies the visible rows of a scrolled attachment" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 14, 40);
+    defer draw_state.deinit();
+    var look = draw_state.view.look;
+    look.open_call_rows = 3;
+    draw_state.setLook(look);
+    const payloads = try testing.allocator.dupe(attachments.AttachmentPayload, &.{
+        .{ .reference = .{
+            .provider = try testing.allocator.dupe(u8, "file"),
+            .value = try testing.allocator.dupe(u8, "notes.txt"),
+            .display = try testing.allocator.dupe(u8, "@notes.txt"),
+            .content = .{ .text = try testing.allocator.dupe(u8, "one\ntwo\nthree\nfour\nfive\nsix") },
+            .mime = try testing.allocator.dupe(u8, "text/plain"),
+            .summary = .{ .text = try testing.allocator.dupe(u8, "6 lines") },
+        } },
+    });
+    try draw_state.transcript.addUser(.{
+        .text = try testing.allocator.dupe(u8, "check @notes.txt"),
+        .payloads = payloads,
+    }, false);
+    draw_state.transcript.toggleUserAttachment(0, 0);
+
+    try testing.expect(draw_state.transcript.scrollUserAttachment(0, 0, 2));
+    try draw_state.redraw();
+
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    defer clearCommands(&ctx);
+    const root = draw_state.view.widget();
+    var mouse: vaxis.Mouse = .{ .row = 4, .col = 2, .button = .left, .mods = .{ .ctrl = true }, .type = .press };
+    try root.captureEvent(&ctx, .{ .mouse = mouse });
+    mouse.row = 5;
+    mouse.col = 15;
+    mouse.type = .drag;
+    try root.captureEvent(&ctx, .{ .mouse = mouse });
+    mouse.type = .release;
+    try root.captureEvent(&ctx, .{ .mouse = mouse });
+    try testing.expectEqualStrings("three\nfour", copiedText(&ctx, 0));
 }
 
 test "ctrl and alt drags select text in a scrolled tool call" {
