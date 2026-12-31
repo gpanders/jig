@@ -105,7 +105,7 @@ pub const CoreEnd = struct {
 
     /// Where the core sends its messages. A message is on its way to the client
     /// when `send` returns.
-    pub fn sink(self: *CoreEnd) protocol.Sink(protocol.Delivery, .blocking) {
+    pub fn sink(self: *CoreEnd) protocol.Sink(protocol.Delivery) {
         return .{ .ctx = self, .sendFn = send };
     }
 
@@ -221,7 +221,7 @@ pub const CoreEnd = struct {
     pub fn serve(
         self: *CoreEnd,
         in: *Io.Reader,
-        core: protocol.Sink(Request, .blocking),
+        core: protocol.Sink(Request),
     ) ServeError!void {
         if (self.held) |request| {
             self.held = null;
@@ -257,7 +257,7 @@ pub const CoreEnd = struct {
         self: *CoreEnd,
         text: []const u8,
         in: *Io.Reader,
-        core: protocol.Sink(Request, .blocking),
+        core: protocol.Sink(Request),
     ) ServeError!bool {
         if (text.len == 0) {
             return false;
@@ -282,7 +282,7 @@ pub const CoreEnd = struct {
         request: Request,
         text: []const u8,
         in: *Io.Reader,
-        core: protocol.Sink(Request, .blocking),
+        core: protocol.Sink(Request),
     ) ServeError!bool {
         const is_restart = request.method == .restart and request.method.restart.mode != .cancel;
         const settles = is_restart or request.method == .stop;
@@ -352,7 +352,7 @@ pub const CoreEnd = struct {
     pub fn serveUntilHangup(
         self: *CoreEnd,
         in: *Io.Reader,
-        core: protocol.Sink(Request, .blocking),
+        core: protocol.Sink(Request),
     ) (ServeError || error{ConcurrencyUnavailable})!void {
         {
             const guard = self.state.lock(self.io);
@@ -459,7 +459,7 @@ pub const CoreEnd = struct {
         guard.broadcast(self.io);
     }
 
-    fn serveThenEnd(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request, .blocking)) ServeError!void {
+    fn serveThenEnd(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request)) ServeError!void {
         defer self.readerStopped();
         return self.serve(in, core);
     }
@@ -539,7 +539,7 @@ pub const ClientEnd = struct {
     /// Request sink for the client. Once `send` returns true, the request is in
     /// flight and receives exactly one response. Rejects requests after `pump`
     /// exits. Call from one task at a time.
-    pub fn sink(self: *ClientEnd) protocol.Sink(Request, .blocking) {
+    pub fn sink(self: *ClientEnd) protocol.Sink(Request) {
         return .{ .ctx = self, .sendFn = send };
     }
 
@@ -561,7 +561,7 @@ pub const ClientEnd = struct {
         return false;
     }
 
-    pub fn pump(self: *ClientEnd, in: *Io.Reader, client: protocol.Sink(protocol.Delivery, .blocking)) ReadError!void {
+    pub fn pump(self: *ClientEnd, in: *Io.Reader, client: protocol.Sink(protocol.Delivery)) ReadError!void {
         defer {
             const guard = self.state.lock(self.io);
             defer guard.unlock(self.io);
@@ -755,7 +755,7 @@ fn refuseRequest(_: *anyopaque, _: Request) bool {
 const HangingCore = struct {
     hangup: Hangup,
 
-    fn sink(self: *HangingCore) protocol.Sink(Request, .blocking) {
+    fn sink(self: *HangingCore) protocol.Sink(Request) {
         return .{ .ctx = self, .sendFn = send };
     }
 
@@ -1123,7 +1123,7 @@ pub const TestLink = struct {
     }
 
     /// Starts the task that reads `client_in` and passes its messages to `client`.
-    pub fn pump(self: *TestLink, client: protocol.Sink(protocol.Delivery, .blocking)) !void {
+    pub fn pump(self: *TestLink, client: protocol.Sink(protocol.Delivery)) !void {
         self.pumping = try self.io.concurrent(ClientEnd.pump, .{
             &self.client_end,
             &self.client_in.interface,

@@ -95,7 +95,7 @@ pub const Connection = struct {
     /// Where the client sends its requests. `send` waits while the core's inbox
     /// is full. It returns false when the core stopped or the task was
     /// canceled. The cancelation stays pending.
-    pub fn requests(self: *Connection) protocol.Sink(protocol.Request, .blocking) {
+    pub fn requests(self: *Connection) protocol.Sink(protocol.Request) {
         return .{ .ctx = self, .sendFn = send };
     }
 

@@ -43,7 +43,7 @@ const agent_tree = @import("tree.zig");
 const Turn = @import("Turn.zig");
 const Vars = @import("Vars.zig");
 
-const ClientSink = protocol.Sink(protocol.Message, .blocking);
+const ClientSink = protocol.Sink(protocol.Message);
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const Peer = connection.Peer;

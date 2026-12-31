@@ -38,8 +38,8 @@ pub const Child = struct {
     in_buffer: [4096]u8,
     out_buffer: [4096]u8,
     end: remote.ClientEnd,
-    client: protocol.Sink(protocol.Delivery, .blocking),
-    ended: protocol.Sink([]const u8, .blocking),
+    client: protocol.Sink(protocol.Delivery),
+    ended: protocol.Sink([]const u8),
     errors: Tail,
     listening: Io.Future(void),
     reading: Io.Future(void),
@@ -70,8 +70,8 @@ pub const Child = struct {
         argv: []const []const u8,
         cwd: std.process.Child.Cwd,
         environ: ?*const std.process.Environ.Map,
-        client: protocol.Sink(protocol.Delivery, .blocking),
-        ended: protocol.Sink([]const u8, .blocking),
+        client: protocol.Sink(protocol.Delivery),
+        ended: protocol.Sink([]const u8),
     ) !*Child {
         const self = try gpa.create(Child);
         errdefer gpa.destroy(self);
@@ -106,8 +106,8 @@ pub const Child = struct {
         gpa: Allocator,
         io: Io,
         connection: Io.net.Stream,
-        client: protocol.Sink(protocol.Delivery, .blocking),
-        ended: protocol.Sink([]const u8, .blocking),
+        client: protocol.Sink(protocol.Delivery),
+        ended: protocol.Sink([]const u8),
     ) !*Child {
         const self = gpa.create(Child) catch |err| {
             connection.close(io);
@@ -180,8 +180,8 @@ pub const Child = struct {
         process: std.process.Child,
         connection: Io.net.Stream,
         stderr: ?Io.File,
-        client: protocol.Sink(protocol.Delivery, .blocking),
-        ended: protocol.Sink([]const u8, .blocking),
+        client: protocol.Sink(protocol.Delivery),
+        ended: protocol.Sink([]const u8),
     ) !void {
         self.* = .{
             .gpa = gpa,
@@ -217,7 +217,7 @@ pub const Child = struct {
     }
 
     /// Request sink for the client. Call from one task at a time; invalid after `stop`.
-    pub fn sink(self: *Child) protocol.Sink(Request, .blocking) {
+    pub fn sink(self: *Child) protocol.Sink(Request) {
         return self.end.sink();
     }
 
@@ -509,7 +509,7 @@ fn promptFor(messages: *Messages, text: []const u8) !@FieldType(Request.Method, 
 
 /// Waits for the attach response, subscribes to and replays the root agent
 /// with ids outside the normal request sequence, and waits for `replay_ended`.
-fn subscribeRoot(core: protocol.Sink(Request, .blocking), messages: *Messages) !void {
+fn subscribeRoot(core: protocol.Sink(Request), messages: *Messages) !void {
     const id = try rootId(messages);
     const ends = messages.count(.replay_ended);
     const sub: Request.Method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, id) } };
@@ -589,7 +589,7 @@ const Ending = struct {
         self.* = undefined;
     }
 
-    fn sink(self: *Ending) protocol.Sink([]const u8, .blocking) {
+    fn sink(self: *Ending) protocol.Sink([]const u8) {
         return .{ .ctx = self, .sendFn = send };
     }
 

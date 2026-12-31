@@ -88,11 +88,11 @@ const SessionSlot = struct {
         }
     }
 
-    fn deliverySink(self: *SessionSlot) protocol.Sink(protocol.Delivery, .blocking) {
+    fn deliverySink(self: *SessionSlot) protocol.Sink(protocol.Delivery) {
         return .{ .ctx = self, .sendFn = forwardDelivery };
     }
 
-    fn endSink(self: *SessionSlot) protocol.Sink([]const u8, .blocking) {
+    fn endSink(self: *SessionSlot) protocol.Sink([]const u8) {
         return .{ .ctx = self, .sendFn = forwardEnd };
     }
 

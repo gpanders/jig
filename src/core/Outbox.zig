@@ -22,7 +22,7 @@ const Locked = @import("../base/locked.zig").Locked;
 const protocol = @import("../protocol/protocol.zig");
 const Message = protocol.Message;
 
-pub const ClientSink = protocol.Sink(protocol.Delivery, .blocking);
+pub const ClientSink = protocol.Sink(protocol.Delivery);
 const assert = std.debug.assert;
 
 const Outbox = @This();

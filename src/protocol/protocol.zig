@@ -1766,18 +1766,10 @@ pub fn outputTail(output: []const u8, max: usize) usize {
     return start;
 }
 
-/// Blocking contract for `Sink.send`.
-pub const SinkMode = enum {
-    /// `send` may block until the receiver consumes the message.
-    blocking,
-    /// `send` never blocks; returns false immediately if the receiver cannot accept.
-    nonblocking,
-};
-
-/// Message sink for type `T`. `send` takes ownership of the message and
-/// returns true. If the receiver is gone or rejects it, `send` returns false
-/// and the sender must free the message.
-pub fn Sink(comptime T: type, comptime mode: SinkMode) type {
+/// Message sink for type `T`. `send` can block until the receiver takes the
+/// message. It takes ownership of the message and returns true. If the receiver
+/// is gone or rejects it, `send` returns false and the sender must free the message.
+pub fn Sink(comptime T: type) type {
     return struct {
         ctx: *anyopaque,
         sendFn: *const fn (ctx: *anyopaque, message: T) bool,
@@ -1791,36 +1783,10 @@ pub fn Sink(comptime T: type, comptime mode: SinkMode) type {
         pub fn eql(self: Self, other: Self) bool {
             return self.ctx == other.ctx and self.sendFn == other.sendFn;
         }
-
-        /// Widens a nonblocking sink to a blocking sink type.
-        pub fn mayBlock(self: Self) Sink(T, .blocking) {
-            if (mode != .nonblocking) @compileError("this sink may wait already");
-            return .{ .ctx = self.ctx, .sendFn = self.sendFn };
-        }
     };
 }
 
 const testing = std.testing;
-
-const Counter = struct {
-    taken: usize = 0,
-
-    fn send(ctx: *anyopaque, _: u8) bool {
-        const self: *Counter = @ptrCast(@alignCast(ctx));
-        self.taken += 1;
-        return true;
-    }
-};
-
-test "a sink that never waits can stand where a sink that may wait is taken, and reaches the same receiver" {
-    comptime std.debug.assert(Sink(u8, .blocking) != Sink(u8, .nonblocking));
-    var counter: Counter = .{};
-    const quick: Sink(u8, .nonblocking) = .{ .ctx = &counter, .sendFn = Counter.send };
-    const any: Sink(u8, .blocking) = quick.mayBlock();
-    try testing.expect(any.send(1));
-    try testing.expect(quick.send(2));
-    try testing.expectEqual(2, counter.taken);
-}
 
 test "a namespaced tool's protocol name has a dot in place of its first double underscore" {
     const cases = [_][2][]const u8{

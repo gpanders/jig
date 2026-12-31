@@ -71,7 +71,7 @@ pub const cache = @import("cache.zig");
 pub const DeliverySink = Outbox.ClientSink;
 pub const Surfaces = @import("Surfaces.zig");
 
-pub const ClientSink = protocol.Sink(protocol.Message, .blocking);
+pub const ClientSink = protocol.Sink(protocol.Message);
 
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
@@ -35373,7 +35373,7 @@ test "prompt_send.audio, voice medium, and transcription choices" {
 
     const sendCall = struct {
         fn run(
-            sink: protocol.Sink(Request, .blocking),
+            sink: protocol.Sink(Request),
             events: *EventLog,
             id: *protocol.RequestId,
             seen: *usize,

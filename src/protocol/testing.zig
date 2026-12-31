@@ -137,7 +137,7 @@ pub fn EventLog(comptime T: type) type {
         }
 
         /// A sink of deliveries that keeps each event's agent in `agents`.
-        pub fn deliveries(self: *Self) protocol.Sink(protocol.Delivery, .blocking) {
+        pub fn deliveries(self: *Self) protocol.Sink(protocol.Delivery) {
             comptime std.debug.assert(T == protocol.Message);
             return .{ .ctx = self, .sendFn = sendDelivery };
         }
@@ -147,12 +147,7 @@ pub fn EventLog(comptime T: type) type {
             self.agents.clearRetainingCapacity();
         }
 
-        pub fn sink(self: *Self) protocol.Sink(T, .blocking) {
-            return self.nonblockingSink().mayBlock();
-        }
-
-        /// The sink of the log, where a sink that never waits is taken.
-        pub fn nonblockingSink(self: *Self) protocol.Sink(T, .nonblocking) {
+        pub fn sink(self: *Self) protocol.Sink(T) {
             return .{ .ctx = self, .sendFn = send };
         }
 

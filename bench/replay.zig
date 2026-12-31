@@ -159,7 +159,7 @@ const Core = struct {
         self.* = undefined;
     }
 
-    fn sink(self: *Core) protocol.Sink(protocol.Request, .blocking) {
+    fn sink(self: *Core) protocol.Sink(protocol.Request) {
         return .{ .ctx = self, .sendFn = keep };
     }
 

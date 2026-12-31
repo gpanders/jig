@@ -42,7 +42,7 @@ const ToolCall = provider.ToolCall;
 const assert = std.debug.assert;
 
 const Session = @This();
-const ClientSink = protocol.Sink(protocol.Message, .blocking);
+const ClientSink = protocol.Sink(protocol.Message);
 
 /// How long a request waits for the tools of servers that still connect.
 const tools_wait: std.Io.Duration = .fromSeconds(5);
