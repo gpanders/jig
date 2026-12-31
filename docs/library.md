@@ -297,7 +297,7 @@ A task from `ctx.async.start(fn)` continues after the callback returns. Use it f
 - An error in the task shows a notice, unless a callback is waiting for the task.
 - Any callback can wait for the task. Interrupting that callback ends the wait but not the task.
 - `ctx.tools` of the tool call that started the task does not work in the task.
-- Each task runs under the hook CPU budget. At most 256 tasks can run at once.
+- A task can use 10 seconds of Lua execution time between two waits. At most 256 tasks can run at once.
 
 ### Tasks in scripts
 

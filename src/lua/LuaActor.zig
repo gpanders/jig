@@ -62,6 +62,29 @@ pub const Kind = enum {
     }
 };
 
+/// Memory for a request without a bounded lifetime. An allocation stays valid
+/// until the second time that the request resumes after a wait.
+pub const RotatingMemory = struct {
+    arenas: [2]std.heap.ArenaAllocator,
+    current: u1 = 0,
+
+    pub fn init(gpa: Allocator) RotatingMemory {
+        return .{ .arenas = .{ .init(gpa), .init(gpa) } };
+    }
+
+    pub fn deinit(self: *RotatingMemory) void {
+        for (&self.arenas) |*arena| arena.deinit();
+        self.* = undefined;
+    }
+
+    fn rotate(self: *RotatingMemory) Allocator {
+        self.current ^= 1;
+        const arena = &self.arenas[self.current];
+        _ = arena.reset(.{ .retain_with_limit = 64 * 1024 });
+        return arena.allocator();
+    }
+};
+
 /// Unit of Lua work executed on its own coroutine thread. Owned by the caller
 /// until `done` is set (or until `ended` runs for `post`).
 pub const Request = struct {
@@ -81,6 +104,8 @@ pub const Request = struct {
     abort: ?*const Latch = null,
     /// Arena used to allocate `failure`.
     arena: Allocator,
+    /// Provides `arena` when set.
+    memory: ?RotatingMemory = null,
     /// Error message and traceback if the request failed.
     failure: ?[]const u8 = null,
     /// Stop reason if execution was interrupted or timed out, even if Lua caught the error.
@@ -89,8 +114,9 @@ pub const Request = struct {
     cancel: Latch = .{},
     done: Io.Event = .unset,
 
-    /// Whether a cancel ends this root request's waits with an error, as for a
-    /// child request.
+    /// Whether this root request is a background task. A cancel ends its waits
+    /// with an error, as for a child request. The time budget of the request and
+    /// its children starts again after each wait.
     is_task: bool = false,
     /// Whether another request waited for this one when it ended.
     awaited: bool = false,
@@ -731,6 +757,8 @@ fn proceedWith(self: *LuaActor, request: *Request, args: c_int) void {
     assert(request.phase == .running);
     assert(self.running == null);
     self.running = request;
+    if (request.root().is_task) request.used = .zero;
+    if (request.memory) |*memory| request.arena = memory.rotate();
     const started: Io.Timestamp = .now(self.io, .awake);
     self.vm.abort = request.abort;
     self.vm.cancel = &request.cancel;

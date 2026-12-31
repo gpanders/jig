@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const Latch = @import("../base/Latch.zig");
+const owned = @import("../base/owned.zig");
 const attachments = @import("../protocol/attachments.zig");
 const protocol = @import("../protocol/protocol.zig");
 const ui_status = @import("../protocol/status.zig");
@@ -753,27 +754,33 @@ const Stream = struct {
 /// A command whose output goes to Lua functions while it runs.
 const Streaming = struct {
     host: *Host,
-    command: *CommandRun,
+    command: CommandRun,
     stream: Stream,
     task: ?std.Io.Future(void) = null,
     chunk: ?Stream.Chunk = null,
+    memory: std.heap.ArenaAllocator,
     owned: Host.Job.Owned = .{ .end = end },
     wait: LuaActor.Wait,
 
     const functions_at = 3;
 
     fn start(state: State, host: *Host, command: *CommandRun, receives: [2]bool) c_int {
-        const self = command.arena.create(Streaming) catch outOfMemory(state);
+        const self = host.gpa.create(Streaming) catch outOfMemory(state);
         self.* = .{
             .host = host,
-            .command = command,
+            .command = command.*,
             .stream = .{ .receives = receives },
+            .memory = .init(host.gpa),
             .wait = .{ .ctx = self, .run = next },
         };
-        self.stream.chunks = .init(&self.stream.buffer);
-        command.stream = &self.stream;
-        self.task = host.io.concurrent(run, .{ self, host.io }) catch |err| return fail(state, command.argv[0], err);
         host.own(&self.owned);
+        self.command.keepInputs(self.memory.allocator()) catch outOfMemory(state);
+        self.stream.chunks = .init(&self.stream.buffer);
+        self.command.stream = &self.stream;
+        self.task = host.io.concurrent(run, .{ self, host.io }) catch |err| {
+            self.finish();
+            return fail(state, command.argv[0], err);
+        };
         return self.waitNext(state);
     }
 
@@ -789,11 +796,17 @@ const Streaming = struct {
         }
     }
 
-    fn end(owned: *Host.Job.Owned, io: std.Io) void {
-        const self: *Streaming = @alignCast(@fieldParentPtr("owned", owned));
-        self.stream.stop.set(io);
-        self.awaitTask(io);
-        self.command.outcome.clear(self.command.gpa);
+    fn end(work: *Host.Job.Owned, io: std.Io) void {
+        const self: *Streaming = @alignCast(@fieldParentPtr("owned", work));
+        const gpa = self.host.gpa;
+        stopTask(self, io);
+        self.memory.deinit();
+        gpa.destroy(self);
+    }
+
+    fn finish(self: *Streaming) void {
+        self.host.disown(&self.owned);
+        end(&self.owned, self.host.io);
     }
 
     /// Runs on another task while Lua waits.
@@ -839,8 +852,11 @@ const Streaming = struct {
         return self.waitNext(state);
     }
 
-    fn raiseError(state_or_null: ?State, _: c_int, _: c.lua_KContext) callconv(.c) c_int {
-        return c.lua_error(state_or_null orelse return 0);
+    fn raiseError(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const self: *Streaming = @ptrFromInt(@as(usize, @intCast(context)));
+        self.finish();
+        return c.lua_error(state);
     }
 
     /// Pushes the function for the next chunk and its text. False when the
@@ -855,7 +871,9 @@ const Streaming = struct {
 
     fn push(self: *Streaming, state: State) c_int {
         self.awaitTask(self.host.io);
-        return self.command.push(state);
+        const results = self.command.push(state);
+        self.finish();
+        return results;
     }
 };
 
@@ -900,6 +918,19 @@ const CommandRun = struct {
     fn run(ctx: *anyopaque, io: std.Io) void {
         const self: *CommandRun = @ptrCast(@alignCast(ctx));
         self.outcome = self.execute(io);
+    }
+
+    /// Copies the inputs to `arena`, which must outlive the command.
+    fn keepInputs(self: *CommandRun, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
+        self.arena = arena;
+        self.argv = try owned.dupe(arena, self.argv);
+        self.cwd = try arena.dupe(u8, self.cwd);
+        self.input = try arena.dupe(u8, self.input);
+        if (self.environ) |environ| {
+            const copy = try arena.create(std.process.Environ.Map);
+            copy.* = try environ.clone(arena);
+            self.environ = copy;
+        }
     }
 
     fn execute(self: *const CommandRun, io: std.Io) Outcome {

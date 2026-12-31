@@ -7,6 +7,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
+const CountingAllocator = @import("../base/CountingAllocator.zig");
 const Latch = @import("../base/Latch.zig");
 const Locked = @import("../base/locked.zig").Locked;
 const owned = @import("../base/owned.zig");
@@ -351,6 +352,7 @@ pub const Host = struct {
                 if (self.request.abort) |flag| flag.unlisten(self.host.io, &self.abort_listener);
                 run.watched.deinit(self.host.gpa);
             }
+            if (self.request.memory) |*memory| memory.deinit();
             self.scratch.deinit();
             self.* = undefined;
         }
@@ -388,6 +390,24 @@ pub const Host = struct {
         const work: *Job = @fieldParentPtr("request", request);
         work.own(owned_work);
         if (request.is_task) request.teardown = TaskRun.teardown;
+    }
+
+    /// Detaches finished background work from the currently executing request.
+    pub fn disown(self: *Host, owned_work: *Job.Owned) void {
+        const request = self.lua_actor.running orelse return;
+        var link = if (request.parent != null) blk: {
+            const task: *ChildTask = @fieldParentPtr("request", request);
+            break :blk &task.owned;
+        } else blk: {
+            const work: *Job = @fieldParentPtr("request", request);
+            break :blk &work.owned;
+        };
+        while (link.*) |work| : (link = &work.next) {
+            if (work != owned_work) continue;
+            link.* = work.next;
+            work.next = null;
+            return;
+        }
     }
 
     /// Runs non-yielding `body` synchronously on `lua_actor`.
@@ -3903,8 +3923,18 @@ const SpawnHold = struct {
     host: *Host,
     agent: []const u8,
 
+    fn create(host: *Host, agent: []const u8) Allocator.Error!*SpawnHold {
+        const self = try host.gpa.create(SpawnHold);
+        errdefer host.gpa.destroy(self);
+        self.* = .{ .host = host, .agent = try host.gpa.dupe(u8, agent) };
+        return self;
+    }
+
     fn end(ptr: *Host.Job.Owned, _: Io) void {
         const self: *SpawnHold = @fieldParentPtr("owned", ptr);
+        const gpa = self.host.gpa;
+        defer gpa.destroy(self);
+        defer gpa.free(self.agent);
         const release = self.host.core.release orelse return;
         release(self.host.core.ctx, self.agent);
     }
@@ -3919,10 +3949,12 @@ fn ctxSpawn(state_or_null: ?State) callconv(.c) c_int {
     const request = lua.read(state, SpawnFields, arena, 1, .{ .call = "ctx.spawn" }).request(state, arena);
     const caller = lua.string(state, c.lua_upvalueindex(2));
     const spawn_fn = host.core.spawn orelse return pushFailure(state, "not spawned: no agent runs");
-    const hold = arena.create(SpawnHold) catch outOfMemory(state);
     return switch (spawn_fn(host.core.ctx, arena, caller, request)) {
         .ok => |started| {
-            hold.* = .{ .host = host, .agent = started.agent };
+            const hold = SpawnHold.create(host, started.agent) catch {
+                if (host.core.release) |release| release(host.core.ctx, started.agent);
+                outOfMemory(state);
+            };
             host.own(&hold.owned);
             c.lua_createtable(state, 0, 1);
             lua.pushString(state, started.agent);
@@ -4436,13 +4468,15 @@ fn jigHistory(state_or_null: ?State) callconv(.c) c_int {
             return 2;
         };
         if (!host.lua_actor.canWait(state)) lua.raise(state, "jig.history: cannot wait here", .{});
-        const run = job_arena.create(HistorySubtreeRun) catch outOfMemory(state);
+        const query = library.historyQuery(job_arena, opts, null, false) catch outOfMemory(state);
+        const run = host.gpa.create(HistorySubtreeRun) catch outOfMemory(state);
         run.* = .{
+            .host = host,
             .ctx = host.core.ctx,
             .read_subtree = read_subtree,
             .scratch = .init(host.gpa),
             .agent = opts.agent,
-            .query = library.historyQuery(job_arena, opts, null, false) catch outOfMemory(state),
+            .query = query,
             .abort = host.vm.abort,
             .cancel = host.vm.cancel,
             .wait = .{ .ctx = run, .run = HistorySubtreeRun.run },
@@ -4491,14 +4525,12 @@ fn jigHistory(state_or_null: ?State) callconv(.c) c_int {
 
 fn finishedHistorySubtree(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
     const run: *HistorySubtreeRun = @ptrFromInt(@as(usize, @intCast(context)));
-    const state = state_or_null orelse {
-        run.deinitScratch();
-        return 0;
-    };
+    const state = state_or_null orelse return 0;
     return run.push(state);
 }
 
 const HistorySubtreeRun = struct {
+    host: *Host,
     ctx: *anyopaque,
     read_subtree: *const fn (
         ctx: *anyopaque,
@@ -4509,7 +4541,6 @@ const HistorySubtreeRun = struct {
         cancel: ?*const Latch,
     ) Host.CoreHooks.HistoryError!?Journal.HistoryPage,
     scratch: std.heap.ArenaAllocator,
-    freed: bool = false,
     agent: ?[]const u8,
     query: Journal.HistoryQuery,
     abort: ?*const Latch,
@@ -4518,15 +4549,20 @@ const HistorySubtreeRun = struct {
     wait: LuaActor.Wait,
     owned: Host.Job.Owned,
 
-    fn deinitScratch(self: *HistorySubtreeRun) void {
-        if (self.freed) return;
-        self.freed = true;
+    fn destroy(self: *HistorySubtreeRun) void {
+        const gpa = self.host.gpa;
         self.scratch.deinit();
+        gpa.destroy(self);
+    }
+
+    fn finish(self: *HistorySubtreeRun) void {
+        self.host.disown(&self.owned);
+        self.destroy();
     }
 
     fn finishOwned(work: *Host.Job.Owned, _: Io) void {
         const self: *HistorySubtreeRun = @fieldParentPtr("owned", work);
-        self.deinitScratch();
+        self.destroy();
     }
 
     fn run(ctx: *anyopaque, _: Io) void {
@@ -4543,7 +4579,7 @@ const HistorySubtreeRun = struct {
 
     fn push(self: *HistorySubtreeRun, state: State) c_int {
         const maybe_page = self.result catch |err| {
-            self.deinitScratch();
+            self.finish();
             switch (err) {
                 error.OutOfMemory => outOfMemory(state),
                 error.ReadFailed => lua.raise(state, "jig.history: cannot read session history", .{}),
@@ -4551,11 +4587,12 @@ const HistorySubtreeRun = struct {
             }
         };
         const page = maybe_page orelse {
-            self.deinitScratch();
-            return pushMissingAgent(state, self.agent);
+            const agent = self.agent;
+            self.finish();
+            return pushMissingAgent(state, agent);
         };
         library.pushHistoryPage(state, self.scratch.allocator(), page);
-        self.deinitScratch();
+        self.finish();
         return 2;
     }
 };
@@ -9322,6 +9359,7 @@ const ChildTask = struct {
         self.parent_cancel.unlisten(io, &self.on_parent_cancel);
         if (self.parent_abort) |abort| abort.unlisten(io, &self.on_parent_abort);
         self.task.settle();
+        if (request.memory) |*memory| memory.deinit();
         self.scratch.deinit();
     }
 };
@@ -9458,6 +9496,7 @@ fn asyncStart(state_or_null: ?State) callconv(.c) c_int {
         .parent_abort = parent.abort,
     };
     child.request.arena = child.scratch.allocator();
+    if (parent.root().is_task) child.request.memory = .init(host.gpa);
     handle.task = &child.task;
     child.on_parent_cancel = .{ .latch = &child.request.cancel };
     child.parent_cancel.listen(host.io, &child.on_parent_cancel);
@@ -9515,6 +9554,7 @@ fn createTask(host: *Host, owner: ?[]const u8, ud_ref: c_int) Allocator.Error!*H
     task.* = .{ .host = host, .request = &posted.work.request, .kind = .owned, .ud_ref = ud_ref };
     posted.work.blocks_agent = false;
     posted.work.request.is_task = true;
+    posted.work.request.memory = .init(host.gpa);
     posted.run = .{ .task = .{ .host = host, .task = task, .agent_id = agent_id, .arena = arena } };
     return posted;
 }
@@ -9686,9 +9726,13 @@ pub const TestHost = struct {
     made: registry.Registry = undefined,
 
     pub fn init(self: *TestHost, io: Io, options: Options) !void {
+        try self.initWith(testing.allocator, io, options);
+    }
+
+    fn initWith(self: *TestHost, gpa: Allocator, io: Io, options: Options) !void {
         self.arena_state = .init(testing.allocator);
         self.builder = try .init(self.arena_state.allocator());
-        self.host = try Host.create(testing.allocator, io, &self.builder, options);
+        self.host = try Host.create(gpa, io, &self.builder, options);
         self.host.vm.hook_cost = .fromMicroseconds(10);
         self.host.startBackground();
         self.dir = try .init(io);
@@ -11898,7 +11942,6 @@ test "step_start does not parse or encode untouched tool schemas" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        const CountingAllocator = @import("../base/CountingAllocator.zig");
 
         var t: TestHost = undefined;
         try t.init(io, .{});
@@ -20840,7 +20883,7 @@ const TestNoticeWaiter = struct {
         const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
         const deadline: Io.Clock.Timestamp = .{
-            .raw = Io.Timestamp.now(self.io, .awake).addDuration(.fromSeconds(5)),
+            .raw = Io.Timestamp.now(self.io, .awake).addDuration(.fromSeconds(120)),
             .clock = .awake,
         };
         while (guard.value.infos < target) {
@@ -21346,6 +21389,113 @@ test "a task from ctx.async.start continues after its callback returns, with a n
         try waiter.waitInfos(1);
         try t.loadClean("assert(table.concat(order, ' ') == 'hook start end')");
     }
+}
+
+test "a task can use 10 seconds of Lua time between two waits" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.vm.hook_cost = .fromMilliseconds(100);
+        var waiter: TestNoticeWaiter = .{ .io = io };
+        t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+
+        try t.loadClean(
+            \\jig.after(0, function(ctx)
+            \\  local function work(seconds)
+            \\    local start = jig.time.monotonic()
+            \\    while jig.time.monotonic() - start < seconds do end
+            \\  end
+            \\  ctx.async.start(function()
+            \\    for _ = 1, 3 do
+            \\      work(6)
+            \\      jig.time.sleep(0.01)
+            \\    end
+            \\    ctx.async.all(function()
+            \\      for _ = 1, 3 do
+            \\        work(6)
+            \\        jig.time.sleep(0.01)
+            \\      end
+            \\    end)
+            \\    local ok, err = ctx.async.start(function() work(20) end):wait()
+            \\    assert(not ok and err:find("timed out"), err)
+            \\    jig.notify("finished")
+            \\  end)
+            \\end)
+        );
+        try waiter.waitInfos(1);
+    }
+}
+
+test "the memory of a task does not grow with the number of its waits" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var counting: CountingAllocator = .init(testing.allocator);
+        var t: TestHost = undefined;
+        try t.initWith(counting.allocator(), io, .{});
+        defer t.deinit();
+        var waiter: TestNoticeWaiter = .{ .io = io };
+        t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+
+        try t.loadClean(
+            \\jig.after(0, function(ctx)
+            \\  local text = jig.json.encode(string.rep("x", 100000))
+            \\  local function work()
+            \\    for _ = 1, 100 do
+            \\      assert(#jig.json.decode(text) == 100000)
+            \\      jig.time.sleep(0.001)
+            \\    end
+            \\  end
+            \\  ctx.async.start(function()
+            \\    work()
+            \\    ctx.async.all(work)
+            \\    jig.notify("finished")
+            \\  end)
+            \\end)
+        );
+        try waiter.waitInfos(1);
+        try testing.expect(counting.counts().peak < 4 * 1024 * 1024);
+    }
+}
+
+test "the memory of a task does not grow with the number of commands whose output it receives" {
+    const io = testing.io;
+    var counting: CountingAllocator = .init(testing.allocator);
+    var t: TestHost = undefined;
+    try t.initWith(counting.allocator(), io, .{});
+    defer t.deinit();
+    var waiter: TestNoticeWaiter = .{ .io = io };
+    t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+
+    try t.loadClean(
+        \\jig.after(0, function(ctx)
+        \\  ctx.async.start(function()
+        \\    for i = 1, 60 do
+        \\      local got = ""
+        \\      local result = jig.exec({ "/bin/sh", "-c", "printf a; printf $N; cat" }, {
+        \\        env = { N = tostring(i) },
+        \\        stdin = "z",
+        \\        stdout = function(text)
+        \\          jig.time.sleep(0)
+        \\          jig.time.sleep(0)
+        \\          got = got .. text
+        \\        end,
+        \\      })
+        \\      assert(result.ok and got == "a" .. i .. "z", got)
+        \\      local ok, err = pcall(jig.exec, { "/bin/echo", "b" }, { stdout = function() error("stop") end })
+        \\      assert(not ok and err:find("stop"), err)
+        \\    end
+        \\    jig.notify("finished")
+        \\  end)
+        \\end)
+    );
+    try waiter.waitInfos(1);
+    try testing.expect(counting.counts().peak < 4 * 1024 * 1024);
 }
 
 test "an agent stop cancels the tasks of that agent only" {
