@@ -1,4 +1,4 @@
-//! Images in Lua, and the `jig.content` table.
+//! Images and content sequences in Lua, and the `jig.content` table.
 
 const std = @import("std");
 const Io = std.Io;
@@ -31,15 +31,7 @@ pub const Media = struct {
         box.* = .{ .mime = mime };
         c.lua_rotate(state, -2, 1);
         _ = c.lua_setiuservalue(state, -2, 1);
-        if (c.luaL_newmetatable(state, meta) != 0) {
-            setFunctions(state, .{
-                .{ "__index", index },
-                .{ "__newindex", refuseAssignment },
-                .{ "__tostring", toString },
-            });
-            c.lua_pushboolean(state, 0);
-            c.lua_setfield(state, -2, "__metatable");
-        }
+        pushMetatable(state, meta, .{ .{ "__index", index }, .{ "__tostring", toString } });
         _ = c.lua_setmetatable(state, -2);
         Vm.of(state).holds_binary = true;
         return true;
@@ -99,10 +91,6 @@ pub const Media = struct {
         return 1;
     }
 
-    fn refuseAssignment(state_or_null: ?State) callconv(.c) c_int {
-        return lua.raise(state_or_null orelse return 0, "jig.Media is read-only", .{});
-    }
-
     fn toString(state_or_null: ?State) callconv(.c) c_int {
         const state = state_or_null orelse return 0;
         const self = at(state, 1) orelse return 0;
@@ -118,14 +106,125 @@ pub const Media = struct {
     }
 };
 
+/// An immutable list of texts and images. Text items are not empty and not
+/// adjacent.
+pub const Sequence = struct {
+    const meta = "jig.ContentSequence";
+
+    /// Replaces the list on top of the stack with a sequence of its items.
+    fn wrap(state: State) void {
+        _ = c.lua_newuserdatauv(state, 0, 1);
+        c.lua_rotate(state, -2, 1);
+        _ = c.lua_setiuservalue(state, -2, 1);
+        pushMetatable(state, meta, .{.{ "__tostring", toString }});
+        _ = c.lua_setmetatable(state, -2);
+        Vm.of(state).holds_binary = true;
+    }
+
+    /// Pushes the list of items in the sequence at `index`, which must not
+    /// change. Pushes nothing and returns false for another value.
+    pub fn pushItems(state: State, index: c_int) bool {
+        if (c.luaL_testudata(state, index, meta) == null) return false;
+        _ = c.lua_getiuservalue(state, index, 1);
+        return true;
+    }
+
+    /// Appends the string or image on top of the stack to `list`, and pops it.
+    fn append(state: State, list: c_int) void {
+        const count = c.luaL_len(state, list);
+        if (c.lua_type(state, -1) != c.LUA_TSTRING) return c.lua_rawseti(state, list, count + 1);
+        if (c.lua_rawlen(state, -1) == 0) return c.lua_settop(state, -2);
+        if (c.lua_rawgeti(state, list, count) != c.LUA_TSTRING) {
+            c.lua_settop(state, -2);
+            return c.lua_rawseti(state, list, count + 1);
+        }
+        c.lua_rotate(state, -2, 1);
+        c.lua_concat(state, 2);
+        c.lua_rawseti(state, list, count);
+    }
+
+    /// Appends the content at `index` to `list`.
+    fn appendAll(state: State, list: c_int, index: c_int) void {
+        if (!pushItems(state, index)) {
+            c.lua_pushvalue(state, index);
+            return append(state, list);
+        }
+        const items = c.lua_gettop(state);
+        var number: c.lua_Integer = 1;
+        while (c.lua_rawgeti(state, items, number) != c.LUA_TNIL) : (number += 1) append(state, list);
+        c.lua_settop(state, items - 1);
+    }
+
+    fn toString(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        c.lua_settop(state, 1);
+        if (!pushItems(state, 1)) return 0;
+        lua.pushString(state, "");
+        var number: c.lua_Integer = 1;
+        while (c.lua_rawgeti(state, 2, number) != c.LUA_TNIL) : (number += 1) {
+            _ = c.luaL_tolstring(state, -1, null);
+            c.lua_copy(state, -1, -2);
+            c.lua_settop(state, -2);
+            c.lua_concat(state, 2);
+        }
+        c.lua_settop(state, -2);
+        return 1;
+    }
+};
+
+/// Pushes the metatable `name` for a read-only value, with the metamethods
+/// that all content has and `entries`.
+fn pushMetatable(state: State, comptime name: [:0]const u8, comptime entries: anytype) void {
+    if (c.luaL_newmetatable(state, name) == 0) return;
+    setFunctions(state, entries);
+    setFunctions(state, .{ .{ "__concat", concat }, .{ "__newindex", refuseAssignment(name) } });
+    c.lua_pushboolean(state, 0);
+    c.lua_setfield(state, -2, "__metatable");
+}
+
+fn refuseAssignment(comptime name: []const u8) fn (?State) callconv(.c) c_int {
+    return struct {
+        fn refuse(state_or_null: ?State) callconv(.c) c_int {
+            return lua.raise(state_or_null orelse return 0, name ++ " is read-only", .{});
+        }
+    }.refuse;
+}
+
+fn concat(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    c.lua_settop(state, 2);
+    for ([_]c_int{ 1, 2 }) |index| {
+        if (c.lua_type(state, index) == c.LUA_TSTRING or holdsMedia(state, index)) continue;
+        return lua.raise(
+            state,
+            "content can only be joined with strings, images, and sequences, not a {s}",
+            .{c.lua_typename(state, c.lua_type(state, index))},
+        );
+    }
+    c.lua_createtable(state, 2, 0);
+    Sequence.appendAll(state, 3, 1);
+    Sequence.appendAll(state, 3, 2);
+    Sequence.wrap(state);
+    return 1;
+}
+
+/// Whether the value at `index` is a `jig.Media` or a `jig.ContentSequence`.
+pub fn holdsMedia(state: State, index: c_int) bool {
+    return noJsonForm(state, index) != null;
+}
+
 /// Why the value at `index` has no JSON form, or null for a value of another type.
 pub fn noJsonForm(state: State, index: c_int) ?[]const u8 {
-    return if (c.luaL_testudata(state, index, Media.meta) != null) Media.meta ++ " has no JSON form" else null;
+    inline for (.{ Media.meta, Sequence.meta }) |name| {
+        if (c.luaL_testudata(state, index, name) != null) return name ++ " has no JSON form";
+    }
+    return null;
 }
 
 /// The functions of the `jig.content` table.
 pub const functions = .{
     .{ "image", newImage },
+    .{ "items", iterate },
 };
 
 /// Pushes a `jig.content` table.
@@ -149,6 +248,46 @@ fn newImage(state_or_null: ?State) callconv(.c) c_int {
         return lua.raise(state, "jig.content.image: the bytes are not a PNG, JPEG, GIF, or WebP image", .{});
     }
     return 1;
+}
+
+fn iterate(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    c.lua_settop(state, 1);
+    const kind = c.lua_type(state, 1);
+    const is_content = switch (kind) {
+        c.LUA_TNIL, c.LUA_TBOOLEAN, c.LUA_TNUMBER, c.LUA_TSTRING, c.LUA_TTABLE => true,
+        else => lua.isNull(state, 1) or holdsMedia(state, 1),
+    };
+    if (!is_content) {
+        return lua.raise(state, "jig.content.items: a {s} is not content", .{c.lua_typename(state, kind)});
+    }
+    if (!Sequence.pushItems(state, 1)) {
+        c.lua_createtable(state, 1, 0);
+        c.lua_pushvalue(state, 1);
+        c.lua_rawseti(state, 2, 1);
+    }
+    c.lua_pushinteger(state, 0);
+    c.lua_pushcclosure(state, nextItem, 2);
+    return 1;
+}
+
+/// The upvalues are the list of items and the number of the last one.
+fn nextItem(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    c.lua_settop(state, 0);
+    const number = c.lua_tointegerx(state, c.lua_upvalueindex(2), null) + 1;
+    c.lua_pushinteger(state, number);
+    c.lua_copy(state, 1, c.lua_upvalueindex(2));
+    const kind = c.lua_rawgeti(state, c.lua_upvalueindex(1), number);
+    if (kind == c.LUA_TNIL) return 1;
+    lua.pushString(state, if (kind == c.LUA_TSTRING)
+        "text"
+    else if (Media.at(state, 2) != null)
+        "image"
+    else
+        "json");
+    c.lua_rotate(state, 2, 1);
+    return 2;
 }
 
 const testing = std.testing;
@@ -236,6 +375,73 @@ test "an image infers its type from its bytes and is read-only" {
         \\assert(not pcall(content.image(png).bytes, "text"))
         \\local ok, err = pcall(json.encode, { content.image(png) })
         \\assert(not ok and err:find("jig.Media has no JSON form", 1, true), err)
+    );
+}
+
+test "concatenation joins text, images, and sequences into one flat sequence" {
+    try runInBoth(testing.io,
+        \\local function shape(value)
+        \\  local out = {}
+        \\  for kind, item in content.items(value) do
+        \\    out[#out + 1] = kind == "text" and item or "<" .. kind .. ":" .. item.mime .. ">"
+        \\  end
+        \\  return table.concat(out, "|")
+        \\end
+        \\local a, b = content.image(png), content.image("GIF89a")
+        \\assert(shape("x" .. a) == "x|<image:image/png>")
+        \\assert(shape(a .. "x") == "<image:image/png>|x")
+        \\assert(shape(a .. b) == "<image:image/png>|<image:image/gif>")
+        \\assert(shape("x" .. a .. "y" .. b .. "z") == "x|<image:image/png>|y|<image:image/gif>|z")
+        \\local left, right = "x" .. a .. "y", "z" .. b
+        \\assert(shape(left .. right) == "x|<image:image/png>|yz|<image:image/gif>")
+        \\assert(shape(left .. "1" .. "2") == "x|<image:image/png>|y12")
+        \\assert(shape("1" .. left) == "1x|<image:image/png>|y")
+        \\assert(shape(left) == "x|<image:image/png>|y" and shape(right) == "z|<image:image/gif>")
+        \\assert(shape(a .. "") == "<image:image/png>" and shape("" .. a) == "<image:image/png>")
+        \\assert(type(left) == "userdata" and getmetatable(left) == false)
+        \\assert(tostring(left) == "x[image/png, 10 bytes]y")
+        \\for _, item in content.items(a .. "x") do assert(item == a) break end
+        \\for _, content_value in ipairs({ a, left }) do
+        \\  for _, value in ipairs({ 1, true, {}, json.null, print }) do
+        \\    for _, join in ipairs({ function() return content_value .. value end,
+        \\                            function() return value .. content_value end }) do
+        \\      local ok, err = pcall(join)
+        \\      assert(not ok and err:find("content can only be joined with strings, images,", 1, true), err)
+        \\    end
+        \\  end
+        \\  assert(not pcall(function() return content_value .. nil end))
+        \\end
+        \\local ok, err = pcall(json.encode, left)
+        \\assert(not ok and err:find("jig.ContentSequence has no JSON form", 1, true), err)
+        \\ok, err = pcall(function() left.x = 1 end)
+        \\assert(not ok and err:find("jig.ContentSequence is read-only", 1, true), err)
+    );
+}
+
+test "content.items visits each item of content with its kind" {
+    try runInBoth(testing.io,
+        \\local function visit(...)
+        \\  local out = {}
+        \\  for kind, value in content.items(...) do out[#out + 1] = { kind, value } end
+        \\  return out
+        \\end
+        \\assert(#visit() == 0 and #visit(nil) == 0)
+        \\local image = content.image(png)
+        \\local list, object = json.array({ image, "a" }), { image = "nginx" }
+        \\for _, case in ipairs({
+        \\  { "text", "hello" }, { "text", "" }, { "image", image }, { "json", false }, { "json", true },
+        \\  { "json", 0 }, { "json", 1.5 }, { "json", json.null }, { "json", json.array() }, { "json", list },
+        \\  { "json", object },
+        \\}) do
+        \\  local found = visit(case[2])
+        \\  assert(#found == 1 and found[1][1] == case[1] and rawequal(found[1][2], case[2]), case[1])
+        \\end
+        \\local found = visit("a" .. image .. "b")
+        \\assert(#found == 3 and found[1][2] == "a" and found[2][2] == image and found[3][2] == "b")
+        \\for _, value in ipairs({ print, coroutine.create(print) }) do
+        \\  local ok, err = pcall(content.items, value)
+        \\  assert(not ok and err:find("jig.content.items: a " .. type(value) .. " is not content", 1, true), err)
+        \\end
     );
 }
 

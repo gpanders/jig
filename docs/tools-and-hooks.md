@@ -878,7 +878,9 @@ To write a `null` field, assign `jig.json.null`:
 jig.json.encode({ assignee = jig.json.null })   -- {"assignee":null}
 ```
 
-## Images
+## Content
+
+### Images
 
 `jig.content.image(bytes)` creates an immutable `jig.Media` from the bytes of a PNG, JPEG, GIF, or WebP file. It determines the type from the bytes and raises an error for any other format.
 
@@ -893,6 +895,34 @@ local body = { { title = "Chart", bundle = { [image.mime] = image } } }
 - An image has no JSON form. `jig.json.encode` raises an error for a value that contains one.
 - The images that one value refers to can hold as many bytes in total as the VM's memory limit. An image counts each time it appears.
 - In a `lua` script, print or return an image to send it to the model.
+
+### Sequences
+
+Use `..` to join images with strings, other images, and sequences. The result is an immutable `jig.ContentSequence`:
+
+```lua
+local content = "Before: " .. before .. "\nAfter: " .. after
+```
+
+A sequence is flat, and adjacent strings become one text item. Convert numbers and tables to strings before you join them. Like an image, a sequence has no JSON form, and a `lua` script can print or return one.
+
+`jig.content.items(content)` iterates over any content:
+
+```lua
+for kind, value in jig.content.items(content) do
+  if kind == "text" then print(value)
+  elseif kind == "image" then print(value.mime, value.size)
+  else print(jig.json.encode(value)) end
+end
+```
+
+| Content | Items |
+| --- | --- |
+| `nil` | None |
+| String | One `"text"` item |
+| `jig.Media` | One `"image"` item |
+| `jig.ContentSequence` | A `"text"` or `"image"` item for each entry, in order |
+| Any other JSON value, including `false`, `jig.json.null`, and an array | One `"json"` item |
 
 For files, paths, commands and hashes, see [Library](library.md).
 

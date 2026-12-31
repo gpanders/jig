@@ -1094,14 +1094,20 @@ function jig.json.array(table) end
 ---@return boolean
 function jig.json.isnull(table, key) end
 
----Images for models and UIs.
+---Text, images, and JSON values for models and UIs.
 jig.content = {}
 
----@class jig.Media An immutable image. It has no JSON form.
+---@alias jig.Content string|number|boolean|table|jig.Media|jig.ContentSequence Text, a JSON value, an image, or a sequence of text and images.
+
+---@class jig.Media An immutable image. It has no JSON form. Use `..` to join it with strings, images, and sequences.
+---@operator concat(string|jig.Media|jig.ContentSequence): jig.ContentSequence
 ---@field kind "image"
 ---@field mime "image/png"|"image/jpeg"|"image/gif"|"image/webp" MIME type.
 ---@field size integer Size in bytes.
 local Media = {}
+
+---@class jig.ContentSequence An immutable list of text and images. It has no JSON form. Use `..` to create or extend one, and `jig.content.items` to read it.
+---@operator concat(string|jig.Media|jig.ContentSequence): jig.ContentSequence
 
 ---Returns the image's bytes. Each call returns the same string without copying it.
 ---@return string
@@ -1111,6 +1117,11 @@ function Media:bytes() end
 ---@param bytes string
 ---@return jig.Media
 function jig.content.image(bytes) end
+
+---Iterates over the items of content. A string is one `"text"` item, an image is one `"image"` item, and any other JSON value, such as an array, is one `"json"` item. A sequence has an item for each text and image. `nil` has no items.
+---@param content jig.Content?
+---@return fun(): ("text"|"image"|"json")?, any
+function jig.content.items(content) end
 
 ---Files and directories. Relative paths start at the directory where jig started. A function that fails returns `nil` and `"<path>: <reason>"`.
 jig.fs = {}

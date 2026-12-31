@@ -166,8 +166,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "Jobs outlive scripts. `jig.async` cancels tasks on exit (16 concurrent tools, sleeps or model calls). " ++
             "`jig.post` defaults to self without interrupting; `/N` is shorthand for " ++
             "`<session>/N` (`/0` for root).\n" ++
-            "Built-ins: `jig.json` (encode, decode, array, null), `jig.content` (image), `jig.time` " ++
-            "(now, monotonic, sleep, date), `jig.crypto` (randomuuid, randombytes, sha256), " ++
+            "Built-ins: `jig.json` (encode, decode, array, null), `jig.content` (image, items), " ++
+            "`jig.time` (now, monotonic, sleep, date), `jig.crypto` (randomuuid, randombytes, sha256), " ++
             "`jig.platform` (os, arch), " ++
             "`jig.store` (get, set, delete, keys, clear; JSON values), " ++
             "`jig.ui.surfaces` (set, get, list), `jig.ui.dialog`, `jig.models.list()`.\n" ++
@@ -3317,7 +3317,7 @@ const Runner = struct {
     fn containsBinary(state: lua.State, raw_index: c_int, depth: usize, left: *usize) bool {
         const index = lua.c.lua_absindex(state, raw_index);
         if (lua.c.lua_type(state, index) != lua.c.LUA_TTABLE) {
-            return lua.Binary.at(state, index) != null or lua_content.Media.at(state, index) != null;
+            return lua.Binary.at(state, index) != null or lua_content.holdsMedia(state, index);
         }
         if (depth == 8 or lua.c.lua_checkstack(state, 6) == 0) return false;
         lua.c.lua_pushnil(state);
@@ -3341,6 +3341,10 @@ const Runner = struct {
     fn showBinary(ctx: *anyopaque, state: lua.State, index: c_int) Allocator.Error!?[]const u8 {
         const self: *Runner = @ptrCast(@alignCast(ctx));
         if (lua_content.Media.at(state, index)) |media| return try self.showImage(media);
+        if (lua.c.lua_checkstack(state, 4) != 0 and lua_content.Sequence.pushItems(state, index)) {
+            defer lua.c.lua_settop(state, -2);
+            return try self.showItems(state);
+        }
         const held = lua.Binary.at(state, index) orelse return null;
         if (!std.mem.startsWith(u8, held.media_type, "image/")) return held.describe(&self.binary_text);
         const count = self.images.items.len;
@@ -3355,6 +3359,22 @@ const Runner = struct {
         if (self.images.items.len == content.max_prompt_images) return tools.too_many_images;
         const image = try media.image(self.arena);
         return tools.imageText(self.arena, image.data, &self.images);
+    }
+
+    /// The text of the list of texts and images on top of the stack.
+    fn showItems(self: *Runner, state: lua.State) Allocator.Error![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        var number: lua.c.lua_Integer = 1;
+        while (lua.c.lua_rawgeti(state, -1, number) != lua.c.LUA_TNIL) : (number += 1) {
+            defer lua.c.lua_settop(state, -2);
+            const text = if (lua_content.Media.at(state, -1)) |media|
+                try self.showImage(media)
+            else
+                lua.string(state, -1) orelse continue;
+            try out.appendSlice(self.arena, text);
+        }
+        lua.c.lua_settop(state, -2);
+        return out.items;
     }
 
     /// Puts `binaries` into the value at `index`.
@@ -5060,6 +5080,13 @@ test "a lua script creates an image and sends it by printing or returning it" {
         .{ .script = "return image", .text = "[image/png, 10 bytes]", .images = 1 },
         .{ .script = "print('a', image)", .text = "a\t[image/png, 10 bytes]\n", .images = 1 },
         .{ .script = "return { shot = image }", .text = "{\"shot\":\"[image/png, 10 bytes]\"}", .images = 1 },
+        .{ .script = "return 'a' .. image .. 'b'", .text = "a[image/png, 10 bytes]b", .images = 1 },
+        .{ .script = "print('a' .. image)", .text = "a[image/png, 10 bytes]\n", .images = 1 },
+        .{
+            .script = "return { shot = 'a' .. image .. image }",
+            .text = "{\"shot\":\"a[image/png, 10 bytes][image/png, 10 bytes]\"}",
+            .images = 2,
+        },
         .{ .script = "return image:bytes() == png", .text = "true", .images = 0 },
         .{ .script = "return tostring(image)", .text = "[image/png, 10 bytes]", .images = 0 },
         .{
