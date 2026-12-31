@@ -20,6 +20,7 @@ const ui_options = @import("../protocol/options.zig");
 const protocol = @import("../protocol/protocol.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
+const shared_results = @import("../protocol/result.zig");
 const ui_status = @import("../protocol/status.zig");
 const protocol_testing = @import("../protocol/testing.zig");
 const wire = @import("../protocol/wire.zig");
@@ -3685,6 +3686,86 @@ pub const Core = struct {
             try out.append(arena, .{ .mime = img.media_type, .file = name, .bytes = raw.len });
         }
         return out.items;
+    }
+
+    pub const ExternalizedResult = struct {
+        yielded: ?shared_results.ResultContent,
+        result: shared_results.Result,
+        content_artifacts: []const Journal.ToolResult.ContentArtifact,
+        artifacts: []const Journal.ToolResult.PartArtifact,
+    };
+
+    /// Writes the images in `yielded`, the content, and the presentation to
+    /// `<session>/artifacts/` when the session is disk-backed. An image that
+    /// cannot be written stays inline.
+    pub fn externalizeResult(
+        self: *Core,
+        arena: std.mem.Allocator,
+        yielded: ?shared_results.ResultContent,
+        result: shared_results.Result,
+    ) std.mem.Allocator.Error!ExternalizedResult {
+        var artifacts: std.ArrayList(Journal.ToolResult.ContentArtifact) = .empty;
+        var next_item: u32 = 0;
+        var out: ExternalizedResult = .{
+            .yielded = try self.externalizeContent(arena, yielded, &next_item, &artifacts),
+            .result = result,
+            .content_artifacts = &.{},
+            .artifacts = &.{},
+        };
+        out.result.content = try self.externalizeContent(arena, result.content, &next_item, &artifacts);
+        out.content_artifacts = artifacts.items;
+        if (out.result.presentation) |*setting| switch (setting.*) {
+            .hidden => {},
+            .shown => |*shown| if (shown.body) |body| {
+                const external = try self.externalizeToolResultParts(arena, body);
+                shown.body = external.parts;
+                out.artifacts = external.artifacts;
+            },
+        };
+        return out;
+    }
+
+    fn externalizeContent(
+        self: *Core,
+        arena: std.mem.Allocator,
+        maybe: ?shared_results.ResultContent,
+        next_item: *u32,
+        artifacts: *std.ArrayList(Journal.ToolResult.ContentArtifact),
+    ) std.mem.Allocator.Error!?shared_results.ResultContent {
+        const value = maybe orelse return null;
+        switch (value) {
+            .text, .json => {
+                next_item.* += 1;
+                return value;
+            },
+            .image => |image| return .{ .image = try self.externalizeImage(arena, image, next_item, artifacts) },
+            .sequence => |items| {
+                const copies = try arena.dupe(shared_results.ResultContent.Item, items);
+                for (copies) |*item| switch (item.*) {
+                    .text => next_item.* += 1,
+                    .image => |*image| image.* = try self.externalizeImage(arena, image.*, next_item, artifacts),
+                };
+                return .{ .sequence = copies };
+            },
+        }
+    }
+
+    fn externalizeImage(
+        self: *Core,
+        arena: std.mem.Allocator,
+        image: ui_content.Image,
+        next_item: *u32,
+        artifacts: *std.ArrayList(Journal.ToolResult.ContentArtifact),
+    ) std.mem.Allocator.Error!ui_content.Image {
+        const item = next_item.*;
+        next_item.* += 1;
+        const dir = self.session_dir orelse return image;
+        const raw = (try decodeArtifactPayload(arena, image.media_type, image.data)) orelse return image;
+        const num = self.next_artifact.fetchAdd(1, .monotonic);
+        const name = try arena.print("a{d}{s}", .{ num, Journal.artifactExt(image.media_type) });
+        Journal.writeArtifact(self.io, dir, self.id, name, raw) catch return image;
+        try artifacts.append(arena, .{ .item = item, .mime = image.media_type, .file = name, .bytes = raw.len });
+        return .{ .media_type = image.media_type, .data = "" };
     }
 
     fn bodyHasSupportedImage(parts: ui_content.Body, depth: usize) bool {
@@ -35230,6 +35311,85 @@ test "externalizeToolResultParts and Journal hydration round-trip a nested image
     try testing.expectEqual(@as(usize, 1), hydrated[0].parts.len);
     try testing.expectEqualStrings(png_b64, hydrated[0].parts[0].bundle.get("image/png").?.text);
     try testing.expectEqualStrings("Before shot", hydrated[0].parts[0].bundle.plain().?);
+}
+
+test "a stored shared result reads its images from artifact files after the session reopens" {
+    const io = testing.io;
+    var buffers: [3][64]u8 = undefined;
+    var images: [3]ui_content.Image = undefined;
+    for (&images, &buffers, 0..) |*image, *buffer, index| {
+        const bytes = "\x89PNG\r\n\x1a\n".* ++ [1]u8{@intCast(index)};
+        image.* = .{ .media_type = "image/png", .data = std.base64.standard.Encoder.encode(buffer, &bytes) };
+    }
+    const yielded: shared_results.ResultContent = .{ .sequence = &.{ .{ .text = "a" }, .{ .image = images[0] } } };
+    const result: shared_results.Result = .{
+        .content = .{ .sequence = &.{ .{ .image = images[1] }, .{ .text = "b" }, .{ .image = images[0] } } },
+        .details = .{},
+        .presentation = .{ .shown = .{ .body = &.{.{ .bundle = .{ .entries = &.{
+            .{ .mime = "image/png", .value = .{ .text = images[2].data } },
+        } } }} } },
+    };
+
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, "/work");
+        var options = testOptions(&.{});
+        options.session_id = session_id;
+        options.journal = journal;
+        options.session_dir = tmp.dir;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        const external = try harness.core.externalizeResult(arena, yielded, result);
+        try testing.expectEqual(3, external.content_artifacts.len);
+        try testing.expectEqual(1, external.artifacts.len);
+        const call: ToolCall = .{ .id = "c1", .name = "snap", .args_json = "{}" };
+        _ = try journal.assistant("fake/m", .{ .text = "", .tool_calls = &.{call} }, &.{null}, 1);
+        _ = try journal.toolResultRecord(&.{
+            .call_id = "c1",
+            .is_error = false,
+            .yielded = external.yielded,
+            .result = external.result,
+            .content_artifacts = external.content_artifacts,
+            .artifacts = external.artifacts,
+            .time = 2,
+        });
+        const text = try journal.snapshot(arena);
+        for (images) |image| try testing.expectEqual(null, std.mem.find(u8, text, image.data));
+
+        harness.core.session_dir = null;
+        defer harness.core.session_dir = tmp.dir;
+        const in_memory = try harness.core.externalizeResult(arena, yielded, result);
+        try testing.expectEqual(0, in_memory.content_artifacts.len);
+        try testing.expectEqual(0, in_memory.artifacts.len);
+        try testing.expectEqualDeep(yielded, in_memory.yielded.?);
+        try testing.expectEqualDeep(result.content, in_memory.result.content);
+    }
+    try Journal.compressSession(testing.allocator, io, tmp.dir, session_id);
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, session_id, null);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+    const message = loaded.history.items(.message)[1].tool_result;
+    try testing.expectEqualStrings("ab", message.text);
+    try testing.expectEqual(3, message.images.len);
+    for ([_]usize{ 0, 1, 0 }, message.images) |index, image| {
+        try testing.expectEqualStrings(images[index].data, image.data);
+    }
+    const file = try Journal.read(arena, try reopened.snapshot(arena));
+    const source: Journal.ArtifactSource = .{ .io = io, .dir = tmp.dir, .session_id = session_id };
+    const hydrated = (try Journal.hydrateResult(arena, source, &file.path[1].tool_result)).?;
+    try testing.expectEqualStrings(
+        try std.json.Stringify.valueAlloc(arena, result, .{}),
+        try std.json.Stringify.valueAlloc(arena, hydrated, .{}),
+    );
 }
 
 test "Core.transcribe resolves default and explicit transcription models and blocks chat selection" {

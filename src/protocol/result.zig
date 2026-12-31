@@ -72,6 +72,55 @@ pub const ResultContent = union(enum) {
     }
 };
 
+/// Joins result values into the text and images that a model receives, in
+/// order. JSON is written as compact text. A newline separates JSON from
+/// adjacent text or JSON unless one is already there. An image starts new text.
+pub const Accumulator = struct {
+    arena: Allocator,
+    items: std.ArrayList(ResultContent.Item) = .empty,
+    text: std.ArrayList(u8) = .empty,
+    after_json: bool = false,
+
+    pub fn append(self: *Accumulator, value: ResultContent) Allocator.Error!void {
+        switch (value) {
+            .text => |text| try self.appendText(text, false),
+            .json => |json| try self.appendText(json.written(), true),
+            .image => |image| try self.appendImage(image),
+            .sequence => |items| for (items) |item| switch (item) {
+                .text => |text| try self.appendText(text, false),
+                .image => |image| try self.appendImage(image),
+            },
+        }
+    }
+
+    fn appendText(self: *Accumulator, text: []const u8, is_json: bool) Allocator.Error!void {
+        if (text.len == 0) return;
+        const written = self.text.items;
+        if (written.len > 0 and (is_json or self.after_json)) {
+            if (written[written.len - 1] != '\n' and text[0] != '\n') try self.text.append(self.arena, '\n');
+        }
+        try self.text.appendSlice(self.arena, text);
+        self.after_json = is_json;
+    }
+
+    fn appendImage(self: *Accumulator, image: content.Image) Allocator.Error!void {
+        try self.flush();
+        try self.items.append(self.arena, .{ .image = image });
+    }
+
+    fn flush(self: *Accumulator) Allocator.Error!void {
+        if (self.text.items.len == 0) return;
+        try self.items.append(self.arena, .{ .text = try self.text.toOwnedSlice(self.arena) });
+        self.after_json = false;
+    }
+
+    /// Returns the items. Adjacent text is one item, and no text is empty.
+    pub fn finish(self: *Accumulator) Allocator.Error![]const ResultContent.Item {
+        try self.flush();
+        return self.items.items;
+    }
+};
+
 /// How UIs display a value. UIs derive each omitted field.
 pub const Presentation = struct {
     /// Icon name or raw SVG.
@@ -311,5 +360,40 @@ test "joined text and images become the simplest content" {
         const joined = try ResultContent.join(arena, case[0]);
         if (joined) |content_value| try testing.expectEqual(null, content_value.validate());
         try testing.expectEqualStrings(case[1], try std.json.Stringify.valueAlloc(arena, joined, .{}));
+    }
+}
+
+test "accumulated content separates JSON from adjacent text with one newline" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const image: ResultContent = .{ .image = .{ .media_type = "image/png", .data = png } };
+    const object: ResultContent = .{ .json = .{ .text = "{\"a\":1}" } };
+    const cases = [_]struct { values: []const ResultContent, items: []const []const u8 }{
+        .{ .values = &.{}, .items = &.{} },
+        .{ .values = &.{.{ .text = "" }}, .items = &.{} },
+        .{ .values = &.{ .{ .text = "a" }, .{ .text = " b\n" }, .{ .text = "c" } }, .items = &.{"a b\nc"} },
+        .{ .values = &.{ .{ .text = "a" }, object, object, .{ .text = "b" } }, .items = &.{
+            "a\n{\"a\":1}\n{\"a\":1}\nb",
+        } },
+        .{ .values = &.{ .{ .text = "a\n" }, object, .{ .text = "\nb" } }, .items = &.{"a\n{\"a\":1}\nb"} },
+        .{ .values = &.{ object, .{ .text = "" }, .{ .text = "b" } }, .items = &.{"{\"a\":1}\nb"} },
+        .{ .values = &.{ .{ .json = .{} }, .{ .json = .{ .text = "false" } } }, .items = &.{"null\nfalse"} },
+        .{ .values = &.{ .{ .text = "{\"a\":1}" }, .{ .text = "b" } }, .items = &.{"{\"a\":1}b"} },
+        .{ .values = &.{ object, image, image, object }, .items = &.{ "{\"a\":1}", png, png, "{\"a\":1}" } },
+        .{ .values = &.{
+            .{ .sequence = &.{ .{ .image = image.image }, .{ .text = "a" } } },
+            .{ .sequence = &.{ .{ .text = "b" }, .{ .image = image.image } } },
+        }, .items = &.{ png, "ab", png } },
+    };
+    for (cases) |case| {
+        var accumulator: Accumulator = .{ .arena = arena };
+        for (case.values) |value| try accumulator.append(value);
+        const items = try accumulator.finish();
+        try testing.expectEqual(case.items.len, items.len);
+        for (case.items, items) |expected, item| try testing.expectEqualStrings(expected, switch (item) {
+            .text => |text| text,
+            .image => |found| found.data,
+        });
     }
 }

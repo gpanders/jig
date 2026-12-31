@@ -359,7 +359,10 @@ pub const ToolResult = struct {
     /// Replaces `summary`, `parts`, and `details`. `artifacts` then refers to
     /// the parts of its presentation.
     result: ?shared_results.Result = null,
-    /// Images of `result.content` whose bytes are in files.
+    /// Content that the tool yielded before `result`. The model receives both.
+    /// Set only with `result`.
+    yielded: ?shared_results.ResultContent = null,
+    /// Images of `yielded` and `result.content` whose bytes are in files.
     content_artifacts: []const ContentArtifact = &.{},
 
     pub const PartArtifact = struct {
@@ -370,7 +373,8 @@ pub const ToolResult = struct {
     };
 
     pub const ContentArtifact = struct {
-        /// Position in a sequence, or 0 for a single image.
+        /// Position among the items of `yielded` and then `result.content`. A
+        /// value that is not a sequence is one item.
         item: u32,
         mime: []const u8,
         file: []const u8,
@@ -416,6 +420,7 @@ pub const ToolResult = struct {
         content: StoredContent = .{},
         details: shared_results.Result.Details = .{},
         presentation: ?shared_results.Presentation.Setting = null,
+        yielded: ?shared_results.ResultContent = null,
         content_artifacts: []const ContentArtifact = &.{},
     };
 
@@ -443,6 +448,7 @@ pub const ToolResult = struct {
                 .details = fields.details.json,
                 .presentation = fields.presentation,
             };
+            record.yielded = fields.yielded;
             record.content_artifacts = fields.content_artifacts;
         } else {
             record.summary = fields.summary;
@@ -467,6 +473,10 @@ pub const ToolResult = struct {
         if (self.result) |result| {
             try json.objectField("content");
             try json.write(result.content);
+            if (self.yielded) |yielded| {
+                try json.objectField("yielded");
+                try json.write(yielded);
+            }
             if (result.presentation) |presentation| {
                 try json.objectField("presentation");
                 try json.write(presentation);
@@ -3052,6 +3062,7 @@ const HistoryToolResult = struct {
     artifacts: []const ToolResult.PartArtifact = &.{},
     content: ToolResult.StoredContent = .{},
     details: shared_results.Result.Details = .{},
+    yielded: ?shared_results.ResultContent = null,
     content_artifacts: []const ToolResult.ContentArtifact = &.{},
 
     fn parse(arena: Allocator, line: []const u8) ParseError!ToolResult {
@@ -3068,6 +3079,7 @@ const HistoryToolResult = struct {
             .artifacts = self.artifacts,
             .details = if (shared) .{} else self.details.json orelse .{},
             .result = if (shared) .{ .content = self.content.value, .details = self.details.json } else null,
+            .yielded = self.yielded,
             .content_artifacts = self.content_artifacts,
         };
     }
@@ -6137,9 +6149,14 @@ pub fn projectToolResultForModel(
     source: ?ArtifactSource,
     record: *const ToolResult,
 ) Allocator.Error!content.ModelView {
-    if (record.result) |result| {
-        const value = result.content orelse return .{ .text = "", .images = &.{} };
-        return projectContentForModel(arena, try hydrateContent(arena, source, value, record.content_artifacts));
+    if (try sharedItems(arena, source, record)) |items| {
+        var text: std.ArrayList(u8) = .empty;
+        var images: std.ArrayList(content.Image) = .empty;
+        for (items) |item| switch (item) {
+            .text => |part| try text.appendSlice(arena, part),
+            .image => |image| try images.append(arena, image),
+        };
+        return .{ .text = text.items, .images = images.items };
     }
     const parts = record.parts;
     const artifacts = record.artifacts;
@@ -6154,25 +6171,35 @@ pub fn projectToolResultForModel(
     };
 }
 
-/// Leaves out images without data.
-fn projectContentForModel(arena: Allocator, value: shared_results.ResultContent) Allocator.Error!content.ModelView {
-    switch (value) {
-        .text => |text| return .{ .text = text, .images = &.{} },
-        .json => |json| return .{ .text = if (json.text.len > 0) json.text else "null", .images = &.{} },
-        .image => |image| return .{
-            .text = "",
-            .images = if (image.data.len > 0) try arena.dupe(content.Image, &.{image}) else &.{},
-        },
-        .sequence => |items| {
-            var text: std.ArrayList(u8) = .empty;
-            var images: std.ArrayList(content.Image) = .empty;
-            for (items) |item| switch (item) {
-                .text => |part| try text.appendSlice(arena, part),
-                .image => |image| if (image.data.len > 0) try images.append(arena, image),
-            };
-            return .{ .text = text.items, .images = images.items };
-        },
+/// The text and images that the shared result of `record` contains, in order.
+/// Leaves out images without data. Returns null for a record without a shared
+/// result.
+pub fn sharedItems(
+    arena: Allocator,
+    source: ?ArtifactSource,
+    record: *const ToolResult,
+) Allocator.Error!?[]const shared_results.ResultContent.Item {
+    const result = record.result orelse return null;
+    var accumulator: shared_results.Accumulator = .{ .arena = arena };
+    var first: usize = 0;
+    for ([_]?shared_results.ResultContent{ record.yielded, result.content }) |maybe| {
+        const value = maybe orelse continue;
+        const hydrated = try hydrateContent(arena, source, value, first, record.content_artifacts);
+        first += itemCount(value);
+        switch (hydrated) {
+            .text, .json => try accumulator.append(hydrated),
+            .image => |image| if (image.data.len > 0) try accumulator.append(hydrated),
+            .sequence => |items| for (items) |item| switch (item) {
+                .text => |text| try accumulator.append(.{ .text = text }),
+                .image => |image| if (image.data.len > 0) try accumulator.append(.{ .image = image }),
+            },
+        }
     }
+    return try accumulator.finish();
+}
+
+fn itemCount(value: shared_results.ResultContent) usize {
+    return if (value == .sequence) value.sequence.len else 1;
 }
 
 /// The shared result of `record` with its images read from their files, or
@@ -6185,7 +6212,8 @@ pub fn hydrateResult(
 ) Allocator.Error!?shared_results.Result {
     var result = record.result orelse return null;
     if (result.content) |value| {
-        result.content = try hydrateContent(arena, source, value, record.content_artifacts);
+        const first = if (record.yielded) |yielded| itemCount(yielded) else 0;
+        result.content = try hydrateContent(arena, source, value, first, record.content_artifacts);
     }
     if (result.presentation) |*setting| switch (setting.*) {
         .hidden => {},
@@ -6213,7 +6241,7 @@ pub const ResultView = struct {
 };
 
 /// Derives the view of the shared result of `record`, or returns null for a
-/// record without one. An omitted body shows the content. A hidden
+/// record without one. An omitted body shows the yielded and final content. A hidden
 /// presentation has an empty view.
 pub fn viewResult(
     arena: Allocator,
@@ -6229,48 +6257,43 @@ pub fn viewResult(
         .summary = shown.summary orelse .{},
         .body = if (shown.body) |body|
             try content.uiBody(arena, body)
-        else if (result.content) |value|
-            try contentBody(arena, value)
         else
-            &.{},
+            try itemsBody(arena, try sharedItems(arena, source, record) orelse &.{}),
     };
 }
 
-/// Leaves out images without data.
-fn contentBody(arena: Allocator, value: shared_results.ResultContent) Allocator.Error!content.Body {
-    switch (value) {
-        .text => |text| return content.plainBody(arena, text),
-        .json => |json| return content.plainBody(arena, if (json.text.len > 0) json.text else "null"),
-        .image => |image| return contentBody(arena, .{ .sequence = &.{.{ .image = image }} }),
-        .sequence => |items| {
-            var parts: std.ArrayList(content.Part) = .empty;
-            for (items) |item| switch (item) {
-                .text => |text| try parts.append(arena, try content.plainPart(arena, text)),
-                .image => |image| if (image.data.len > 0) {
-                    try parts.append(arena, try content.imagePart(arena, image.media_type, image.data, null));
-                },
-            };
-            return parts.items;
-        },
-    }
+fn itemsBody(arena: Allocator, items: []const shared_results.ResultContent.Item) Allocator.Error!content.Body {
+    const parts = try arena.alloc(content.Part, items.len);
+    for (parts, items) |*part, item| part.* = switch (item) {
+        .text => |text| try content.plainPart(arena, text),
+        .image => |image| try content.imagePart(arena, image.media_type, image.data, null),
+    };
+    return parts;
 }
 
+/// Reads the images of `value` from their files. `first` is the position of
+/// the first item of `value` among the items that `artifacts` refer to.
 fn hydrateContent(
     arena: Allocator,
     source: ?ArtifactSource,
     value: shared_results.ResultContent,
+    first: usize,
     artifacts: []const ToolResult.ContentArtifact,
 ) Allocator.Error!shared_results.ResultContent {
     const src = source orelse return value;
-    if (artifacts.len == 0) return value;
     switch (value) {
         .text, .json => return value,
-        .image => |image| return .{ .image = try hydrateContentImage(arena, src, image, &artifacts[0]) },
+        .image => |image| {
+            for (artifacts) |*artifact| {
+                if (artifact.item == first) return .{ .image = try hydrateContentImage(arena, src, image, artifact) };
+            }
+            return value;
+        },
         .sequence => |stored| {
             const items = try arena.dupe(shared_results.ResultContent.Item, stored);
             for (artifacts) |*artifact| {
-                if (artifact.item >= items.len) continue;
-                const item = &items[artifact.item];
+                if (artifact.item < first or artifact.item - first >= items.len) continue;
+                const item = &items[artifact.item - first];
                 if (item.* != .image) continue;
                 item.image = try hydrateContentImage(arena, src, item.image, artifact);
             }
@@ -6685,6 +6708,8 @@ pub const ToolResultInput = struct {
     details: []const u8 = "",
     /// Replaces `summary`, `parts`, and `details`.
     result: ?shared_results.Result = null,
+    /// Content that the tool yielded before `result`.
+    yielded: ?shared_results.ResultContent = null,
     content_artifacts: []const ToolResult.ContentArtifact = &.{},
 };
 
@@ -6702,6 +6727,7 @@ pub fn toolResultRecord(self: *Journal, entry: *const ToolResultInput) Error!u32
         .elapsed_ms = entry.elapsed_ms,
         .details = .{ .text = entry.details },
         .result = entry.result,
+        .yielded = entry.yielded,
         .content_artifacts = entry.content_artifacts,
     });
 }
@@ -8267,6 +8293,38 @@ test "history holds a shared result's text, images, and details" {
                 try testing.expectEqualStrings(case.details, entry.body.tool_result.details);
             }
         }
+    }
+}
+
+test "a yielded value is joined with the final content for the model and UIs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var journal: Journal = undefined;
+    try journal.createMemory(testing.allocator, testing.io, "/work");
+    defer journal.close();
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "c1",
+        .is_error = false,
+        .yielded = .{ .text = "Searching" },
+        .result = .{ .content = .{ .json = .{ .text = "{\"found\":3}" } } },
+        .time = 1,
+    });
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "c2",
+        .is_error = true,
+        .yielded = .{ .text = "partial" },
+        .result = .{},
+        .time = 2,
+    });
+    const file = try read(arena, try journal.snapshot(arena));
+    const first = file.path[0].tool_result;
+    try testing.expectEqualStrings("{\"found\":3}", first.result.?.content.?.json.text);
+    for ([_][]const u8{ "Searching\n{\"found\":3}", "partial" }, file.path) |expected, record| {
+        const model = try projectToolResultForModel(arena, null, &record.tool_result);
+        try testing.expectEqualStrings(expected, model.text);
+        const view = (try viewResult(arena, null, &record.tool_result)).?;
+        try testing.expectEqualStrings(expected, try content.bodyText(arena, view.body));
     }
 }
 
