@@ -798,6 +798,7 @@ test {
     _ = @import("providers/auth.zig");
     _ = @import("providers/catalog.zig");
     _ = @import("protocol/content.zig");
+    _ = @import("protocol/result.zig");
     _ = @import("tools/image_size.zig");
     _ = @import("tui/editor.zig");
     _ = @import("tui/clipboard.zig");

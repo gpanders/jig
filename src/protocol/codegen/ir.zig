@@ -30,6 +30,7 @@ pub const Node = struct {
         number,
         boolean,
         nullable,
+        or_false,
         array,
         map,
         json,

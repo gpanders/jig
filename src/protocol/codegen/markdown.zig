@@ -31,6 +31,7 @@ test "a request lists its parameters and result, and a type lists its nested fie
         .errors = &.{.{ .name = "not_found", .doc = "No such file.", .kind = .literal }},
         .types = &.{.{ .name = "File", .doc = "A file.", .kind = .object, .fields = &.{
             .{ .name = "owner", .doc = "Who owns it.", .kind = .nullable, .fields = &.{text} },
+            .{ .name = "icon", .doc = "Its icon.", .kind = .or_false, .fields = &.{text} },
             mode,
             inner,
         } }},
@@ -60,6 +61,7 @@ test "a request lists its parameters and result, and a type lists its nested fie
         \\Value: object
         \\
         \\- `owner`: string or `null`. Who owns it.
+        \\- `icon`: string or `false`. Its icon.
         \\- `mode`: one of these strings. How it runs.
         \\  - `"fast"`: At once.
         \\  - `"slow"`
@@ -166,6 +168,10 @@ fn shape(w: *Writer, item: *const Node) Writer.Error!void {
             try shape(w, &item.fields[0]);
             try w.writeAll(" or `null`");
         },
+        .or_false => {
+            try shape(w, &item.fields[0]);
+            try w.writeAll(" or `false`");
+        },
         .array => {
             try w.writeAll("array of ");
             try shape(w, &item.fields[0]);
@@ -179,7 +185,7 @@ fn shape(w: *Writer, item: *const Node) Writer.Error!void {
 
 fn container(item: *const Node) *const Node {
     return switch (item.kind) {
-        .nullable, .array, .map => container(&item.fields[0]),
+        .nullable, .or_false, .array, .map => container(&item.fields[0]),
         else => item,
     };
 }

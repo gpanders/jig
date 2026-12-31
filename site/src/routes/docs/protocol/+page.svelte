@@ -42,6 +42,8 @@
     <a href="#Types-{item.target}"><code>{item.target}</code></a>
   {:else if item.kind === "nullable"}
     {@render shape(item.fields[0])} or <code>null</code>
+  {:else if item.kind === "or_false"}
+    {@render shape(item.fields[0])} or <code>false</code>
   {:else if item.kind === "array" || item.kind === "map"}
     {item.kind === "array" ? "array of" : "object with string keys and values of type"} {@render shape(item.fields[0])}
   {:else if item.kind === "enumeration"}

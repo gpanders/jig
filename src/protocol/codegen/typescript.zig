@@ -66,6 +66,10 @@ fn expression(w: *Writer, item: *const Node, indent: u32) Writer.Error!void {
             try expression(w, &item.fields[0], indent);
             try w.writeAll(" | null");
         },
+        .or_false => {
+            try expression(w, &item.fields[0], indent);
+            try w.writeAll(" | false");
+        },
         .array, .map => {
             try w.writeAll(if (item.kind == .array) "Array<" else "Record<string, ");
             try expression(w, &item.fields[0], indent);

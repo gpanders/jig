@@ -6,6 +6,7 @@ const mapValue = @import("../../base/owned.zig").mapValue;
 const actions = @import("../actions.zig");
 const content = @import("../content.zig");
 const protocol = @import("../protocol.zig");
+const results = @import("../result.zig");
 const ir = @import("ir.zig");
 const Node = ir.Node;
 
@@ -20,25 +21,27 @@ const omit_defaults = [_]type{
     content.Part,
     content.Part.Action,
     content.PartInput,
+    results.Presentation,
+    results.Result,
 };
 
 const incoming = reachable(&.{ protocol.Message, protocol.Response.Result, actions.CoreResult });
 
 const declared = namedTypes(
-    reachable(&.{
+    fields(&.{ content.PartInput, results.Result }, reachable(&.{
         protocol.Message,
         protocol.Request.Method,
         protocol.Response.Result,
         actions.CoreArgs,
         actions.CoreResult,
-    }) ++ .{content.PartInput},
+    })),
 );
 
 fn isNamed(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct", .@"union", .@"enum" => std.mem.find(u8, @typeName(T), "__") == null and
             std.mem.findScalar(u8, @typeName(T), '(') == null and
-            !(T == protocol.Json),
+            !(T == protocol.Json) and !(T == results.Presentation.Setting),
         else => false,
     };
 }
@@ -83,6 +86,7 @@ fn namedTypes(comptime types: []const type) []const type {
 
 fn visit(comptime T: type, comptime found: []const type) []const type {
     if (std.mem.findScalar(type, found, T) != null or T == protocol.Json) return found;
+    if (T == results.Presentation.Setting) return visit(results.Presentation, found);
     if (custom(T)) return found ++ .{T};
     return switch (@typeInfo(T)) {
         .optional => |info| visit(info.child, found),
@@ -108,7 +112,7 @@ fn fields(comptime types: []const type, comptime found: []const type) []const ty
 
 pub fn read(arena: Allocator) !ir.Schema {
     var docs: Reader(&.{}, incoming) = .{ .arena = arena };
-    inline for (.{ "protocol", "content", "attachments", "meter", "dialog", "actions" }) |file| {
+    inline for (.{ "protocol", "content", "result", "attachments", "meter", "dialog", "actions" }) |file| {
         const tree: Ast = try .parse(arena, @embedFile("../" ++ file ++ ".zig"), .{});
         try docs.collect(&tree, tree.rootDecls(), "");
     }
@@ -258,6 +262,9 @@ fn Reader(comptime names: []const NamedType, comptime received: []const type) ty
             if (T == content.Audience) return .{ .kind = .array, .fields = &.{.{ .kind = .enumeration, .fields = &.{
                 .{ .kind = .literal, .name = "model" }, .{ .kind = .literal, .name = "ui" },
             } }} };
+            if (T == results.Presentation.Setting) {
+                return .{ .kind = .or_false, .fields = try self.child(results.Presentation, key) };
+            }
             if (comptime mapValue(T)) |Value| return .{ .kind = .map, .fields = try self.child(Value, key) };
             return switch (@typeInfo(T)) {
                 .void => .{ .kind = .none },

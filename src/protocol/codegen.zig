@@ -63,7 +63,7 @@ fn undocumented(arena: std.mem.Allocator, out: *std.ArrayList(u8), node: ir.Node
         try std.mem.join(arena, ".", &.{ parent, node.name });
     if (node.name.len != 0 and node.doc.len == 0) try out.print(arena, "{s}\n", .{path});
     switch (node.kind) {
-        .object, .variant, .nullable, .array, .map => for (node.fields) |field| {
+        .object, .variant, .nullable, .or_false, .array, .map => for (node.fields) |field| {
             try undocumented(arena, out, field, path);
         },
         else => {},
