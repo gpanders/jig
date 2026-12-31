@@ -267,6 +267,9 @@ pub const Host = struct {
         running: ?*Running = null,
         callback: ?Running = null,
         callback_agent: ?[]const u8 = null,
+        /// Cancels the request when `request.abort` is set, once the callback
+        /// has called a tool.
+        abort_listener: Latch.Listener = .{},
         rendering: ?Rendering = null,
         delivering: ?u32 = null,
         peer: ?u32 = null,
@@ -305,6 +308,10 @@ pub const Host = struct {
                         .runtime = .{ .tools = .{ .registry = host.tool_registry orelse return null } },
                     };
                 self.callback = .{ .ctx = ctx, .arena = arena };
+                if (self.request.abort) |flag| {
+                    self.abort_listener = .{ .latch = abort };
+                    flag.listen(host.io, &self.abort_listener);
+                }
             }
             return if (self.callback) |*run| run else null;
         }
@@ -340,7 +347,10 @@ pub const Host = struct {
 
         pub fn deinit(self: *Job) void {
             self.endOwned(self.host.io);
-            if (self.callback) |*run| run.watched.deinit(self.host.gpa);
+            if (self.callback) |*run| {
+                if (self.request.abort) |flag| flag.unlisten(self.host.io, &self.abort_listener);
+                run.watched.deinit(self.host.gpa);
+            }
             self.scratch.deinit();
             self.* = undefined;
         }
@@ -8500,9 +8510,6 @@ const HookRun = struct {
         work.blocks_agent = self.blocks_agent;
         if (self.attachment_env != null) work.attachment_run = self;
         if (self.attachment_env != null or self.call != null) work.callback_agent = self.about.agent_id orelse "";
-        var listener: Latch.Listener = .{ .latch = &work.request.cancel };
-        if (self.abort()) |flag| flag.listen(host.io, &listener);
-        defer if (self.abort()) |flag| flag.unlisten(host.io, &listener);
         host.runWith(&work, Steps, self) catch |err| {
             if (self.diagnostics) |d| d.set(work.message());
             if (work.request.stopped) |stop| return switch (stop) {
@@ -12103,6 +12110,59 @@ test "short tool_result hook runs after interrupt while slow hook withholds resu
         const spun = t.callAsModel("spin", "{}");
         try testing.expect(spun.is_error);
         try testing.expectEqualStrings("the result is withheld: the hook init.lua:1 failed in tool_result", spun.text);
+    }
+}
+
+test "an interrupt reaches a tool that a tool_result hook calls" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const Inner = struct {
+            interrupt: *Latch,
+            interrupted: bool = false,
+
+            const Self = @This();
+
+            fn execute(called: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+                const self: *Self = @ptrCast(@alignCast(called.ctx orelse unreachable));
+                self.interrupt.set(ctx.env.io);
+                const limit: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+                self.interrupted = ctx.call.abort.wait(ctx.env.io, limit);
+                return tools.plainResult(arena, "", false);
+            }
+
+            fn nothing(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+                return tools.plainResult(arena, "", false);
+            }
+        };
+        var inner: Inner = .{ .interrupt = &t.dir.abort };
+        try t.builder.register(.{
+            .name = "inner",
+            .description = "",
+            .parameters_json = "{}",
+            .ctx = &inner,
+            .execute = Inner.execute,
+        });
+        try t.builder.register(.{
+            .name = "outer",
+            .description = "",
+            .parameters_json = "{}",
+            .execute = Inner.nothing,
+        });
+        try t.loadClean(
+            \\jig.on("tool_result", function(_, event)
+            \\  if event.call.name == "outer" then jig.tools.inner() end
+            \\end)
+        );
+        const made = t.builder.registry();
+        t.host.tool_registry = &made;
+        defer t.host.tool_registry = null;
+        _ = t.callAsModel("outer", "{}");
+        try testing.expect(inner.interrupted);
     }
 }
 
