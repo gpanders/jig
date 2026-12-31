@@ -372,13 +372,9 @@ fn emitRecord(
                 .text = assistant.text,
             }) });
             for (assistant.calls) |*call| {
-                const raw: Journal.Assistant.Shown = .{ .view = .{ .summary = .{ .text = call.args } } };
-                const shown = switch (call.shown orelse raw) {
-                    .view => |view| view,
-                    .nothing => {
-                        try hidden.append(arena, try arena.dupe(u8, call.id));
-                        continue;
-                    },
+                const shown = Journal.viewCall(call.shown, call.args) orelse {
+                    try hidden.append(arena, try arena.dupe(u8, call.id));
+                    continue;
                 };
                 const wire_id = try scopedId(arena, options.call_id_prefix, call.id);
                 try sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
@@ -443,24 +439,25 @@ fn emitRecord(
                 .elapsed_ms = result.elapsed_ms,
             }) });
         },
-        .tool_call => |*call| switch (call.shown) {
-            .nothing => try hidden.append(arena, try arena.dupe(u8, call.call_id)),
-            .view => |view| {
-                const wire_id = try scopedId(arena, options.call_id_prefix, call.call_id);
-                const wire_parent = if (call.parent_call_id) |parent_id|
-                    try scopedId(arena, options.call_id_prefix, parent_id)
-                else
-                    null;
-                try sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
-                    .id = call.id,
-                    .call_id = wire_id,
-                    .parent = wire_parent,
-                    .name = view.name orelse call.name,
-                    .icon = view.icon,
-                    .summary = view.summary,
-                    .body = view.body,
-                }) });
-            },
+        .tool_call => |*call| {
+            const view = Journal.viewCall(call.shown, call.args) orelse {
+                try hidden.append(arena, try arena.dupe(u8, call.call_id));
+                return;
+            };
+            const wire_id = try scopedId(arena, options.call_id_prefix, call.call_id);
+            const wire_parent = if (call.parent_call_id) |parent_id|
+                try scopedId(arena, options.call_id_prefix, parent_id)
+            else
+                null;
+            try sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
+                .id = call.id,
+                .call_id = wire_id,
+                .parent = wire_parent,
+                .name = view.name orelse call.name,
+                .icon = view.icon,
+                .summary = view.summary,
+                .body = view.body,
+            }) });
         },
         .event => |*event| try sendPost(gpa, sink, Journal.eventPost(event.*)),
         .post => |*post| try sendPost(gpa, sink, post.*),

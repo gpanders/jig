@@ -3103,7 +3103,9 @@ pub const Core = struct {
                 .body = rendered.body,
             } };
         } else .nothing;
-        defer if (shown == .view) shown.view.summary.deinit(self.gpa);
+        defer if (shown == .view) {
+            if (shown.view.summary) |summary| summary.deinit(self.gpa);
+        };
         _ = self.postCopy(.tool_call, .{
             .agent = agent_id,
             .call_id = call.call_id,

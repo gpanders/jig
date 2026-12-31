@@ -3217,7 +3217,8 @@ fn recordToolCall(self: *Loop, call: Core.ToolCallEvent) void {
         .nothing => call.deinit(gpa),
         .view => |view| {
             gpa.free(call.agent);
-            if (call.args.len > 0) gpa.free(call.args);
+            const summary = view.summary orelse content.Block{ .text = call.args };
+            if (view.summary != null and call.args.len > 0) gpa.free(call.args);
             const display_name = if (view.name) |custom| blk: {
                 gpa.free(call.name);
                 break :blk custom;
@@ -3228,8 +3229,8 @@ fn recordToolCall(self: *Loop, call: Core.ToolCallEvent) void {
                 .parent = call.parent_call_id,
                 .name = display_name,
                 .icon = view.icon,
-                .summary = view.summary,
-                .body = view.body,
+                .summary = summary,
+                .body = view.body orelse &.{},
             } });
         },
     }

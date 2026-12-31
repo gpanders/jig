@@ -150,7 +150,7 @@ pub fn serializeVarMap(gpa: Allocator, map: *const VarMap) Allocator.Error![]u8 
 pub const version = 2;
 /// The version of a new file.
 const first_version = 1;
-/// The first version with shared results.
+/// The first version with shared results and omitted call summaries and bodies.
 const shared_result_version = 2;
 
 /// The length of a session id.
@@ -338,10 +338,35 @@ pub const Assistant = struct {
         name: ?[]const u8 = null,
         /// Opaque UI icon name for this tool call, or null when unset.
         icon: ?[]const u8 = null,
-        summary: content.Block,
-        body: content.Body = &.{},
+        /// Null shows the arguments.
+        summary: ?content.Block,
+        /// Null uses the default body of the UI.
+        body: ?content.Body = &.{},
     };
 };
+
+/// How UIs display a tool call.
+pub const CallView = struct {
+    name: ?[]const u8 = null,
+    icon: ?[]const u8 = null,
+    summary: content.Block,
+    body: content.Body = &.{},
+};
+
+/// Derives the view of a call from its stored display. Returns null for a
+/// hidden call.
+pub fn viewCall(shown: ?Assistant.Shown, args: []const u8) ?CallView {
+    const default: content.Block = .{ .text = args };
+    return switch (shown orelse return .{ .summary = default }) {
+        .nothing => null,
+        .view => |view| .{
+            .name = view.name,
+            .icon = view.icon,
+            .summary = view.summary orelse default,
+            .body = view.body orelse &.{},
+        },
+    };
+}
 
 pub const ToolResult = struct {
     type: []const u8 = "tool_result",
@@ -1078,7 +1103,8 @@ pub const ToolCall = struct {
     parent_call_id: ?[]const u8 = null,
     name: []const u8,
     args: []const u8 = "",
-    shown: Assistant.Shown = .nothing,
+    /// Null shows the arguments.
+    shown: ?Assistant.Shown = .nothing,
 
     pub fn jsonStringify(self: ToolCall, json: *std.json.Stringify) Io.Writer.Error!void {
         try json.beginObject();
@@ -6679,7 +6705,7 @@ pub const ToolCallInput = struct {
     parent_call_id: ?[]const u8 = null,
     name: []const u8,
     args: []const u8 = "",
-    shown: Assistant.Shown = .nothing,
+    shown: ?Assistant.Shown = .nothing,
     time: i64,
 };
 
@@ -6963,7 +6989,7 @@ fn isShownTranscriptRecord(comptime tag: std.meta.Tag(Record), value: anytype) b
     return switch (tag) {
         .post => value.isShown(),
         .event => eventPost(value).isShown(),
-        .tool_call => value.shown != .nothing,
+        .tool_call => if (value.shown) |shown| shown != .nothing else true,
         else => true,
     };
 }
@@ -6987,9 +7013,16 @@ fn appendRecord(self: *Journal, comptime tag: std.meta.Tag(Record), value: anyty
     };
     if (state == .pending) try self.materialize();
     if (state == .compressed) try self.inflateCompressed();
-    if (tag == .tool_result) {
-        if (value.result != null) try self.requireVersion(shared_result_version);
-    }
+    if (tag == .tool_result) std.debug.assert(value.yielded == null or value.result != null);
+    const newer = switch (tag) {
+        .tool_result => value.result != null,
+        .tool_call => value.shown == null or omitsDisplay(value.shown),
+        .assistant => for (value.calls.shown) |shown| {
+            if (omitsDisplay(shown)) break true;
+        } else false,
+        else => false,
+    };
+    if (newer) try self.requireVersion(shared_result_version);
     var record = value;
     record.id = self.next_id;
     record.parent = self.leaf;
@@ -7002,6 +7035,14 @@ fn appendRecord(self: *Journal, comptime tag: std.meta.Tag(Record), value: anyty
         self.last_transcript_id = id;
     }
     return id;
+}
+
+/// Whether only version 2 readers accept `shown`.
+fn omitsDisplay(shown: ?Assistant.Shown) bool {
+    return switch (shown orelse return false) {
+        .nothing => false,
+        .view => |view| view.summary == null or view.body == null,
+    };
 }
 
 /// Raises the version in the header to at least `needed` and syncs it, so that
@@ -8328,6 +8369,57 @@ test "a yielded value is joined with the final content for the model and UIs" {
     }
 }
 
+test "a stored call keeps each omitted, empty, and hidden part of its display" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const label: content.Block = .{ .text = "label" };
+    const cases = [_]struct { shown: ?Assistant.Shown, summary: ?[]const u8, newer: bool }{
+        .{ .shown = .nothing, .summary = null, .newer = false },
+        .{ .shown = .{ .view = .{ .summary = label } }, .summary = "label", .newer = false },
+        .{ .shown = .{ .view = .{ .summary = label, .body = null } }, .summary = "label", .newer = true },
+        .{ .shown = .{ .view = .{ .summary = null, .icon = "file" } }, .summary = "{}", .newer = true },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |nested| {
+        var journal: Journal = undefined;
+        try journal.createMemory(testing.allocator, testing.io, "/work");
+        defer journal.close();
+        _ = if (nested)
+            try journal.toolCallRecord(&.{
+                .call_id = "c1",
+                .name = "read",
+                .args = "{}",
+                .shown = case.shown,
+                .time = 1,
+            })
+        else
+            try journal.assistant("m", .{ .text = "", .tool_calls = &.{
+                .{ .id = "c1", .name = "read", .args_json = "{}" },
+            } }, &.{case.shown}, 1);
+        const text = try journal.snapshot(arena);
+        try testing.expectEqual(case.newer, std.mem.find(u8, text, "\"version\":2,") != null);
+        const record = (try read(arena, text)).path[0];
+        const stored = if (nested) record.tool_call.shown else record.assistant.calls[0].shown;
+        try testing.expectEqualDeep(case.shown, stored);
+        const view = viewCall(stored, "{}");
+        try testing.expectEqual(case.summary == null, view == null);
+        if (case.summary) |summary| try testing.expectEqualStrings(summary, view.?.summary.text);
+    };
+}
+
+test "a nested call without a stored display shows its arguments" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var journal: Journal = undefined;
+    try journal.createMemory(testing.allocator, testing.io, "/work");
+    defer journal.close();
+    _ = try journal.toolCallRecord(&.{ .call_id = "c1", .name = "read", .args = "{}", .shown = null, .time = 1 });
+    const call = (try read(arena, try journal.snapshot(arena))).path[0].tool_call;
+    try testing.expectEqual(null, call.shown);
+    try testing.expectEqualStrings("{}", viewCall(call.shown, call.args).?.summary.text);
+}
+
 test "a session file changes to version 2 with its first shared result" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -9304,8 +9396,8 @@ test "journal snapshot captures written records including UI display metadata" {
     try testing.expectEqualStrings("read", calls[0].name);
     try testing.expectEqualStrings("Read", calls[0].shown.?.view.name.?);
     try testing.expectEqualStrings("file", calls[0].shown.?.view.icon.?);
-    try testing.expectEqualStrings("a file", calls[0].shown.?.view.summary.text);
-    try testing.expectEqualStrings("all of it", calls[0].shown.?.view.body[0].bundle.plain().?);
+    try testing.expectEqualStrings("a file", calls[0].shown.?.view.summary.?.text);
+    try testing.expectEqualStrings("all of it", calls[0].shown.?.view.body.?[0].bundle.plain().?);
     try testing.expectEqual(.nothing, calls[1].shown.?);
     try testing.expectEqual(null, calls[2].shown);
     try testing.expect(file.path[3].tool_result.is_error);
@@ -9411,7 +9503,7 @@ test "child tool_call and tool_result records round-trip without affecting model
     try testing.expectEqualStrings("call-cm", call1.parent_call_id.?);
     try testing.expectEqualStrings("read", call1.name);
     try testing.expectEqualStrings("{\"path\":\"a.txt\"}", call1.args);
-    try testing.expectEqualStrings("a.txt", call1.shown.view.summary.text);
+    try testing.expectEqualStrings("a.txt", call1.shown.?.view.summary.?.text);
     const res1 = file.path[3].tool_result;
     try testing.expectEqualStrings("call-cm/1", res1.call_id);
     try testing.expectEqualStrings("call-cm", res1.parent_call_id.?);

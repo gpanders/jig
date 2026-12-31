@@ -2152,10 +2152,8 @@ fn callSummary(stream: *const Stream, call_id: []const u8) []const u8 {
         if (!std.mem.eql(u8, kept.id, call_id)) continue;
         if (index >= stream.shown.items.len) return "";
         const shown = stream.shown.items[index] orelse return "";
-        return switch (shown) {
-            .nothing => "",
-            .view => |view| trimJobSummary(view.summary.text),
-        };
+        const view = Journal.viewCall(shown, kept.args_json) orelse return "";
+        return trimJobSummary(view.summary.text);
     }
     return "";
 }
@@ -3462,22 +3460,18 @@ pub const Stream = struct {
         const scratch = scratch_state.allocator();
         const snap = entry.partial.snapshot(scratch) catch return;
         const shown = renderCall(scratch, self.session, entry.name, snap, true) catch return;
-        switch (shown) {
-            .nothing => {
-                if (entry.shown) {
-                    entry.shown = false;
-                    self.discardStreamingCall(entry.id);
-                }
-                return;
-            },
-            .view => |view| {
-                const hash = streamingSummaryHash(view.name orelse entry.name, view.summary);
-                if (!entry.shown or hash != entry.last_summary_hash) {
-                    self.sendStreamingCall(entry.id, view.name orelse entry.name, view.icon, view.summary) catch return;
-                    entry.shown = true;
-                    entry.last_summary_hash = hash;
-                }
-            },
+        const view = Journal.viewCall(shown, snap) orelse {
+            if (entry.shown) {
+                entry.shown = false;
+                self.discardStreamingCall(entry.id);
+            }
+            return;
+        };
+        const hash = streamingSummaryHash(view.name orelse entry.name, view.summary);
+        if (!entry.shown or hash != entry.last_summary_hash) {
+            self.sendStreamingCall(entry.id, view.name orelse entry.name, view.icon, view.summary) catch return;
+            entry.shown = true;
+            entry.last_summary_hash = hash;
         }
         entry.last_progress_bytes = entry.bytes;
         entry.last_progress_ms = now_ms;
@@ -3558,10 +3552,9 @@ pub const Stream = struct {
             break :blk entry.shown;
         } else false;
         if (self.session.quiet) return;
-        switch (shown) {
-            .view => |view| self.show(call, view) catch self.failOutOfMemory(),
-            .nothing => if (was_streaming) self.discardStreamingCall(call.id),
-        }
+        if (Journal.viewCall(shown, call.args_json)) |view| {
+            self.show(call, view) catch self.failOutOfMemory();
+        } else if (was_streaming) self.discardStreamingCall(call.id);
     }
 
     fn discardStreamingCall(self: *Stream, raw_id: []const u8) void {
@@ -3579,7 +3572,7 @@ pub const Stream = struct {
         self.out_of_memory = true;
     }
 
-    fn show(self: *Stream, call: ToolCall, shown: Journal.Assistant.View) !void {
+    fn show(self: *Stream, call: ToolCall, shown: Journal.CallView) !void {
         try self.sendCall(call.id, .{
             .call_id = "",
             .name = shown.name orelse call.name,

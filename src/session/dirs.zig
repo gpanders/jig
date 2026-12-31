@@ -792,7 +792,7 @@ const HiddenCalls = struct {
         const arena = self.arena.allocator();
         const record = Journal.parseRecord(arena, tag, line) catch return;
         switch (record) {
-            .tool_call => |*call| if (call.shown == .nothing) {
+            .tool_call => |*call| if (Journal.viewCall(call.shown, "") == null) {
                 try self.ids.put(arena, try arena.dupe(u8, call.call_id), {});
             },
             .assistant => |*assistant| for (assistant.calls) |*call| {

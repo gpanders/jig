@@ -83,7 +83,13 @@ pub fn transcriptEntries(arena: Allocator, record: *const Journal.Record) Alloca
             .texts = .{ user.text, "" },
         }}),
         .assistant => |*assistant| replyEntries(arena, assistant),
-        .tool_call => |*call| if (try callEntry(arena, call.call_id, call.name, call.shown)) |entry|
+        .tool_call => |*call| if (try callEntry(
+            arena,
+            call.call_id,
+            call.name,
+            call.shown,
+            call.args,
+        )) |entry|
             arena.dupe(Entry, &.{entry})
         else
             &.{},
@@ -125,8 +131,8 @@ fn replyEntries(arena: Allocator, assistant: *const Journal.Assistant) Allocator
         entries.appendAssumeCapacity(.{ .kind = .reply, .texts = .{ assistant.text, "" } });
     }
     for (assistant.calls) |*call| {
-        const shown = call.shown orelse Journal.Assistant.Shown{ .view = .{ .summary = .{ .text = call.args } } };
-        if (try callEntry(arena, call.id, call.name, shown)) |entry| entries.appendAssumeCapacity(entry);
+        const entry = (try callEntry(arena, call.id, call.name, call.shown, call.args)) orelse continue;
+        entries.appendAssumeCapacity(entry);
     }
     return entries.items;
 }
@@ -135,16 +141,15 @@ fn callEntry(
     arena: Allocator,
     call_id: []const u8,
     tool: []const u8,
-    shown: Journal.Assistant.Shown,
+    shown: ?Journal.Assistant.Shown,
+    args: []const u8,
 ) Allocator.Error!?Entry {
-    return switch (shown) {
-        .nothing => null,
-        .view => |view| .{
-            .kind = .tool_call,
-            .call_id = call_id,
-            .tool = tool,
-            .texts = .{ view.summary.text, try content.bodyText(arena, try content.uiBody(arena, view.body)) },
-        },
+    const view = Journal.viewCall(shown, args) orelse return null;
+    return .{
+        .kind = .tool_call,
+        .call_id = call_id,
+        .tool = tool,
+        .texts = .{ view.summary.text, try content.bodyText(arena, try content.uiBody(arena, view.body)) },
     };
 }
 
