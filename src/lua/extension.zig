@@ -13104,11 +13104,18 @@ test "jig.models.transcribe validates args and returns reply or nil+err" {
         try t.loadClean(
             \\assert(not pcall(jig.models.transcribe, "bad"))
             \\assert(not pcall(jig.models.transcribe, {}))
-            \\assert(not pcall(jig.models.transcribe, { data = "", media_type = "audio/wav" }))
-            \\assert(not pcall(jig.models.transcribe, { data = "RIFF", media_type = "" }))
-            \\assert(not pcall(jig.models.transcribe, { data = "RIFF", media_type = "audio/wav", timeout = 0 }))
-            \\local reply, err = jig.models.transcribe({ data = "RIFF", media_type = "audio/wav", language = "en" })
-            \\assert(err == nil and reply.text == "auto:audio/wav:4" and reply.model == "openai/gpt-4o-transcribe")
+            \\assert(not pcall(jig.models.transcribe, { data = "RIFF", media_type = "audio/wav" }))
+            \\assert(not pcall(jig.models.transcribe, { model = "", data = "RIFF", media_type = "audio/wav" }))
+            \\assert(not pcall(jig.models.transcribe, { model = "m", data = "", media_type = "audio/wav" }))
+            \\assert(not pcall(jig.models.transcribe, { model = "m", data = "RIFF", media_type = "" }))
+            \\assert(not pcall(jig.models.transcribe, {
+            \\  model = "m", data = "RIFF", media_type = "audio/wav", timeout = 0,
+            \\}))
+            \\local reply, err = jig.models.transcribe({
+            \\  model = "openai/gpt-4o-transcribe", data = "RIFF", media_type = "audio/wav", language = "en",
+            \\})
+            \\assert(err == nil and reply.text == "openai/gpt-4o-transcribe:audio/wav:4")
+            \\assert(reply.model == "openai/gpt-4o-transcribe")
             \\local bad, berr = jig.models.transcribe({ data = "x", media_type = "audio/bad", model = "m" })
             \\assert(bad == nil and berr == "unsupported audio")
         );
@@ -19265,7 +19272,7 @@ test "jig.models.text asks for the agent of the callback that calls it" {
         defer t.deinit();
         try t.loadClean(
             \\jig.tool { name = "ask", advance = function()
-            \\  local reply, e = jig.models.text({ prompt = "hi" })
+            \\  local reply, e = jig.models.text({ model = "fake/m", prompt = "hi" })
             \\  return reply and reply.text or e
             \\end }
         );
@@ -19302,7 +19309,7 @@ test "jig.models.text sends its schema and returns the reply's data" {
         try t.loadClean(
             \\jig.tool { name = "route", advance = function()
             \\  local schema = { type = "object", properties = { ids = { type = "array" } } }
-            \\  local reply = assert(jig.models.text({ prompt = "hi", schema = schema }))
+            \\  local reply = assert(jig.models.text({ model = "fake/m", prompt = "hi", schema = schema }))
             \\  return reply.data.route .. #reply.data.ids .. reply.text
             \\end }
         );
@@ -19338,19 +19345,23 @@ test "jig.models.text validates args, returns reply or nil+err, and yields for o
         defer t.deinit();
 
         try t.loadClean(
-            \\local r, err = jig.models.text({ prompt = "hi" })
+            \\local r, err = jig.models.text({ model = "cloud/small", prompt = "hi" })
             \\assert(r == nil and err == "no session runs", tostring(err))
             \\assert(#jig.models.list() == 0)
             \\assert(not pcall(jig.models.text, "bad"))
             \\assert(not pcall(jig.models.text, {}))
-            \\assert(not pcall(jig.models.text, { prompt = "a", messages = { { role = "user", text = "b" } } }))
-            \\assert(not pcall(jig.models.text, { messages = {} }))
-            \\assert(not pcall(jig.models.text, { messages = { { role = "system", text = "x" } } }))
-            \\assert(not pcall(jig.models.text, { prompt = "a", thinking = "ultra" }))
-            \\assert(not pcall(jig.models.text, { prompt = "a", max_output = 0 }))
-            \\assert(not pcall(jig.models.text, { prompt = "a", timeout = -1 }))
-            \\assert(not pcall(jig.models.text, { prompt = "a", schema = "object" }))
-            \\assert(not pcall(jig.models.text, { prompt = "a", schema = { type = "array" } }))
+            \\assert(not pcall(jig.models.text, { prompt = "missing model" }))
+            \\assert(not pcall(jig.models.text, { model = "", prompt = "empty model" }))
+            \\assert(not pcall(jig.models.text, {
+            \\  model = "m", prompt = "a", messages = { { role = "user", text = "b" } },
+            \\}))
+            \\assert(not pcall(jig.models.text, { model = "m", messages = {} }))
+            \\assert(not pcall(jig.models.text, { model = "m", messages = { { role = "system", text = "x" } } }))
+            \\assert(not pcall(jig.models.text, { model = "m", prompt = "a", thinking = "ultra" }))
+            \\assert(not pcall(jig.models.text, { model = "m", prompt = "a", max_output = 0 }))
+            \\assert(not pcall(jig.models.text, { model = "m", prompt = "a", timeout = -1 }))
+            \\assert(not pcall(jig.models.text, { model = "m", prompt = "a", schema = "object" }))
+            \\assert(not pcall(jig.models.text, { model = "m", prompt = "a", schema = { type = "array" } }))
             \\jig.tool { name = "ask", advance = function(_, args)
             \\  local reply, e = jig.models.text({
             \\    model = args.model,
@@ -19385,7 +19396,7 @@ test "jig.models.text validates args, returns reply or nil+err, and yields for o
                     .text = arena.dupe(u8, "Short title") catch return .oom,
                     .thinking = "",
                     .finish = .stop,
-                    .model = arena.dupe(u8, req.model orelse "cloud/small") catch return .oom,
+                    .model = arena.dupe(u8, req.model) catch return .oom,
                     .usage = .{ .input = 10, .output = 4 },
                 } };
             }
@@ -19413,7 +19424,7 @@ test "jig.models.text validates args, returns reply or nil+err, and yields for o
         try t.host.vm.run("assert(ran_concurrent == true)", "=check");
 
         fake.fail = true;
-        const err_res = t.call("ask", "{\"prompt\":\"hello\"}");
+        const err_res = t.call("ask", "{\"model\":\"cloud/small\",\"prompt\":\"hello\"}");
         try testing.expect(!err_res.is_error);
         try testing.expectEqualStrings("ERR:rate limited", err_res.text);
     }
@@ -24160,7 +24171,7 @@ test "extension ctx.async runs concurrent ctx.tools, jig.exec, jig.models.text, 
         \\        return r.stdout:gsub("%s+$", "")
         \\      end,
         \\      function()
-        \\        local reply, err = jig.models.text({ prompt = "hi" })
+        \\        local reply, err = jig.models.text({ model = "fake/m", prompt = "hi" })
         \\        assert(err == nil)
         \\        return reply.text
         \\      end,
@@ -24333,7 +24344,7 @@ test "extension ctx.async cancels in-flight ctx.tools, jig.models.text, ctx.wait
             \\    assert(ok3 == false and err3 == "timeout")
             \\
             \\    local ok4, err4 = ctx.async.timeout(0.05, function()
-            \\      return jig.models.text({ prompt = "slow" })
+            \\      return jig.models.text({ model = "fake/m", prompt = "slow" })
             \\    end)
             \\    assert(ok4 == false and err4 == "timeout")
             \\    return "all_canceled"

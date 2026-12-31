@@ -195,13 +195,13 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "---@param fn fun(): ...\n" ++
             "---@return boolean ok, ...\n" ++
             "function jig.async.timeout(s, fn) end\n" ++
-            "---@param req {{ model?: string, system?: string, prompt?: string, messages?: table[], " ++
+            "---@param req {{ model: string, system?: string, prompt?: string, messages?: table[], " ++
             "thinking?: string, max_output?: integer, timeout?: number, schema?: table }}\n" ++
             "---@return {{ text: string, data?: table, thinking?: string, finish: string, model: string, " ++
             "usage: table }}? " ++
             "reply, string? err\n" ++
             "function jig.models.text(req) end\n" ++
-            "---@param req {{ data: string, media_type: string, model?: string, language?: string, " ++
+            "---@param req {{ data: string, media_type: string, model: string, language?: string, " ++
             "prompt?: string, timeout?: number }}\n" ++
             "---@return {{ text: string, model: string }}? reply, string? err\n" ++
             "function jig.models.transcribe(req) end\n" ++
@@ -814,7 +814,7 @@ fn dupeChatRequest(arena: Allocator, req: provider.ChatRequest) Allocator.Error!
     var copy: provider.ChatRequest = undefined;
     inline for (comptime std.meta.tags(std.meta.FieldEnum(provider.ChatRequest))) |tag| {
         @field(copy, @tagName(tag)) = switch (tag) {
-            .model => if (req.model) |m| try arena.dupe(u8, m) else null,
+            .model => try arena.dupe(u8, req.model),
             .system => try arena.dupe(u8, req.system),
             .messages => messages,
             .thinking => req.thinking,
@@ -7915,12 +7915,12 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
                     .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake },
                 }) catch {}; // ziglint-ignore: Z026
             }
-            const reply_text = a.print("echo:{s}:{s}", .{ req.model orelse "default", prompt }) catch return .oom;
+            const reply_text = a.print("echo:{s}:{s}", .{ req.model, prompt }) catch return .oom;
             return .{ .ok = .{
                 .text = reply_text,
                 .thinking = "",
                 .finish = .stop,
-                .model = a.dupe(u8, req.model orelse "fake/default") catch return .oom,
+                .model = a.dupe(u8, req.model) catch return .oom,
                 .usage = .{ .input = 5, .output = 3 },
             } };
         }
@@ -7965,6 +7965,7 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
                 .images = false,
                 .levels = .initFill(false),
                 .cost = null,
+                .default = true,
             };
             return items;
         }
@@ -7987,36 +7988,39 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
     const out = try execute(ctx, arena, .{
         .script = .{ .value =
         \\local ms = jig.models.list()
-        \\assert(#ms == 2 and ms[1].full_name == "fake/fast" and ms[1].kind == "chat" and ms[1].images == true)
-        \\assert(ms[2].full_name == "fake/stt" and ms[2].kind == "transcription")
+        \\assert(#ms == 2 and ms[1].full_name == "fake/fast" and ms[1].kind == "chat")
+        \\assert(ms[1].images == true and ms[1].default == false)
+        \\assert(ms[2].full_name == "fake/stt" and ms[2].kind == "transcription" and ms[2].default == true)
         \\assert(ms[1].context_window == 128000 and ms[1].cost.output == 2.0)
         \\assert(#ms[1].thinking == 2)
         \\assert(not pcall(jig.models.text, {}))
+        \\assert(not pcall(jig.models.text, { prompt = "missing model" }))
         \\assert(not pcall(jig.models.transcribe, {}))
+        \\assert(not pcall(jig.models.transcribe, { data = "RIFF", media_type = "audio/wav" }))
         \\local r1, e1 = jig.models.text({ model = "fake/fast", prompt = "one" })
         \\assert(e1 == nil and r1.text == "echo:fake/fast:one" and r1.usage.output == 3)
-        \\local stt, serr = jig.models.transcribe({ data = "RIFF", media_type = "audio/wav" })
+        \\local stt, serr = jig.models.transcribe({ model = "fake/stt", data = "RIFF", media_type = "audio/wav" })
         \\assert(serr == nil and stt.text == "stt:audio/wav:4" and stt.model == "fake/stt")
         \\local res, errs = jig.async.all(
         \\  function()
-        \\    local r, e = jig.models.text({ prompt = "par:a" })
+        \\    local r, e = jig.models.text({ model = "fake/fast", prompt = "par:a" })
         \\    assert(e == nil, tostring(e))
         \\    return r.text
         \\  end,
         \\  function()
-        \\    local r, e = jig.models.text({ prompt = "par:b" })
+        \\    local r, e = jig.models.text({ model = "fake/fast", prompt = "par:b" })
         \\    assert(e == nil, tostring(e))
         \\    return r.text
         \\  end
         \\)
         \\assert(errs[1] == nil and errs[2] == nil)
-        \\local r5, e5 = jig.models.transcribe({ data = "x", media_type = "audio/wav" })
+        \\local r5, e5 = jig.models.transcribe({ model = "fake/stt", data = "x", media_type = "audio/wav" })
         \\assert(r5 == nil and e5:find("model call limit reached", 1, true), tostring(e5))
         \\return res[1] .. "|" .. res[2]
         },
     });
     try testing.expect(!out.is_error);
-    try testing.expectEqualStrings("echo:default:par:a|echo:default:par:b", out.text);
+    try testing.expectEqualStrings("echo:fake/fast:par:a|echo:fake/fast:par:b", out.text);
     try testing.expectEqual(@as(u32, 4), fake.calls.load(.acquire));
     try testing.expect(fake.peak_active.load(.acquire) >= 2);
 }
@@ -8046,7 +8050,7 @@ test "lua tool sends a schema with jig.models.text and returns the reply's data"
     ctx.runtime = .{ .ptr = &fake, .vtable = &.{ .model_text = FakeModel.text } };
     const out = try execute(ctx, arena, .{ .script = .{ .value =
         \\local function ask()
-        \\  local reply, err = jig.models.text({ prompt = "hi", schema = { type = "object" } })
+        \\  local reply, err = jig.models.text({ model = "fake/default", prompt = "hi", schema = { type = "object" } })
         \\  assert(reply, err)
         \\  return reply.data.route .. reply.data.ids[2]
         \\end
@@ -9157,7 +9161,7 @@ test "lua tool jig.async guards forged tags, LIFO cancel close, self-cancel, and
         \\end
         \\try_leak(function() jig.time.sleep(1) end)
         \\try_leak(function() jig.tools.block{} end)
-        \\try_leak(function() jig.models.text({ prompt = "x" }) end)
+        \\try_leak(function() jig.models.text({ model = "fake/m", prompt = "x" }) end)
         \\assert(not pcall(jig.time.sleep, 0 / 0))
         \\assert(not pcall(jig.time.sleep, 1 / 0))
         \\assert(not pcall(jig.time.sleep, 1e300))

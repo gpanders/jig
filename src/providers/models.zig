@@ -153,6 +153,8 @@ pub const Info = struct {
     images: bool,
     levels: std.EnumArray(Level, bool),
     cost: ?meter.Cost,
+    /// True for the transcription model that voice prompts use.
+    default: bool = false,
 };
 
 /// Where in `list` the model `name` is. `name` is `provider/name`, or the

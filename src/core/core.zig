@@ -2254,7 +2254,7 @@ pub const Core = struct {
     }
 
     /// Runs a one-shot chat completion without tools, agent history, or
-    /// hooks, on `req.model` or else the model of `req.agent`.
+    /// hooks, on `req.model`. When `req.agent` is set, its usage counts the reply.
     /// Records token usage into the usage of `req.agent`, if any, without
     /// changing its context window size. Safe from any task.
     pub fn chat(
@@ -2266,48 +2266,31 @@ pub const Core = struct {
             const status_guard = self.status.lock(self.io);
             defer status_guard.unlock(self.io);
             const status = status_guard.value;
-            const index: usize = if (req.model) |name| idx: {
-                const found = models.indexOf(status.models, name) orelse {
-                    const msg = if (models.count(status.models, name) > 1)
-                        arena.print(
-                            "the model {s} is in more than one provider; name it as provider/name",
-                            .{name},
-                        ) catch return .oom
-                    else
-                        arena.print("unknown model {s}", .{name}) catch return .oom;
-                    return .{ .err = msg };
-                };
-                if (status.models[found].pending) {
-                    return .{ .err = arena.print("unknown model {s}", .{name}) catch return .oom };
-                }
-                break :idx found;
-            } else idx: {
-                const agent = req.agent orelse return .{ .err = "name a model when no agent asks" };
-                const session = status.sessionWith(&self.root, agent) orelse
-                    return .{ .err = "the agent does not run" };
-                const selected = session.selection;
-                break :idx selected.model orelse return .{ .err = "no model is available" };
-            };
-            const entry = status.models[index];
-            if (entry.pending) {
-                const msg = arena.print(
-                    "the model {s} is not ready yet",
-                    .{status.full_names[index]},
-                ) catch return .oom;
+            const found = models.indexOf(status.models, req.model) orelse {
+                const msg = if (models.count(status.models, req.model) > 1)
+                    arena.print(
+                        "the model {s} is in more than one provider; name it as provider/name",
+                        .{req.model},
+                    ) catch return .oom
+                else
+                    arena.print("unknown model {s}", .{req.model}) catch return .oom;
                 return .{ .err = msg };
+            };
+            const entry = status.models[found];
+            if (entry.pending) {
+                return .{ .err = arena.print("unknown model {s}", .{req.model}) catch return .oom };
             }
             if (entry.shape.kind() != .chat) {
                 const msg = arena.print(
                     "the model {s} is not a chat model",
-                    .{status.full_names[index]},
+                    .{status.full_names[found]},
                 ) catch return .oom;
                 return .{ .err = msg };
             }
             const prov = self.providerOf(&entry) orelse {
-                const name = req.model orelse status.full_names[index];
-                return .{ .err = arena.print("the provider of {s} is not available", .{name}) catch return .oom };
+                return .{ .err = arena.print("the provider of {s} is not available", .{req.model}) catch return .oom };
             };
-            const full_name = arena.dupe(u8, status.full_names[index]) catch return .oom;
+            const full_name = arena.dupe(u8, status.full_names[found]) catch return .oom;
             break :blk .{ .entry = entry, .prov = prov, .full_name = full_name };
         };
         if (self.ending.isSet()) return .{ .err = "request aborted" };
@@ -5654,6 +5637,7 @@ pub const Core = struct {
     pub fn listModels(self: *Core, arena: std.mem.Allocator) std.mem.Allocator.Error![]const models.Info {
         const status_guard = self.status.lock(self.io);
         defer status_guard.unlock(self.io);
+        const default_transcription = self.defaultTranscriptionModelLocked(status_guard.value);
         var list: std.ArrayList(models.Info) = .empty;
         for (status_guard.value.models, 0..) |entry, idx| {
             if (entry.pending) continue;
@@ -5671,6 +5655,7 @@ pub const Core = struct {
                 .images = entry.images,
                 .levels = supported,
                 .cost = entry.cost,
+                .default = entry.shape.kind() == .transcription and default_transcription == idx,
             });
         }
         return list.items;
@@ -8731,6 +8716,7 @@ test "a chat request with a schema returns the decoded object or an error" {
             \\{"type":"object","properties":{"route":{"type":"string"},"note":{"type":"string"}},"required":["route"]}
         ;
         const request: provider.ChatRequest = .{
+            .model = "fake/model",
             .agent = harness.core.root.agentId(),
             .messages = &.{.{ .user = .{ .text = "hi" } }},
             .schema = schema,
@@ -8778,14 +8764,14 @@ test "chat requests are recorded in the agent's journal with or without a turn" 
 
         const root = harness.core.root.agentId();
         const idle = [_]Message{.{ .user = .{ .text = "idle" } }};
-        _ = harness.core.chat(arena, .{ .agent = root, .messages = &idle }).ok;
+        _ = harness.core.chat(arena, .{ .model = "fake/model", .agent = root, .messages = &idle }).ok;
         try harness.log.waitFor(.usage, 1);
 
         const ends = harness.log.turnEnds();
         try harness.submit("go");
         try harness.script.waitForCount(2);
         const busy = [_]Message{.{ .user = .{ .text = "busy" } }};
-        _ = harness.core.chat(arena, .{ .agent = root, .messages = &busy }).ok;
+        _ = harness.core.chat(arena, .{ .model = "fake/model", .agent = root, .messages = &busy }).ok;
         harness.script.release();
         try harness.log.waitForRunEnds(ends + 1);
         harness.core.stop();
@@ -10065,7 +10051,7 @@ test "Core wires tools.Runtime end to end across store, models, time, and read-o
             \\assert(total >= 1 and entries[1].text == "turn1")
             \\local u = jig.usage()
             \\assert(type(u) == "table" and type(u.input) == "number")
-            \\local r, e = jig.models.text({ prompt = "summarize" })
+            \\local r, e = jig.models.text({ model = jig.agent.model, prompt = "summarize" })
             \\assert(e == nil and r.text == "model-reply", tostring(e))
             \\assert(jig.store.set("helper", "return function(x) return x .. ':' .. jig.store.get('val') end"))
             \\assert(jig.store.set("val", r.text))
@@ -26705,6 +26691,7 @@ test "Core.chat resolves models, applies max_output and thinking, records usage,
         const messages = [_]Message{.{ .user = .{ .text = "Fix session title persistence" } }};
         const root = harness.core.root.agentId();
         const outcome = harness.core.chat(arena, .{
+            .model = "fake/model",
             .agent = root,
             .system = "Write a title.",
             .messages = &messages,
@@ -26734,15 +26721,13 @@ test "Core.chat resolves models, applies max_output and thinking, records usage,
         });
         try testing.expectEqualStrings("unknown model nope/model", unknown.err);
 
-        const agentless = harness.core.chat(arena, .{ .messages = &messages });
-        try testing.expectEqualStrings("name a model when no agent asks", agentless.err);
-
-        const failed = harness.core.chat(arena, .{ .agent = root, .messages = &messages });
+        const failed = harness.core.chat(arena, .{ .model = "fake/model", .agent = root, .messages = &messages });
         try testing.expectEqualStrings("upstream overloaded", failed.err);
 
         var aborted: Latch = .{};
         aborted.set(io);
         const canceled = harness.core.chat(arena, .{
+            .model = "fake/model",
             .agent = root,
             .messages = &messages,
             .abort = &aborted,
@@ -27673,6 +27658,7 @@ test "degraded model states handle prompt, resume, compact, and text without pan
             _ = try harness.roundTrip(.{ .status = .{} });
 
             const text_reply = harness.core.chat(arena, .{
+                .model = "gone/model",
                 .agent = harness.core.id,
                 .messages = &.{.{ .user = .{ .text = "hi" } }},
             });
@@ -32366,7 +32352,7 @@ test "retained tools.Runtime gates Lua runtime and Store calls safely after core
     try testing.expectEqual(@as(?[]const Jobs.Summary, null), try retained.listJobs(arena, null, false));
     try testing.expectEqual(@as(?Jobs.Inspect, null), try retained.getJob(arena, 1));
 
-    const chat_out = retained.modelText(arena, .{ .system = "", .messages = &.{} });
+    const chat_out = retained.modelText(arena, .{ .model = "fake/model", .system = "", .messages = &.{} });
     try testing.expect(chat_out == .err);
     const send_out = retained.send(arena, &.{ .text = "hi", .delivery = .queue, .to = &.{"s"} });
     try testing.expect(send_out.is_error);
@@ -35282,7 +35268,10 @@ test "Core.transcribe resolves default and explicit transcription models and blo
     const listed = try core.listModels(arena);
     try testing.expectEqual(@as(usize, 3), listed.len);
     try testing.expectEqual(models.Shape.Kind.chat, listed[0].kind);
+    try testing.expect(!listed[0].default);
     try testing.expectEqual(models.Shape.Kind.transcription, listed[1].kind);
+    try testing.expect(listed[1].default);
+    try testing.expect(!listed[2].default);
 
     const disabled = try Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
@@ -35296,6 +35285,8 @@ test "Core.transcribe resolves default and explicit transcription models and blo
     });
     defer disabled.deinit();
     try testing.expect(!disabled.hasTranscriptionModel());
+    const disabled_listed = try disabled.listModels(arena);
+    for (disabled_listed) |item| try testing.expect(!item.default);
     const disabled_res = disabled.transcribe(arena, .{ .data = "RIFF", .media_type = "audio/wav" });
     try testing.expect(disabled_res == .err);
     try testing.expectEqualStrings("transcription is disabled", disabled_res.err);

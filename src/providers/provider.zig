@@ -455,10 +455,9 @@ pub const Request = struct {
 
 /// One-shot model request from an extension, without tools or agent history.
 pub const ChatRequest = struct {
-    /// The model. Null uses the model of `agent`.
-    model: ?[]const u8 = null,
-    /// The id of the agent that asks. Its model answers when `model` is
-    /// null, and its usage counts the reply. Null when no agent asks.
+    /// Model name (`provider/name` or unique model name).
+    model: []const u8,
+    /// The id of the agent that asks; its usage counts the reply. Null when no agent asks.
     agent: ?[]const u8 = null,
     system: []const u8 = "",
     messages: []const Message,

@@ -220,7 +220,7 @@ Jig keeps a copy in `$XDG_CACHE_HOME/jig/catalogs/models-dev.json` with its ETag
 
 ### Transcription model
 
-`jig.models.transcription` configures the model that transcribes voice prompts, and `jig.models.transcribe` calls that do not specify a `model`:
+`jig.models.transcription` configures the model that transcribes voice prompts:
 
 ```lua
 jig.models.transcription = nil -- automatic (default)

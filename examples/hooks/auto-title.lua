@@ -48,9 +48,12 @@ jig.on("turn_start", function(ctx)
   local entries, total = jig.history({ agent = ctx.agent.id, kind = "user", from = 1, to = 1 })
   if not entries or total ~= 1 or not entries[1] then return end
 
+  local model = M.model or ctx.model
+  if not model or model == "" then return end
+
   ctx.async.start(function(task_ctx)
     local reply = jig.models.text({
-      model = M.model,
+      model = model,
       system = M.system,
       prompt = entries[1].text,
       thinking = "off",

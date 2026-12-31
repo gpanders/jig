@@ -1341,7 +1341,7 @@ function jig.fs.path.temp() end
 ---@field text string
 
 ---@class jig.ModelTextRequest Input table for `jig.models.text`.
----@field model? string `"provider/name"` or unique model name. Omit to use the calling agent's model. Required when no agent calls.
+---@field model string `"provider/name"` or unique model name. Pass `ctx.model` (or `jig.agent.model` in `lua` scripts) to use the calling agent's model.
 ---@field system? string Optional system prompt.
 ---@field prompt? string Shorthand for a single user message. Mutually exclusive with `messages`.
 ---@field messages? jig.ModelMessage[] Non-empty conversation messages. Mutually exclusive with `prompt`.
@@ -1373,7 +1373,7 @@ function jig.fs.path.temp() end
 ---@class jig.ModelTranscribeRequest Input table for `jig.models.transcribe`.
 ---@field data string Raw audio bytes (non-empty, up to 16 MiB).
 ---@field media_type string Audio MIME type (e.g. `"audio/wav"`, `"audio/webm"`, `"audio/mp4"`, `"audio/ogg"`, `"audio/mpeg"`, `"audio/flac"`).
----@field model? string `"provider/name"` or unique transcription model name. Omit to use the default transcription model (`jig.models.transcription`).
+---@field model string `"provider/name"` or unique transcription model name.
 ---@field language? string Optional ISO-639-1 language code hint.
 ---@field prompt? string Optional transcription prompt hint.
 ---@field timeout? number Request timeout in seconds. Defaults to `60`.
@@ -1415,6 +1415,7 @@ function jig.fs.path.temp() end
 ---@field context_window integer Context window size in tokens (0 when unknown).
 ---@field max_output integer Maximum output tokens per reply.
 ---@field images boolean Whether the model accepts images.
+---@field default boolean True for the active voice-prompt transcription model.
 ---@field thinking string[] Supported thinking levels.
 ---@field cost? jig.ModelCost Pricing per million tokens, when known.
 

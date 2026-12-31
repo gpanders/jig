@@ -321,7 +321,12 @@ local function build_prompt_messages(eval_ctx)
 end
 
 local function call_llm_once(pol, eval_ctx)
+  local model = (M.model and M.model ~= "" and M.model) or eval_ctx.model
+  if not model or model == "" then
+    return nil, "no judge model configured", 0
+  end
   local req = {
+    model = model,
     system = build_system_prompt(pol.system, eval_ctx),
     messages = build_prompt_messages(eval_ctx),
     thinking = M.thinking,
@@ -329,9 +334,6 @@ local function call_llm_once(pol, eval_ctx)
     timeout = M.timeout,
     schema = VERDICT_SCHEMA,
   }
-  if M.model and M.model ~= "" then
-    req.model = M.model
-  end
   local t0 = jig.time.monotonic()
   local reply, merr = jig.models.text(req)
   local latency_ms = math.floor((jig.time.monotonic() - t0) * 1000)
@@ -567,6 +569,7 @@ local function build_live_eval_ctx(ctx, call)
   return {
     name = call.name,
     args = call.args,
+    model = ctx.model,
     cwd = ctx.cwd or "",
     session = ctx.session or "",
     is_subagent = is_subagent,

@@ -1639,7 +1639,7 @@ fn nanosecondsOf(seconds: f64) @FieldType(provider.ChatRequest, "timeout_ns") {
 }
 
 const ModelTextFields = struct {
-    model: ?[]const u8 = null,
+    model: lua.NonEmpty,
     system: lua.Text = .{},
     prompt: ?lua.Text = null,
     messages: ?[]const Message = null,
@@ -1687,7 +1687,7 @@ pub fn parseModelTextRequest(state: State, index: c_int, arena: std.mem.Allocato
         .assistant => .{ .assistant = .{ .text = item.text.text, .tool_calls = &.{} } },
     };
     return .{
-        .model = fields.model,
+        .model = fields.model.text,
         .system = fields.system.text,
         .schema = if (fields.schema) |schema| schema.json else null,
         .messages = messages,
@@ -1729,7 +1729,7 @@ pub fn pushChatOutcomePair(state: State, outcome: provider.ChatOutcome) void {
 const ModelTranscribeFields = struct {
     data: lua.Bytes,
     media_type: lua.NonEmpty,
-    model: ?lua.NonEmpty = null,
+    model: lua.NonEmpty,
     language: ?[]const u8 = null,
     prompt: ?lua.Text = null,
     timeout: f64 = default_model_text_timeout,
@@ -1749,7 +1749,7 @@ pub fn parseModelTranscribeRequest(
 ) provider.TranscribeRequest {
     const fields = lua.read(state, ModelTranscribeFields, arena, index, .{ .call = "jig.models.transcribe" });
     return .{
-        .model = if (fields.model) |model| model.text else null,
+        .model = fields.model.text,
         .data = fields.data.bytes,
         .media_type = fields.media_type.text,
         .language = fields.language,
@@ -1930,7 +1930,7 @@ fn pushAnswer(state: State, value: provider.Answer.Value) void {
 pub fn pushModelList(state: State, items: []const models.Info) void {
     lua.createArray(state, items.len);
     for (items, 1..) |info, idx| {
-        c.lua_createtable(state, 0, 9);
+        c.lua_createtable(state, 0, 10);
         lua.pushString(state, info.name);
         c.lua_setfield(state, -2, "name");
         lua.pushString(state, info.provider);
@@ -1945,6 +1945,8 @@ pub fn pushModelList(state: State, items: []const models.Info) void {
         c.lua_setfield(state, -2, "max_output");
         c.lua_pushboolean(state, @intFromBool(info.images));
         c.lua_setfield(state, -2, "images");
+        c.lua_pushboolean(state, @intFromBool(info.default));
+        c.lua_setfield(state, -2, "default");
 
         lua.createArray(state, 5);
         var level_idx: c_int = 1;
@@ -2685,12 +2687,13 @@ test "a wrong option of a library function is an error" {
         \\  { "jig.exec: argv[2] must be a string", jig.exec, { "true", {} } },
         \\  { "jig.exec: env.N must be a string or false", jig.exec, { "true" }, { env = { N = 1 } } },
         \\  { "jig.exec: stdout must be false or a function", jig.exec, { "true" }, { stdout = true } },
-        \\  { "jig.models.text: unknown field promt", jig.models.text, { promt = "x" } },
+        \\  { "jig.models.text: unknown field promt", jig.models.text, { model = "m", promt = "x" } },
         \\  { "jig.models.text: messages[1].role must be one of user, assistant", jig.models.text,
-        \\    { messages = { { role = "system", text = "x" } } } },
-        \\  { "jig.models.text: schema.type must be \"object\"", jig.models.text, { prompt = "x", schema = {} } },
+        \\    { model = "m", messages = { { role = "system", text = "x" } } } },
+        \\  { "jig.models.text: schema.type must be \"object\"", jig.models.text,
+        \\    { model = "m", prompt = "x", schema = {} } },
         \\  { "jig.models.transcribe: unknown field lang", jig.models.transcribe,
-        \\    { data = "x", media_type = "audio/wav", lang = "en" } },
+        \\    { model = "m", data = "x", media_type = "audio/wav", lang = "en" } },
         \\  { "jig.models.classify: questions.q.levels needs at least 2 entries", jig.models.classify,
         \\    { model = "m", input = "x", questions = { q = { prompt = "?", levels = { "a" } } } } },
         \\} do
