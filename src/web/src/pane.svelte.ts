@@ -69,6 +69,16 @@ interface DraftEntry {
   annotations: ReferenceAnnotation[];
 }
 
+export interface SavedDraft {
+  prompt: string;
+  markers: EditorMarker[];
+  annotations: ReferenceAnnotation[];
+  attachments: Attachment[];
+  recording: Recording | null;
+  undoStack: DraftEntry[];
+  redoStack: DraftEntry[];
+}
+
 const MAX_PROMPT_IMAGES = 8;
 const MAX_UNDO_ENTRIES = 64;
 
@@ -105,6 +115,8 @@ export class Pane {
   #completeTimer: ReturnType<typeof setTimeout> | undefined;
   #undoStack: DraftEntry[] = [];
   #redoStack: DraftEntry[] = [];
+  #drafts: Map<string, SavedDraft>;
+  #ownsDrafts: boolean;
   /** Whether the prompt box records a new recording. */
   capturing = false;
   /** Whether the view follows the end of the transcript. */
@@ -123,11 +135,77 @@ export class Pane {
   #awaited = 0;
   #sent = $state<SentPrompt[]>([]);
 
-  constructor(connection: Connection, agent: string, surface: string | null = null) {
+  constructor(
+    connection: Connection,
+    agent: string,
+    surface: string | null = null,
+    drafts?: Map<string, SavedDraft>,
+    loadDraft = true,
+  ) {
     this.connection = connection;
     this.agent = rootId(agent);
     this.surface = surface;
-    if (surface == null) this.feed = connection.retain(this.agent);
+    this.#drafts = drafts ?? new Map();
+    this.#ownsDrafts = drafts == null;
+    if (surface == null) {
+      this.feed = connection.retain(this.agent);
+      if (loadDraft) this.#loadDraft(this.agent);
+    }
+  }
+
+  #hasDraft() {
+    return (
+      this.prompt.length > 0 ||
+      this.markers.length > 0 ||
+      this.annotations.length > 0 ||
+      this.attachments.length > 0 ||
+      this.recording != null ||
+      this.#undoStack.length > 0 ||
+      this.#redoStack.length > 0
+    );
+  }
+
+  #clearDraft() {
+    this.prompt = "";
+    this.markers = [];
+    this.annotations = [];
+    this.attachments = [];
+    this.recording = null;
+    this.#undoStack = [];
+    this.#redoStack = [];
+  }
+
+  #stashDraft() {
+    if (this.surface == null && this.agent && this.#hasDraft()) {
+      const existing = this.#drafts.get(this.agent);
+      if (existing) revokePreviews(existing);
+      this.#drafts.set(this.agent, {
+        prompt: this.prompt,
+        markers: this.markers,
+        annotations: this.annotations,
+        attachments: this.attachments,
+        recording: this.recording,
+        undoStack: this.#undoStack,
+        redoStack: this.#redoStack,
+      });
+    } else if (this.#hasDraft()) {
+      revokePreviews(this);
+    }
+    this.#clearDraft();
+  }
+
+  #loadDraft(agent: string) {
+    if (!agent) return;
+    const saved = this.#drafts.get(agent);
+    if (!saved) return;
+    this.#drafts.delete(agent);
+    this.prompt = saved.prompt;
+    this.markers = saved.markers;
+    this.annotations = saved.annotations;
+    this.attachments = saved.attachments;
+    this.recording = saved.recording;
+    this.#undoStack = saved.undoStack;
+    this.#redoStack = saved.redoStack;
   }
 
   /** The prompts to the current agent whose recordings are not transcribed yet. */
@@ -159,6 +237,7 @@ export class Pane {
     const key = rootId(agent);
     if (this.surface == null && key === this.agent && connection === this.connection) return;
     this.dismissCompletion();
+    this.#stashDraft();
     if (this.surface == null) this.connection.release(this.agent);
     this.surface = null;
     this.target = null;
@@ -168,6 +247,7 @@ export class Pane {
     this.feed = connection.retain(key);
     this.pinned = true;
     this.unseen = false;
+    this.#loadDraft(key);
     this.restoreFailed();
   }
 
@@ -176,6 +256,7 @@ export class Pane {
     if (this.surface === surfaceId && connection === this.connection) return;
     this.dismissCompletion();
     if (this.surface == null) {
+      this.#stashDraft();
       this.connection.release(this.agent);
       this.feed = null!;
     }
@@ -188,7 +269,13 @@ export class Pane {
   close() {
     this.dismissCompletion();
     if (this.surface == null) this.connection.release(this.agent);
-    for (const prompt of [this, ...this.#sent]) revokePreviews(prompt);
+    if (this.#ownsDrafts) {
+      for (const prompt of [this, ...this.#sent, ...this.#drafts.values()]) revokePreviews(prompt);
+      this.#drafts.clear();
+    } else {
+      this.#stashDraft();
+      for (const prompt of this.#sent) revokePreviews(prompt);
+    }
   }
 
   /** Adds an image, which `encode` prepares while the user writes. */

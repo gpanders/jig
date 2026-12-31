@@ -801,3 +801,57 @@ test("panes track attachment providers, undo/redo, recall, failed submits, and c
     mock.timers.reset();
   }
 });
+
+test("switching agents in a pane isolates and restores drafts, attachments, and undo history", () => {
+  const { open, attach } = setup();
+  const pane = open("s");
+  attach();
+  pane.setPrompt("initial");
+  pane.setPrompt("for root @a.ts");
+  pane.annotations = [
+    { range: { start: 9, end: 14 }, provider: "file", value: "a.ts", available: true },
+  ];
+  pane.attach(new File(["x"], "shot.png", { type: "image/png" }), async () => ({ media_type: "image/png", data: "aGk=" }));
+
+  pane.show("s/1");
+  assert.equal(pane.prompt, "");
+  assert.deepEqual(pane.annotations, []);
+  assert.deepEqual(pane.attachments, []);
+  assert.equal(pane.undo(), null);
+
+  pane.setPrompt("for child");
+  pane.showSurface("board");
+  assert.equal(pane.prompt, "");
+
+  pane.show("s");
+  assert.equal(pane.prompt, "for root @a.ts");
+  assert.equal(pane.annotations.length, 1);
+  assert.equal(pane.attachments.length, 1);
+  assert.equal(pane.undo(), "initial");
+
+  pane.show("s/1");
+  assert.equal(pane.prompt, "for child");
+  pane.setPrompt("");
+  pane.show("s");
+  pane.show("s/1");
+  assert.equal(pane.prompt, "");
+
+  // Discarding a draft on an empty-agent pane revokes its preview blob URLs.
+  const revoked: string[] = [];
+  const origRevoke = URL.revokeObjectURL;
+  const origCreate = URL.createObjectURL;
+  let seq = 0;
+  URL.createObjectURL = () => `blob:test-${++seq}`;
+  URL.revokeObjectURL = (url: string) => { revoked.push(url); };
+  try {
+    pane.show("");
+    pane.attach(new File(["y"], "orphan.png", { type: "image/png" }), async () => ({ media_type: "image/png", data: "aGk=" }));
+    assert.equal(pane.attachments.length, 1);
+    pane.show("s");
+    assert.deepEqual(revoked, ["blob:test-1"]);
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  }
+  pane.close();
+});

@@ -184,3 +184,46 @@ test("reload persists drafts with annotations and restores legacy plain drafts l
   assert.equal(legacyPane.prompt, "@literal.txt #task");
   assert.deepEqual(legacyPane.annotations, []);
 });
+
+test("switching sessions retains each session's draft across switches, close, and reload", () => {
+  const first = setup();
+  first.workspace.start("a");
+  const pane = first.workspace.focused!;
+  pane.prompt = "draft for a @x.ts";
+  pane.annotations = [
+    { range: { start: 12, end: 17 }, provider: "file", value: "x.ts", available: true },
+  ];
+
+  first.workspace.show(pane, "b");
+  assert.equal(pane.prompt, "");
+  assert.deepEqual(pane.annotations, []);
+  pane.prompt = "draft for b";
+
+  first.workspace.show(pane, "a");
+  assert.equal(pane.prompt, "draft for a @x.ts");
+  assert.equal(pane.annotations.length, 1);
+  first.workspace.save();
+
+  const second = setup();
+  second.workspace.start("");
+  const restored = second.workspace.focused!;
+  assert.equal(restored.agent, "a");
+  assert.equal(restored.prompt, "draft for a @x.ts");
+  assert.equal(restored.annotations.length, 1);
+
+  second.workspace.show(restored, "b");
+  assert.equal(restored.prompt, "draft for b");
+
+  // Splitting the same session does not duplicate the live draft.
+  second.workspace.split("row", "b");
+  const [left, right] = second.workspace.panesOf();
+  assert.equal(left.prompt, "draft for b");
+  assert.equal(right.prompt, "");
+
+  // Closing the pane with the draft stashes it; closing an empty sibling keeps it.
+  second.workspace.close(left.id);
+  second.workspace.newTab("a");
+  second.workspace.close(right.id);
+  second.workspace.newTab("b");
+  assert.equal(second.workspace.focused?.prompt, "draft for b");
+});

@@ -129,13 +129,14 @@
     if (!recorder) return false;
     clearInterval(voiceTick);
     const gen = voiceGen;
+    const { agent, connection } = pane;
     voiceState = "stopping";
     try {
       const { levels } = recorder;
       const blob = await recorder.stop();
       if (!blob) return false;
       const audio = await encodeAudio(blob);
-      if (gen !== voiceGen) return false;
+      if (gen !== voiceGen || pane.agent !== agent || pane.connection !== connection) return false;
       pane.recording = { audio, url: URL.createObjectURL(blob), seconds: voiceSeconds, levels: shape(levels, 40), problem: "" };
       return true;
     } catch (err) {
@@ -177,11 +178,16 @@
     return () => (current.toggleVoice = null);
   });
 
-  $effect(() => () => {
-    voiceGen += 1;
-    clearInterval(voiceTick);
-    recorder?.cancel();
-    pane.capturing = false;
+  $effect(() => {
+    void [pane.agent, pane.connection];
+    return () => {
+      voiceGen += 1;
+      clearInterval(voiceTick);
+      recorder?.cancel();
+      recorder = null;
+      voiceState = "idle";
+      pane.capturing = false;
+    };
   });
 
   async function submitPrompt(interrupt: boolean) {

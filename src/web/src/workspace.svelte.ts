@@ -3,10 +3,49 @@ import type { Connection, PaneHost } from "./connection.svelte.ts";
 import { rootId, sessionOf } from "./ids.ts";
 import * as model from "./layout.ts";
 import type { Direction, Layout, Source, Target } from "./layout.ts";
-import { isValidByteRange } from "./footer/paste.ts";
-import { Pane } from "./pane.svelte.ts";
+import { isValidByteRange, type EditorMarker } from "./footer/paste.ts";
+import type { ReferenceAnnotation } from "./footer/completion.ts";
+import { Pane, type SavedDraft } from "./pane.svelte.ts";
 
 const STORAGE_KEY = "jig.web.layout";
+
+function parseMarkers(raw: unknown, prompt: string): EditorMarker[] {
+  if (!Array.isArray(raw) || prompt.length === 0) return [];
+  return raw.filter((item): item is EditorMarker => {
+    if (!item || typeof item !== "object") return false;
+    const m = item as Record<string, unknown>;
+    if (!m.range || typeof m.range !== "object") return false;
+    const r = m.range as Record<string, unknown>;
+    if (typeof r.start !== "number" || typeof r.end !== "number" || !isValidByteRange(prompt, { start: r.start, end: r.end })) {
+      return false;
+    }
+    if (m.kind === "paste") return typeof m.content === "string";
+    if (m.kind === "image") return Boolean(m.image && typeof m.image === "object");
+    return false;
+  });
+}
+
+function parseAnnotations(raw: unknown, prompt: string): ReferenceAnnotation[] {
+  if (!Array.isArray(raw) || prompt.length === 0) return [];
+  return raw
+    .filter(
+      (item) =>
+        item &&
+        typeof item === "object" &&
+        typeof item.provider === "string" &&
+        typeof item.value === "string" &&
+        item.range &&
+        typeof item.range.start === "number" &&
+        typeof item.range.end === "number" &&
+        isValidByteRange(prompt, item.range),
+    )
+    .map((item) => ({
+      range: { start: item.range.start, end: item.range.end },
+      provider: item.provider,
+      value: item.value,
+      available: item.available !== false,
+    }));
+}
 
 /** Opens and closes the connections to sessions' cores. */
 export interface Link {
@@ -28,6 +67,7 @@ export class Workspace {
   readonly panes = new SvelteMap<number, Pane>();
   /** The connections by session ID. */
   readonly connections = new SvelteMap<string, Connection>();
+  readonly #drafts = new Map<string, SavedDraft>();
 
   /** `kept` holds the layout after the window closes, for an installed app. */
   constructor(readonly link: Link, readonly kept: Pick<Storage, "getItem" | "setItem"> | null = null) {}
@@ -96,8 +136,8 @@ export class Workspace {
     this.#prune();
   }
 
-  #open(agent: string, surface: string | null = null) {
-    const pane = new Pane(this.connection(sessionOf(agent)), agent, surface);
+  #open(agent: string, surface: string | null = null, loadDraft = true) {
+    const pane = new Pane(this.connection(sessionOf(agent)), agent, surface, this.#drafts, loadDraft);
     this.panes.set(pane.id, pane);
     return pane;
   }
@@ -353,7 +393,27 @@ export class Workspace {
     const annotations = Object.fromEntries(
       [...this.panes].filter(([, pane]) => pane.annotations.length > 0).map(([id, pane]) => [id, $state.snapshot(pane.annotations)]),
     );
-    const saved = JSON.stringify({ layout: $state.snapshot(this.layout), agents, surfaces, prompts, markers, annotations });
+    const drafts = Object.fromEntries(
+      [...this.#drafts]
+        .filter(([, draft]) => draft.prompt || draft.markers.length > 0 || draft.annotations.length > 0)
+        .map(([agent, draft]) => [
+          agent,
+          {
+            prompt: draft.prompt,
+            ...(draft.markers.length > 0 && { markers: $state.snapshot(draft.markers) }),
+            ...(draft.annotations.length > 0 && { annotations: $state.snapshot(draft.annotations) }),
+          },
+        ]),
+    );
+    const saved = JSON.stringify({
+      layout: $state.snapshot(this.layout),
+      agents,
+      surfaces,
+      prompts,
+      markers,
+      annotations,
+      ...(Object.keys(drafts).length > 0 && { drafts }),
+    });
     try {
       sessionStorage.setItem(STORAGE_KEY, saved);
       this.kept?.setItem(STORAGE_KEY, saved);
@@ -368,6 +428,7 @@ export class Workspace {
       prompts?: Record<string, unknown>;
       markers?: Record<string, unknown>;
       annotations?: Record<string, unknown>;
+      drafts?: Record<string, unknown>;
     };
     try {
       saved = JSON.parse(storage.getItem(STORAGE_KEY) ?? "null");
@@ -378,37 +439,37 @@ export class Workspace {
     const layout = saved.layout;
     const ids = model.layoutPanes(layout);
     if (ids.some((id) => typeof saved.agents?.[id] !== "string" || !(saved.agents[id] as string).trim())) return false;
+    this.#drafts.clear();
+    if (saved.drafts && typeof saved.drafts === "object") {
+      for (const [rawAgent, rawDraft] of Object.entries(saved.drafts)) {
+        const agent = rootId(rawAgent.trim());
+        if (!agent || !rawDraft || typeof rawDraft !== "object") continue;
+        const entry = rawDraft as { prompt?: unknown; markers?: unknown; annotations?: unknown };
+        const prompt = typeof entry.prompt === "string" ? entry.prompt : "";
+        const markers = parseMarkers(entry.markers, prompt);
+        const annotations = parseAnnotations(entry.annotations, prompt);
+        if (!prompt && markers.length === 0 && annotations.length === 0) continue;
+        this.#drafts.set(agent, {
+          prompt,
+          markers,
+          annotations,
+          attachments: [],
+          recording: null,
+          undoStack: [],
+          redoStack: [],
+        });
+      }
+    }
     const renamed = new Map(ids.map((id) => {
       const rawSurface = saved.surfaces?.[id];
       const surface = typeof rawSurface === "string" && rawSurface.trim() ? rawSurface : null;
-      const pane = this.#open(rootId(saved.agents[id] as string), surface);
+      const pane = this.#open(rootId(saved.agents[id] as string), surface, false);
       const prompt = saved.prompts?.[id];
       if (typeof prompt === "string") pane.prompt = prompt;
-      const rawMarkers = saved.markers?.[id];
-      if (Array.isArray(rawMarkers)) {
-        pane.markers = rawMarkers.filter(
-          (item) => item && typeof item === "object" && "range" in item && "kind" in item,
-        );
-      }
-      const rawAnnotations = saved.annotations?.[id];
-      if (Array.isArray(rawAnnotations) && pane.prompt.length > 0) {
-        pane.annotations = rawAnnotations.filter(
-          (item) =>
-            item &&
-            typeof item === "object" &&
-            typeof item.provider === "string" &&
-            typeof item.value === "string" &&
-            item.range &&
-            typeof item.range.start === "number" &&
-            typeof item.range.end === "number" &&
-            isValidByteRange(pane.prompt, item.range),
-        ).map((item) => ({
-          range: { start: item.range.start, end: item.range.end },
-          provider: item.provider,
-          value: item.value,
-          available: item.available !== false,
-        }));
-      }
+      const markers = parseMarkers(saved.markers?.[id], pane.prompt);
+      if (markers.length > 0) pane.markers = markers;
+      const annotations = parseAnnotations(saved.annotations?.[id], pane.prompt);
+      if (annotations.length > 0) pane.annotations = annotations;
       return [id, pane.id];
     }));
     model.renamePanes(layout, (id) => renamed.get(id)!);
