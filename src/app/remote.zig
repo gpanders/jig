@@ -45,6 +45,9 @@ pub const CoreEnd = struct {
     max_line: usize = wire.max_line_bytes,
     /// A line that `serve` takes before it reads its input.
     unread: []const u8 = "",
+    /// A request that waited for room in the core when `serve` was canceled.
+    /// The next `serve` sends it first.
+    held: ?Request = null,
     state: Locked(State) = .init(.{ .direct = .open }),
 
     pub const State = union(enum) {
@@ -94,6 +97,11 @@ pub const CoreEnd = struct {
             return true;
         }
     };
+
+    pub fn deinit(self: *CoreEnd) void {
+        if (self.held) |request| request.deinit(self.gpa);
+        self.* = undefined;
+    }
 
     /// Where the core sends its messages. A message is on its way to the client
     /// when `send` returns.
@@ -203,8 +211,9 @@ pub const CoreEnd = struct {
     }
 
     /// Forwards requests from `in` to `core` until EOF, using `sink()` as the
-    /// sender. Malformed lines emit an error without stopping. If `core`
-    /// refuses a request, reports it and returns `error.Refused`.
+    /// sender. Malformed lines emit an error without stopping. Reads no further
+    /// line until `core` has room for the last request. If `core` stopped,
+    /// reports the request and returns `error.Refused`.
     ///
     /// Pauses reading after `restart` until refused or resumed via `readOn` so
     /// a replacement core reads subsequent client input. A `restart` with buffered
@@ -212,8 +221,12 @@ pub const CoreEnd = struct {
     pub fn serve(
         self: *CoreEnd,
         in: *Io.Reader,
-        core: protocol.Sink(Request, .nonblocking),
+        core: protocol.Sink(Request, .blocking),
     ) ServeError!void {
+        if (self.held) |request| {
+            self.held = null;
+            if (try self.submit(request, "", in, core)) return;
+        }
         const unread = self.unread;
         self.unread = "";
         if (unread.len > 0 and try self.take(unread, in, core)) return;
@@ -244,7 +257,7 @@ pub const CoreEnd = struct {
         self: *CoreEnd,
         text: []const u8,
         in: *Io.Reader,
-        core: protocol.Sink(Request, .nonblocking),
+        core: protocol.Sink(Request, .blocking),
     ) ServeError!bool {
         if (text.len == 0) {
             return false;
@@ -259,6 +272,18 @@ pub const CoreEnd = struct {
                 return false;
             },
         };
+        return self.submit(request, text, in, core);
+    }
+
+    /// Sends `request`, which the line `text` holds, to `core`. Returns true
+    /// once reading must stop.
+    fn submit(
+        self: *CoreEnd,
+        request: Request,
+        text: []const u8,
+        in: *Io.Reader,
+        core: protocol.Sink(Request, .blocking),
+    ) ServeError!bool {
         const is_restart = request.method == .restart and request.method.restart.mode != .cancel;
         const settles = is_restart or request.method == .stop;
         if (is_restart and in.bufferedLen() > 0) {
@@ -283,6 +308,11 @@ pub const CoreEnd = struct {
                 defer guard.unlock(self.io);
                 if (guard.value.clearSettling(request.id)) guard.broadcast(self.io);
             }
+            self.io.checkCancel() catch |err| {
+                std.debug.assert(self.held == null);
+                self.held = request;
+                return err;
+            };
             request.deinit(self.gpa);
             self.report("the core refused the request", text);
             return error.Refused;
@@ -322,7 +352,7 @@ pub const CoreEnd = struct {
     pub fn serveUntilHangup(
         self: *CoreEnd,
         in: *Io.Reader,
-        core: protocol.Sink(Request, .nonblocking),
+        core: protocol.Sink(Request, .blocking),
     ) (ServeError || error{ConcurrencyUnavailable})!void {
         {
             const guard = self.state.lock(self.io);
@@ -429,7 +459,7 @@ pub const CoreEnd = struct {
         guard.broadcast(self.io);
     }
 
-    fn serveThenEnd(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request, .nonblocking)) ServeError!void {
+    fn serveThenEnd(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request, .blocking)) ServeError!void {
         defer self.readerStopped();
         return self.serve(in, core);
     }
@@ -470,6 +500,7 @@ pub const SocketUi = struct {
             .log = &log.interface,
             .unread = first,
         };
+        defer end.deinit();
         const link = core.connect(end.sink(), end.hangup()) catch return;
         defer link.close();
         end.serveUntilHangup(&reader.interface, link.requests()) catch |err| {
@@ -604,6 +635,7 @@ const CoreFixture = struct {
     }
 
     fn deinit(self: *CoreFixture) void {
+        self.end.deinit();
         self.out.deinit();
         self.log.deinit();
         self.* = undefined;
@@ -624,7 +656,7 @@ test "the core's end gives each request to the core in order" {
         \\{"id":2,"method":"interrupt","params":"a"}
         \\
     );
-    try fixture.end.serve(&in, requests.nonblockingSink());
+    try fixture.end.serve(&in, requests.sink());
 
     requests.collect();
     const got = requests.events.items;
@@ -647,7 +679,7 @@ test "a line that is not a request is reported and the next line still arrives" 
         \\{"id":1,"method":"interrupt","params":"a"}
         \\
     );
-    try fixture.end.serve(&in, requests.nonblockingSink());
+    try fixture.end.serve(&in, requests.sink());
 
     requests.collect();
     try testing.expectEqual(1, requests.events.items.len);
@@ -668,7 +700,7 @@ test "a request with a readable id but no valid method or params gets an error" 
         \\{"method":"interrupt"}
         \\
     );
-    try fixture.end.serve(&in, requests.nonblockingSink());
+    try fixture.end.serve(&in, requests.sink());
 
     try testing.expectEqualStrings(
         \\{"id":3,"error":{"code":"invalid","message":""}}
@@ -690,7 +722,7 @@ test "a line longer than the limit is reported and the next line still arrives" 
         \\{"id":1,"method":"interrupt","params":"a"}
         \\
     );
-    try fixture.end.serve(&in, requests.nonblockingSink());
+    try fixture.end.serve(&in, requests.sink());
 
     requests.collect();
     try testing.expectEqual(1, requests.events.items.len);
@@ -709,7 +741,7 @@ test "a last line that was cut is dropped" {
         \\{"id":1,"method":"interrupt","params":"a"}
         \\{"id":2,"method":"interrupt","params":"a"}
     );
-    try fixture.end.serve(&in, requests.nonblockingSink());
+    try fixture.end.serve(&in, requests.sink());
 
     requests.collect();
     try testing.expectEqual(1, requests.events.items.len);
@@ -723,7 +755,7 @@ fn refuseRequest(_: *anyopaque, _: Request) bool {
 const HangingCore = struct {
     hangup: Hangup,
 
-    fn sink(self: *HangingCore) protocol.Sink(Request, .nonblocking) {
+    fn sink(self: *HangingCore) protocol.Sink(Request, .blocking) {
         return .{ .ctx = self, .sendFn = send };
     }
 
@@ -762,6 +794,80 @@ test "refused request frees resources, reports error and closes connection" {
         "jig: the core refused the request: {\"id\":1,\"method\":\"interrupt\",\"params\":\"s\"}\n",
         fixture.log.written(),
     );
+}
+
+/// A core without room for a request until `room` is set.
+const FullCore = struct {
+    io: Io,
+    waiting: Io.Event = .unset,
+    room: std.atomic.Value(bool) = .init(false),
+    requests: *Requests,
+
+    fn sink(self: *FullCore) @TypeOf(self.requests.sink()) {
+        return .{ .ctx = self, .sendFn = send };
+    }
+
+    fn send(ctx: *anyopaque, request: Request) bool {
+        const self: *FullCore = @ptrCast(@alignCast(ctx));
+        if (self.room.load(.acquire)) return self.requests.sink().send(request);
+        self.waiting.set(self.io);
+        var never: Io.Event = .unset;
+        never.wait(self.io) catch self.io.recancel();
+        return false;
+    }
+};
+
+test "a request that waits for room when reading pauses reaches the core after reading resumes" {
+    const io = testing.io;
+    const pipe: TestPipe = try .open();
+    defer pipe.read.close(io);
+    var buffer: [64]u8 = undefined;
+    var in = pipe.read.readerStreaming(io, &buffer);
+    var fixture: CoreFixture = undefined;
+    fixture.init(io);
+    defer fixture.deinit();
+    var requests: Requests = .{ .io = io };
+    defer requests.deinit();
+    var core: FullCore = .{ .io = io, .requests = &requests };
+    try pipe.write.writeStreamingAll(io,
+        \\{"id":1,"method":"interrupt","params":"a"}
+        \\{"id":2,"method":"interrupt","params":"b"}
+        \\
+    );
+    pipe.write.close(io);
+    var serving = try io.concurrent(CoreEnd.serveUntilHangup, .{ &fixture.end, &in.interface, core.sink() });
+    defer _ = serving.cancel(io) catch {};
+
+    try core.waiting.wait(io);
+    fixture.end.pauseReading();
+    core.room.store(true, .release);
+    fixture.end.readOn();
+
+    try serving.await(io);
+    requests.collect();
+    try testing.expectEqual(2, requests.events.items.len);
+    try testing.expectEqual(1, requests.events.items[0].id);
+    try testing.expectEqual(2, requests.events.items[1].id);
+    try testing.expectEqualStrings("", fixture.log.written());
+}
+
+test "a request that waits for room is freed when the client hangs up" {
+    const io = testing.io;
+    var fixture: CoreFixture = undefined;
+    fixture.init(io);
+    defer fixture.deinit();
+    var requests: Requests = .{ .io = io };
+    defer requests.deinit();
+    var core: FullCore = .{ .io = io, .requests = &requests };
+    var in: Io.Reader = .fixed("{\"id\":1,\"method\":\"interrupt\",\"params\":\"a\"}\n");
+    var serving = try io.concurrent(CoreEnd.serveUntilHangup, .{ &fixture.end, &in, core.sink() });
+    defer _ = serving.cancel(io) catch {};
+
+    try core.waiting.wait(io);
+    const hangup = fixture.end.hangup();
+    hangup.run(hangup.ctx);
+    try serving.await(io);
+    try testing.expectEqualStrings("", fixture.log.written());
 }
 
 test "the core's end writes each message as one line with its agent and frees it" {
@@ -1069,7 +1175,7 @@ test "restart followed by trailing input answers busy and continues serving" {
         \\{"id":2,"method":"interrupt","params":"a"}
         \\
     );
-    try fixture.end.serve(&in, requests.nonblockingSink());
+    try fixture.end.serve(&in, requests.sink());
 
     requests.collect();
     try testing.expectEqual(1, requests.events.items.len);
@@ -1092,7 +1198,7 @@ test "cancel restart does not reject trailing input or pause reading" {
         \\{"id":2,"method":"interrupt","params":"a"}
         \\
     );
-    try fixture.end.serve(&in, requests.nonblockingSink());
+    try fixture.end.serve(&in, requests.sink());
 
     requests.collect();
     try testing.expectEqual(2, requests.events.items.len);
@@ -1200,7 +1306,7 @@ test "after a restart, the core's end reads nothing more until it reads on" {
     defer fixture.deinit();
     var requests: Requests = .{ .io = io };
     defer requests.deinit();
-    var serving = try io.concurrent(CoreEnd.serve, .{ &fixture.end, &in.interface, requests.nonblockingSink() });
+    var serving = try io.concurrent(CoreEnd.serve, .{ &fixture.end, &in.interface, requests.sink() });
     defer _ = serving.cancel(io) catch {};
 
     try pipe.write.writeStreamingAll(io, "{\"id\":1,\"method\":\"restart\"}\n");
@@ -1228,7 +1334,7 @@ test "a restart whose answer cannot be written ends the wait of the core's end" 
     var requests: Requests = .{ .io = io };
     defer requests.deinit();
     var in: Io.Reader = .fixed("{\"id\":1,\"method\":\"restart\"}\n");
-    var serving = try io.concurrent(CoreEnd.serve, .{ &end, &in, requests.nonblockingSink() });
+    var serving = try io.concurrent(CoreEnd.serve, .{ &end, &in, requests.sink() });
     defer _ = serving.cancel(io) catch {};
 
     try requests.waitForLen(1);
@@ -1252,7 +1358,7 @@ test "pauseReading right after a latched restart settles does not panic and paus
     defer requests.deinit();
     var serving = try io.concurrent(
         CoreEnd.serveUntilHangup,
-        .{ &fixture.end, &in.interface, requests.nonblockingSink() },
+        .{ &fixture.end, &in.interface, requests.sink() },
     );
     defer _ = serving.cancel(io) catch {};
 
@@ -1313,7 +1419,7 @@ test "hangup while paused unblocks serveUntilHangup" {
     defer requests.deinit();
     var serving = try io.concurrent(
         CoreEnd.serveUntilHangup,
-        .{ &fixture.end, &in.interface, requests.nonblockingSink() },
+        .{ &fixture.end, &in.interface, requests.sink() },
     );
     defer _ = serving.cancel(io) catch {};
 
@@ -1341,7 +1447,7 @@ test "pauseReading during a direct restart leaves the restart wait intact until 
     defer requests.deinit();
     var serving = try io.concurrent(
         CoreEnd.serveUntilHangup,
-        .{ &fixture.end, &in.interface, requests.nonblockingSink() },
+        .{ &fixture.end, &in.interface, requests.sink() },
     );
     defer _ = serving.cancel(io) catch {};
 

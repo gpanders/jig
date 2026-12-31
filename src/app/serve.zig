@@ -1773,6 +1773,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
     var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
     var log = std.Io.File.stderr().writerStreaming(io, &log_buffer);
     var end: remote.CoreEnd = .{ .gpa = init.gpa, .io = io, .out = .init(&out.interface), .log = &log.interface };
+    defer end.deinit();
     if (options.stdio) {
         options.replacer.end = &end;
         core.on_ending = end.hangup();
@@ -3060,7 +3061,7 @@ test "the tools prompt shows its tool calls as one group and then the answer" {
     defer core.stop();
     const link = try core.connect(ui.deliveries(), null);
     defer link.close();
-    try ui.attach(link.requests().mayBlock());
+    try ui.attach(link.requests());
     defer ui.detach();
     try ui.awaitAttach();
 
@@ -3119,7 +3120,7 @@ fn shownRows(arena: std.mem.Allocator, io: std.Io, core: *Core, prompt: ?[]const
     defer ui.deinit();
     const link = try core.connect(ui.deliveries(), null);
     defer link.close();
-    try ui.attach(link.requests().mayBlock());
+    try ui.attach(link.requests());
     defer ui.detach();
     if (prompt) |text| {
         try ui.awaitAttach();

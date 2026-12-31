@@ -92,9 +92,10 @@ pub const Connection = struct {
         core.gpa.destroy(self);
     }
 
-    /// Where the client sends its requests. Never blocks. Refuses a request when
-    /// the core's inbox is full or the core stopped.
-    pub fn requests(self: *Connection) protocol.Sink(protocol.Request, .nonblocking) {
+    /// Where the client sends its requests. `send` waits while the core's inbox
+    /// is full. It returns false when the core stopped or the task was
+    /// canceled. The cancelation stays pending.
+    pub fn requests(self: *Connection) protocol.Sink(protocol.Request, .blocking) {
         return .{ .ctx = self, .sendFn = send };
     }
 
@@ -104,7 +105,12 @@ pub const Connection = struct {
 
     fn send(ctx: *anyopaque, request: protocol.Request) bool {
         const self: *Connection = @ptrCast(@alignCast(ctx));
-        return self.core.receive(.{ .request = request, .from = self.peer() });
+        const core = self.core;
+        core.inbox.put(core.io, .{ .request = request, .from = self.peer() }) catch |err| {
+            if (err == error.Canceled) core.io.recancel();
+            return false;
+        };
+        return true;
     }
 
     fn report(ctx: *anyopaque, news: Outbox.News) void {

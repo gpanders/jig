@@ -250,6 +250,9 @@ const KeyResult = enum {
     @"suspend",
 };
 
+/// The most requests that wait for a response at the same time.
+const pending_max = 16;
+
 /// Owns TUI state: transcript, editor, widgets, timers and terminal. Tests
 /// can exercise it without calling `open` to avoid touching the terminal.
 pub const Tui = struct {
@@ -380,8 +383,8 @@ pub const Tui = struct {
     next_id: protocol.RequestId = 0,
     /// Requests without a response, in the order the core answers them.
     pending: std.ArrayList(Pending),
-    pending_buffer: [protocol.inbox_capacity]Pending = undefined,
-    /// Requests that wait for room in the core's inbox, oldest first. Owned.
+    pending_buffer: [pending_max]Pending = undefined,
+    /// Requests that wait for a free slot in `pending`, oldest first. Owned.
     backlog: std.ArrayList(protocol.Request.Method) = .empty,
     tty_buffer: [65536]u8 = undefined,
     tty: vaxis.Tty = undefined,
@@ -2795,11 +2798,11 @@ pub const Tui = struct {
         return self.backlog.items.len == 0 and self.hasRoom();
     }
 
-    /// Whether the core has room for another request. It keeps a slot free
+    /// Whether another request can wait for a response. It keeps a slot free
     /// for `detach`. A core that restarts reads nothing until it answers, so
     /// a later request could reach the next core.
     fn hasRoom(self: *const Tui) bool {
-        return self.restart_id == null and self.pending.items.len < protocol.inbox_capacity - 1;
+        return self.restart_id == null and self.pending.items.len < pending_max - 1;
     }
 
     fn workspaceDefaults(self: *Tui) Workspace.Defaults {
@@ -10136,12 +10139,12 @@ test "enter submits, modified enter inserts newline and page/ctrl+o reach view" 
     try testing.expect(!lastMethod(&harness).prompt_send.interrupt);
 }
 
-test "subscriptions beyond the core's inbox wait for a free slot" {
+test "subscriptions beyond the limit of pending requests wait for a free slot" {
     var harness: Harness = undefined;
     try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
-    const capacity = protocol.inbox_capacity;
+    const capacity = pending_max;
     const subscribed = harness.sent.count(.subscribe);
     const replayed = harness.sent.count(.replay);
     var ids: [capacity][8]u8 = undefined;
@@ -13580,7 +13583,7 @@ test "an attach that finds another UI attached ends the TUI" {
     );
 }
 
-test "full inbox refuses interrupt while preserving prompt and detach slot" {
+test "the limit of pending requests refuses interrupt while preserving prompt and detach slot" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -13588,7 +13591,7 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
     try harness.startRun();
     try harness.allow(&.{"interrupt"});
 
-    for (0..protocol.inbox_capacity - 1) |_| {
+    for (0..pending_max - 1) |_| {
         try tui.pane.editor.insert("p");
         try harness.key(vaxis.Key.enter);
     }
@@ -13597,7 +13600,7 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
     try harness.key(vaxis.Key.escape);
 
     try testing.expectEqualStrings("last", tui.pane.editor.slice());
-    try testing.expectEqual(protocol.inbox_capacity - 1, harness.sent.count(.prompt_send));
+    try testing.expectEqual(pending_max - 1, harness.sent.count(.prompt_send));
     try testing.expectEqual(0, harness.sent.count(.action_run));
     try harness.expectToast(.err, Tui.busy);
 

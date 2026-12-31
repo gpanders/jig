@@ -202,7 +202,7 @@ An extension can register [converters](tools-and-hooks.md#converters-jigconverte
 
 `convert` is available whether or not the agent runs, and `interrupt` does not stop it. For Markdown that belongs to no agent, use the session ID as `agent`. Equal requests share one conversion, and the core caches recent results until the configuration is reloaded. Requests wait while other conversions run. The error code is `busy` when too many wait.
 
-Request only complete blocks that are visible, and keep few requests open at once, since a client can have at most 15 requests without a response.
+Request only complete blocks that are visible, and keep few requests open at once.
 
 ## Watch or disconnect
 

@@ -145,7 +145,7 @@ pub const Core = struct {
     /// Rings when `inbox` or `events` gets an item.
     doorbell: Doorbell = .{},
     inbox: Doorbell.Queue(connection.Incoming),
-    inbox_buffer: [protocol.inbox_capacity]connection.Incoming = undefined,
+    inbox_buffer: [16]connection.Incoming = undefined,
     /// Everything the loop handles. Never closed.
     events: Doorbell.Queue(Event),
     events_buffer: [64]Event = undefined,
@@ -3154,13 +3154,6 @@ pub const Core = struct {
     /// A number that no other connection of the core has.
     pub fn serial(self: *Core) u32 {
         return self.serials.fetchAdd(1, .monotonic);
-    }
-
-    /// Queues a request without waiting. False when the inbox is full or
-    /// the core stopped.
-    pub fn receive(self: *Core, incoming: connection.Incoming) bool {
-        self.inbox.tryPut(self.io, incoming) catch return false;
-        return true;
     }
 
     /// Ends the running prompt, stops the tasks and frees the prompts that
@@ -8201,6 +8194,38 @@ test "attach answers with the model and the working directory" {
         try testing.expectEqualStrings("fake/model", response.outcome.result.attach.snapshot.session.model);
         try testing.expectEqual(null, response.outcome.result.attach.snapshot.session.level);
         try testing.expectEqualStrings("/work", response.outcome.result.attach.snapshot.session.cwd);
+    }
+}
+
+test "a client whose requests fill the inbox waits and gets every response" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer log.deinit();
+        const core = try Core.init(testing.allocator, io, testOptions(&.{}));
+        defer core.deinit();
+        const link = try core.connect(log.deliveries(), null);
+        defer link.close();
+
+        const count = 2 * core.inbox_buffer.len;
+        const Client = struct {
+            fn run(requests: @TypeOf(link.requests())) usize {
+                var sent: usize = 0;
+                for (0..count) |index| {
+                    if (requests.send(.{ .id = @intCast(index + 1), .method = .{ .status = .{} } })) sent += 1;
+                }
+                return sent;
+            }
+        };
+        var client = try io.concurrent(Client.run, .{link.requests()});
+        defer _ = client.cancel(io);
+        try io.sleep(.fromMilliseconds(1), .awake);
+        try core.start();
+
+        try testing.expectEqual(count, client.await(io));
+        try log.waitFor(.response, count);
     }
 }
 
@@ -35348,7 +35373,7 @@ test "prompt_send.audio, voice medium, and transcription choices" {
 
     const sendCall = struct {
         fn run(
-            sink: protocol.Sink(Request, .nonblocking),
+            sink: protocol.Sink(Request, .blocking),
             events: *EventLog,
             id: *protocol.RequestId,
             seen: *usize,

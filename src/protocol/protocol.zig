@@ -75,11 +75,6 @@ pub const Json = struct {
     }
 };
 
-/// How many requests the core holds before it reads them. A client keeps at most
-/// `inbox_capacity - 1` requests without a response, so a request is never
-/// refused for room and `detach` always fits.
-pub const inbox_capacity = 16;
-
 /// A message for the user with optional notification text.
 pub const Notice = struct {
     /// Severity level.
