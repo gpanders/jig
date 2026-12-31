@@ -112,7 +112,7 @@ jig.store.clear()
 ```
 
 - Keys must be non-empty strings of at most 256 bytes.
-- Values must be JSON-serializable (`string`, `number`, `boolean`, tables, or `jig.json.null`). Passing `nil` to `jig.store.set` deletes the key.
+- Values must be JSON-serializable (`string`, `number`, `boolean`, tables, or `jig.json.null`). Passing `nil` to `jig.store.set` deletes the key. A stored `null` follows the rules in [Null values](tools-and-hooks.md#null-values).
 - `jig.lua.store_bytes` limits the total bytes of the stored keys and JSON (default 8 MiB). A store that is already above a lowered limit keeps its values.
 - When jig cannot read `store.json`, it keeps the file. `jig.store.set` and `jig.store.delete` then raise an error. `jig.store.clear()` deletes the file.
 - To reuse Lua helpers across `lua` tool calls, store the Lua source string under a key and run `assert(load(jig.store.get(key), "=" .. key, "t"))()`.

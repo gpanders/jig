@@ -66,6 +66,7 @@ const alignment: std.mem.Alignment = .@"16";
 const instructions_per_check = 10_000;
 
 const array_key = "jig.json.array";
+const nulls_key = "jig.json.nulls";
 
 pub const Vm = struct {
     gpa: Allocator,
@@ -244,6 +245,11 @@ pub const Vm = struct {
         const state = self.state;
         c.luaL_openselectedlibs(state, libs, 0);
         _ = c.luaL_newmetatable(state, array_key);
+        pushNull(state);
+        c.lua_createtable(state, 0, 1);
+        c.lua_pushcclosure(state, lightToString, 0);
+        c.lua_setfield(state, -2, "__tostring");
+        _ = c.lua_setmetatable(state, -2);
         c.lua_settop(state, 0);
         const full = limits ++ "\n" ++ wrap_stop_lua;
         if (c.luaL_loadbufferx(state, full, full.len, "=jig", "t") != c.LUA_OK) {
@@ -669,7 +675,7 @@ pub fn outOfMemory(state: State) noreturn {
 pub fn push(state: State, value: anytype) void {
     const T = @TypeOf(value);
     if (T == std.json.Value) {
-        pushJson(state, value);
+        if (value == .null) c.lua_pushnil(state) else pushJson(state, value);
         return;
     }
     switch (@typeInfo(T)) {
@@ -760,26 +766,94 @@ pub fn isNull(state: State, index: c_int) bool {
     return c.lua_type(state, index) == c.LUA_TLIGHTUSERDATA and c.lua_touserdata(state, index) == null;
 }
 
-const json_depth_max = 64;
-
-/// Pushes JSON `value` onto the Lua stack, marking arrays. Null fields in
-/// objects are omitted; null array elements push `jig.json.null`. Raises on OOM
-/// or nesting deeper than `json_depth_max`.
-pub fn pushJson(state: State, value: std.json.Value) void {
-    pushJsonDepth(state, value, 0, false);
+fn lightToString(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    if (isNull(state, 1)) {
+        pushString(state, "null");
+    } else {
+        var buffer: [64]u8 = undefined;
+        const address = @intFromPtr(c.lua_touserdata(state, 1));
+        pushString(state, std.mem.print(&buffer, "userdata: 0x{x}", .{address}) catch "userdata");
+    }
+    return 1;
 }
 
-pub fn pushToolValue(state: State, value: std.json.Value) void {
-    pushJsonDepth(state, value, 0, true);
+/// Marks the null fields of `object` on the table at the top of the stack. Each
+/// one reads as nil and is encoded as null until a script assigns it.
+fn markNulls(state: State, object: std.json.ObjectMap, count: usize) void {
+    c.lua_createtable(state, 0, 2);
+    c.lua_createtable(state, 0, @intCast(@min(count, std.math.maxInt(c_int))));
+    var entries = object.iterator();
+    while (entries.next()) |entry| {
+        if (entry.value_ptr.* != .null) continue;
+        pushString(state, entry.key_ptr.*);
+        c.lua_pushboolean(state, 1);
+        c.lua_rawset(state, -3);
+    }
+    c.lua_setfield(state, -2, nulls_key);
+    c.lua_pushcclosure(state, assignNull, 0);
+    c.lua_setfield(state, -2, "__newindex");
+    _ = c.lua_setmetatable(state, -2);
+}
+
+/// Pushes the set of marked null keys of the value at `index`, or pushes nothing
+/// and returns false.
+pub fn pushNullKeys(state: State, index: c_int) bool {
+    if (c.lua_getmetatable(state, index) == 0) return false;
+    pushString(state, nulls_key);
+    if (c.lua_rawget(state, -2) != c.LUA_TTABLE) {
+        c.lua_settop(state, -3);
+        return false;
+    }
+    c.lua_copy(state, -1, -2);
+    c.lua_settop(state, -2);
+    return true;
+}
+
+/// The `__newindex` of a table with marked null fields.
+fn assignNull(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    c.luaL_checktype(state, 1, c.LUA_TTABLE);
+    c.lua_settop(state, 3);
+    if (c.lua_type(state, 2) == c.LUA_TSTRING and pushNullKeys(state, 1)) {
+        c.lua_pushvalue(state, 2);
+        c.lua_pushnil(state);
+        c.lua_rawset(state, -3);
+        c.lua_settop(state, 3);
+    }
+    c.lua_rawset(state, 1);
+    return 0;
+}
+
+const json_depth_max = 64;
+
+/// Pushes JSON `value` onto the Lua stack, marking arrays. A null field of an
+/// object reads as nil and is encoded as null until it is assigned. Any other
+/// null is `jig.json.null`. Raises on OOM or nesting deeper than
+/// `json_depth_max`.
+pub fn pushJson(state: State, value: std.json.Value) void {
+    pushJsonDepth(state, value, 0);
+}
+
+/// Sets field `name` of the table at the top of the stack to `value`. A null
+/// leaves the field nil.
+pub fn setJson(state: State, name: [*:0]const u8, value: std.json.Value) void {
+    if (value == .null) return;
+    pushJson(state, value);
+    c.lua_setfield(state, -2, name);
+}
+
+/// The value of `text`, which must be JSON. Raises on OOM.
+pub fn parseJson(state: State, arena: Allocator, text: []const u8) std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => outOfMemory(state),
+        else => unreachable,
+    };
 }
 
 /// Decodes a JSON text slice onto the Lua stack.
 pub fn pushJsonText(state: State, arena: Allocator, text: []const u8) void {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
-        error.OutOfMemory => outOfMemory(state),
-        else => unreachable,
-    };
-    pushJson(state, value);
+    pushJson(state, parseJson(state, arena, text));
 }
 
 pub const VarOptions = struct {
@@ -818,16 +892,16 @@ pub fn pushToolResult(
             error.OutOfMemory => outOfMemory(state),
             else => std.json.Value{ .string = text },
         };
-        pushToolValue(state, value);
+        pushJson(state, value);
     }
     if (is_error) pushString(state, text) else c.lua_pushnil(state);
 }
 
-fn pushJsonDepth(state: State, value: std.json.Value, depth: u8, preserve_null: bool) void {
+fn pushJsonDepth(state: State, value: std.json.Value, depth: u8) void {
     if (depth >= json_depth_max) raise(state, "the JSON value is nested too deep", .{});
-    c.luaL_checkstack(state, 4, "the JSON value is nested too deep");
+    c.luaL_checkstack(state, 6, "the JSON value is nested too deep");
     switch (value) {
-        .null => if (preserve_null) pushNull(state) else c.lua_pushnil(state),
+        .null => pushNull(state),
         .bool => |flag| c.lua_pushboolean(state, @intFromBool(flag)),
         .integer => |number| c.lua_pushinteger(state, number),
         .float => |number| c.lua_pushnumber(state, number),
@@ -837,21 +911,24 @@ fn pushJsonDepth(state: State, value: std.json.Value, depth: u8, preserve_null: 
             c.lua_createtable(state, @intCast(@min(array.items.len, std.math.maxInt(c_int))), 0);
             markArray(state, -1);
             for (array.items, 1..) |item, position| {
-                if (item == .null) pushNull(state) else pushJsonDepth(state, item, depth + 1, preserve_null);
+                pushJsonDepth(state, item, depth + 1);
                 c.lua_rawseti(state, -2, @intCast(position));
             }
         },
         .object => |object| {
             c.lua_createtable(state, 0, @intCast(@min(object.count(), std.math.maxInt(c_int))));
+            var nulls: usize = 0;
             var entries = object.iterator();
             while (entries.next()) |entry| {
-                if (!preserve_null and entry.value_ptr.* == .null) {
+                if (entry.value_ptr.* == .null) {
+                    nulls += 1;
                     continue;
                 }
                 pushString(state, entry.key_ptr.*);
-                pushJsonDepth(state, entry.value_ptr.*, depth + 1, preserve_null);
+                pushJsonDepth(state, entry.value_ptr.*, depth + 1);
                 c.lua_rawset(state, -3);
             }
+            if (nulls > 0) markNulls(state, object, nulls);
         },
     }
 }
@@ -954,7 +1031,7 @@ pub const Encoder = struct {
 
     /// Encodes the Lua value at `index`. Tables with key `[1]` or the array
     /// marker encode as arrays; all other tables (including empty ones) encode
-    /// as JSON objects.
+    /// as JSON objects, with their marked null fields.
     pub fn write(self: *Encoder, state: State, index: c_int) EncodeError!void {
         return self.value(state, c.lua_absindex(state, index), 0);
     }
@@ -1027,6 +1104,7 @@ pub const Encoder = struct {
                         return err;
                     };
                 }
+                try self.nulls(state, index);
                 try self.json.endObject();
             },
             c.LUA_TUSERDATA => {
@@ -1035,6 +1113,26 @@ pub const Encoder = struct {
                 try self.json.write(form.text(form.ctx, held) catch return error.WriteFailed);
             },
             else => return self.fail("a function, a thread or a userdata has no JSON form"),
+        }
+    }
+
+    fn nulls(self: *Encoder, state: State, index: c_int) EncodeError!void {
+        const top = c.lua_gettop(state);
+        if (!pushNullKeys(state, index)) return;
+        defer c.lua_settop(state, top);
+        const keys = c.lua_gettop(state);
+        c.lua_pushnil(state);
+        while (c.lua_next(state, keys) != 0) {
+            c.lua_settop(state, -2);
+            if (c.lua_type(state, -1) != c.LUA_TSTRING) continue;
+            const key = string(state, -1) orelse continue;
+            c.lua_pushvalue(state, -1);
+            const assigned = c.lua_rawget(state, index) != c.LUA_TNIL;
+            c.lua_settop(state, -2);
+            if (assigned) continue;
+            if (!std.unicode.utf8ValidateSlice(key)) return self.fail("a key that is not UTF-8 has no JSON form");
+            try self.json.objectField(key);
+            try self.json.write(null);
         }
     }
 
@@ -1139,9 +1237,10 @@ pub const json_functions = .{
     .{ "encode", jsonEncode },
     .{ "decode", jsonDecode },
     .{ "array", jsonArray },
+    .{ "isnull", jsonIsNull },
 };
 
-/// Pushes a `jig.json` table containing `encode`, `decode`, `array`, and `null`.
+/// Pushes a `jig.json` table with the functions and `null`.
 pub fn pushJsonTable(state: State) void {
     c.lua_createtable(state, 0, json_functions.len + 1);
     inline for (json_functions) |entry| {
@@ -1214,7 +1313,7 @@ fn jsonDecode(state_or_null: ?State) callconv(.c) c_int {
     const Push = struct {
         fn run(s: ?State) callconv(.c) c_int {
             const ptr: *const std.json.Value = @ptrCast(@alignCast(c.lua_touserdata(s, 1).?));
-            if (ptr.* == .null) pushNull(s.?) else pushJson(s.?, ptr.*);
+            pushJson(s.?, ptr.*);
             return 1;
         }
     };
@@ -1223,6 +1322,22 @@ fn jsonDecode(state_or_null: ?State) callconv(.c) c_int {
     const status = c.lua_pcallk(state, 1, 1, 0, 0, null);
     scratch.deinit();
     if (status != c.LUA_OK) return c.lua_error(state);
+    return 1;
+}
+
+fn jsonIsNull(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    c.luaL_checktype(state, 1, c.LUA_TTABLE);
+    c.luaL_checkany(state, 2);
+    c.lua_settop(state, 2);
+    c.lua_pushvalue(state, 2);
+    const kind = c.lua_rawget(state, 1);
+    var found = isNull(state, -1);
+    if (kind == c.LUA_TNIL and pushNullKeys(state, 1)) {
+        c.lua_pushvalue(state, 2);
+        found = c.lua_rawget(state, -2) != c.LUA_TNIL;
+    }
+    c.lua_pushboolean(state, @intFromBool(found));
     return 1;
 }
 

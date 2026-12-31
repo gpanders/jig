@@ -1070,7 +1070,7 @@ jig.tools = {}
 
 jig.json = {}
 
----JSON `null` in arrays or at the top level.
+---JSON `null` in an array or at the top level. It is truthy. Assign it to a field to encode the field as `null`.
 ---@type lightuserdata
 jig.json.null = nil
 
@@ -1079,7 +1079,7 @@ jig.json.null = nil
 ---@return string
 function jig.json.encode(value) end
 
----Parses a JSON string. `null` fields in objects are omitted. `null` in arrays or at the top level decodes to `jig.json.null`.
+---Parses a JSON string. A `null` field of an object reads as `nil`, and encoding the table writes the `null` back unless the field was assigned. `null` in an array or at the top level decodes to `jig.json.null`.
 ---@param text string
 ---@return any
 function jig.json.decode(text) end
@@ -1088,6 +1088,12 @@ function jig.json.decode(text) end
 ---@param table? table
 ---@return table
 function jig.json.array(table) end
+
+---Whether the value at `key` is a JSON `null`. A missing key returns `false`.
+---@param table table
+---@param key any
+---@return boolean
+function jig.json.isnull(table, key) end
 
 ---Files and directories. Relative paths start at the directory where jig started. A function that fails returns `nil` and `"<path>: <reason>"`.
 jig.fs = {}

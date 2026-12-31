@@ -332,7 +332,8 @@ fn pushPart(state: State, arena: Allocator, part: Part) void {
     rest.title = null;
     rest.parts = &.{};
     rest.deferred = null;
-    const encoded = std.json.Stringify.valueAlloc(arena, rest, .{}) catch lua.outOfMemory(state);
+    const encoded = std.json.Stringify.valueAlloc(arena, rest, .{ .emit_null_optional_fields = false }) catch
+        lua.outOfMemory(state);
     lua.pushJsonText(state, arena, encoded);
     if (part.bundle.entries.len == 0) {
         c.lua_pushnil(state);

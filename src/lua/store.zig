@@ -102,7 +102,7 @@ fn Binding(comptime Slot: type) type {
             const Push = struct {
                 fn run(s: ?lua.State) callconv(.c) c_int {
                     const ptr: *const std.json.Value = @ptrCast(@alignCast(c.lua_touserdata(s, 1).?));
-                    if (ptr.* == .null) lua.pushNull(s.?) else lua.pushJson(s.?, ptr.*);
+                    lua.pushJson(s.?, ptr.*);
                     return 1;
                 }
             };

@@ -3368,13 +3368,13 @@ const ToolRun = struct {
         c.lua_pushinteger(state, @bitCast(self.running.run_id));
         c.lua_pushcclosure(state, writeOutput, 2);
         c.lua_setfield(state, -2, "output");
-        lua.pushToolValue(state, input);
+        lua.pushJson(state, input);
         if (self.state_json) |saved| {
             const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.arena, saved, .{}) catch {
                 self.problem = "the state is not JSON";
                 return null;
             };
-            lua.pushToolValue(state, parsed);
+            lua.pushJson(state, parsed);
         } else c.lua_pushnil(state);
         return 3;
     }
@@ -3473,7 +3473,7 @@ const ToolRun = struct {
     ) bool {
         if (std.mem.eql(u8, inner.text, text)) return true;
         if (inner.details_json.len == 0 or details_json.len == 0) return false;
-        lua.pushToolValue(state, jsonOrNull(state, self.arena, inner.details_json));
+        lua.pushJson(state, jsonOrNull(state, self.arena, inner.details_json));
         defer c.lua_settop(state, -2);
         return std.mem.eql(u8, encode(state, self.arena, -1, "ctx.tools"), details_json);
     }
@@ -3555,8 +3555,7 @@ const ResultShow = struct {
             jsonOrNull(state, self.arena, self.details_json);
         c.lua_createtable(state, 0, 2);
         setString(state, "output", self.text);
-        lua.pushJson(state, result);
-        c.lua_setfield(state, -2, "result");
+        lua.setJson(state, "result", result);
         c.lua_callk(state, 2, 2, 0, null);
         const who = "renderresult";
         self.shown = .{
@@ -5255,7 +5254,7 @@ fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callco
     if (copy.next) |next| {
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, nested.arena, next, .{}) catch
             lua.raise(state, "ctx.tools.{s}.advance returned invalid state JSON", .{nested.target.name});
-        lua.pushToolValue(state, parsed);
+        lua.pushJson(state, parsed);
     } else c.lua_pushnil(state);
     return 3;
 }
@@ -5371,11 +5370,9 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
         .background = described.background,
         .annotations = described.annotations,
     });
-    lua.pushJson(state, parameters);
-    c.lua_setfield(state, -2, "parameters");
+    lua.setJson(state, "parameters", parameters);
     if (described.result_json.len > 0) {
-        lua.pushJson(state, jsonOrNull(state, host.jobArena(), described.result_json));
-        c.lua_setfield(state, -2, "result");
+        lua.setJson(state, "result", jsonOrNull(state, host.jobArena(), described.result_json));
     }
     if (described.prompt_for != null) {
         var at: ?*const tools.Tool = described;
@@ -6483,8 +6480,7 @@ const UiResultRun = struct {
         setString(state, "name", result.name);
         switch (result.outcome) {
             .result => |text| if (text.len > 0) {
-                lua.pushJsonText(state, host.jobArena(), text);
-                c.lua_setfield(state, -2, "result");
+                lua.setJson(state, "result", lua.parseJson(state, host.jobArena(), text));
             },
             .err => |message| setString(state, "error", message),
         }
@@ -7425,8 +7421,7 @@ fn pushCall(state: State, arena: Allocator, call: registry.Call) void {
     if (call.id.len > 0) setString(state, "id", call.id);
     setString(state, "origin", @tagName(call.origin));
     if (std.json.parseFromSliceLeaky(std.json.Value, arena, call.args_json, .{})) |args| {
-        lua.pushJson(state, args);
-        c.lua_setfield(state, -2, "args");
+        lua.setJson(state, "args", args);
     } else |_| {}
 }
 
@@ -8240,8 +8235,7 @@ const HookRun = struct {
         c.lua_setfield(state, -2, "call");
         if (result.details_json.len != 0) {
             if (std.json.parseFromSliceLeaky(std.json.Value, self.arena, result.details_json, .{})) |details| {
-                lua.pushJson(state, details);
-                c.lua_setfield(state, -2, "details");
+                lua.setJson(state, "details", details);
             } else |_| {}
         }
         setString(state, "output", result.text);
@@ -8265,7 +8259,7 @@ const HookRun = struct {
         const details_idx = c.lua_gettop(state);
         if (result.details_json.len != 0) {
             if (std.json.parseFromSliceLeaky(std.json.Value, self.arena, result.details_json, .{})) |orig| {
-                lua.pushJson(state, orig);
+                if (orig == .null) c.lua_pushnil(state) else lua.pushJson(state, orig);
             } else |_| {
                 c.lua_pushnil(state);
             }
@@ -8323,7 +8317,11 @@ const HookRun = struct {
             count_b += 1;
             c.lua_settop(state, -2);
         }
-        return count_a == count_b;
+        if (count_a != count_b) return false;
+        if (!lua.pushNullKeys(state, a)) c.lua_pushnil(state);
+        if (!lua.pushNullKeys(state, b)) c.lua_pushnil(state);
+        defer c.lua_settop(state, -3);
+        return luaValuesEqual(state, -2, -1, depth + 1);
     }
 
     fn emptyStart(self: *HookRun, state: State) u16 {
@@ -8392,8 +8390,7 @@ const HookRun = struct {
                 if (err == error.OutOfMemory) outOfMemory(state);
                 lua.raise(state, "converter: options are not valid JSON", .{});
             };
-            lua.pushJson(state, value);
-            c.lua_setfield(state, -2, "options");
+            lua.setJson(state, "options", value);
         }
         if (request.ui) |ui| setString(state, "ui", ui);
         return 2;
@@ -10215,6 +10212,7 @@ test "jig.json round-trips Lua values and JSON text" {
             \\assert(json.encode({ json.null }) == "[null]")
             \\for _, text in ipairs({ "{}", "[]", '[1,"a",false,null]', '{"a":[]}', '{"a":{"b":[{}]}}', "3", '"s"',
             \\  "true",
+            \\  '{"a":null}', '[{"a":null}]',
             \\  "null" }) do
             \\  assert(json.encode(json.decode(text)) == text, text)
             \\end
@@ -10222,6 +10220,100 @@ test "jig.json round-trips Lua values and JSON text" {
             \\assert(#value.list == 3 and value.list[2] == json.null and value.gone == nil)
             \\assert(not pcall(json.encode, { [1.5] = "x" }))
         );
+    }
+}
+
+test "a null field of decoded JSON reads as nil and is encoded as null until it is assigned" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\local json = jig.json
+        \\local function decoded() return json.decode('{"gone":null}') end
+        \\local value = decoded()
+        \\assert(value.gone == nil and (value.gone or "default") == "default" and next(value) == nil)
+        \\assert(json.isnull(value, "gone") and not json.isnull(value, "missing"))
+        \\value.gone = nil
+        \\assert(json.encode(value) == "{}" and not json.isnull(value, "gone"))
+        \\value = decoded()
+        \\value.gone = 5
+        \\assert(json.encode(value) == '{"gone":5}')
+        \\value.gone = nil
+        \\assert(json.encode(value) == "{}")
+        \\value = decoded()
+        \\value.gone = json.null
+        \\assert(json.encode(value) == '{"gone":null}' and json.isnull(value, "gone"))
+        \\value = decoded()
+        \\rawset(value, "gone", 5)
+        \\assert(json.encode(value) == '{"gone":5}' and not json.isnull(value, "gone"))
+        \\assert(json.encode(setmetatable(decoded(), {})) == "{}")
+        \\value = decoded()
+        \\getmetatable(value)["jig.json.nulls"]["\xff"] = true
+        \\assert(not pcall(json.encode, value))
+        \\value = json.decode('{"__index":null,"__newindex":null}')
+        \\value.other = 1
+        \\assert(value.missing == nil and json.isnull(value, "__index") and json.isnull(value, "__newindex"))
+        \\assert(json.isnull(json.decode("[1,null]"), 2) and not json.isnull({}, "a"))
+        \\assert(tostring(json.null) == "null" and string.format("%s", json.null) == "null")
+    );
+}
+
+test "null arguments and results pass through a tool that extends another" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool { name = "inner", advance = function(_, args)
+        \\  assert(args.owner == nil and jig.json.isnull(args, "owner"))
+        \\  return args
+        \\end }
+        \\jig.tool { name = "outer", advance = function(ctx, args)
+        \\  args.limit = args.limit or 10
+        \\  local result = assert(ctx.tools.inner.execute(args))
+        \\  assert(result.owner == nil and result.limit == 10)
+        \\  return result
+        \\end }
+    );
+    const result = t.call("outer", "{\"owner\":null,\"limit\":null}");
+    try testing.expect(!result.is_error);
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), result.details_json, .{});
+    try testing.expect(value.object.get("owner").? == .null);
+    try testing.expectEqual(10, value.object.get("limit").?.integer);
+}
+
+test "a tool_result hook keeps the null fields of details and can remove one" {
+    const Nulls = struct {
+        fn run(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            var result = tools.plainResult(arena, "text", false);
+            result.details_json = "{\"a\":null,\"b\":null,\"n\":1}";
+            return result;
+        }
+    };
+    const cases = [_]struct { edit: []const u8, a: bool, n: i64 }{
+        .{ .edit = "", .a = true, .n = 1 },
+        .{ .edit = "event.details.n = 2", .a = true, .n = 2 },
+        .{ .edit = "event.details.a = nil", .a = false, .n = 1 },
+    };
+    for (cases) |case| {
+        var t: TestHost = undefined;
+        try t.init(testing.io, .{});
+        defer t.deinit();
+        try t.builder.register(.{
+            .name = "nulls",
+            .description = "",
+            .parameters_json = "{}",
+            .execute = Nulls.run,
+        });
+        const arena = t.dir.arena();
+        try t.loadClean(try arena.print("jig.on('tool_result', function(_, event) {s} end)", .{case.edit}));
+        const made = t.builder.registry();
+        var ctx = t.dir.context();
+        ctx.runtime.?.tools = .{ .registry = &made };
+        const result = registry.callAsModel(&made, ctx, arena, "nulls", "{}");
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{});
+        try testing.expectEqual(case.a, value.object.contains("a"));
+        try testing.expect(value.object.get("b").? == .null);
+        try testing.expectEqual(case.n, value.object.get("n").?.integer);
     }
 }
 
@@ -11997,7 +12089,10 @@ test "step_start parameter edits update lua_parameters_json and strip lua-only p
         const offered: tools.Set = try .init(t.dir.arena(), &.{ "agent__spawn", "agent__message", "read" }, &.{
             spawn_def,
             message_def,
-            .{ .description = "Reads.", .parameters_json = "{\"type\":\"object\",\"properties\":{}}" },
+            .{
+                .description = "Reads.",
+                .parameters_json = "{\"type\":\"object\",\"properties\":{\"kept\":{\"default\":null}}}",
+            },
         });
         const shown = t.builder.registry().stepStart(t.dir.arena(), .{ .sections = &.{}, .tools = offered }, null);
 
@@ -12013,6 +12108,7 @@ test "step_start parameter edits update lua_parameters_json and strip lua-only p
 
         const read = shown.tools.get("read").?;
         try testing.expect(std.mem.find(u8, read.parameters_json, "\"visible\"") != null);
+        try testing.expect(std.mem.find(u8, read.parameters_json, "\"default\":null") != null);
         try testing.expect(std.mem.find(u8, read.parameters_json, "\"secret\"") == null);
         try testing.expect(std.mem.find(u8, read.lua_parameters_json, "\"secret\"") != null);
         try testing.expect(std.mem.find(u8, read.lua_parameters_json, "\"visible\"") != null);
@@ -25045,6 +25141,8 @@ test "Lua scripts preserve job offers and two return values" {
     t.dir.metadata.agent_id = "s";
     try t.loadClean(
         \\jig.tool { name = "offer", advance = function(ctx, args, state)
+        \\  local value = args.value
+        \\  if jig.json.isnull(args, "value") then value = jig.json.null end
         \\  if args.mode == "none" then return end
         \\  if args.mode == "fail" then return nil, "bad" end
         \\  if args.mode == "cycle" then local x = {} x.x = x return nil, nil, x end
@@ -25053,11 +25151,11 @@ test "Lua scripts preserve job offers and two return values" {
         \\  if state == nil then return nil, nil, false end
         \\  if state == false then
         \\    if args.mode == "state" then return nil, nil, "" end
-        \\    return args.value, nil, ""
+        \\    return value, nil, ""
         \\  end
         \\  if state == "" then return 0, nil, jig.json.null end
         \\  assert(state == jig.json.null)
-        \\  return { value = args.value, n = jig.json.null }
+        \\  return { value = value, n = jig.json.null }
         \\end }
         \\jig.tool { name = "manual", advance = function(ctx)
         \\  local step = ctx.tools.offer.advance
@@ -25069,7 +25167,7 @@ test "Lua scripts preserve job offers and two return values" {
         \\  r, e, s = step(a, s)
         \\  assert(r == 0 and e == nil and s == jig.json.null)
         \\  r, e, s = step(a, s)
-        \\  assert(r.value == false and r.n == jig.json.null and e == nil and s == nil)
+        \\  assert(r.value == false and jig.json.isnull(r, "n") and e == nil and s == nil)
         \\  return "manual"
         \\end }
     );
@@ -25098,7 +25196,7 @@ test "Lua scripts preserve job offers and two return values" {
         \\      r = wait(r.job).result
         \\    end
         \\    if mode == "final" then assert(r == 0 and e == nil)
-        \\    elseif mode == "state" then assert(r.n == jig.json.null and e == nil)
+        \\    elseif mode == "state" then assert(jig.json.isnull(r, "n") and e == nil)
         \\    else assert(r == nil and e ~= nil) end
         \\  end
         \\end
@@ -25106,7 +25204,7 @@ test "Lua scripts preserve job offers and two return values" {
         \\  local started = assert(call({value=value}))
         \\  assert(jig.json.encode(started.result) == jig.json.encode(value))
         \\  local done = wait(started.job)
-        \\  assert(done.status == "completed" and done.result.n == jig.json.null)
+        \\  assert(done.status == "completed" and jig.json.isnull(done.result, "n"))
         \\  assert(jig.json.encode(done.result.value) == jig.json.encode(value))
         \\end
         \\assert(jig.tools.manual({background=false}) == "manual")

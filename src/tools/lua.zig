@@ -3899,7 +3899,7 @@ fn pushWatchStep(runner: *Runner, state: lua.State, arena: Allocator, step: Watc
             lua.c.lua_pushboolean(state, 0);
             const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch
                 lua.raise(state, "the tool passed a value that is not JSON", .{});
-            lua.pushToolValue(state, value);
+            lua.pushJson(state, value);
             return 2;
         },
         .ended => |result| {

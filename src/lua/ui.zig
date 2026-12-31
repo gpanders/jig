@@ -239,8 +239,7 @@ pub fn pushSurface(state: State, arena: Allocator, entry: tools.Runtime.Surface)
     c.lua_setfield(state, -2, "body");
 
     if (surf.data.text.len > 0) {
-        lua.pushJsonText(state, arena, surf.data.text);
-        c.lua_setfield(state, -2, "data");
+        lua.setJson(state, "data", lua.parseJson(state, arena, surf.data.text));
     }
 
     c.lua_createtable(state, @intCast(surf.actions.len), 0);

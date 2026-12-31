@@ -1714,8 +1714,7 @@ pub fn pushChatOutcomePair(state: State, outcome: provider.ChatOutcome) void {
                 },
             });
             if (reply.data) |data| {
-                lua.pushJson(state, data);
-                c.lua_setfield(state, -2, "data");
+                lua.setJson(state, "data", data);
             }
             c.lua_pushnil(state);
         },
@@ -2278,8 +2277,7 @@ fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snaps
                 lua.pushString(state, protocol.dottedToolName(arena, call.name) catch outOfMemory(state));
                 c.lua_setfield(state, -2, "name");
                 if (std.json.parseFromSliceLeaky(std.json.Value, arena, call.args_json, .{})) |args| {
-                    lua.pushJson(state, args);
-                    c.lua_setfield(state, -2, "args");
+                    lua.setJson(state, "args", args);
                 } else |_| {}
                 c.lua_rawseti(state, -2, @intCast(index));
             }
@@ -2295,8 +2293,7 @@ fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snaps
             lua.pushString(state, protocol.dottedToolName(arena, call.name) catch outOfMemory(state));
             c.lua_setfield(state, -2, "name");
             if (std.json.parseFromSliceLeaky(std.json.Value, arena, call.args_json, .{})) |args| {
-                lua.pushJson(state, args);
-                c.lua_setfield(state, -2, "args");
+                lua.setJson(state, "args", args);
             } else |_| {}
         },
         .tool_result => |result| {
@@ -2312,8 +2309,7 @@ fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snaps
             c.lua_setfield(state, -2, "is_error");
             if (result.details.len > 0) {
                 if (std.json.parseFromSliceLeaky(std.json.Value, arena, result.details, .{})) |value| {
-                    lua.pushJson(state, value);
-                    c.lua_setfield(state, -2, "details");
+                    lua.setJson(state, "details", value);
                 } else |err| switch (err) {
                     error.OutOfMemory => outOfMemory(state),
                     else => {},
@@ -2335,8 +2331,7 @@ fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snaps
             }
             if (post.data) |data| {
                 if (std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{})) |value| {
-                    lua.pushJson(state, value);
-                    c.lua_setfield(state, -2, "data");
+                    lua.setJson(state, "data", value);
                 } else |err| switch (err) {
                     error.OutOfMemory => outOfMemory(state),
                     else => {},

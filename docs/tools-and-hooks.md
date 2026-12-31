@@ -159,7 +159,7 @@ Jig calls `advance(ctx, args, state)` with fresh copies of the original argument
 | `nil, nil, state` | Run another step inline. |
 | `result, nil, state` | Offer a result and continue according to [Background calls](#background-calls). |
 
-A step can return at most three values. An error cannot accompany a result or state. Use JSON values for results and state. Use `jig.json.null` for explicit null. State can occupy up to 256 KiB, excluding output.
+A step can return at most three values. An error cannot accompany a result or state. Use JSON values for results and state. Use `jig.json.null` for an explicit [null](#null-values). State can occupy up to 256 KiB, excluding output.
 
 Only the outer call saves state. A coordinated restart can repeat the saved stage. Make each stage after the first safe to repeat. The restart record holds the public tool name, original arguments (up to 1 MiB without Jig's scheduling flag) and next state. Jig preserves a tool's own `background` parameter when declared outside Jig's job flag. If a saved restart record has missing or invalid arguments, Jig skips that job and emits a notice.
 
@@ -827,8 +827,32 @@ local empty = jig.json.encode(jig.json.array())   -- []
 ```
 
 - `jig.json.encode(value)` encodes Lua values to JSON. Empty tables encode as `{}` unless marked with `jig.json.array(table?)`. Raises an error on non-UTF-8 strings, non-finite numbers, non-string object keys, unsupported types, or nesting deeper than 64.
-- `jig.json.decode(text)` parses JSON. `null` fields in objects are omitted. `null` in arrays or at the top level decodes to `jig.json.null`. Raises an error on invalid JSON or nesting deeper than 64.
+- `jig.json.decode(text)` parses JSON. See [Null values](#null-values). Raises an error on invalid JSON or nesting deeper than 64.
 - `jig.json.array(table?)` marks a table as a JSON array (or creates an empty one).
+- `jig.json.isnull(table, key)` returns whether the value at `key` is a JSON `null`. It returns `false` for a missing key.
+
+### Null values
+
+These rules apply to every JSON value that Lua code receives, such as tool arguments and results, hook events, `jig.store` values, and the result of `jig.json.decode`:
+
+- A `null` field of an object reads as `nil`. Encoding the table writes the `null` back, unless you assign the field first.
+- A `null` in an array or at the top level is `jig.json.null`. This value is truthy.
+
+```lua
+local issue = jig.json.decode('{"id":1,"assignee":null}')
+local name = issue.assignee or "nobody"      -- "nobody"
+jig.json.isnull(issue, "assignee")           -- true
+issue.assignee = nil
+jig.json.encode(issue)                       -- {"id":1}
+```
+
+`pairs` and `next` skip `null` fields, so a table copied with them loses these fields. Replacing the metatable of a decoded table also removes them.
+
+To write a `null` field, assign `jig.json.null`:
+
+```lua
+jig.json.encode({ assignee = jig.json.null })   -- {"assignee":null}
+```
 
 For files, paths, commands and hashes, see [Library](library.md).
 
