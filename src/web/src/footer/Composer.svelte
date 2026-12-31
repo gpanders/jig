@@ -38,6 +38,9 @@
   const canVoice = $derived(voiceAvailable && connection.canTranscribe);
   const promptEmpty = $derived(!pane.prompt.trim() && pane.attachments.length === 0 && !pane.recording);
   const menuOpen = $derived(Boolean(pane.completion && voiceState === "idle"));
+  const activeProvider = $derived(
+    pane.completion ? connection.attachmentProviders.find((p) => p.name === pane.completion!.provider) : undefined,
+  );
   const activeOptionId = $derived(
     menuOpen && pane.completion && pane.completion.filtered.length > 0
       ? `${menuId}-opt-${pane.completion.selected}`
@@ -374,11 +377,12 @@
     {/each}
   </div>
 {/if}
-<div class="box" class:voice-active={voiceState !== "idle"}>
+<div class="box" class:voice-active={voiceState !== "idle"} class:menu-open={menuOpen}>
 {#if menuOpen && pane.completion}
   <CompletionMenu
     id={menuId}
     session={pane.completion}
+    provider={activeProvider}
     onSelect={selectCompletionOption}
     onHover={(idx) => pane.setCompletionSelected(idx)}
   />
@@ -386,6 +390,7 @@
 <div
   class="composer"
   class:drop={dropping}
+  class:menu-open={menuOpen}
   role="group"
   bind:this={composer}
   ondragover={(event) => {
@@ -540,9 +545,12 @@
     display: flex; align-items: flex-end; gap: 8px; border: 1px solid var(--line); border-radius: 14px;
     padding: 8px 8px 8px 10px; background: var(--bg);
   }
+  .composer.menu-open { border-top-left-radius: 0; border-top-right-radius: 0; }
   .composer:focus-within { border-color: var(--faint); }
+  .box.menu-open:focus-within :global(.completion-menu) { border-color: var(--faint); }
   .composer.drop { border-color: var(--accent); background: var(--soft); }
   :global([data-theme="warm"]) .composer { border-radius: 10px; box-shadow: 0 2px 10px rgb(0 0 0 / 5%); }
+  :global([data-theme="warm"]) .composer.menu-open { border-top-left-radius: 0; border-top-right-radius: 0; }
   .attach, .send, .voice, .voice-cancel { width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
   .attach svg, .send svg, .voice svg, .voice-cancel svg { width: 20px; height: 20px; }
   .voice-controls { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
@@ -618,6 +626,10 @@
     .box {
       display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto; align-items: center;
       padding: 8px; border: 1px solid var(--line); border-radius: 22px;
+    }
+    .box.menu-open { border-top-left-radius: 0; border-top-right-radius: 0; }
+    .box.menu-open :global(.completion-menu) {
+      left: -1px; right: -1px; bottom: 100%; border-radius: 22px 22px 0 0;
     }
     .box:focus-within { border-color: var(--faint); }
     .box { position: relative; }
