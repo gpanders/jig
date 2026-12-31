@@ -2,8 +2,13 @@
   import type { AttachmentProvider } from "$protocol";
   import Icon from "../Icon.svelte";
   import { resolveIcon } from "../icons.ts";
+  import { listen } from "../listen.ts";
   import { app } from "../state.svelte.ts";
   import type { CompletionSession } from "./completion.ts";
+
+  const DISMISS_PX = 56;
+  const FLICK_PX_PER_MS = 0.5;
+  const START_PX = 6;
 
   let {
     id,
@@ -11,15 +16,78 @@
     provider,
     onSelect,
     onHover,
+    onDismiss,
   }: {
     id: string;
     session: CompletionSession;
     provider?: AttachmentProvider;
     onSelect: (index: number) => void;
     onHover?: (index: number) => void;
+    onDismiss?: () => void;
   } = $props();
 
   let listEl = $state<HTMLElement>();
+  let dragY = $state(0);
+  let dragging = $state(false);
+  let touchStart: { x: number; y: number; time: number; head: boolean } | null = null;
+
+  function resetDrag() {
+    dragY = 0;
+    dragging = false;
+    touchStart = null;
+  }
+
+  function onTouchStart(event: TouchEvent) {
+    if (!onDismiss || event.touches.length > 1) {
+      resetDrag();
+      return;
+    }
+    const touch = event.touches[0];
+    const target = event.target as Element | null;
+    if (target?.closest(".menu-close")) {
+      resetDrag();
+      return;
+    }
+    touchStart = {
+      x: touch.clientX,
+      y: touch.clientY,
+      time: event.timeStamp,
+      head: target?.closest(".menu-head") != null,
+    };
+  }
+
+  function onTouchMove(event: TouchEvent) {
+    if (!touchStart) return;
+    if (event.touches.length !== 1) {
+      resetDrag();
+      return;
+    }
+    const { clientX, clientY } = event.touches[0];
+    const y = clientY - touchStart.y;
+    if (!dragging) {
+      if (Math.abs(y) < START_PX) return;
+      const atTop = !listEl || listEl.scrollTop <= 0;
+      const allowed = y > 0 && (touchStart.head || atTop);
+      if (!allowed || Math.abs(clientX - touchStart.x) > Math.abs(y)) {
+        resetDrag();
+        return;
+      }
+      dragging = true;
+    }
+    event.preventDefault();
+    dragY = Math.max(0, y);
+  }
+
+  function onTouchEnd(event: TouchEvent) {
+    if (dragging && touchStart) {
+      const elapsed = Math.max(1, event.timeStamp - touchStart.time);
+      const flicked = dragY > START_PX && dragY / elapsed > FLICK_PX_PER_MS;
+      if (event.type === "touchend" && (dragY > DISMISS_PX || flicked)) {
+        onDismiss?.();
+      }
+    }
+    resetDrag();
+  }
 
   const statusText = $derived(
     session.loading ? "loading…" : session.incomplete ? "more…" : "",
@@ -41,7 +109,17 @@
   });
 </script>
 
-<div class="completion-menu" role="presentation">
+<div
+  class="completion-menu"
+  class:dragging
+  role="presentation"
+  style:transform={dragY > 0 ? `translateY(${dragY}px)` : undefined}
+  style:opacity={dragY > 0 ? Math.max(0.65, 1 - dragY / 280) : undefined}
+  {@attach listen("touchstart", onTouchStart)}
+  {@attach listen("touchmove", onTouchMove)}
+  {@attach listen("touchend", onTouchEnd)}
+  {@attach listen("touchcancel", onTouchEnd)}
+>
   <div class="menu-head">
     <div class="menu-head-left">
       {#if providerIcon}
@@ -57,6 +135,21 @@
         <kbd>Tab</kbd>
         <kbd>Esc</kbd>
       </span>
+      {#if onDismiss}
+        <button
+          type="button"
+          class="menu-close"
+          title="Close (Esc)"
+          aria-label="Close completions"
+          tabindex="-1"
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => onDismiss?.()}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="m6 6 12 12M18 6 6 18" />
+          </svg>
+        </button>
+      {/if}
     </div>
   </div>
   <div
@@ -114,7 +207,9 @@
     border-radius: 14px 14px 0 0;
     background: var(--panel);
     overflow: hidden;
+    transition: transform .18s ease-out, opacity .18s ease-out;
   }
+  .completion-menu.dragging { transition: none; }
   :global([data-theme="warm"]) .completion-menu {
     border-radius: 10px 10px 0 0;
   }
@@ -179,10 +274,27 @@
     background: var(--bg);
     color: var(--muted);
   }
+  .menu-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    margin: -3px -4px -3px 0;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .menu-close:hover { background: var(--hover); color: var(--fg); }
+  .menu-close svg { width: 13px; height: 13px; }
   .menu-list {
     max-height: min(270px, 40vh);
     overflow-x: hidden;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 4px 6px;
     display: flex;
     flex-direction: column;
@@ -267,6 +379,23 @@
     .menu-hints { display: none; }
   }
   @media (pointer: coarse) {
+    .menu-head { touch-action: none; }
+    .menu-close { width: 32px; height: 32px; margin: -6px -6px -6px 0; }
+    .menu-close svg { width: 15px; height: 15px; }
     .menu-item { padding: 10px 12px; font-size: var(--small); }
+  }
+  @media (hover: none) and (pointer: coarse) {
+    .menu-close:hover { background: transparent; color: var(--muted); }
+    .menu-close:active { background: var(--hover); color: var(--fg); }
+    .menu-item:hover,
+    .menu-item.selected {
+      background: transparent;
+      box-shadow: none;
+    }
+    .menu-item:active { background: var(--hover); }
+    .menu-item.selected .item-desc { color: var(--muted); opacity: 1; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .completion-menu { transition: none; }
   }
 </style>

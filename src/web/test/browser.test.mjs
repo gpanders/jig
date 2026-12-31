@@ -3700,6 +3700,29 @@ test("reference completion and expandable attachment rows work on desktop and ph
       return rect.left >= 0 && rect.right <= window.innerWidth + 1;
     })()`);
     assert.equal(fits, true);
+    await evaluate(`(() => {
+      composer(0).focus();
+      const close = document.querySelector(".completion-menu .menu-close");
+      close.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      close.click();
+    })()`);
+    await until(`!document.querySelector(".completion-menu")`);
+    assert.equal(await evaluate(`document.activeElement === composer(0)`), true);
+
+    await evaluate(`draft(0, "@my")`);
+    await until(`document.querySelector(".completion-menu")?.textContent.includes("my café file.txt")`);
+    const head = await evaluate(`(() => {
+      const r = document.querySelector(".completion-menu .menu-head").getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    await swipe(head, { x: head.x, y: head.y + 96 });
+    await until(`!document.querySelector(".completion-menu")`);
+
+    await evaluate(`draft(0, "")`);
+    await evaluate(`draft(0, "@my")`);
+    await until(`document.querySelector(".completion-menu")?.textContent.includes("my café file.txt")`);
+    await evaluate(`draft(0, "@my caf")`);
+    await until(`document.querySelector(".completion-menu")?.textContent.includes("my café file.txt")`);
     await evaluate(`document.querySelector(".completion-menu .menu-item").click()`);
     await until(`composer(0).value === "@my café file.txt" && !document.querySelector(".completion-menu")`);
     assert.equal(await evaluate(`document.querySelectorAll(".user").length`), 1);

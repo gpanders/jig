@@ -385,6 +385,7 @@
     provider={activeProvider}
     onSelect={selectCompletionOption}
     onHover={(idx) => pane.setCompletionSelected(idx)}
+    onDismiss={() => pane.dismissCompletion()}
   />
 {/if}
 <div
