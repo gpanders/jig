@@ -3586,6 +3586,106 @@ test "MCP completion yields to another action and stops on shutdown" {
     try core_module.checkStalledCompletion(io, &ext.made, ext.host, &events.fake.waiting);
 }
 
+test "MCP attachment resolution, disconnect, and recovery settle each request once" {
+    const io = testing.io;
+    var events: mcp.TestEvents = undefined;
+    try events.init(io, .{});
+    defer events.deinit();
+    var ext: extension.TestHost = undefined;
+    try ext.init(io, .{});
+    defer ext.deinit();
+    try ext.loadClean(
+        \\local function search(q)
+        \\  local found, err = jig.tools.work.search({q=q})
+        \\  if not found then return nil, err end
+        \\  return found[1].text
+        \\end
+        \\jig.attachment {
+        \\  name="task", prefix="#",
+        \\  complete=function(_, q)
+        \\    local text, err = search(q)
+        \\    if not text then error(err) end
+        \\    return {text}
+        \\  end,
+        \\  resolve=function(_, v)
+        \\    local text, err = search(v)
+        \\    if not text then return nil, err end
+        \\    return text
+        \\  end,
+        \\}
+        \\jig.action {name="demo.find", label="Find", execute=function()
+        \\  local text, err = search("action")
+        \\  if not text then error(err) end
+        \\  return text
+        \\end}
+    );
+    ext.made = ext.builder.registry();
+    ext.made.dynamic = events.servers.dynamic();
+    ext.host.tool_registry = &ext.made;
+    defer ext.host.tool_registry = null;
+    try core_module.checkMcpAttachmentLifecycle(io, &ext.made, ext.host, &events.fake);
+}
+
+test "in-flight MCP refresh settles active completion once and invalidates saved references" {
+    const io = testing.io;
+    var events: mcp.TestEvents = undefined;
+    try events.init(io, .{});
+    defer events.deinit();
+    var ext: extension.TestHost = undefined;
+    try ext.init(io, .{});
+    defer ext.deinit();
+    try ext.loadClean(
+        \\local saved
+        \\jig.attachment {
+        \\  name="task", prefix="#",
+        \\  complete=function(_, q)
+        \\    local tool = jig.tools.work.search
+        \\    saved = saved or tool
+        \\    local found, err = tool({q=q})
+        \\    assert(found, err)
+        \\    return {found[1].text}
+        \\  end,
+        \\}
+        \\jig.action {name="demo.stale", label="Stale", execute=function()
+        \\  local failed, err = saved({q="old"})
+        \\  assert(not failed and err:find("no longer available"), err)
+        \\  local fresh = assert(jig.tools.work.search({q="fresh"}))
+        \\  assert(fresh[1].text == "search found fresh")
+        \\  return "stale-ok"
+        \\end}
+    );
+    ext.made = ext.builder.registry();
+    ext.made.dynamic = events.servers.dynamic();
+    ext.host.tool_registry = &ext.made;
+    defer ext.host.tool_registry = null;
+    try core_module.checkInFlightMcpRefresh(io, &ext.made, ext.host, &events.fake, events.servers);
+}
+
+test "shutdown cancels in-flight MCP resolution and settles cleanly" {
+    const io = testing.io;
+    var events: mcp.TestEvents = undefined;
+    try events.init(io, .{});
+    defer events.deinit();
+    var ext: extension.TestHost = undefined;
+    try ext.init(io, .{});
+    defer ext.deinit();
+    try ext.loadClean(
+        \\jig.attachment {
+        \\  name="task", prefix="#",
+        \\  resolve=function(_, v)
+        \\    local found, err = jig.tools.work.search({q=v})
+        \\    if not found then return nil, err end
+        \\    return found[1].text
+        \\  end,
+        \\}
+    );
+    ext.made = ext.builder.registry();
+    ext.made.dynamic = events.servers.dynamic();
+    ext.host.tool_registry = &ext.made;
+    defer ext.host.tool_registry = null;
+    try core_module.checkStalledMcpResolutionShutdown(io, &ext.made, ext.host, &events.fake);
+}
+
 test "a wrapped MCP event remains in the outer job across coordinated restart" {
     const DeliveryGate = struct {
         const Self = @This();

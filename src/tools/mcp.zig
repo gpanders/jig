@@ -5246,6 +5246,7 @@ const FakeServer = struct {
     };
 
     waiting: Io.Event = .unset,
+    release: Io.Event = .unset,
     io: Io,
     server: Io.net.Server,
     task: Io.Future(void),
@@ -5305,11 +5306,24 @@ const FakeServer = struct {
 
     fn deinit(self: *FakeServer) void {
         self.stopped.store(true, .release);
+        self.release.set(self.io);
         self.task.cancel(self.io);
         self.clients.cancel(self.io);
         self.server.deinit(self.io);
         self.state.inner.seen.deinit(testing.allocator);
         self.* = undefined;
+    }
+
+    pub fn setDown(self: *FakeServer, down: bool) void {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.down = down;
+    }
+
+    pub fn setToolsJson(self: *FakeServer, tools_json: ?[]const u8) void {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.tools_json = tools_json;
     }
 
     fn url(self: *const FakeServer) []const u8 {
@@ -5406,6 +5420,15 @@ const FakeServer = struct {
                 defer guard.unlock(self.io);
                 try guard.value.seen.print(testing.allocator, "{s} {s} {s}\n", .{ method, session, team });
             }
+            const is_down = blk: {
+                const guard = self.state.lock(self.io);
+                defer guard.unlock(self.io);
+                break :blk guard.value.down;
+            };
+            if (is_down) {
+                try request.respond("unavailable", .{ .status = .service_unavailable });
+                continue;
+            }
             if (self.versions == .stateless) {
                 try self.answerStateless(arena, &request, headers.items, given);
                 continue;
@@ -5430,19 +5453,10 @@ const FakeServer = struct {
                 try request.respond("", .{ .status = .accepted });
                 continue;
             };
-            const is_down = blk: {
-                const guard = self.state.lock(self.io);
-                defer guard.unlock(self.io);
-                break :blk guard.value.down;
-            };
-            if (is_down) {
-                try request.respond("unavailable", .{ .status = .service_unavailable });
-                continue;
-            }
             const custom_tools = blk: {
                 const guard = self.state.lock(self.io);
                 defer guard.unlock(self.io);
-                break :blk guard.value.tools_json;
+                break :blk if (guard.value.tools_json) |json| try arena.dupe(u8, json) else null;
             };
             const notify_changed = blk: {
                 const guard = self.state.lock(self.io);
@@ -5687,15 +5701,27 @@ const FakeServer = struct {
                 "{\"q\":{\"type\":\"string\",\"x-mcp-header\":\"Query\"}}}}," ++
                 "{\"name\":\"broken\",\"inputSchema\":{\"type\":\"object\",\"properties\":" ++
                 "{\"q\":{\"type\":\"string\",\"x-mcp-header\":\"\"}}}}]}"
-        else if (std.mem.eql(u8, method, "tools/list"))
-            "{\"resultType\":\"complete\",\"tools\":[" ++
+        else if (std.mem.eql(u8, method, "tools/list")) listed: {
+            const custom_tools = blk: {
+                const guard = self.state.lock(self.io);
+                defer guard.unlock(self.io);
+                break :blk if (guard.value.tools_json) |json| try arena.dupe(u8, json) else null;
+            };
+            if (custom_tools) |list_json| {
+                break :listed try arena.print("{{\"resultType\":\"complete\",\"tools\":{s}}}", .{list_json});
+            }
+            break :listed "{\"resultType\":\"complete\",\"tools\":[" ++
                 "{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}," ++
-                "{\"name\":\"s\\u00fcche\",\"inputSchema\":{\"type\":\"object\"}}]}"
-        else if (std.mem.eql(u8, method, "tools/call")) called: {
+                "{\"name\":\"s\\u00fcche\",\"inputSchema\":{\"type\":\"object\"}}]}";
+        } else if (std.mem.eql(u8, method, "tools/call")) called: {
             const q = given.params.arguments.q;
             if (std.mem.eql(u8, q, "wait")) {
                 self.waiting.set(self.io);
                 try Io.sleep(self.io, .fromSeconds(10), .awake);
+            }
+            if (std.mem.eql(u8, q, "gate")) {
+                self.waiting.set(self.io);
+                try self.release.wait(self.io);
             }
             if (std.mem.eql(u8, q, "ask")) break :called "{\"resultType\":\"input_required\",\"inputRequests\":[]}";
             break :called try arena.print(

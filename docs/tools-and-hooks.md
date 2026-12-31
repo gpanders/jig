@@ -59,7 +59,7 @@ jig.tool {
 
 Jig validates and applies namespace settings at the end of initialization. You can set them before or after registering the tools. If you use `extends`, register the base tool first.
 
-A model script calls `jig.tools.documents.guide {}`. An extension can call jig.tools.documents.guide` or read its metadata. Use brackets for names such as `jig.tools.documents["release-notes"]`.
+A model script calls `jig.tools.documents.guide {}`. An extension can call `jig.tools.documents.guide` or read its metadata. Use brackets for names such as `jig.tools.documents["release-notes"]`.
 
 Use the dotted string `"documents.guide"` in `extends`, agent tool lists, and catalog queries. In a `step_start` hook, `event.tools.documents` holds the tools of the namespace. Set `event.tools.documents.guide = nil` to remove one tool for the step, or `event.tools.documents = nil` to remove all of them.
 

@@ -38121,6 +38121,216 @@ pub fn checkStalledCompletion(
     try testing.expectEqual(.ok, try harness.roundTrip(.stop));
 }
 
+pub fn checkMcpAttachmentLifecycle(
+    io: std.Io,
+    registry: *const Registry,
+    host: anytype,
+    fake: anytype,
+) !void {
+    const gpa = testing.allocator;
+    var options = testOptions(&.{});
+    options.registry = registry;
+    options.caller = host.caller();
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{ .{ .text = &.{"ok-1"} }, .{ .text = &.{"ok-2"} } }, options);
+    defer host.core = .{};
+    defer harness.deinit();
+    host.core = .from(harness.core);
+
+    const runComplete = struct {
+        fn call(alloc: std.mem.Allocator, h: *Harness, query: []const u8) !protocol.Response.Outcome {
+            const resp = try h.call(.{ .action_run = .{
+                .agent = try alloc.dupe(u8, h.core.id),
+                .name = try alloc.dupe(u8, actions.complete.name),
+                .args = .{ .text = try alloc.print("{{\"provider\":\"task\",\"query\":\"{s}\"}}", .{query}) },
+            } });
+            return resp.outcome;
+        }
+    }.call;
+
+    const sendRef = struct {
+        fn call(alloc: std.mem.Allocator, h: *Harness, value: []const u8) !protocol.Response.Outcome {
+            const text = try alloc.print("#{s}", .{value});
+            defer alloc.free(text);
+            var method = try h.rootPrompt(text);
+            errdefer {
+                alloc.free(method.prompt_send.agent);
+                alloc.free(method.prompt_send.text);
+            }
+            const items = try ui_attachments.dupeSubmitted(alloc, &.{.{
+                .range = .{ .start = 0, .end = @intCast(text.len) },
+                .kind = .{ .reference = .{ .provider = "task", .value = value } },
+            }});
+            method.prompt_send.attachments = items;
+            const resp = try h.call(method);
+            return resp.outcome;
+        }
+    }.call;
+
+    switch (try sendRef(gpa, &harness, "issue")) {
+        .result => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try harness.waitIdle(harness.core.id);
+    try harness.log.waitFor(.user_message, 1);
+    harness.log.collect();
+    var saw_resolved = false;
+    for (harness.log.events.items) |event| switch (event) {
+        .user_message => |msg| {
+            try testing.expectEqual(@as(usize, 1), msg.payloads.len);
+            try testing.expectEqualStrings("search found issue", msg.payloads[0].reference.content.text);
+            saw_resolved = true;
+        },
+        .tool_call => return error.TestUnexpectedResult,
+        else => {},
+    };
+    try testing.expect(saw_resolved);
+
+    fake.setDown(true);
+    defer fake.setDown(false);
+
+    switch (try runComplete(gpa, &harness, "down")) {
+        .err => |err| try testing.expectEqual(protocol.Response.Error.Code.action_failed, err.code),
+        .result => return error.TestUnexpectedResult,
+    }
+    switch (try sendRef(gpa, &harness, "down")) {
+        .err => |err| try testing.expectEqual(protocol.Response.Error.Code.action_failed, err.code),
+        .result => return error.TestUnexpectedResult,
+    }
+    const action_down = try harness.call(.{ .action_run = .{
+        .agent = try gpa.dupe(u8, harness.core.id),
+        .name = try gpa.dupe(u8, "demo.find"),
+    } });
+    switch (action_down.outcome) {
+        .err => |err| try testing.expectEqual(protocol.Response.Error.Code.action_failed, err.code),
+        .result => return error.TestUnexpectedResult,
+    }
+
+    fake.setDown(false);
+    switch (try runComplete(gpa, &harness, "back")) {
+        .result => |res| try testing.expect(std.mem.find(u8, res.action_run.text, "search found back") != null),
+        .err => return error.TestUnexpectedResult,
+    }
+    switch (try sendRef(gpa, &harness, "back")) {
+        .result => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try harness.waitIdle(harness.core.id);
+    const action_ok = try harness.call(.{ .action_run = .{
+        .agent = try gpa.dupe(u8, harness.core.id),
+        .name = try gpa.dupe(u8, "demo.find"),
+    } });
+    switch (action_ok.outcome) {
+        .result => |res| try testing.expectEqualStrings("\"search found action\"", res.action_run.text),
+        .err => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(.ok, try harness.roundTrip(.stop));
+}
+
+pub fn checkInFlightMcpRefresh(
+    io: std.Io,
+    registry: *const Registry,
+    host: anytype,
+    fake: anytype,
+    servers: anytype,
+) !void {
+    const gpa = testing.allocator;
+    var options = testOptions(&.{});
+    options.registry = registry;
+    options.caller = host.caller();
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, options);
+    defer host.core = .{};
+    defer harness.deinit();
+    host.core = .from(harness.core);
+
+    const wait_complete = struct {
+        fn run(h: *Harness, alloc: std.mem.Allocator) ![]u8 {
+            const resp = try h.call(.{ .action_run = .{
+                .agent = try alloc.dupe(u8, h.core.id),
+                .name = try alloc.dupe(u8, actions.complete.name),
+                .args = .{ .text = try alloc.dupe(u8, "{\"provider\":\"task\",\"query\":\"gate\"}") },
+            } });
+            return switch (resp.outcome) {
+                .result => |res| alloc.dupe(u8, res.action_run.text),
+                .err => error.TestUnexpectedResult,
+            };
+        }
+    }.run;
+
+    var in_flight = try io.concurrent(wait_complete, .{ &harness, gpa });
+    var awaited = false;
+    defer {
+        fake.release.set(io);
+        if (!awaited) {
+            if (in_flight.cancel(io)) |text| gpa.free(text) else |_| {}
+        }
+    }
+
+    try fake.waiting.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    fake.setToolsJson("[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\",\"description\":\"v2\"}}]");
+    var refresh_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer refresh_arena.deinit();
+    const refreshed = try servers.refresh(refresh_arena.allocator(), null, null);
+    try testing.expect(refreshed.changed);
+    fake.release.set(io);
+
+    const result_text = try in_flight.await(io);
+    awaited = true;
+    defer gpa.free(result_text);
+    try testing.expect(std.mem.find(u8, result_text, "search found gate") != null);
+
+    const stale = try harness.call(.{ .action_run = .{
+        .agent = try gpa.dupe(u8, harness.core.id),
+        .name = try gpa.dupe(u8, "demo.stale"),
+    } });
+    switch (stale.outcome) {
+        .result => |res| try testing.expectEqualStrings("\"stale-ok\"", res.action_run.text),
+        .err => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(.ok, try harness.roundTrip(.stop));
+}
+
+pub fn checkStalledMcpResolutionShutdown(
+    io: std.Io,
+    registry: *const Registry,
+    host: anytype,
+    fake: anytype,
+) !void {
+    const gpa = testing.allocator;
+    var options = testOptions(&.{});
+    options.registry = registry;
+    options.caller = host.caller();
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{.{ .text = &.{"never"} }}, options);
+    var stopped = false;
+    defer {
+        fake.release.set(io);
+        host.core = .{};
+        if (!stopped) harness.deinit();
+    }
+    host.core = .from(harness.core);
+
+    var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer viewer.deinit();
+    const items = try ui_attachments.dupeSubmitted(gpa, &.{.{
+        .range = .{ .start = 0, .end = 5 },
+        .kind = .{ .reference = .{ .provider = "task", .value = "gate" } },
+    }});
+    var method = try harness.rootPrompt("#gate");
+    method.prompt_send.attachments = items;
+    try harness.sendFrom(viewer.deliveries(), method);
+
+    try fake.waiting.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .status = .{} }));
+    try testing.expectEqual(@as(usize, 0), harness.script.requests.items.len);
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.stop));
+    fake.release.set(io);
+    harness.deinit();
+    stopped = true;
+}
+
 test "shutdown completes cleanly while a complete worker is blocked" {
     const gpa = testing.allocator;
     const io = testing.io;
