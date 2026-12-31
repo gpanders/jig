@@ -3,7 +3,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const Role = @import("../protocol/content.zig").Role;
 const graph = @import("graph.zig");
 const Builder = graph.Builder;
 const lex = @import("lex.zig");
@@ -187,7 +186,7 @@ test "a state diagram has transitions with labels and descriptions" {
     try testing.expectEqual(graph.Shape.stop, parsed.nodes[3].shape);
     try testing.expectEqualDeep(&[_][]const u8{ "Waiting for work", "no jobs" }, parsed.nodes[1].lines);
     try testing.expectEqualDeep(&[_][]const u8{"Runs a job"}, parsed.nodes[2].lines);
-    try testing.expectEqual(Role.removed, parsed.nodes[2].role);
+    try testing.expectEqual(.{ 255, 0, 0 }, parsed.nodes[2].style.fill);
     try testing.expectEqualStrings("start (user)", parsed.edges[1].label);
 }
 

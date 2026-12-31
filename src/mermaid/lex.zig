@@ -164,22 +164,6 @@ pub fn roleFromName(name: []const u8) ?Role {
     return null;
 }
 
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    return std.ascii.findIgnoreCase(haystack, needle) != null;
-}
-
-pub fn inferRoleFromStyle(style: []const u8) ?Role {
-    if (containsIgnoreCase(style, "green") or containsIgnoreCase(style, "#a3be8c") or
-        containsIgnoreCase(style, "#98c379")) return .added;
-    if (containsIgnoreCase(style, "red") or containsIgnoreCase(style, "#bf616a") or
-        containsIgnoreCase(style, "#e06c75")) return .removed;
-    if (containsIgnoreCase(style, "yellow") or containsIgnoreCase(style, "orange") or
-        containsIgnoreCase(style, "#ebcb8b") or containsIgnoreCase(style, "#e5c07b")) return .warning;
-    if (containsIgnoreCase(style, "blue") or containsIgnoreCase(style, "cyan") or
-        containsIgnoreCase(style, "#88c0d0") or containsIgnoreCase(style, "#61afef")) return .accent;
-    return null;
-}
-
 const EntityMatch = struct {
     ch: u8,
     len: usize,

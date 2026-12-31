@@ -33,10 +33,13 @@ pub fn draw(
     for (drawn.lines) |line| {
         if (line.reach > 0) grid.addLoop(line) else grid.addLine(line);
     }
-    const style = transparent(theme.decoration);
-    for (0..drawn.rows) |row| {
-        for (0..drawn.cols) |col| {
-            const glyph = cells[row * drawn.cols + col].glyph() orelse continue;
+    for (0..@min(drawn.rows, surface.size.height)) |row| {
+        for (0..@min(drawn.cols, surface.size.width)) |col| {
+            const cell = cells[row * drawn.cols + col];
+            const glyph = cell.glyph() orelse continue;
+            const under = surface.readCell(col, row).style.bg;
+            var style = withColor(theme.decoration, cell.color orelse readableOn(under));
+            style.bg = under;
             put(surface, @intCast(col), @intCast(row), glyph, style);
         }
     }
@@ -51,6 +54,7 @@ const Cell = struct {
     sides: Sides = .empty,
     stroke: @FieldType(Line, "stroke") = .solid,
     head: Head = .none,
+    color: ?mermaid.drawing.Color = null,
     /// The side of the cell that the head points to.
     toward: Side = .down,
 
@@ -113,6 +117,7 @@ const Grid = struct {
         const cell = self.at(line.axis, spot) orelse return;
         for (sides) |side| cell.sides.insert(side);
         cell.stroke = line.stroke;
+        cell.color = line.color;
     }
 
     fn setHead(self: Grid, line: Line, spot: Spot, head: Head, toward: Side) void {
@@ -225,26 +230,43 @@ const Outline = struct {
 };
 
 fn drawBox(surface: *vxfw.Surface, box: Box, theme: *const Theme) void {
-    const style = transparent(if (box.role == .normal) theme.border else theme.roles.get(box.role));
+    const under = backgroundAt(surface, box.rect);
+    var marker = withColor(theme.roles.get(box.role), box.fill orelse box.stroke);
+    marker.bg = under;
+    var style = withColor(if (box.role == .normal) theme.border else theme.roles.get(box.role), box.stroke);
+    if (box.fill) |color| style.bg = .{ .rgb = color };
     const rect = box.rect;
     switch (box.kind) {
         .cluster => outline(surface, rect, .{}, style),
-        .region => outline(surface, rect, .{ .horizontal = "┄", .vertical = "┆" }, style),
+        .region => {
+            var dashed = withColor(style, box.stroke orelse readableOn(under));
+            dashed.bg = under;
+            outline(surface, rect, .{ .horizontal = "┄", .vertical = "┆" }, dashed);
+        },
         .activation => fill(surface, rect, "┃", style),
         .node => |shape| switch (shape) {
-            .start => center(surface, rect, "●", transparent(theme.roles.get(box.role))),
-            .stop => center(surface, rect, "◉", transparent(theme.roles.get(box.role))),
-            .choice => center(surface, rect, "◇", transparent(theme.roles.get(box.role))),
+            .start => center(surface, rect, "●", marker),
+            .stop => center(surface, rect, "◉", marker),
+            .choice => center(surface, rect, "◇", marker),
             .bar => fill(
                 surface,
                 rect,
                 if (rect.width >= rect.height) "━" else "┃",
-                transparent(theme.roles.get(box.role)),
+                marker,
             ),
             .note => outline(surface, rect, .{ .corners = .{ "┌", "┐", "└", "┘" } }, style),
             else => outline(surface, rect, .{}, style),
         },
     }
+}
+
+fn backgroundAt(surface: *const vxfw.Surface, rect: Rect) vaxis.Color {
+    if (rect.col >= surface.size.width or rect.row >= surface.size.height) return .default;
+    return surface.readCell(rect.col, rect.row).style.bg;
+}
+
+fn readableOn(background: vaxis.Color) ?mermaid.drawing.Color {
+    return if (background == .rgb) mermaid.drawing.contrasting(background.rgb) else null;
 }
 
 fn center(surface: *vxfw.Surface, rect: Rect, glyph: []const u8, style: vaxis.Style) void {
@@ -284,9 +306,10 @@ fn put(surface: *vxfw.Surface, col: u16, row: u16, glyph: []const u8, style: vax
     surface.writeCell(col, row, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = style });
 }
 
-fn transparent(style: vaxis.Style) vaxis.Style {
+fn withColor(style: vaxis.Style, color: ?mermaid.drawing.Color) vaxis.Style {
     var out = style;
     out.bg = .default;
+    if (color) |rgb| out.fg = .{ .rgb = rgb };
     return out;
 }
 

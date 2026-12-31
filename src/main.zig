@@ -870,6 +870,7 @@ test {
     _ = @import("mermaid/graph.zig");
     _ = @import("mermaid/graph_layout.zig");
     _ = @import("mermaid/lex.zig");
+    _ = @import("mermaid/style.zig");
     _ = @import("mermaid/mermaid.zig");
     _ = @import("mermaid/scene.zig");
     _ = @import("mermaid/sequence.zig");

@@ -96,7 +96,7 @@ pub const Diagram = struct {
             }
         }
 
-        surface.children = try buildTextChildren(ctx, &drawn, self.theme, surf_w, surf_h);
+        surface.children = try buildTextChildren(ctx, &drawn, self.theme, &surface);
         return surface;
     }
 };
@@ -156,9 +156,10 @@ fn buildTextChildren(
     ctx: vxfw.DrawContext,
     drawn: *const Drawing,
     theme: *const Theme,
-    surf_w: u16,
-    surf_h: u16,
+    shapes: *const vxfw.Surface,
 ) Allocator.Error![]vxfw.SubSurface {
+    const surf_w = shapes.size.width;
+    const surf_h = shapes.size.height;
     var specs: std.ArrayList(Text) = try .initCapacity(ctx.arena, drawn.texts.len);
     for (drawn.texts) |text| {
         if (text.rect.row >= surf_h or text.rect.col >= surf_w) continue;
@@ -173,13 +174,15 @@ fn buildTextChildren(
     var children = try ctx.arena.alloc(vxfw.SubSurface, specs.items.len);
     for (specs.items, 0..) |spec, i| {
         const text_box = try ctx.arena.create(LinesBox);
-        const linked: vaxis.Style = if (spec.link != null) theme.link else .{};
+        var over: vaxis.Style = if (spec.link != null) theme.link else .{};
+        if (spec.color) |color| over.fg = .{ .rgb = color };
+        if (spec.backing == .none) over.bg = shapes.readCell(spec.rect.col, spec.rect.row).style.bg;
         text_box.* = .{
             .width = spec.rect.width,
             .height = spec.rect.height,
             .lines = spec.lines,
-            .first_style = themes.merge(toneStyle(theme, spec.first), linked),
-            .rest_style = themes.merge(toneStyle(theme, spec.rest), linked),
+            .first_style = themes.merge(toneStyle(theme, spec.first), over),
+            .rest_style = themes.merge(toneStyle(theme, spec.rest), over),
             .link = if (spec.link) |link| try hyperlink(ctx.arena, link) else .{},
         };
         const region_widget = try selections.region(ctx.arena, spec.source, text_box.widget(), null);
@@ -220,6 +223,7 @@ const LinesBox = struct {
     fn drawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
         const self: *const LinesBox = @ptrCast(@alignCast(ptr));
         var surf = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = self.width, .height = self.height });
+        @memset(surf.buffer, .{ .style = .{ .bg = self.first_style.bg } });
         for (self.lines, 0..) |line, row_idx| {
             if (row_idx >= self.height) break;
             const style = if (row_idx == 0) self.first_style else self.rest_style;
@@ -413,4 +417,107 @@ test "each type of diagram has its texts as selection regions" {
             try testing.expect(std.mem.find(u8, shown.items, text) != null);
         }
     }
+}
+
+test "a diagram without graphics draws the exact colors of its boxes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 60, .height = 12 },
+        .cell_size = .{ .width = 0, .height = 0 },
+        .now = .{ .nanoseconds = 0 },
+    };
+    const source = "flowchart TB\nA --> B\nstyle A fill:#1e40af,stroke:#0a0b0c\nlinkStyle 0 stroke:#ff0000";
+    const diagram = (try parseWidget(ctx.arena, source, .{}, &themes.default, .{})) orelse
+        return error.TestUnexpectedResult;
+    const surface = try diagram.draw(ctx);
+    const blue: vaxis.Color = .{ .rgb = .{ 0x1e, 0x40, 0xaf } };
+
+    const text = surface.children[0];
+    const row: u16 = @intCast(text.origin.row);
+    const col: u16 = @intCast(text.origin.col);
+    const letter = text.surface.children[0].surface.readCell(0, 0);
+    try testing.expectEqualStrings("A", letter.char.grapheme);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 255, 255, 255 } }, letter.style.fg);
+    try testing.expectEqual(blue, letter.style.bg);
+    try testing.expectEqual(blue, surface.readCell(col + 1, row).style.bg);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x0a, 0x0b, 0x0c } }, surface.readCell(col, row - 1).style.fg);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 255, 0, 0 } }, surface.readCell(col, row + 2).style.fg);
+}
+
+test "a filled box and a filled group without graphics are readable" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 60, .height = 20 },
+        .cell_size = .{ .width = 0, .height = 0 },
+        .now = .{ .nanoseconds = 0 },
+    };
+    const source =
+        \\flowchart TB
+        \\subgraph g[Group]
+        \\A[Up<br/>below] --> B
+        \\end
+        \\style A fill:#1e40af
+        \\style g fill:#ffffff
+    ;
+    const diagram = (try parseWidget(ctx.arena, source, .{}, &themes.default, .{})) orelse
+        return error.TestUnexpectedResult;
+    const surface = try diagram.draw(ctx);
+    const text = surface.children[1];
+    const row: u16 = @intCast(text.origin.row);
+    const col: u16 = @intCast(text.origin.col);
+
+    const label = text.surface.children[0].surface;
+    try testing.expectEqualStrings("U", label.readCell(0, 0).char.grapheme);
+    const fill: vaxis.Color = .{ .rgb = .{ 0x1e, 0x40, 0xaf } };
+    for (label.buffer) |cell| try testing.expectEqual(fill, cell.style.bg);
+
+    const line = for (0..surface.size.width) |at| {
+        const cell = surface.readCell(at, row + 3);
+        if (at >= col and !std.mem.eql(u8, cell.char.grapheme, " ")) break cell;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 255, 255, 255 } }, line.style.bg);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0, 0, 0 } }, line.style.fg);
+}
+
+test "the concurrent regions of a filled state without graphics have the fill of the state" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 60, .height = 30 },
+        .cell_size = .{ .width = 0, .height = 0 },
+        .now = .{ .nanoseconds = 0 },
+    };
+    const source =
+        \\stateDiagram-v2
+        \\state P {
+        \\[*] --> A
+        \\--
+        \\[*] --> B
+        \\}
+        \\classDef pale fill:#ffffff
+        \\class P pale
+    ;
+    const diagram = (try parseWidget(ctx.arena, source, .{}, &themes.default, .{})) orelse
+        return error.TestUnexpectedResult;
+    const surface = try diagram.draw(ctx);
+    var seen: struct { dashes: usize = 0, markers: usize = 0 } = .{};
+    for (surface.buffer) |cell| {
+        const dash = std.mem.eql(u8, cell.char.grapheme, "┄");
+        const marker = std.mem.eql(u8, cell.char.grapheme, "●");
+        if (!dash and !marker) continue;
+        try testing.expectEqual(vaxis.Color{ .rgb = .{ 255, 255, 255 } }, cell.style.bg);
+        if (dash) try testing.expectEqual(vaxis.Color{ .rgb = .{ 0, 0, 0 } }, cell.style.fg);
+        seen.dashes += @intFromBool(dash);
+        seen.markers += @intFromBool(marker);
+    }
+    try testing.expect(seen.dashes > 0);
+    try testing.expectEqual(2, seen.markers);
 }

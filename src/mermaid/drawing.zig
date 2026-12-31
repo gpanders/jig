@@ -7,6 +7,10 @@ const Allocator = std.mem.Allocator;
 
 const Role = @import("../protocol/content.zig").Role;
 const graph = @import("graph.zig");
+const styles = @import("style.zig");
+
+pub const Color = styles.Color;
+pub const contrasting = styles.contrasting;
 
 /// Returns the number of columns that a text takes.
 pub const Measure = *const fn (text: []const u8) u16;
@@ -58,6 +62,9 @@ pub const Box = struct {
     rect: Rect,
     kind: Kind,
     role: Role = .normal,
+    /// The colors that replace the colors of `role`.
+    fill: ?Color = null,
+    stroke: ?Color = null,
 
     pub const Kind = union(enum) {
         node: graph.Shape,
@@ -115,6 +122,7 @@ pub const Line = struct {
     reach: f32 = 0,
     /// Whether the line is less prominent than the others.
     faint: bool = false,
+    color: ?Color = null,
 };
 
 pub const Tone = union(enum) {
@@ -134,6 +142,8 @@ pub const Text = struct {
     offset: f32 = 0,
     first: Tone,
     rest: Tone = .{ .plain = .normal },
+    /// Replaces the colors of `first` and `rest`.
+    color: ?Color = null,
     backing: Backing = .none,
     link: ?Link = null,
 

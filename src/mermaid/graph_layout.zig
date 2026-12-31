@@ -311,6 +311,8 @@ const Layout = struct {
                 .rect = self.node_rects[index],
                 .kind = .{ .node = self.graph.nodes[index].shape },
                 .role = self.graph.nodes[index].role,
+                .fill = self.graph.nodes[index].style.fill,
+                .stroke = self.graph.nodes[index].style.stroke,
             },
             .group => |index| .{
                 .rect = self.group_rects[index],
@@ -319,6 +321,8 @@ const Layout = struct {
                     .region => .region,
                 },
                 .role = self.graph.groups[index].role,
+                .fill = self.graph.groups[index].style.fill,
+                .stroke = self.graph.groups[index].style.stroke,
             },
         };
     }
@@ -342,6 +346,7 @@ const Layout = struct {
                 .lines = lines,
                 .source = group.title,
                 .first = if (group.role == .muted) .heading else .{ .strong = group.role },
+                .color = group.style.textColor(),
             });
         }
         const boxes = try arena.alloc(Box, self.graph.nodes.len);
@@ -361,6 +366,7 @@ const Layout = struct {
                 .source = try std.mem.join(arena, "\n", node.lines),
                 .first = if (node.shape == .note) .{ .plain = .normal } else .{ .strong = node.role },
                 .rest = .{ .plain = .normal },
+                .color = node.style.textColor(),
                 .link = if (node.link) |target| .{ .url = target, .rect = box.rect } else null,
             });
         }
@@ -372,6 +378,7 @@ const Layout = struct {
                 .source = edge.label,
                 .first = .{ .plain = .normal },
                 .backing = if (route.loop != null) .none else .pill,
+                .color = edge.style.text,
             });
         }
         return .{
@@ -433,6 +440,7 @@ const Layout = struct {
                 .points = route.points.items,
                 .axis = route.axis,
                 .stroke = edge.stroke,
+                .color = edge.style.stroke,
                 .start = edge.start,
                 .end = edge.end,
                 .reach = if (route.loop == null) 0 else if (route.axis == .horizontal) loop_cols - 1 else loop_rows,

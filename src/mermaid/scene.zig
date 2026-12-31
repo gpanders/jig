@@ -21,13 +21,14 @@ pub const Cell = struct {
     }
 };
 
-/// A color that the backend takes from its theme.
+/// A color of the backend's theme, or a color that the diagram sets.
 pub const Ink = union(enum) {
     background,
     surface,
     border,
     edge,
     role: Role,
+    color: drawing.Color,
 };
 
 pub const Paint = struct {
@@ -60,6 +61,7 @@ pub const Path = struct {
 /// texts in front of them.
 pub fn build(arena: Allocator, drawn: *const drawing.Drawing, cell: Cell) Allocator.Error![]const Path {
     var scene: Scene = .{ .arena = arena, .cell = cell, .scale = cell.scale() };
+    for (drawn.containers) |box| scene.colored = scene.colored or box.fill != null;
     for (drawn.containers) |box| try scene.addContainer(box);
     for (drawn.lines) |line| try scene.addLine(line);
     for (drawn.boxes) |box| try scene.addBox(box);
@@ -73,6 +75,8 @@ const Scene = struct {
     arena: Allocator,
     cell: Cell,
     scale: f32,
+    /// Whether a container has a color, which boxes must hide.
+    colored: bool = false,
     paths: std.ArrayList(Path) = .empty,
 
     fn add(self: *Scene, path: Path) Allocator.Error!void {
@@ -90,9 +94,14 @@ const Scene = struct {
         return .{ .x = start.x, .y = start.y, .w = @max(1, end.x - start.x), .h = @max(1, end.y - start.y) };
     }
 
+    fn strokeInk(box: Box, neutral: bool) Ink {
+        if (box.stroke) |color| return .{ .color = color };
+        return if (neutral) .border else .{ .role = box.role };
+    }
+
     fn addContainer(self: *Scene, box: Box) Allocator.Error!void {
         const neutral = box.role == .muted or box.role == .normal;
-        const ink: Ink = if (neutral) .border else .{ .role = box.role };
+        const ink = strokeInk(box, neutral);
         const rect = self.outline(box);
         const radius = @min(8 * self.scale, @min(rect.w, rect.h) / 4);
         const steps = try self.rounded(rect, radius, radius);
@@ -103,9 +112,18 @@ const Scene = struct {
                 .dashed = true,
             } });
         }
+        if (box.fill) |color| return self.add(.{
+            .steps = steps,
+            .fill = .{ .ink = .{ .color = color }, .alpha = 1 },
+            .stroke = .{ .paint = .{ .ink = ink, .alpha = 1 }, .width = 1.2 * self.scale },
+        });
+        if (self.colored) try self.add(.{ .steps = steps, .fill = .{ .ink = .background, .alpha = 1 } });
         try self.add(.{
             .steps = steps,
-            .fill = if (neutral) .{ .ink = .surface, .alpha = 0.16 } else .{ .ink = ink, .alpha = 0.06 },
+            .fill = if (neutral)
+                .{ .ink = .surface, .alpha = 0.16 }
+            else
+                .{ .ink = .{ .role = box.role }, .alpha = 0.06 },
             .stroke = .{ .paint = .{ .ink = ink, .alpha = 0.5 }, .width = 1.2 * self.scale },
         });
         const header = @min(rect.h * 0.45, self.cell.height * 1.7);
@@ -114,7 +132,7 @@ const Scene = struct {
             .fill = if (neutral)
                 .{ .ink = .{ .role = .accent }, .alpha = 0.08 }
             else
-                .{ .ink = ink, .alpha = 0.1 },
+                .{ .ink = .{ .role = box.role }, .alpha = 0.1 },
         });
         try self.add(.{
             .steps = try self.arena.dupe(Step, &.{
@@ -153,12 +171,22 @@ const Scene = struct {
             },
         };
         const neutral = box.role == .normal;
-        const ink: Ink = if (neutral) .border else .{ .role = box.role };
-        if (shape == .note) try self.add(.{ .steps = steps, .fill = .{ .ink = .background, .alpha = 1 } });
+        const ink = strokeInk(box, neutral);
+        if (shape == .note or self.colored) {
+            try self.add(.{ .steps = steps, .fill = .{ .ink = .background, .alpha = 1 } });
+        }
         try self.add(.{
             .steps = steps,
-            .fill = if (neutral) .{ .ink = .surface, .alpha = 0.42 } else .{ .ink = ink, .alpha = 0.12 },
-            .stroke = .{ .paint = .{ .ink = ink, .alpha = 0.86 }, .width = 1.4 * self.scale },
+            .fill = if (box.fill) |color|
+                .{ .ink = .{ .color = color }, .alpha = 1 }
+            else if (neutral)
+                .{ .ink = .surface, .alpha = 0.42 }
+            else
+                .{ .ink = .{ .role = box.role }, .alpha = 0.12 },
+            .stroke = .{
+                .paint = .{ .ink = ink, .alpha = if (box.stroke == null) 0.86 else 1 },
+                .width = 1.4 * self.scale,
+            },
         });
     }
 
@@ -168,7 +196,10 @@ const Scene = struct {
         shape: @FieldType(Box.Kind, "node"),
         rect: PixelRect,
     ) Allocator.Error!void {
-        const paint: Paint = .{ .ink = .{ .role = box.role }, .alpha = 0.86 };
+        const paint: Paint = if (box.fill orelse box.stroke) |color|
+            .{ .ink = .{ .color = color }, .alpha = 1 }
+        else
+            .{ .ink = .{ .role = box.role }, .alpha = 0.86 };
         const stroke: Stroke = .{ .paint = paint, .width = 1.4 * self.scale };
         const size = @min(rect.w, rect.h);
         const square = centered(rect, size);
@@ -197,7 +228,10 @@ const Scene = struct {
 
     fn addLine(self: *Scene, line: drawing.Line) Allocator.Error!void {
         const arena = self.arena;
-        const paint: Paint = .{ .ink = .edge, .alpha = if (line.faint) 0.72 else 0.86 };
+        const paint: Paint = if (line.color) |color|
+            .{ .ink = .{ .color = color }, .alpha = 1 }
+        else
+            .{ .ink = .edge, .alpha = if (line.faint) 0.72 else 0.86 };
         const first = self.pixels(line.points[0]);
         const last = self.pixels(line.points[line.points.len - 1]);
         const stroke: Stroke = .{

@@ -8,6 +8,7 @@ const urls = @import("../base/url.zig");
 const Role = @import("../protocol/content.zig").Role;
 const Head = @import("drawing.zig").Head;
 const lex = @import("lex.zig");
+const Style = @import("style.zig").Style;
 
 pub const node_count_max: u16 = 128;
 pub const edge_count_max: u16 = 256;
@@ -71,6 +72,7 @@ pub const Node = struct {
     lines: []const []const u8,
     shape: Shape = .rect,
     role: Role = .normal,
+    style: Style = .{},
     group: ?u16 = null,
     /// A URL that a browser can open safely.
     link: ?[]const u8 = null,
@@ -89,6 +91,10 @@ pub const Edge = struct {
     stroke: Stroke = .solid,
     start: Head = .none,
     end: Head = .arrow,
+    /// The colors of the line and its label.
+    style: Style = .{},
+    /// The index that `linkStyle` uses. It also counts invisible edges.
+    link: u16 = 0,
 };
 
 /// A container for nodes and other groups.
@@ -97,6 +103,7 @@ pub const Group = struct {
     title: []const u8,
     parent: ?u16 = null,
     role: Role = .muted,
+    style: Style = .{},
     /// The direction inside the group. Null means the direction of its parent.
     direction: ?Direction = null,
     kind: Kind = .cluster,
@@ -125,13 +132,18 @@ pub const Builder = struct {
     groups: std.ArrayList(Group) = .empty,
     classes: std.ArrayList(Class) = .empty,
     assignments: std.ArrayList(Assignment) = .empty,
+    styles: std.ArrayList(Styled) = .empty,
+    link_styles: std.ArrayList(Styled) = .empty,
     stack: [group_depth_max]Open = undefined,
     depth: u8 = 0,
+    link_count: u16 = 0,
     overflowed: bool = false,
     /// Set when a parser does not understand a statement.
     unknown: bool = false,
 
-    const Class = struct { name: []const u8, role: Role };
+    const Class = struct { name: []const u8, style: Style };
+    /// `target` is an ID, or a list of edge indexes or `default` for `linkStyle`.
+    const Styled = struct { target: []const u8, style: Style };
     const Assignment = struct { id: []const u8, class: []const u8 };
     const Open = struct { group: u16, region: ?u16 = null };
 
@@ -162,12 +174,14 @@ pub const Builder = struct {
         return null;
     }
 
-    fn resolveClass(self: *const Builder, name: []const u8) ?Role {
-        if (lex.roleFromName(name)) |role| return role;
+    /// Returns the colors of a class. A later definition replaces the colors
+    /// that it sets.
+    fn classStyle(self: *const Builder, name: []const u8) Style {
+        var style: Style = .{};
         for (self.classes.items) |class| {
-            if (std.mem.eql(u8, class.name, name)) return class.role;
+            if (std.mem.eql(u8, class.name, name)) style.apply(class.style);
         }
-        return null;
+        return style;
     }
 
     /// Returns the node that `spec` names. Creates it in the current group
@@ -201,7 +215,15 @@ pub const Builder = struct {
             self.overflowed = true;
             return;
         }
-        try self.edges.append(self.arena, edge);
+        var numbered = edge;
+        numbered.link = self.link_count;
+        self.link_count +|= 1;
+        try self.edges.append(self.arena, numbered);
+    }
+
+    /// Counts invisible edges, which the graph does not have.
+    pub fn skipLinks(self: *Builder, count: u16) void {
+        self.link_count +|= count;
     }
 
     /// Opens the group `id`. Statements add nodes to it until `closeGroup`.
@@ -261,8 +283,8 @@ pub const Builder = struct {
     }
 
     /// Handles a statement that both diagram types share: `direction`,
-    /// `classDef`, `class`, `click`, and the styling statements. Returns false
-    /// for any other statement.
+    /// `classDef`, `class`, `click`, `style`, and `linkStyle`. Returns false for
+    /// any other statement.
     pub fn commonStatement(self: *Builder, statement: []const u8) Allocator.Error!bool {
         if (lex.consumeKeyword(statement, "direction")) |rest| {
             self.setDirection(lex.firstWord(lex.trimSpace(rest)));
@@ -272,18 +294,26 @@ pub const Builder = struct {
             try self.assignClass(lex.trimSpace(rest));
         } else if (lex.consumeKeyword(statement, "click")) |rest| {
             self.setLink(lex.trimSpace(rest));
+        } else if (lex.consumeKeyword(statement, "style")) |rest| {
+            try self.addStyle(&self.styles, lex.trimSpace(rest));
+        } else if (lex.consumeKeyword(statement, "linkStyle")) |rest| {
+            try self.addStyle(&self.link_styles, lex.trimSpace(rest));
         } else {
-            return lex.consumeKeyword(statement, "style") != null or
-                lex.consumeKeyword(statement, "linkStyle") != null;
+            return false;
         }
         return true;
     }
 
     fn defineClass(self: *Builder, rest: []const u8) Allocator.Error!void {
-        const name = lex.firstWord(rest);
-        if (name.len == 0) return;
-        const role = lex.roleFromName(name) orelse lex.inferRoleFromStyle(rest[name.len..]) orelse .accent;
-        try self.classes.append(self.arena, .{ .name = name, .role = role });
+        const list = lex.firstWord(rest);
+        const style: Style = .parse(rest[list.len..]);
+        var names = std.mem.tokenizeScalar(u8, list, ',');
+        while (names.next()) |name| try self.classes.append(self.arena, .{ .name = name, .style = style });
+    }
+
+    fn addStyle(self: *Builder, styles: *std.ArrayList(Styled), rest: []const u8) Allocator.Error!void {
+        const target = lex.firstWord(rest);
+        try styles.append(self.arena, .{ .target = target, .style = .parse(rest[target.len..]) });
     }
 
     fn assignClass(self: *Builder, rest: []const u8) Allocator.Error!void {
@@ -294,13 +324,48 @@ pub const Builder = struct {
         }
     }
 
-    fn applyClasses(self: *Builder) void {
+    /// A `style` statement takes precedence over the classes of its target,
+    /// and those take precedence over the class `default`.
+    fn applyStyles(self: *Builder) void {
+        const default = self.classStyle("default");
+        for (self.nodes.items) |*node| {
+            if (node.shape.hasText() and node.shape != .note) node.style = default;
+        }
         for (self.assignments.items) |assignment| {
-            const role = self.resolveClass(assignment.class) orelse continue;
-            if (self.findGroup(assignment.id)) |group| {
-                self.groups.items[group].role = role;
-            } else if (self.findNode(assignment.id)) |node| {
-                self.nodes.items[node].role = role;
+            const style = self.classStyle(assignment.class);
+            const role = if (style.isEmpty()) lex.roleFromName(assignment.class) else null;
+            self.restyle(assignment.id, role, style);
+        }
+        for (self.styles.items) |styled| self.restyle(styled.target, null, styled.style);
+    }
+
+    fn restyle(self: *Builder, id: []const u8, role: ?Role, style: Style) void {
+        if (self.findGroup(id)) |index| {
+            const group = &self.groups.items[index];
+            group.role = role orelse group.role;
+            group.style.apply(style);
+        } else if (self.findNode(id)) |index| {
+            const node = &self.nodes.items[index];
+            node.role = role orelse node.role;
+            node.style.apply(style);
+        }
+    }
+
+    fn applyLinkStyles(self: *Builder) void {
+        for ([_]bool{ true, false }) |defaults| {
+            for (self.link_styles.items) |styled| {
+                if (std.mem.eql(u8, styled.target, "default") != defaults) continue;
+                if (defaults) {
+                    for (self.edges.items) |*edge| edge.style.apply(styled.style);
+                    continue;
+                }
+                var indexes = std.mem.tokenizeScalar(u8, styled.target, ',');
+                while (indexes.next()) |text| {
+                    const index = std.fmt.parseInt(u16, text, 10) catch continue;
+                    for (self.edges.items) |*edge| {
+                        if (edge.link == index) edge.style.apply(styled.style);
+                    }
+                }
             }
         }
     }
@@ -321,7 +386,8 @@ pub const Builder = struct {
     /// and groups, wherever each is defined.
     pub fn finish(self: *Builder) Allocator.Error!?Graph {
         if (self.overflowed or self.nodes.items.len == 0) return null;
-        self.applyClasses();
+        self.applyStyles();
+        self.applyLinkStyles();
         const ends = try self.arena.alloc(End, self.nodes.items.len);
         var kept: u16 = 0;
         for (self.nodes.items, ends) |node, *end| {

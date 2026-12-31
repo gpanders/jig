@@ -1,4 +1,4 @@
-//! Writes a drawing as SVG. The colors are CSS variables of the page.
+//! Writes a drawing as SVG. The colors of the theme are CSS variables of the page.
 
 const std = @import("std");
 const Writer = std.Io.Writer;
@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 const Role = @import("../protocol/content.zig").Role;
 const drawing = @import("drawing.zig");
+const mermaid = @import("mermaid.zig");
 const scene = @import("scene.zig");
 
 /// Writes `drawn` as one `<svg>` element. `cell` is the size of a character
@@ -30,12 +31,12 @@ pub fn write(
             const x = (@as(f32, @floatFromInt(text.rect.col)) + text.offset) * cell.width;
             const y = (@as(f32, @floatFromInt(text.rect.row + i)) + 0.72) * cell.height;
             const tone = if (i == 0) text.first else text.rest;
-            const role: Role = switch (tone) {
-                .heading => .normal,
-                .strong, .plain => |role| role,
+            const ink: scene.Ink = if (text.color) |color| .{ .color = color } else switch (tone) {
+                .heading => .{ .role = .normal },
+                .strong, .plain => |role| .{ .role = role },
             };
-            try out.print("<tspan x=\"{f}\" y=\"{f}\" fill=\"{s}\"{s}>", .{
-                number(x), number(y), roleColor(role), if (tone == .plain) "" else " font-weight=\"600\"",
+            try out.print("<tspan x=\"{f}\" y=\"{f}\" fill=\"{f}\"{s}>", .{
+                number(x), number(y), InkColor{ .ink = ink }, if (tone == .plain) "" else " font-weight=\"600\"",
             });
             try writeEscaped(out, line);
             try out.writeAll(if (i + 1 < text.lines.len) "\n</tspan>" else "</tspan>");
@@ -75,30 +76,35 @@ fn writePath(out: *Writer, path: scene.Path) Writer.Error!void {
     };
     try out.writeByte('"');
     if (path.fill) |fill| {
-        try out.print(" fill=\"{s}\" fill-opacity=\"{f}\"", .{ inkColor(fill.ink), number(fill.alpha) });
+        try out.print(" fill=\"{f}\" fill-opacity=\"{f}\"", .{ InkColor{ .ink = fill.ink }, number(fill.alpha) });
     } else {
         try out.writeAll(" fill=\"none\"");
     }
     if (path.stroke) |stroke| {
         try out.print(
-            " stroke=\"{s}\" stroke-opacity=\"{f}\" stroke-width=\"{f}\"" ++
+            " stroke=\"{f}\" stroke-opacity=\"{f}\" stroke-width=\"{f}\"" ++
                 " stroke-linecap=\"round\" stroke-linejoin=\"round\"",
-            .{ inkColor(stroke.paint.ink), number(stroke.paint.alpha), number(stroke.width) },
+            .{ InkColor{ .ink = stroke.paint.ink }, number(stroke.paint.alpha), number(stroke.width) },
         );
         if (stroke.dashed) try out.writeAll(" stroke-dasharray=\"5 3.5\"");
     }
     try out.writeAll("/>");
 }
 
-fn inkColor(ink: scene.Ink) []const u8 {
-    return switch (ink) {
-        .background => "var(--diagram-bg)",
-        .surface => "var(--soft)",
-        .border => "var(--faint)",
-        .edge => "var(--muted)",
-        .role => |role| roleColor(role),
-    };
-}
+const InkColor = struct {
+    ink: scene.Ink,
+
+    pub fn format(self: InkColor, out: *Writer) Writer.Error!void {
+        try out.writeAll(switch (self.ink) {
+            .background => "var(--diagram-bg)",
+            .surface => "var(--soft)",
+            .border => "var(--faint)",
+            .edge => "var(--muted)",
+            .role => |role| roleColor(role),
+            .color => |color| return out.print("#{x}", .{&color}),
+        });
+    }
+};
 
 fn roleColor(role: Role) []const u8 {
     return switch (role) {
@@ -178,4 +184,76 @@ test "an SVG has the escaped text and theme colors" {
     try testing.expect(std.mem.find(u8, written, "&lt;/svg&gt;&lt;script&gt;") != null);
     try testing.expect(std.mem.find(u8, written, "<script>") == null);
     try testing.expect(std.mem.find(u8, written, "var(--added)") != null);
+}
+
+fn expectSvg(source: []const u8, present: []const []const u8, absent: []const []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const diagram = (try mermaid.parse(arena.allocator(), source, .{})) orelse return error.TestUnexpectedResult;
+    const drawn = try diagram.layout(arena.allocator(), 60, &measureBytes);
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try write(arena.allocator(), &out.writer, &drawn, .{ .width = 8, .height = 18 });
+    for (present) |text| if (std.mem.find(u8, out.written(), text) == null) {
+        try testing.expectEqualStrings(text, out.written());
+    };
+    for (absent) |text| if (std.mem.find(u8, out.written(), text) != null) {
+        try testing.expectEqualStrings("", out.written());
+    };
+}
+
+fn measureBytes(text: []const u8) u16 {
+    return @intCast(text.len);
+}
+
+test "a diagram sets the exact colors of its boxes" {
+    const box = "fill=\"#dc2626\" fill-opacity=\"1\" stroke=\"#0a0b0c\"";
+    const white = "fill=\"#ffffff\" font-weight=\"600\">A";
+    const black = "fill=\"#000000\" font-weight=\"600\">A";
+    const Case = struct { []const u8, []const []const u8 };
+    for ([_]Case{
+        .{ "A\nclassDef hot fill:#DC2626,stroke:#0a0b0c,color:#abc\nclass A hot", &.{ box, "fill=\"#aabbcc\"" } },
+        .{ "A:::hot\nclassDef cold,hot fill:#dc2626,stroke:#0a0b0c", &.{ box, white } },
+        .{ "A\nstyle A fill:#dc2626,stroke:#0a0b0c,stroke-width:2px", &.{ box, white } },
+        .{ "A\nclassDef default fill:#dc2626ff, stroke:#0a0b0c", &.{ box, white } },
+        .{ "A:::warning\nclassDef warning fill:#dc2626\nstyle A stroke:#0a0b0c", &.{ box, white } },
+        .{ "A:::hot\nclassDef hot fill:red,stroke:#0a0b0c\nclassDef hot fill:#dc2626", &.{ box, white } },
+        .{ "A\nstyle A fill:LightYellow", &.{ "fill=\"#ffffe0\"", black } },
+        .{ "subgraph g[A]\nb\nend\nstyle g fill:#dc2626,stroke:#0a0b0c", &.{ box, white } },
+    }) |case| {
+        const statements, const present = case;
+        var buffer: [256]u8 = undefined;
+        try expectSvg(try std.mem.print(&buffer, "flowchart TB\n{s}", .{statements}), present, &.{"var(--accent)"});
+    }
+}
+
+test "a class without a color uses the color of the theme for its name" {
+    try expectSvg("flowchart TB\nA:::warning\nclassDef warning stroke-width:2px", &.{"var(--warning)"}, &.{"\"#"});
+    try expectSvg("flowchart TB\nA:::plain\nclassDef plain stroke-width:2px", &.{"var(--fg)"}, &.{"var(--accent)"});
+    try expectSvg("flowchart TB\nA\nstyle A fill:none,stroke:url(#x)", &.{"var(--fg)"}, &.{"\"#"});
+}
+
+test "a diagram sets the exact colors of its edges" {
+    const source = "flowchart TB\nA -->|one| B\nA -->|two| C\n";
+    const red = "stroke=\"#ff0000\" stroke-opacity=\"1\"";
+    const themed = "stroke=\"var(--muted)\" stroke-opacity=\"0.86\"";
+    const blue_two = "fill=\"#0000ff\">two";
+    try expectSvg(source ++ "linkStyle 1 stroke:red,color:#00f", &.{ red, themed, blue_two }, &.{"#0000ff\">one"});
+    try expectSvg("flowchart TB\nA ~~~ B\nA --> C\nlinkStyle 1 stroke:red", &.{red}, &.{themed});
+    try expectSvg(source ++ "linkStyle default stroke:red", &.{red}, &.{themed});
+    try expectSvg(source ++ "linkStyle 0,1 interpolate basis stroke:red", &.{red}, &.{themed});
+}
+
+test "a box inside a colored group hides the color of the group" {
+    try expectSvg("flowchart TB\nsubgraph g\nA\nend\nstyle g fill:#fff", &.{
+        "fill=\"var(--diagram-bg)\" fill-opacity=\"1\"",
+    }, &.{});
+    const nested = "flowchart TB\nsubgraph g\nsubgraph h\nA\nend\nend\nstyle A fill:#000\nstyle g fill:#fff";
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const diagram = (try mermaid.parse(arena.allocator(), nested, .{})) orelse return error.TestUnexpectedResult;
+    const drawn = try diagram.layout(arena.allocator(), 60, &measureBytes);
+    const paths = try scene.build(arena.allocator(), &drawn, .{ .width = 8, .height = 18 });
+    const background = paths[1].fill orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(scene.Paint{ .ink = .background, .alpha = 1 }, background);
 }

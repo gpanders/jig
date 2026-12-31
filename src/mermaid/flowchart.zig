@@ -142,6 +142,7 @@ fn parseEdgeRest(
             try lex.unescapeSingleLine(builder.arena, arrow.label)
         else
             "";
+        if (!arrow.visible) builder.skipLinks(@intCast(src_len * dst_len));
         if (arrow.visible) for (src_buf[0..src_len]) |src| {
             for (dst_buf[0..dst_len]) |dst| {
                 try builder.addEdge(.{
@@ -659,7 +660,7 @@ test "a flowchart has chained edges, inline labels, classes, and front matter" {
     try testing.expectEqual(graph.Shape.diamond, parsed.nodes[1].shape);
     try testing.expectEqual(graph.Stroke.thick, parsed.edges[1].stroke);
     try testing.expectEqual(Head.none, parsed.edges[2].end);
-    try testing.expectEqual(Role.added, parsed.nodes[2].role);
+    try testing.expectEqual(.{ 0x98, 0xc3, 0x79 }, parsed.nodes[2].style.fill);
 }
 
 test "a class can be defined and assigned before or after its nodes" {
@@ -680,9 +681,9 @@ test "a class can be defined and assigned before or after its nodes" {
         \\  class B,g late
         \\  classDef late fill:red
     );
-    for (parsed.nodes[0..3]) |node| try testing.expectEqual(Role.removed, node.role);
-    try testing.expectEqual(Role.normal, parsed.nodes[3].role);
-    try testing.expectEqual(Role.removed, parsed.groups[0].role);
+    for (parsed.nodes[0..3]) |node| try testing.expectEqual(.{ 255, 0, 0 }, node.style.fill);
+    try testing.expectEqual(null, parsed.nodes[3].style.fill);
+    try testing.expectEqual(.{ 255, 0, 0 }, parsed.groups[0].style.fill);
     try testing.expectEqual(Role.normal, parsed.groups[1].role);
 }
 

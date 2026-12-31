@@ -354,6 +354,7 @@ fn pattern(colors: Colors, paint: mermaid.scene.Paint) z2d.Pattern {
         .border => colors.border,
         .edge => colors.edge,
         .role => |role| colors.roles.get(role),
+        .color => |color| color,
     }, paint.alpha);
 }
 
