@@ -283,7 +283,17 @@ A proxy URL starts with `http://`, which can be left out. The proxy must allow `
 
 ## MCP servers
 
-Configure Model Context Protocol (MCP) servers in `jig.mcp`. Jig supports HTTP and HTTPS servers (with OAuth 2.1) and local stdio servers. Lua scripts call `jig.tools.work.search` for the `search` tool on server `work`. Use `"work.search"` in hooks and Lua agent settings. The TUI and the web UI show it as `work.search`. Characters outside `A-Z`, `a-z`, `0-9`, `_`, and `-` become `_`. Names are truncated to 64 characters. Jig parses MCP tool `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and exposes them on `jig.tools[name]`. When the model calls an MCP tool directly, it also receives the PNG, JPEG, GIF, and WebP images in the result, up to 5 MB each. A tool call from Lua returns the `structuredContent` that the server sends, or the MCP `content` list if it sends none. The Lua stubs show the type from the tool's `outputSchema`. Without one, they show the type of a `content` list or a table. In a script, the `data` of an image or audio item and the `blob` of a resource are opaque values. Print or return an image, or a table that contains it, to send it to the model. `ctx.tools` and the results of background calls leave `data` and `blob` out. MCP tools default to `lua` visibility so they are called through the `lua` tool without adding their full schemas to direct tool calls.
+Configure Model Context Protocol (MCP) servers in `jig.mcp`. Jig supports HTTP and HTTPS servers (with OAuth 2.1) and local stdio servers. Lua scripts call `jig.tools.work.search` for the `search` tool on server `work`. Use `"work.search"` in hooks and Lua agent settings. The TUI and the web UI show it as `work.search`. Characters outside `A-Z`, `a-z`, `0-9`, `_`, and `-` become `_`. Names are truncated to 64 characters. Jig parses MCP tool `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and exposes them on `jig.tools[name]`. When the model calls an MCP tool directly, it also receives the PNG, JPEG, GIF, and WebP images in the result, up to 5 MB each.
+
+In both an extension callback and a foreground `lua` script, a successful call returns the server’s `structuredContent` object when present. Otherwise it returns the `content` list. For example:
+
+- If the first block contains `hello`, then `result[1].text` is `"hello"`.
+- If the first block contains the JSON text `[1]`, then `result[1].text` is the string `"[1]"`. Use `jig.json.decode` to parse that string.
+- An image block has `result[1].type == "image"` when it comes first.
+
+When the server reports `isError = true`, the call returns `nil` and an error message.
+
+The Lua stubs show the type from the tool's `outputSchema`. Without one, they show the type of a `content` list or a table. In a script, the `data` of an image or audio item and the `blob` of a resource are opaque values. Print or return an image, or a table that contains it, to send it to the model. Extension calls through `jig.tools` and `ctx.tools` omit `data` and `blob`. Background calls also omit these fields. MCP tools default to `lua` visibility so they are called through the `lua` tool without adding their full schemas to direct tool calls.
 
 Each MCP server needs a unique tool namespace. After replacing unsupported characters with underscores, the server name must fit in 61 bytes. It cannot end in an underscore or contain two consecutive underscores. If the name conflicts with a registered tool or namespace, Jig skips that server and reports a notice. Rename its key in `jig.mcp` to resolve the conflict. If two server names normalize to the same namespace, the first in alphabetical order wins.
 

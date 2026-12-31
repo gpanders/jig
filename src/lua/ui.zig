@@ -325,7 +325,7 @@ const DialogFields = struct {
         pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Option {
             const Fields = struct {
                 label: lua.Text,
-                detail: lua.Text = .{},
+                description: lua.Text = .{},
                 value: lua.Any = .{},
                 input: Input = .{},
             };
@@ -339,7 +339,7 @@ const DialogFields = struct {
             const fields = reader.value(Fields, path, index);
             return .{ .option = .{
                 .label = fields.label.text,
-                .detail = fields.detail.text,
+                .detail = fields.description.text,
                 .input = fields.input.input,
             } };
         }

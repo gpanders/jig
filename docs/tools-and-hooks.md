@@ -317,6 +317,19 @@ Trusted extensions can call any registered tool through `jig.tools`, even when t
 
 Use `local result, err = jig.tools.work.search({ q = query })` in an action handler, an attachment provider’s `complete` or `resolve` function, a tool hook or a tool’s `advance` function. Arguments and optional callbacks work as for `ctx.tools[name].execute`. A successful call returns the structured result or plain text and `nil`. A failed call returns `nil` and an error string. See the [MCP example](../examples/tools/watch_pipeline.lua).
 
+In extensions, each registered tool is a **callable table**. Lua uses its `__call` metamethod when you call the table. You can inspect the tool and then call the same entry:
+
+```lua
+local search = jig.tools.work and jig.tools.work.search
+if not search then return nil, "Search is unavailable" end
+local label = search.description
+local result, err = search({ q = "release" })
+if err then return nil, err end
+return label, result
+```
+
+In a model script, `jig.tools.work.search` is a function. Use `jig.catalog.describe` for metadata.
+
 Initialization and synchronous formatting can read metadata. Look up MCP tools inside the callback because servers can connect later. A saved entry calls the implementation from the original lookup. If a refresh removes or replaces that MCP tool, the saved call returns an error.
 
 `ctx.tools` maps tool names to `{ advance, execute, rendercall, renderresult, renderprogress }`.
@@ -333,7 +346,7 @@ Set `extends = "<name>"` to extend an existing registered tool. Every omitted fi
 
 Registering a tool with an existing `name` and no `extends` replaces that tool from scratch without inheriting fields or renderers.
 
-`jig.tools[name]` returns fresh copies of `{ name, description, icon, prompt, parameters, result, visibility, background, annotations }` for any registered tool (including `agent.spawn` and connected MCP tools), or `nil` if unregistered. `result` is the tool's result JSON Schema, or `nil` when the tool has none. `annotations` holds semantic hints when known (`title`, `readonly`, `destructive`, `idempotent`, `open_world`, from builtins, Lua tools or MCP servers). `jig.tools` is read-only and cannot be iterated with `pairs`.
+`jig.tools[name]` returns a fresh callable table with `{ name, description, icon, prompt, parameters, result, visibility, background, annotations }` for any registered tool (including `agent.spawn` and connected MCP tools), or `nil` if unregistered. `result` is the tool's result JSON Schema, or `nil` when the tool has none. `annotations` holds semantic hints when known (`title`, `readonly`, `destructive`, `idempotent`, `open_world`, from builtins, Lua tools or MCP servers). `jig.tools` is read-only and cannot be iterated with `pairs`.
 
 ```lua
 local bash = jig.tools.bash
@@ -665,7 +678,7 @@ When these colors change, the UI requests the conversion again.
 
 ### Attachment providers (`jig.attachment`)
 
-Register a provider in `init.lua` with `jig.attachment`. Use `complete` to suggest values and `resolve` to attach content. A provider with only `complete` inserts plain text.
+Register a provider in `init.lua` with `jig.attachment`. The UI uses the longest matching prefix. Use `complete` to suggest values and `resolve` to attach content. A provider with only `complete` inserts plain text.
 
 The built-in `file` provider (`@`) lists one directory at a time. It uses the agent's working directory and read permissions. It includes ignored files and sorts hidden entries last. Text files larger than the default `read` limits contribute only their path and metadata.
 
@@ -719,6 +732,9 @@ jig.attachment {
   complete = function(ctx, query)
     return orig.complete(ctx, query)
   end,
+  resolve = function(ctx, value)
+    return orig.resolve(ctx, value)
+  end,
 }
 ```
 
@@ -726,6 +742,8 @@ jig.attachment {
 
 - A flat list of candidates (`string` or `{ value, label?, description?, icon? }`).
 - A table `{ items?, separators?, incomplete? }`, where `separators` is a list of non-empty literal strings that trigger follow-up completion and `incomplete` marks truncated results.
+
+For example, typing `#jig` sends `"jig"` to `complete`. Selecting `jig-ui/` triggers a second request with `"jig-ui/"` because `/` is in `separators`. The menu shows `label` ("T-210") and `description` ("Spec"). Selecting the item inserts `#jig-ui/T-210`. On submission, `resolve` receives `"jig-ui/T-210"`.
 
 Return the full value without the trigger prefix. For `#jig-ui/T`, return `jig-ui/T-210`. The UI filters the last component locally. It requests a new list when the part through the last separator changes. Set `incomplete = true` to request another search after typing pauses.
 

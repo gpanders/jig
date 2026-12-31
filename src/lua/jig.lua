@@ -894,7 +894,7 @@ function jig.ui.surfaces.list() end
 
 ---@class jig.Option An option of a question: a string, or a table.
 ---@field label string
----@field detail? string Shown after the label, muted.
+---@field description? string Shown after the label, muted.
 ---@field value? any The answer when the user chooses this option. Defaults to the label.
 ---@field input? boolean|{ value?: string, placeholder?: string } Lets the user type the answer. The answer is the typed text.
 
@@ -1060,7 +1060,8 @@ jig.platform.arch = ""
 ---@field background boolean Whether calls of the tool can run as background jobs.
 ---@field annotations jig.ToolAnnotations Semantic hints about the tool's effects.
 
----Each lookup returns a fresh description bound to the registered implementation.
+---Each lookup returns a fresh callable table. Its __call metamethod invokes
+---the implementation registered at lookup time.
 ---Look up MCP tools inside the callback once their server connects.
 ---Actions, attachment completion and resolution, tool hooks and tool bodies may
 ---call entries inline. Calls return a value and nil, or nil and an error string.

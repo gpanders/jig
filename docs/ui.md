@@ -83,7 +83,7 @@ jig.ui.dialog {
 
 A question is a table with these fields:
 
-- `options`: a list. Each option is a string or `{ label, detail?, value?, input? }`. `value` defaults to `label`.
+- `options`: a list. Each option is a string or `{ label, description?, value?, input? }`. `value` defaults to `label`. Use `description` for secondary text. For example, change `{ label = "Fast", detail = "Short run" }` to `{ label = "Fast", description = "Short run" }`.
 - `input`: `true` or `{ value?, placeholder? }`. The user types the answer to this option.
 - `header`: a short name for the question.
 - `text`: what the question asks, as a string or styled spans.

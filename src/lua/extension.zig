@@ -18213,7 +18213,7 @@ test "dialogs preserve non-UTF-8 text and item values" {
             \\    text = "q\xff",
             \\    options = {
             \\      "a\xff",
-            \\      { label = "b\xff", detail = "d\xff" },
+            \\      { label = "b\xff", description = "d\xff" },
             \\      { label = "c", input = { value = "v\xff", placeholder = "p\xff" } },
             \\    },
             \\  } },

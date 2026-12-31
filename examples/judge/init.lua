@@ -596,10 +596,10 @@ local function open_ask_dialog(eval_ctx, reason)
         text = body,
         options = {
           { label = "Allow once", value = "once" },
-          { label = "Allow for this session", detail = scope_label, value = "session" },
+          { label = "Allow for this session", description = scope_label, value = "session" },
           {
             label = "Deny",
-            detail = "Block this call (optionally add guidance)",
+            description = "Block this call (optionally add guidance)",
             input = { placeholder = "Optional reason or guidance for the agent..." },
           },
         },

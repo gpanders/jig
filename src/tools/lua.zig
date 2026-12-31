@@ -234,7 +234,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "function jig.ui.surfaces.get(id) end\n" ++
             "---@return jig.Surface[]\n" ++
             "function jig.ui.surfaces.list() end\n" ++
-            "---@alias jig.Option string|{{ label: string, detail?: string, value?: any, " ++
+            "---@alias jig.Option string|{{ label: string, description?: string, value?: any, " ++
             "input?: boolean|{{ value?: string, placeholder?: string }} }}\n" ++
             "---@alias jig.Question {{ header?: string, text?: jig.Segment, options: jig.Option[], " ++
             "multiple?: boolean, selected?: integer|integer[] }}\n" ++
@@ -8564,6 +8564,7 @@ test "lua tool describe includes full jig.ui.surfaces and jig.ui.dialog API docs
     try testing.expect(std.mem.find(u8, desc, "function jig.ui.surfaces.set(id, surface, opts) end") != null);
     try testing.expect(std.mem.find(u8, desc, "function jig.ui.surfaces.get(id) end") != null);
     try testing.expect(std.mem.find(u8, desc, "function jig.ui.surfaces.list() end") != null);
+    try testing.expect(std.mem.find(u8, desc, "@alias jig.Option string|{ label: string, description?:") != null);
     try testing.expect(std.mem.find(u8, desc, "function jig.ui.dialog(spec) end") != null);
     try testing.expect(std.mem.find(u8, desc, "@alias jig.SurfaceSpec") != null);
     try testing.expect(std.mem.find(u8, desc, "@alias jig.Dialog") != null);

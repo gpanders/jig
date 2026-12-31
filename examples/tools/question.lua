@@ -5,7 +5,7 @@ local function ask(questions)
   for i, question in ipairs(questions) do
     local options = {}
     for _, option in ipairs(question.options or {}) do
-      options[#options + 1] = { label = option.label, detail = option.description }
+      options[#options + 1] = { label = option.label, description = option.description }
     end
     options[#options + 1] = { label = "Other", input = { placeholder = "Type an answer" } }
     items[i] = {
