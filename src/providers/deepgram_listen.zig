@@ -8,13 +8,16 @@ const provider = @import("provider.zig");
 
 pub const credential_header = models.defaultCredentialHeader(.deepgram_listen);
 
+/// Maximum number of distinct `keyterm` query parameters appended per request.
+pub const max_keyterms = 100;
+
 pub const ParseError = error{
     InvalidResponse,
     OutOfMemory,
 };
 
-/// Adds the model and language of `request` to the query of `base`. Keeps the
-/// parameters that `base` already sets. `arena` owns the new query.
+/// Adds the model, language, and keyterms of `request` to the query of `base`.
+/// Keeps the parameters that `base` already sets. `arena` owns the new query.
 pub fn requestUri(
     arena: Allocator,
     base: std.Uri,
@@ -29,6 +32,24 @@ pub fn requestUri(
     if (request.language) |language| if (language.len > 0 and !hasParameter(existing, "language")) {
         try appendParameter(&query, arena, "language", language);
     };
+    var emitted: [max_keyterms][]const u8 = undefined;
+    var count: usize = 0;
+    for (request.terms) |raw| {
+        const term = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (term.len == 0) continue;
+        var seen = false;
+        for (emitted[0..count]) |prev| {
+            if (std.mem.eql(u8, prev, term)) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        if (count == max_keyterms) break;
+        emitted[count] = term;
+        count += 1;
+        try appendParameter(&query, arena, "keyterm", term);
+    }
     var uri = base;
     uri.query = .{ .percent_encoded = query.items };
     return uri;
@@ -119,6 +140,46 @@ test "requestUri adds the model and language and keeps parameters that the url s
         "de",
     );
     try expectUrl("https://d.test/v1/listen?model=a%26b%3Dc", "https://d.test/v1/listen", "a&b=c", "");
+}
+
+test "requestUri appends trimmed, deduplicated, bounded keyterm query parameters" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const model: models.Entry = .{
+        .name = "nova-3",
+        .id = "nova-3",
+        .provider = "deepgram",
+        .shape = .deepgram_listen,
+        .max_output = 0,
+    };
+    const uri = try requestUri(arena, try .parse("https://d.test/v1/listen?smart_format=true"), .{
+        .model = &model,
+        .data = "x",
+        .media_type = "audio/webm",
+        .language = "en",
+        .terms = &.{ "  Jig ", "", "   ", "libvaxis", "Jig", "zig build" },
+    });
+    try testing.expectEqualStrings(
+        "https://d.test/v1/listen?smart_format=true&model=nova-3&language=en" ++
+            "&keyterm=Jig&keyterm=libvaxis&keyterm=zig%20build",
+        try arena.print("{f}", .{uri.fmt(.all)}),
+    );
+
+    var many: [max_keyterms + 5][]const u8 = undefined;
+    var bufs: [max_keyterms + 5][8]u8 = undefined;
+    for (&many, &bufs, 0..) |*slot, *buf, idx| {
+        slot.* = std.mem.print(buf, "t{d}", .{idx}) catch unreachable;
+    }
+    const capped = try requestUri(arena, try .parse("https://d.test/v1/listen"), .{
+        .model = &model,
+        .data = "x",
+        .media_type = "audio/webm",
+        .terms = &many,
+    });
+    const rendered = try arena.print("{f}", .{capped.fmt(.all)});
+    try testing.expect(std.mem.find(u8, rendered, "keyterm=t99") != null);
+    try testing.expect(std.mem.find(u8, rendered, "keyterm=t100") == null);
 }
 
 test "parseResponse returns the first channel's transcript" {

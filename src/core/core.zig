@@ -182,6 +182,8 @@ pub const Core = struct {
         transcription_model: models.DefaultModel = .auto,
         /// Whether the session file lacks the current `transcription_model`.
         transcription_model_dirty: bool = false,
+        /// Voice-prompt transcription defaults (language, terms, prompt). Owned by `gpa`.
+        transcription: TranscriptionOptions = .{},
         /// The sessions that run or can run, the root first.
         sessions: std.ArrayList(*Session) = .empty,
         /// The directories, with those below them, that the user let agents cd to for this session.
@@ -971,6 +973,13 @@ pub const Core = struct {
         }
     };
 
+    /// Owned voice-prompt transcription options stored on `StatusState`.
+    pub const TranscriptionOptions = struct {
+        language: ?[]const u8 = null,
+        terms: []const []const u8 = &.{},
+        prompt: ?[]const u8 = null,
+    };
+
     pub const Options = struct {
         /// The environment of child processes.
         environ: std.process.Environ,
@@ -1000,10 +1009,10 @@ pub const Core = struct {
         /// must be set. Null when no model can be used: the core refuses
         /// prompts until a new list of models brings one.
         model: ?usize,
-        /// Default transcription model selection (`jig.models.transcription`).
-        transcription_model: models.DefaultModel = .auto,
+        /// Voice-prompt transcription configuration (`jig.transcription`).
+        transcription: models.TranscriptionSettings = .{},
         /// The transcription model that the user chose in an earlier run of the
-        /// session, empty for automatic. Replaces `transcription_model` unless
+        /// session, empty for automatic. Replaces `transcription.model` unless
         /// that disables transcription.
         chosen_transcription_model: ?[]const u8 = null,
         level: protocol.Level = protocol.default_level,
@@ -1140,6 +1149,7 @@ pub const Core = struct {
             compaction: compaction.Settings = .{},
             limits: agents.Limits = .{},
             lua: tools.lua.Limits = .{},
+            transcription: models.TranscriptionSettings = .{},
             notices: []const Notice = &.{},
         };
     };
@@ -1318,7 +1328,7 @@ pub const Core = struct {
             name.* = try models.fullName(gpa, entry);
             made += 1;
         }
-        const configured = options.transcription_model;
+        const configured = options.transcription.model;
         const wanted_transcription: models.DefaultModel = if (configured == .disabled)
             .disabled
         else if (options.chosen_transcription_model) |name|
@@ -1327,6 +1337,12 @@ pub const Core = struct {
             configured;
         const owned_transcription = try owned_mem.dupe(gpa, wanted_transcription);
         errdefer owned_mem.deinit(gpa, owned_transcription);
+        const owned_transcription_options = try owned_mem.dupe(gpa, TranscriptionOptions{
+            .language = options.transcription.language,
+            .terms = options.transcription.terms,
+            .prompt = options.transcription.prompt,
+        });
+        errdefer owned_mem.deinit(gpa, owned_transcription_options);
         const self = try gpa.create(Core);
         errdefer gpa.destroy(self);
         var used = try meter.cloneUsed(gpa, options.used);
@@ -1390,6 +1406,7 @@ pub const Core = struct {
                 .models = options.models,
                 .full_names = full_names,
                 .transcription_model = owned_transcription,
+                .transcription = owned_transcription_options,
                 .sessions = sessions,
                 .compaction = options.compaction,
                 .cache_warm = options.cache_warm,
@@ -2459,6 +2476,7 @@ pub const Core = struct {
                 .data = req.data,
                 .media_type = req.media_type,
                 .language = req.language,
+                .terms = req.terms,
                 .prompt = req.prompt,
             },
             &call_stop.latch,
@@ -2765,14 +2783,24 @@ pub const Core = struct {
         next_compaction: compaction.Settings,
         next_limits: agents.Limits,
         next_lua: tools.lua.Limits,
-    ) void {
-        {
+        next_transcription: models.TranscriptionSettings,
+    ) std.mem.Allocator.Error!void {
+        const owned_next = try owned_mem.dupe(self.gpa, TranscriptionOptions{
+            .language = next_transcription.language,
+            .terms = next_transcription.terms,
+            .prompt = next_transcription.prompt,
+        });
+        const old_transcription = blk: {
             const guard = self.status.lock(self.io);
             defer guard.unlock(self.io);
+            const old = guard.value.transcription;
             guard.value.compaction = next_compaction;
             guard.value.limits = next_limits;
             guard.value.lua = next_lua;
-        }
+            guard.value.transcription = owned_next;
+            break :blk old;
+        };
+        owned_mem.deinit(self.gpa, old_transcription);
         self.jobs.setMaxRunning(next_limits.jobs);
     }
 
@@ -3404,6 +3432,7 @@ pub const Core = struct {
         self.gpa.free(self.providers);
         owned_mem.deinit(self.gpa, self.own_names);
         owned_mem.deinit(self.gpa, self.status.inner.transcription_model);
+        owned_mem.deinit(self.gpa, self.status.inner.transcription);
         if (self.owned_jobs) |owned| {
             owned.deinit();
             self.gpa.destroy(owned);
@@ -4755,9 +4784,17 @@ pub const Core = struct {
         var medium = task.medium;
         var typed: usize = 0;
         const combined = if (task.audio) |audio| blk: {
+            const transcription = opts: {
+                const guard = self.status.lock(self.io);
+                defer guard.unlock(self.io);
+                break :opts try owned_mem.dupe(scratch, guard.value.transcription);
+            };
             const reply = switch (self.transcribe(scratch, .{
                 .data = audio.data,
                 .media_type = audio.media_type,
+                .language = transcription.language,
+                .terms = transcription.terms,
+                .prompt = transcription.prompt,
                 .abort = task.abort,
             })) {
                 .ok => |reply| reply,
@@ -35280,7 +35317,7 @@ test "Core.transcribe resolves default and explicit transcription models and blo
         .registry = &reg,
         .models = &entries,
         .model = 0,
-        .transcription_model = .disabled,
+        .transcription = .{ .model = .disabled },
         .cwd = ".",
     });
     defer disabled.deinit();
@@ -35474,6 +35511,119 @@ test "prompt_send.audio, voice medium, and transcription choices" {
     try testing.expect(saw_dictated);
 }
 
+test "voice prompts pass jig.transcription language, terms, and prompt, and update on reload" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const CapturingStt = struct {
+        const Self = @This();
+        fn stream(
+            _: *anyopaque,
+            _: provider.Request,
+            _: provider.StreamSink,
+            _: *Latch,
+            _: *provider.Diagnostics,
+        ) provider.StreamError!provider.Finish {
+            return .stop;
+        }
+
+        fn transcribe(
+            _: *anyopaque,
+            alloc: std.mem.Allocator,
+            request: provider.TranscribeApiRequest,
+            _: *Latch,
+            _: *provider.Diagnostics,
+        ) provider.StreamError![]const u8 {
+            const joined = std.mem.join(alloc, ",", request.terms) catch return error.OutOfMemory;
+            return alloc.print(
+                "{s}|{s}|{s}",
+                .{ request.language orelse "", joined, request.prompt orelse "" },
+            ) catch return error.OutOfMemory;
+        }
+    };
+    var stt: CapturingStt = .{};
+    const prov: provider.Provider = .{
+        .ctx = &stt,
+        .streamFn = CapturingStt.stream,
+        .transcribeFn = CapturingStt.transcribe,
+    };
+    const entries = [_]models.Entry{
+        .{ .name = "chat", .id = "chat", .provider = "fake", .max_output = 1024 },
+        .{
+            .name = "stt",
+            .id = "stt",
+            .provider = "fake",
+            .shape = .openai_transcriptions,
+            .max_output = 0,
+        },
+    };
+    var builder: Registry.Builder = try .init(arena);
+    const reg = builder.registry();
+
+    const core = try Core.init(testing.allocator, io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = prov }},
+        .base_prompt = "sys",
+        .registry = &reg,
+        .models = &entries,
+        .model = 0,
+        .transcription = .{
+            .language = "en",
+            .terms = &.{ "Jig", "libvaxis" },
+            .prompt = "Code terms.",
+        },
+        .cwd = ".",
+    });
+    defer core.deinit();
+    try core.start();
+
+    var log: EventLog = .{ .io = io };
+    defer log.deinit();
+    const link = try core.connect(log.deliveries(), null);
+    defer link.close();
+    const reqs = link.requests();
+    const sendVoice = struct {
+        fn run(sink: protocol.Sink(Request), id: protocol.RequestId, agent_id: []const u8) !void {
+            try testing.expect(sink.send(.{ .id = id, .method = .{ .prompt_send = .{
+                .agent = try testing.allocator.dupe(u8, agent_id),
+                .text = try testing.allocator.dupe(u8, ""),
+                .audio = .{
+                    .media_type = try testing.allocator.dupe(u8, "audio/wav"),
+                    .data = try testing.allocator.dupe(u8, "UklGRg=="),
+                },
+            } } }));
+        }
+    }.run;
+
+    try testing.expect(reqs.send(.{ .id = 1, .method = .{ .attach = .{ .version = protocol.version } } }));
+    try log.waitFor(.response, 1);
+    try testing.expect(reqs.send(.{
+        .id = 2,
+        .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
+    try log.waitFor(.response, 2);
+
+    try sendVoice(reqs, 3, core.id);
+    try log.waitFor(.response, 3);
+    try log.waitForRunEnds(1);
+    const first_msg = lastOf(&log, .user_message).?;
+    try testing.expectEqualStrings("en|Jig,libvaxis|Code terms.", first_msg.text.?);
+
+    try core.setSettings(.{}, .{}, .{}, .{
+        .language = "fr",
+        .terms = &.{"Squawkbox"},
+        .prompt = "Updated.",
+    });
+
+    try sendVoice(reqs, 4, core.id);
+    try log.waitFor(.response, 4);
+    try log.waitForRunEnds(2);
+    const second_msg = lastOf(&log, .user_message).?;
+    try testing.expectEqualStrings("fr|Squawkbox|Updated.", second_msg.text.?);
+}
+
 test "in-flight transcribe worker aborts cleanly on core shutdown" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -35628,7 +35778,7 @@ test "transcription uses gpt-4o-transcribe by default and a configured model ins
         .registry = &reg,
         .models = &entries,
         .model = 0,
-        .transcription_model = .{ .named = "local/whisper" },
+        .transcription = .{ .model = .{ .named = "local/whisper" } },
         .cwd = ".",
     });
     defer custom_core.deinit();
@@ -35956,7 +36106,7 @@ test "set_transcription_model is available when another model can be selected" {
         errdefer std.debug.print("{d} models, {t}\n", .{ case.count, case.config });
         var options = testOptions(&.{});
         options.models = transcription_test_models[0..case.count];
-        options.transcription_model = case.config;
+        options.transcription = .{ .model = case.config };
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{}, options);
         defer harness.deinit();

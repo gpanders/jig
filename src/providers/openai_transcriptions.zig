@@ -61,6 +61,7 @@ pub fn buildBodyWithBoundary(
     if (request.model.id.len == 0 or hasControlChars(request.model.id)) return error.InvalidField;
     if (request.language) |lang| if (hasControlChars(lang)) return error.InvalidField;
     if (request.prompt) |prompt| if (hasNul(prompt)) return error.InvalidField;
+    for (request.terms) |term| if (hasNul(term)) return error.InvalidField;
     if (boundary.len == 0 or hasControlChars(boundary)) return error.InvalidField;
 
     const content_type = try gpa.print("multipart/form-data; boundary={s}", .{boundary});
@@ -75,9 +76,7 @@ pub fn buildBodyWithBoundary(
     if (request.language) |lang| if (lang.len > 0) {
         writeTextField(w, boundary, "language", lang) catch return error.OutOfMemory;
     };
-    if (request.prompt) |prompt| if (prompt.len > 0) {
-        writeTextField(w, boundary, "prompt", prompt) catch return error.OutOfMemory;
-    };
+    try writeEffectivePrompt(gpa, w, boundary, request.prompt, request.terms);
     writeFileField(w, boundary, format, request.data) catch return error.OutOfMemory;
     w.print("--{s}--\r\n", .{boundary}) catch return error.OutOfMemory;
 
@@ -97,6 +96,43 @@ pub fn parseResponse(arena: Allocator, raw: []const u8) ParseError![]const u8 {
         else => return error.InvalidResponse,
     };
     return arena.dupe(u8, parsed.text);
+}
+
+fn writeEffectivePrompt(
+    gpa: Allocator,
+    w: *std.Io.Writer,
+    boundary: []const u8,
+    prompt: ?[]const u8,
+    terms: []const []const u8,
+) BuildError!void {
+    const base = if (prompt) |text| if (text.len > 0) text else null else null;
+    var unique: std.ArrayList([]const u8) = .empty;
+    defer unique.deinit(gpa);
+    for (terms) |raw| {
+        const term = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (term.len == 0) continue;
+        var seen = false;
+        for (unique.items) |prev| {
+            if (std.mem.eql(u8, prev, term)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) try unique.append(gpa, term);
+    }
+    if (base == null and unique.items.len == 0) return;
+    w.print("--{s}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n", .{boundary}) catch {
+        return error.OutOfMemory;
+    };
+    if (base) |text| {
+        w.writeAll(text) catch return error.OutOfMemory;
+        if (unique.items.len > 0) w.writeAll("\n") catch return error.OutOfMemory;
+    }
+    for (unique.items, 0..) |term, idx| {
+        if (idx > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.writeAll(term) catch return error.OutOfMemory;
+    }
+    w.writeAll("\r\n") catch return error.OutOfMemory;
 }
 
 fn writeTextField(
@@ -228,6 +264,48 @@ test "buildBodyWithBoundary rejects header injection and unsupported media types
         .data = "abc",
         .media_type = "audio/wav",
     }, "b"));
+    try testing.expectError(error.InvalidField, buildBodyWithBoundary(testing.allocator, .{
+        .model = &good,
+        .data = "abc",
+        .media_type = "audio/wav",
+        .terms = &.{"ok\x00bad"},
+    }, "b"));
+}
+
+test "buildBodyWithBoundary formats terms into prompt alone or after an explicit prompt" {
+    const model: models.Entry = .{
+        .name = "gpt-4o-transcribe",
+        .id = "gpt-4o-transcribe",
+        .provider = "openai",
+        .shape = .openai_transcriptions,
+        .max_output = 0,
+    };
+    const terms_only = try buildBodyWithBoundary(testing.allocator, .{
+        .model = &model,
+        .data = "abc",
+        .media_type = "audio/wav",
+        .terms = &.{ "  Jig ", "", "libvaxis", "Jig", "ziglint" },
+    }, "b");
+    defer terms_only.deinit(testing.allocator);
+    try testing.expect(std.mem.find(
+        u8,
+        terms_only.body,
+        "name=\"prompt\"\r\n\r\nJig, libvaxis, ziglint\r\n",
+    ) != null);
+
+    const both = try buildBodyWithBoundary(testing.allocator, .{
+        .model = &model,
+        .data = "abc",
+        .media_type = "audio/wav",
+        .prompt = "Coding notes.",
+        .terms = &.{ "Jig", "libvaxis" },
+    }, "b");
+    defer both.deinit(testing.allocator);
+    try testing.expect(std.mem.find(
+        u8,
+        both.body,
+        "name=\"prompt\"\r\n\r\nCoding notes.\nJig, libvaxis\r\n",
+    ) != null);
 }
 
 test "parseResponse extracts text and ignores extra fields" {

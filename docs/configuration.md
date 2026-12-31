@@ -10,7 +10,7 @@ table.insert(jig.resources.context, "CLAUDE.md")
 jig.prompt.tests = "Run the tests before reporting a change as complete."
 ```
 
-Structured settings (`jig.resources`, `jig.providers`, `jig.auth`, `jig.models.catalog`, `jig.mcp`, `jig.agents`, `jig.compaction`, `jig.limits`, `jig.lua`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.resources` and its lists, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.limits` removes all limits. Assigning `nil` to `jig.compaction` or `jig.lua` resets it to its defaults. Assigning `nil` to `jig.models.catalog` disables model metadata.
+Structured settings (`jig.resources`, `jig.providers`, `jig.auth`, `jig.models.catalog`, `jig.transcription`, `jig.mcp`, `jig.agents`, `jig.compaction`, `jig.limits`, `jig.lua`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.resources` and its lists, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.limits` removes all limits. Assigning `nil` to `jig.transcription`, `jig.compaction`, or `jig.lua` resets it to its defaults. Assigning `nil` to `jig.models.catalog` disables model metadata.
 
 Place extensions in separate `.lua` modules and load them with `require`:
 
@@ -218,19 +218,30 @@ The global catalog fills only missing fields: `cost`, `context_window`, `max_out
 
 Jig keeps a copy in `$XDG_CACHE_HOME/jig/catalogs/models-dev.json` with its ETag and refreshes it in the background. A fetch, timeout, or HTTP failure keeps the copy that Jig has and reports nothing. Jig asks for the global catalog only when at least one provider is usable, so a session without a credential makes no request. Jig reports an error only when a `parse` function of yours fails.
 
-### Transcription model
+## Transcription
 
-`jig.models.transcription` configures the model that transcribes voice prompts:
+`jig.transcription` configures voice-prompt transcription. Jig initializes it as a table so global and per-project configuration files can append vocabulary terms to `jig.transcription.terms`:
 
 ```lua
-jig.models.transcription = nil -- automatic (default)
-jig.models.transcription = "openai/gpt-4o-transcribe" -- pin a specific model
-jig.models.transcription = false -- reject voice prompts
+jig.transcription.model = nil -- automatic (default)
+jig.transcription.model = "openai/gpt-4o-transcribe" -- pin a specific model
+jig.transcription.model = false -- reject voice prompts
+jig.transcription.language = "en"
+table.insert(jig.transcription.terms, "Jig")
+table.insert(jig.transcription.terms, "libvaxis")
+jig.transcription.prompt = "Software engineering discussion."
 ```
 
-When `jig.models.transcription` is `nil`, Jig uses `gpt-4o-transcribe` if it is available, and otherwise the first available transcription model. The built-in transcription models are `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, and `whisper-1` of `openai`, and `nova-3` of `workers-ai` and `deepgram`. A model is available when its provider has a credential. When `jig.models.transcription` is `false`, the core rejects prompts that have audio.
+| Field | Description |
+| --- | --- |
+| `model` | `nil` (default) selects `gpt-4o-transcribe` when available, and otherwise the first available transcription model. A string pins a specific transcription model. `false` rejects voice prompts. |
+| `language` | Optional default ISO-639-1 language hint for voice prompts (such as `"en"`). |
+| `terms` | List of domain or project vocabulary terms passed to the transcription provider. `deepgram_listen` sends trimmed, deduplicated terms as repeated `keyterm` query parameters (up to 100). `openai_transcriptions` joins trimmed, deduplicated terms with `", "` in the `prompt` field. |
+| `prompt` | Optional free-text hint for prompt-capable transcription models (`openai_transcriptions`). When both `prompt` and `terms` are set, Jig appends the terms on a new line after `prompt`. |
 
-The `set_transcription_model` action ("Switch transcription model") selects another available transcription model for the session. The session file records the selection, which replaces `jig.models.transcription` when the session is resumed, unless that is `false`. If the selected model becomes unavailable, Jig rejects prompts that have audio until you select another model.
+The built-in transcription models are `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, and `whisper-1` of `openai`, and `nova-3` of `workers-ai` and `deepgram`. A model is available when its provider has a credential.
+
+The `set_transcription_model` action ("Switch transcription model") selects another available transcription model for the session. The session file records the selection, which replaces `jig.transcription.model` when the session is resumed, unless that is `false`. If the selected model becomes unavailable, Jig rejects prompts that have audio until you select another model. Changing `language`, `terms`, or `prompt` applies on in-place reload without restarting the core.
 
 ## Provider credentials
 

@@ -4921,7 +4921,9 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     };
     next_vars.setChanged(.{ .ctx = core, .notify = Core.published });
     self.flushVars(self.rootAgent());
-    core.setSettings(ready.compaction, ready.limits, ready.lua);
+    core.setSettings(ready.compaction, ready.limits, ready.lua, ready.transcription) catch {
+        self.sendNotice(.err, "cannot apply reloaded settings: out of memory");
+    };
     self.disarmIdleLimit();
     self.disarmCacheWarm();
     switch (self.rootAgent().session.state) {

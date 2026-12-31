@@ -712,7 +712,7 @@ pub fn main(start: std.process.Init) !void {
         .catalogs = if (catalogs.hasWork()) &catalogs else null,
         .models = entries,
         .model = started.model,
-        .transcription_model = settings.models.transcription,
+        .transcription = settings.transcription,
         .level = level,
         .providers = table.items,
         .registry = &registry,

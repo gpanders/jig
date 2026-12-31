@@ -713,6 +713,7 @@ pub fn processSettingsEqual(a: extension.Host.Settings, b: extension.Host.Settin
         deepEql(a.providers, b.providers) and
         deepEql(a.auth, b.auth) and
         deepEql(a.models, b.models) and
+        deepEql(a.transcription.model, b.transcription.model) and
         deepEql(a.mcp, b.mcp);
 }
 
@@ -891,6 +892,7 @@ pub const Reloader = struct {
             .compaction = settings.compaction,
             .limits = settings.limits,
             .lua = settings.lua,
+            .transcription = settings.transcription,
             .notices = gen.notices,
         } };
     }
@@ -1651,7 +1653,7 @@ pub const CoreSetup = struct {
     catalogs: ?*Catalogs = null,
     models: []const models.Entry,
     model: ?usize,
-    transcription_model: models.DefaultModel = .auto,
+    transcription: models.TranscriptionSettings = .{},
     level: protocol.Level,
     providers: []const Core.NamedProvider,
     registry: *const Registry,
@@ -1696,7 +1698,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .agents = options.agents,
         .models = options.models,
         .model = options.model,
-        .transcription_model = options.transcription_model,
+        .transcription = options.transcription,
         .chosen_transcription_model = if (options.earlier.*) |loaded_session|
             loaded_session.transcription_model
         else
@@ -1920,6 +1922,14 @@ test "processSettingsEqual detects process-level changes and ignores reloadable 
     b.compaction.reserve = 9999;
     b.limits.agents = 3;
     b.lua.calls = 50;
+    b.transcription.language = "en";
+    b.transcription.terms = &.{"Jig"};
+    b.transcription.prompt = "Terms.";
+    try testing.expect(processSettingsEqual(a, b));
+
+    b.transcription.model = .disabled;
+    try testing.expect(!processSettingsEqual(a, b));
+    b.transcription.model = .auto;
     try testing.expect(processSettingsEqual(a, b));
 
     b.models.catalog = null;

@@ -213,7 +213,7 @@
     .table_reads = .{
         .root = "src",
         .baseline = .{
-            .{ .path = "lua/extension.zig", .uses = 45 },
+            .{ .path = "lua/extension.zig", .uses = 44 },
             .{ .path = "lua/library.zig", .uses = 4 },
             .{ .path = "lua/lua.zig", .uses = 4 },
             .{ .path = "lua/parts.zig", .uses = 1 },

@@ -1374,7 +1374,8 @@ function jig.fs.path.temp() end
 ---@field data string Raw audio bytes (non-empty, up to 16 MiB).
 ---@field media_type string Audio MIME type (e.g. `"audio/wav"`, `"audio/webm"`, `"audio/mp4"`, `"audio/ogg"`, `"audio/mpeg"`, `"audio/flac"`).
 ---@field model string `"provider/name"` or unique transcription model name.
----@field language? string Optional ISO-639-1 language code hint.
+---@field language? string Optional ISO-639-1 language code hint (e.g. `"en"`).
+---@field terms? string[] Optional vocabulary terms to boost during transcription.
 ---@field prompt? string Optional transcription prompt hint.
 ---@field timeout? number Request timeout in seconds. Defaults to `60`.
 
@@ -1429,11 +1430,26 @@ jig.models = {}
 ---@type jig.Catalog?
 jig.models.catalog = { url = "https://models.dev/api.json" }
 
----Default transcription model (`"provider/name"` or unique model name), `false` to disable,
----or `nil` (default) to use `gpt-4o-transcribe` if it is usable, and otherwise the first
----usable transcription model.
+---Voice-prompt transcription settings. Initialized to a table so global and
+---per-project configs can append to `jig.transcription.terms`.
+jig.transcription = {}
+
+---Default voice-prompt model (`"provider/name"` or unique model name), `false` to
+---disable voice prompts, or `nil` (default) for automatic selection.
 ---@type string|false|nil
-jig.models.transcription = nil
+jig.transcription.model = nil
+
+---Optional default ISO-639-1 language hint for voice prompts (e.g. `"en"`).
+---@type string?
+jig.transcription.language = nil
+
+---Domain or project vocabulary terms passed to the transcription provider.
+---@type string[]
+jig.transcription.terms = {}
+
+---Optional free-text hint for prompt-capable transcription models.
+---@type string?
+jig.transcription.prompt = nil
 
 ---Runs a one-shot text completion without tools, agent history, or hooks.
 ---Yields while waiting so other Lua hooks and tasks keep running.

@@ -163,7 +163,7 @@ if reply then print(reply.text) end
 - When called from an agent context, the reply's usage counts toward the calling agent without changing its context window. Outside an agent, such as a `ui_attach` hook, usage is not counted toward any agent.
 - Invalid argument types or values raise. Runtime and provider failures (such as no model, unknown or unavailable model, HTTP error, timeout, or abort) return `nil, err`.
 - In extensions, `jig.models.text`, `jig.models.classify`, and `jig.models.transcribe` yield while waiting so other Lua hooks and tasks keep running. In the `lua` tool, calls run concurrently inside `jig.async` tasks and are capped by `jig.lua.model_calls` (default 50).
-- `jig.models.transcribe(req)` transcribes raw audio bytes (`model`, `data`, `media_type`, optional `language`, `prompt`, `timeout`) with a configured transcription model and returns `{ text, model }` or `nil, err`. `model` is required.
+- `jig.models.transcribe(req)` transcribes raw audio bytes (`model`, `data`, `media_type`, optional `language`, `terms`, `prompt`, `timeout`) with a configured transcription model and returns `{ text, model }` or `nil, err`. `model` is required. `terms` is a list of vocabulary strings translated per provider shape (`keyterm` query parameters for `deepgram_listen`, comma-joined `prompt` for `openai_transcriptions`). `jig.models.transcribe` does not inherit `jig.transcription` settings implicitly.
 - `jig.models.list()` returns read-only metadata for all available models (`name`, `provider`, `full_name`, `kind`, `context_window`, `max_output`, `images`, `default`, `thinking`, and optional `cost`). `default` is `true` for the active voice-prompt transcription model.
 
 #### Structured replies

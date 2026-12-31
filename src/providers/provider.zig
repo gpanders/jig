@@ -495,6 +495,7 @@ pub const TranscribeApiRequest = struct {
     /// Audio MIME type (e.g. `audio/wav`).
     media_type: []const u8,
     language: ?[]const u8 = null,
+    terms: []const []const u8 = &.{},
     prompt: ?[]const u8 = null,
 };
 
@@ -507,6 +508,7 @@ pub const TranscribeRequest = struct {
     /// Audio MIME type (e.g. `audio/wav`).
     media_type: []const u8,
     language: ?[]const u8 = null,
+    terms: []const []const u8 = &.{},
     prompt: ?[]const u8 = null,
     /// Timeout in nanoseconds; 0 disables the timeout.
     timeout_ns: i96 = 60 * std.time.ns_per_s,

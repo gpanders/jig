@@ -39,6 +39,14 @@ pub const DefaultModel = union(enum) {
     named: []const u8,
 };
 
+/// Configuration for voice-prompt transcription (`jig.transcription`).
+pub const TranscriptionSettings = struct {
+    model: DefaultModel = .auto,
+    language: ?[]const u8 = null,
+    terms: []const []const u8 = &.{},
+    prompt: ?[]const u8 = null,
+};
+
 /// The header that carries a credential.
 pub const CredentialHeader = struct {
     name: []const u8,

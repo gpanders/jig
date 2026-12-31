@@ -202,7 +202,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "reply, string? err\n" ++
             "function jig.models.text(req) end\n" ++
             "---@param req {{ data: string, media_type: string, model: string, language?: string, " ++
-            "prompt?: string, timeout?: number }}\n" ++
+            "terms?: string[], prompt?: string, timeout?: number }}\n" ++
             "---@return {{ text: string, model: string }}? reply, string? err\n" ++
             "function jig.models.transcribe(req) end\n" ++
             "---@param req {{ model: string, input: string|table, questions: table<string, {{ prompt: string, " ++
@@ -863,16 +863,23 @@ fn dupeTranscribeRequest(
     arena: Allocator,
     req: provider.TranscribeRequest,
 ) Allocator.Error!provider.TranscribeRequest {
-    return .{
-        .model = if (req.model) |m| try arena.dupe(u8, m) else null,
-        .data = try arena.dupe(u8, req.data),
-        .media_type = try arena.dupe(u8, req.media_type),
-        .language = if (req.language) |l| try arena.dupe(u8, l) else null,
-        .prompt = if (req.prompt) |p| try arena.dupe(u8, p) else null,
-        .timeout_ns = req.timeout_ns,
-        .abort = req.abort,
-        .cancel = req.cancel,
-    };
+    const terms = try arena.alloc([]const u8, req.terms.len);
+    for (req.terms, 0..) |term, idx| terms[idx] = try arena.dupe(u8, term);
+    var copy: provider.TranscribeRequest = undefined;
+    inline for (comptime std.meta.tags(std.meta.FieldEnum(provider.TranscribeRequest))) |tag| {
+        @field(copy, @tagName(tag)) = switch (tag) {
+            .model => if (req.model) |m| try arena.dupe(u8, m) else null,
+            .data => try arena.dupe(u8, req.data),
+            .media_type => try arena.dupe(u8, req.media_type),
+            .language => if (req.language) |l| try arena.dupe(u8, l) else null,
+            .terms => terms,
+            .prompt => if (req.prompt) |p| try arena.dupe(u8, p) else null,
+            .timeout_ns => req.timeout_ns,
+            .abort => req.abort,
+            .cancel => req.cancel,
+        };
+    }
+    return copy;
 }
 
 fn dupeTranscribeOutcome(
@@ -7932,7 +7939,10 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
         ) provider.TranscribeOutcome {
             const self: *Self = @ptrCast(@alignCast(ctx));
             _ = self.calls.fetchAdd(1, .acq_rel);
-            const reply_text = a.print("stt:{s}:{d}", .{ req.media_type, req.data.len }) catch return .oom;
+            const reply_text = a.print(
+                "stt:{s}:{d}:{d}",
+                .{ req.media_type, req.data.len, req.terms.len },
+            ) catch return .oom;
             return .{ .ok = .{
                 .text = reply_text,
                 .model = a.dupe(u8, req.model orelse "fake/stt") catch return .oom,
@@ -7999,8 +8009,10 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
         \\assert(not pcall(jig.models.transcribe, { data = "RIFF", media_type = "audio/wav" }))
         \\local r1, e1 = jig.models.text({ model = "fake/fast", prompt = "one" })
         \\assert(e1 == nil and r1.text == "echo:fake/fast:one" and r1.usage.output == 3)
-        \\local stt, serr = jig.models.transcribe({ model = "fake/stt", data = "RIFF", media_type = "audio/wav" })
-        \\assert(serr == nil and stt.text == "stt:audio/wav:4" and stt.model == "fake/stt")
+        \\local stt, serr = jig.models.transcribe({
+        \\  model = "fake/stt", data = "RIFF", media_type = "audio/wav", terms = { "Jig", "libvaxis" },
+        \\})
+        \\assert(serr == nil and stt.text == "stt:audio/wav:4:2" and stt.model == "fake/stt")
         \\local res, errs = jig.async.all(
         \\  function()
         \\    local r, e = jig.models.text({ model = "fake/fast", prompt = "par:a" })

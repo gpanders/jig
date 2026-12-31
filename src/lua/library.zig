@@ -1731,6 +1731,7 @@ const ModelTranscribeFields = struct {
     media_type: lua.NonEmpty,
     model: lua.NonEmpty,
     language: ?[]const u8 = null,
+    terms: []const []const u8 = &.{},
     prompt: ?lua.Text = null,
     timeout: f64 = default_model_text_timeout,
 
@@ -1753,6 +1754,7 @@ pub fn parseModelTranscribeRequest(
         .data = fields.data.bytes,
         .media_type = fields.media_type.text,
         .language = fields.language,
+        .terms = fields.terms,
         .prompt = if (fields.prompt) |prompt| prompt.text else null,
         .timeout_ns = nanosecondsOf(fields.timeout),
     };
