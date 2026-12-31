@@ -26,6 +26,7 @@ jig.tool {
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. A property can set `visibility`. See [Background calls](#background-calls). |
 | `result` | No | JSON Schema for `advance`'s result, emitted in the tool's Lua stubs. |
 | `visibility` | No | Where the tool is offered: `"both"` (default), `"direct"` (model only, unavailable in `lua`), `"lua"` (`lua` only), or `"deferred"` (hidden until discovered). |
+| `annotations` | No | Descriptive hints such as `annotations = { readonly = true }`. Each omitted hint inherits from the base tool. Set a hint to `false` to override `true`. |
 | `background` | No | Whether calls can run as background jobs. `true` (default) adds a `background` boolean parameter. `false` runs every call in the foreground and adds no parameter. See [Background calls](#background-calls). |
 | `advance` | Yes (unless `extends` is set) | Function `advance(ctx, args, state)`. See [Continue a call in stages](#continue-a-call-in-stages). |
 | `rendercall` | No | Function `rendercall(ctx, args)` that formats the call in the UI. |
@@ -332,7 +333,7 @@ Set `extends = "<name>"` to extend an existing registered tool. Every omitted fi
 
 Registering a tool with an existing `name` and no `extends` replaces that tool from scratch without inheriting fields or renderers.
 
-`jig.tools[name]` returns fresh copies of `{ name, description, icon, prompt, parameters, result, visibility, background, annotations }` for any registered tool (including `agent.spawn` and connected MCP tools), or `nil` if unregistered. `result` is the tool's result JSON Schema, or `nil` when the tool has none. `annotations` holds semantic hints when known (`title`, `read_only`, `destructive`, `idempotent`, `open_world`, populated from MCP `annotations`). `jig.tools` is read-only and cannot be iterated with `pairs`.
+`jig.tools[name]` returns fresh copies of `{ name, description, icon, prompt, parameters, result, visibility, background, annotations }` for any registered tool (including `agent.spawn` and connected MCP tools), or `nil` if unregistered. `result` is the tool's result JSON Schema, or `nil` when the tool has none. `annotations` holds semantic hints when known (`title`, `readonly`, `destructive`, `idempotent`, `open_world`, from builtins, Lua tools or MCP servers). `jig.tools` is read-only and cannot be iterated with `pairs`.
 
 ```lua
 local bash = jig.tools.bash
@@ -465,6 +466,11 @@ end)
 ```
 
 ### `tool_call`
+
+In hooks, replace `jig.tools[event.name].annotations.read_only` with
+`jig.tools[event.name].annotations.readonly`. A missing hint is `nil`.
+Hints can be inaccurate. Never use them to grant permissions or relax sandbox rules.
+
 
 Runs before a model or script call executes. `event` contains `origin`, optional `id`, `name` and `args` (check `type(event.args) == "table"` before indexing).
 

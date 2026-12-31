@@ -244,7 +244,7 @@ function jig.history(opts) end
 ---@field tools table<string, jig.PromptTool|table<string, jig.PromptTool>> Tools offered on this step, keyed by name.
 
 ---@class jig.Tool
----@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `icon`, `prompt`, `parameters`, `result`, `visibility`, `background`, `advance`, `rendercall`, `renderresult`, and `renderprogress`).
+---@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `icon`, `prompt`, `parameters`, `result`, `visibility`, `background`, `annotations`, `advance`, `rendercall`, `renderresult`, and `renderprogress`).
 ---@field name? string Standalone name or `namespace.name`. Required unless `extends` is set (defaults to the extended tool's name). Reusing an existing name replaces that tool.
 ---@field description? string Tool description sent to the model.
 ---@field icon? string|false Opaque UI icon name for calls of this tool. Pass `false` to clear an inherited icon.
@@ -252,6 +252,7 @@ function jig.history(opts) end
 ---@field parameters? table JSON Schema object for tool arguments. Each object schema's `properties` keys serialize in `required` order first, then remaining keys alphabetically. A property can set `visibility` to `"both"` (default) or `"lua"`. A `"lua"` property is left out of the schema sent to the model. A `background` property must be a boolean. Omit the flag to start a job only when a stage returns both a result and state.
 ---@field result? table JSON Schema for the final result, emitted in the tool's Lua stubs.
 ---@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"lua"` (inside `lua` only), or `"deferred"` (hidden until discovered).
+---@field annotations? jig.ToolAnnotations Omitted hints inherit from the base tool.
 ---@field background? boolean Whether calls can run as background jobs. `true` (default) adds a `background` boolean parameter unless `parameters` declares one. `false` runs every call in the foreground.
 ---@field advance? fun(ctx: jig.ToolContext, args: table, state: any): any, string?, any Required unless inherited. Receives fresh arguments and nil or the previous state. Return a result, nil and an error, or a result (possibly nil), nil and the next JSON state. A resumed step may repeat.
 ---@field rendercall? fun(ctx: jig.CallRenderContext, args: table): jig.Segment?, jig.Body? Formats a tool call for UIs. Returns a one-line summary of the call and a body. Returning nil for the summary hides the call, its result and any child agent calls it starts. While `ctx.partial` is true, `args` holds only decoded top-level partial fields, `body` is ignored, and errors fall back silently to an empty summary. When `extends` is set and `rendercall` is omitted, inherits the extended tool's `rendercall`; otherwise shows raw arguments.
@@ -1043,7 +1044,7 @@ jig.platform.arch = ""
 
 ---@class jig.ToolAnnotations Semantic hints about a tool's effects (for example, from MCP `annotations`). Unspecified fields are nil.
 ---@field title? string
----@field read_only? boolean
+---@field readonly? boolean
 ---@field destructive? boolean
 ---@field idempotent? boolean
 ---@field open_world? boolean

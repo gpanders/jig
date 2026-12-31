@@ -3167,7 +3167,26 @@ fn checkNamespace(state: State, name: []const u8) void {
     if (name[name.len - 1] == '_') lua.raise(state, "jig.tool: namespace cannot end in underscore", .{});
 }
 
+const ToolAnnotations = struct {
+    title: ?[]const u8 = null,
+    readonly: ?bool = null,
+    destructive: ?bool = null,
+    idempotent: ?bool = null,
+    open_world: ?bool = null,
+
+    fn merge(self: ToolAnnotations, base: tools.Annotations) tools.Annotations {
+        return .{
+            .title = self.title orelse base.title,
+            .read_only = self.readonly orelse base.read_only,
+            .destructive = self.destructive orelse base.destructive,
+            .idempotent = self.idempotent orelse base.idempotent,
+            .open_world = self.open_world orelse base.open_world,
+        };
+    }
+};
+
 const ToolFields = struct {
+    annotations: ToolAnnotations = .{},
     extends: ?[]const u8 = null,
     name: ?[]const u8 = null,
     description: ?lua.Text = null,
@@ -3277,7 +3296,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
     else if (base) |b| b.parameters_json else "{\"type\":\"object\",\"properties\":{}}";
     const result_schema = if (fields.result) |given| given.json else if (base) |b| b.result_json else "";
     const icon = if (fields.icon) |given| given.name else if (base) |b| b.icon else null;
-    const annotations: tools.Annotations = if (base) |b| b.annotations else .{};
+    const annotations = fields.annotations.merge(if (base) |b| b.annotations else .{});
     const background = fields.background orelse if (base) |b| b.background else true;
     if (base == null or fields.parameters != null or background != base.?.background) {
         if (parameterProblem(host.jobArena(), parameters, background) catch outOfMemory(state)) |problem| {
@@ -5368,7 +5387,13 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
         .prompt = described.prompt,
         .visibility = described.visibility,
         .background = described.background,
-        .annotations = described.annotations,
+        .annotations = ToolAnnotations{
+            .title = described.annotations.title,
+            .readonly = described.annotations.read_only,
+            .destructive = described.annotations.destructive,
+            .idempotent = described.annotations.idempotent,
+            .open_world = described.annotations.open_world,
+        },
     });
     lua.setJson(state, "parameters", parameters);
     if (described.result_json.len > 0) {
@@ -10854,13 +10879,22 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\parameters.properties.reason = { type = "string" }
         \\assert(jig.tools.bash.parameters.properties.reason == nil)
         \\assert(bash.read_only == nil and next(bash.annotations) == nil)
-        \\assert(jig.tools.read.read_only == nil and jig.tools.read.annotations.read_only == true)
+        \\assert(jig.tools.read.read_only == nil and jig.tools.read.annotations.readonly == true)
         \\assert(jig.tools.read.visibility == "both" and jig.tools.cd.visibility == "direct")
         \\assert(jig.tools.lua.visibility == "direct")
         \\assert(jig.tools.read.annotations ~= jig.tools.read.annotations)
         \\jig.tool { name = "lookup", visibility = "lua",
         \\  advance = function() return "ok" end }
         \\local captured = jig.tools.lookup
+        \\jig.tool { name = "query", annotations = { readonly = true, title = "Query" },
+        \\  advance = function() return "ok" end }
+        \\jig.tool { name = "alias", extends = "query" }
+        \\assert(jig.tools.alias.annotations.readonly == true)
+        \\jig.tool { name = "modify", extends = "alias", annotations = { readonly = false } }
+        \\assert(jig.tools.modify.annotations.readonly == false)
+        \\assert(jig.tools.modify.annotations.title == "Query")
+        \\assert(jig.tools.query.annotations.readonly == true)
+        \\assert(jig.tools.read.annotations.read_only == nil)
         \\jig.tool { name = "lookup", advance = function() return "new" end }
         \\jig.tool { name = "saved", advance = function()
         \\  return captured() .. ":" .. jig.tools.lookup()
@@ -10918,7 +10952,7 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\local info = jig.tools.mcp.search
         \\assert(info.read_only == nil)
         \\assert(info.annotations.title == "Search")
-        \\assert(info.annotations.read_only == true)
+        \\assert(info.annotations.readonly == true)
         \\assert(info.annotations.destructive == false)
         \\assert(info.annotations.idempotent == true)
         \\assert(info.annotations.open_world == false)
