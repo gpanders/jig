@@ -920,6 +920,7 @@ test {
     _ = @import("tools/OutputFile.zig");
     _ = @import("tools/agent.zig");
     _ = @import("tools/bash.zig");
+    _ = @import("tools/cd.zig");
     _ = @import("tools/diff.zig");
     _ = @import("tools/display.zig");
     _ = @import("tools/edit.zig");

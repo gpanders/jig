@@ -67,5 +67,16 @@ pub fn renderCall(
 }
 
 pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
-    return .{ .summary = try tools.content.role(arena, data.cwd, .muted) };
+    return .{ .body = try tools.content.plainBody(arena, data.cwd) };
+}
+
+test "cd renderResult places resolved cwd in body without duplicating call summary" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const rendered = try renderResult(arena, "The working directory is now /tmp/work.", .{ .cwd = "/tmp/work" });
+    try std.testing.expectEqual(@as(usize, 0), rendered.summary.len);
+    try std.testing.expectEqual(@as(usize, 1), rendered.body.len);
+    try std.testing.expectEqualStrings("/tmp/work", rendered.body[0].bundle.plain().?);
 }
