@@ -17,6 +17,7 @@ const workaround = @import("base/workaround.zig");
 const compaction = @import("core/compaction.zig");
 const Core = @import("core/core.zig").Core;
 const extension = @import("lua/extension.zig");
+const http_client = @import("net/http.zig");
 const tls = @import("net/tls.zig");
 const agents = @import("prompt/agents.zig");
 const context = @import("prompt/context.zig");
@@ -349,6 +350,7 @@ pub fn main(start: std.process.Init) !void {
     var catalog_notices: std.ArrayList(protocol.Notice) = .empty;
     var roots: tls.Roots = .{ .ssl_cert_file = init.environ_map.get("SSL_CERT_FILE") };
     defer roots.deinit(gpa);
+    const proxies: http_client.Proxies = try .fromEnviron(arena, init.environ_map);
     var catalogs: serve.Catalogs = undefined;
     try catalogs.init(gpa, arena, io, init.environ_map, host, &settings, known.credentials, &catalog_notices);
     for (catalog_notices.items) |notice| {
@@ -361,6 +363,7 @@ pub fn main(start: std.process.Init) !void {
     }, init.environ_map);
     catalogs.loaded = &loaded;
     catalogs.roots = &roots;
+    catalogs.proxies = proxies;
     if (known.notice) |text| try problems.append(arena, .{ .source = .credentials, .text = text });
     if (host) |lua_host| for (lua_host.notices.items) |notice| switch (notice.level) {
         .info => try events.append(arena, try protocol.Notice.initPlain(arena, .info, notice.text)),
@@ -578,6 +581,7 @@ pub fn main(start: std.process.Init) !void {
             .cwd = cwd,
             .sandbox = if (limits) |*found| found else null,
             .roots = &roots,
+            .proxies = proxies,
         })
     else
         null;
@@ -662,6 +666,7 @@ pub fn main(start: std.process.Init) !void {
             .headers = headers.items,
             .session_header = provider.session_header,
             .roots = &roots,
+            .proxies = proxies,
         });
         opened += 1;
         try table.append(arena, .{ .name = provider.name, .provider = client.asProvider() });
@@ -813,6 +818,7 @@ test {
     _ = @import("tools/mcp.zig");
     _ = @import("net/oauth.zig");
     _ = @import("net/http.zig");
+    _ = @import("net/proxy.zig");
     _ = @import("net/tls.zig");
     _ = @import("net/ws.zig");
     _ = @import("app/remote.zig");

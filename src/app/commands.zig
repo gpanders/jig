@@ -164,6 +164,7 @@ fn mcpAuthCommand(
         .allocator = gpa,
         .io = io,
         .own_roots = .{ .ssl_cert_file = env.get("SSL_CERT_FILE") },
+        .proxies = try .fromEnviron(arena, env),
     };
     defer http.deinit();
 

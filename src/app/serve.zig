@@ -1121,6 +1121,7 @@ pub const Catalogs = struct {
     auth_commands: ?*auth.Commands = null,
     /// Root certificates shared with other clients. Null loads them for each refresh.
     roots: ?*tls.Roots = null,
+    proxies: http_client.Proxies = .{},
     pending: std.ArrayList(models.Entry) = .empty,
     fake: bool = false,
     kept: std.heap.ArenaAllocator,
@@ -1364,6 +1365,7 @@ pub const Catalogs = struct {
             .allocator = self.gpa,
             .io = self.io,
             .roots = self.roots,
+            .proxies = self.proxies,
         };
         defer client.deinit();
         for ([_]bool{ false, true }) |copied| for (self.states) |*state| {

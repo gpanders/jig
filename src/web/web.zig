@@ -625,7 +625,14 @@ pub const App = struct {
         subscribers: Subscribers,
         watcher: Watcher,
 
-        fn init(self: *Push, gpa: Allocator, io: Io, path: []const u8, runtime_parent: []const u8) !void {
+        fn init(
+            self: *Push,
+            gpa: Allocator,
+            io: Io,
+            path: []const u8,
+            runtime_parent: []const u8,
+            proxies: net_http.Proxies,
+        ) !void {
             const lock_path = try gpa.print("{s}.lock", .{path});
             defer gpa.free(lock_path);
             if (Io.Dir.path.dirname(path)) |parent| try Io.Dir.cwd().createDirPath(io, parent);
@@ -636,7 +643,7 @@ pub const App = struct {
                 .permissions = .fromMode(0o600),
             });
             errdefer self.lock.close(io);
-            self.client = .{ .allocator = gpa, .io = io };
+            self.client = .{ .allocator = gpa, .io = io, .proxies = proxies };
             errdefer self.client.deinit();
             self.subscribers = try .init(gpa, io, path, &self.client);
             self.watcher = .{
@@ -690,8 +697,9 @@ pub const App = struct {
         self.bridge.cores = &self.cores;
         self.status = .{ .gpa = gpa, .io = io, .cores = &self.cores, .bridge = &self.bridge };
         if (cfg.push_file) |path| {
+            const proxies: net_http.Proxies = try .fromEnviron(arena, env);
             self.push = @as(Push, undefined);
-            if (self.push) |*push| push.init(gpa, io, path, cfg.runtime_parent) catch |err| {
+            if (self.push) |*push| push.init(gpa, io, path, cfg.runtime_parent, proxies) catch |err| {
                 switch (err) {
                     error.WouldBlock => reportErr(
                         "jig web: push notifications are off: another jig web sends them\n",
@@ -2138,14 +2146,14 @@ test "web: only one server at a time handles push notifications" {
     const path = try Io.Dir.path.join(arena_state.allocator(), &.{ tmp.path(), "state", "web-push.json" });
 
     var first: App.Push = undefined;
-    try first.init(testing.allocator, io, path, tmp.path());
+    try first.init(testing.allocator, io, path, tmp.path(), .{});
     {
         defer first.deinit(io);
         var second: App.Push = undefined;
-        try testing.expectError(error.WouldBlock, second.init(testing.allocator, io, path, tmp.path()));
+        try testing.expectError(error.WouldBlock, second.init(testing.allocator, io, path, tmp.path(), .{}));
     }
     var next: App.Push = undefined;
-    try next.init(testing.allocator, io, path, tmp.path());
+    try next.init(testing.allocator, io, path, tmp.path(), .{});
     next.deinit(io);
 }
 

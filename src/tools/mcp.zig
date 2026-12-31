@@ -183,6 +183,7 @@ pub const Servers = struct {
         signals: Signals = .os,
         /// Root certificates shared with other clients. Null loads them for each server.
         roots: ?*tls.Roots = null,
+        proxies: http_client.Proxies = .{},
     };
 
     const init_tw = tripwire.Module(enum {
@@ -237,7 +238,7 @@ pub const Servers = struct {
         };
         for (servers, connections, 0..) |server, *connection, index| {
             try init_tw.check(.init_connection);
-            try connection.init(self, index, server, env, options.roots);
+            try connection.init(self, index, server, env, options);
             made += 1;
         }
         return self;
@@ -1341,7 +1342,7 @@ const Connection = struct {
         index: usize,
         server: Server,
         env: *const std.process.Environ.Map,
-        roots: ?*tls.Roots,
+        options: Servers.Options,
     ) !void {
         self.* = .{
             .owner = owner,
@@ -1353,7 +1354,12 @@ const Connection = struct {
             .collapse = server.collapse,
             .defer_connection = server.@"defer",
             .connect_timeout = server.connect_timeout,
-            .client = .{ .allocator = owner.gpa, .io = owner.io, .roots = roots },
+            .client = .{
+                .allocator = owner.gpa,
+                .io = owner.io,
+                .roots = options.roots,
+                .proxies = options.proxies,
+            },
         };
         errdefer self.arena_state.deinit();
         const arena = self.arena_state.allocator();

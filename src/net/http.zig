@@ -18,6 +18,7 @@ const logging = @import("../base/log.zig");
 const trace = @import("../base/trace.zig");
 const workaround = @import("../base/workaround.zig");
 const helpers = @import("../testing.zig");
+const proxy = @import("proxy.zig");
 const tls = @import("tls.zig");
 
 comptime {
@@ -49,6 +50,7 @@ pub fn isRetryable(code: i64) bool {
     };
 }
 pub const Header = std.http.Header;
+pub const Proxies = proxy.Proxies;
 pub const ResponseHead = std.http.Client.Response.Head;
 
 const read_buffer_len: usize = 16 * 1024;
@@ -127,6 +129,8 @@ pub const Client = struct {
     own_roots: tls.Roots = .{},
     /// Optional caller-owned trust store. Overrides the root certificates when set.
     custom_trust: ?*const tls.TrustStore = null,
+    /// The memory it refers to must outlive the client.
+    proxies: Proxies = .{},
     /// Idle connections older than this are closed instead of reused.
     max_idle_age: Io.Duration = .fromSeconds(300),
     /// How long after `Response.endEarly` a request waits for the rest of that
@@ -158,7 +162,9 @@ pub const Client = struct {
         }
     };
 
-    pub const RequestError = Allocator.Error || Io.Cancelable || tls.Error || HostName.ConnectError ||
+    pub const ConnectError = HostName.ConnectError || proxy.Proxy.TunnelError || error{UnsupportedProxy};
+
+    pub const RequestError = Allocator.Error || Io.Cancelable || tls.Error || ConnectError ||
         Reader.Error || Writer.Error || StreamError || error{
         UnsupportedUriScheme,
         UriMissingHost,
@@ -233,6 +239,28 @@ pub const Client = struct {
         return (self.roots orelse &self.own_roots).get(self.allocator, self.io);
     }
 
+    /// Opens a TCP connection to `host_name` and `port`, through a tunnel if a
+    /// proxy applies. For `.tls`, the caller does the TLS handshake.
+    pub fn openStream(
+        self: *const Client,
+        protocol: Protocol,
+        host_name: HostName,
+        port: u16,
+    ) ConnectError!Io.net.Stream {
+        const tunnel = try self.proxies.select(protocol, host_name, port);
+        const peer = if (tunnel) |found| found.host else host_name;
+        const peer_port = if (tunnel) |found| found.port else port;
+        const stream = try connectHost(self.io, self.resolve, peer, peer_port);
+        errdefer stream.close(self.io);
+        if (self.tune_socket) |tune| tune(stream.socket.handle);
+        if (tunnel) |found| {
+            const span = trace.begin("http.proxy");
+            defer span.end();
+            try found.openTunnel(self.io, stream, host_name, port);
+        }
+        return stream;
+    }
+
     fn acquireConnection(
         self: *Client,
         host_name: HostName,
@@ -245,9 +273,8 @@ pub const Client = struct {
 
         const trust: ?*const tls.TrustStore = if (protocol == .tls) try self.ensureTrustStore() else null;
         log.debug("connect host={s} port={d} tls={}", .{ host_name.bytes, port, protocol == .tls });
-        var stream = try connectHost(self.io, self.resolve, host_name, port);
+        const stream = try self.openStream(protocol, host_name, port);
         errdefer stream.close(self.io);
-        if (self.tune_socket) |tune| tune(stream.socket.handle);
 
         const conn: *Connection = switch (protocol) {
             .plain => try PlainConn.create(self, host_name, port, stream),
@@ -1153,6 +1180,7 @@ pub const Diagnostics = struct {
             error.HostUnreachable,
             error.ReadFailed,
             error.WriteFailed,
+            error.ProxyUnavailable,
             error.Unexpected,
             => true,
             else => false,
@@ -2465,6 +2493,145 @@ fn servePong(listener: *Io.net.Server, io: Io) !void {
     var server: std.http.Server = .init(&reader.interface, &writer.interface);
     var request = try server.receiveHead();
     try request.respond("pong", .{ .status = .ok, .keep_alive = false });
+}
+
+const TestProxy = struct {
+    listener: Io.net.Server,
+    target: u16,
+    reply: []const u8 = "HTTP/1.1 200 Connection established\r\n\r\n",
+    request: [512]u8 = undefined,
+    request_len: usize = 0,
+
+    fn choice(self: *const TestProxy) Proxies.Choice {
+        return .{ .proxy = .{
+            .host = .{ .bytes = "proxy.test" },
+            .port = self.listener.socket.address.getPort(),
+            .authorization = "Basic dTpw",
+        } };
+    }
+
+    /// Accepts one connection and forwards it to `target`.
+    fn serve(self: *TestProxy, io: Io) !void {
+        var conn: TestPlainConn = undefined;
+        try conn.accept(&self.listener, io);
+        defer conn.deinit();
+        self.request_len = (try conn.readUntil(&self.request, "\r\n\r\n")).len;
+        try conn.writeAll(self.reply);
+        if (!std.mem.startsWith(u8, self.reply, "HTTP/1.1 200")) return;
+
+        const address: Io.net.IpAddress = .{ .ip4 = .loopback(self.target) };
+        const upstream = try address.connect(io, .{ .mode = .stream });
+        defer upstream.close(io);
+        var back = try io.concurrent(forward, .{ io, upstream, conn.stream });
+        defer back.cancel(io) catch {};
+        try forward(io, conn.stream, upstream);
+    }
+
+    fn forward(io: Io, from: Io.net.Stream, to: Io.net.Stream) !void {
+        var read_buffer: [4096]u8 = undefined;
+        var reader = from.reader(io, &read_buffer);
+        var writer = to.writer(io, &.{});
+        while (true) {
+            reader.interface.fillMore() catch |err| switch (err) {
+                error.EndOfStream => return,
+                error.ReadFailed => |e| return e,
+            };
+            try writer.interface.writeAll(reader.interface.buffered());
+            reader.interface.tossBuffered();
+        }
+    }
+};
+
+fn resolveToLoopback(
+    _: Io,
+    _: HostName,
+    port: u16,
+    out: *[max_resolved]Io.net.IpAddress,
+) HostName.LookupError![]Io.net.IpAddress {
+    out[0] = .{ .ip4 = .loopback(port) };
+    return out[0..1];
+}
+
+test "http.Client sends requests through a proxy tunnel" {
+    const io = testing.io;
+    var server = try listenLoopback(io);
+    defer server.deinit(io);
+    var server_task = try io.concurrent(servePong, .{ &server, io });
+    defer server_task.cancel(io) catch {};
+    var relay: TestProxy = .{ .listener = try listenLoopback(io), .target = server.socket.address.getPort() };
+    defer relay.listener.deinit(io);
+    var relay_task = try io.concurrent(TestProxy.serve, .{ &relay, io });
+    defer relay_task.cancel(io) catch {};
+
+    var client: Client = .{
+        .allocator = testing.allocator,
+        .io = io,
+        .resolve = resolveToLoopback,
+        .proxies = .{ .plain = relay.choice() },
+    };
+    defer client.deinit();
+    const body = try fetchBody(&client, "http://example.com:8080/ping", null);
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("pong", body);
+    try server_task.await(io);
+    try testing.expectEqualStrings(
+        "CONNECT example.com:8080 HTTP/1.1\r\nhost: example.com:8080\r\n" ++
+            "user-agent: jig\r\nproxy-authorization: Basic dTpw\r\n\r\n",
+        relay.request[0..relay.request_len],
+    );
+}
+
+test "http.Client checks the certificate of the host behind a proxy" {
+    const io = testing.io;
+    var trust: tls.TrustStore = undefined;
+    try trust.initPem(tls.test_p521_root_pem);
+    defer trust.deinit(testing.allocator);
+    var server = try listenLoopback(io);
+    defer server.deinit(io);
+    var conn: TestTlsConn = undefined;
+    var server_task = try io.concurrent(TestTlsConn.accept, .{ &conn, &server, io });
+    defer if (server_task.cancel(io)) conn.deinit() else |_| {};
+    var relay: TestProxy = .{ .listener = try listenLoopback(io), .target = server.socket.address.getPort() };
+    defer relay.listener.deinit(io);
+    var relay_task = try io.concurrent(TestProxy.serve, .{ &relay, io });
+    defer relay_task.cancel(io) catch {};
+
+    var client: Client = .{
+        .allocator = testing.allocator,
+        .io = io,
+        .custom_trust = &trust,
+        .resolve = resolveToLoopback,
+        .proxies = .{ .tls = relay.choice() },
+    };
+    defer client.deinit();
+    const uri: Uri = try .parse("https://example.com/");
+    try testing.expectError(error.CertificateHostnameMismatch, client.request(.GET, uri, .{}));
+}
+
+test "http.Client reports why a proxy did not open a tunnel" {
+    const io = testing.io;
+    const cases = [_]struct { []const u8, anyerror }{
+        .{ "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n", error.ProxyAuthenticationRequired },
+        .{ "HTTP/1.1 403 Forbidden\r\n\r\n", error.ProxyRefused },
+        .{ "HTTP/1.1 503 Service Unavailable\r\n\r\n", error.ProxyUnavailable },
+        .{ "SSH-2.0-OpenSSH\r\n\r\n", error.ProxyResponseInvalid },
+        .{ "", error.EndOfStream },
+    };
+    for (cases) |case| {
+        const reply, const expected = case;
+        var relay: TestProxy = .{ .listener = try listenLoopback(io), .target = 0, .reply = reply };
+        defer relay.listener.deinit(io);
+        var relay_task = try io.concurrent(TestProxy.serve, .{ &relay, io });
+        defer relay_task.cancel(io) catch {};
+        var client: Client = .{
+            .allocator = testing.allocator,
+            .io = io,
+            .resolve = resolveToLoopback,
+            .proxies = .{ .plain = relay.choice() },
+        };
+        defer client.deinit();
+        try testing.expectError(expected, client.request(.GET, try Uri.parse("http://example.com/"), .{}));
+    }
 }
 
 test "http.Client resolves localhost and cancels promptly during stalled DNS lookup" {

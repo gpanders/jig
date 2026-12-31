@@ -264,6 +264,23 @@ Jig verifies HTTPS servers against the operating system's root certificates. To 
 SSL_CERT_FILE="$HOME/certs/gateway.pem" jig
 ```
 
+## Proxies
+
+Jig reads the proxy for HTTP, HTTPS, and WebSocket connections from the environment when it starts:
+
+- `HTTPS_PROXY`: the proxy for `https://` and `wss://` URLs.
+- `HTTP_PROXY`: the proxy for `http://` and `ws://` URLs.
+- `ALL_PROXY`: the proxy for both, if the more specific variable is not set.
+- `NO_PROXY`: a comma-separated list of hosts that connect directly. An entry also matches the subdomains of its host and can end with a port. `*` matches every host.
+
+```sh
+HTTPS_PROXY="http://user:password@proxy.example.com:3128" NO_PROXY="internal.example.com" jig
+```
+
+The lowercase name of a variable takes precedence. `localhost` and loopback addresses always connect directly.
+
+A proxy URL starts with `http://`, which can be left out. The proxy must allow `CONNECT` requests. Jig does not support SOCKS proxies or proxies that use HTTPS themselves. If a variable contains such a URL, connections through it fail with `UnsupportedProxy`.
+
 ## MCP servers
 
 Configure Model Context Protocol (MCP) servers in `jig.mcp`. Jig supports HTTP and HTTPS servers (with OAuth 2.1) and local stdio servers. Lua scripts call `jig.tools.work.search` for the `search` tool on server `work`. Use `"work.search"` in hooks and Lua agent settings. The TUI and the web UI show it as `work.search`. Characters outside `A-Z`, `a-z`, `0-9`, `_`, and `-` become `_`. Names are truncated to 64 characters. Jig parses MCP tool `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and exposes them on `jig.tools[name]`. When the model calls an MCP tool directly, it also receives the PNG, JPEG, GIF, and WebP images in the result, up to 5 MB each. A tool call from Lua returns the `structuredContent` that the server sends, or the MCP `content` list if it sends none. The Lua stubs show the type from the tool's `outputSchema`. Without one, they show the type of a `content` list or a table. In a script, the `data` of an image or audio item and the `blob` of a resource are opaque values. Print or return an image, or a table that contains it, to send it to the model. `ctx.tools` and the results of background calls leave `data` and `blob` out. MCP tools default to `lua` visibility so they are called through the `lua` tool without adding their full schemas to direct tool calls.

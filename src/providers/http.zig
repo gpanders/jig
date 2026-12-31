@@ -53,6 +53,7 @@ pub const Options = struct {
     idle_timeout: std.Io.Duration = .fromSeconds(5 * 60),
     /// Root certificates shared with other clients. Null loads them for this provider.
     roots: ?*tls.Roots = null,
+    proxies: http_client.Proxies = .{},
 };
 
 /// The largest response body that `Http.exchange` reads.
@@ -110,7 +111,12 @@ pub const Http = struct {
             .io = io,
             .options = options,
             .uri = try .parse(options.url),
-            .client = .{ .allocator = gpa, .io = io, .roots = options.roots },
+            .client = .{
+                .allocator = gpa,
+                .io = io,
+                .roots = options.roots,
+                .proxies = options.proxies,
+            },
         };
     }
 

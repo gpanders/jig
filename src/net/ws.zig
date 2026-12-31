@@ -162,7 +162,7 @@ pub const Conn = struct {
 
     pub const Transport = enum { plain, tls };
 
-    pub const ConnectError = Allocator.Error || Io.Cancelable || tls.Error || HostName.ConnectError ||
+    pub const ConnectError = Allocator.Error || Io.Cancelable || tls.Error || http.Client.ConnectError ||
         Io.Reader.Error || Io.Writer.Error || Io.net.Stream.Reader.Error || Io.net.Stream.Writer.Error || Error;
 
     pub const AcceptError = Allocator.Error || Io.Cancelable || tls.Error ||
@@ -193,9 +193,11 @@ pub const Conn = struct {
         const port = uri.port orelse defaultPort(transport);
         const trust: ?*const tls.TrustStore = if (transport == .tls) try client.ensureTrustStore() else null;
 
-        var stream = try http.connectHost(client.io, client.resolve, host_name, port);
+        const stream = try client.openStream(switch (transport) {
+            .plain => .plain,
+            .tls => .tls,
+        }, host_name, port);
         errdefer stream.close(client.io);
-        if (client.tune_socket) |tune| tune(stream.socket.handle);
 
         const conn = try gpa.create(Conn);
         errdefer gpa.destroy(conn);
@@ -1187,6 +1189,19 @@ fn buildRawFrame(
     try out.appendSlice(gpa, payload);
     if (masked) applyMask(out.items[start..], mask, 0);
     return out.toOwnedSlice(gpa);
+}
+
+test "Conn.connect uses the proxy of the client" {
+    var client: http.Client = .{
+        .allocator = testing.allocator,
+        .io = testing.io,
+        .proxies = .{ .plain = .unsupported, .tls = .unsupported },
+    };
+    defer client.deinit();
+    for ([_][]const u8{ "ws://example.com/", "wss://example.com/" }) |url| {
+        const uri: Uri = try .parse(url);
+        try testing.expectError(error.UnsupportedProxy, Conn.connect(testing.allocator, &client, uri, .{}, null));
+    }
 }
 
 test "ws computeAcceptKey matches RFC 6455 test vector" {
