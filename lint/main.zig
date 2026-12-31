@@ -321,9 +321,7 @@ test "lint lowers baseline counts without approving new uses" {
         const separate = @hasField(checker.Config, "data");
         const file = if (separate) checker.name ++ ".zon" else "config.zon";
         const prefix = if (separate) ".{\n" else ".{ ." ++ checker.name ++ " = .{\n";
-        const suffix = if (checker == comments)
-            "    .approved = .{ .{ .path = \"less.zig\", .hash = 123 } },\n}"
-        else if (separate) "}" else "} }";
+        const suffix = if (separate) "}" else "} }";
         try tmp.dir.writeFile(io, .{
             .sub_path = file,
             .data = try std.mem.replaceOwned(u8, arena, prefix ++ entries ++ suffix, ".uses", "." ++ key),

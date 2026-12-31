@@ -71,5 +71,4 @@
         .{ .path = "tui/view/transcript.zig", .lines = 17 },
         .{ .path = "web/web.zig", .lines = 8 },
     },
-    .approved = .{},
 }

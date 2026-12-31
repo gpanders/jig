@@ -12,22 +12,15 @@ pub const name = "comments";
 pub const Config = struct {
     root: []const u8,
     data: []const u8,
-    agent: []const u8 = "agent",
 };
 
 pub const Data = struct {
     baseline: []const Count = &.{},
-    approved: []const Approved = &.{},
 };
 
 pub const Count = struct {
     path: []const u8,
     lines: u32,
-};
-
-pub const Approved = struct {
-    path: []const u8,
-    hash: u64,
 };
 
 pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !void {
@@ -44,7 +37,7 @@ pub fn check(ctx: Context, config: Config, findings: *std.ArrayList(Finding)) !v
     try table.missing(code, config.root, data.baseline, sources, findings);
 }
 
-pub fn readData(arena: Allocator, io: Io, path: []const u8) !Data {
+fn readData(arena: Allocator, io: Io, path: []const u8) !Data {
     const text = try Io.Dir.cwd().readFileAllocOptions(io, path, arena, .limited(16 << 20), .of(u8), 0);
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     return std.zon.parse.fromSlice(Data, .{
@@ -61,7 +54,7 @@ pub fn readData(arena: Allocator, io: Io, path: []const u8) !Data {
     };
 }
 
-pub fn allowed(data: Data, path: []const u8) u32 {
+fn allowed(data: Data, path: []const u8) u32 {
     return for (data.baseline) |entry| {
         if (std.mem.eql(u8, entry.path, path)) break entry.lines;
     } else 0;
@@ -77,7 +70,7 @@ fn checkFile(
     ast: Ast,
     findings: *std.ArrayList(Finding),
 ) Allocator.Error!?usize {
-    const counted = try commentLines(arena, data, path, ast);
+    const counted = try commentLines(arena, ast);
     const limit = allowed(data, path);
     if (counted.len == limit) return null;
 
@@ -88,7 +81,7 @@ fn checkFile(
     try findings.append(arena, .{
         .code = code,
         .path = try arena.print("{s}/{s}", .{ config.root, path }),
-        .line = if (counted.len > 0) counted[0].number else 1,
+        .line = if (counted.len > 0) counted[0] else 1,
         .message = try arena.print("{d} comment lines, the baseline allows {d}: {s}", .{
             counted.len,
             limit,
@@ -98,18 +91,9 @@ fn checkFile(
     return if (counted.len < limit) counted.len else null;
 }
 
-pub const Line = struct {
-    number: usize,
-    hash: u64,
-};
-
-pub fn commentLines(
-    arena: Allocator,
-    data: Data,
-    path: []const u8,
-    ast: Ast,
-) Allocator.Error![]const Line {
-    var counted: std.ArrayList(Line) = .empty;
+/// Returns the line number of each comment.
+fn commentLines(arena: Allocator, ast: Ast) Allocator.Error![]const usize {
+    var counted: std.ArrayList(usize) = .empty;
     var number: usize = 1;
     var position: usize = 0;
     var gap_start: usize = 0;
@@ -120,7 +104,7 @@ pub fn commentLines(
             const at = std.mem.find(u8, line, "//") orelse continue;
             if (std.mem.startsWith(u8, line[at..], "// ziglint-ignore")) continue;
             if (std.mem.startsWith(u8, line[at..], "// lint-ignore")) continue;
-            try add(arena, &counted, data, path, line, gap_number);
+            try counted.append(arena, gap_number);
         }
 
         number += std.mem.countScalar(u8, ast.source[position..start], '\n');
@@ -129,26 +113,6 @@ pub fn commentLines(
     }
 
     return counted.items;
-}
-
-fn add(
-    arena: Allocator,
-    counted: *std.ArrayList(Line),
-    data: Data,
-    path: []const u8,
-    line: []const u8,
-    number: usize,
-) Allocator.Error!void {
-    const hash = hashLine(line);
-    for (data.approved) |entry| {
-        if (entry.hash == hash and std.mem.eql(u8, entry.path, path)) return;
-    }
-
-    try counted.append(arena, .{ .number = number, .hash = hash });
-}
-
-pub fn hashLine(line: []const u8) u64 {
-    return std.hash.Wyhash.hash(0, std.mem.trim(u8, line, " \t\r"));
 }
 
 const testing = std.testing;
@@ -208,19 +172,4 @@ test "a file below its baseline is reported so that the baseline drops" {
         "J004: src/tools/x.zig:6: 2 comment lines, the baseline allows 6: lower it in lint/comments.zon",
         found[0],
     );
-}
-
-test "an approved comment line does not count" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const data: Data = .{
-        .baseline = &.{.{ .path = "tools/x.zig", .lines = 1 }},
-        .approved = &.{.{ .path = "tools/x.zig", .hash = hashLine("  // A plain comment.") }},
-    };
-    try testing.expectEqual(0, (try findingsOf(arena_state.allocator(), data, "tools/x.zig", sample)).len);
-    const elsewhere: Data = .{
-        .baseline = &.{.{ .path = "tools/y.zig", .lines = 1 }},
-        .approved = &.{.{ .path = "tools/x.zig", .hash = hashLine("// A plain comment.") }},
-    };
-    try testing.expectEqual(1, (try findingsOf(arena_state.allocator(), elsewhere, "tools/y.zig", sample)).len);
 }

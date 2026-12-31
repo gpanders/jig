@@ -10,7 +10,6 @@ bench = "zig build bench"
 eval = "zig build eval --"
 fuzz = "zig build test --fuzz -Dfuzz"
 lint-fix = "zig build lint-fix"
-lint-approve = "zig build lint-approve"
 evidence = "scripts/evidence.sh"
 
 [tasks.build]

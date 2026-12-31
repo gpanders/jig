@@ -340,18 +340,6 @@ pub fn build(b: *std.Build) void {
     driver_tests.step.dependOn(b.getInstallStep());
     test_step.dependOn(&driver_tests.step);
 
-    const approve_module = b.createModule(.{
-        .root_source_file = b.path("lint/approve.zig"),
-        .target = b.graph.host,
-        .optimize = .debug,
-    });
-    const run_approve = b.addRunArtifact(b.addExecutable(.{ .name = "approve", .root_module = approve_module }));
-    run_approve.setCwd(b.path("."));
-    run_approve.addArg("lint/config.zon");
-    b.step("lint-approve", "Approve the new comments that a person wrote").dependOn(&run_approve.step);
-    const approve_tests = b.addTest(.{ .root_module = approve_module, .filters = test_filters });
-    test_step.dependOn(&b.addRunArtifact(approve_tests).step);
-
     const review_module = b.createModule(.{
         .root_source_file = b.path("lint/review.zig"),
         .target = b.graph.host,
