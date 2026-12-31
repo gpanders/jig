@@ -1301,7 +1301,8 @@ pub fn pushJsonTable(state: State) void {
     c.lua_setfield(state, -2, "null");
 }
 
-fn jsonEncode(state_or_null: ?State) callconv(.c) c_int {
+/// `jig.json.encode`.
+pub fn jsonEncode(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     c.luaL_checkany(state, 1);
     const vm = Vm.of(state);

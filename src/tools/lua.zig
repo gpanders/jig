@@ -8,6 +8,7 @@ const owned = @import("../base/owned.zig");
 const lua_content = @import("../lua/content.zig");
 const library = @import("../lua/library.zig");
 const lua = @import("../lua/lua.zig");
+const lua_result = @import("../lua/result.zig");
 const lua_store = @import("../lua/store.zig");
 const lua_ui = @import("../lua/ui.zig");
 const agents = @import("../prompt/agents.zig");
@@ -4471,7 +4472,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                 else if (status == lua.c.LUA_ERRMEM)
                     "not enough memory"
                 else
-                    errorText(arena, thread.state) catch "lua error";
+                    errorText(vm, arena, thread.state) catch "lua error";
                 return failScript(vm, &runner, thread.state, msg);
             },
         }
@@ -4758,8 +4759,30 @@ fn formatScalar(arena: Allocator, state: lua.State, raw_index: c_int) Allocator.
         },
     };
 }
-fn errorText(arena: Allocator, state: lua.State) Allocator.Error![]const u8 {
+/// The text of the error on top of the stack of `state`, a stopped thread.
+/// Runs no metamethod that a script defined.
+fn errorText(vm: *lua.Vm, arena: Allocator, state: lua.State) Allocator.Error![]const u8 {
     if (lua.c.lua_gettop(state) == 0) return "lua error";
+    const ToolError = struct {
+        thread: lua.State,
+        arena: Allocator,
+        text: ?[]const u8 = null,
+
+        const Self = @This();
+
+        fn read(v: *lua.Vm, self: *Self) void {
+            if (lua.c.lua_checkstack(self.thread, 1) == 0) return;
+            lua.c.lua_pushvalue(self.thread, -1);
+            lua.c.lua_xmove(self.thread, v.state, 1);
+            if (!lua_result.isError(v.state, 1)) return;
+            _ = lua.c.luaL_tolstring(v.state, 1, null);
+            const text = lua.string(v.state, -1) orelse return;
+            self.text = self.arena.dupe(u8, text) catch lua.outOfMemory(v.state);
+        }
+    };
+    var tool_error: ToolError = .{ .thread = state, .arena = arena };
+    vm.protect(ToolError, ToolError.read, &tool_error) catch lua.c.lua_settop(vm.main, 0);
+    if (tool_error.text) |text| return text;
     return formatScalar(arena, state, -1);
 }
 
@@ -5707,6 +5730,47 @@ test "lua tool caps printed output bytes and lines and stops capturing past the 
     });
     try testing.expect(hostile.is_error);
     try testing.expect(std.mem.find(u8, hostile.text, "<table>") != null);
+}
+
+test "an uncaught tool error in a script reads as its text" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const vm = try lua.Vm.createSandboxed(testing.allocator, testing.io, 1024 * 1024, 1000);
+    defer vm.destroy();
+    const Failure = struct {
+        arena: Allocator,
+        json: []const u8,
+
+        const Self = @This();
+
+        fn set(v: *lua.Vm, self: *Self) void {
+            const json: protocol.Json = .{ .text = self.json };
+            lua_result.pushError(v.state, self.arena, .{ .content = .{ .json = json } });
+            lua.c.lua_setglobal(v.state, "err");
+        }
+    };
+    const cases = [_]struct { script: []const u8, text: []const u8 }{
+        .{ .script = "error(err)", .text = "{\"code\":2}" },
+        .{ .script = "assert(nil, err)", .text = "{\"code\":2}" },
+        .{ .script = "error('failed: ' .. err, 0)", .text = "failed: {\"code\":2}" },
+        .{ .script = "error({ content = 'a' })", .text = "<table>" },
+        .{ .script = "error(setmetatable({}, { __tostring = function() error('a') end }))", .text = "<table>" },
+    };
+    for (cases) |case| {
+        var failure: Failure = .{ .arena = arena, .json = "{\"code\":2}" };
+        try vm.protect(Failure, Failure.set, &failure);
+        const thread = try vm.newThread();
+        defer vm.release(thread);
+        const source = case.script;
+        try testing.expectEqual(
+            lua.c.LUA_OK,
+            lua.c.luaL_loadbufferx(thread.state, source.ptr, source.len, "=script", "t"),
+        );
+        try testing.expect(vm.resumeRaw(thread, 0) == .err);
+        try testing.expectEqualStrings(case.text, try errorText(vm, arena, thread.state));
+        try testing.expectEqual(0, lua.c.lua_gettop(vm.main));
+    }
 }
 
 test "lua tool fails nested calls past the per-script call limit while letting the script finish" {

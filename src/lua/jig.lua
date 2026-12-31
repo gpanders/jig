@@ -1128,6 +1128,9 @@ function jig.content.image(bytes) end
 ---@field details? any JSON value that is not shown and not sent to the model. `jig.json.null` is an explicit null.
 ---@field presentation? jig.Presentation|false How UIs show the result. `false` hides it.
 
+---@class jig.ToolError : jig.Result The result of a failed tool. `tostring` returns text content as it is, any other JSON content as JSON, and a placeholder for each image. Use `..` to join it with strings and other tool errors into a string.
+---@operator concat(string|jig.ToolError): string
+
 ---Iterates over the items of content. A string is one `"text"` item, an image is one `"image"` item, and any other JSON value, such as an array, is one `"json"` item. A sequence has an item for each text and image. `nil` has no items.
 ---@param content jig.Content?
 ---@return fun(): ("text"|"image"|"json")?, any

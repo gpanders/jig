@@ -179,6 +179,72 @@ fn pushPresentation(state: State, arena: Allocator, presentation: Presentation) 
     }
 }
 
+const error_meta = "jig.ToolError";
+
+/// Pushes `result` as a `jig.ToolError` table.
+pub fn pushError(state: State, arena: Allocator, result: results.Result) void {
+    push(state, arena, result);
+    markError(state);
+}
+
+/// Makes the result table on top of the stack a `jig.ToolError`, which
+/// converts to text. Replaces its metatable.
+pub fn markError(state: State) void {
+    if (c.luaL_newmetatable(state, error_meta) != 0) {
+        c.lua_pushcclosure(state, errorToString, 0);
+        c.lua_setfield(state, -2, "__tostring");
+        c.lua_pushcclosure(state, concatError, 0);
+        c.lua_setfield(state, -2, "__concat");
+        c.lua_pushboolean(state, 0);
+        c.lua_setfield(state, -2, "__metatable");
+    }
+    _ = c.lua_setmetatable(state, -2);
+}
+
+/// Whether the value at `index` is a `jig.ToolError`.
+pub fn isError(state: State, index: c_int) bool {
+    if (c.lua_type(state, index) != c.LUA_TTABLE or c.lua_getmetatable(state, index) == 0) return false;
+    defer c.lua_settop(state, -3);
+    _ = c.lua_getfield(state, c.LUA_REGISTRYINDEX, error_meta);
+    return c.lua_rawequal(state, -1, -2) != 0;
+}
+
+fn errorToString(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    c.luaL_checktype(state, 1, c.LUA_TTABLE);
+    lua.pushString(state, "content");
+    switch (c.lua_rawget(state, 1)) {
+        c.LUA_TNIL => lua.pushString(state, "the tool failed without a message"),
+        c.LUA_TSTRING => {},
+        c.LUA_TUSERDATA => _ = c.luaL_tolstring(state, -1, null),
+        else => {
+            c.lua_pushcclosure(state, lua.jsonEncode, 0);
+            c.lua_rotate(state, -2, 1);
+            if (c.lua_pcallk(state, 1, 1, 0, 0, null) != c.LUA_OK) {
+                lua.pushString(state, "the tool failed with a message that has no text form");
+            }
+        },
+    }
+    return 1;
+}
+
+fn concatError(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    c.lua_settop(state, 2);
+    for ([_]c_int{ 1, 2 }) |index| {
+        if (c.lua_type(state, index) == c.LUA_TSTRING or isError(state, index)) continue;
+        return lua.raise(
+            state,
+            "a tool error can only be joined with strings and tool errors, not a {s}",
+            .{c.lua_typename(state, c.lua_type(state, index))},
+        );
+    }
+    _ = c.luaL_tolstring(state, 1, null);
+    _ = c.luaL_tolstring(state, 2, null);
+    c.lua_concat(state, 2);
+    return 1;
+}
+
 const testing = std.testing;
 
 /// Pushes a result to the global `value` and reads it back.
@@ -386,4 +452,122 @@ test "a result with an invalid image raises an error in Lua" {
     };
     try testing.expectError(error.Lua, vm.protect(Convert, Convert.body, &convert));
     try testing.expectStringStartsWith(vm.takeError(), "the result has an invalid image");
+}
+
+/// Sets the global `name` to a tool error.
+const SetError = struct {
+    arena: Allocator,
+    name: [:0]const u8,
+    result: results.Result,
+
+    fn body(vm: *Vm, self: *SetError) void {
+        pushError(vm.state, self.arena, self.result);
+        c.lua_setglobal(vm.state, self.name);
+    }
+};
+
+/// Runs `source` in an extension VM and in a script VM, with tool errors as globals.
+fn runWithErrors(io: Io, source: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const image: ResultContent.Item = .{ .image = .{ .media_type = "image/png", .data = fixtures.result_png } };
+    const errors = [_]struct { [:0]const u8, results.Result }{
+        .{ "denied", .{ .content = .{ .text = "denied" } } },
+        .{ "structured", .{ .content = .{ .json = .{ .text = "{\"code\":2}" } }, .details = .{ .text = "1" } } },
+        .{ "no", .{ .content = .{ .json = .{ .text = "false" } } } },
+        .{ "null", .{ .content = .{ .json = .{} } } },
+        .{ "absent", .{ .details = .{ .text = "\"hidden\"" } } },
+        .{ "picture", .{ .content = .{ .image = image.image } } },
+        .{ "mixed", .{ .content = .{ .sequence = &.{ .{ .text = "see " }, image } } } },
+    };
+    for ([_]bool{ false, true }) |sandboxed| {
+        const vm = if (sandboxed)
+            try Vm.createSandboxed(testing.allocator, io, 1024 * 1024, 1000)
+        else
+            try Vm.create(testing.allocator, io, 1024 * 1024);
+        defer vm.destroy();
+        try vm.protect(Vm, setGlobals, vm);
+        for (errors) |entry| {
+            var set: SetError = .{ .arena = arena_state.allocator(), .name = entry[0], .result = entry[1] };
+            try vm.protect(SetError, SetError.body, &set);
+        }
+        vm.run(source, "=test") catch try testing.expectEqualStrings("", vm.takeError());
+    }
+}
+
+test "a tool error converts to the text of its content" {
+    try runWithErrors(testing.io,
+        \\assert(tostring(denied) == "denied")
+        \\assert(tostring(structured) == '{"code":2}')
+        \\assert(tostring(no) == "false")
+        \\assert(tostring(null) == "null")
+        \\assert(tostring(absent) == "the tool failed without a message")
+        \\assert(tostring(picture) == "[image/png, 10 bytes]")
+        \\assert(tostring(mixed) == "see [image/png, 10 bytes]")
+        \\denied.content = "changed"
+        \\assert(tostring(denied) == "changed")
+        \\denied.content = { print }
+        \\assert(tostring(denied) == "the tool failed with a message that has no text form")
+    );
+}
+
+test "a tool error joins with strings and tool errors into text" {
+    try runWithErrors(testing.io,
+        \\assert("failed: " .. denied == "failed: denied")
+        \\assert(denied .. "!" == "denied!")
+        \\assert("a " .. denied .. " b" == "a denied b")
+        \\assert(denied .. structured == 'denied{"code":2}')
+        \\assert(absent .. "" == "the tool failed without a message")
+        \\local image = content.image(png)
+        \\for _, value in ipairs({ image, "a" .. image, 1, true, {}, json.null }) do
+        \\  assert(not pcall(function() return denied .. value end))
+        \\  assert(not pcall(function() return value .. denied end))
+        \\end
+        \\local ok, err = pcall(function() return denied .. image end)
+        \\assert(err:find("a tool error can only be joined with strings and tool errors, not a userdata", 1, true), err)
+    );
+}
+
+test "a tool error stays a table with its fields when it is returned or raised" {
+    try runWithErrors(testing.io,
+        \\local function fail() return nil, structured end
+        \\local result, err = fail()
+        \\assert(result == nil and type(err) == "table" and err.content.code == 2 and err.details == 1)
+        \\for _, raise in ipairs({ function() assert(fail()) end, function() error(err) end }) do
+        \\  local ok, caught = pcall(raise)
+        \\  assert(not ok and rawequal(caught, structured))
+        \\end
+        \\assert(null.content == json.null and no.content == false and absent.content == nil)
+        \\assert(getmetatable(structured) == false)
+        \\assert(json.encode({ content = structured.content }) == '{"content":{"code":2}}')
+        \\assert(json.encode(denied) == '{"content":"denied"}')
+    );
+}
+
+test "a success table has no text form" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const vm = try createVm(testing.io, 1024 * 1024);
+    defer vm.destroy();
+    var convert: Convert = .{ .arena = arena_state.allocator(), .given = .{ .content = .{ .text = "a" } } };
+    try vm.protect(Convert, Convert.body, &convert);
+    try vm.run(
+        \\assert(getmetatable(value) == nil and tostring(value):find("^table: "))
+        \\assert(not pcall(function() return "a" .. value end))
+    , "=test");
+}
+
+test "an uncaught tool error reads as its text with a traceback" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const vm = try createVm(testing.io, 1024 * 1024);
+    defer vm.destroy();
+    var set: SetError = .{
+        .arena = arena_state.allocator(),
+        .name = "denied",
+        .result = .{ .content = .{ .text = "denied" } },
+    };
+    try vm.protect(SetError, SetError.body, &set);
+    try testing.expectError(error.Lua, vm.run("assert(nil, denied)", "=test"));
+    try testing.expectStringStartsWith(vm.takeError(), "denied\nstack traceback:");
 }
