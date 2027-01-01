@@ -180,8 +180,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "Limits: {s} mem, {d} tool calls, {d} model calls, {s} store, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
             "function jig.progress(text) end\n" ++
-            "---@param opts {{ to?: string|string[], name?: string, text?: string, data?: any, " ++
-            "visibility?: 'both'|'user'|'agent', delivery?: 'interrupt'|'queue'|'defer' }}\n" ++
+            "---@param opts {{ to?: string|string[], name?: string, content?: any, details?: any, " ++
+            "presentation?: table|false, delivery?: 'interrupt'|'queue'|'defer' }}\n" ++
             "---@return boolean?, string?\n" ++
             "function jig.post(opts) end\n" ++
             "---@alias jig.Task {{ wait: (fun(self): boolean, ...), cancel: fun(self), done: fun(self): boolean }}\n" ++
@@ -7697,12 +7697,7 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
                 .agent = self.arena.dupe(u8, agent) catch return tools.plainResult(call_arena, "oom", true),
                 .post = .{
                     .name = self.arena.dupe(u8, post.name) catch return tools.plainResult(call_arena, "oom", true),
-                    .text = self.arena.dupe(u8, post.text) catch return tools.plainResult(call_arena, "oom", true),
-                    .data = if (post.data) |data|
-                        self.arena.dupe(u8, data) catch return tools.plainResult(call_arena, "oom", true)
-                    else
-                        null,
-                    .visibility = post.visibility,
+                    .result = post.result.dupe(self.arena) catch return tools.plainResult(call_arena, "oom", true),
                     .delivery = post.delivery,
                     .to = to_copy,
                 },
@@ -7723,13 +7718,13 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
 
     const ok_args = try std.json.Stringify.valueAlloc(arena, .{
         .script =
-        \\assert(jig.post({ text = "ping" }) == true)
+        \\assert(jig.post({ content = "ping", details = false, presentation = false }) == true)
         \\assert(jig.post({
-        \\  to = { "sess", "sess/1" }, name = "watch.done", text = "done",
-        \\  delivery = "interrupt", visibility = "agent",
+        \\  to = { "sess", "sess/1" }, name = "watch.done", content = "done",
+        \\  delivery = "interrupt", presentation = false,
         \\}) == true)
-        \\assert(jig.post({ to = "sess/1", data = { n = 1 } }) == true)
-        \\local ok, err = jig.post({ text = "over budget" })
+        \\assert(jig.post({ to = "sess/1", details = { n = 1 } }) == true)
+        \\local ok, err = jig.post({ content = "over budget" })
         \\assert(ok == nil and err:find("call limit", 1, true))
         \\return "ok"
         ,
@@ -7744,9 +7739,10 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
     try testing.expectEqual(@as(usize, 1), first.post.to.len);
     try testing.expectEqualStrings("sess/2", first.post.to[0]);
     try testing.expectEqualStrings("", first.post.name);
-    try testing.expectEqualStrings("ping", first.post.text);
+    try testing.expectEqualStrings("ping", first.post.result.content.?.text);
     try testing.expectEqual(Post.Delivery.queue, first.post.delivery);
-    try testing.expectEqual(Journal.Post.Visibility.both, first.post.visibility);
+    try testing.expectEqualStrings("false", first.post.result.details.?.written());
+    try testing.expect(first.post.result.presentation.? == .hidden);
 
     const second = stub.sent.items[1];
     try testing.expectEqual(@as(usize, 2), second.post.to.len);
@@ -7754,37 +7750,37 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
     try testing.expectEqualStrings("sess/1", second.post.to[1]);
     try testing.expectEqualStrings("watch.done", second.post.name);
     try testing.expectEqual(Post.Delivery.interrupt, second.post.delivery);
-    try testing.expectEqual(Journal.Post.Visibility.agent, second.post.visibility);
+    try testing.expect(second.post.result.presentation.? == .hidden);
 
     const third = stub.sent.items[2];
     try testing.expectEqual(@as(usize, 1), third.post.to.len);
     try testing.expectEqualStrings("sess/1", third.post.to[0]);
-    try testing.expectEqualStrings("{\"n\":1}", third.post.data orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings("{\"n\":1}", third.post.result.details.?.written());
     try testing.expectEqual(Post.Delivery.@"defer", third.post.delivery);
 
     const invalid_cases = [_][]const u8{
         "jig.post('bad')",
         "jig.post({})",
         "jig.post({ text = '' })",
-        "jig.post({ name = 'nodot', text = 'hi' })",
-        "jig.post({ name = 'jig.notice', text = 'hi' })",
-        "jig.post({ to = {}, text = 'hi' })",
-        "jig.post({ to = 1, text = 'hi' })",
-        "jig.post({ to = '', text = 'hi' })",
-        "jig.post({ to = { '' }, text = 'hi' })",
-        "jig.post({ to = { 1 }, text = 'hi' })",
-        "jig.post({ text = string.rep('x', 100) })",
-        "jig.post({ data = { blob = string.rep('x', 100) } })",
-        "jig.post({ text = 'hi', visible = false })",
-        "jig.post({ data = 1, visibility = 'agent' })",
-        "jig.post({ text = 'hi', visibility = 'all' })",
-        "jig.post({ text = 'hi', delivery = 'now' })",
-        "jig.post({ data = 1, delivery = 'queue' })",
-        "jig.post({ text = 'hi', visibility = 'user', delivery = 'queue' })",
-        "jig.post({ text = 'hi', delivery = 'interrupt' })",
-        "jig.post({ to = { 'sess/1', 'sess/2' }, text = 'hi', delivery = 'interrupt' })",
-        "jig.post({ to = '/2', text = 'hi', delivery = 'interrupt' })",
-        "jig.post({ to = { '/1', '/2' }, text = 'hi', delivery = 'interrupt' })",
+        "jig.post({ name = 'nodot', content = 'hi' })",
+        "jig.post({ name = 'jig.notice', content = 'hi' })",
+        "jig.post({ to = {}, content = 'hi' })",
+        "jig.post({ to = 1, content = 'hi' })",
+        "jig.post({ to = '', content = 'hi' })",
+        "jig.post({ to = { '' }, content = 'hi' })",
+        "jig.post({ to = { 1 }, content = 'hi' })",
+        "jig.post({ content = string.rep('x', 100) })",
+        "jig.post({ details = { blob = string.rep('x', 100) } })",
+        "jig.post({ content = 'hi', visible = false })",
+        "jig.post({ details = 1, visibility = 'agent' })",
+        "jig.post({ content = 'hi', visibility = 'all' })",
+        "jig.post({ content = 'hi', delivery = 'now' })",
+        "jig.post({ details = 1, delivery = 'queue' })",
+        "jig.post({ content = 'hi', visibility = 'user', delivery = 'queue' })",
+        "jig.post({ content = 'hi', delivery = 'interrupt' })",
+        "jig.post({ to = { 'sess/1', 'sess/2' }, content = 'hi', delivery = 'interrupt' })",
+        "jig.post({ to = '/2', content = 'hi', delivery = 'interrupt' })",
+        "jig.post({ to = { '/1', '/2' }, content = 'hi', delivery = 'interrupt' })",
     };
     for (invalid_cases) |script| {
         const bad = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
@@ -7795,8 +7791,8 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
 
     ctx.env.metadata.agent_id = "sess";
     for ([_][]const u8{
-        "jig.post({ to = '/0', text = 'hi', delivery = 'interrupt' })",
-        "jig.post({ to = 'sess/0', text = 'hi', delivery = 'interrupt' })",
+        "jig.post({ to = '/0', content = 'hi', delivery = 'interrupt' })",
+        "jig.post({ to = 'sess/0', content = 'hi', delivery = 'interrupt' })",
     }) |script| {
         const bad = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
         const bad_out = reg.call(ctx, arena, "lua", bad);
@@ -7806,7 +7802,7 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
     ctx.env.metadata.agent_id = "sess/2";
     const refused = try std.json.Stringify.valueAlloc(arena, .{
         .script =
-        \\local ok, err = jig.post({ to = "sess/9", text = "hi" })
+        \\local ok, err = jig.post({ to = "sess/9", content = "hi" })
         \\assert(ok == nil and err:find("no agent sess/9", 1, true), tostring(err))
         \\return "ok"
         ,

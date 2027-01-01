@@ -686,14 +686,17 @@ fn writeBlocks(
     cache: bool,
 ) chaining.Error!void {
     switch (message) {
-        .user => |prompt| {
-            const parts = try prompt.parts(scratch, model);
+        .user, .post => {
+            const parts = switch (message) {
+                .user => |prompt| try prompt.parts(scratch, model),
+                .post => |post| try post.modelParts(scratch, model),
+                else => unreachable,
+            };
             for (parts, 0..) |part, index| switch (part) {
                 .text => |text| try writeText(json, &.{text}, cache and index + 1 == parts.len),
                 .image => |image| try writeImage(json, image),
             };
         },
-        .post => |post| try writeText(json, &post.parts(), cache),
         .summary => |text| try writeText(json, &provider.summaryParts(text), cache),
         .tool_result => |result| {
             try json.beginObject();

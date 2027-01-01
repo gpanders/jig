@@ -119,8 +119,12 @@ pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.R
     try json.beginArray();
     try json.write(.{ .role = "system", .content = request.system });
     for (request.messages, 0..) |message, index| switch (message) {
-        .user => |prompt| {
-            const parts = try prompt.parts(scratch, request.model);
+        .user, .post => {
+            const parts = switch (message) {
+                .user => |prompt| try prompt.parts(scratch, request.model),
+                .post => |post| try post.modelParts(scratch, request.model),
+                else => unreachable,
+            };
             try json.beginObject();
             try json.objectField("role");
             try json.write("user");
@@ -135,14 +139,6 @@ pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.R
                 };
                 try json.endArray();
             }
-            try json.endObject();
-        },
-        .post => |post| {
-            try json.beginObject();
-            try json.objectField("role");
-            try json.write("user");
-            try json.objectField("content");
-            try http.writeString(&json, &post.parts());
             try json.endObject();
         },
         .summary => |text| {

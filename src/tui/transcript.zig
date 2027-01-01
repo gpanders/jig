@@ -1602,14 +1602,17 @@ pub const Transcript = struct {
                 tool.summary = result.summary;
                 self.setResult(tool, result.body);
             },
-            .post => |post| self.addPost(.{
-                .name = post.name,
-                .text = post.text orelse return owned.deinit(self.gpa, post),
-                .origin = post.origin,
-                .from_agent = post.from_agent,
-                .id = post.id,
-                .time = post.time orelse 0,
-            }),
+            .post => |post| {
+                if (post.text != null) if (post.result) |result| result.deinit(self.gpa);
+                self.addPost(.{
+                    .name = post.name,
+                    .text = post.text orelse return owned.deinit(self.gpa, post),
+                    .origin = post.origin,
+                    .from_agent = post.from_agent,
+                    .id = post.id,
+                    .time = post.time orelse 0,
+                });
+            },
             .notice => |notice| self.addAside(.{ .notice = notice }),
             .display => |disp| {
                 defer ui_content.deinitBody(self.gpa, disp.parts);

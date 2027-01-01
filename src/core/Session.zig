@@ -820,11 +820,16 @@ fn sharedId(self: *const Session, id: u32) ?u32 {
 /// the entry that already holds it. Returns the post's id for clients.
 pub fn addPost(self: *Session, post: Core.Post, time: i64, recorded: ?u32) !?u32 {
     const gpa = self.core.gpa;
-    const model_visible = post.visibility != .user and post.text.len > 0;
+    const model_visible = post.modelVisible();
     var message: ?Message = null;
     errdefer if (message) |made| made.deinit(gpa);
     if (model_visible) {
-        const posted: provider.Posted = .{ .name = post.name, .from = post.from, .text = post.text };
+        const posted: provider.Posted = .{
+            .name = post.name,
+            .from = post.from,
+            .text = if (post.result) |result| result.modelText() else post.text,
+            .content = if (post.result) |result| result.content else null,
+        };
         message = .{ .post = try posted.dupe(gpa) };
     }
     const entry: Journal.Post = .{
@@ -833,6 +838,7 @@ pub fn addPost(self: *Session, post: Core.Post, time: i64, recorded: ?u32) !?u32
         .time = time,
         .name = post.name,
         .text = post.text,
+        .result = post.result,
         .data = post.data,
         .visibility = post.visibility,
         .origin = post.origin,
@@ -911,6 +917,7 @@ fn postBody(arena: std.mem.Allocator, post: Journal.Post) !Journal.Snapshot.Body
     return .{ .post = .{
         .name = if (post.name.len > 0) try arena.dupe(u8, post.name) else "",
         .text = if (post.text.len > 0) try arena.dupe(u8, post.text) else "",
+        .result = if (post.result) |result| try result.dupe(arena) else null,
         .data = if (post.data) |data| try arena.dupe(u8, data) else null,
         .origin = post.origin,
         .from = if (post.from.len > 0) try arena.dupe(u8, post.from) else "",
@@ -940,7 +947,7 @@ fn mergeHistoryAndPosts(
             const post = posts[pi];
             pi += 1;
             if (next_history == id) hi += 1;
-            if (context and (post.visibility == .user or post.text.len == 0)) continue;
+            if (context and !post.modelVisible()) continue;
             try out.append(arena, .{ .id = id, .time = post.time, .body = try postBody(arena, post) });
         } else {
             try out.append(arena, try Journal.Snapshot.fromEntry(arena, .{
@@ -1158,10 +1165,10 @@ fn queryMemory(
             if (query.script_visible) switch (entry.source) {
                 .post => |index| {
                     const post = posts[index];
-                    if (post.visibility == .user or post.text.len == 0) break :blk false;
+                    if (!post.modelVisible()) break :blk false;
                 },
                 .message => |index| switch (messages[index]) {
-                    .post => |post| if (post.text.len == 0) break :blk false,
+                    .post => |post| if (post.text.len == 0 and post.content == null) break :blk false,
                     else => {},
                 },
                 .nested => {},
@@ -3058,7 +3065,7 @@ fn keepSummary(self: *Session, ctx: *TurnContext) void {
         const kept_ids = history_guard.value.history.items(.id);
         var write: usize = 0;
         for (self.posts.items) |post| {
-            const model = post.visibility != .user and post.text.len > 0;
+            const model = post.modelVisible();
             if (model and std.mem.findScalar(u32, kept_ids, post.id) == null) {
                 Journal.freePost(gpa, post);
                 continue;

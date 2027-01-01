@@ -6,5 +6,5 @@ end)
 
 jig.on("turn_end", function(ctx)
   if ctx.agent.parent or jig.fs.read(jig.fs.path.join(ctx.cwd, "notes.txt")) == before then return end
-  ctx.post { name = "notes.changed", text = "notes.txt changed", delivery = "defer" }
+  ctx.post { name = "notes.changed", content = "notes.txt changed", delivery = "defer" }
 end)

@@ -358,7 +358,13 @@ fn supplement(
     }
     for (path) |entry| {
         const name: Str, const data: Str = switch (entry) {
-            .post => |post| .{ post.name, post.data orelse continue },
+            .post => |post| .{
+                post.name,
+                if (post.result) |result|
+                    if (result.details) |details| details.written() else continue
+                else
+                    post.data orelse continue,
+            },
             else => continue,
         };
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
@@ -520,6 +526,25 @@ pub const Args = struct {
     timeout: ?u64 = null,
 };
 
+test "normalize reads eval.context from both post formats" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const data = "{\"revision\":\"A\",\"config\":\"small\"}";
+    for ([_]bool{ false, true }) |shared| {
+        var session: Session = .{ .id = "s" };
+        try supplement(memory.allocator(), &session, &.{.{ .post = .{
+            .id = 1,
+            .parent = null,
+            .time = 1,
+            .name = "eval.context",
+            .data = if (shared) null else data,
+            .result = if (shared) .{ .details = .{ .text = data } } else null,
+        } }}, &.{}, .empty);
+        try testing.expectEqualStrings("A", session.revision);
+        try testing.expectEqualStrings("small", session.config);
+    }
+}
+
 test "normalize matches child script projections with scoped IDs" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -533,7 +558,7 @@ test "normalize matches child script projections with scoped IDs" {
         .parent = 3,
         .time = 10,
         .name = "eval.result",
-        .data = "{\"id\":\"s/1/c/1\",\"last\":5}",
+        .result = .{ .details = .{ .text = "{\"id\":\"s/1/c/1\",\"last\":5}" } },
     } }}, &calls, ids);
     try testing.expectEqual(5, calls[0].facts.last);
 }

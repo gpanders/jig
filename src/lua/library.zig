@@ -7,6 +7,7 @@ const Latch = @import("../base/Latch.zig");
 const owned = @import("../base/owned.zig");
 const attachments = @import("../protocol/attachments.zig");
 const protocol = @import("../protocol/protocol.zig");
+const shared_results = @import("../protocol/result.zig");
 const ui_status = @import("../protocol/status.zig");
 const models = @import("../providers/models.zig");
 const provider = @import("../providers/provider.zig");
@@ -2451,10 +2452,7 @@ fn tempOf(host: *const Host) []const u8 {
 /// A post from Lua: `ctx.post` or `jig.post`.
 pub const Post = struct {
     name: []const u8 = "",
-    text: []const u8 = "",
-    /// JSON data for extensions. The model never receives it.
-    data: ?[]const u8 = null,
-    visibility: Journal.Post.Visibility = .both,
+    result: shared_results.Result,
     delivery: Delivery,
     /// The ids of the receiving agents, or empty when `to` was omitted without
     /// an agent context (targets the root agent).
@@ -2483,39 +2481,57 @@ pub fn parsePost(
     const fields = reader.value(PostFields, &.{ .call = who }, 1);
 
     if (fields.name) |name| validatePostName(state, name.text, who);
-    if (fields.text) |text| if (limits.max_text_bytes) |limit| if (text.text.len > limit) {
-        lua.raise(state, who ++ ": text exceeds the size limit", .{});
-    };
-    const model_receives = fields.modelReceives();
+    const result = fields.value();
+    if (limits.max_text_bytes) |limit| {
+        if (result.content) |value| {
+            if (value.textBytes() > limit) lua.raise(state, who ++ ": content exceeds the size limit", .{});
+            const bytes = switch (value) {
+                .image => |image| image.data.len,
+                .sequence => |items| blk: {
+                    var size: usize = value.textBytes();
+                    for (items) |item| {
+                        if (item == .image) size += item.image.data.len;
+                    }
+                    break :blk size;
+                },
+                else => 0,
+            };
+            if (bytes > limit) lua.raise(state, who ++ ": content exceeds the size limit", .{});
+        }
+        if (result.presentation) |setting| {
+            const json = std.json.Stringify.valueAlloc(arena, setting, .{}) catch outOfMemory(state);
+            if (json.len > limit) lua.raise(state, who ++ ": presentation exceeds the size limit", .{});
+        }
+    }
     return .{
         .name = if (fields.name) |name| name.text else "",
-        .text = if (fields.text) |text| text.text else "",
-        .data = if (fields.data) |data| data.text else null,
-        .visibility = fields.visibility orelse .both,
-        .delivery = fields.delivery orelse if (model_receives) .queue else .@"defer",
+        .result = result,
+        .delivery = fields.delivery orelse if (fields.content != null) .queue else .@"defer",
         .to = recipientsOf(state, who, arena, fields.to, own),
     };
 }
 
 const PostFields = struct {
     name: ?lua.Text = null,
-    text: ?lua.Text = null,
-    data: ?lua.Json = null,
+    content: ?lua_result.Content = null,
+    details: ?lua_result.Json = null,
+    presentation: ?lua_result.Setting = null,
     to: ?lua.OneOrMany(AgentId) = null,
-    visibility: ?Journal.Post.Visibility = null,
     delivery: ?Post.Delivery = null,
 
-    fn modelReceives(self: PostFields) bool {
-        return self.text != null and self.visibility != .user;
+    fn value(self: PostFields) shared_results.Result {
+        return .{
+            .content = if (self.content) |value_content| value_content.content else null,
+            .details = if (self.details) |details| details.json else null,
+            .presentation = if (self.presentation) |setting| setting.setting else null,
+        };
     }
 
     pub fn check(self: PostFields) ?[]const u8 {
-        if (self.name == null and self.text == null and self.data == null) return "name, text, or data is required";
-        if (self.text) |text| if (text.text.len == 0) return "text must not be empty";
-        if (self.visibility != null and self.text == null) return "visibility requires text";
-        if (self.delivery != null and !self.modelReceives()) {
-            return "delivery applies only to text that the model receives";
+        if (self.name == null and self.content == null and self.details == null and self.presentation == null) {
+            return "name, content, details or presentation is required";
         }
+        if (self.delivery != null and self.content == null) return "delivery requires content";
         return null;
     }
 };

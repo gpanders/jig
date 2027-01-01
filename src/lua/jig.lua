@@ -43,12 +43,12 @@ jig = {}
 ---@field agent? string Target agent ID or `/N` shorthand (`/0` for root; defaults to this context's agent).
 
 ---@class jig.PostOptions Options passed to `ctx.post`.
----@field name? string Namespaced entry name (`namespace.name`, lowercase letters, digits, and underscores; `jig` is reserved). The model receives the name with the entry's text.
----@field text? string Non-empty presentation text. An entry without text is invisible to the model and the user.
----@field data? any Structured JSON data kept in the entry. It is never serialized into model context or shown to the user.
+---@field name? string Namespaced entry name (`namespace.name`, lowercase letters, digits, and underscores; `jig` is reserved). The model receives the name with the entry's content.
+---@field content? jig.Content Model content.
+---@field details? any JSON data for extensions.
+---@field presentation? jig.Presentation|false Optional user view.
 ---@field to? string|string[] Recipients: agent IDs or `/N` shorthand (`/0` for root). Defaults to this context's agent, or the root agent when the context has no agent.
----@field visibility? "both"|"user"|"agent" Who receives `text`. Defaults to `"both"`. Requires `text`. Data is always retained in history.
----@field delivery? "interrupt"|"queue"|"defer" How the model receives `text`. `"queue"` (default) delivers it before the recipient's next request and starts an idle recipient. `"defer"` waits for the recipient's next turn. `"interrupt"` ends the recipient's current step. Only an entry whose text the model receives may set it. An agent may interrupt only itself or agents below it.
+---@field delivery? "interrupt"|"queue"|"defer" How the model receives `content`. `"queue"` (default) delivers it before the recipient's next request and starts an idle recipient. `"defer"` waits for the recipient's next turn. `"interrupt"` ends the recipient's current step. Only an entry whose text the model receives may set it. An agent may interrupt only itself or agents below it.
 
 ---@class jig.UsageOptions Options passed to `jig.usage`.
 ---@field agent? string Agent ID or `/N` shorthand (`/0` for root). Defaults to the calling agent in `lua` tool scripts, or the root agent in extensions.

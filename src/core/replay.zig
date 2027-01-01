@@ -500,7 +500,8 @@ fn sendPost(gpa: Allocator, sink: anytype, post: Journal.Post) !void {
     try sink.send(.{ .post = try wire.own(@FieldType(protocol.Message, "post"), gpa, .{
         .id = post.id,
         .name = post.name,
-        .text = post.text,
+        .text = if (post.result) |result| result.preview() else post.text,
+        .result = if (post.result) |result| result.forUser() else null,
         .origin = post.origin,
         .from_agent = post.from,
         .time = post.time,

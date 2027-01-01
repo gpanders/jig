@@ -7,6 +7,7 @@ const owned = @import("../base/owned.zig");
 const actions = @import("actions.zig");
 const dialogs = @import("dialog.zig");
 const meter = @import("meter.zig");
+const shared_results = @import("result.zig");
 
 pub const attachments = @import("attachments.zig");
 pub const ui_content = @import("content.zig");
@@ -1318,6 +1319,8 @@ pub const Message = union(enum) {
         /// `namespace.name` from an extension or client, a name without a
         /// namespace from jig, or empty.
         name: []const u8 = "",
+        /// Visible post result.
+        result: ?shared_results.Result = null,
         /// Post text. Null leaves the name, the text, and the sender of the
         /// message with the same `queue_ref` unchanged.
         text: ?[]const u8 = null,

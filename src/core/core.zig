@@ -6633,6 +6633,7 @@ pub const Core = struct {
     /// A posted session entry before the core assigns its id and time.
     pub const Post = struct {
         name: []const u8 = "",
+        result: ?shared_results.Result = null,
         text: []const u8 = "",
         data: ?[]const u8 = null,
         visibility: Journal.Post.Visibility = .both,
@@ -6640,7 +6641,13 @@ pub const Core = struct {
         /// The id of the sending agent when `origin` is `agent`.
         from: []const u8 = "",
 
+        pub fn modelVisible(self: Post) bool {
+            if (self.result) |result| return result.content != null;
+            return self.visibility != .user and self.text.len > 0;
+        }
+
         pub fn isShown(self: Post) bool {
+            if (self.result) |result| return result.isShown();
             return self.visibility != .agent and self.text.len > 0;
         }
 
@@ -6670,6 +6677,7 @@ pub const Core = struct {
         /// A post to deliver to each recipient.
         pub const Payload = struct {
             name: []const u8 = "",
+            result: ?shared_results.Result = null,
             text: []const u8 = "",
             data: ?[]const u8 = null,
             visibility: Journal.Post.Visibility = .both,
@@ -11305,11 +11313,11 @@ test "a background lua job posts to its own agent, which runs on a queued post a
 
         const script =
             \\jig.tools.wait_gate({ which = "first" })
-            \\jig.post({ text = "alert one" })
+            \\jig.post({ content = "alert one" })
             \\jig.tools.wait_gate({ which = "second" })
-            \\jig.post({ name = "watcher.alert", text = "alert two" })
+            \\jig.post({ name = "watcher.alert", content = "alert two" })
             \\jig.tools.wait_gate({ which = "third" })
-            \\jig.post({ text = "quiet note", delivery = "defer" })
+            \\jig.post({ content = "quiet note", delivery = "defer" })
             \\jig.tools.wait_gate({ which = "finish" })
             \\return "watcher stopped"
         ;
@@ -32471,7 +32479,11 @@ test "retained tools.Runtime gates Lua runtime and Store calls safely after core
 
     const chat_out = retained.modelText(arena, .{ .model = "fake/model", .system = "", .messages = &.{} });
     try testing.expect(chat_out == .err);
-    const send_out = retained.send(arena, &.{ .text = "hi", .delivery = .queue, .to = &.{"s"} });
+    const send_out = retained.send(arena, &.{
+        .result = .{ .content = .{ .text = "hi" } },
+        .delivery = .queue,
+        .to = &.{"s"},
+    });
     try testing.expect(send_out.is_error);
 
     var abort: Latch = .{};

@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const Latch = @import("../base/Latch.zig");
+const owned_post = @import("../base/owned.zig");
 const http = @import("../net/http.zig");
 const attachments = @import("../protocol/attachments.zig");
 const content = @import("../protocol/content.zig");
@@ -180,6 +181,7 @@ pub const Posted = struct {
     /// The id of the sending agent, or empty when no agent sent it.
     from: []const u8 = "",
     text: []const u8,
+    content: ?results.ResultContent = null,
 
     /// The parts of the post as marked user text.
     pub fn parts(self: Posted) [10][]const u8 {
@@ -200,17 +202,40 @@ pub const Posted = struct {
     }
 
     pub fn dupe(self: Posted, gpa: std.mem.Allocator) error{OutOfMemory}!Posted {
-        const name = try gpa.dupe(u8, self.name);
-        errdefer gpa.free(name);
-        const from = try gpa.dupe(u8, self.from);
-        errdefer gpa.free(from);
-        return .{ .name = name, .from = from, .text = try gpa.dupe(u8, self.text) };
+        return owned_post.dupe(gpa, self);
     }
 
     pub fn deinit(self: Posted, gpa: std.mem.Allocator) void {
-        gpa.free(self.name);
-        gpa.free(self.from);
-        gpa.free(self.text);
+        owned_post.deinit(gpa, self);
+    }
+
+    pub fn modelParts(
+        self: Posted,
+        arena: std.mem.Allocator,
+        model: *const models.Entry,
+    ) std.mem.Allocator.Error![]const Prompt.Part {
+        const frame = self.parts();
+        const value = self.content orelse results.ResultContent{ .text = self.text };
+        const items: []const Prompt.Part = switch (value) {
+            .text => |text| &.{.{ .text = text }},
+            .json => |json| &.{.{ .text = json.written() }},
+            .image => |image| &.{.{ .image = image }},
+            .sequence => |items| items,
+        };
+        var text: std.ArrayList(u8) = .empty;
+        for (frame[0..8]) |part| try text.appendSlice(arena, part);
+        var output: std.ArrayList(Prompt.Part) = .empty;
+        for (items) |item| switch (item) {
+            .text => |str| try text.appendSlice(arena, str),
+            .image => if (model.images) {
+                if (text.items.len > 0) try output.append(arena, .{ .text = text.items });
+                try output.append(arena, item);
+                text = .empty;
+            } else try text.appendSlice(arena, image_left_out),
+        };
+        try text.appendSlice(arena, frame[9]);
+        try output.append(arena, .{ .text = text.items });
+        return output.items;
     }
 };
 
@@ -855,6 +880,27 @@ test "Posted.parts frames a post with its name and sending agent when present" {
         defer std.testing.allocator.free(text);
         try std.testing.expectEqualStrings(case.text, text);
     }
+}
+
+test "posts keep adjacent images inside one message" {
+    var storage: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 1024, .images = true };
+    const image: content.Image = .{ .media_type = "image/png", .data = "aGk=" };
+    const post: Posted = .{ .text = "", .content = .{ .sequence = &.{
+        .{ .text = "before" }, .{ .image = image }, .{ .image = image }, .{ .text = "after" },
+    } } };
+    const parts = try post.modelParts(arena, &model);
+    try std.testing.expectEqual(4, parts.len);
+    try std.testing.expectEqualStrings("<message>before", parts[0].text);
+    try std.testing.expectEqualDeep(image, parts[1].image);
+    try std.testing.expectEqualDeep(image, parts[2].image);
+    try std.testing.expectEqualStrings("after</message>", parts[3].text);
+    model.images = false;
+    const plain = try post.modelParts(arena, &model);
+    const expected = "<message>before" ++ image_left_out ++ image_left_out ++ "after</message>";
+    try std.testing.expectEqualStrings(expected, plain[0].text);
 }
 
 test "Prompt.parts wraps voice prompts in transcript tags only for a model" {

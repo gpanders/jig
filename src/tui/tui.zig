@@ -1867,22 +1867,25 @@ pub const Tui = struct {
                         .payloads = prompt.payloads,
                         .time = prompt.time orelse 0,
                     } } else null),
-                    .post => |post| try self.takeMessage(feed, .{
-                        .id = post.id,
-                        .queue_ref = post.queue_ref,
-                        .queued = post.queued,
-                        .time = post.time orelse 0,
-                    }, if (post.text) |text| .{ .post = .{
-                        .name = post.name,
-                        .text = text,
-                        .origin = post.origin,
-                        .from_agent = post.from_agent,
-                        .time = post.time orelse 0,
-                    } } else blk: {
-                        self.gpa.free(post.name);
-                        self.gpa.free(post.from_agent);
-                        break :blk null;
-                    }),
+                    .post => |post| {
+                        defer if (post.result) |result| result.deinit(self.gpa);
+                        try self.takeMessage(feed, .{
+                            .id = post.id,
+                            .queue_ref = post.queue_ref,
+                            .queued = post.queued,
+                            .time = post.time orelse 0,
+                        }, if (post.text) |text| .{ .post = .{
+                            .name = post.name,
+                            .text = text,
+                            .origin = post.origin,
+                            .from_agent = post.from_agent,
+                            .time = post.time orelse 0,
+                        } } else blk: {
+                            self.gpa.free(post.name);
+                            self.gpa.free(post.from_agent);
+                            break :blk null;
+                        });
+                    },
                     .usage => {
                         if (feed.usage) |old| old.deinit(self.gpa);
                         feed.usage = update;

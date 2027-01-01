@@ -672,6 +672,7 @@ pub const Snapshot = struct {
 
     pub const Posted = struct {
         name: []const u8 = "",
+        result: ?shared_results.Result = null,
         text: []const u8 = "",
         data: ?[]const u8 = null,
         origin: Post.Origin = .extension,
@@ -745,6 +746,10 @@ pub const Snapshot = struct {
             .post => |post| .{ .post = .{
                 .name = try arena.dupe(u8, post.name),
                 .text = try arena.dupe(u8, post.text),
+                .result = if (post.content) |value|
+                    try (shared_results.Result{ .content = value }).dupe(arena)
+                else
+                    null,
                 .origin = if (post.from.len > 0) .agent else .extension,
                 .from = try arena.dupe(u8, post.from),
             } },
@@ -798,6 +803,7 @@ pub fn dupeSnapshot(arena: Allocator, snap: Snapshot) Allocator.Error!Snapshot {
             .post => |post| .{ .post = .{
                 .name = if (post.name.len > 0) try arena.dupe(u8, post.name) else "",
                 .text = if (post.text.len > 0) try arena.dupe(u8, post.text) else "",
+                .result = if (post.result) |result| try result.dupe(arena) else null,
                 .data = if (post.data) |data| try arena.dupe(u8, data) else null,
                 .origin = post.origin,
                 .from = if (post.from.len > 0) try arena.dupe(u8, post.from) else "",
@@ -837,6 +843,7 @@ pub fn deinitSnapshot(gpa: Allocator, snap: Snapshot) void {
             if (post.name.len > 0) gpa.free(post.name);
             if (post.text.len > 0) gpa.free(post.text);
             if (post.data) |data| gpa.free(data);
+            if (post.result) |result| result.deinit(gpa);
             if (post.from.len > 0) gpa.free(post.from);
         },
     }
@@ -905,6 +912,7 @@ pub fn freePost(gpa: Allocator, post: Post) void {
     if (post.name.len > 0) gpa.free(post.name);
     if (post.text.len > 0) gpa.free(post.text);
     if (post.data) |data| gpa.free(data);
+    if (post.result) |result| result.deinit(gpa);
     if (post.from.len > 0) gpa.free(post.from);
 }
 
@@ -926,6 +934,8 @@ pub fn dupePost(gpa: Allocator, post: Post) Allocator.Error!Post {
     errdefer if (out.text.len > 0) gpa.free(out.text);
     out.data = if (post.data) |data| try gpa.dupe(u8, data) else null;
     errdefer if (out.data) |data| gpa.free(data);
+    out.result = if (post.result) |result| try result.dupe(gpa) else null;
+    errdefer if (out.result) |result| result.deinit(gpa);
     out.from = if (post.from.len > 0) try gpa.dupe(u8, post.from) else "";
     return out;
 }
@@ -1064,6 +1074,7 @@ pub const Post = struct {
     parent: ?u32,
     time: i64,
     name: []const u8 = "",
+    result: ?shared_results.Result = null,
     text: []const u8 = "",
     data: ?[]const u8 = null,
     visibility: Visibility = .both,
@@ -1076,7 +1087,13 @@ pub const Post = struct {
     pub const Origin = protocol.PostOrigin;
 
     /// Returns whether UIs display the post.
+    pub fn modelVisible(self: Post) bool {
+        if (self.result) |result| return result.content != null;
+        return self.visibility != .user and self.text.len > 0;
+    }
+
     pub fn isShown(self: Post) bool {
+        if (self.result) |result| return result.isShown();
         return self.visibility != .agent and self.text.len > 0;
     }
 };
@@ -1637,9 +1654,8 @@ pub fn trim(
                 node.read = !nested;
             },
             .post => {
-                const Shown = struct { text: []const u8 = "", visibility: Post.Visibility = .both };
-                const post = try parseLine(Shown, scratch, line);
-                node.read = post.visibility != .user and post.text.len > 0;
+                const post = try parseLine(Post, scratch, line);
+                node.read = post.modelVisible();
                 if (node.read) {
                     sealed.has_message = true;
                     if (sealed.preview == null) {
@@ -1730,9 +1746,7 @@ fn isRecordLineShown(arena: Allocator, tag: std.meta.Tag(Record), line: []const 
         const event = try parseLine(EventShown, arena, line);
         return event.visible and event.text.len > 0;
     }
-    const PostShown = struct { text: []const u8 = "", visibility: Post.Visibility = .both };
-    const post = try parseLine(PostShown, arena, line);
-    return post.visibility != .agent and post.text.len > 0;
+    return (try parseLine(Post, arena, line)).isShown();
 }
 
 const LineMeta = struct {
@@ -1832,11 +1846,16 @@ const Projected = struct {
 };
 
 fn postMessage(post: Post) ?Projected {
-    if (post.visibility == .user or post.text.len == 0) return null;
+    if (!post.modelVisible()) return null;
     return .{
         .id = post.id,
         .time = post.time,
-        .message = .{ .post = .{ .name = post.name, .from = post.from, .text = post.text } },
+        .message = .{ .post = .{
+            .name = post.name,
+            .from = post.from,
+            .text = if (post.result) |result| result.modelText() else post.text,
+            .content = if (post.result) |result| result.content else null,
+        } },
     };
 }
 
@@ -1918,11 +1937,12 @@ pub fn branchSnapshots(
             else => null,
         };
         if (posted) |post| {
-            const model = post.visibility != .user and post.text.len > 0;
+            const model = post.modelVisible();
             if (context and !model) continue;
             try entries.append(arena, .{ .id = post.id, .time = post.time, .body = .{ .post = .{
                 .name = post.name,
                 .text = post.text,
+                .result = post.result,
                 .data = post.data,
                 .origin = post.origin,
                 .from = post.from,
@@ -2249,14 +2269,17 @@ pub fn matchesHistoryTime(time: i64, query: HistoryQuery) bool {
 
 /// Whether `post` is visible to `lua` tool scripts.
 pub fn isScriptVisiblePost(post: Snapshot.Posted) bool {
-    return post.visibility != .user and post.text.len > 0;
+    return if (post.result) |result| result.content != null else post.visibility != .user and post.text.len > 0;
 }
 
 /// Strips script-hidden fields from `snap` when `script_visible` is set.
 pub fn sanitizeHistorySnapshot(snap: Snapshot, script_visible: bool) Snapshot {
     if (!script_visible) return snap;
     var out = snap;
-    if (out.body == .post) out.body.post.data = null;
+    if (out.body == .post) {
+        out.body.post.data = null;
+        if (out.body.post.result) |*result| result.details = null;
+    }
     return out;
 }
 
@@ -2520,15 +2543,11 @@ fn indexJournalLine(
         .post => {
             const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
             full_line = line;
-            const parsed = try parseLine(struct {
-                visibility: Post.Visibility = .both,
-                text: []const u8 = "",
-                time: i64 = 0,
-            }, scratch, line);
+            const parsed = try parseLine(Post, scratch, line);
             time = parsed.time;
             snapshot_kind = .post;
-            model_visible = parsed.visibility != .user and parsed.text.len > 0;
-            shown = parsed.visibility != .agent and parsed.text.len > 0;
+            model_visible = parsed.modelVisible();
+            shown = parsed.isShown();
         },
         .event => {
             const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
@@ -2732,6 +2751,7 @@ fn parseSnapshotLine(
             const snap: Snapshot = .{ .id = post.id, .time = post.time, .body = .{ .post = .{
                 .name = post.name,
                 .text = post.text,
+                .result = post.result,
                 .data = post.data,
                 .origin = post.origin,
                 .from = post.from,
@@ -2745,6 +2765,7 @@ fn parseSnapshotLine(
             const snap: Snapshot = .{ .id = post.id, .time = post.time, .body = .{ .post = .{
                 .name = post.name,
                 .text = post.text,
+                .result = post.result,
                 .data = post.data,
                 .origin = post.origin,
                 .from = post.from,
@@ -6931,6 +6952,7 @@ pub fn appendPost(self: *Journal, entry: Post, time: i64) Error!u32 {
         .name = entry.name,
         .text = entry.text,
         .data = entry.data,
+        .result = entry.result,
         .visibility = entry.visibility,
         .origin = entry.origin,
         .from = entry.from,
@@ -10596,8 +10618,29 @@ test "history filters match text, time bounds, limit, and script visibility iden
         try testing.expectEqualDeep(expected.entries, actual.entries);
     }
 
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 0,
+        .name = "ci.details",
+        .result = .{ .details = .{ .text = "false" } },
+    }, 7000);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 0,
+        .name = "ci.alert",
+        .result = .{
+            .content = .{ .json = .{ .text = "false" } },
+            .details = .{},
+            .presentation = .hidden,
+        },
+    }, 8000);
     const script_all = try journal.querySnapshots(testing.allocator, arena, &index, .{ .script_visible = true }, null);
-    try testing.expectEqual(@as(usize, 4), script_all.total);
+    try testing.expectEqual(@as(usize, 5), script_all.total);
+    const shown = script_all.entries[4].body.post.result.?;
+    try testing.expectEqualStrings("false", shown.content.?.json.written());
+    try testing.expect(shown.details == null);
     try testing.expect(script_all.entries[3].body.post.data == null);
 
     const tracked = try journal.querySnapshots(testing.allocator, arena, &index, .{

@@ -134,15 +134,19 @@ fn hasContent(message: provider.Message) bool {
 
 fn writeParts(scratch: Allocator, json: *std.json.Stringify, request: provider.Request, at: usize) WriteError!void {
     switch (request.messages[at]) {
-        .user => |prompt| {
-            for (try prompt.parts(scratch, request.model)) |part| switch (part) {
+        .user, .post => {
+            const parts = switch (request.messages[at]) {
+                .user => |prompt| try prompt.parts(scratch, request.model),
+                .post => |post| try post.modelParts(scratch, request.model),
+                else => unreachable,
+            };
+            for (parts) |part| switch (part) {
                 .text => |text| try writeText(json, &.{text}),
                 .image => |image| try json.write(.{
                     .inlineData = .{ .mimeType = image.media_type, .data = image.data },
                 }),
             };
         },
-        .post => |post| try writeText(json, &post.parts()),
         .summary => |text| try writeText(json, &provider.summaryParts(text)),
         .tool_result => |result| {
             try json.beginObject();

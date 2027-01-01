@@ -319,9 +319,7 @@ fn sendFn(ptr: *anyopaque, agent_id: []const u8, arena: Allocator, post: *const 
     const caller: []const u8 = if (agent_id.len > 0) agent_id else core.id;
     const payload: Core.Sending.Payload = .{
         .name = post.name,
-        .text = post.text,
-        .data = post.data,
-        .visibility = post.visibility,
+        .result = post.result,
         .wake = post.delivery != .@"defer",
         .origin = .agent,
     };

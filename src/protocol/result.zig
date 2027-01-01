@@ -218,6 +218,46 @@ pub const Result = struct {
     /// Job ID, set by Jig at launch.
     job: ?u32 = null,
 
+    pub fn isShown(self: Result) bool {
+        if (self.presentation) |value| return value == .shown;
+        return self.content != null;
+    }
+
+    pub fn modelText(self: Result) []const u8 {
+        const value = self.content orelse return "";
+        return switch (value) {
+            .text => |text| text,
+            .json => |json| json.written(),
+            .image, .sequence => "",
+        };
+    }
+
+    pub fn preview(self: Result) []const u8 {
+        if (self.presentation) |setting| switch (setting) {
+            .hidden => return "",
+            .shown => |shown| {
+                if (shown.summary) |summary| return summary.text;
+                if (shown.body) |body| for (body) |part| {
+                    if (part.bundle.markdown()) |text| return text;
+                    if (part.bundle.plain()) |text| return text;
+                };
+            },
+        };
+        const value = self.content orelse return "";
+        return switch (value) {
+            .text => |text| text,
+            .json => |json| json.written(),
+            .image => |image| image.media_type,
+            .sequence => |items| for (items) |item| {
+                if (item == .text) break item.text;
+            } else "Images",
+        };
+    }
+
+    pub fn forUser(self: Result) Result {
+        return .{ .content = self.content, .presentation = self.presentation };
+    }
+
     pub fn jsonStringify(self: Result, json: *std.json.Stringify) std.Io.Writer.Error!void {
         try writePresent(self, json);
     }

@@ -200,7 +200,8 @@ fn post(a: Allocator, io: Io, box: *const Box) !bool {
     const session = try box.converse(a, io, &.{ "$ echo a > notes.txt", "ping", "ping" }) orelse return false;
     if (session.steps.len != 4 or session.posts.len != 1) return false;
     const entry = session.posts[0];
-    return entry.visibility != .user and std.mem.find(u8, entry.text, "notes.txt changed") != null;
+    const result = entry.result orelse return false;
+    return std.mem.find(u8, result.modelText(), "notes.txt changed") != null;
 }
 
 fn dialog(a: Allocator, io: Io, box: *const Box) !bool {

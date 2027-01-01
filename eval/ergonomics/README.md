@@ -33,7 +33,7 @@ configuration identifiers. Use a fresh session for each configuration.
 
 ```lua
 jig.on("turn_start", function(ctx)
-  pcall(ctx.post, { name = "eval.context", data = { revision = "A", config = "small" } })
+  pcall(ctx.post, { name = "eval.context", details = { revision = "A", config = "small" } })
 end)
 ```
 

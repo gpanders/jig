@@ -6232,6 +6232,7 @@ fn preparePost(self: *Loop, sender: ?*Node, target: *Node, payload: Core.Sending
     const template: Core.Post = .{
         .name = payload.name,
         .text = payload.text,
+        .result = payload.result,
         .data = payload.data,
         .visibility = payload.visibility,
         .origin = payload.origin,
@@ -6271,7 +6272,7 @@ fn deliverTo(
 
 /// Delivers `post`, which `target` now owns.
 fn deliverPost(self: *Loop, target: *Node, post: Core.Post, wake: bool, interrupt_now: bool) void {
-    assert(!(wake or interrupt_now) or (post.visibility != .user and post.text.len > 0));
+    assert(!(wake or interrupt_now) or ((post.modelVisible())));
     const time = self.clock();
     target.events.appendAssumeCapacity(.{
         .post = post,
@@ -6302,7 +6303,9 @@ fn announceQueue(self: *Loop, agent: *Node) void {
     if (self.tree.stopping) return;
     for (agent.events.items) |*pending| {
         if (pending.announced or !pending.post.isShown()) continue;
-        if (pending.post.visibility == .user) if (self.recordUserPost(agent, pending)) continue;
+        if (!pending.post.modelVisible() and pending.post.isShown()) {
+            if (self.recordUserPost(agent, pending)) continue;
+        }
         pending.announced = true;
         self.sendQueuedPost(agent, pending);
     }
@@ -6346,6 +6349,7 @@ fn postEntry(post: Core.Post, time: i64) Journal.Post {
         .time = time,
         .name = post.name,
         .text = post.text,
+        .result = post.result,
         .data = post.data,
         .visibility = post.visibility,
         .origin = post.origin,
@@ -6359,7 +6363,8 @@ fn sendQueuedPost(self: *Loop, agent: *Node, pending: *const PendingEvent) void 
         .queue_ref = pending.ref,
         .queued = true,
         .name = post.name,
-        .text = post.text,
+        .text = if (post.result) |result| result.preview() else post.text,
+        .result = if (post.result) |result| result.forUser() else null,
         .origin = post.origin,
         .from_agent = post.from,
     }) catch return self.lose(agent, .post) });
@@ -6378,7 +6383,8 @@ fn sendRecordedPost(self: *Loop, agent: *Node, pending: *const PendingEvent, id:
     self.sendTo(agent, .{ .post = wire.own(@FieldType(protocol.Message, "post"), self.core.gpa, .{
         .id = id,
         .name = post.name,
-        .text = post.text,
+        .text = if (post.result) |result| result.preview() else post.text,
+        .result = if (post.result) |result| result.forUser() else null,
         .origin = post.origin,
         .from_agent = post.from,
         .time = pending.time,

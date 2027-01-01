@@ -254,8 +254,12 @@ fn writeItems(
     model: *const models.Entry,
 ) Error!void {
     switch (message) {
-        .user => |prompt| {
-            const parts = try prompt.parts(scratch, model);
+        .user, .post => {
+            const parts = switch (message) {
+                .user => |prompt| try prompt.parts(scratch, model),
+                .post => |post| try post.modelParts(scratch, model),
+                else => unreachable,
+            };
             if (parts.len == 1) {
                 if (parts[0].text.len > 0) try writeMessage(json, "user", &.{parts[0].text}, "");
             } else {
@@ -272,7 +276,6 @@ fn writeItems(
                 try json.endObject();
             }
         },
-        .post => |post| try writeMessage(json, "user", &post.parts(), ""),
         .summary => |text| try writeMessage(json, "user", &provider.summaryParts(text), ""),
         .tool_result => |result| {
             try json.beginObject();

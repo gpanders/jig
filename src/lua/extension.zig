@@ -4237,7 +4237,7 @@ fn ctxStop(state_or_null: ?State) callconv(.c) c_int {
 
 const AgentId = library.AgentId;
 
-/// `ctx.post{ name?, text?, data?, to?, visibility?, delivery? }`:
+/// `ctx.post{ name?, content?, details?, presentation?, to?, delivery? }`:
 /// posts a session entry to one or more agents. Raises on invalid options;
 /// returns `true` on delivery or `nil, err` when the entry cannot be delivered.
 fn ctxPost(state_or_null: ?State) callconv(.c) c_int {
@@ -4248,9 +4248,7 @@ fn ctxPost(state_or_null: ?State) callconv(.c) c_int {
     const post = library.parsePost(state, "ctx.post", arena, caller, .{});
     const payload: Core.Sending.Payload = .{
         .name = post.name,
-        .text = post.text,
-        .data = post.data,
-        .visibility = post.visibility,
+        .result = post.result,
         .wake = post.delivery != .@"defer",
         .origin = .extension,
     };
@@ -22418,7 +22416,9 @@ test "jig.usage returns usage for the agent's tree and nil outside an agent" {
             ) tools.Result {
                 const Self = @This();
                 const self: *Self = @ptrCast(@alignCast(ptr));
-                if (std.mem.eql(u8, payload.name, "test.sample") and payload.data != null and payload.text.len == 0) {
+                const result = payload.result orelse unreachable;
+                const metadata = result.details != null and result.content == null;
+                if (metadata and std.mem.eql(u8, payload.name, "test.sample")) {
                     self.count += 1;
                 }
                 return tools.plainResult(arena, "sent", false);
@@ -22460,15 +22460,15 @@ test "jig.usage returns usage for the agent's tree and nil outside an agent" {
         try t.loadClean(
             \\got = {}
             \\jig.on("turn_end", function(ctx)
-            \\  assert(not pcall(ctx.post, { name = "x", data = {} }))
-            \\  assert(not pcall(ctx.post, { name = "jig.x", data = {} }))
+            \\  assert(not pcall(ctx.post, { name = "x", details = {} }))
+            \\  assert(not pcall(ctx.post, { name = "jig.x", details = {} }))
             \\  assert(not pcall(jig.usage, "invalid"))
             \\  assert(not pcall(jig.usage, "agent"))
             \\  assert(not pcall(jig.usage, { include_children = "no" }))
             \\  assert(not pcall(jig.usage, { bogus = true }))
             \\  local self_u, self_err = jig.usage({ agent = ctx.agent.id, include_children = false })
             \\  assert(self_u ~= nil or (ctx.agent.id == "gone" and self_err == "unknown agent gone"))
-            \\  ctx.post({ name = "test.sample", data = ctx.agent.id })
+            \\  ctx.post({ name = "test.sample", details = ctx.agent.id })
             \\  got[ctx.agent.id] = jig.usage({ agent = ctx.agent.id })
             \\end)
         );
@@ -22530,9 +22530,12 @@ test "ctx.post validates options and forwards recipients and payload" {
                 self.to = copy;
                 const post = payload.*;
                 self.name = testing.allocator.dupe(u8, post.name) catch unreachable;
-                self.text = testing.allocator.dupe(u8, post.text) catch unreachable;
-                self.data = if (post.data) |d| testing.allocator.dupe(u8, d) catch unreachable else "";
-                self.visibility = post.visibility;
+                const result = post.result.?;
+                const text = if (result.content) |value| value.text else "";
+                self.text = testing.allocator.dupe(u8, text) catch unreachable;
+                self.data = if (result.details) |d| testing.allocator.dupe(u8, d.written()) catch unreachable else "";
+                const shown = result.isShown();
+                self.visibility = if (!shown and result.content != null) .agent else .both;
                 self.wake = post.wake;
                 self.interrupt = interrupt;
                 if (self.fail) return tools.plainResult(arena, "not sent: no agent s1/9", true);
@@ -22563,37 +22566,37 @@ test "ctx.post validates options and forwards recipients and payload" {
             \\jig.on("turn_end", function(ctx)
             \\  step = step + 1
             \\  if step == 1 then
-            \\    assert(ctx.post({ to = "s1/2", text = "one" }) == true)
+            \\    assert(ctx.post({ to = "s1/2", content = "one", details = jig.json.null }) == true)
             \\  elseif step == 2 then
             \\    local ok = ctx.post({
-            \\      to = { "s1/1", "s1/3" }, name = "watch.changed", text = "two", delivery = "interrupt",
+            \\      to = { "s1/1", "s1/3" }, name = "watch.changed", content = "two", delivery = "interrupt",
             \\    })
             \\    assert(ok == true)
             \\  elseif step == 3 then
-            \\    assert(ctx.post({ to = "s1/9", name = "test.sample", data = { a = 1 }, text = "later",
-            \\      visibility = "agent", delivery = "defer" }) == true)
+            \\    assert(ctx.post({ to = "s1/9", name = "test.sample", details = { a = 1 }, content = "later",
+            \\      presentation = false, delivery = "defer" }) == true)
             \\  elseif step == 4 then
-            \\    assert(not pcall(ctx.post, { to = 1, text = "x" }))
-            \\    assert(not pcall(ctx.post, { to = "", text = "x" }))
+            \\    assert(not pcall(ctx.post, { to = 1, content = "x" }))
+            \\    assert(not pcall(ctx.post, { to = "", content = "x" }))
             \\    assert(not pcall(ctx.post, { to = "s1/1" }))
-            \\    assert(not pcall(ctx.post, { to = "s1/1", text = "" }))
-            \\    assert(not pcall(ctx.post, { to = { 1 }, text = "x" }))
-            \\    assert(not pcall(ctx.post, { to = { "" }, text = "x" }))
-            \\    assert(not pcall(ctx.post, { to = "s1/1", text = "x", delivery = "yes" }))
-            \\    assert(not pcall(ctx.post, { to = "s1/1", text = "x", visibility = "none" }))
-            \\    assert(not pcall(ctx.post, { to = "s1/1", data = 1, delivery = "queue" }))
-            \\    assert(not pcall(ctx.post, { to = "s1/1", data = 1, visibility = "agent" }))
-            \\    assert(not pcall(ctx.post, { to = "s1/1", text = "x", visible = false }))
-            \\    assert(not pcall(ctx.post, { to = "s1/1", text = "x", visibility = "user", delivery = "defer" }))
-            \\    assert(not pcall(ctx.post, { name = "bare", data = 1 }))
-            \\    assert(not pcall(ctx.post, { name = "jig.x", data = 1 }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", text = "old" }))
+            \\    assert(not pcall(ctx.post, { to = { 1 }, content = "x" }))
+            \\    assert(not pcall(ctx.post, { to = { "" }, content = "x" }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", content = "x", delivery = "yes" }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", content = "x", visibility = "none" }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", details = 1, delivery = "queue" }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", details = 1, visibility = "agent" }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", content = "x", visible = false }))
+            \\    assert(not pcall(ctx.post, { to = "s1/1", content = "x", visibility = "user", delivery = "defer" }))
+            \\    assert(not pcall(ctx.post, { name = "bare", details = 1 }))
+            \\    assert(not pcall(ctx.post, { name = "jig.x", details = 1 }))
             \\    assert(not pcall(ctx.post, "x"))
             \\    assert(not pcall(ctx.post, {}))
             \\  elseif step == 5 then
-            \\    local ok, err = ctx.post({ to = "s1/1", text = "x" })
+            \\    local ok, err = ctx.post({ to = "s1/1", content = "x" })
             \\    assert(ok == nil and err == "not sent: no agent s1/9", tostring(err))
             \\  elseif step == 6 then
-            \\    local ok, err = ctx.post({ to = { "s1/1", "s1/9" }, text = "x" })
+            \\    local ok, err = ctx.post({ to = { "s1/1", "s1/9" }, content = "x" })
             \\    assert(ok == nil and tostring(err):find("not sent to agent s1/9", 1, true), tostring(err))
             \\  end
             \\end)
@@ -22607,7 +22610,7 @@ test "ctx.post validates options and forwards recipients and payload" {
         try testing.expectEqualStrings("s1/2", cap.to[0]);
         try testing.expectEqualStrings("", cap.name);
         try testing.expectEqualStrings("one", cap.text);
-        try testing.expectEqualStrings("", cap.data);
+        try testing.expectEqualStrings("null", cap.data);
         try testing.expectEqual(Journal.Post.Visibility.both, cap.visibility);
         try testing.expect(cap.wake);
         try testing.expect(!cap.interrupt);
@@ -23235,11 +23238,11 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
 
         try t.loadClean(
             \\jig.on("ui_attach", function(ctx)
-            \\  assert(ctx.post({ text = "hi", delivery = "interrupt" }) == true)
-            \\  ctx.post({ name = "watch.changed", text = "changed", delivery = "interrupt" })
-            \\  ctx.post({ name = "watch.changed", text = "changed", delivery = "defer" })
-            \\  assert(not pcall(ctx.post, { data = 1, delivery = "queue" }))
-            \\  assert(not pcall(ctx.post, { text = "hi", delivery = "bogus" }))
+            \\  assert(ctx.post({ content = "hi", delivery = "interrupt" }) == true)
+            \\  ctx.post({ name = "watch.changed", content = "changed", delivery = "interrupt" })
+            \\  ctx.post({ name = "watch.changed", content = "changed", delivery = "defer" })
+            \\  assert(not pcall(ctx.post, { details = 1, delivery = "queue" }))
+            \\  assert(not pcall(ctx.post, { content = "hi", delivery = "bogus" }))
             \\  assert(ctx.stop({ agent = "s/2" }) == "stopped")
             \\  local n, err = ctx.spawn({ title = "task", prompt = "go" })
             \\  assert(n == nil and err == "not spawned: no agent")
@@ -23257,7 +23260,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\      vars = { triage = { event = 7 }, skip = jig.json.null }, model = "fake/small", thinking = "low",
             \\      limits = { steps = 8, time = 1.5, cost = 0.5 } }))
             \\    assert(s2.number == nil and s2.agent == "s/2" and s2.job == nil)
-            \\    ctx.post({ text = "self prompt", delivery = "interrupt" })
+            \\    ctx.post({ content = "self prompt", delivery = "interrupt" })
             \\    assert(not pcall(ctx.spawn, "bad"))
             \\    assert(not pcall(ctx.spawn, { title = "", prompt = "go" }))
             \\    assert(not pcall(ctx.spawn, { title = "task" }))
@@ -23274,7 +23277,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\    for _, limits in ipairs({ 3, { steps = 0 }, { time = 0 }, { time = -1 }, { tokens = 1 } }) do
             \\      assert(not pcall(ctx.spawn, { title = "task", prompt = "go", limits = limits }))
             \\    end
-            \\    assert(not pcall(ctx.post, { name = "bad", text = "x" }))
+            \\    assert(not pcall(ctx.post, { name = "bad", content = "x" }))
             \\    assert(not pcall(ctx.wait, 1))
             \\    assert(not pcall(ctx.wait, ""))
             \\    assert(not pcall(ctx.stop, 42))
@@ -23489,7 +23492,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\user_perms_ok = false
             \\jig.on("turn_end", function(ctx)
             \\  if _G.fire_hook and ctx.agent and ctx.agent.id == "s" and hook_send_result == nil then
-            \\    assert(pcall(ctx.post, { to = "s/1", text = "from hook" }))
+            \\    assert(pcall(ctx.post, { to = "s/1", content = "from hook" }))
             \\    hook_send_result = "sent to agent s/1"
             \\  end
             \\end)
@@ -23541,7 +23544,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\        assert(b == nil and be == want, tostring(be))
             \\        local c, ce = ctx.stop({ agent = bad })
             \\        assert(c == nil and ce == want, tostring(ce))
-            \\        local ok, de = ctx.post({ to = bad, text = "hi", delivery = "interrupt" })
+            \\        local ok, de = ctx.post({ to = bad, content = "hi", delivery = "interrupt" })
             \\        assert(ok == nil and de:find(want, 1, true), tostring(de))
             \\      end
             \\      -- Grandchild s/3 is below s/1: wait/interrupt/stop allowed.

@@ -859,7 +859,7 @@ test "a callback suspends, and its result ends the call" {
             \\local result, err, rest = jig.tools.counter({}, function(update)
             \\  jig.time.sleep(0.001)
             \\  local reply = assert(jig.models.text { model = "fake/m", prompt = "hi" })
-            \\  local sent, why = ctx.post { text = "note" }
+            \\  local sent, why = ctx.post { content = "note" }
             \\  assert(sent == nil and why:find("no agent"), why)
             \\  seen[#seen + 1] = jig.tools.echo({ n = update.content.n }).content.n
             \\  ctx.yield(update)

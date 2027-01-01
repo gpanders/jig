@@ -80,6 +80,9 @@ pub fn estimate(message: Message) u64 {
         .post => |post| blk: {
             var sum: usize = 0;
             for (post.parts()) |part| sum += part.len;
+            if (post.content) |value| {
+                break :blk .{ sum - post.text.len + value.textBytes(), value.imageCount() };
+            }
             break :blk .{ sum, 0 };
         },
     };
@@ -224,6 +227,12 @@ test "a request adds what the user asked to the instructions" {
     const text = try request(testing.allocator, .{ .prompt = "Sum up." }, "Keep the test names.");
     defer testing.allocator.free(text);
     try testing.expectEqualStrings("Sum up.\n\nAlso: Keep the test names.", text);
+}
+
+test "estimate counts post content once" {
+    const text = "12345678";
+    const plain = estimate(.{ .post = .{ .text = text } });
+    try testing.expectEqual(plain, estimate(.{ .post = .{ .text = text, .content = .{ .text = text } } }));
 }
 
 test "estimate counts deduplicated reference text, paste delta, and mixed images" {
