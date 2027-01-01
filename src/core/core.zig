@@ -3639,27 +3639,39 @@ pub const Core = struct {
         const copies = try arena.dupe(ui_attachments.AttachmentPayload, payloads);
         var out: std.ArrayList(Journal.PayloadArtifact) = .empty;
         for (copies, 0..) |*payload, index| {
-            const img_ptr: *ui_content.Image = switch (payload.*) {
-                .image => |*img| img,
-                .reference => |*ref| switch (ref.content) {
+            const items: []shared_results.ResultContent.Item = if (payload.* == .reference and
+                payload.reference.content == .sequence)
+            blk: {
+                if (payload.reference.content.sequence.len == 0) continue;
+                const items = try arena.dupe(shared_results.ResultContent.Item, payload.reference.content.sequence);
+                payload.reference.content.sequence = items;
+                break :blk items;
+            } else &.{};
+            for (0..@max(items.len, 1)) |item_index| {
+                const img_ptr: *ui_content.Image = switch (payload.*) {
                     .image => |*img| img,
-                    .text => continue,
-                },
-                .paste => continue,
-            };
-            const raw = (try decodeArtifactPayload(arena, img_ptr.media_type, img_ptr.data)) orelse
-                return .{ .payloads = payloads, .artifacts = &.{} };
-            const num = self.next_artifact.fetchAdd(1, .monotonic);
-            const name = try arena.print("a{d}{s}", .{ num, Journal.artifactExt(img_ptr.media_type) });
-            Journal.writeArtifact(self.io, dir, self.id, name, raw) catch
-                return .{ .payloads = payloads, .artifacts = &.{} };
-            try out.append(arena, .{
-                .payload = @intCast(index),
-                .mime = img_ptr.media_type,
-                .file = name,
-                .bytes = raw.len,
-            });
-            img_ptr.data = "";
+                    .reference => |*ref| switch (ref.content) {
+                        .image => |*img| img,
+                        .sequence => if (items[item_index] == .image) &items[item_index].image else continue,
+                        else => continue,
+                    },
+                    .paste => continue,
+                };
+                const raw = (try decodeArtifactPayload(arena, img_ptr.media_type, img_ptr.data)) orelse
+                    return .{ .payloads = payloads, .artifacts = &.{} };
+                const num = self.next_artifact.fetchAdd(1, .monotonic);
+                const name = try arena.print("a{d}{s}", .{ num, Journal.artifactExt(img_ptr.media_type) });
+                Journal.writeArtifact(self.io, dir, self.id, name, raw) catch
+                    return .{ .payloads = payloads, .artifacts = &.{} };
+                try out.append(arena, .{
+                    .payload = @intCast(index),
+                    .item = if (items.len > 0) @intCast(item_index) else null,
+                    .mime = img_ptr.media_type,
+                    .file = name,
+                    .bytes = raw.len,
+                });
+                img_ptr.data = "";
+            }
         }
         return .{ .payloads = copies, .artifacts = out.items };
     }
@@ -5117,41 +5129,26 @@ pub const Core = struct {
         canonical: []const u8,
         out: ResolvedAttachment,
     ) std.mem.Allocator.Error!?ResolvedList {
-        switch (out.content) {
-            .text => |text| {
-                if (text.len > ui_attachments.max_extension_text_bytes) {
-                    return try state.fail(.invalid, "{s}{s}: content exceeds maximum size", .{
-                        entry.prefix,
-                        ref.value,
-                    });
-                }
-                if (text.len > ui_attachments.max_prompt_text_bytes -| state.total_text_bytes) {
-                    return try state.fail(.invalid, "{s}{s}: prompt attachment text exceeds maximum size", .{
-                        entry.prefix,
-                        ref.value,
-                    });
-                }
-                state.total_text_bytes += text.len;
-            },
-            .image => |img| {
-                if (state.image_count >= ui_content.max_prompt_images) {
-                    return try state.fail(.invalid, "{s}{s}: too many images on one prompt", .{
-                        entry.prefix,
-                        ref.value,
-                    });
-                }
-                if (ui_attachments.validateImage(img)) |reason| {
-                    return try state.fail(.invalid, "{s}{s}: {s}", .{ entry.prefix, ref.value, reason });
-                }
-                state.image_count += 1;
-            },
+        const bytes = out.content.textBytes();
+        if (bytes > ui_attachments.max_extension_text_bytes) {
+            return try state.fail(.invalid, "{s}{s}: content exceeds maximum size", .{ entry.prefix, ref.value });
         }
-        if (out.summary != null or out.body.len > 0) {
-            const json = try std.json.Stringify.valueAlloc(
-                state.scratch,
-                .{ .summary = out.summary, .body = out.body },
-                .{ .emit_null_optional_fields = false },
-            );
+        if (bytes > ui_attachments.max_prompt_text_bytes -| state.total_text_bytes) {
+            return try state.fail(.invalid, "{s}{s}: prompt attachment text exceeds maximum size", .{
+                entry.prefix, ref.value,
+            });
+        }
+        const images = out.content.imageCount();
+        if (images > ui_content.max_prompt_images -| state.image_count) {
+            return try state.fail(.invalid, "{s}{s}: too many images on one prompt", .{ entry.prefix, ref.value });
+        }
+        if (out.content.validate()) |reason| {
+            return try state.fail(.invalid, "{s}{s}: {s}", .{ entry.prefix, ref.value, reason });
+        }
+        state.total_text_bytes += bytes;
+        state.image_count += images;
+        if (out.presentation) |presentation| {
+            const json = try std.json.Stringify.valueAlloc(state.scratch, presentation, .{});
             if (json.len > ui_attachments.max_presentation_bytes) {
                 return try state.fail(.invalid, "{s}{s}: presentation exceeds maximum size", .{
                     entry.prefix,
@@ -5169,9 +5166,9 @@ pub const Core = struct {
             .display = display,
             .content = out.content,
             .mime = out.mime,
-            .icon = out.icon orelse entry.icon,
-            .summary = out.summary,
-            .body = out.body,
+            .icon = entry.icon,
+            .details = .{ .json = out.details },
+            .presentation = out.presentation,
             .file = out.file,
             .path_only = out.path_only,
         } };
@@ -38705,7 +38702,7 @@ const ResolveFixture = struct {
         return .{
             .content = .{ .text = try arena.print("Task body {s}", .{value}) },
             .mime = "text/markdown",
-            .summary = .{ .text = try arena.print("Summary {s}", .{value}) },
+            .presentation = .{ .shown = .{ .summary = .{ .text = try arena.print("Summary {s}", .{value}) } } },
         };
     }
 };
@@ -38935,17 +38932,26 @@ test "journal resume preserves mixed attachments, externalized images, and custo
                 .display = "#t1",
                 .content = .{ .text = "captured text </attachment>" },
                 .mime = "text/markdown",
-                .summary = .{ .text = "UI summary" },
-                .body = &.{.{ .bundle = .{ .entries = &.{
-                    .{ .mime = "text/plain", .value = .{ .text = "Custom UI body" } },
-                } } }},
+                .details = .{ .json = .{ .text = "null" } },
+                .presentation = .{ .shown = .{
+                    .summary = .{ .text = "UI summary" },
+                    .body = &.{.{ .bundle = .{ .entries = &.{
+                        .{ .mime = "text/plain", .value = .{ .text = "Custom UI body" } },
+                    } } }},
+                } },
             } },
             .{ .image = .{ .media_type = "image/png", .data = "AQID" } },
             .{ .reference = .{
                 .provider = "file",
                 .value = "img.png",
                 .display = "@img.png",
-                .content = .{ .image = .{ .media_type = "image/jpeg", .data = "BAUG" } },
+                .content = .{ .sequence = &.{
+                    .{ .text = "before" },
+                    .{ .image = .{ .media_type = "image/jpeg", .data = "BAUG" } },
+                    .{ .text = "after" },
+                } },
+                .details = .{ .json = .{ .text = "false" } },
+                .presentation = .hidden,
             } },
         },
     };
@@ -38954,6 +38960,14 @@ test "journal resume preserves mixed attachments, externalized images, and custo
     const arena = arena_state.allocator();
     const initial = try prompt.parts(arena, &img_model);
 
+    try testing.expectStringEndsWith(initial[2].text, "before\n");
+    try testing.expectEqualStrings("\nafter</attachment>", initial[4].text);
+    const text_model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 256, .images = false };
+    const plain = try prompt.parts(arena, &text_model);
+    try testing.expectStringEndsWith(
+        plain[0].text,
+        "before" ++ provider.image_left_out ++ "after</attachment>\n" ++ provider.image_left_out,
+    );
     const ext = try harness.core.externalizePromptPayloads(arena, prompt.payloads);
     try testing.expectEqual(@as(usize, 2), ext.artifacts.len);
     _ = try journal.userWithPayloadArtifacts(prompt, ext.payloads, ext.artifacts, 100);
@@ -38972,10 +38986,13 @@ test "journal resume preserves mixed attachments, externalized images, and custo
     try testing.expectEqualDeep(initial, restored);
     try testing.expectEqualStrings("AQID", restored[1].image.data);
     try testing.expectEqualStrings("BAUG", restored[3].image.data);
+    try testing.expectEqualStrings("null", resumed.payloads[1].reference.details.json.?.written());
+    try testing.expectEqualStrings("false", resumed.payloads[3].reference.details.json.?.written());
+    try testing.expect(resumed.payloads[3].reference.presentation.? == .hidden);
     try testing.expectEqualStrings("captured text </attachment>", resumed.payloads[1].reference.content.text);
     try testing.expectEqualStrings(
         "Custom UI body",
-        resumed.payloads[1].reference.body[0].bundle.entries[0].value.text,
+        resumed.payloads[1].reference.shown().body.?[0].bundle.entries[0].value.text,
     );
 }
 

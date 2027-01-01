@@ -34,9 +34,10 @@ jig.attachment {
     resolves = resolves + 1
     return {
       content = "Task " .. value,
-      mime = "text/markdown",
+      presentation = {
       summary = "Summary " .. value,
       body = { { bundle = { ["text/plain"] = "Body " .. value } } },
+      },
     }
   end,
 }
@@ -56,7 +57,7 @@ jig.attachment {
   description = "Resolve only",
   resolve = function(_, value)
     resolves = resolves + 1
-    return "Resolved " .. value
+    return { content = "Resolved " .. value }
   end,
 }
 

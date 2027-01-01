@@ -135,8 +135,8 @@ function jig.history(opts) end
 
 ---@class jig.HistoryAttachment
 ---@field kind "paste"|"image"|"reference"
----@field content? string Captured text content for `paste` and text `reference` entries.
----@field media_type? string MIME type for `image` and image-valued `reference` entries.
+---@field content? jig.Content Captured content for `paste` and `reference` entries.
+---@field media_type? string MIME type for `image` entries.
 ---@field provider? string Registered provider name for `reference` entries.
 ---@field value? string Canonical reference value for `reference` entries.
 ---@field display? string Display identifier for `reference` entries.
@@ -387,11 +387,9 @@ function jig.converter(converter) end
 ---@field incomplete? boolean Request another search after typing pauses.
 
 ---@class jig.Attachment Resolved reference attachment returned by `resolve(ctx, value)`.
----@field content string Raw UTF-8 text or image bytes (up to 256 KiB for text, 5 MiB for images).
----@field mime? string Optional concrete MIME type (supported image MIME types become native image blocks).
----@field icon? string Optional UI icon name or raw SVG string.
----@field summary? jig.Segment Optional UI summary shown alongside the reference identifier.
----@field body? jig.Part[] Optional custom UI body rendered when expanded.
+---@field content jig.Content
+---@field details? any JSON data for extensions.
+---@field presentation? jig.Presentation|false
 
 ---@class jig.AttachmentProvider Attachment provider registered with `jig.attachment`.
 ---@field extends? string Existing provider name to inherit from.
@@ -400,7 +398,7 @@ function jig.converter(converter) end
 ---@field description? string Optional description shown in completion menus.
 ---@field icon? string|false Optional UI icon name or raw SVG string, or `false` to clear.
 ---@field complete? (fun(ctx: jig.Context, query: string): (string|jig.AttachmentItem)[]|jig.AttachmentCompletion)|false Completion callback, or `false` to clear an inherited callback.
----@field resolve? (fun(ctx: jig.Context, value: string): (string|jig.Attachment)?, string?)|false Reference resolution callback, or `false` to clear an inherited callback.
+---@field resolve? (fun(ctx: jig.Context, value: string): jig.Attachment?, string?)|false Reference resolution callback, or `false` to clear an inherited callback.
 
 ---@class jig.AttachmentHandle Provider captured by `jig.attachments[name]`.
 ---@field name string Provider name.
@@ -408,7 +406,7 @@ function jig.converter(converter) end
 ---@field description string Provider description.
 ---@field icon? string Optional icon name or raw SVG string.
 ---@field complete? fun(ctx: jig.Context, query: string): (string|jig.AttachmentItem)[]|jig.AttachmentCompletion Captured original `complete` callback.
----@field resolve? fun(ctx: jig.Context, value: string): (string|jig.Attachment)?, string? Captured original `resolve` callback.
+---@field resolve? fun(ctx: jig.Context, value: string): jig.Attachment?, string? Captured original `resolve` callback.
 
 ---Registers an attachment provider during init.
 ---@param provider jig.AttachmentProvider

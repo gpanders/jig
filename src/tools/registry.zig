@@ -12,6 +12,7 @@ const agents = @import("../prompt/agents.zig");
 const system_prompt = @import("../prompt/prompt.zig");
 const actions = @import("../protocol/actions.zig");
 const attachments = @import("../protocol/attachments.zig");
+const protocol = @import("../protocol/protocol.zig");
 const results = @import("../protocol/result.zig");
 const Presentation = results.Presentation;
 const provider = @import("../providers/provider.zig");
@@ -199,12 +200,11 @@ pub const CompleteResult = actions.CompleteResult;
 
 /// Captured content and optional UI presentation returned by an attachment resolver.
 pub const ResolvedAttachment = struct {
-    content: attachments.ResolvedReference.Content,
+    content: results.ResultContent,
     display: ?[]const u8 = null,
     mime: ?[]const u8 = null,
-    icon: ?[]const u8 = null,
-    summary: ?tools.content.Block = null,
-    body: tools.content.Body = &.{},
+    details: ?protocol.Json = null,
+    presentation: ?Presentation.Setting = null,
     file: ?tools.content.File = null,
     path_only: bool = false,
 };

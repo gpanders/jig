@@ -870,7 +870,7 @@ const Clients = struct {
             },
             .user_message => |*prompt| {
                 const has_body = for (prompt.payloads) |payload| {
-                    if (payload == .reference and payload.reference.body.len > 0) break true;
+                    if (payload == .reference and payload.reference.shown().body != null) break true;
                 } else false;
                 if (!has_body) return;
                 const filtered = try attachments.negotiatePayloads(gpa, prompt.payloads, accept);

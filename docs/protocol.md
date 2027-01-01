@@ -81,6 +81,8 @@ Read providers from `attach.snapshot.attachment_providers`. Replace the list on 
 
 In `user_message`, each occurrence links a range to an index in `payloads`. Use the occurrence's original spelling when restoring a shared reference.
 
+Each resolved reference includes `provider`, `value`, `display` and `content`. The `content` tag is `text`, `json`, `image` or `sequence`. A sequence contains text and image items in order. Optional `details` stores JSON. Optional `presentation` overrides the default view. A value of `false` hides the reference view.
+
 If a message without `text` has an unknown `queue_ref`, show a placeholder. Do not fail.
 
 For messages with `agent` equal to the root ID, start a new reply at `reply_started`. Append each `text_delta.params` string without adding spaces or newlines. Keep `thinking_delta` separate. For example, a fake model sends this line.

@@ -166,15 +166,17 @@ fn resolve(
             .content = .{ .text = res.content },
             .display = display,
             .mime = "text/plain",
-            .icon = "file",
-            .summary = .{ .text = if (res.bytes == 0)
-                "empty file"
-            else
-                try arena.print("{d} {s} · {s}", .{
-                    res.lines,
-                    if (res.lines == 1) "line" else "lines",
-                    try tools.sizeText(arena, res.bytes),
-                }) },
+            .presentation = .{ .shown = .{
+                .icon = "file",
+                .summary = .{ .text = if (res.bytes == 0)
+                    "empty file"
+                else
+                    try arena.print("{d} {s} · {s}", .{
+                        res.lines,
+                        if (res.lines == 1) "line" else "lines",
+                        try tools.sizeText(arena, res.bytes),
+                    }) },
+            } },
             .file = .{ .path = res.path, .start = 1 },
             .path_only = false,
         },
@@ -199,8 +201,10 @@ fn resolve(
             break :blk .{
                 .content = .{ .text = note },
                 .display = display,
-                .icon = "file",
-                .summary = .{ .text = summary_text },
+                .presentation = .{ .shown = .{
+                    .icon = "file",
+                    .summary = .{ .text = summary_text },
+                } },
                 .file = .{ .path = res.path, .start = 1 },
                 .path_only = true,
             };
@@ -209,11 +213,13 @@ fn resolve(
             .content = .{ .image = .{ .media_type = res.media_type, .data = res.data } },
             .display = display,
             .mime = res.media_type,
-            .icon = "file",
-            .summary = .{ .text = try arena.print(
-                "{s}, {s}",
-                .{ res.media_type, try tools.sizeText(arena, res.bytes) },
-            ) },
+            .presentation = .{ .shown = .{
+                .icon = "file",
+                .summary = .{ .text = try arena.print(
+                    "{s}, {s}",
+                    .{ res.media_type, try tools.sizeText(arena, res.bytes) },
+                ) },
+            } },
             .file = .{ .path = res.path, .start = 1 },
             .path_only = false,
         },

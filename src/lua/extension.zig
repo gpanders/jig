@@ -7349,20 +7349,11 @@ fn attachmentBaseResolve(state_or_null: ?State) callconv(.c) c_int {
         return 2;
     };
     run.base_attachment = res;
-    c.lua_createtable(state, 0, 4);
-    if (res.mime) |mime| setString(state, "mime", mime);
-    if (res.icon) |icon| setString(state, "icon", icon);
-    if (res.summary) |summary| setString(state, "summary", summary.text);
-    switch (res.content) {
-        .text => |text| setString(state, "content", text),
-        .image => |image| {
-            const decoder = std.base64.standard.Decoder;
-            const size = decoder.calcSizeForSlice(image.data) catch lua.raise(state, "invalid image", .{});
-            const bytes = run.arena.alloc(u8, size) catch outOfMemory(state);
-            decoder.decode(bytes, image.data) catch lua.raise(state, "invalid image", .{});
-            setString(state, "content", bytes);
-        },
-    }
+    lua_result.push(state, run.arena, .{
+        .content = res.content,
+        .details = res.details,
+        .presentation = res.presentation,
+    });
     return 1;
 }
 
@@ -8758,14 +8749,6 @@ const HookRun = struct {
         return 2;
     }
 
-    const ResolveOutput = struct {
-        content: lua.Bytes,
-        mime: ?[]const u8 = null,
-        icon: ?[]const u8 = null,
-        summary: ?lua_ui.Title = null,
-        body: ?lua_parts.Body = null,
-    };
-
     fn resolveFinish(self: *HookRun, state: State, results: c_int) void {
         const base = if (results > 0) c.lua_gettop(state) - results + 1 else c.lua_gettop(state) + 1;
         if (results <= 0 or c.lua_type(state, base) == c.LUA_TNIL) {
@@ -8775,39 +8758,21 @@ const HookRun = struct {
             }
             lua.raise(state, "resolve: returned nil", .{});
         }
-        const kind = c.lua_type(state, base);
-        if (kind == c.LUA_TSTRING) {
-            const text = lua.read(state, []const u8, self.arena, base, .{ .call = "resolve" });
-            if (text.len > attachments.max_extension_text_bytes) {
-                lua.raise(state, "resolve: content exceeds maximum size", .{});
-            }
-            self.resolve_output = .{ .content = .{ .text = text } };
-            return;
+        const parsed = lua.read(state, lua_result.Result, self.arena, base, .{ .call = "resolve" }).result;
+        const content_val = parsed.content orelse lua.raise(state, "resolve: content is required", .{});
+        if (content_val.textBytes() > attachments.max_extension_text_bytes) {
+            lua.raise(state, "resolve: content exceeds maximum size", .{});
         }
-        if (kind != c.LUA_TTABLE) {
-            lua.raise(state, "resolve: result must be a string, table, or nil", .{});
-        }
-        const parsed = lua.read(state, ResolveOutput, self.arena, base, .{ .call = "resolve" });
-        const content_val = self.readResolvedContent(state, parsed.content.bytes, parsed.mime);
-        const summary: ?tools.content.Block = if (parsed.summary) |s| s.block else null;
-        const body: tools.content.Body = if (parsed.body) |b| b.parts else &.{};
-        if (summary != null or body.len > 0) {
-            const json = std.json.Stringify.valueAlloc(
-                self.arena,
-                .{ .summary = summary, .body = body },
-                .{ .emit_null_optional_fields = false },
-            ) catch outOfMemory(state);
+        if (parsed.presentation) |presentation| {
+            const json = std.json.Stringify.valueAlloc(self.arena, presentation, .{}) catch outOfMemory(state);
             if (json.len > attachments.max_presentation_bytes) {
                 lua.raise(state, "resolve: presentation exceeds maximum size", .{});
             }
         }
-        const icon = if (parsed.icon) |ic| (if (ic.len > 0) ic else null) else null;
         var result: registry.ResolvedAttachment = .{
             .content = content_val,
-            .mime = parsed.mime,
-            .icon = icon,
-            .summary = summary,
-            .body = body,
+            .details = parsed.details,
+            .presentation = parsed.presentation,
         };
         if (self.base_attachment) |original| {
             if (original.content == .text and content_val == .text and
@@ -8820,35 +8785,7 @@ const HookRun = struct {
         self.resolve_output = result;
     }
 
-    fn readResolvedContent(
-        self: *HookRun,
-        state: State,
-        bytes: []const u8,
-        mime: ?[]const u8,
-    ) attachments.ResolvedReference.Content {
-        if (mime) |m| {
-            if (!tools.display.isValidMime(m)) lua.raise(state, "resolve: invalid MIME type '{s}'", .{m});
-            if (tools.content.isSupportedImageType(m)) {
-                if (bytes.len == 0) lua.raise(state, "resolve: image content must not be empty", .{});
-                if (bytes.len > tools.content.max_image_bytes) {
-                    lua.raise(state, "resolve: image exceeds maximum size", .{});
-                }
-                const encoded_len = std.base64.standard.Encoder.calcSize(bytes.len);
-                const encoded = self.arena.alloc(u8, encoded_len) catch outOfMemory(state);
-                _ = std.base64.standard.Encoder.encode(encoded, bytes);
-                return .{ .image = .{ .media_type = m, .data = encoded } };
-            }
-        }
-        if (!std.unicode.utf8ValidateSlice(bytes)) {
-            lua.raise(state, "resolve: text content must be valid UTF-8", .{});
-        }
-        if (bytes.len > attachments.max_extension_text_bytes) {
-            lua.raise(state, "resolve: content exceeds maximum size", .{});
-        }
-        return .{ .text = bytes };
-    }
-
-    /// Keeps a returned string as the prompt that continues the turn.
+    /// Uses a returned string as the prompt for the next turn.
     fn promptFinish(self: *HookRun, state: State, results: c_int) void {
         keepFirst(state, results);
         if (c.lua_type(state, -1) == c.LUA_TSTRING) self.reason = self.dupe(state, lua.string(state, -1).?);
@@ -16376,7 +16313,7 @@ test "trusted callbacks call live MCP tools and builtins inline" {
         \\      error("continued after cancellation")
         \\    end
         \\    if value == "missing" then return nil, "missing task" end
-        \\    return search(value) .. ":" .. assert(read({path="note"})).content end,
+        \\    return { content = search(value) .. ":" .. assert(read({path="note"})).content } end,
         \\}
         \\local original = jig.attachments.task
         \\jig.attachment {
@@ -16393,7 +16330,7 @@ test "trusted callbacks call live MCP tools and builtins inline" {
         \\    function() task.resolve(ctx, "cancel") end,
         \\    function() return "done" end)
         \\  assert(index == 2 and canceled)
-        \\  return task.resolve(ctx, "action")
+        \\  return task.resolve(ctx, "action").content
         \\end}
         \\jig.action {name="demo.stale", label="Saved", execute=function()
         \\  local result, err = saved({q="wrong"})
@@ -16478,7 +16415,8 @@ test "jig.attachment validates registration, extends inheritance, wrapping, and 
             \\  end,
             \\}
             \\jig.attachment { name = "only_complete", prefix = "!", complete = function() return {} end }
-            \\jig.attachment { name = "only_resolve", prefix = "~", resolve = function(_, v) return v end }
+            \\jig.attachment { name = "only_resolve", prefix = "~",
+            \\  resolve = function(_, v) return { content = v } end }
             \\assert(jig.attachments.missing == nil)
             \\local orig = jig.attachments.task
             \\assert(orig ~= nil and orig.name == "task" and orig.prefix == "#" and orig.icon == "file")
@@ -16622,7 +16560,7 @@ test "jig.attachment complete validates normalization, ordering, and budgets" {
     }
 }
 
-test "jig.attachment resolve validates strings, rich tables, images, errors, budgets, and wrapping" {
+test "jig.attachment resolve validates results, media, errors, budgets, and wrapping" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -16636,26 +16574,33 @@ test "jig.attachment resolve validates strings, rich tables, images, errors, bud
             \\  name = "res",
             \\  prefix = "#",
             \\  resolve = function(_, value)
-            \\    if value == "str" then return "hello " .. value end
+            \\    if value == "str" then return { content = "hello " .. value } end
+            \\    if value == "mixed" then
+            \\      local image = jig.content.image(png)
+            \\      return { content = "before" .. image .. "after", details = false,
+            \\        presentation = { body = { { bundle = { [image.mime] = image } } } } }
+            \\    end
+            \\    if value == "hidden" then
+            \\      return { content = false, details = jig.json.null, presentation = false }
+            \\    end
             \\    if value == "rich" then
             \\      return {
             \\        content = "body text",
-            \\        mime = "text/markdown",
-            \\        icon = "file",
+            \\        presentation = { icon = "file",
             \\        summary = "Task summary",
-            \\        body = { { bundle = { ["text/plain"] = "Custom body" } } },
+            \\        body = { { bundle = { ["text/plain"] = "Custom body" } } } },
             \\      }
             \\    end
-            \\    if value == "img" then return { content = png, mime = "image/png" } end
+            \\    if value == "img" then return { content = jig.content.image(png) } end
             \\    if value == "nil_only" then return nil end
             \\    if value == "nil_err" then return nil, "missing item" end
-            \\    if value == "bad_type" then return 42 end
+            \\    if value == "bad_type" then return "text" end
             \\    if value == "boom" then error("resolve crashed") end
-            \\    if value == "too_big" then return string.rep("a", 262145) end
+            \\    if value == "too_big" then return { content = string.rep("a", 262145) } end
             \\    if value == "big_pres" then
-            \\      return { content = "ok", summary = string.rep("s", 262145) }
+            \\      return { content = "ok", presentation = { summary = string.rep("s", 262145) } }
             \\    end
-            \\    return "base:" .. value
+            \\    return { content = "base:" .. value }
             \\  end,
             \\}
             \\local orig = jig.attachments.res
@@ -16664,7 +16609,7 @@ test "jig.attachment resolve validates strings, rich tables, images, errors, bud
             \\  resolve = function(ctx, value)
             \\    local val, err = orig.resolve(ctx, value)
             \\    if val == nil then return nil, err end
-            \\    if type(val) == "string" and value == "wrap" then return "wrap:" .. val end
+            \\    if value == "wrap" then val.content = "wrap:" .. val.content end
             \\    return val
             \\  end,
             \\}
@@ -16684,10 +16629,20 @@ test "jig.attachment resolve validates strings, rich tables, images, errors, bud
 
         const rich_out = try entry.resolve.?(entry.resolve_ctx, arena, t.dir.context().env, "rich", null, &diag);
         try testing.expectEqualStrings("body text", rich_out.content.text);
-        try testing.expectEqualStrings("text/markdown", rich_out.mime orelse "");
-        try testing.expectEqualStrings("file", rich_out.icon orelse "");
-        try testing.expectEqualStrings("Task summary", rich_out.summary.?.text);
-        try testing.expectEqual(@as(usize, 1), rich_out.body.len);
+        const shown = rich_out.presentation.?.shown;
+        try testing.expectEqualStrings("file", shown.icon orelse "");
+        try testing.expectEqualStrings("Task summary", shown.summary.?.text);
+        try testing.expectEqual(@as(usize, 1), shown.body.?.len);
+
+        const mixed = try entry.resolve.?(entry.resolve_ctx, arena, t.dir.context().env, "mixed", null, &diag);
+        try testing.expectEqualStrings("before", mixed.content.sequence[0].text);
+        try testing.expectEqualStrings("after", mixed.content.sequence[2].text);
+        try testing.expectEqualStrings("false", mixed.details.?.text);
+        try testing.expectEqualStrings("image/png", mixed.presentation.?.shown.body.?[0].bundle.entries[0].mime);
+        const hidden = try entry.resolve.?(entry.resolve_ctx, arena, t.dir.context().env, "hidden", null, &diag);
+        try testing.expectEqualStrings("false", hidden.content.json.text);
+        try testing.expectEqualStrings("null", hidden.details.?.written());
+        try testing.expect(hidden.presentation.? == .hidden);
 
         const img_out = try entry.resolve.?(entry.resolve_ctx, arena, t.dir.context().env, "img", null, &diag);
         try testing.expectEqualStrings("image/png", img_out.content.image.media_type);

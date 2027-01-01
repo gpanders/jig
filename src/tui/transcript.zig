@@ -1751,6 +1751,7 @@ pub const Transcript = struct {
     ) std.mem.Allocator.Error![]UserAttachment {
         var count: usize = 0;
         for (payloads) |payload| {
+            if (payload == .reference and payload.reference.hidden()) continue;
             if (payload != .image) count += 1;
         }
         if (count == 0) return &.{};
@@ -1771,24 +1772,36 @@ pub const Transcript = struct {
                 },
                 .image => continue,
             };
+            if (ref.hidden()) continue;
             const provider = try self.gpa.dupe(u8, ref.provider);
             errdefer self.gpa.free(provider);
             const display = try self.gpa.dupe(u8, ref.display);
             errdefer self.gpa.free(display);
-            const icon = if (ref.icon) |ic| try self.gpa.dupe(u8, ic) else null;
+            const shown = ref.shown();
+            const icon = if (shown.icon orelse ref.icon) |ic| try self.gpa.dupe(u8, ic) else null;
             errdefer if (icon) |ic| self.gpa.free(ic);
-            const summary: ui_content.Block = if (ref.summary) |s| try s.dupe(self.gpa) else .{};
+            const summary: ui_content.Block = if (shown.summary) |s| try s.dupe(self.gpa) else .{};
             errdefer summary.deinit(self.gpa);
             const mime = if (ref.mime) |m| try self.gpa.dupe(u8, m) else null;
             errdefer if (mime) |m| self.gpa.free(m);
             const file = try owned.dupe(self.gpa, ref.file);
             errdefer owned.deinit(self.gpa, file);
-            const body_source = if (ref.body.len > 0) try owned.dupe(self.gpa, ref.body) else &.{};
+            const body_source = if (shown.body) |body| try owned.dupe(self.gpa, body) else &.{};
             errdefer ui_content.deinitBody(self.gpa, body_source);
             var is_image = false;
             var picture: ?images.Picture = null;
             const raw_text: []const u8 = switch (ref.content) {
                 .text => |t| if (t.len > 0) try self.gpa.dupe(u8, t) else "",
+                .json => |json| try self.gpa.dupe(u8, json.written()),
+                .sequence => |items| blk: {
+                    var text: std.ArrayList(u8) = .empty;
+                    errdefer text.deinit(self.gpa);
+                    for (items) |item| switch (item) {
+                        .text => |part| try text.appendSlice(self.gpa, part),
+                        .image => |img| try text.print(self.gpa, "[{s}]", .{img.media_type}),
+                    };
+                    break :blk try text.toOwnedSlice(self.gpa);
+                },
                 .image => |img| img_blk: {
                     is_image = true;
                     if (show_images and std.mem.eql(u8, img.media_type, images.mime_png)) {

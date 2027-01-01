@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 const owned = @import("../base/owned.zig");
 const content = @import("content.zig");
+const results = @import("result.zig");
 
 /// Maximum attachment occurrences accepted on a single prompt.
 pub const max_prompt_occurrences: usize = 64;
@@ -133,7 +134,11 @@ pub const ResolvedReference = struct {
     /// Displayed reference identifier shown in the UI and model envelope.
     display: []const u8,
     /// Captured content supplied to the model and raw inspection view.
-    content: Content,
+    content: results.ResultContent,
+    /// Extension data.
+    details: results.Result.Details = .{},
+    /// Optional reference presentation.
+    presentation: ?results.Presentation.Setting = null,
     /// MIME type describing `content`, when declared or detected.
     mime: ?[]const u8 = null,
     /// Optional UI icon name or raw SVG string.
@@ -147,13 +152,33 @@ pub const ResolvedReference = struct {
     /// True when file contents were omitted and only path metadata was attached.
     path_only: bool = false,
 
-    /// Underlying content captured for a resolved reference.
-    pub const Content = union(enum) {
-        /// Plain or formatted text content.
-        text: []const u8,
-        /// Base64-encoded image content.
-        image: content.Image,
-    };
+    pub fn hidden(self: ResolvedReference) bool {
+        return if (self.presentation) |setting| setting == .hidden else false;
+    }
+
+    pub fn shown(self: ResolvedReference) results.Presentation {
+        if (self.presentation) |setting| return switch (setting) {
+            .hidden => .{},
+            .shown => |value| value,
+        };
+        return .{ .summary = self.summary, .body = if (self.body.len > 0) self.body else null };
+    }
+
+    pub fn jsonStringify(self: ResolvedReference, json: *std.json.Stringify) std.Io.Writer.Error!void {
+        try json.beginObject();
+        inline for (@typeInfo(ResolvedReference).@"struct".field_names) |name| {
+            if (comptime std.mem.eql(u8, name, "details")) {
+                if (self.details.json) |details| {
+                    try json.objectField(name);
+                    try json.write(details);
+                }
+            } else {
+                try json.objectField(name);
+                try json.write(@field(self, name));
+            }
+        }
+        try json.endObject();
+    }
 
     pub fn dupe(self: ResolvedReference, gpa: Allocator) Allocator.Error!ResolvedReference {
         return owned.dupe(gpa, self);
@@ -364,13 +389,21 @@ pub fn negotiatePayloads(
             .paste => |text| .{ .paste = try gpa.dupe(u8, text) },
             .reference => |ref| blk: {
                 var head = ref;
+                const body = ref.shown().body orelse &.{};
                 head.body = &.{};
+                if (head.presentation) |*setting| {
+                    if (setting.* == .shown) setting.shown.body = null;
+                }
                 var copy = try head.dupe(gpa);
                 errdefer copy.deinit(gpa);
-                copy.body = if (ref.body.len > 0)
-                    try content.negotiateBody(gpa, ref.body, accept)
-                else
-                    &.{};
+                if (body.len > 0) {
+                    const negotiated = try content.negotiateBody(gpa, body, accept);
+                    if (copy.presentation) |*setting| {
+                        setting.shown.body = negotiated;
+                    } else {
+                        copy.body = negotiated;
+                    }
+                }
                 break :blk .{ .reference = copy };
             },
         };
@@ -443,8 +476,8 @@ pub fn countImages(payloads: []const AttachmentPayload) usize {
     var count: usize = 0;
     for (payloads) |payload| switch (payload) {
         .image => count += 1,
-        .reference => |ref| if (ref.content == .image) {
-            count += 1;
+        .reference => |ref| {
+            count += ref.content.imageCount();
         },
         .paste => {},
     };

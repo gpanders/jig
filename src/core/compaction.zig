@@ -65,9 +65,7 @@ pub fn estimate(message: Message) u64 {
                 }
             }
             for (prompt.payloads) |payload| switch (payload) {
-                .reference => |ref| if (ref.content == .text) {
-                    sum += ref.content.text.len;
-                },
+                .reference => |ref| sum += ref.content.textBytes(),
                 .image, .paste => {},
             };
             break :blk .{ sum, prompt.imageCount() };

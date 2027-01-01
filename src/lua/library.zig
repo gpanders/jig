@@ -20,6 +20,7 @@ const lua = @import("lua.zig");
 const c = lua.c;
 const State = lua.State;
 const LuaActor = @import("LuaActor.zig");
+const lua_result = @import("result.zig");
 
 /// The most bytes returned by a read.
 pub const max_read = 64 * 1024 * 1024;
@@ -2191,7 +2192,7 @@ const HistoryBound = struct {
     }
 };
 
-pub fn pushHistoryAttachment(state: State, payload: attachments.AttachmentPayload) void {
+pub fn pushHistoryAttachment(state: State, arena: std.mem.Allocator, payload: attachments.AttachmentPayload) void {
     c.lua_createtable(state, 0, 8);
     switch (payload) {
         .paste => |text| {
@@ -2223,16 +2224,8 @@ pub fn pushHistoryAttachment(state: State, payload: attachments.AttachmentPayloa
                 c.lua_pushboolean(state, 1);
                 c.lua_setfield(state, -2, "path_only");
             }
-            switch (ref.content) {
-                .text => |text| {
-                    lua.pushString(state, text);
-                    c.lua_setfield(state, -2, "content");
-                },
-                .image => |img| {
-                    lua.pushString(state, img.media_type);
-                    c.lua_setfield(state, -2, "media_type");
-                },
-            }
+            lua_result.pushContent(state, arena, ref.content);
+            c.lua_setfield(state, -2, "content");
         },
     }
 }
@@ -2256,7 +2249,7 @@ fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snaps
             if (prompt.payloads.len > 0) {
                 lua.createArray(state, prompt.payloads.len);
                 for (prompt.payloads, 1..) |payload, idx| {
-                    pushHistoryAttachment(state, payload);
+                    pushHistoryAttachment(state, arena, payload);
                     c.lua_rawseti(state, -2, @intCast(idx));
                 }
                 c.lua_setfield(state, -2, "attachments");

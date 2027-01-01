@@ -16,13 +16,13 @@
   const refs = $derived.by(() => {
     const rows: { ref: ResolvedReference; key: number }[] = [];
     payloads.forEach((payload, key) => {
-      if ("reference" in payload) rows.push({ ref: payload.reference, key });
+      if ("reference" in payload && payload.reference.presentation !== false) rows.push({ ref: payload.reference, key });
       if ("paste" in payload) {
         rows.push({
           key,
           ref: {
             provider: "paste", value: "", display: "Paste", content: { text: payload.paste },
-            mime: null, icon: null, summary: null, body: [], file: null, path_only: false,
+            mime: null, icon: null, file: null, path_only: false,
           },
         });
       }
@@ -77,6 +77,9 @@
 
   function rawTextOf(ref: ResolvedReference): string {
     if ("text" in ref.content) return ref.content.text;
+    if ("json" in ref.content) return JSON.stringify(ref.content.json);
+    if ("sequence" in ref.content) return ref.content.sequence.map(item =>
+      "text" in item ? item.text : `[${item.image.media_type}]`).join("");
     const { media_type, data } = ref.content.image;
     return `${media_type} (${decodedImageBytes(data)} bytes)`;
   }
@@ -88,14 +91,16 @@
       {@const isRaw = rawMode.has(key)}
       {@const isOpen = openSet.has(key)}
       {@const rawText = rawTextOf(ref)}
-      {@const summary = ref.summary}
-      {@const parts = isRaw ? [] : ref.body}
+      {@const shown = ref.presentation || {}}
+      {@const icon = shown.icon ?? ref.icon}
+      {@const summary = shown.summary ?? ref.summary}
+      {@const parts = isRaw ? [] : (shown.body ?? ref.body ?? [])}
       {@const image = !isRaw && "image" in ref.content ? ref.content.image : null}
-      {@const hasIcon = Boolean(ref.icon && resolveIcon(ref.icon, app.options.icons))}
+      {@const hasIcon = Boolean(icon && resolveIcon(icon, app.options.icons))}
       <details class="user-attachment" ontoggle={(event) => toggleOpen(key, event.currentTarget.open)}>
         <summary>
-          {#if hasIcon && ref.icon}
-            <Icon name={ref.icon} class="att-icon" />
+          {#if hasIcon && icon}
+            <Icon name={icon} class="att-icon" />
           {/if}
           <span class="att-display">{ref.display}</span>
           {#if ref.path_only}

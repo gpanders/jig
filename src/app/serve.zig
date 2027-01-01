@@ -3622,7 +3622,7 @@ test "MCP attachment resolution, disconnect, and recovery settle each request on
         \\  resolve=function(_, v)
         \\    local text, err = search(v)
         \\    if not text then return nil, err end
-        \\    return text
+        \\    return { content = text }
         \\  end,
         \\}
         \\jig.action {name="demo.find", label="Find", execute=function()
@@ -3687,7 +3687,7 @@ test "shutdown cancels in-flight MCP resolution and settles cleanly" {
         \\  resolve=function(_, v)
         \\    local found, err = jig.tools.work.search({q=v})
         \\    if not found then return nil, err end
-        \\    return found[1].text
+        \\    return { content = found[1].text }
         \\  end,
         \\}
     );

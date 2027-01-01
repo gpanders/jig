@@ -46,6 +46,35 @@ pub const ResultContent = union(enum) {
         return .{ .sequence = joined.items };
     }
 
+    pub fn imageCount(self: ResultContent) usize {
+        return switch (self) {
+            .image => 1,
+            .text, .json => 0,
+            .sequence => |items| blk: {
+                var count: usize = 0;
+                for (items) |item| {
+                    if (item == .image) count += 1;
+                }
+                break :blk count;
+            },
+        };
+    }
+
+    pub fn textBytes(self: ResultContent) usize {
+        return switch (self) {
+            .text => |text| text.len,
+            .json => |json| json.written().len,
+            .image => 0,
+            .sequence => |items| blk: {
+                var size: usize = 0;
+                for (items) |item| {
+                    if (item == .text) size += item.text.len;
+                }
+                break :blk size;
+            },
+        };
+    }
+
     /// Returns the reason that the content is invalid, or null if it is valid.
     pub fn validate(self: ResultContent) ?[]const u8 {
         switch (self) {

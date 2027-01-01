@@ -4,6 +4,7 @@ const Ast = std.zig.Ast;
 
 const mapValue = @import("../../base/owned.zig").mapValue;
 const actions = @import("../actions.zig");
+const attachments = @import("../attachments.zig");
 const content = @import("../content.zig");
 const protocol = @import("../protocol.zig");
 const results = @import("../result.zig");
@@ -23,6 +24,7 @@ const omit_defaults = [_]type{
     content.PartInput,
     results.Presentation,
     results.Result,
+    attachments.ResolvedReference,
 };
 
 const incoming = reachable(&.{ protocol.Message, protocol.Response.Result, actions.CoreResult });
@@ -257,7 +259,9 @@ fn Reader(comptime names: []const NamedType, comptime received: []const type) ty
         }
 
         fn shape(self: *const Self, comptime T: type, key: Text) Allocator.Error!Node {
-            if (T == protocol.Json or T == content.Bundle.Value) return .{ .kind = .json };
+            if (T == protocol.Json or T == results.Result.Details or T == content.Bundle.Value) {
+                return .{ .kind = .json };
+            }
             if (T == content.Bundle) return .{ .kind = .map, .fields = &.{.{ .kind = .json }} };
             if (T == content.Audience) return .{ .kind = .array, .fields = &.{.{ .kind = .enumeration, .fields = &.{
                 .{ .kind = .literal, .name = "model" }, .{ .kind = .literal, .name = "ui" },

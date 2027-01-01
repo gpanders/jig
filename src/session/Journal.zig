@@ -221,6 +221,7 @@ pub const Sealed = struct {
 };
 
 pub const PayloadArtifact = struct {
+    item: ?u32 = null,
     payload: u32,
     mime: []const u8,
     file: []const u8,
@@ -6459,7 +6460,14 @@ fn hydrateUserAttachmentsArena(
                     img.media_type = art.mime;
                     img.data = b64;
                 },
-                .text => {},
+                .sequence => |items| {
+                    const index = art.item orelse continue;
+                    if (index >= items.len or items[index] != .image) continue;
+                    const copy = try arena.dupe(shared_results.ResultContent.Item, items);
+                    copy[index] = .{ .image = .{ .media_type = art.mime, .data = b64 } };
+                    ref.content.sequence = copy;
+                },
+                .text, .json => {},
             },
             .paste => {},
         }

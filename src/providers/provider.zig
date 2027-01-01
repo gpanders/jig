@@ -6,6 +6,7 @@ const attachments = @import("../protocol/attachments.zig");
 const content = @import("../protocol/content.zig");
 const meter = @import("../protocol/meter.zig");
 const protocol = @import("../protocol/protocol.zig");
+const results = @import("../protocol/result.zig");
 const models = @import("models.zig");
 
 /// Where a registered tool is exposed to the model.
@@ -248,7 +249,7 @@ pub const Prompt = struct {
         return attachments.countImages(self.payloads);
     }
 
-    pub const Part = attachments.ResolvedReference.Content;
+    pub const Part = results.ResultContent.Item;
 
     /// Text and native images in prompt order. A null model returns raw text.
     /// The sequence starts and ends with text. Images borrow the prompt's data.
@@ -295,19 +296,27 @@ pub const Prompt = struct {
         var next: usize = 0;
         var omitted = false;
         for (self.payloads) |payload| {
-            const part: Part = switch (payload) {
+            const value: results.ResultContent = switch (payload) {
                 .paste => continue,
                 .image => |image| .{ .image = image },
                 .reference => |ref| ref.content,
             };
-            if (model == null and part == .image) continue;
+            if (model == null and value == .image) continue;
             if (!vision and payload == .image) {
                 omitted = true;
                 continue;
             }
             if (out.items.len > 0) try out.appendSlice(arena, "\n\n");
+            const items: []const Part = switch (value) {
+                .text => |text| &.{.{ .text = text }},
+                .json => |json| &.{.{ .text = json.written() }},
+                .image => |image| &.{.{ .image = image }},
+                .sequence => |items| items,
+            };
             if (model == null) {
-                try out.appendSlice(arena, part.text);
+                for (items) |item| {
+                    if (item == .text) try out.appendSlice(arena, item.text);
+                }
                 continue;
             }
             if (payload == .reference) {
@@ -320,7 +329,7 @@ pub const Prompt = struct {
             } else {
                 try out.appendSlice(arena, "<attachment type=\"image\">");
             }
-            switch (part) {
+            for (items) |part| switch (part) {
                 .text => |text| try appendEscapedAttachmentBody(arena, &out, text),
                 .image => if (vision) {
                     try out.append(arena, '\n');
@@ -332,7 +341,7 @@ pub const Prompt = struct {
                 } else {
                     try out.appendSlice(arena, image_left_out);
                 },
-            }
+            };
             try out.appendSlice(arena, "</attachment>");
         }
         if (omitted) {

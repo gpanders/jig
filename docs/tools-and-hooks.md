@@ -715,7 +715,7 @@ jig.attachment {
     }
   end,
   resolve = function(ctx, value)
-    return { content = "Task " .. value, mime = "text/markdown" }
+    return { content = "Task " .. value }
   end,
 }
 ```
@@ -763,26 +763,19 @@ Each result can contain up to 1,000 candidates and 32 separators. The JSON limit
 
 On submission, Jig calls `resolve(ctx, value)` once per distinct provider and value, in prompt order.
 
-`resolve(ctx, value)` returns one of:
+`resolve(ctx, value)` returns a table with required `content`, optional JSON `details` and optional `presentation`. Return `nil, "message"` to reject submission and preserve the draft. Omit `presentation` for the default view or set it to `false` to hide the view. Only `content` enters the model prompt.
 
-- A UTF-8 string (up to 256 KiB) used as the captured text content.
-- A table `{ content, mime?, icon?, summary?, body? }`:
-  - `content`: required raw UTF-8 text (up to 256 KiB) or image bytes (up to 5 MiB when `mime` is a supported image type).
-  - `mime`: optional concrete MIME type.
-  - `icon`: optional UI icon name or raw SVG string.
-  - `summary`: optional UI summary block shown next to the reference identifier.
-  - `body`: optional UI MIME-bundle parts shown when expanded.
-- `nil` or `nil, error_message` to reject the entire prompt send and preserve the draft.
+Use `local image = jig.content.image(bytes)` for an image. Return `{ content = image }` or combine text and images with `..`. A presentation bundle can use `{ [image.mime] = image }` directly.
 
 Jig wraps each resolved reference in `<attachment type="…" ref="…">` tags. For images, Jig sends a native image block between the tags. Text-only models receive an omission notice in its place.
 
 Limits for reference resolution on one prompt:
 
 - At most 64 attachment occurrences.
-- At most 256 KiB per extension text attachment.
+- At most 256 KiB of text or serialized JSON per reference.
 - At most 1 MiB aggregate resolved reference text per prompt.
-- At most 256 KiB serialized JSON for UI `summary` and `body` per reference.
-- At most 8 images total (direct images and image-valued references combined), 5 MiB per image.
+- At most 256 KiB serialized JSON for `presentation` per reference.
+- At most 8 images total (direct images and images in references combined), 5 MiB per image.
 
 
 ### Extension events
