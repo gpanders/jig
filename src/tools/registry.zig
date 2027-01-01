@@ -253,10 +253,8 @@ pub const AttachmentProvider = struct {
     }
 };
 
-/// Lifecycle hook with optional callbacks. Errors emit a notice using
-/// `Diagnostics` (omitted for `tool_call` and `tool_result` to avoid leaking
-/// tool data). A failing `tool_call` blocks the call; a failing `tool_result`
-/// withholds the result; other hook errors are ignored.
+/// Tool hook failures block the call or withhold the current output.
+/// Their notices omit diagnostics to avoid disclosing tool data.
 pub const Hook = struct {
     name: []const u8,
     ctx: ?*anyopaque = null,
@@ -281,8 +279,14 @@ pub const Hook = struct {
         arena: Allocator,
         call: Call,
     ) anyerror!?[]const u8 = null,
-    /// Changes a result before it is returned to the model. Does not run for
-    /// a result returned to another tool.
+    /// Edits one staged update before delivery.
+    tool_yield: ?*const fn (
+        ctx: ?*anyopaque,
+        arena: Allocator,
+        call: Call,
+        update: *staged.Update,
+    ) anyerror!void = null,
+    /// Edits the final result before delivery to the model or script.
     tool_result: ?*const fn (
         ctx: ?*anyopaque,
         arena: Allocator,
@@ -525,7 +529,7 @@ pub const Registry = struct {
         if (made.origin == .script and ctx.call.callback != null) {
             return self.executeWithResultHook(notify, arena, ctx, name, found, args_json, made);
         }
-        const result = executeScoped(ctx, arena, name, found, args_json, mode);
+        const result = self.executeScoped(ctx, arena, made, found, mode);
         if (made.origin == .script) return self.changeResult(notify, arena, made, result);
         return result;
     }
@@ -579,39 +583,45 @@ pub const Registry = struct {
         return null;
     }
 
-    /// Executes `found` without hooks, or fails when no tool was found.
+    /// Executes `found` with yield hooks. The caller runs call and result hooks.
     pub fn execute(
+        self: *const Registry,
         ctx: tools.Context,
         arena: Allocator,
-        name: []const u8,
+        made: Call,
         found: ?*const Tool,
-        args_json: []const u8,
     ) tools.Result {
-        return executeScoped(ctx, arena, name, found, args_json, .launch);
+        return self.executeScoped(ctx, arena, made, found, .launch);
     }
 
     fn executeScoped(
+        self: *const Registry,
         ctx: tools.Context,
         arena: Allocator,
-        name: []const u8,
+        made: Call,
         found: ?*const Tool,
-        args_json: []const u8,
         mode: Mode,
     ) tools.Result {
-        const tool = found orelse return tools.fail(arena, "unknown tool: {s}", .{name});
-        const split = splitBackground(arena, tool, args_json) catch |err| return switch (err) {
-            error.InvalidBackground => tools.fail(arena, "invalid arguments for {s}: background must be a boolean", .{
-                tool.name,
-            }),
-            error.ForegroundOnly => tools.fail(arena, "{s} cannot run in the background", .{tool.name}),
-            error.OutOfMemory => tools.fail(arena, "out of memory", .{}),
+        const tool = found orelse return tools.fail(arena, "unknown tool: {s}", .{made.name});
+        const split = splitBackground(arena, tool, made.args_json) catch |err| {
+            const refusal = switch (err) {
+                error.InvalidBackground => tools.fail(
+                    arena,
+                    "invalid arguments for {s}: background must be a boolean",
+                    .{tool.name},
+                ),
+                error.ForegroundOnly => tools.fail(arena, "{s} cannot run in the background", .{tool.name}),
+                error.OutOfMemory => tools.fail(arena, "out of memory", .{}),
+            };
+            return if (tool.stage != null) stagedFailure(refusal) else refusal;
         };
         const run_args = split.args_json;
         if (tool.stage) |stage| {
             if (mode == .launch and split.background) {
-                return tools.fail(arena, "{s} cannot run in the background", .{tool.name});
+                return stagedFailure(tools.fail(arena, "{s} cannot run in the background", .{tool.name}));
             }
-            return runStaged(ctx, arena, tool, stage, run_args, mode) catch tools.fail(arena, "out of memory", .{});
+            return self.runStaged(ctx, arena, tool, stage, run_args, made, mode) catch
+                stagedFailure(tools.fail(arena, "out of memory", .{}));
         }
         if (ctx.call.callback != null) {
             if (split.background and split.chosen) {
@@ -640,18 +650,63 @@ pub const Registry = struct {
         return launch(ctx, arena, tool, run_args, result);
     }
 
+    fn stagedFailure(failure: tools.Result) tools.Result {
+        var result = failure;
+        result.ended = staged.Ended.of(failure);
+        return result;
+    }
+
+    const YieldHooks = struct {
+        hooks: []const Hook,
+        call: Call,
+        notify: ?tools.Notify,
+        withheld: bool = false,
+
+        fn receive(ptr: *anyopaque, arena: Allocator, update: *staged.Update) Allocator.Error!staged.Receiver.Answer {
+            const self: *YieldHooks = @ptrCast(@alignCast(ptr));
+            for (self.hooks) |hook| {
+                const edit = hook.tool_yield orelse continue;
+                const span = beginHook("tool_yield", hook);
+                defer span.end();
+                edit(hook.ctx, arena, self.call, update) catch |err| {
+                    self.withheld = true;
+                    update.* = .{};
+                    if (err == error.Interrupted) return .{ .end = staged.failure("interrupted") };
+                    failed(self.notify, hook, "tool_yield", err, null);
+                    const reason = "the update is withheld: the hook {s} failed in tool_yield";
+                    const text = try arena.print(reason, .{hook.name});
+                    return .{ .end = staged.failure(text) };
+                };
+            }
+            return .more;
+        }
+    };
+
     fn runStaged(
+        self: *const Registry,
         ctx: tools.Context,
         arena: Allocator,
         tool: *const Tool,
         stage: staged.Execute,
-        args_json: []const u8,
+        run_args: []const u8,
+        made: Call,
         mode: Mode,
     ) Allocator.Error!tools.Result {
         const for_model = mode == .launch and !ctx.call.script;
         var live: staged.Live = .{ .gpa = ctx.env.gpa orelse arena, .call = ctx.call, .tool = tool.name };
         defer live.deinit();
-        const receivers = try std.mem.concat(arena, staged.Receiver, &.{ ctx.call.receivers, &.{live.receiver()} });
+        var output: YieldHooks = .{
+            .hooks = self.hooks,
+            .call = made,
+            .notify = if (ctx.runtime) |*rt| rt.asNotify() else null,
+        };
+        const before: []const staged.Receiver = if (mode == .launch and self.has("tool_yield"))
+            &.{.{ .ctx = &output, .receive = YieldHooks.receive }}
+        else
+            &.{};
+        const receivers = try std.mem.concat(arena, staged.Receiver, &.{
+            before, ctx.call.receivers, &.{live.receiver()},
+        });
         var staged_run: staged.Run = .init(
             ctx.env.gpa orelse arena,
             arena,
@@ -663,7 +718,8 @@ pub const Registry = struct {
         defer staged_run.deinit();
         const state = if (mode == .step) mode.step else null;
         const until: staged.Until = if (mode == .step) .stage else .completed;
-        const ended = try staged_run.drive(tool, stage, ctx, args_json, state, until);
+        var ended = try staged_run.drive(tool, stage, ctx, run_args, state, until);
+        if (output.withheld) ended.completed.withheld = true;
         return ended.toolResult(arena);
     }
 
@@ -835,6 +891,7 @@ pub const Registry = struct {
         result: tools.Result,
     ) tools.Result {
         std.debug.assert(made.origin != .extension);
+        if (result.ended) |ended| if (ended == .completed and ended.completed.withheld) return result;
         var current = result;
         for (self.hooks) |hook| {
             const edit = hook.tool_result orelse continue;
@@ -845,7 +902,16 @@ pub const Registry = struct {
                 current = changed;
             } else |err| {
                 failed(notify, hook, "tool_result", err, null);
-                return tools.fail(arena, "the result is withheld: the hook {s} failed in tool_result", .{hook.name});
+                const message = "the result is withheld: the hook {s} failed in tool_result";
+                const withheld = tools.fail(arena, message, .{hook.name});
+                if (result.ended) |ended| if (ended == .completed) {
+                    var rejected = ended;
+                    rejected.completed.outcome = staged.failure(withheld.text);
+                    rejected.completed.withheld = true;
+                    rejected.completed.separate(arena) catch return withheld;
+                    return rejected.toolResult(arena) catch withheld;
+                };
+                return withheld;
             }
         }
         return current;
@@ -1680,7 +1746,7 @@ pub fn callAsModel(
     const notify: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
     if (registry.checkCall(notify, arena, made)) |blocked| return blocked;
     if (ctx.call.abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
-    const result = Registry.execute(ctx, arena, name, registry.find(name), args_json);
+    const result = registry.execute(ctx, arena, made, registry.find(name));
     return registry.changeResult(notify, arena, made, result);
 }
 

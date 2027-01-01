@@ -99,6 +99,15 @@ const families = [_]Family{
         .benchmarks = &.{.{ .name = "prompt.render", .run = workloads.promptRender }},
     },
     .{
+        .name = "tool_result",
+        .description = "Runs final hooks on a result with a nested 64 KiB presentation.",
+        .benchmarks = &.{
+            .{ .name = "tool_result.no_hooks", .run = workloads.resultNoHooks },
+            .{ .name = "tool_result.no_op", .run = workloads.resultNoOp },
+            .{ .name = "tool_result.edit", .run = workloads.resultEdit },
+        },
+    },
+    .{
         .name = "step_start",
         .description = "Runs the Lua `step_start` hooks before a model request. " ++
             "The hooks can change the prompt and the tools. " ++

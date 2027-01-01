@@ -2666,14 +2666,7 @@ fn checkCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call
         return .{ .done = tools.plainResult(arena, "not run: the request did not offer the tool", true) };
     }
     const ctx = try self.callContext(batch, arena, call);
-    const made: HookCall = .{
-        .id = call.id,
-        .origin = .model,
-        .name = call.name,
-        .args_json = call.args_json,
-        .run = ctx.env.metadata,
-        .abort = ctx.call.abort,
-    };
+    const made = hookCall(ctx, call);
     const notice_sink: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
     const hooks = trace.begin("agent.tool_call");
     defer hooks.end();
@@ -2772,6 +2765,17 @@ pub const CallControls = struct {
     }
 };
 
+fn hookCall(ctx: tools.Context, call: ToolCall) HookCall {
+    return .{
+        .id = call.id,
+        .origin = .model,
+        .name = call.name,
+        .args_json = call.args_json,
+        .run = ctx.env.metadata,
+        .abort = ctx.call.abort,
+    };
+}
+
 fn runCall(
     self: *Session,
     batch: *const Batch,
@@ -2798,9 +2802,10 @@ fn runCall(
     if (control) |ctrl| if (ctrl.stopped.isSet()) {
         return .{ .ran = tools.plainResult(arena, "[stopped by user]", true) };
     };
-    const found = core.currentRegistry().find(call.name);
+    const reg = core.currentRegistry();
+    const found = reg.find(call.name);
     const started: std.Io.Timestamp = .now(core.io, .awake);
-    const result = Registry.execute(ctx, arena, call.name, found, call.args_json);
+    const result = reg.execute(ctx, arena, hookCall(ctx, call), found);
     outcome.elapsed_ms = @intCast(@max(0, started.untilNow(core.io, .awake).toMilliseconds()));
     if (result.is_error and self.restart_interrupted.load(.acquire)) {
         return .{ .done = tools.plainResult(arena, restart_aborted, true) };
@@ -2816,14 +2821,7 @@ fn changeResult(
     result: tools.Result,
 ) !Batch.State {
     const ctx = try self.callContext(batch, arena, call);
-    const made: HookCall = .{
-        .id = call.id,
-        .origin = .model,
-        .name = call.name,
-        .args_json = call.args_json,
-        .run = ctx.env.metadata,
-        .abort = ctx.call.abort,
-    };
+    const made = hookCall(ctx, call);
     const notice_sink: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
     const hooks = trace.begin("agent.tool_result");
     defer hooks.end();

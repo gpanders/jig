@@ -430,6 +430,63 @@ pub fn stepStartFiveHooks50(h: *Harness) !Result {
     );
 }
 
+pub fn resultNoHooks(h: *Harness) !Result {
+    return resultHooks(h, "");
+}
+
+pub fn resultNoOp(h: *Harness) !Result {
+    return resultHooks(h, "jig.on('tool_result', function() end)");
+}
+
+pub fn resultEdit(h: *Harness) !Result {
+    return resultHooks(h, "jig.on('tool_result', function(_, e) e.result.presentation.summary = 'edited' end)");
+}
+
+const ResultHooks = struct {
+    h: *Harness,
+    reg: registry.Registry,
+    result: tools.Result,
+
+    fn run(self: *ResultHooks) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.h.allocator());
+        defer arena.deinit();
+        const result = self.reg.changeResult(null, arena.allocator(), .{
+            .origin = .model,
+            .name = "sample",
+            .args_json = "{}",
+        }, self.result);
+        if (result.is_error) return error.HookFailed;
+        std.mem.doNotOptimizeAway(result);
+    }
+};
+
+fn resultHooks(h: *Harness, script: []const u8) !Result {
+    var setup: std.heap.ArenaAllocator = .init(h.setup);
+    defer setup.deinit();
+    const arena = setup.allocator();
+    var builder: registry.Registry.Builder = try .init(arena);
+    const host = try extension.Host.create(h.setup, h.io, &builder, .{});
+    defer host.destroy();
+    if (script.len > 0) try host.loadSource(script, "bench.lua");
+    try host.freezeRegistration();
+    const bytes = try arena.alloc(u8, 64 * 1024);
+    @memset(bytes, 'x');
+    const inner = try tools.content.plainBody(arena, bytes);
+    const body = [_]tools.content.Part{.{ .title = .{ .text = "Details" }, .parts = inner }};
+    var ctx: ResultHooks = .{
+        .h = h,
+        .reg = builder.registry(),
+        .result = .{
+            .text = "done",
+            .ended = .{ .completed = .{ .outcome = .{ .success = .{
+                .content = .{ .text = "done" },
+                .presentation = .{ .shown = .{ .body = &body } },
+            } } } },
+        },
+    };
+    return h.measure(&ctx, ResultHooks.run);
+}
+
 const StepStartBench = struct {
     h: *Harness,
     reg: registry.Registry,

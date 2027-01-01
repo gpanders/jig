@@ -53,6 +53,7 @@ const c = lua.c;
 const State = lua.State;
 const LuaActor = @import("LuaActor.zig");
 const lua_parts = @import("parts.zig");
+const lua_result = @import("result.zig");
 const stages = @import("stages.zig");
 const lua_store = @import("store.zig");
 const lua_ui = @import("ui.zig");
@@ -6922,6 +6923,7 @@ const HookEvent = enum(c_int) {
     step_start,
     step_end,
     tool_call,
+    tool_yield,
     tool_result,
     turn_start,
     before_turn_end,
@@ -7012,6 +7014,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         .step_start => hook.step_start = stepStart,
         .step_end => hook.step_end = stepEnd,
         .tool_call => hook.tool_call = checkCall,
+        .tool_yield => hook.tool_yield = changeYield,
         .tool_result => hook.tool_result = changeResult,
         .turn_start => hook.turn_start = turnStart,
         .before_turn_end => hook.before_turn_end = beforeTurnEnd,
@@ -8017,6 +8020,8 @@ const HookRun = struct {
     base_attachment: ?registry.ResolvedAttachment = null,
     blocks_agent: bool = true,
     result: ?*tools.Result = null,
+    update: ?*staged.Update = null,
+    outcome: ?*staged.Outcome = null,
     ui: ?*registry.Ui = null,
     change_directory: ?registry.DirectoryChange = null,
     session_start: ?registry.SessionStart = null,
@@ -8344,6 +8349,64 @@ const HookRun = struct {
                 self.wait = id;
             }
         }
+    }
+
+    fn stagedStart(self: *HookRun, state: State) u16 {
+        c.lua_createtable(state, 0, 3);
+        pushCall(state, self.arena, self.call orelse lua.raise(state, "missing hook call", .{}));
+        c.lua_setfield(state, -2, "call");
+        if (self.update) |update| {
+            lua_result.pushUpdate(state, self.arena, update.*);
+        } else {
+            const outcome = self.outcome orelse lua.raise(state, "missing hook result", .{});
+            c.lua_pushboolean(state, @intFromBool(outcome.* == .failure));
+            c.lua_setfield(state, 1, "is_error");
+            switch (outcome.*) {
+                .success, .failure => |value| lua_result.push(state, self.arena, value),
+            }
+        }
+        c.lua_setfield(state, 1, "result");
+        self.function(state);
+        c.lua_pushvalue(state, 1);
+        return 2;
+    }
+
+    fn stagedFinish(self: *HookRun, state: State, _: c_int) void {
+        if (self.update) |update| {
+            const Event = struct { call: lua.Any, result: stages.UpdateFields };
+            const event = lua.read(state, Event, self.arena, 1, .{ .setting = "tool_yield" });
+            var edited = event.result.update();
+            self.keepJson(state, update.*, &edited);
+            update.* = edited;
+        } else if (self.outcome) |outcome| {
+            const Event = struct { call: lua.Any, result: lua_result.Result, is_error: bool };
+            const event = lua.read(state, Event, self.arena, 1, .{ .setting = "tool_result" });
+            var edited = event.result.result;
+            switch (outcome.*) {
+                .success, .failure => |original| self.keepJson(state, original, &edited),
+            }
+            outcome.* = if (event.is_error) .{ .failure = edited } else .{ .success = edited };
+        }
+    }
+
+    fn keepJson(self: *HookRun, state: State, original: anytype, edited: *@TypeOf(original)) void {
+        if (original.content) |value| {
+            if (value == .json and self.sameJson(state, "content", value.json)) edited.content = value;
+        }
+        if (original.details) |details| {
+            if (self.sameJson(state, "details", details)) edited.details = details;
+        }
+    }
+
+    fn sameJson(self: *HookRun, state: State, field: []const u8, value: protocol.Json) bool {
+        const top = c.lua_gettop(state);
+        defer c.lua_settop(state, top);
+        lua.pushString(state, "result");
+        _ = c.lua_rawget(state, 1);
+        lua.pushString(state, field);
+        _ = c.lua_rawget(state, -2);
+        lua_result.pushJson(state, self.arena, value);
+        return luaValuesEqual(state, -2, -1, 0);
     }
 
     fn changeStart(self: *HookRun, state: State) u16 {
@@ -9016,6 +9079,17 @@ fn checkCall(
     return run.reason;
 }
 
+fn changeYield(ctx: ?*anyopaque, arena: Allocator, call: registry.Call, update: *staged.Update) anyerror!void {
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(ctx orelse return error.MissingHook)),
+        .arena = arena,
+        .call = call,
+        .update = update,
+        .about = call.run,
+    };
+    try run.run(HookRun.stagedStart, HookRun.stagedFinish);
+}
+
 fn changeResult(
     ctx: ?*anyopaque,
     arena: Allocator,
@@ -9028,6 +9102,13 @@ fn changeResult(
         .call = call,
         .result = result,
         .about = call.run,
+    };
+    if (result.ended) |*ended| if (ended.* == .completed) {
+        run.outcome = &ended.completed.outcome;
+        try run.run(HookRun.stagedStart, HookRun.stagedFinish);
+        try ended.completed.separate(arena);
+        result.* = try ended.toolResult(arena);
+        return;
     };
     try run.run(HookRun.changeStart, HookRun.changeFinish);
 }

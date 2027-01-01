@@ -303,10 +303,20 @@ jig.tool.namespaces = {}
 
 ---@class jig.event.ToolCall: jig.Call
 
+---@class jig.ToolUpdate
+---@field content? jig.Content
+---@field details? any
+---@field progress? jig.Segment|false Replace progress, clear it with false, or omit it to keep the current line.
+
+---@class jig.event.ToolYield
+---@field call jig.Call
+---@field result jig.ToolUpdate
+
 ---@class jig.event.ToolResult
+---@field result? jig.Result Final result for staged tools.
 ---@field details? table Structured tool output when available. Editable to change the structured result returned to Lua callers.
 ---@field call jig.Call
----@field output string The output that the model reads. Replacing it without updating `details` resets `details`, summary, and images.
+---@field output? string Text output for tools without a staged result. Replacing it without updating `details` resets `details`, summary, and images.
 ---@field is_error boolean
 
 ---@class jig.event.SessionStart
@@ -423,10 +433,8 @@ jig.attachments = {}
 ---`tool_call` can return a string reason to block the call, or a dialog
 ---handle to wait for user input. A cancelled dialog or failing callback blocks
 ---the call.
----`tool_result` can change `event.output` and `event.is_error`. It runs for
----results returned to the model, not for results returned to other tools.
----A failing `tool_call` hook blocks the call. A failing `tool_result` hook
----withholds the result. Both omit the error message from their notice.
+---Tool hooks run for model and script calls. A failed call hook blocks
+---execution. Failed yield and result hooks withhold the current value.
 ---After an interrupt, Jig stops long `tool_result` hooks and withholds the
 ---result. Errors in other hooks make no change.
 ---`session_start` runs when a session starts or resumes, and after a reload of
@@ -449,6 +457,7 @@ jig.attachments = {}
 ---@overload fun(event: "step_start", hook: fun(ctx: jig.Context, event: jig.event.StepStart))
 ---@overload fun(event: "step_end", hook: fun(ctx: jig.Context, event: jig.event.StepEnd))
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Dialog)?)
+---@overload fun(event: "tool_yield", hook: fun(ctx: jig.Context, event: jig.event.ToolYield))
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, event: jig.event.ToolResult))
 ---@overload fun(event: "session_start", hook: fun(ctx: jig.Context, event: jig.event.SessionStart))
 ---@overload fun(event: "agent_spawn", hook: fun(ctx: jig.Context, event: jig.event.AgentSpawn))
@@ -460,7 +469,7 @@ jig.attachments = {}
 ---@overload fun(event: "change_directory", hook: fun(ctx: jig.Context, event: jig.event.ChangeDirectory))
 ---@overload fun(event: "surface_view", hook: fun(ctx: jig.Context, event: jig.event.SurfaceView))
 ---@overload fun(event: string, hook: fun(ctx: jig.Context, event: table))
----@param event "step_start"|"step_end"|"tool_call"|"tool_result"|"session_start"|"agent_spawn"|"agent_quiescent"|"turn_start"|"before_turn_end"|"turn_end"|"ui_attach"|"change_directory"|"surface_view"|string
+---@param event "step_start"|"step_end"|"tool_call"|"tool_yield"|"tool_result"|"session_start"|"agent_spawn"|"agent_quiescent"|"turn_start"|"before_turn_end"|"turn_end"|"ui_attach"|"change_directory"|"surface_view"|string
 ---@param hook function
 function jig.on(event, hook) end
 

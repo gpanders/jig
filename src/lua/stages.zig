@@ -10,6 +10,7 @@ const shared_results = @import("../protocol/result.zig");
 const Presentation = shared_results.Presentation;
 const provider = @import("../providers/provider.zig");
 const helpers = @import("../testing.zig");
+const HookCall = @import("../tools/registry.zig").Call;
 const Registry = @import("../tools/registry.zig").Registry;
 const staged = @import("../tools/staged.zig");
 const tools = @import("../tools/tools.zig");
@@ -234,7 +235,7 @@ const StageCall = struct {
 };
 
 /// The argument of `ctx.yield`.
-const UpdateFields = struct {
+pub const UpdateFields = struct {
     content: ?lua_result.Content = null,
     details: ?lua_result.Json = null,
     progress: ?Progress = null,
@@ -253,7 +254,7 @@ const UpdateFields = struct {
         }
     };
 
-    fn update(self: UpdateFields) staged.Update {
+    pub fn update(self: UpdateFields) staged.Update {
         return .{
             .content = if (self.content) |value| value.content else null,
             .details = if (self.details) |value| value.json else null,
@@ -1115,4 +1116,328 @@ test "a call does not show the progress of the staged tools that it calls" {
     const result = made.call(ctx, probe.t.arena_state.allocator(), "outer", "{}");
     try testing.expect(!result.is_error);
     try testing.expectEqual(1, shown.load(.monotonic));
+}
+
+test "staged hooks edit updates before delivery and change the final result once" {
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    try probe.t.loadClean(
+        \\staged { name = "inner", execute = function(ctx)
+        \\  ctx.yield { content = "inside" }
+        \\  return { content = "wrong" }
+        \\end }
+        \\staged { name = "sample", execute = function(ctx)
+        \\  ctx.yield { progress = "pending" }
+        \\  ctx.yield { content = "original", details = 3, progress = "skip" }
+        \\  return { content = "done", presentation = false }
+        \\end }
+        \\jig.on("tool_call", function(_, call) assert(call.name == "sample") end)
+        \\jig.on("tool_yield", function(_, event)
+        \\  assert(event.call.name == "sample")
+        \\  local r = event.result
+        \\  if r.progress == "pending" then r.progress = "busy" return end
+        \\  local nested = assert(jig.tools.inner({}, function(u) return { content = u.content } end))
+        \\  r.content, r.details, r.progress = nested.content, false, nil
+        \\end)
+        \\jig.on("tool_yield", function(_, event)
+        \\  local r = event.result
+        \\  if r.content then r.content = r.content .. "!" end
+        \\end)
+        \\jig.on("tool_result", function(_, event)
+        \\  assert(event.call.name == "sample" and not event.is_error)
+        \\  event.is_error = true
+        \\  event.result.content = event.result.content .. ":" .. event.call.origin
+        \\  event.result.details = jig.json.null
+        \\  event.result.presentation = { summary = "summary" }
+        \\end)
+    );
+    const reg = probe.t.builder.registry();
+    probe.t.host.tool_registry = &reg;
+    defer probe.t.host.tool_registry = null;
+    probe.t.dir.metadata.agent_id = "s";
+    const arena = probe.t.arena_state.allocator();
+    var ctx = probe.t.dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &reg, .policy = .{ .deny = &.{"inner"} } } };
+    ctx.call.receivers = &.{.{ .ctx = &probe, .receive = Probe.receive }};
+    const model = @import("../tools/registry.zig").callAsModel(&reg, ctx, arena, "sample", "{}");
+    try testing.expectEqualStrings("inside!done:model", model.text);
+    try testing.expect(model.is_error);
+    try testing.expectEqualStrings(
+        "{\"content\":null,\"details\":\"omitted\",\"progress\":\"busy\"}",
+        probe.received.items[0],
+    );
+    try testing.expectEqualStrings(
+        "{\"content\":{\"text\":\"inside!\"},\"details\":false,\"progress\":\"unchanged\"}",
+        probe.received.items[1],
+    );
+    const result = model.ended.?.completed.outcome.failure;
+    try testing.expectEqualStrings("summary", result.presentation.?.shown.summary.?.text);
+    try testing.expect(result.details != null);
+    const Journal = @import("../session/Journal.zig");
+    var journal: Journal = undefined;
+    try journal.createMemory(testing.allocator, testing.io, "/work");
+    defer journal.close();
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "sample",
+        .is_error = model.is_error,
+        .yielded = model.ended.?.completed.yielded,
+        .result = result,
+        .time = 1,
+    });
+    const file = try Journal.read(arena, try journal.snapshot(arena));
+    const stored = file.path[0].tool_result;
+    const replay = try Journal.projectToolResultForModel(arena, null, &stored);
+    try testing.expectEqualStrings(model.text, replay.text);
+    try testing.expectEqualDeep(result, stored.result.?);
+    ctx.call.script = true;
+    probe.end_at = 2;
+    const script = reg.call(ctx, arena, "sample", "{}");
+    try testing.expectEqualStrings("enough:script", script.ended.?.completed.outcome.failure.content.?.text);
+}
+
+test "staged hooks withhold failed edits without reentering hooks" {
+    for ([_][]const u8{ "tool_yield", "tool_result" }) |event| {
+        var probe: Probe = undefined;
+        try probe.init(testing.io);
+        defer probe.deinit();
+        const arena = probe.t.arena_state.allocator();
+        try probe.t.loadClean(
+            \\staged { name = "sample", execute = function(ctx)
+            \\  ctx.yield { content = "keep" }
+            \\  ctx.yield { content = "secret" }
+            \\  return { content = "secret" }
+            \\end }
+            \\jig.on("tool_result", function(_, e) assert(e.result.content == "secret") end)
+        );
+        const hook = "jig.on('{s}', function(_, e) if e.result.content == 'secret' then error('secret') end end)";
+        try probe.t.loadClean(try arena.print(hook, .{event}));
+        const reg = probe.t.builder.registry();
+        var ctx = probe.t.dir.context();
+        ctx.call.receivers = &.{.{ .ctx = &probe, .receive = Probe.receive }};
+        const result = @import("../tools/registry.zig").callAsModel(&reg, ctx, arena, "sample", "{}");
+        try testing.expect(result.is_error);
+        const failed_yield = std.mem.eql(u8, event, "tool_yield");
+        try testing.expectEqual(@as(usize, if (failed_yield) 1 else 2), probe.received.items.len);
+        try testing.expectStringStartsWith(result.text, if (failed_yield) "keep" else "keepsecret");
+        try testing.expect(std.mem.find(u8, result.text, event) != null);
+        try testing.expect(std.mem.find(u8, result.text, "secretsecret") == null);
+    }
+}
+
+test "staged hooks edit script callbacks and their early results" {
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    try probe.t.loadClean(
+        \\staged { name = "step", execute = function(ctx, args)
+        \\  ctx.yield { content = "first" }
+        \\  if args.kind == "json" then return nil, { content = { n = 1 } } end
+        \\  if args.kind == "image" then return nil, { content = jig.content.image("\137PNG\r\n\26\n") } end
+        \\  return nil, { content = "no luck" }
+        \\end }
+        \\local calls = 0
+        \\jig.on("tool_yield", function(_, e)
+        \\  assert(e.call.origin == "script")
+        \\  if e.call.args.reject then error("secret") end
+        \\  e.result.content = "edited"
+        \\end)
+        \\jig.on("tool_result", function(_, e)
+        \\  if e.call.origin ~= "script" then return end
+        \\  calls = calls + 1
+        \\  e.result.details = calls
+        \\  if e.is_error and type(e.result.content) == "string" then
+        \\    e.result.content = e.result.content .. " (hint)"
+        \\  end
+        \\end)
+    );
+    const reg = probe.t.builder.registry();
+    const arena = probe.t.dir.arena();
+    var ctx = probe.t.dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &reg } };
+    const script =
+        \\local step = jig.tools.step
+        \\local seen = false
+        \\local result, failure = step({reject=true}, function() seen = true end)
+        \\assert(not seen and not result and failure.content:find("tool_yield") and not failure.details)
+        \\local first = assert(step({}, function(u) return { content = u.content } end))
+        \\assert(first.content == "edited" and first.details == 1)
+        \\local _, err = step({})
+        \\assert(tostring(err) == "no luck (hint)" and err.details == 2)
+        \\local _, json = step({kind="json"})
+        \\assert(json.content.n == 1)
+        \\local _, image = step({kind="image"})
+        \\assert(image.content.kind == "image")
+        \\return "ok"
+    ;
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+    const out = reg.call(ctx, arena, "lua", args);
+    try testing.expectEqualStrings("ok", out.text);
+    try testing.expect(!out.is_error);
+}
+
+test "staged hooks separate yielded JSON from replacement text" {
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    try probe.t.loadClean(
+        \\staged { name = "sample", execute = function(ctx)
+        \\  ctx.yield { content = 42 }
+        \\  return {}
+        \\end }
+        \\jig.on("tool_result", function(_, e) e.result.content = "done" end)
+    );
+    const reg = probe.t.builder.registry();
+    const ctx = probe.t.dir.context();
+    const out = @import("../tools/registry.zig").callAsModel(&reg, ctx, probe.t.dir.arena(), "sample", "{}");
+    try testing.expectEqualStrings("42\ndone", out.text);
+}
+
+test "staged hooks reject final fields on a yield" {
+    for ([_][]const u8{ "e.is_error = true", "e.result.presentation = false" }) |edit| {
+        var probe: Probe = undefined;
+        try probe.init(testing.io);
+        defer probe.deinit();
+        const arena = probe.t.dir.arena();
+        try probe.t.loadClean(
+            \\staged { name = "sample", execute = function(ctx)
+            \\  ctx.yield { content = "secret" }
+            \\  return {}
+            \\end }
+        );
+        try probe.t.loadClean(try arena.print("jig.on('tool_yield', function(_, e) {s} end)", .{edit}));
+        const reg = probe.t.builder.registry();
+        const ctx = probe.t.dir.context();
+        const out = @import("../tools/registry.zig").callAsModel(&reg, ctx, arena, "sample", "{}");
+        try testing.expect(out.is_error);
+        try testing.expect(std.mem.find(u8, out.text, "secret") == null);
+    }
+}
+
+test "staged hooks use the same call ID for a child agent" {
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    try probe.t.loadClean(
+        \\staged { name = "sample", execute = function(ctx)
+        \\  ctx.yield { content = "a" }
+        \\  return { content = "b" }
+        \\end }
+        \\local id
+        \\jig.on("tool_call", function(_, call) id = call.id end)
+        \\jig.on("tool_yield", function(_, e) assert(e.call.id == id) end)
+        \\jig.on("tool_result", function(_, e) assert(e.call.id == id and id == "raw") end)
+    );
+    const reg = probe.t.builder.registry();
+    const arena = probe.t.dir.arena();
+    var ctx = probe.t.dir.context();
+    ctx.call.call_id = "child/raw";
+    const call: HookCall = .{ .name = "sample", .origin = .model, .id = "raw", .args_json = "{}" };
+    try testing.expect(reg.checkCall(null, arena, call) == null);
+    const ran = reg.execute(ctx, arena, call, reg.find(call.name));
+    const result = reg.changeResult(null, arena, call, ran);
+    try testing.expectEqualStrings("ab", result.text);
+}
+
+test "staged hooks receive refusals as results" {
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    try probe.t.loadClean(
+        \\staged { name = "sample", execute = function() error("unexpected") end }
+        \\jig.on("tool_result", function(_, e) e.result.content = "edited " .. e.result.content end)
+    );
+    const reg = probe.t.builder.registry();
+    const ctx = probe.t.dir.context();
+    for ([_][]const u8{ "{\"background\":true}", "{\"background\":1}" }) |args| {
+        const out = @import("../tools/registry.zig").callAsModel(&reg, ctx, probe.t.dir.arena(), "sample", args);
+        try testing.expect(out.is_error);
+        try testing.expectStringStartsWith(out.text, "edited ");
+        try testing.expect(std.mem.find(u8, out.text, "background") != null);
+    }
+    var empty: std.heap.FixedBufferAllocator = .init(&.{});
+    const call: HookCall = .{ .name = "sample", .origin = .model, .args_json = "{}" };
+    const oom = reg.execute(ctx, empty.allocator(), call, reg.find("sample"));
+    try testing.expect(oom.ended != null and oom.is_error);
+}
+
+test "staged hooks preserve large JSON numbers" {
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    try probe.t.loadClean(
+        \\staged { name = "sample", execute = function(ctx)
+        \\  local r = { content = {n = 1e20}, details = {n = 1e20} }
+        \\  ctx.yield(r)
+        \\  return r
+        \\end }
+        \\jig.on("tool_yield", function() end)
+        \\jig.on("tool_result", function() end)
+    );
+    const reg = probe.t.builder.registry();
+    var ctx = probe.t.dir.context();
+    ctx.call.receivers = &.{.{ .ctx = &probe, .receive = Probe.receive }};
+    const out = @import("../tools/registry.zig").callAsModel(&reg, ctx, probe.t.dir.arena(), "sample", "{}");
+    const number = "{\"n\":100000000000000000000}";
+    try testing.expectEqualStrings(number ++ "\n" ++ number, out.text);
+    try testing.expectEqualStrings(number, out.ended.?.completed.outcome.success.details.?.text);
+    try testing.expect(std.mem.find(u8, probe.received.items[0], "\"details\":" ++ number) != null);
+}
+
+test "staged hooks stop an interrupted yield without a hook failure" {
+    const Interrupt = struct {
+        fn edit(_: ?*anyopaque, _: Allocator, _: HookCall, _: *staged.Update) anyerror!void {
+            return error.Interrupted;
+        }
+    };
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    try probe.t.loadClean(
+        \\staged { name = "sample", execute = function(ctx)
+        \\  ctx.yield { content = "secret" }
+        \\  return {}
+        \\end }
+    );
+    var reg = probe.t.builder.registry();
+    reg.hooks = &.{.{ .name = "interrupt", .tool_yield = Interrupt.edit }};
+    var ctx = probe.t.dir.context();
+    ctx.call.receivers = &.{.{ .ctx = &probe, .receive = Probe.receive }};
+    const out = @import("../tools/registry.zig").callAsModel(&reg, ctx, probe.t.dir.arena(), "sample", "{}");
+    try testing.expect(out.is_error);
+    try testing.expectEqualStrings("interrupted", out.text);
+    try testing.expectEqual(0, probe.received.items.len);
+}
+
+test "staged hooks skip Lua conversion of yields with only a result hook" {
+    const Native = struct {
+        fn execute(
+            _: *const tools.Tool,
+            run: *staged.Run,
+            _: tools.Context,
+            arena: Allocator,
+            _: []const u8,
+            _: ?[]const u8,
+        ) staged.Run.Error!staged.Stage {
+            try run.yield(arena, .{ .content = .{ .image = .{ .media_type = "image/png", .data = "invalid" } } });
+            return .{ .ended = .{ .success = .{} } };
+        }
+    };
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    try probe.t.builder.register(.{
+        .name = "sample",
+        .description = "",
+        .parameters_json = "{}",
+        .stage = Native.execute,
+    });
+    try probe.t.loadClean(
+        \\jig.on("tool_result", function(_, e) e.result.content = "done" end)
+    );
+    const reg = probe.t.builder.registry();
+    const ctx = probe.t.dir.context();
+    const out = @import("../tools/registry.zig").callAsModel(&reg, ctx, probe.t.dir.arena(), "sample", "{}");
+    try testing.expectEqualStrings("done", out.text);
+    try testing.expectEqualStrings("invalid", out.images[0].data);
 }

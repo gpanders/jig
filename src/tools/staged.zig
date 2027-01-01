@@ -154,9 +154,38 @@ pub const Execute = *const fn (
 
 /// A call that ended.
 pub const Completed = struct {
+    /// A hook failed. Do not pass the diagnostic to another hook.
+    withheld: bool = false,
+    /// A final JSON yield may need a newline before the result text.
+    separator: enum { none, after_json } = .none,
     outcome: Outcome,
     /// The content that the call yielded. The outcome does not contain it.
     yielded: ?ResultContent = null,
+
+    /// Separate a final JSON yield from adjacent result text with one newline.
+    pub fn separate(self: *Completed, arena: Allocator) Allocator.Error!void {
+        if (self.separator == .none) return;
+        const first = switch (self.outcome) {
+            .success, .failure => |value| Run.firstText(value.content),
+        };
+        const add = first.len != 0 and first[0] != '\n';
+        const value = self.yielded orelse return;
+        const tail = switch (value) {
+            .text => |text| text,
+            .sequence => |items| if (items.len > 0 and items[items.len - 1] == .text)
+                items[items.len - 1].text
+            else
+                return,
+            .json, .image => return,
+        };
+        if (add == std.mem.endsWith(u8, tail, "\n")) return;
+        const text = if (add) try arena.print("{s}\n", .{tail}) else tail[0 .. tail.len - 1];
+        if (value == .sequence) {
+            const items = try arena.dupe(ResultContent.Item, value.sequence);
+            items[items.len - 1] = .{ .text = text };
+            self.yielded = .{ .sequence = items };
+        } else self.yielded = .{ .text = text };
+    }
 
     /// The text and images that the model receives, in order.
     pub fn modelItems(self: Completed, arena: Allocator) Allocator.Error![]const ResultContent.Item {
@@ -264,21 +293,18 @@ pub const Run = struct {
         fn complete(self: *State, outcome: Outcome) Allocator.Error!Ended {
             self.ended = outcome;
             self.progress = null;
-            const result = switch (outcome) {
-                .success, .failure => |result| result,
+            const text = self.yielded.text.items;
+            const json_tail = self.yielded.after_json and text.len > 0 and text[text.len - 1] != '\n';
+            var completed: Completed = .{
+                .outcome = outcome,
+                .separator = if (json_tail) .after_json else .none,
+                .yielded = try self.takeYielded(),
             };
-            return .{ .completed = .{ .outcome = outcome, .yielded = try self.takeYielded(result.content) } };
+            try completed.separate(self.arena);
+            return .{ .completed = completed };
         }
 
-        /// The yielded content, with the newline that separates its last JSON
-        /// value from `next`. The stored text does not show which part was
-        /// JSON.
-        fn takeYielded(self: *State, next: ?ResultContent) Allocator.Error!?ResultContent {
-            const text = self.yielded.text.items;
-            if (self.yielded.after_json and text.len > 0 and text[text.len - 1] != '\n') {
-                const first = firstText(next);
-                if (first.len > 0 and first[0] != '\n') try self.yielded.text.append(self.arena, '\n');
-            }
+        fn takeYielded(self: *State) Allocator.Error!?ResultContent {
             return ResultContent.join(self.arena, try self.yielded.finish());
         }
     };
@@ -399,7 +425,7 @@ pub const Run = struct {
             if (pauses) return .{ .paused = .{
                 .offer = try owned.dupe(state.arena, next.offer),
                 .state = try state.arena.dupe(u8, next.state),
-                .yielded = try state.takeYielded(null),
+                .yielded = try state.takeYielded(),
             } };
             next_json = next.state;
             step_ctx.turn = null;

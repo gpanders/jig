@@ -339,13 +339,27 @@ fn pushPart(state: State, arena: Allocator, part: Part) void {
     rest.title = null;
     rest.parts = &.{};
     rest.deferred = null;
+    rest.bundle = .{};
     const encoded = std.json.Stringify.valueAlloc(arena, rest, .{ .emit_null_optional_fields = false }) catch
         lua.outOfMemory(state);
     lua.pushJsonText(state, arena, encoded);
     if (part.bundle.entries.len == 0) {
         c.lua_pushnil(state);
-        c.lua_setfield(state, -2, "bundle");
+    } else {
+        c.lua_createtable(state, 0, @intCast(part.bundle.entries.len));
+        for (part.bundle.entries) |entry| {
+            lua.pushString(state, entry.mime);
+            switch (entry.value) {
+                .text => |text| lua.pushString(state, text),
+                else => {
+                    const value = std.json.Stringify.valueAlloc(arena, entry.value, .{}) catch lua.outOfMemory(state);
+                    lua.pushJsonText(state, arena, value);
+                },
+            }
+            c.lua_rawset(state, -3);
+        }
     }
+    c.lua_setfield(state, -2, "bundle");
     if (part.heading()) |title| {
         pushBlock(state, title);
         c.lua_setfield(state, -2, "title");

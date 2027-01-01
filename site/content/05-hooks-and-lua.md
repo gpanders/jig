@@ -13,6 +13,7 @@ A hook is a Lua function that runs at a fixed lifecycle point. The agent and tur
 | `turn_start` | Observe the start of a turn. |
 | `step_start` | Change the system prompt sections, the tools, and the messages that go into one request. |
 | `tool_call` | Block a call, or ask the user about it first. |
+| `tool_yield` | Edit a staged update before delivery. |
 | `tool_result` | Change a result before the model receives it. |
 | `step_end` | Observe a finished step. |
 | `before_turn_end` | Continue the turn with a new prompt. |
@@ -27,7 +28,7 @@ Hooks run for every agent, with a context that identifies the agent. One extensi
 
 ## A failed check blocks
 
-An extension that checks tool calls must not let a call through because of a bug. A `tool_call` hook that fails blocks the call. A `tool_result` hook that fails withholds the result. A failure in any other hook changes nothing, and the turn continues. Every failure is reported to the user as a notice.
+An extension that checks tool calls must not let a call through because of a bug. A `tool_call` hook that fails blocks the call. A failed `tool_yield` hook withholds the update and stops the tool. A failed `tool_result` hook withholds the result. A failure in any other hook changes nothing, and the turn continues. Every failure is reported to the user as a notice.
 
 ## One VM, many requests
 

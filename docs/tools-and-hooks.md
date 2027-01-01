@@ -310,7 +310,7 @@ The [changed-files example](../examples/hooks/changed-files.lua) adds a note for
 
 ## Call other tools
 
-Trusted extensions can call any registered tool through `jig.tools`, even when the current agent cannot. The same applies to `ctx.tools` during tool execution. These calls run inline, skip `tool_call` and `tool_result` hooks and produce no transcript entries. The calling agent’s sandbox applies. Model calls and scripts run by the `lua` tool still use the agent’s tool list and both hooks.
+Trusted extensions can call any registered tool through `jig.tools`, even when the current agent cannot. The same applies to `ctx.tools` during tool execution. These calls run inline, skip tool hooks and produce no transcript entries. The calling agent’s sandbox applies. Model calls and scripts run by the `lua` tool still use the agent’s tool list and tool hooks.
 
 Use `local result, err = jig.tools.work.search({ q = query })` in an action handler, an attachment provider’s `complete` or `resolve` function, a tool hook or a tool’s `advance` function. Arguments and optional callbacks work as for `ctx.tools[name].execute`. A successful call returns the structured result or plain text and `nil`. A failed call returns `nil` and an error string. See the [MCP example](../examples/tools/watch_pipeline.lua).
 
@@ -398,7 +398,8 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `turn_start` | Empty | None. |
 | `step_start` | `step`, `cost`, `prompt`, `tools`, `messages` | Change `prompt`, `tools`, or `messages`. |
 | `tool_call` | `id`, `origin`, `name`, `args` | Return a reason or a dialog. |
-| `tool_result` | `call`, `details`, `output`, `is_error` | Change `output`, `details`, or `is_error`. |
+| `tool_yield` | `call`, `result` | Edit content, details, or progress before delivery. |
+| `tool_result` | `call`, `result` or `output` and `details`, `is_error` | Edit the final result or error status. |
 | `step_end` | `usage` when available | None. |
 | `before_turn_end` | Empty | Return a prompt to continue the turn. |
 | `turn_end` | Empty | None. |
@@ -407,7 +408,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `change_directory` | `old`, `new` | None. |
 | `surface_view` | `id`, `views` | None. |
 
-Tool hooks expose `id` when available and `origin` (`model`, `script`, or `extension`) on the call. `tool_result` runs for `model` and `script` calls (not `extension` calls) and exposes `event.details` for structured output. A background launch reports the job ID. It does not confirm completion.
+Tool hooks run for calls from the model or a Lua script. Each call includes `origin` (`model` or `script`) and `id` when available. A background launch reports the job ID. It does not confirm completion.
 
 ### `step_start` and `step_end`
 
@@ -512,15 +513,26 @@ jig.on("tool_call", function(_, event)
 end)
 ```
 
+### `tool_yield`
+
+A staged tool can send updates during execution. This hook runs before each update reaches callbacks or the UI. Edit `event.result.content`, `details`, or `progress`. Set `progress` to `nil` to suppress the update to the progress line or `false` to clear the line.
+
 ### `tool_result`
 
-Runs before a tool's result is returned to the model (`origin = "model"`) or to a model-authored `lua` script (`origin = "script"`). It does not run for calls made by extensions through `ctx.tools` (`origin = "extension"`). `event` contains `call` (as in `tool_call`), optional `details`, `output`, and `is_error`. Changing `event.output` without changing `event.details` resets `details`, summary, and images. Changing `event.details` keeps the updated structured result for Lua callers. A change to `is_error` alone keeps everything else.
+For staged tools, edit `event.result.content`, `details`, `presentation`, or `event.is_error`. Earlier yields remain unchanged.
 
 ```lua
 jig.on("tool_result", function(_, event)
-  event.output = event.output:gsub("sk%-%w+", "[key]")
+  local result = event.result
+  if result == nil then
+    event.output = event.output:gsub("sk%-%w+", "[key]")
+  elseif type(result.content) == "string" then
+    result.content = result.content:gsub("sk%-%w+", "[key]")
+  end
 end)
 ```
+
+Other tools expose `event.output` and `event.details` directly. Changing `output` alone resets details, summary, and images.
 
 ### `session_start`
 
@@ -799,8 +811,9 @@ local root = resolved.root or resolved.dir
 A hook has 10 seconds of Lua execution time. Time spent waiting on yielding calls such as `jig.exec`, `jig.models.text`, `jig.models.classify`, `jig.models.transcribe`, `ctx.wait`, `jig.time.sleep`, or `jig.ui.dialog` does not count. A hook that runs longer stops with the error "timed out". A hook that raises an error emits a notice:
 
 - A failing `tool_call` hook blocks the call.
+- A failing `tool_yield` hook withholds the update and stops the tool.
 - A failing `tool_result` hook withholds the result.
-- Both omit the Lua error message from the notice.
+- Notices for all three tool hooks omit the Lua error message.
 - If the user interrupts a turn while `tool_result` hooks run, short hooks finish. Long hooks stop and withhold the result.
 - An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a child agent's hooks.
 - `step_end`, `turn_end`, and `agent_quiescent` still run to completion within the hook time limit after an agent interrupt. Core shutdown does not start new `agent_quiescent` hooks and waits up to 2 seconds for running ones before aborting them.
