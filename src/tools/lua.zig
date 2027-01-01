@@ -24,6 +24,7 @@ const Store = @import("../session/Store.zig");
 const mcp = @import("mcp.zig");
 const registry_mod = @import("registry.zig");
 const schema = @import("schema.zig");
+const staged = @import("staged.zig");
 const tools = @import("tools.zig");
 const watched_calls = @import("watched.zig");
 const JsonCall = watched_calls.JsonCall;
@@ -913,9 +914,44 @@ const PoolSubmit = struct {
         transcribe: provider.TranscribeRequest,
         classify: provider.ClassifyRequest.Query,
         /// The next step of a call with a callback.
-        watch: *JsonCall,
+        watch: Watch,
         dialog: u32,
     };
+};
+
+/// A call that passes values to a callback of the script.
+const Watch = union(enum) {
+    json: *JsonCall,
+    staged: *StagedCall,
+
+    const Step = union(enum) {
+        json: JsonCall.Step,
+        staged: StagedCall.Step,
+    };
+
+    fn next(self: Watch, arena: Allocator, restart: ?*tools.Call.RestartPoint) Allocator.Error!Step {
+        return switch (self) {
+            inline else => |call, tag| @unionInit(Step, @tagName(tag), try call.next(arena, restart)),
+        };
+    }
+
+    fn cancel(self: Watch) void {
+        switch (self) {
+            inline else => |call| call.cancel(),
+        }
+    }
+
+    fn aborted(self: Watch) Step {
+        return switch (self) {
+            inline else => |_, tag| @unionInit(Step, @tagName(tag), .aborted),
+        };
+    }
+
+    fn allocator(self: Watch) Allocator {
+        return switch (self) {
+            inline else => |call| call.gpa,
+        };
+    }
 };
 
 const PoolReply = struct {
@@ -928,7 +964,7 @@ const PoolReply = struct {
         model: provider.ChatOutcome,
         transcribe: provider.TranscribeOutcome,
         classify: provider.ClassifyOutcome,
-        watch: JsonCall.Step,
+        watch: Watch.Step,
         dialog: struct { id: u32, answer: dialogs.Answer, canceled: bool },
     };
 };
@@ -947,8 +983,8 @@ const PoolSlot = struct {
     transcribe_outcome: provider.TranscribeOutcome = .{ .err = "" },
     classify_query: provider.ClassifyRequest.Query = undefined,
     classify_outcome: provider.ClassifyOutcome = .{ .err = "" },
-    watched: *JsonCall = undefined,
-    watch_step: JsonCall.Step = .aborted,
+    watched: Watch = undefined,
+    watch_step: Watch.Step = undefined,
     dialog_id: u32 = 0,
     dialog_answer: dialogs.Answer = .cancel,
     arena: std.heap.ArenaAllocator = undefined,
@@ -1091,12 +1127,14 @@ const ToolPool = struct {
                 try replies.append(reply_arena, .{
                     .token = item.token,
                     .payload = switch (item.payload) {
-                        .tool => .{ .tool = tools.plainResult(reply_arena, "interrupted", true) },
+                        .tool => |call| .{
+                            .tool = refusal(self.runner.ctx, reply_arena, call.name, "interrupted"),
+                        },
                         .sleep => .{ .sleep = false },
                         .model => .{ .model = .{ .err = "interrupted" } },
                         .transcribe => .{ .transcribe = .{ .err = "interrupted" } },
                         .classify => .{ .classify = .{ .err = "interrupted" } },
-                        .watch => .{ .watch = .aborted },
+                        .watch => |watched| .{ .watch = watched.aborted() },
                         .dialog => |id| .{ .dialog = .{ .id = id, .answer = .cancel, .canceled = true } },
                     },
                 });
@@ -1112,7 +1150,7 @@ const ToolPool = struct {
                         );
                         try replies.append(reply_arena, .{
                             .token = item.token,
-                            .payload = .{ .tool = tools.plainResult(reply_arena, msg, true) },
+                            .payload = .{ .tool = refusal(self.runner.ctx, reply_arena, call.name, msg) },
                         });
                         continue;
                     }
@@ -1183,7 +1221,7 @@ const ToolPool = struct {
                         .token = item.token,
                         .kind = .watch,
                         .watched = watched,
-                        .arena = .init(watched.gpa),
+                        .arena = .init(watched.allocator()),
                     };
                     self.attachSlotAbort(&self.slots[idx]);
                     self.slot_used[idx] = true;
@@ -1564,6 +1602,8 @@ const Runner = struct {
     open_dialogs_ref: i32 = lua.c.LUA_NOREF,
     open_dialog_ids: std.ArrayList(u32) = .empty,
     watched: JsonCall.List = .{},
+    /// Calls of staged tools with a callback.
+    staged_calls: StagedCall.List = .{},
     pool: ?*ToolPool = null,
     run_root_ref: i32 = lua.c.LUA_NOREF,
     managed_ref: i32 = lua.c.LUA_NOREF,
@@ -3147,20 +3187,50 @@ const Runner = struct {
         const args_json = encodeArgs(state, scratch);
         const problem = self.watchProblem(scratch, name) catch return lua.raise(state, "out of memory", .{});
         if (problem) |text| {
-            lua.c.lua_pushnil(state);
-            lua.pushString(state, text);
+            pushResult(state, scratch, refusal(self.ctx, scratch, name, text));
             return 2;
         }
         self.calls_made += 1;
         const call_id = self.nextChildId(scratch) catch return lua.raise(state, "out of memory", .{});
-        const watched = self.watched.open(self.backing_gpa, self.ctx, .{
-            .call_id = call_id,
-            .name = name,
-            .args_json = args_json,
-            .execute = executeWatched,
-        }) catch |err| return lua.raise(state, "cannot start the tool call: {t}", .{err});
-        lua.c.lua_pushinteger(state, watched.id);
+        const id = self.calls_made;
+        self.openWatch(id, call_id, name, args_json) catch |err|
+            return lua.raise(state, "cannot start the tool call: {t}", .{err});
+        lua.c.lua_pushinteger(state, id);
         return 1;
+    }
+
+    fn openWatch(
+        self: *Runner,
+        id: u32,
+        call_id: []const u8,
+        name: []const u8,
+        args_json: []const u8,
+    ) (Allocator.Error || std.Io.ConcurrentError)!void {
+        if (isStaged(self.ctx, name)) {
+            _ = try self.staged_calls.open(self.backing_gpa, self.ctx, .{
+                .id = id,
+                .call_id = call_id,
+                .name = name,
+                .args_json = args_json,
+                .execute = executeStaged,
+            });
+        } else {
+            _ = try self.watched.open(self.backing_gpa, self.ctx, .{
+                .id = id,
+                .call_id = call_id,
+                .name = name,
+                .args_json = args_json,
+                .execute = executeWatched,
+            });
+        }
+    }
+
+    fn executeStaged(
+        request: *const StagedCall.Request,
+        ctx: tools.Context,
+        arena: Allocator,
+    ) Allocator.Error!tools.Result {
+        return executeNestedCall(ctx, arena, request.call_id, request.name, request.args_json);
     }
 
     /// The reason that a call of the tool `name` with a callback cannot start.
@@ -3198,16 +3268,24 @@ const Runner = struct {
         return lua.c.lua_yieldk(state, 2, 0, afterToolYield);
     }
 
-    /// `finish(answer, id)`: ends the call with `answer`. Returns its JSON.
+    /// `finish(answer, id)`: ends the call with `answer`.
     fn luaWatchFinish(raw: ?lua.State) callconv(.c) c_int {
         const state = raw orelse return 0;
         const self = fromUpvalue(state);
         _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-        const json = encodeArgs(state, self.scratch.allocator());
         const watched = self.watchedAt(state, 2) orelse return lua.raise(state, "the call has ended", .{});
-        watched.finish(json) catch return lua.raise(state, "out of memory", .{});
-        lua.pushString(state, json);
-        return 1;
+        switch (watched) {
+            .json => |call| {
+                const json = encodeArgs(state, self.scratch.allocator());
+                call.finish(json) catch return lua.raise(state, "out of memory", .{});
+            },
+            .staged => |call| {
+                const path: lua.Path = .{ .setting = "the callback's result" };
+                const reply = lua.read(state, lua_result.Result, self.scratch.allocator(), 1, path).result;
+                call.finish(reply) catch return lua.raise(state, "out of memory", .{});
+            },
+        }
+        return 0;
     }
 
     fn luaWatchCancel(raw: ?lua.State) callconv(.c) c_int {
@@ -3216,11 +3294,14 @@ const Runner = struct {
         return 0;
     }
 
-    fn watchedAt(self: *const Runner, state: lua.State, index: c_int) ?*JsonCall {
+    fn watchedAt(self: *const Runner, state: lua.State, index: c_int) ?Watch {
         var is_int: c_int = 0;
         const id = lua.c.lua_tointegerx(state, index, &is_int);
         if (is_int == 0) return null;
-        return self.watched.find(std.math.cast(u32, id) orelse return null);
+        const number = std.math.cast(u32, id) orelse return null;
+        if (self.watched.find(number)) |call| return .{ .json = call };
+        if (self.staged_calls.find(number)) |call| return .{ .staged = call };
+        return null;
     }
 
     fn encodeArgs(state: lua.State, arena: Allocator) []const u8 {
@@ -3254,10 +3335,11 @@ const Runner = struct {
         args_json: []const u8,
     ) Allocator.Error!tools.Result {
         if (self.calls_made >= self.limits.calls) {
-            return tools.plainResult(
+            return refusal(
+                self.ctx,
                 call_arena,
+                name,
                 try call_arena.print("tool call limit reached ({d} calls per script)", .{self.limits.calls}),
-                true,
             );
         }
         self.calls_made += 1;
@@ -3829,12 +3911,12 @@ fn executeNestedCall(
         true,
     );
     if (available.depth >= max_nesting) {
-        return tools.plainResult(arena, "not run: tool call nesting limit reached", true);
+        return refusal(ctx, arena, name, "not run: tool call nesting limit reached");
     }
     const registered = available.registry.find(name);
     if (registered) |tool| {
         if (!tool.visibility.inLua()) {
-            return tools.plainResult(arena, "not run: tool is not available in lua", true);
+            return refusal(ctx, arena, name, "not run: tool is not available in lua");
         }
     }
     const found = available.find(name);
@@ -3869,6 +3951,7 @@ fn executeNestedCall(
     child_ctx.call.call_summary = "";
     child_ctx.call.hidden = hidden;
     child_ctx.call.callback = ctx.call.callback;
+    child_ctx.call.receivers = ctx.call.receivers;
     child_ctx.call.output = null;
     child_ctx.call.progress = null;
     child_ctx.runtime = child_ctx.runtime.?.withTools(.{
@@ -3896,8 +3979,14 @@ fn executeNestedCall(
                 try arena.print("{s}\nconstraints: {s}", .{ expected, constraints })
             else
                 expected;
+            if (result.ended) |*ended| if (ended.* == .completed and ended.completed.outcome == .failure) {
+                ended.completed.outcome.failure.content = .{ .text = result.text };
+            };
         }
     }
+    if (registered) |tool| if (tool.stage != null) {
+        result.ended = .of(result);
+    };
 
     const elapsed_ns = started.untilNow(ctx.env.io, .awake).nanoseconds;
     const elapsed_ms: u64 = @intCast(@divTrunc(@max(elapsed_ns, 0), std.time.ns_per_ms));
@@ -3924,7 +4013,26 @@ fn executeNestedCall(
     return result;
 }
 
+/// The failure of a call of the tool `name` that did not run.
+fn refusal(ctx: tools.Context, arena: Allocator, name: []const u8, reason: []const u8) tools.Result {
+    var result = tools.plainResult(arena, reason, true);
+    if (isStaged(ctx, name)) result.ended = .of(result);
+    return result;
+}
+
+/// Whether the tool `name` returns shared results.
+fn isStaged(ctx: tools.Context, name: []const u8) bool {
+    const available = (if (ctx.runtime) |rt| rt.tools else null) orelse return false;
+    const tool = available.registry.find(name) orelse return false;
+    return tool.stage != null;
+}
+
+/// Pushes the result of a call and its error.
 fn pushResult(state: lua.State, arena: Allocator, result: tools.Result) void {
+    if (result.ended) |ended| {
+        std.debug.assert(lua_result.pushEnded(state, arena, ended) == 2);
+        return;
+    }
     const text = if (result.is_error) result.failure() else result.text;
     if (!result.has_result and !result.is_error) {
         lua.c.lua_pushnil(state);
@@ -3936,7 +4044,11 @@ fn pushResult(state: lua.State, arena: Allocator, result: tools.Result) void {
 }
 
 /// Pushes the results of `next_step` for `step` and returns how many.
-fn pushWatchStep(state: lua.State, arena: Allocator, step: JsonCall.Step) c_int {
+fn pushWatchStep(state: lua.State, arena: Allocator, watch_step: Watch.Step) c_int {
+    const step = switch (watch_step) {
+        .json => |step| step,
+        .staged => |step| return pushStagedStep(state, arena, step),
+    };
     switch (step) {
         .value => |json| {
             lua.c.lua_pushboolean(state, 0);
@@ -3954,6 +4066,24 @@ fn pushWatchStep(state: lua.State, arena: Allocator, step: JsonCall.Step) c_int 
             lua.c.lua_pushboolean(state, 1);
             pushResult(state, arena, .{ .text = "interrupted", .is_error = true });
             return 3;
+        },
+    }
+}
+
+fn pushStagedStep(state: lua.State, arena: Allocator, step: StagedCall.Step) c_int {
+    switch (step) {
+        .value => |update| {
+            lua.c.lua_pushboolean(state, 0);
+            lua_result.pushUpdate(state, arena, update);
+            return 2;
+        },
+        .ended => |result| {
+            lua.c.lua_pushboolean(state, 1);
+            return 1 + lua_result.pushEnded(state, arena, .of(result));
+        },
+        .restarting, .aborted => {
+            lua.c.lua_pushboolean(state, 1);
+            return 1 + lua_result.pushEnded(state, arena, .of(.{ .text = "interrupted", .is_error = true }));
         },
     }
 }
@@ -4371,6 +4501,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     defer runner.scratch.deinit();
     defer runner.closeOpenDialogs();
     defer runner.watched.deinit(backing_gpa);
+    defer runner.staged_calls.deinit(backing_gpa);
     var pool: ToolPool = undefined;
     pool.init(&runner, if (watch != null) &child_abort else null, deadline);
     defer pool.deinit();
@@ -9378,4 +9509,185 @@ test "lua tool jig.async guards forged tags, LIFO cancel close, self-cancel, and
     try testing.expect(deadlock.is_error);
     try testing.expect(std.mem.find(u8, deadlock.text, "deadlock: all tasks are waiting on each other") != null);
     try testing.expect(std.mem.find(u8, deadlock.text, "closed:2") != null);
+}
+
+/// A staged tool that yields two updates, continues once, and then returns
+/// its arguments or fails.
+const Stepping = struct {
+    stages: std.atomic.Value(u32) = .init(0),
+
+    fn tool(self: *Stepping) tools.Tool {
+        return .{
+            .name = "ns__step",
+            .description = "Yields, and returns its arguments.",
+            .parameters_json = "{}",
+            .stage = stage,
+            .ctx = self,
+        };
+    }
+
+    fn stage(
+        tool_self: *const tools.Tool,
+        run: *staged.Run,
+        _: tools.Context,
+        arena: Allocator,
+        args_json: []const u8,
+        state_json: ?[]const u8,
+    ) staged.Run.Error!staged.Stage {
+        // lint-ignore: J011 -- the test sets the context of the tool
+        const self: *Stepping = @ptrCast(@alignCast(tool_self.ctx.?));
+        _ = self.stages.fetchAdd(1, .monotonic);
+        if (state_json == null) {
+            try run.yield(arena, .{ .content = .{ .text = "one" }, .details = .{ .text = "null" } });
+            try run.yield(arena, .{ .progress = .{ .set = try .init(arena, &.{.{ .text = "half" }}) } });
+            return .{ .continued = .{ .state = "1", .offer = .{ .content = .{ .text = "offer" } } } };
+        }
+        if (std.mem.find(u8, args_json, "fail") != null) return .{ .ended = .{ .failure = .{
+            .content = .{ .text = "no luck" },
+            .details = .{ .text = "{\"code\":2}" },
+        } } };
+        return .{ .ended = .{ .success = .{
+            .content = .{ .json = .{ .text = args_json } },
+            .details = .{ .text = "false" },
+        } } };
+    }
+};
+
+test "a script receives the updates, result, and error table of a staged tool" {
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+    var stepping: Stepping = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(stepping.tool());
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
+    const cases = [_]struct { script: []const u8, text: []const u8 = "ok", stages: u32 = 2 }{
+        .{ .script =
+        \\local result, err, rest = jig.tools.ns.step({ a = 1 })
+        \\assert(result.content.a == 1 and result.details == false and err == nil and rest == nil)
+        \\return "ok"
+        },
+        .{ .script =
+        \\local result, err = jig.tools.ns.step({ fail = true })
+        \\assert(result == nil and err.details.code == 2 and "a " .. err == "a no luck")
+        \\local ok, raised = pcall(function() return assert(result, err) end)
+        \\assert(not ok and raised.details.code == 2)
+        \\return "ok"
+        },
+        .{ .script =
+        \\local seen = {}
+        \\local result = jig.tools.ns.step({ a = 1 }, function(update) seen[#seen + 1] = update end)
+        \\assert(#seen == 2 and seen[1].content == "one" and seen[1].details == jig.json.null)
+        \\assert(seen[2].content == nil and seen[2].progress == "half" and result.content.a == 1)
+        \\return "ok"
+        },
+        .{ .script =
+        \\local result, err = jig.tools.ns.step({}, function(update)
+        \\  local inner = jig.tools.ns.step({ a = 2 })
+        \\  return { content = update.content, details = inner.content }
+        \\end)
+        \\assert(err == nil and result.content == "one" and result.details.a == 2)
+        \\return "ok"
+        , .stages = 3 },
+        .{ .script =
+        \\local ok, err = pcall(jig.tools.ns.step, {}, function() error("broken", 0) end)
+        \\return err
+        , .text = "broken", .stages = 1 },
+        .{ .script =
+        \\local ok, err = pcall(jig.tools.ns.step, {}, function() return "text" end)
+        \\return err
+        , .text = "the callback's result: a result must be a table", .stages = 1 },
+        .{ .script =
+        \\local results = jig.async.all(
+        \\  function() return jig.tools.ns.step({ a = 1 }).content.a end,
+        \\  function() return jig.tools.ns.step({ a = 2 }, function() end).content.a end)
+        \\assert(results[1] == 1 and results[2] == 2)
+        \\return "ok"
+        , .stages = 4 },
+    };
+    for (cases) |case| {
+        stepping = .{};
+        const out = try execute(ctx, arena, .{ .script = .{ .value = case.script } });
+        if (std.mem.find(u8, out.text, case.text) == null) try testing.expectEqualStrings(case.text, out.text);
+        try testing.expect(!out.is_error);
+        try testing.expectEqual(case.stages, stepping.stages.load(.monotonic));
+    }
+    const uncaught = try execute(ctx, arena, .{ .script = .{
+        .value = "assert(jig.tools.ns.step({ fail = true }))",
+    } });
+    try testing.expect(uncaught.is_error);
+    try testing.expect(std.mem.find(u8, uncaught.text, "no luck") != null);
+}
+
+test "a staged call past a limit of the script fails with an error table" {
+    const cases = [_]struct {
+        calls: u32 = 1,
+        depth: u8 = 0,
+        reason: []const u8,
+    }{
+        .{ .calls = 0, .reason = "tool call limit reached (0 calls per script)" },
+        .{ .depth = max_nesting, .reason = "not run: tool call nesting limit reached" },
+    };
+    const calls = [_][]const u8{
+        "local result, err = jig.tools.ns.step({})",
+        "local result, err = jig.tools.ns.step({}, function() end)",
+        \\local result, err
+        \\jig.async.all(function() result, err = jig.tools.ns.step({}) end, function() end)
+        ,
+        \\local result, err
+        \\jig.async.all(function() result, err = jig.tools.ns.step({}, function() end) end, function() end)
+        ,
+    };
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+    for (cases) |case| {
+        var stepping: Stepping = .{};
+        var builder: Registry.Builder = try .init(arena);
+        try builder.register(stepping.tool());
+        const registry = builder.registry();
+        var ctx = dir.context();
+        ctx.env.lua.calls = case.calls;
+        ctx.runtime = .{ .tools = .{ .registry = &registry, .depth = case.depth } };
+        for (calls) |call| {
+            const script = try arena.print(
+                "{s}\nassert(result == nil and type(err) == 'table')\nreturn err.content",
+                .{call},
+            );
+            const out = try execute(ctx, arena, .{ .script = .{ .value = script } });
+            try testing.expectEqualStrings(case.reason, out.text);
+        }
+        try testing.expectEqual(0, stepping.stages.load(.monotonic));
+    }
+}
+
+test "a staged call that a script cannot make fails with an error table" {
+    const cases = [_]struct {
+        deny: []const []const u8 = &.{},
+        visibility: tools.Visibility = .both,
+        reason: []const u8,
+    }{
+        .{ .deny = &.{"ns__step"}, .reason = "not run: this agent cannot use the tool" },
+        .{ .visibility = .direct, .reason = "not run: tool is not available in lua" },
+    };
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+    for (cases) |case| {
+        var stepping: Stepping = .{};
+        var tool = stepping.tool();
+        tool.visibility = case.visibility;
+        var builder: Registry.Builder = try .init(arena);
+        try builder.register(tool);
+        const registry = builder.registry();
+        var ctx = dir.context();
+        ctx.runtime = .{ .tools = .{ .registry = &registry, .policy = .{ .deny = case.deny } } };
+        const result = try executeNestedCall(ctx, arena, "1", "ns__step", "{}");
+        const ended = result.ended orelse return error.TestUnexpectedResult;
+        const reason = ended.completed.outcome.failure.content orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(case.reason, reason.text);
+        try testing.expectEqual(0, stepping.stages.load(.monotonic));
+    }
 }

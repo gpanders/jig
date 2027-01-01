@@ -74,6 +74,8 @@ fn Watched(comptime Value: type, comptime Reply: type) type {
         };
 
         pub const Request = struct {
+            /// Identifies the call in its list. The caller picks a unique number.
+            id: u32 = 0,
             call_id: []const u8 = "",
             name: []const u8,
             args_json: []const u8,
@@ -282,7 +284,6 @@ fn Watched(comptime Value: type, comptime Reply: type) type {
         /// The watched calls of one script or tool call.
         pub const List = struct {
             calls: std.ArrayList(*Self) = .empty,
-            last_id: u32 = 0,
 
             /// Starts a call. `ctx` must stay valid until `deinit`.
             pub fn open(
@@ -297,7 +298,7 @@ fn Watched(comptime Value: type, comptime Reply: type) type {
                 const call = try gpa.create(Self);
                 errdefer gpa.destroy(call);
                 call.* = .{
-                    .id = self.last_id + 1,
+                    .id = request.id,
                     .gpa = gpa,
                     .io = io,
                     .arena_state = .init(gpa),
@@ -321,7 +322,6 @@ fn Watched(comptime Value: type, comptime Reply: type) type {
                 call.parent.listen(io, &call.on_parent);
                 errdefer call.parent.unlisten(io, &call.on_parent);
                 call.task = try io.concurrent(run, .{call});
-                self.last_id = call.id;
                 self.calls.appendAssumeCapacity(call);
                 return call;
             }
