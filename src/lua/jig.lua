@@ -1132,7 +1132,8 @@ function jig.content.image(bytes) end
 ---@field summary? jig.Segment One-line summary.
 ---@field body? jig.Body Shown when the value is expanded.
 
----@class jig.Result The result of a tool. Every field is optional. Jig reserves the name `job`.
+---@class jig.Result A tool's result. Every field is optional.
+---@field job? integer Job ID. Jig sets it at launch. Tools cannot set it.
 ---@field content? jig.Content Primary value. Omit it if there is none.
 ---@field details? any JSON value that is not shown and not sent to the model. `jig.json.null` is an explicit null.
 ---@field presentation? jig.Presentation|false How UIs show the result. `false` hides it.

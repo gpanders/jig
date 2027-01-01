@@ -1416,6 +1416,9 @@ fn executeTool(
         return fail(arena, "{s}: {s}", .{ tool.name, @errorName(err) });
     };
 
+    if (@hasField(@TypeOf(output), "ended")) {
+        if (output.ended) |ended| return ended.toolResult(arena) catch fail(arena, "out of memory", .{});
+    }
     const is_error = if (@hasField(@TypeOf(output), "is_error")) output.is_error else false;
     const rest: ?[]const u8 = if (@hasField(@TypeOf(output), "rest")) output.rest else null;
     const problem: ?[]const u8 = if (@hasField(@TypeOf(output), "problem")) output.problem else null;

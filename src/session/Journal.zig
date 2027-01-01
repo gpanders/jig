@@ -443,6 +443,7 @@ pub const ToolResult = struct {
         artifacts: []const PartArtifact = &.{},
         elapsed_ms: ?u64 = null,
         content: StoredContent = .{},
+        job: ?u32 = null,
         details: shared_results.Result.Details = .{},
         presentation: ?shared_results.Presentation.Setting = null,
         yielded: ?shared_results.ResultContent = null,
@@ -470,6 +471,7 @@ pub const ToolResult = struct {
         if (fields.content.present) {
             record.result = .{
                 .content = fields.content.value,
+                .job = fields.job,
                 .details = fields.details.json,
                 .presentation = fields.presentation,
             };
@@ -498,6 +500,10 @@ pub const ToolResult = struct {
         if (self.result) |result| {
             try json.objectField("content");
             try json.write(result.content);
+            if (result.job) |id| {
+                try json.objectField("job");
+                try json.write(id);
+            }
             if (self.yielded) |yielded| {
                 try json.objectField("yielded");
                 try json.write(yielded);
@@ -599,6 +605,8 @@ pub const Restart = struct {
         tool: []const u8,
         label: []const u8 = "",
         call_id: []const u8 = "",
+        parent_id: ?[]const u8 = null,
+        script: bool = false,
         args_json: ?[]const u8 = null,
         state: []const u8 = "",
         output: []const u8 = "",
@@ -3088,6 +3096,7 @@ const HistoryToolResult = struct {
     parts: ?content.Body = null,
     artifacts: []const ToolResult.PartArtifact = &.{},
     content: ToolResult.StoredContent = .{},
+    job: ?u32 = null,
     details: shared_results.Result.Details = .{},
     yielded: ?shared_results.ResultContent = null,
     content_artifacts: []const ToolResult.ContentArtifact = &.{},
@@ -3105,7 +3114,11 @@ const HistoryToolResult = struct {
             .parts = if (shared) &.{} else self.parts orelse return error.Invalid,
             .artifacts = self.artifacts,
             .details = if (shared) .{} else self.details.json orelse .{},
-            .result = if (shared) .{ .content = self.content.value, .details = self.details.json } else null,
+            .result = if (shared) .{
+                .content = self.content.value,
+                .details = self.details.json,
+                .job = self.job,
+            } else null,
             .yielded = self.yielded,
             .content_artifacts = self.content_artifacts,
         };
@@ -6227,6 +6240,7 @@ pub fn sharedItems(
             },
         }
     }
+    try accumulator.appendJob(result.job);
     return try accumulator.finish();
 }
 
@@ -8398,10 +8412,21 @@ test "a yielded value is joined with the final content for the model and UIs" {
         .result = .{},
         .time = 2,
     });
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "launch",
+        .is_error = false,
+        .yielded = .{ .text = "one" },
+        .result = .{ .content = .{ .text = "ready" }, .job = 8 },
+        .time = 3,
+    });
     const file = try read(arena, try journal.snapshot(arena));
+    const launch = file.path[2].tool_result;
+    try testing.expectEqual(8, launch.result.?.job);
+    const projected = try projectToolResultForModel(arena, null, &launch);
+    try testing.expectEqualStrings("oneready\n{\"job\":8}", projected.text);
     const first = file.path[0].tool_result;
     try testing.expectEqualStrings("{\"found\":3}", first.result.?.content.?.json.text);
-    for ([_][]const u8{ "Searching\n{\"found\":3}", "partial" }, file.path) |expected, record| {
+    for ([_][]const u8{ "Searching\n{\"found\":3}", "partial" }, file.path[0..2]) |expected, record| {
         const model = try projectToolResultForModel(arena, null, &record.tool_result);
         try testing.expectEqualStrings(expected, model.text);
         const view = (try viewResult(arena, null, &record.tool_result)).?;
@@ -9656,6 +9681,7 @@ test "restart jobs own their arguments and states across session snapshots" {
             .id = 32,
             .tool = "deploy",
             .label = "deploy to staging",
+            .script = true,
             .call_id = "call-1",
             .args_json = "{\"enabled\":false,\"region\":null}",
             .state = "false",
@@ -9700,6 +9726,7 @@ test "restart jobs own their arguments and states across session snapshots" {
     try testing.expectEqual(0, loaded.jobsForRestart(319).len);
     const outer = loaded.restart_jobs[0];
     try testing.expectEqual(32, outer.id);
+    try testing.expect(outer.script);
     try testing.expectEqualStrings("deploy", outer.tool);
     try testing.expectEqualStrings("deploy to staging", outer.label);
     try testing.expectEqualStrings("call-1", outer.call_id);

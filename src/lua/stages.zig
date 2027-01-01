@@ -10,8 +10,9 @@ const shared_results = @import("../protocol/result.zig");
 const Presentation = shared_results.Presentation;
 const provider = @import("../providers/provider.zig");
 const helpers = @import("../testing.zig");
-const HookCall = @import("../tools/registry.zig").Call;
-const Registry = @import("../tools/registry.zig").Registry;
+const registry_mod = @import("../tools/registry.zig");
+const HookCall = registry_mod.Call;
+const Registry = registry_mod.Registry;
 const staged = @import("../tools/staged.zig");
 const tools = @import("../tools/tools.zig");
 const watched_calls = @import("../tools/watched.zig");
@@ -1440,4 +1441,593 @@ test "staged hooks skip Lua conversion of yields with only a result hook" {
     const out = @import("../tools/registry.zig").callAsModel(&reg, ctx, probe.t.dir.arena(), "sample", "{}");
     try testing.expectEqualStrings("done", out.text);
     try testing.expectEqualStrings("invalid", out.images[0].data);
+}
+
+test "staged jobs preserve a wrapped offer and complete under a separate call ID" {
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    try probe.t.loadClean(
+        \\local ids = {}
+        \\jig.on("tool_result", function(_, e)
+        \\  if e.call.name ~= "watch" then return end
+        \\  assert(not ids[e.call.id])
+        \\  ids[e.call.id] = true
+        \\  e.result.details = { id = e.call.id, value = e.result.details }
+        \\end)
+        \\staged { name = "watch", execute = function(ctx, args, state)
+        \\  if not state then
+        \\    if args.fail then assert(ctx.background) end
+        \\    ctx.yield { content = "once" }
+        \\    if args.silent then return nil, nil, 1 end
+        \\    if args.empty then return {}, nil, 1 end
+        \\    return { content = "ready", details = 3, presentation = false }, nil, 1
+        \\  end
+        \\  assert(state == 1)
+        \\  if args.silent then assert(not ctx.background) end
+        \\  ctx.yield { content = "later" }
+        \\  if args.fail then return nil, { content = "failed" } end
+        \\  return { content = "done", details = false }
+        \\end }
+        \\local original = jig.tools.watch
+        \\staged { name = "watch", execute = function(ctx, args, state)
+        \\  return original.execute(args, state, ctx.yield)
+        \\end }
+        \\staged { name = "extension", execute = function(ctx, args)
+        \\  local result = assert(jig.tools.watch({background = true}))
+        \\  assert(not result.job and result.content == "done" and result.details == false)
+        \\  return result
+        \\end }
+    );
+    const reg = probe.t.builder.registry();
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var ctx = probe.t.dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &reg }, .direct_jobs = &jobs };
+    const arena = probe.t.dir.arena();
+    const call = @import("../tools/registry.zig").callAsModel;
+    ctx.call.call_id = "outer";
+    const started = call(&reg, ctx, arena, "watch", "{}");
+    try testing.expectEqualStrings("onceready\n{\"job\":1}", started.text);
+    const offer = staged.Ended.of(started).completed.outcome.success;
+    try testing.expectEqual(1, offer.job);
+    const Details = struct { id: []const u8, value: i32 };
+    const details = try std.json.parseFromSliceLeaky(Details, arena, offer.details.?.text, .{});
+    try testing.expectEqualStrings("outer", details.id);
+    try testing.expectEqual(3, details.value);
+    try testing.expect(offer.presentation.? == .hidden);
+    const waited = (try jobs.wait(arena, "", 1, 5000, ctx.call.abort, null)).?;
+    try testing.expect(!waited.timed_out);
+    const final = waited.report.completed.?.outcome.success;
+    try testing.expectEqualStrings("done", final.content.?.text);
+    try testing.expect(std.mem.find(u8, final.details.?.text, "job-1") != null);
+    const waited_again = probe.t.dir.registry.call(ctx, arena, "job__wait", "{\"id\":1}");
+    try testing.expectEqualDeep(final, staged.Ended.of(waited_again).completed.outcome.success);
+    const unread = (try jobs.read(arena, "", 1)).?;
+    try testing.expect(std.mem.find(u8, unread.text, "later") != null);
+    const done = (try jobs.inspect(arena, "", 1)).?;
+    try testing.expectEqual(.completed, done.summary.status);
+    try testing.expectEqualStrings("later\ndone", done.output);
+    ctx.call.call_id = "forced";
+    const forced = call(&reg, ctx, arena, "watch", "{\"background\":true,\"fail\":true}");
+    try testing.expectEqual(2, staged.Ended.of(forced).completed.outcome.success.job);
+    const failed = (try jobs.wait(arena, "", 2, 5000, ctx.call.abort, null)).?;
+    const problem = failed.report.completed.?.outcome.failure;
+    try testing.expectEqualStrings("failed", problem.content.?.text);
+    try testing.expect(std.mem.find(u8, problem.details.?.text, "forced/job-2") != null);
+    try testing.expectEqual(.failed, (try jobs.inspect(arena, "", 2)).?.summary.status);
+    ctx.call.call_id = "inline";
+    const inline_result = call(&reg, ctx, arena, "watch", "{\"background\":false}");
+    try testing.expectEqualStrings("oncelaterdone", inline_result.text);
+    ctx.call.call_id = "empty";
+    const empty = call(&reg, ctx, arena, "watch", "{\"empty\":true}");
+    try testing.expectEqual(3, staged.Ended.of(empty).completed.outcome.success.job);
+    try testing.expectEqualStrings("once\n{\"job\":3}", empty.text);
+    ctx.call.call_id = "silent";
+    const silent = call(&reg, ctx, arena, "watch", "{\"silent\":true}");
+    try testing.expectEqualStrings("oncelaterdone", silent.text);
+    ctx.call.call_id = "trusted";
+    const trusted = call(&reg, ctx, arena, "extension", "{}");
+    try testing.expectEqualStrings("done", trusted.text);
+    ctx.call.call_id = "script";
+    const script =
+        \\local result = assert(jig.tools.watch({background = true}))
+        \\assert(result.job == 4)
+        \\local final = assert(jig.tools.job.wait({id = result.job}))
+        \\assert(final.content == "done" and final.details.value == false)
+        \\local seen = {}
+        \\local direct = assert(jig.tools.watch({background = true}, function(u)
+        \\  seen[#seen+1] = u.content
+        \\end))
+        \\assert(direct.job == nil and direct.content == "done" and table.concat(seen) == "oncelater")
+        \\return "ok"
+    ;
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+    const result = reg.call(ctx, arena, "lua", args);
+    try testing.expectEqualStrings("ok", result.text);
+}
+
+test "staged jobs resume a watcher from its last state after interruption" {
+    const Watch = struct {
+        const Self = @This();
+        io: Io,
+        entered: Io.Event = .unset,
+        sending: Io.Event = .unset,
+        sent: Io.Event = .unset,
+
+        fn deliver(raw: *anyopaque, _: []const u8, _: []const u8, _: u32, _: []const u8, _: tools.content.Body) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.sending.set(self.io);
+            self.sent.waitUncancelable(self.io);
+        }
+
+        fn stage(
+            tool: *const tools.Tool,
+            run: *staged.Run,
+            ctx: tools.Context,
+            arena: Allocator,
+            _: []const u8,
+            state: ?[]const u8,
+        ) staged.Run.Error!staged.Stage {
+            if (state == null) {
+                try run.yield(arena, .{ .content = .{ .text = "early" } });
+                return .{ .continued = .{ .state = "1" } };
+            }
+            if (!std.mem.eql(u8, state.?, "1")) return .{ .ended = staged.failure("bad checkpoint") };
+            if (!ctx.call.script) return .{ .ended = staged.failure("lost script origin") };
+            // lint-ignore: J011 -- the test sets the context of the tool
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            if (ctx.call.restart) |point| point.markYielded(ctx.env.io, "idle");
+            self.entered.set(ctx.env.io);
+            try run.yield(arena, .{ .content = .{ .image = .{ .media_type = "image/png", .data = "invalid" } } });
+            var wake: Io.Event = .unset;
+            var listener: Latch.Listener = .{ .event = &wake };
+            ctx.call.abort.listen(ctx.env.io, &listener);
+            defer ctx.call.abort.unlisten(ctx.env.io, &listener);
+            wake.waitUncancelable(ctx.env.io);
+            return .{ .ended = staged.failure("interrupted") };
+        }
+    };
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    var watch: Watch = .{ .io = testing.io };
+    try probe.t.builder.register(.{
+        .name = "idle",
+        .description = "",
+        .parameters_json = "{}",
+        .stage = Watch.stage,
+        .ctx = &watch,
+        .background = true,
+    });
+    try probe.t.loadClean(
+        \\jig.on("tool_result", function(_, e) e.result.details = e.call.id .. ":" .. e.call.origin end)
+    );
+    const reg = probe.t.builder.registry();
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var ctx = probe.t.dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &reg }, .direct_jobs = &jobs };
+    ctx.call.call_id = "idle";
+    ctx.call.script = true;
+    const arena = probe.t.dir.arena();
+    const started = reg.call(ctx, arena, "idle", "{\"background\":true}");
+    try testing.expectEqual(1, staged.Ended.of(started).completed.outcome.success.job);
+    defer _ = jobs.stop("", 1);
+    const deadline: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+    try watch.entered.waitTimeout(testing.io, deadline);
+    const timeout = (try jobs.wait(arena, "", 1, 0, ctx.call.abort, null)).?;
+    try testing.expect(timeout.timed_out);
+    const checkpoint = (try jobs.continuing(arena, ""))[0];
+    try testing.expectEqualStrings("1", checkpoint.state);
+    try testing.expectEqual(.stopped, jobs.stop("", 1));
+    const stopped = (try jobs.wait(arena, "", 1, 5000, ctx.call.abort, null)).?;
+    try testing.expectEqual(.stopped, stopped.report.status);
+    var resumed: tools.Jobs = .init(testing.allocator, testing.io);
+    defer resumed.deinit();
+    resumed.listen(.{ .ctx = &watch, .send = Watch.deliver });
+    defer watch.sent.set(testing.io);
+    ctx.runtime.?.direct_jobs = &resumed;
+    ctx.call.script = false;
+    ctx.call.call_id = "";
+    watch.entered.reset();
+    try testing.expectEqual(1, try resumed.resumeCall(ctx, reg.find("idle"), checkpoint));
+    defer _ = resumed.stop("", 1);
+    try watch.entered.waitTimeout(testing.io, deadline);
+    try testing.expectEqual(.stopped, resumed.stop("", 1));
+    try watch.sending.waitTimeout(testing.io, deadline);
+    try testing.expectEqual(0, (try resumed.continuing(arena, "")).len);
+    try testing.expectEqual(1, resumed.runningUnresumable());
+    try testing.expectEqual(1, resumed.runningNonYieldable());
+    watch.sent.set(testing.io);
+    const again = (try resumed.wait(arena, "", 1, 5000, ctx.call.abort, null)).?;
+    const output = (try resumed.inspect(arena, "", 1)).?.output;
+    try testing.expectEqualStrings("early\ninterrupted", output);
+    try testing.expect(!again.report.completed.?.withheld);
+    const final = again.report.completed.?.outcome.failure;
+    try testing.expectEqualStrings("\"idle/job-1:script\"", final.details.?.text);
+}
+
+test "staged jobs preserve launch identity and prior output on errors" {
+    try checkLaunch(testing.io, .full);
+}
+
+const LaunchCase = enum { full, withheld, child, hidden, huge, no_registry };
+
+test "staged jobs keep the ID after a launch hook failure" {
+    try checkLaunch(testing.io, .withheld);
+}
+
+test "staged jobs preserve the child call ID" {
+    try checkLaunch(testing.io, .child);
+}
+
+test "staged jobs preserve the hidden call ID" {
+    try checkLaunch(testing.io, .hidden);
+}
+
+test "staged jobs describe checkpoint validation errors" {
+    try checkLaunch(testing.io, .huge);
+}
+
+test "staged jobs finalize calls without a runtime registry" {
+    try checkLaunch(testing.io, .no_registry);
+}
+
+fn checkLaunch(io: Io, case: LaunchCase) !void {
+    var probe: Probe = undefined;
+    try probe.init(io);
+    defer probe.deinit();
+    try probe.t.loadClean(
+        \\jig.on("tool_result", function(_, e)
+        \\  if e.result.job and e.call.args.reject then error("private", 0) end
+        \\  e.result.details = e.call.id
+        \\end)
+        \\staged { name = "check", execute = function(ctx, args, state)
+        \\  if not state then
+        \\    ctx.yield { content = "before" }
+        \\    return { content = "secret" }, nil, 1
+        \\  end
+        \\  if args.huge then return nil, nil, 2 end
+        \\  return { content = "done" }
+        \\end }
+    );
+    const reg = probe.t.builder.registry();
+    var jobs: tools.Jobs = .init(testing.allocator, io);
+    defer jobs.deinit();
+    var ctx = probe.t.dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &reg }, .direct_jobs = &jobs };
+    ctx.call.call_id = "c1";
+    ctx.call.hidden = case == .hidden;
+    const agent: []const u8 = if (case == .child) "child" else "";
+    ctx.env.metadata.agent_id = agent;
+    const arena = probe.t.dir.arena();
+    if (case == .full) jobs.setMaxRunning(0);
+    if (case == .no_registry) ctx.runtime = .{ .direct_jobs = &jobs };
+    const padding = try arena.alloc(u8, if (case == .huge) tools.Jobs.max_restart_args_bytes else 0);
+    @memset(padding, 120);
+    const args = switch (case) {
+        .withheld => "{\"reject\":true}",
+        .huge => try arena.print("{{\"background\":true,\"huge\":\"{s}\"}}", .{
+            padding,
+        }),
+        else => "{}",
+    };
+    if (case == .child) ctx.call.call_id = "child/c1";
+    const made: HookCall = .{
+        .id = "c1",
+        .origin = .model,
+        .name = "check",
+        .args_json = args,
+        .run = ctx.env.metadata,
+        .abort = ctx.call.abort,
+    };
+    const called = reg.execute(ctx, arena, made, reg.find("check"));
+    const result = reg.changeResult(null, arena, made, called);
+    if (case == .full) {
+        try testing.expectStringStartsWith(result.text, "before");
+        try testing.expect(result.is_error);
+        return;
+    }
+    const waited = (try jobs.wait(arena, agent, 1, 5000, ctx.call.abort, null)) orelse return error.NoJob;
+    switch (case) {
+        .full => unreachable,
+        .withheld => {
+            try testing.expect(result.is_error);
+            try testing.expectEqual(1, staged.Ended.of(result).completed.outcome.failure.job);
+            try testing.expect(std.mem.find(u8, result.text, "secret") == null);
+        },
+        .child, .hidden => {
+            const last = (waited.report.completed orelse return error.NoResult).outcome.success;
+            try testing.expectEqualStrings("\"c1/job-1\"", (last.details orelse return error.NoDetails).text);
+        },
+        .no_registry => {
+            const final = (waited.report.completed orelse return error.NoResult).outcome;
+            const id = switch (final) {
+                .success, .failure => |value| value.details orelse return error.MissingHook,
+            };
+            try testing.expectEqualStrings("\"c1/job-1\"", id.text);
+        },
+        .huge => {
+            const last = (waited.report.completed orelse return error.NoResult).outcome.failure;
+            const text = (last.content orelse return error.NoContent).text;
+            try testing.expectEqualStrings("tool arguments exceed 1048576 bytes", text);
+            try testing.expect(std.mem.find(u8, waited.report.text, text) != null);
+        },
+    }
+}
+
+test "a staged job that ends during a restart runs its result hook once" {
+    for (std.enums.values(Ending.Case)) |case| try checkEnding(testing.io, case);
+}
+
+const Ending = struct {
+    const Case = enum { cancelled, forced, ephemeral, yielded };
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+
+    case: Case,
+    entered: Io.Event = .unset,
+    proceed: Io.Event = .unset,
+    hooked: std.atomic.Value(u32) = .init(0),
+
+    fn stage(
+        tool: *const tools.Tool,
+        _: *staged.Run,
+        ctx: tools.Context,
+        _: Allocator,
+        _: []const u8,
+        state: ?[]const u8,
+    ) staged.Run.Error!staged.Stage {
+        // lint-ignore: J011 -- the test sets the context of the tool
+        const self: *Ending = @ptrCast(@alignCast(tool.ctx.?));
+        if (self.case == .yielded) {
+            if (ctx.call.restart) |point| point.markYielded(ctx.env.io, tool.name);
+        } else if (state == null) return .{ .continued = .{ .state = "1" } };
+        self.entered.set(ctx.env.io);
+        self.proceed.waitUncancelable(ctx.env.io);
+        return .{ .ended = .{ .success = .{ .content = .{ .text = "private" } } } };
+    }
+
+    fn redact(raw: ?*anyopaque, arena: Allocator, _: HookCall, result: *tools.Result) anyerror!void {
+        // lint-ignore: J011 -- the test sets the context of the hook
+        const self: *Ending = @ptrCast(@alignCast(raw.?));
+        _ = self.hooked.fetchAdd(1, .monotonic);
+        result.* = try (staged.Ended{ .completed = .{
+            .outcome = .{ .success = .{ .content = .{ .text = "public" } } },
+        } }).toolResult(arena);
+    }
+};
+
+fn checkEnding(io: Io, case: Ending.Case) !void {
+    var probe: Probe = undefined;
+    try probe.init(io);
+    defer probe.deinit();
+    var ending: Ending = .{ .case = case };
+    try probe.t.builder.register(.{
+        .name = "ending",
+        .description = "",
+        .parameters_json = "{}",
+        .stage = Ending.stage,
+        .ctx = &ending,
+        .background = true,
+    });
+    var reg = probe.t.builder.registry();
+    reg.hooks = &.{.{ .name = "redact", .ctx = &ending, .tool_result = Ending.redact }};
+    var jobs: tools.Jobs = .init(testing.allocator, io);
+    defer jobs.deinit();
+    defer ending.proceed.set(io);
+    var ctx = probe.t.dir.context();
+    ctx.env.resumable = case != .ephemeral;
+    ctx.runtime = .{ .tools = .{ .registry = &reg }, .direct_jobs = &jobs };
+    const arena = probe.t.dir.arena();
+    const made: HookCall = .{ .origin = .model, .name = "ending", .args_json = "{\"background\":true}" };
+    const started = reg.execute(ctx, arena, made, reg.find("ending"));
+    try testing.expectEqual(1, staged.Ended.of(started).completed.outcome.success.job);
+    try ending.entered.waitTimeout(io, Ending.timeout);
+    jobs.prepare();
+    ending.proceed.set(io);
+    if (case == .cancelled or case == .forced) {
+        for (0..5000) |_| {
+            if (parked(&jobs, io)) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.NotParked;
+        try testing.expectEqual(0, ending.hooked.load(.monotonic));
+        if (case == .cancelled) jobs.cancelPreparation() else jobs.stopAll();
+    }
+    const ended = (try jobs.wait(arena, "", 1, 5000, ctx.call.abort, null)) orelse return error.NoJob;
+    try testing.expect(!ended.timed_out);
+    try testing.expectEqual(1, ending.hooked.load(.monotonic));
+    const shown = (try jobs.inspect(arena, "", 1)) orelse return error.NoJob;
+    try testing.expectEqualStrings("public", shown.output);
+}
+
+fn parked(jobs: *tools.Jobs, io: Io) bool {
+    const guard = jobs.state.lock(io);
+    defer guard.unlock(io);
+    const job = guard.value.entries.get(1) orelse return false;
+    return job.parked;
+}
+
+test "a running staged call moves to the background once" {
+    for ([_]bool{ false, true }) |offers| try checkMove(testing.io, offers);
+}
+
+const Moving = struct {
+    offers: bool,
+    detach: Latch = .{},
+
+    fn stage(
+        tool: *const tools.Tool,
+        run: *staged.Run,
+        ctx: tools.Context,
+        arena: Allocator,
+        _: []const u8,
+        state: ?[]const u8,
+    ) staged.Run.Error!staged.Stage {
+        // lint-ignore: J011 -- the test sets the context of the tool
+        const self: *Moving = @ptrCast(@alignCast(tool.ctx.?));
+        const io = ctx.env.io;
+        if (state == null) {
+            try run.yield(arena, .{ .content = .{ .text = "before\n" } });
+            const detached = ctx.call.detached orelse return .{ .ended = staged.failure("cannot move") };
+            var wake: Io.Event = .unset;
+            var listener: Latch.Listener = .{ .event = &wake };
+            detached.listen(io, &listener);
+            defer detached.unlisten(io, &listener);
+            self.detach.set(io);
+            wake.waitTimeout(io, Ending.timeout) catch return .{ .ended = staged.failure("not moved") };
+            try run.yield(arena, .{ .content = .{ .text = "after\n" } });
+            if (self.offers) return .{ .continued = .{ .state = "1", .offer = .{} } };
+        } else try run.yield(arena, .{ .content = .{ .text = "later\n" } });
+        return .{ .ended = .{ .success = .{ .content = .{ .text = "done" } } } };
+    }
+};
+
+fn checkMove(io: Io, offers: bool) !void {
+    var probe: Probe = undefined;
+    try probe.init(io);
+    defer probe.deinit();
+    var moving: Moving = .{ .offers = offers };
+    try probe.t.builder.register(.{
+        .name = "moving",
+        .description = "",
+        .parameters_json = "{}",
+        .stage = Moving.stage,
+        .ctx = &moving,
+        .background = true,
+    });
+    try probe.t.loadClean(
+        \\local seen = {}
+        \\jig.on("tool_result", function(_, e)
+        \\  assert(not seen[e.call.id])
+        \\  seen[e.call.id] = true
+        \\  e.result.details = e.call.id
+        \\end)
+    );
+    const reg = probe.t.builder.registry();
+    var jobs: tools.Jobs = .init(testing.allocator, io);
+    defer jobs.deinit();
+    var ctx = probe.t.dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &reg }, .direct_jobs = &jobs };
+    ctx.turn = .{ .detach = &moving.detach };
+    ctx.call.call_id = "child/c1";
+    const arena = probe.t.dir.arena();
+    const made: HookCall = .{
+        .id = "c1",
+        .origin = .model,
+        .name = "moving",
+        .args_json = "{}",
+        .run = ctx.env.metadata,
+        .abort = ctx.call.abort,
+    };
+    const moved = reg.changeResult(null, arena, made, reg.execute(ctx, arena, made, reg.find("moving")));
+    try testing.expectStringStartsWith(moved.text, "before\n");
+    const launch = switch (staged.Ended.of(moved).completed.outcome) {
+        .success => |result| result,
+        .failure => return error.NotMoved,
+    };
+    try testing.expectEqual(1, launch.job);
+    try testing.expectEqualStrings("\"c1\"", (launch.details orelse return error.NoDetails).text);
+    const ended = (try jobs.wait(arena, "", 1, 5000, ctx.call.abort, null)) orelse return error.NoJob;
+    const last = (ended.report.completed orelse return error.NoResult).outcome.success;
+    try testing.expectEqualStrings("done", (last.content orelse return error.NoContent).text);
+    try testing.expectEqualStrings("\"c1/job-1\"", (last.details orelse return error.NoDetails).text);
+    const shown = (try jobs.inspect(arena, "", 1)) orelse return error.NoJob;
+    const expected = if (offers) "before\nafter\nlater\ndone" else "before\nafter\ndone";
+    try testing.expectEqualStrings(expected, shown.output);
+}
+
+test "a resumed job whose tool is missing keeps its parent call ID" {
+    const io = testing.io;
+    const Listener = struct {
+        const Self = @This();
+        io: Io,
+        sending: Io.Event = .unset,
+        sent: Io.Event = .unset,
+
+        fn deliver(raw: *anyopaque, _: []const u8, _: []const u8, _: u32, _: []const u8, _: tools.content.Body) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.sending.set(self.io);
+            self.sent.waitUncancelable(self.io);
+        }
+    };
+    var probe: Probe = undefined;
+    try probe.init(io);
+    defer probe.deinit();
+    var listener: Listener = .{ .io = io };
+    var jobs: tools.Jobs = .init(testing.allocator, io);
+    defer jobs.deinit();
+    defer listener.sent.set(io);
+    jobs.listen(.{ .ctx = &listener, .send = Listener.deliver });
+    const ctx = probe.t.dir.context();
+    const parent = try testing.allocator.dupe(u8, "c1");
+    const id = resume_job: {
+        defer testing.allocator.free(parent);
+        break :resume_job try jobs.resumeCall(ctx, null, .{
+            .id = 1,
+            .tool = "missing",
+            .label = "missing",
+            .call_id = "",
+            .parent_id = parent,
+            .args_json = "{}",
+            .state = "1",
+        });
+    };
+    try testing.expectEqual(1, id);
+    try listener.sending.waitTimeout(io, Ending.timeout);
+    const saved = try jobs.continuing(probe.t.dir.arena(), "");
+    try testing.expectEqual(1, saved.len);
+    try testing.expectEqualStrings("c1", saved[0].parent_id orelse return error.NoParent);
+}
+
+test "stopping a moved call stops its completion hook" {
+    const io = testing.io;
+    const Blocking = struct {
+        const Self = @This();
+        io: Io,
+        entered: Io.Event = .unset,
+        stopped: std.atomic.Value(bool) = .init(false),
+
+        fn wait(raw: ?*anyopaque, _: Allocator, call: HookCall, _: *tools.Result) anyerror!void {
+            // lint-ignore: J011 -- the test sets the context of the hook
+            const self: *Self = @ptrCast(@alignCast(raw.?));
+            const abort = call.abort orelse return error.NoAbort;
+            var wake: Io.Event = .unset;
+            var listener: Latch.Listener = .{ .event = &wake };
+            abort.listen(self.io, &listener);
+            defer abort.unlisten(self.io, &listener);
+            self.entered.set(self.io);
+            try wake.waitTimeout(self.io, Ending.timeout);
+            self.stopped.store(true, .release);
+        }
+    };
+    var probe: Probe = undefined;
+    try probe.init(io);
+    defer probe.deinit();
+    var moving: Moving = .{ .offers = false };
+    try probe.t.builder.register(.{
+        .name = "moving",
+        .description = "",
+        .parameters_json = "{}",
+        .stage = Moving.stage,
+        .ctx = &moving,
+        .background = true,
+    });
+    var blocking: Blocking = .{ .io = io };
+    var reg = probe.t.builder.registry();
+    reg.hooks = &.{.{ .name = "blocking", .ctx = &blocking, .tool_result = Blocking.wait }};
+    var jobs: tools.Jobs = .init(testing.allocator, io);
+    defer jobs.deinit();
+    var ctx = probe.t.dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &reg }, .direct_jobs = &jobs };
+    ctx.turn = .{ .detach = &moving.detach };
+    const arena = probe.t.dir.arena();
+    const made: HookCall = .{ .id = "c1", .origin = .model, .name = "moving", .args_json = "{}" };
+    const moved = reg.execute(ctx, arena, made, reg.find("moving"));
+    try testing.expectEqual(1, staged.Ended.of(moved).completed.outcome.success.job);
+    try blocking.entered.waitTimeout(io, Ending.timeout);
+    try testing.expectEqual(.stopped, jobs.stop("", 1));
+    const ended = (try jobs.wait(arena, "", 1, 8000, ctx.call.abort, null)) orelse return error.NoJob;
+    try testing.expect(!ended.timed_out);
+    try testing.expect(blocking.stopped.load(.acquire));
 }

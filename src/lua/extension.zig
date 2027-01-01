@@ -5133,6 +5133,7 @@ pub fn openStaged(
     request: StagedCall.Request,
 ) *StagedCall {
     var ctx = nestedContext(state, running, target, .nested);
+    if (request.stages == .one) ctx.call.background = running.ctx.call.background;
     ctx.call.progress = null;
     const current = host.lua_actor.running orelse lua.raise(state, "tool calls are not available here", .{});
     const calls: *StagedCall.List = if (current.parent != null) calls: {
@@ -8380,8 +8381,22 @@ const HookRun = struct {
             update.* = edited;
         } else if (self.outcome) |outcome| {
             const Event = struct { call: lua.Any, result: lua_result.Result, is_error: bool };
+            const job = switch (outcome.*) {
+                .success, .failure => |original| original.job,
+            };
+            if (job != null) {
+                lua.pushString(state, "result");
+                _ = c.lua_rawget(state, 1);
+                if (c.lua_istable(state, -1)) {
+                    lua.pushString(state, "job");
+                    c.lua_pushnil(state);
+                    c.lua_rawset(state, -3);
+                }
+                c.lua_pop(state, 1);
+            }
             const event = lua.read(state, Event, self.arena, 1, .{ .setting = "tool_result" });
             var edited = event.result.result;
+            edited.job = job;
             switch (outcome.*) {
                 .success, .failure => |original| self.keepJson(state, original, &edited),
             }

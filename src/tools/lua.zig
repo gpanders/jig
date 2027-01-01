@@ -3947,7 +3947,8 @@ fn executeNestedCall(
     var child_ctx = ctx;
     child_ctx.call = ctx.call.nestedCall();
     child_ctx.call.script = true;
-    child_ctx.call.call_id = if (emitted) child_id else ctx.call.call_id;
+    const staged_call = if (registered) |tool| tool.stage != null else false;
+    child_ctx.call.call_id = if (emitted or staged_call) child_id else ctx.call.call_id;
     child_ctx.call.call_summary = "";
     child_ctx.call.hidden = hidden;
     child_ctx.call.callback = ctx.call.callback;

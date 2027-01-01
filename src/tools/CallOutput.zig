@@ -267,6 +267,20 @@ pub fn save(self: *CallOutput, arena: Allocator) Allocator.Error!?[]const u8 {
     return try std.json.Stringify.valueAlloc(arena, saved, .{});
 }
 
+/// Saves the end of a job's output and its current unfinished line.
+pub fn saveTail(arena: Allocator, sent: []const u8, total: u64, pending: []const u8) Allocator.Error![]const u8 {
+    if (sent.len == 0 and pending.len == 0) return "";
+    const limit = tools.max_output_bytes;
+    const suffix_text = pending[pending.len -| limit..];
+    const head = sent[sent.len -| (limit - suffix_text.len)..];
+    const text = try std.mem.concat(arena, u8, &.{ head, suffix_text });
+    const saved: Saved = .{
+        .text = try sanitizeUtf8(arena, utf8AlignedTail(text)),
+        .total = total + pending.len,
+    };
+    return std.json.Stringify.valueAlloc(arena, saved, .{});
+}
+
 /// Restores output serialized by `save`.
 pub fn restore(self: *CallOutput, arena: Allocator, saved_json: []const u8) Allocator.Error!void {
     const output = try parse(arena, saved_json) orelse return;

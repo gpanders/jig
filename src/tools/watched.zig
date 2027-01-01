@@ -315,7 +315,7 @@ fn Watched(comptime Value: type, comptime Reply: type) type {
                 call.request.args_json = try arena.dupe(u8, request.args_json);
                 call.request.stages = try owned.dupe(arena, request.stages);
                 call.ctx.call.abort = &call.abort;
-                call.ctx.call = call.ctx.call.nestedCall();
+                if (request.stages == .all) call.ctx.call = call.ctx.call.nestedCall();
                 call.ctx.call.restart = null;
                 if (request.passes) call.connect();
                 call.on_parent = .{ .latch = &call.abort };

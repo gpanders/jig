@@ -617,11 +617,30 @@ pub const Registry = struct {
         };
         const run_args = split.args_json;
         if (tool.stage) |stage| {
-            if (mode == .launch and split.background) {
-                return stagedFailure(tools.fail(arena, "{s} cannot run in the background", .{tool.name}));
-            }
-            return self.runStaged(ctx, arena, tool, stage, run_args, made, mode) catch
-                stagedFailure(tools.fail(arena, "out of memory", .{}));
+            const schedule = mode == .launch and made.origin != .extension and ctx.call.receivers.len == 0;
+            if (schedule and split.background) return self.stagedLaunch(ctx, arena, tool, made.id, run_args, null);
+            const promote = schedule and !split.chosen and tool.background and
+                if (ctx.runtime) |rt| rt.hasJobs() else false;
+            const until: staged.Until = if (mode == .step) .stage else if (promote) .offer else .completed;
+            const state = if (mode == .step) mode.step else null;
+            const out = run: {
+                if (schedule and tool.background) if (ctx.runtime) |rt| if (rt.acquireJobs()) |lease| {
+                    defer lease.release();
+                    break :run lease.jobs.runForeground(ctx, arena, tool, run_args, .{ .staged = .{
+                        .registry = self.*,
+                        .made = made,
+                        .until = until,
+                    } });
+                };
+                break :run self.runStaged(ctx, arena, tool, stage, run_args, made, .{
+                    .until = until,
+                    .state = state,
+                    .launch = mode == .launch,
+                }) catch tools.fail(arena, "out of memory", .{});
+            };
+            if (out.ended == null) return stagedFailure(out);
+            if (promote and out.next != null) return self.stagedLaunch(ctx, arena, tool, made.id, run_args, out);
+            return out;
         }
         if (ctx.call.callback != null) {
             if (split.background and split.chosen) {
@@ -631,7 +650,7 @@ pub const Registry = struct {
         }
         if (mode == .step) return tool.evaluate(ctx, arena, run_args, mode.step);
         if (mode == .nested) return tool.run(ctx, arena, run_args);
-        if (split.background) return launch(ctx, arena, tool, run_args, null);
+        if (split.background) return launch(ctx, arena, tool, run_args, null, null);
         const automatic = !split.chosen and tool.background and tool.hasAdvance();
         const result = run: {
             const can_detach = ctx.turn != null and ctx.turn.?.detach != null;
@@ -639,7 +658,8 @@ pub const Registry = struct {
                 if (ctx.runtime) |rt| {
                     if (rt.acquireJobs()) |lease| {
                         defer lease.release();
-                        break :run lease.jobs.runForeground(ctx, arena, tool, run_args, automatic);
+                        const until: tools.Jobs.Foreground = if (automatic) .offer else .completed;
+                        break :run lease.jobs.runForeground(ctx, arena, tool, run_args, until);
                     }
                 }
             }
@@ -647,7 +667,7 @@ pub const Registry = struct {
             break :run tool.run(ctx, arena, run_args);
         };
         if (result.next == null) return result;
-        return launch(ctx, arena, tool, run_args, result);
+        return launch(ctx, arena, tool, run_args, result, null);
     }
 
     fn stagedFailure(failure: tools.Result) tools.Result {
@@ -682,6 +702,91 @@ pub const Registry = struct {
         }
     };
 
+    fn stagedLaunch(
+        self: *const Registry,
+        ctx: tools.Context,
+        arena: Allocator,
+        tool: *const Tool,
+        parent_id: []const u8,
+        args: []const u8,
+        initial: ?tools.Result,
+    ) tools.Result {
+        const result = launch(ctx, arena, tool, args, initial, .{ .id = parent_id, .hooks = self.hooks });
+        if (!result.is_error) return result;
+        var ended: staged.Ended = .of(result);
+        if (initial) |first| {
+            const paused = staged.Ended.of(first).paused;
+            ended.completed.yielded = paused.yielded;
+            ended.completed.separator = paused.separator;
+            ended.completed.separate(arena) catch return stagedFailure(result);
+        }
+        return ended.toolResult(arena) catch stagedFailure(result);
+    }
+
+    pub fn runJob(
+        self: *const Registry,
+        ctx: tools.Context,
+        arena: Allocator,
+        tool: *const Tool,
+        args: []const u8,
+        state: ?[]const u8,
+        job: tools.Jobs.Handle,
+    ) tools.Result {
+        const stage = tool.stage orelse return tools.fail(arena, "cannot resume tool", .{});
+        const made = jobCall(ctx, tool, args);
+        const result = self.runStaged(ctx, arena, tool, stage, args, made, .{
+            .until = .completed,
+            .state = state,
+            .job = job,
+        }) catch
+            stagedFailure(tools.fail(arena, "out of memory", .{}));
+        return self.finishJob(ctx, arena, tool, args, result, job);
+    }
+
+    /// Runs the `tool_result` hooks on the final result of a staged job.
+    pub fn finishJob(
+        self: *const Registry,
+        ctx: tools.Context,
+        arena: Allocator,
+        tool: *const Tool,
+        args: []const u8,
+        result: tools.Result,
+        job: tools.Jobs.Handle,
+    ) tools.Result {
+        job.finishStaged();
+        const notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
+        return self.changeResult(notify, arena, jobCall(ctx, tool, args), result);
+    }
+
+    fn jobCall(ctx: tools.Context, tool: *const Tool, args: []const u8) Call {
+        return .{
+            .name = tool.name,
+            .args_json = args,
+            .id = ctx.call.call_id,
+            .origin = if (ctx.call.script) .script else .model,
+            .run = ctx.env.metadata,
+            .abort = ctx.call.abort,
+        };
+    }
+
+    /// Runs the stages of a model or script call in the foreground.
+    pub fn runStages(
+        self: *const Registry,
+        ctx: tools.Context,
+        arena: Allocator,
+        tool: *const Tool,
+        args: []const u8,
+        made: Call,
+        until: staged.Until,
+    ) tools.Result {
+        const stage = tool.stage orelse return stagedFailure(tools.fail(arena, "{s} has no stages", .{tool.name}));
+        return self.runStaged(ctx, arena, tool, stage, args, made, .{
+            .until = until,
+            .state = null,
+            .launch = true,
+        }) catch stagedFailure(tools.fail(arena, "out of memory", .{}));
+    }
+
     fn runStaged(
         self: *const Registry,
         ctx: tools.Context,
@@ -690,9 +795,15 @@ pub const Registry = struct {
         stage: staged.Execute,
         run_args: []const u8,
         made: Call,
-        mode: Mode,
+        options: struct {
+            until: staged.Until,
+            state: ?[]const u8,
+            job: ?tools.Jobs.Handle = null,
+            launch: bool = false,
+        },
     ) Allocator.Error!tools.Result {
-        const for_model = mode == .launch and !ctx.call.script;
+        const for_model = options.launch and !ctx.call.script;
+        const hooked = made.origin != .extension;
         var live: staged.Live = .{ .gpa = ctx.env.gpa orelse arena, .call = ctx.call, .tool = tool.name };
         defer live.deinit();
         var output: YieldHooks = .{
@@ -700,7 +811,7 @@ pub const Registry = struct {
             .call = made,
             .notify = if (ctx.runtime) |*rt| rt.asNotify() else null,
         };
-        const before: []const staged.Receiver = if (mode == .launch and self.has("tool_yield"))
+        const before: []const staged.Receiver = if (hooked and self.has("tool_yield"))
             &.{.{ .ctx = &output, .receive = YieldHooks.receive }}
         else
             &.{};
@@ -716,9 +827,9 @@ pub const Registry = struct {
             if (for_model) .kept else .discarded,
         );
         defer staged_run.deinit();
-        const state = if (mode == .step) mode.step else null;
-        const until: staged.Until = if (mode == .step) .stage else .completed;
-        var ended = try staged_run.drive(tool, stage, ctx, run_args, state, until);
+        staged_run.job = options.job;
+        staged_run.live = &live;
+        var ended = try staged_run.drive(tool, stage, ctx, run_args, options.state, options.until);
         if (output.withheld) ended.completed.withheld = true;
         return ended.toolResult(arena);
     }
@@ -861,11 +972,17 @@ pub const Registry = struct {
         tool: *const Tool,
         args_json: []const u8,
         initial: ?tools.Result,
+        parent: ?tools.Jobs.Response.Parent,
     ) tools.Result {
         const lease = (if (ctx.runtime) |rt| rt.acquireJobs() else null) orelse
             return tools.fail(arena, "background jobs are not available here", .{});
         defer lease.release();
-        var response: tools.Jobs.Response = .{ .arena = arena, .initial = initial, .name = tool.name };
+        var response: tools.Jobs.Response = .{
+            .arena = arena,
+            .initial = initial,
+            .name = tool.name,
+            .parent = parent,
+        };
         lease.jobs.launch(ctx, tool, args_json, &response) catch |err| return backgroundStartError(arena, err);
         return response.result;
     }
@@ -906,7 +1023,11 @@ pub const Registry = struct {
                 const withheld = tools.fail(arena, message, .{hook.name});
                 if (result.ended) |ended| if (ended == .completed) {
                     var rejected = ended;
+                    const job = switch (ended.completed.outcome) {
+                        .success, .failure => |original| original.job,
+                    };
                     rejected.completed.outcome = staged.failure(withheld.text);
+                    rejected.completed.outcome.failure.job = job;
                     rejected.completed.withheld = true;
                     rejected.completed.separate(arena) catch return withheld;
                     return rejected.toolResult(arena) catch withheld;

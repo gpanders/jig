@@ -118,6 +118,10 @@ pub const Setting = struct {
 pub fn push(state: State, arena: Allocator, result: results.Result) void {
     c.luaL_checkstack(state, 8, "not enough stack space for a result");
     c.lua_createtable(state, 0, 3);
+    if (result.job) |id| {
+        c.lua_pushinteger(state, id);
+        c.lua_setfield(state, -2, "job");
+    }
     if (result.content) |value| {
         pushContent(state, arena, value);
         c.lua_setfield(state, -2, "content");

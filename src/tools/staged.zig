@@ -154,10 +154,12 @@ pub const Execute = *const fn (
 
 /// A call that ended.
 pub const Completed = struct {
+    const Separator = enum { none, after_json };
+
     /// A hook failed. Do not pass the diagnostic to another hook.
     withheld: bool = false,
     /// A final JSON yield may need a newline before the result text.
-    separator: enum { none, after_json } = .none,
+    separator: Separator = .none,
     outcome: Outcome,
     /// The content that the call yielded. The outcome does not contain it.
     yielded: ?ResultContent = null,
@@ -195,6 +197,7 @@ pub const Completed = struct {
         var accumulator: Accumulator = .{ .arena = arena };
         if (self.yielded) |value| try accumulator.append(value);
         if (result.content) |value| try accumulator.append(value);
+        try accumulator.appendJob(result.job);
         return accumulator.finish();
     }
 };
@@ -209,6 +212,7 @@ pub const Ended = union(enum) {
         state: []const u8,
         /// The result of the call if it moves to the background here.
         offer: ?Result = null,
+        separator: Completed.Separator = .none,
         yielded: ?ResultContent = null,
     };
 
@@ -218,6 +222,14 @@ pub const Ended = union(enum) {
         if (result.ended) |ended| return ended;
         const value: Result = .{ .content = .{ .text = result.text } };
         return .{ .completed = .{ .outcome = if (result.is_error) .{ .failure = value } else .{ .success = value } } };
+    }
+
+    /// Returns a completed call's tool result without its yielded content.
+    pub fn withoutYielded(self: Ended, arena: Allocator) Allocator.Error!tools.Result {
+        var final = self;
+        final.completed.yielded = null;
+        final.completed.separator = .none;
+        return final.toolResult(arena);
     }
 
     /// The call as a tool result with the text and images for the model.
@@ -261,6 +273,8 @@ pub const Run = struct {
     abort: *const Latch,
     receivers: []const Receiver,
     keep: Yielded,
+    job: ?tools.Jobs.Handle = null,
+    live: ?*Live = null,
     state: Locked(State),
 
     const State = struct {
@@ -293,15 +307,19 @@ pub const Run = struct {
         fn complete(self: *State, outcome: Outcome) Allocator.Error!Ended {
             self.ended = outcome;
             self.progress = null;
-            const text = self.yielded.text.items;
-            const json_tail = self.yielded.after_json and text.len > 0 and text[text.len - 1] != '\n';
             var completed: Completed = .{
                 .outcome = outcome,
-                .separator = if (json_tail) .after_json else .none,
+                .separator = self.separator(),
                 .yielded = try self.takeYielded(),
             };
             try completed.separate(self.arena);
             return .{ .completed = completed };
+        }
+
+        fn separator(self: *const State) Completed.Separator {
+            const text = self.yielded.text.items;
+            if (!self.yielded.after_json or text.len == 0 or text[text.len - 1] == '\n') return .none;
+            return .after_json;
         }
 
         fn takeYielded(self: *State) Allocator.Error!?ResultContent {
@@ -393,7 +411,8 @@ pub const Run = struct {
         var step_ctx = ctx;
         if (state_json != null) step_ctx.turn = null;
         var next_json = state_json;
-        for (0..tools.max_foreground_stages + 1) |index| {
+        const limit = if (self.job != null) tools.max_background_stages else tools.max_foreground_stages;
+        for (0..limit + 1) |index| {
             if (self.abort.isSet()) return self.complete(failure("interrupted"));
             const arena = &scratch[index % scratch.len];
             _ = arena.reset(.{ .retain_with_limit = 64 * 1024 });
@@ -408,25 +427,47 @@ pub const Run = struct {
                 error.OutOfMemory => |oom| return oom,
                 error.Ended => null,
             };
-            const guard = self.state.lock(self.io);
-            defer guard.unlock(self.io);
-            const state = guard.value;
-            if (state.ended) |outcome| return state.complete(outcome);
-            const next = switch (stage orelse return state.complete(failure("interrupted"))) {
-                .ended => |outcome| return state.complete(try owned.dupe(state.arena, outcome)),
-                .continued => |next| next,
+            const next = blk: {
+                const guard = self.state.lock(self.io);
+                defer guard.unlock(self.io);
+                const state = guard.value;
+                if (state.ended) |outcome| return state.complete(outcome);
+                const accepted = switch (stage orelse return state.complete(failure("interrupted"))) {
+                    .ended => |outcome| return state.complete(try owned.dupe(state.arena, outcome)),
+                    .continued => |next| next,
+                };
+                if (try stateProblem(arena.allocator(), accepted.state)) |problem| {
+                    return state.complete(failure(problem));
+                }
+                const pauses = switch (until) {
+                    .completed => false,
+                    .offer => accepted.offer != null,
+                    .stage => true,
+                };
+                if (pauses) return .{ .paused = .{
+                    .offer = try owned.dupe(state.arena, accepted.offer),
+                    .state = try state.arena.dupe(u8, accepted.state),
+                    .separator = state.separator(),
+                    .yielded = try state.takeYielded(),
+                } };
+                break :blk accepted;
             };
-            if (try stateProblem(arena.allocator(), next.state)) |problem| return state.complete(failure(problem));
-            const pauses = switch (until) {
-                .completed => false,
-                .offer => next.offer != null,
-                .stage => true,
-            };
-            if (pauses) return .{ .paused = .{
-                .offer = try owned.dupe(state.arena, next.offer),
-                .state = try state.arena.dupe(u8, next.state),
-                .yielded = try state.takeYielded(),
-            } };
+            if (self.job) |job| {
+                const pending = if (self.live) |live| live.line.items else "";
+                const output = try job.saveOutput(arena.allocator(), pending);
+                job.setNext(next.state, output) catch |err| {
+                    job.discardCheckpoint();
+                    return self.complete(failure(switch (err) {
+                        error.ArgumentsTooLarge => std.fmt.comptimePrint("tool arguments exceed {d} bytes", .{
+                            tools.Jobs.max_restart_args_bytes,
+                        }),
+                        error.StateTooLarge => std.fmt.comptimePrint("continue state exceeds {d} bytes", .{
+                            tools.max_continue_state_bytes,
+                        }),
+                        error.OutOfMemory => "out of memory",
+                    }));
+                };
+            }
             next_json = next.state;
             step_ctx.turn = null;
         }

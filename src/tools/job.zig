@@ -9,8 +9,11 @@ const Locked = @import("../base/locked.zig").Locked;
 const owned = @import("../base/owned.zig");
 const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
+const results = @import("../protocol/result.zig");
 const Spilled = @import("OutputFile.zig").Spilled;
+const registry_mod = @import("registry.zig");
 const schema = @import("schema.zig");
+const staged = @import("staged.zig");
 const tools = @import("tools.zig");
 
 const namespace_description = "Manage background jobs started by this agent.";
@@ -51,6 +54,7 @@ const JobData = struct {
 };
 
 pub const JobOutput = struct {
+    ended: ?staged.Ended = null,
     text: []const u8,
     job: ?u32 = null,
     tool: ?[]const u8 = null,
@@ -442,7 +446,7 @@ pub const wait_tool = struct {
     pub const definition = .{
         .name = "job__wait",
         .icon = "clock",
-        .description = "Wait until a job ends or the timeout passes, then read it as job__output does.",
+        .description = "Wait for a job. Return its final staged result on success, or a job report.",
         .background = false,
         .visibility = tools.Visibility.lua,
         .namespace_description = namespace_description,
@@ -499,6 +503,9 @@ pub const wait_tool = struct {
             )
         else
             null;
+        if (outcome.report.status == .completed) {
+            if (outcome.report.completed) |completed| return .{ .text = "", .ended = .{ .completed = completed } };
+        }
         return formatReport(arena, id, outcome.report, note);
     }
 
@@ -847,6 +854,28 @@ pub const Jobs = struct {
             return self.job.jobs.io;
         }
 
+        /// Marks the stages of a staged call as ended. While a restart saves
+        /// the job's last checkpoint, waits until the restart is cancelled or
+        /// the job is stopped.
+        pub fn finishStaged(self: Handle) void {
+            const job = self.job;
+            const jobs = job.jobs;
+            while (true) {
+                {
+                    const guard = jobs.state.lock(jobs.io);
+                    defer guard.unlock(jobs.io);
+                    const saved = job.resumable and job.next_state.len > 0 and !job.cooperating;
+                    if (!saved or job.stopping or !jobs.preparation.isSet()) {
+                        job.steps_ended = true;
+                        return;
+                    }
+                    job.park();
+                }
+                jobs.notifyPreparation();
+                job.resume_work.waitUncancelable(jobs.io);
+            }
+        }
+
         pub fn cooperateHook(self: Handle) tools.Call.RestartPoint.CooperateHook {
             return .{ .ctx = self.job, .register = Job.registerWait };
         }
@@ -882,6 +911,15 @@ pub const Jobs = struct {
         }
 
         pub const SetNextError = Allocator.Error || error{ StateTooLarge, ArgumentsTooLarge };
+
+        /// Serializes the job's output, followed by the unfinished `line`, for
+        /// `setNext`.
+        pub fn saveOutput(self: Handle, arena: Allocator, line: []const u8) Allocator.Error![]const u8 {
+            const jobs = self.job.jobs;
+            const guard = jobs.state.lock(jobs.io);
+            defer guard.unlock(jobs.io);
+            return tools.CallOutput.saveTail(arena, self.job.kept.items, self.job.total, line);
+        }
 
         /// Records the state and saved output of the call's current continue
         /// step. A restart resumes the job from it.
@@ -933,6 +971,7 @@ pub const Jobs = struct {
 
     /// Result returned by a background task when it finishes.
     pub const Outcome = struct {
+        completed: ?staged.Completed = null,
         details_json: []const u8 = "",
         status: Status,
         /// Optional final result text (shown in end event and `job__output`).
@@ -963,6 +1002,8 @@ pub const Jobs = struct {
         icon: ?[]const u8 = null,
         label: []const u8,
         call_id: []const u8 = "",
+        parent_id: ?[]const u8 = null,
+        script: bool = false,
         started: Io.Timestamp,
         /// Output already produced before detaching into the background.
         seen: []const u8 = "",
@@ -992,6 +1033,7 @@ pub const Jobs = struct {
     };
 
     pub const Report = struct {
+        completed: ?staged.Completed = null,
         details_json: []const u8 = "",
         tool: []const u8,
         label: []const u8 = "",
@@ -1094,8 +1136,12 @@ pub const Jobs = struct {
     }
 
     pub const Response = struct {
+        /// Identifies the launch call and its hooks.
+        pub const Parent = struct { id: []const u8, hooks: []const registry_mod.Hook };
+
         arena: Allocator,
         initial: ?tools.Result,
+        parent: ?Parent = null,
         name: []const u8,
         result: tools.Result = undefined,
 
@@ -1105,6 +1151,24 @@ pub const Jobs = struct {
 
         fn prepare(self: *Response, id: u32) Allocator.Error!void {
             const arena = self.arena;
+            if (self.parent != null) {
+                const paused: ?staged.Ended.Paused = if (self.initial) |first| staged.Ended.of(first).paused else null;
+                var offer: results.Result = if (paused) |step|
+                    step.offer orelse .{}
+                else
+                    .{ .content = .{
+                        .text = try arena.print("started {s} in the background", .{self.name}),
+                    } };
+                offer.job = id;
+                var ended: staged.Ended = .{ .completed = .{
+                    .separator = if (paused) |step| step.separator else .none,
+                    .outcome = .{ .success = offer },
+                    .yielded = if (paused) |step| step.yielded else null,
+                } };
+                try ended.completed.separate(arena);
+                self.result = try ended.toolResult(arena);
+                return;
+            }
             if (self.initial) |first| {
                 const value = if (first.details_json.len != 0)
                     first.details_json
@@ -1159,6 +1223,8 @@ pub const Jobs = struct {
         tool: []const u8,
         label: []const u8,
         call_id: []const u8,
+        parent_id: ?[]const u8 = null,
+        script: bool = false,
         args_json: []const u8,
         state: []const u8,
         output: []const u8 = "",
@@ -1175,13 +1241,15 @@ pub const Jobs = struct {
         var out: std.ArrayList(Continuing) = .empty;
         for (guard.value.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
-            if (job.next_state.len == 0) continue;
+            if (job.next_state.len == 0 or job.completingStaged()) continue;
             if (!std.mem.eql(u8, job.agent_id, agent_id)) continue;
             try out.append(arena, .{
                 .id = job.id,
                 .tool = try arena.dupe(u8, job.tool),
                 .label = try arena.dupe(u8, job.label),
                 .call_id = try arena.dupe(u8, job.call_id),
+                .parent_id = try owned.dupe(arena, job.parent_id),
+                .script = job.script,
                 .args_json = try arena.dupe(u8, job.args_json),
                 .state = try arena.dupe(u8, job.next_state),
                 .output = try arena.dupe(u8, job.next_output),
@@ -1207,11 +1275,15 @@ pub const Jobs = struct {
         if (resumed.id == 0 or resumed.id == std.math.maxInt(u32)) return error.InvalidId;
         try validateCheckpoint(self.gpa, resumed.args_json, resumed.state, resumed.output);
         const found = tool orelse &unavailable;
-        return self.startCallState(ctx, found, resumed.args_json, .{
+        var caller = ctx;
+        caller.call.script = resumed.script;
+        caller.call.call_id = resumed.call_id;
+        return self.startCallState(caller, found, resumed.args_json, .{
             .id = resumed.id,
             .tool = resumed.tool,
             .label = resumed.label,
             .call_id = resumed.call_id,
+            .parent_id = resumed.parent_id,
             .next_state = resumed.state,
             .next_output = resumed.output,
         });
@@ -1239,6 +1311,7 @@ pub const Jobs = struct {
         tool: []const u8,
         label: []const u8,
         call_id: []const u8,
+        parent_id: ?[]const u8 = null,
         next_state: []const u8 = "",
         next_output: []const u8 = "",
     };
@@ -1266,6 +1339,13 @@ pub const Jobs = struct {
         errdefer state.arena.deinit();
         try snapshotCall(state, ctx, args_json);
         errdefer state.ctx.release();
+        const creator = if (labels.response) |response| response.parent else null;
+        const call_id = if (tool.stage != null) labels.call_id else null;
+        const parent = if (creator) |made| made.id else labels.parent_id orelse call_id;
+        if (parent) |parent_id| try state.setParent(.{
+            .id = parent_id,
+            .hooks = if (creator) |made| made.hooks else &.{},
+        });
 
         return self.startTask(agent_id, .{
             .id = labels.id,
@@ -1276,6 +1356,8 @@ pub const Jobs = struct {
             .icon = tool.icon,
             .label = labels.label,
             .call_id = labels.call_id,
+            .parent_id = if (parent != null) state.parent.id else null,
+            .script = state.ctx.call.script,
             .args_json = state.args_json,
             .next_state = labels.next_state,
             .next_output = labels.next_output,
@@ -1295,8 +1377,35 @@ pub const Jobs = struct {
         tool: *const tools.Tool,
         args_json: []const u8,
     ) tools.Result {
-        return self.runForeground(ctx, arena, tool, args_json, false);
+        return self.runForeground(ctx, arena, tool, args_json, .completed);
     }
+
+    /// How a foreground call runs until it ends or moves to the background.
+    pub const Foreground = union(enum) {
+        completed,
+        offer,
+        staged: Stages,
+
+        pub const Stages = struct {
+            registry: registry_mod.Registry,
+            made: registry_mod.Call,
+            until: staged.Until,
+        };
+
+        fn run(
+            self: Foreground,
+            ctx: tools.Context,
+            arena: Allocator,
+            tool: *const tools.Tool,
+            args_json: []const u8,
+        ) tools.Result {
+            return switch (self) {
+                .completed => tool.run(ctx, arena, args_json),
+                .offer => tool.runUntilOffer(ctx, arena, args_json),
+                .staged => |stages| stages.registry.runStages(ctx, arena, tool, args_json, stages.made, stages.until),
+            };
+        }
+    };
 
     pub fn runForeground(
         self: *Jobs,
@@ -1304,14 +1413,13 @@ pub const Jobs = struct {
         arena: Allocator,
         tool: *const tools.Tool,
         args_json: []const u8,
-        automatic: bool,
+        foreground: Foreground,
     ) tools.Result {
-        const run = if (automatic) &tools.Tool.runUntilOffer else &tools.Tool.run;
-        const turn = ctx.turn orelse return run(tool, ctx, arena, args_json);
-        const detach = turn.detach orelse return run(tool, ctx, arena, args_json);
+        const turn = ctx.turn orelse return foreground.run(ctx, arena, tool, args_json);
+        const detach = turn.detach orelse return foreground.run(ctx, arena, tool, args_json);
         const state = self.gpa.create(DetachState) catch return tools.fail(arena, "out of memory", .{});
         const started = Io.Clock.awake.now(self.io);
-        state.init(self, tool, ctx, args_json, &self.restart_yield, .{
+        state.init(self, tool, ctx, args_json, foreground, &self.restart_yield, .{
             .ctx = self,
             .notify = notifySafeWait,
         }) catch {
@@ -1321,9 +1429,8 @@ pub const Jobs = struct {
         var handed = false;
         defer if (!handed) state.destroy();
 
-        state.automatic = automatic;
         state.worker = self.io.concurrent(DetachState.exec, .{state}) catch {
-            return run(tool, ctx, arena, args_json);
+            return foreground.run(ctx, arena, tool, args_json);
         };
         state.has_worker = true;
 
@@ -1400,6 +1507,8 @@ pub const Jobs = struct {
             .icon = tool.icon,
             .label = meta.label,
             .call_id = meta.call_id,
+            .parent_id = if (state.foreground == .staged) state.call.parent.id else null,
+            .script = state.call.ctx.call.script,
             .args_json = state.call.args_json,
             .started = started,
             .seen = seen_copy,
@@ -1422,6 +1531,12 @@ pub const Jobs = struct {
                 break :blk status;
             break :blk shaped.text;
         } else status;
+        if (state.foreground == .staged) {
+            const launched: staged.Ended = .{ .completed = .{
+                .outcome = .{ .success = .{ .content = .{ .text = text }, .job = id } },
+            } };
+            return launched.toolResult(arena) catch .{ .text = text, .ended = launched };
+        }
         const details_json = arena.print("{{\"job\":{d}}}", .{id}) catch "";
         const summary = content.role(arena, arena.print("job {d}", .{id}) catch "", .muted) catch &.{};
         return .{
@@ -1460,6 +1575,8 @@ pub const Jobs = struct {
             .resumable = task.resumable,
             .agent_id = owner,
             .call_id = call_id,
+            .parent_id = task.parent_id,
+            .script = task.script,
             .tool = tool_name,
             .icon = icon,
             .label = label,
@@ -1732,7 +1849,7 @@ pub const Jobs = struct {
         const guard = self.state.lock(self.io);
         defer guard.unlock(self.io);
         const job = findFor(guard.value, agent_id, id) orelse return null;
-        return try job.readLocked(arena, self.io);
+        return try job.readLocked(arena, self.io, .output);
     }
 
     /// Waits for job `id` to end, up to `timeout_ms` milliseconds or until
@@ -1753,7 +1870,7 @@ pub const Jobs = struct {
             const found = findFor(guard.value, agent_id, id) orelse return null;
             if (found.status != null) {
                 return .{
-                    .report = try found.readLocked(arena, self.io),
+                    .report = try found.readLocked(arena, self.io, .wait),
                     .timed_out = false,
                     .aborted = false,
                 };
@@ -1798,7 +1915,7 @@ pub const Jobs = struct {
                     }
                 }
             }
-            const report = try job.readLocked(arena, self.io);
+            const report = try job.readLocked(arena, self.io, .wait);
             const restarted = report.status == null and !abort.isSet() and
                 if (restart) |rp| rp.isPending() else false;
             if (restarted) restart.?.markYielded(self.io, "job__wait");
@@ -2093,7 +2210,7 @@ pub const Jobs = struct {
         var count: usize = 0;
         for (guard.value.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
-            if (job.cooperating) {
+            if (job.cooperating or job.completingStaged()) {
                 count += 1;
                 continue;
             }
@@ -2138,7 +2255,8 @@ pub const Jobs = struct {
         var count: usize = 0;
         for (guard.value.entries.values()) |job| {
             if (job.status != null and (!filter.include_notifying or !job.notifying)) continue;
-            if (filter.exclude_continuing and job.next_state.len > 0 and !job.cooperating) continue;
+            if (filter.exclude_continuing and job.next_state.len > 0 and
+                !job.cooperating and !job.completingStaged()) continue;
             if (agent_id) |owner| if (!std.mem.eql(u8, job.agent_id, owner)) continue;
             count += 1;
         }
@@ -2182,6 +2300,29 @@ const CallState = struct {
     ctx: tools.Context,
     args_json: []const u8,
     restart_point: tools.Context.RestartPoint,
+    parent: Jobs.Response.Parent = .{ .id = "", .hooks = &.{} },
+    completion_id: []u8 = &.{},
+
+    fn setParent(self: *CallState, parent: Jobs.Response.Parent) Allocator.Error!void {
+        const arena = self.arena.allocator();
+        self.parent = .{
+            .id = try arena.dupe(u8, parent.id),
+            .hooks = try arena.dupe(registry_mod.Hook, parent.hooks),
+        };
+        self.completion_id = try arena.alloc(u8, parent.id.len + "/job-4294967295".len);
+    }
+
+    fn registry(self: *const CallState) registry_mod.Registry {
+        if (self.ctx.runtime) |rt| if (rt.tools) |available| return available.registry.*;
+        var hooks_only: registry_mod.Registry = .empty;
+        hooks_only.hooks = self.parent.hooks;
+        return hooks_only;
+    }
+
+    fn useCompletionId(self: *CallState, handle: Jobs.Handle) void {
+        self.ctx.call.call_id = std.mem.print(self.completion_id, "{s}/job-{d}", .{ self.parent.id, handle.id() }) catch
+            unreachable;
+    }
 
     fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
         const self: *CallState = @ptrCast(@alignCast(raw));
@@ -2200,7 +2341,12 @@ const CallState = struct {
             .on_result = Job.sendNestedResult,
         };
         const arena = self.arena.allocator();
-        const result = if (self.tool == &Jobs.unavailable)
+        const result = if (self.tool.stage != null) blk: {
+            if (tools.CallOutput.savedText(arena, handle.job.next_output) catch null) |text| handle.job.append(text);
+            self.useCompletionId(handle);
+            const state = if (handle.job.next_state.len != 0) handle.job.next_state else null;
+            break :blk self.registry().runJob(self.ctx, arena, self.tool, self.args_json, state, handle);
+        } else if (self.tool == &Jobs.unavailable)
             tools.fail(arena, "cannot resume: the tool {s} is not available", .{handle.job.tool})
         else if (handle.job.next_state.len > 0) blk: {
             const state = arena.dupe(u8, handle.job.next_state) catch return .{ .status = .failed };
@@ -2235,6 +2381,7 @@ const CallState = struct {
             return .{
                 .status = .stopped,
                 .text = text,
+                .completed = if (result.ended) |ended| ended.completed else null,
                 .body = result.body,
                 .incomplete = result.incomplete,
                 .event_header = header,
@@ -2250,6 +2397,7 @@ const CallState = struct {
         return .{
             .status = status,
             .text = text,
+            .completed = if (result.ended) |ended| ended.completed else null,
             .details_json = if (result.is_error)
                 result.failure()
             else if (!result.has_result)
@@ -2273,7 +2421,7 @@ const CallState = struct {
 };
 
 const DetachState = struct {
-    automatic: bool = false,
+    foreground: Jobs.Foreground,
     jobs: *Jobs,
     gpa: Allocator,
     io: Io,
@@ -2307,12 +2455,14 @@ const DetachState = struct {
         tool: *const tools.Tool,
         ctx: tools.Context,
         args_json: []const u8,
+        foreground: Jobs.Foreground,
         restart_pending: *const Latch,
         on_safe_wait: tools.Context.RestartPoint.WaitHook,
     ) Allocator.Error!void {
         const gpa = jobs.gpa;
         const io = jobs.io;
         self.* = .{
+            .foreground = foreground,
             .jobs = jobs,
             .gpa = gpa,
             .io = io,
@@ -2356,6 +2506,19 @@ const DetachState = struct {
             .on_start = sendNestedStart,
             .on_result = sendNestedResult,
         };
+        switch (self.foreground) {
+            .completed, .offer => {},
+            .staged => |*stages| {
+                const arena = self.call.arena.allocator();
+                try self.call.setParent(.{ .id = stages.made.id, .hooks = stages.registry.hooks });
+                stages.registry = self.call.registry();
+                stages.made.id = self.call.parent.id;
+                stages.made.name = tool.name;
+                stages.made.args_json = try arena.dupe(u8, stages.made.args_json);
+                stages.made.run = self.call.ctx.env.metadata;
+                stages.made.abort = &self.abort;
+            },
+        }
     }
 
     fn destroy(self: *DetachState) void {
@@ -2377,11 +2540,10 @@ const DetachState = struct {
     }
 
     fn exec(self: *DetachState) void {
-        const run = if (self.automatic) &tools.Tool.runUntilOffer else &tools.Tool.run;
-        self.result = run(
-            self.call.tool,
+        self.result = self.foreground.run(
             self.call.ctx,
             self.call.arena.allocator(),
+            self.call.tool,
             self.call.args_json,
         );
         self.done.set(self.io);
@@ -2465,22 +2627,34 @@ const DetachState = struct {
             self.has_worker = false;
         }
         const res = self.result orelse return .{ .status = .failed, .text = "out of memory" };
-        if (res.next) |state| {
-            self.call.restart_point.cooperate = if (self.call.ctx.env.resumable) handle.cooperateHook() else null;
-            self.call.ctx.call.job_id = handle.id();
-            self.call.ctx.call.abort = handle.abort();
-            self.call.ctx.call.stopped = null;
-            self.call.ctx.call.checkpoint_wait = self.call.ctx.env.resumable;
-            self.call.ctx.call.background = true;
-            self.call.ctx.call.in_background = true;
-            const arena = self.call.arena.allocator();
-            const final = self.call.tool.drive(self.call.ctx, arena, self.call.args_json, .{
+        const arena = self.call.arena.allocator();
+        const tool = self.call.tool;
+        const args = self.call.args_json;
+        if (res.next != null or self.foreground == .staged) self.useJob(handle);
+        const final = switch (self.foreground) {
+            .completed, .offer => if (res.next) |state| tool.drive(self.call.ctx, arena, args, .{
                 .state = state,
                 .output = res.saved_output orelse "",
-            }, handle);
-            return CallState.outcome(arena, handle, &self.call.restart_point, final);
-        }
-        return CallState.outcome(self.call.arena.allocator(), handle, &self.call.restart_point, res);
+            }, handle) else res,
+            .staged => blk: {
+                self.call.useCompletionId(handle);
+                const registry = self.call.registry();
+                if (res.next) |state| break :blk registry.runJob(self.call.ctx, arena, tool, args, state, handle);
+                const ended = staged.Ended.of(res).withoutYielded(arena) catch res;
+                break :blk registry.finishJob(self.call.ctx, arena, tool, args, ended, handle);
+            },
+        };
+        return CallState.outcome(arena, handle, &self.call.restart_point, final);
+    }
+
+    fn useJob(self: *DetachState, handle: Jobs.Handle) void {
+        self.call.restart_point.cooperate = if (self.call.ctx.env.resumable) handle.cooperateHook() else null;
+        self.call.ctx.call.job_id = handle.id();
+        self.call.ctx.call.abort = handle.abort();
+        self.call.ctx.call.stopped = null;
+        self.call.ctx.call.checkpoint_wait = self.call.ctx.env.resumable;
+        self.call.ctx.call.background = true;
+        self.call.ctx.call.in_background = true;
     }
 
     fn sendOutput(raw: *anyopaque, call_id: []const u8, text: []const u8) void {
@@ -2656,6 +2830,8 @@ const Job = struct {
     restart_point: ?*const tools.Context.RestartPoint = null,
     agent_id: []const u8,
     call_id: []const u8,
+    parent_id: ?[]const u8 = null,
+    script: bool = false,
     tool: []const u8,
     icon: ?[]const u8 = null,
     label: []const u8,
@@ -2696,6 +2872,8 @@ const Job = struct {
     total: u64 = 0,
     /// Where the last read ended, in the count of `total`.
     read_to: u64 = 0,
+    /// Final staged result, owned by the task's state.
+    completed: ?staged.Completed = null,
     /// Final result text returned by the task, owned by `jobs.gpa`.
     result_text: []const u8 = "",
     details_json: []const u8 = "",
@@ -2775,7 +2953,7 @@ const Job = struct {
         return arena.dupe(u8, if (self.result_text.len > 0) self.result_text else self.kept.items);
     }
 
-    fn readLocked(self: *Job, arena: Allocator, io: Io) Allocator.Error!Jobs.Report {
+    fn readLocked(self: *Job, arena: Allocator, io: Io, mode: enum { output, wait }) Allocator.Error!Jobs.Report {
         const start = self.total - self.kept.items.len;
         const from = @max(self.read_to, start);
         const lost = from - self.read_to;
@@ -2808,15 +2986,19 @@ const Job = struct {
             "job failed"
         else
             try arena.dupe(u8, self.details_json);
-        self.read_to = next_read_to;
-        if (mark_result_read) self.result_returned = true;
-        if (self.status != null and lost + skip == 0) self.result_read = true;
+        const completed = if (mode == .wait) try owned.dupe(arena, self.completed) else null;
+        if (completed == null or self.status != .completed) {
+            self.read_to = next_read_to;
+            if (mark_result_read) self.result_returned = true;
+            if (self.status != null and lost + skip == 0) self.result_read = true;
+        }
         return .{
             .tool = tool_name,
             .label = label,
             .progress = progress,
             .text = text,
             .omitted = lost + skip,
+            .completed = completed,
             .details_json = details,
             .status = self.status,
             .incomplete = self.incomplete,
@@ -2825,6 +3007,11 @@ const Job = struct {
             .file = file,
             .body = body,
         };
+    }
+
+    /// Whether a staged call ran its last stage. A restart waits for its end.
+    fn completingStaged(self: *const Job) bool {
+        return self.parent_id != null and self.steps_ended;
     }
 
     fn hasOutput(self: *Job) bool {
@@ -3079,6 +3266,7 @@ const Job = struct {
             self.display = .{};
             self.progress_seq +%= 1;
             self.incomplete = outcome.incomplete;
+            self.completed = outcome.completed;
             self.result_text = owned_text;
             self.spilled = spilled;
             self.result_read = listener != null and !quiet and preview.cut == .none and
@@ -5878,7 +6066,7 @@ test "a detached multi-stage call observes job stop during its continue stage" {
         dir.arena(),
         tool,
         "{}",
-        true,
+        .offer,
     });
     defer fixture.step0_release.set(testing.io);
     try fixture.step0_entered.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });

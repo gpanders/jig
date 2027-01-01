@@ -93,6 +93,12 @@ pub const Accumulator = struct {
         }
     }
 
+    /// Appends a launch ID for the model after the tool's own content.
+    pub fn appendJob(self: *Accumulator, job: ?u32) Allocator.Error!void {
+        const id = job orelse return;
+        try self.appendText(try self.arena.print("{{\"job\":{d}}}", .{id}), true);
+    }
+
     fn appendText(self: *Accumulator, text: []const u8, is_json: bool) Allocator.Error!void {
         if (text.len == 0) return;
         const written = self.text.items;
@@ -180,6 +186,9 @@ pub const Result = struct {
     /// presentation from `content`.
     presentation: ?Presentation.Setting = null,
 
+    /// Job ID, set by Jig at launch.
+    job: ?u32 = null,
+
     pub fn jsonStringify(self: Result, json: *std.json.Stringify) std.Io.Writer.Error!void {
         try writePresent(self, json);
     }
@@ -203,11 +212,17 @@ pub const Result = struct {
     /// The fields as `std.json` parses them.
     const Fields = struct {
         content: ?ResultContent = null,
+        job: ?u32 = null,
         details: Details = .{},
         presentation: ?Presentation.Setting = null,
 
         fn result(self: Fields) Result {
-            return .{ .content = self.content, .details = self.details.json, .presentation = self.presentation };
+            return .{
+                .job = self.job,
+                .content = self.content,
+                .details = self.details.json,
+                .presentation = self.presentation,
+            };
         }
     };
 
