@@ -313,10 +313,10 @@ jig.tool.namespaces = {}
 ---@field result jig.ToolUpdate
 
 ---@class jig.event.ToolResult
----@field result? jig.Result Final result for staged tools.
+---@field result? jig.Result The tool's result table. When set, `output` and `details` are nil.
 ---@field details? table Structured tool output when available. Editable to change the structured result returned to Lua callers.
 ---@field call jig.Call
----@field output? string Text output for tools without a staged result. Replacing it without updating `details` resets `details`, summary, and images.
+---@field output? string Text output. Nil when `result` is set. Replacing it without updating `details` resets `details`, summary, and images.
 ---@field is_error boolean
 
 ---@class jig.event.SessionStart

@@ -13,7 +13,7 @@ A hook is a Lua function that runs at a fixed lifecycle point. The agent and tur
 | `turn_start` | Observe the start of a turn. |
 | `step_start` | Change the system prompt sections, the tools, and the messages that go into one request. |
 | `tool_call` | Block a call, or ask the user about it first. |
-| `tool_yield` | Edit a staged update before delivery. |
+| `tool_yield` | Edit a running tool's partial results and progress. |
 | `tool_result` | Change a result before the model receives it. |
 | `step_end` | Observe a finished step. |
 | `before_turn_end` | Continue the turn with a new prompt. |

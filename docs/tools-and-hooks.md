@@ -515,11 +515,16 @@ end)
 
 ### `tool_yield`
 
-A staged tool can send updates during execution. This hook runs before each update reaches callbacks or the UI. Edit `event.result.content`, `details`, or `progress`. Set `progress` to `nil` to suppress the update to the progress line or `false` to clear the line.
+A tool can yield updates while it runs. Each update contains new content, details, or progress. This hook runs before each update reaches callbacks or the UI. Edit `event.result.content`, `details`, or `progress`. Set `progress` to `nil` to suppress the update to the progress line or `false` to clear the line.
 
 ### `tool_result`
 
-For staged tools, edit `event.result.content`, `details`, `presentation`, or `event.is_error`. Earlier yields remain unchanged.
+Runs before a tool's final result reaches the model or a Lua script. The fields of `event` depend on the tool's result:
+
+- If the tool returned a result table, `event.result` contains it. Edit its `content`, `details`, or `presentation`. Earlier updates do not change.
+- Otherwise, `event.result` is `nil`. Edit `event.output` or `event.details`. Changing `output` alone resets details, summary, and images.
+
+In both cases, you can change `event.is_error`.
 
 ```lua
 jig.on("tool_result", function(_, event)
@@ -531,8 +536,6 @@ jig.on("tool_result", function(_, event)
   end
 end)
 ```
-
-Other tools expose `event.output` and `event.details` directly. Changing `output` alone resets details, summary, and images.
 
 ### `session_start`
 
