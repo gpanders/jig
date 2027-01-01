@@ -7,10 +7,12 @@ const owned = @import("../base/owned.zig");
 const Signals = @import("../base/Signals.zig");
 const agents = @import("../prompt/agents.zig");
 const FileCache = @import("../prompt/FileCache.zig");
+const results = @import("../protocol/result.zig");
 const provider = @import("../providers/provider.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const helpers = @import("../testing.zig");
 const Registry = @import("registry.zig").Registry;
+const staged = @import("staged.zig");
 
 pub const Action = @import("../protocol/actions.zig").Available;
 pub const content = @import("../protocol/content.zig");
@@ -243,6 +245,8 @@ pub const Call = struct {
     nested_seq: ?*std.atomic.Value(u32) = null,
     /// Receives values while the call runs. Null when the caller passed none.
     callback: ?Callback = null,
+    /// Receive the updates of a staged tool.
+    receivers: []const staged.Receiver = &.{},
     /// The output that this call shares with the tool that extends it. Null
     /// when the call has its own output.
     written: ?*CallOutput = null,
@@ -355,6 +359,7 @@ pub const Call = struct {
         nested.job_id = null;
         nested.checkpoint_wait = false;
         nested.callback = null;
+        nested.receivers = &.{};
         nested.written = null;
         nested.saved_output = null;
         return nested;
@@ -374,6 +379,7 @@ pub const Call = struct {
                 .call_summary => try arena.dupe(u8, self.call_summary),
                 .stopped, .detached, .restart, .job_id => null,
                 .detail, .output, .progress, .nested, .nested_seq, .callback, .written, .saved_output => null,
+                .receivers => &.{},
             };
         }
         return out;
@@ -745,6 +751,8 @@ pub const Result = struct {
     next: ?[]const u8 = null,
     /// Serialized `CallOutput` accumulated before the next stage, or null when none.
     saved_output: ?[]const u8 = null,
+    /// How a call of a staged tool ended. Null for other tools.
+    ended: ?staged.Ended = null,
 
     /// Structured result JSON for the session journal, or empty when none applies.
     pub fn journalDetails(self: Result) []const u8 {
@@ -871,6 +879,17 @@ pub const Tool = struct {
         arena: Allocator,
         args_json: []const u8,
     ) Result = firstAdvance,
+    /// Runs one stage of a staged tool, which yields updates and returns shared
+    /// results. Null for other tools.
+    stage: ?staged.Execute = null,
+    /// How a UI displays a call of a staged tool. Null, or a null return value,
+    /// selects the default.
+    format: ?*const fn (
+        tool: *const Tool,
+        ctx: RenderContext,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!?results.Presentation.Setting = null,
     /// How a UI shows a call, or null when it shows nothing of the call: no
     /// arguments and no result. Without it, a UI shows the raw arguments.
     render_call: ?*const fn (

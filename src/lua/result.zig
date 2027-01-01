@@ -11,6 +11,7 @@ const results = @import("../protocol/result.zig");
 const Presentation = results.Presentation;
 const ResultContent = results.ResultContent;
 const fixtures = @import("../protocol/testing.zig");
+const staged = @import("../tools/staged.zig");
 const lua_content = @import("content.zig");
 const lua = @import("lua.zig");
 const c = lua.c;
@@ -90,7 +91,7 @@ pub const Json = struct {
 };
 
 /// `false`, or a `jig.Presentation`.
-const Setting = struct {
+pub const Setting = struct {
     setting: Presentation.Setting,
 
     pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Setting {
@@ -126,10 +127,7 @@ pub fn push(state: State, arena: Allocator, result: results.Result) void {
         c.lua_setfield(state, -2, "details");
     }
     if (result.presentation) |setting| {
-        switch (setting) {
-            .hidden => c.lua_pushboolean(state, 0),
-            .shown => |presentation| pushPresentation(state, arena, presentation),
-        }
+        pushSetting(state, arena, setting);
         c.lua_setfield(state, -2, "presentation");
     }
 }
@@ -159,7 +157,16 @@ fn pushImage(state: State, image: content.Image) void {
     if (!lua_content.Media.pushBase64(state, image.data)) lua.raise(state, "the result has an invalid image", .{});
 }
 
-fn pushJson(state: State, arena: Allocator, json: protocol.Json) void {
+/// Pushes `false` or a `jig.Presentation` table.
+pub fn pushSetting(state: State, arena: Allocator, setting: Presentation.Setting) void {
+    switch (setting) {
+        .hidden => c.lua_pushboolean(state, 0),
+        .shown => |presentation| pushPresentation(state, arena, presentation),
+    }
+}
+
+/// Pushes `json` as a Lua value. Null is `jig.json.null`.
+pub fn pushJson(state: State, arena: Allocator, json: protocol.Json) void {
     if (json.text.len == 0) lua.pushNull(state) else lua.pushJsonText(state, arena, json.text);
 }
 
@@ -176,6 +183,44 @@ fn pushPresentation(state: State, arena: Allocator, presentation: Presentation) 
     if (presentation.body) |body| {
         parts.push(state, arena, body);
         c.lua_setfield(state, -2, "body");
+    }
+}
+
+/// Pushes the table that a callback receives for `update`.
+pub fn pushUpdate(state: State, arena: Allocator, update: staged.Update) void {
+    push(state, arena, .{ .content = update.content, .details = update.details });
+    switch (update.progress) {
+        .unchanged => return,
+        .cleared => c.lua_pushboolean(state, 0),
+        .set => |line| parts.pushBlock(state, line),
+    }
+    c.lua_setfield(state, -2, "progress");
+}
+
+/// Pushes the result, the error, and the next state of a call. Returns how
+/// many values it pushed, without the state of a call that completed.
+pub fn pushEnded(state: State, arena: Allocator, ended: staged.Ended) c_int {
+    c.luaL_checkstack(state, 8, "not enough stack space for a result");
+    switch (ended) {
+        .completed => |completed| {
+            switch (completed.outcome) {
+                .success => |result| {
+                    push(state, arena, result);
+                    c.lua_pushnil(state);
+                },
+                .failure => |result| {
+                    c.lua_pushnil(state);
+                    pushError(state, arena, result);
+                },
+            }
+            return 2;
+        },
+        .paused => |paused| {
+            if (paused.offer) |offer| push(state, arena, offer) else c.lua_pushnil(state);
+            c.lua_pushnil(state);
+            lua.pushJsonText(state, arena, paused.state);
+            return 3;
+        },
     }
 }
 

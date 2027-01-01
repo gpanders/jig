@@ -7,9 +7,14 @@ const Allocator = std.mem.Allocator;
 const Latch = @import("../base/Latch.zig");
 const protocol = @import("../protocol/protocol.zig");
 const shared_results = @import("../protocol/result.zig");
+const Presentation = shared_results.Presentation;
+const provider = @import("../providers/provider.zig");
 const helpers = @import("../testing.zig");
+const Registry = @import("../tools/registry.zig").Registry;
 const staged = @import("../tools/staged.zig");
 const tools = @import("../tools/tools.zig");
+const watched_calls = @import("../tools/watched.zig");
+const StagedCall = watched_calls.StagedCall;
 const extension = @import("extension.zig");
 const Host = extension.Host;
 const lua = @import("lua.zig");
@@ -22,10 +27,20 @@ const lua_ui = @import("ui.zig");
 /// A tool whose stages are calls of one Lua function.
 pub const LuaStages = struct {
     host: *Host,
+    /// The tool that runs and formats the calls for which this one has no
+    /// function.
+    base: ?*const tools.Tool = null,
     /// A registry reference to `execute(ctx, args, state)`.
-    function: c_int,
+    function: ?c_int = null,
+    /// A registry reference to `format(ctx, args)`.
+    format_function: ?c_int = null,
 
-    /// The `staged.Execute` function of a tool whose `ctx` is a `LuaStages`.
+    fn of(tool: *const tools.Tool) ?*const LuaStages {
+        if (tool.stage != execute) return null;
+        return @ptrCast(@alignCast(tool.ctx orelse return null));
+    }
+
+    /// The `stage` function of a tool whose `ctx` is a `LuaStages`.
     pub fn execute(
         tool: *const tools.Tool,
         run: *staged.Run,
@@ -34,20 +49,24 @@ pub const LuaStages = struct {
         args_json: []const u8,
         state_json: ?[]const u8,
     ) staged.Run.Error!staged.Stage {
-        // lint-ignore: J011 -- the tool is a LuaStages tool
-        const self: *const LuaStages = @ptrCast(@alignCast(tool.ctx.?));
+        const self = of(tool) orelse return ended(staged.failure("the tool has no stages"));
+        const function = self.function orelse {
+            const base = self.base orelse return ended(staged.failure("the tool has no stages"));
+            const stage = base.stage orelse return ended(staged.failure("the tool has no stages"));
+            return stage(base, run, ctx, arena, args_json, state_json);
+        };
         const host = self.host;
         var scratch: std.heap.ArenaAllocator = .init(host.gpa);
         defer scratch.deinit();
         var call: StageCall = .{
             .host = host,
-            .function = self.function,
+            .function = function,
             .arena = arena,
             .args_json = args_json,
             .state_json = state_json,
             .running = .{ .ctx = ctx, .arena = arena, .output_scratch = &scratch, .staged = run },
         };
-        defer call.running.watched.deinit(host.gpa);
+        defer call.running.deinit(host.gpa);
         var work: Host.Job = undefined;
         work.init(host, .task, ctx.call.abort);
         defer work.deinit();
@@ -56,12 +75,88 @@ pub const LuaStages = struct {
         work.request.start = StageCall.start;
         work.request.finish = StageCall.finish;
         host.lua_actor.call(&work.request);
-        if (work.request.message()) |message| return .{ .ended = .{ .failure = .{
-            .content = .{ .text = try arena.dupe(u8, message) },
-        } } };
+        if (work.request.message()) |message| return ended(staged.failure(try arena.dupe(u8, message)));
         return call.stage;
     }
+
+    fn ended(outcome: staged.Outcome) staged.Stage {
+        return .{ .ended = outcome };
+    }
+
+    /// The `format` function of a tool whose `ctx` is a `LuaStages`.
+    pub fn format(
+        tool: *const tools.Tool,
+        ctx: tools.RenderContext,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!?Presentation.Setting {
+        const self, const function = switch (Formatter.of(tool)) {
+            .lua => |found| found,
+            .native => |native| return native.format(native.tool, ctx, arena, args_json),
+            .none => return null,
+        };
+        var show: FormatShow = .{ .host = self.host, .function = function, .arena = arena, .args_json = args_json };
+        var work: Host.Job = undefined;
+        work.init(self.host, .render, null);
+        defer work.deinit();
+        work.rendering = .{ .ctx = ctx };
+        self.host.runBody(&work, FormatShow, FormatShow.body, &show) catch {
+            if (ctx.partial or work.request.stopped == .interrupted) return null;
+            const message = work.request.message() orelse "";
+            self.host.showLine(.err, try arena.print("the tool {s} failed in format: {s}", .{ tool.name, message }));
+            return null;
+        };
+        return show.setting;
+    }
 };
+
+/// The function that formats the calls of a tool.
+const Formatter = union(enum) {
+    lua: struct { *const LuaStages, c_int },
+    native: struct { tool: *const tools.Tool, format: @typeInfo(@FieldType(tools.Tool, "format")).optional.child },
+    none,
+
+    fn of(target: *const tools.Tool) Formatter {
+        var at: ?*const tools.Tool = target;
+        while (at) |tool| {
+            const found = LuaStages.of(tool) orelse {
+                return if (tool.format) |format| .{ .native = .{ .tool = tool, .format = format } } else .none;
+            };
+            if (found.format_function) |function| return .{ .lua = .{ found, function } };
+            at = found.base;
+        }
+        return .none;
+    }
+};
+
+const FormatShow = struct {
+    host: *Host,
+    function: c_int,
+    arena: Allocator,
+    args_json: []const u8,
+    setting: ?Presentation.Setting = null,
+
+    fn body(vm: *lua.Vm, self: *FormatShow) void {
+        lua.pushJsonText(vm.state, self.arena, self.args_json);
+        self.setting = callFormat(vm.state, self.host, self.arena, self.function);
+    }
+};
+
+/// Calls the format `function` with the arguments on top of the stack, and
+/// removes them. Null selects the default.
+fn callFormat(state: State, host: *Host, arena: Allocator, function: c_int) ?Presentation.Setting {
+    const args = c.lua_gettop(state);
+    const ctx = host.renderContext();
+    _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, function);
+    extension.pushBase(state, host, extension.renderBase(ctx), 1);
+    c.lua_pushboolean(state, @intFromBool(ctx.partial));
+    c.lua_setfield(state, -2, "partial");
+    c.lua_pushvalue(state, args);
+    c.lua_callk(state, 2, 1, 0, null);
+    defer c.lua_settop(state, args - 1);
+    if (c.lua_type(state, -1) == c.LUA_TNIL) return null;
+    return lua.read(state, lua_result.Setting, arena, -1, .{ .setting = "the result of format" }).setting;
+}
 
 const StageCall = struct {
     host: *Host,
@@ -74,6 +169,8 @@ const StageCall = struct {
 
     fn start(ctx: *anyopaque, state: State) ?u16 {
         const self: *StageCall = @ptrCast(@alignCast(ctx));
+        c.lua_pushlightuserdata(state, self.host);
+        c.lua_pushcclosure(state, protected, 1);
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
         extension.pushBase(state, self.host, self.running.ctx.env.metadata, 2);
         c.lua_pushboolean(state, @intFromBool(self.running.ctx.call.background));
@@ -86,7 +183,29 @@ const StageCall = struct {
         c.lua_setfield(state, -2, "yield");
         lua.pushJsonText(state, self.arena, self.args_json);
         if (self.state_json) |json| lua.pushJsonText(state, self.arena, json) else c.lua_pushnil(state);
-        return 3;
+        return 4;
+    }
+
+    /// Calls its first argument with the others. Returns nil and an error table
+    /// when the function raises an error.
+    fn protected(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        return returned(state, c.lua_pcallk(state, c.lua_gettop(state) - 1, c.LUA_MULTRET, 0, 0, returned), 0);
+    }
+
+    fn returned(state_or_null: ?State, status: c_int, _: c.lua_KContext) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        if (status == c.LUA_OK or status == c.LUA_YIELD) return c.lua_gettop(state);
+        if (status == c.LUA_ERRMEM or Host.of(state).vm.stopped != null) return c.lua_error(state);
+        if (!lua_result.isError(state, -1)) {
+            _ = c.luaL_tolstring(state, -1, null);
+            c.lua_createtable(state, 0, 1);
+            c.lua_rotate(state, -2, 1);
+            c.lua_setfield(state, -2, "content");
+        }
+        c.lua_pushnil(state);
+        c.lua_rotate(state, -2, 1);
+        return 2;
     }
 
     fn finish(ctx: *anyopaque, state: State, results: c_int) void {
@@ -203,6 +322,187 @@ const Passing = struct {
     }
 };
 
+const unavailable = "tool is no longer available";
+
+/// `jig.tools.<name>(args, callback?)`: runs every stage. Returns the result,
+/// or nil and the error.
+pub fn callTool(state: State, target: *const tools.Tool) c_int {
+    c.lua_settop(state, 2);
+    return Calling.start(state, target, .all);
+}
+
+/// `jig.tools.<name>.execute(args, state?, callback?)`: runs one stage. Returns
+/// the result, the error, and the next state.
+pub fn executeTool(state: State, target_or_null: ?*const tools.Tool) c_int {
+    c.lua_settop(state, 3);
+    const target = target_or_null orelse {
+        const arena = Host.of(state).jobArena();
+        return lua_result.pushEnded(state, arena, .of(.{ .text = unavailable, .is_error = true }));
+    };
+    const arena = Host.of(state).jobArena();
+    const from: ?[]const u8 = if (c.lua_type(state, 2) == c.LUA_TNIL)
+        null
+    else
+        lua.read(state, lua.Json, arena, 2, .{ .setting = "the state" }).text;
+    c.lua_remove(state, 2);
+    return Calling.start(state, target, .{ .one = from });
+}
+
+/// `jig.tools.<name>.format(args)`: returns the presentation of a call, or
+/// false when the tool hides it.
+pub fn formatTool(state: State, target_or_null: ?*const tools.Tool) c_int {
+    const target = target_or_null orelse lua.raise(state, unavailable, .{});
+    const host = Host.of(state);
+    if (host.job() == null) lua.raise(state, "tool calls are not available here", .{});
+    const arena = host.jobArena();
+    const ctx = host.renderContext();
+    c.lua_settop(state, 1);
+    const args_json = argumentsAt(state, arena, 1);
+    const given: ?Presentation.Setting = switch (Formatter.of(target)) {
+        .lua => |found| given: {
+            _, const function = found;
+            lua.pushJsonText(state, arena, args_json);
+            break :given callFormat(state, host, arena, function);
+        },
+        .native => |native| native.format(native.tool, ctx, arena, args_json) catch lua.outOfMemory(state),
+        .none => null,
+    };
+    const setting = Registry.withCallDefaults(arena, ctx, target, args_json, given) catch lua.outOfMemory(state);
+    lua_result.pushSetting(state, arena, setting);
+    return 1;
+}
+
+fn argumentsAt(state: State, arena: Allocator, index: c_int) []const u8 {
+    if (c.lua_type(state, index) <= c.LUA_TNIL) return "{}";
+    return lua.read(state, lua.Json, arena, index, .{ .setting = "the arguments" }).text;
+}
+
+/// A call of a staged tool from Lua. The stack holds the callback while the
+/// call runs.
+const Calling = struct {
+    host: *Host,
+    call: *StagedCall,
+    restart: ?*tools.Call.RestartPoint,
+    step: ?StagedCall.Step = null,
+    reply: shared_results.Result = .{},
+    wait: LuaActor.Wait,
+
+    /// Starts a call with the arguments and the callback on the stack.
+    fn start(state: State, target: *const tools.Tool, which: watched_calls.Stages) c_int {
+        const host = Host.of(state);
+        const work = host.job() orelse lua.raise(state, "tool calls are not available here", .{});
+        const running = work.calls(state) orelse lua.raise(state, "tool calls are not available here", .{});
+        const passes = switch (c.lua_type(state, 2)) {
+            c.LUA_TNIL => false,
+            c.LUA_TFUNCTION => true,
+            else => lua.raise(state, "jig.tools.{s}: the callback must be a function", .{target.name}),
+        };
+        if (!host.lua_actor.canWait(state)) lua.raise(state, "jig.tools.{s}: cannot wait here", .{target.name});
+        const arena = host.jobArena();
+        const args_json = argumentsAt(state, arena, 1);
+        const self = arena.create(Calling) catch lua.outOfMemory(state);
+        self.* = .{
+            .host = host,
+            .call = extension.openStaged(state, host, running, target, .{
+                .name = target.name,
+                .args_json = args_json,
+                .passes = passes,
+                .stages = which,
+                .tool = target,
+                .execute = run,
+            }),
+            .restart = running.ctx.call.restart,
+            .wait = .{ .ctx = self, .run = next },
+        };
+        c.lua_remove(state, 1);
+        return self.waitNext(state);
+    }
+
+    fn run(request: *const StagedCall.Request, ctx: tools.Context, arena: Allocator) Allocator.Error!tools.Result {
+        const target = request.tool orelse return tools.fail(arena, "unknown tool", .{});
+        const rt = ctx.runtime orelse return tools.fail(arena, "tool calls are not available here", .{});
+        const available = rt.tools orelse return tools.fail(arena, "tool calls are not available here", .{});
+        return switch (request.stages) {
+            .all => available.registry.callTool(ctx, arena, target, request.args_json),
+            .one => |from| available.registry.callStep(ctx, arena, target, request.args_json, from),
+        };
+    }
+
+    fn waitNext(self: *Calling, state: State) c_int {
+        c.lua_settop(state, 1);
+        return self.host.lua_actor.wait(state, &self.wait, received, @intCast(@intFromPtr(self)));
+    }
+
+    fn next(ctx: *anyopaque, _: Io) void {
+        const self: *Calling = @ptrCast(@alignCast(ctx));
+        _ = self.call.caller_arena.reset(.{ .retain_with_limit = 64 * 1024 });
+        self.step = self.call.next(self.call.caller_arena.allocator(), self.restart) catch null;
+    }
+
+    fn received(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const self: *Calling = @ptrFromInt(@as(usize, @intCast(context)));
+        if (self.host.lua_actor.running) |request| if (request.isCanceledTask()) {
+            self.call.cancel();
+            self.host.vm.raiseIfStopped(state);
+            lua.raise(state, "canceled", .{});
+        };
+        const step = self.step orelse {
+            self.call.cancel();
+            lua.outOfMemory(state);
+        };
+        const arena = self.call.caller_arena.allocator();
+        switch (step) {
+            .value => |update| {
+                c.lua_pushvalue(state, 1);
+                lua_result.pushUpdate(state, arena, update);
+                const status = c.lua_pcallk(state, 1, 1, 0, context, answered);
+                return answered(state, status, context);
+            },
+            .ended => |result| return lua_result.pushEnded(state, arena, .of(result)),
+            .restarting => {
+                self.call.cancel();
+                lua.raise(state, "restarting", .{});
+            },
+            .aborted => {
+                self.call.cancel();
+                lua.raise(state, "interrupted", .{});
+            },
+        }
+    }
+
+    fn answered(state_or_null: ?State, status: c_int, context: c.lua_KContext) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const self: *Calling = @ptrFromInt(@as(usize, @intCast(context)));
+        if (status != c.LUA_OK and status != c.LUA_YIELD) {
+            self.call.cancel();
+            return c.lua_error(state);
+        }
+        if (c.lua_type(state, -1) == c.LUA_TNIL) return self.waitNext(state);
+        c.lua_pushcclosure(state, readReply, 0);
+        c.lua_rotate(state, -2, 1);
+        c.lua_pushlightuserdata(state, self);
+        if (c.lua_pcallk(state, 2, 0, 0, 0, null) != c.LUA_OK) {
+            self.call.cancel();
+            return c.lua_error(state);
+        }
+        self.call.finish(self.reply) catch {
+            self.call.cancel();
+            lua.outOfMemory(state);
+        };
+        return self.waitNext(state);
+    }
+
+    fn readReply(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const self: *Calling = @ptrCast(@alignCast(c.lua_touserdata(state, 2)));
+        const arena = self.call.caller_arena.allocator();
+        const path: lua.Path = .{ .setting = "the callback's result" };
+        self.reply = lua.read(state, lua_result.Result, arena, 1, path).result;
+        return 0;
+    }
+};
+
 const testing = std.testing;
 
 /// Runs the function in the Lua global `execute` as a tool, and records what
@@ -220,6 +520,57 @@ const Probe = struct {
     fn init(self: *Probe, io: Io) !void {
         self.* = .{ .io = io };
         try self.t.init(io, .{});
+        errdefer self.t.deinit();
+        var work: Host.Job = undefined;
+        work.init(self.t.host, .task, null);
+        defer work.deinit();
+        try self.t.host.runBody(&work, Host, defineStaged, self.t.host);
+    }
+
+    /// Defines the Lua function `staged`, which registers a staged tool.
+    fn defineStaged(vm: *lua.Vm, host: *Host) void {
+        c.lua_pushlightuserdata(vm.state, host);
+        c.lua_pushcclosure(vm.state, registerStaged, 1);
+        c.lua_setglobal(vm.state, "staged");
+    }
+
+    const Fields = struct {
+        name: []const u8,
+        extends: ?[]const u8 = null,
+        icon: ?[]const u8 = null,
+        parameters: ?lua.Json = null,
+        background: bool = true,
+        execute: ?lua.Function = null,
+        format: ?lua.Function = null,
+    };
+
+    fn registerStaged(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const host = Host.of(state);
+        const builder = host.builder orelse lua.raise(state, "no builder", .{});
+        const arena = host.kept.allocator();
+        const fields = lua.read(state, Fields, arena, 1, .{ .call = "staged" });
+        const base = if (fields.extends) |name| host.registered(name) else null;
+        const stages = arena.create(LuaStages) catch lua.outOfMemory(state);
+        stages.* = .{
+            .host = host,
+            .base = base,
+            .function = if (fields.execute) |function| function.ref else null,
+            .format_function = if (fields.format) |function| function.ref else null,
+        };
+        builder.register(.{
+            .name = fields.name,
+            .description = "",
+            .icon = fields.icon orelse if (base) |tool| tool.icon else null,
+            .parameters_json = if (fields.parameters) |given|
+                given.text
+            else if (base) |tool| tool.parameters_json else "{}",
+            .background = fields.background,
+            .ctx = stages,
+            .stage = LuaStages.execute,
+            .format = LuaStages.format,
+        }) catch lua.outOfMemory(state);
+        return 0;
     }
 
     fn deinit(self: *Probe) void {
@@ -245,38 +596,33 @@ const Probe = struct {
         return .more;
     }
 
+    /// Runs `source`, and then its global function `execute` as a tool.
     fn run(self: *Probe, source: []const u8) !staged.Completed {
         try self.t.loadClean(source);
-        var stages: LuaStages = .{ .host = self.t.host, .function = undefined };
-        const Take = struct {
-            fn body(vm: *lua.Vm, function: *c_int) void {
-                _ = c.lua_getglobal(vm.state, "execute");
-                function.* = c.luaL_ref(vm.state, c.LUA_REGISTRYINDEX);
-            }
-        };
-        var work: Host.Job = undefined;
-        work.init(self.t.host, .task, null);
-        defer work.deinit();
-        try self.t.host.runBody(&work, c_int, Take.body, &stages.function);
+        try self.t.loadClean("staged { name = 'probe', execute = execute }");
+        return self.call("probe", "{\"n\":2}");
+    }
+
+    /// Calls a tool as a caller that receives its updates.
+    fn call(self: *Probe, name: []const u8, args_json: []const u8) !staged.Completed {
         self.received.clearRetainingCapacity();
-        const tool: tools.Tool = .{
-            .name = "probe",
-            .description = "",
-            .parameters_json = "{}",
-            .ctx = &stages,
-        };
-        var ctx = self.t.dir.context();
-        ctx.call.abort = &self.abort;
         const receivers = [_]staged.Receiver{.{ .ctx = self, .receive = receive }};
-        var call: staged.Run = .init(
-            testing.allocator,
-            self.t.arena_state.allocator(),
-            self.io,
-            &self.abort,
-            &receivers,
-        );
-        defer call.deinit();
-        return (try call.drive(&tool, LuaStages.execute, ctx, "{\"n\":2}", null, .completed)).completed;
+        const made = self.t.builder.registry();
+        var ctx = self.t.dir.context();
+        ctx.runtime = .{ .tools = .{ .registry = &made } };
+        ctx.call.abort = &self.abort;
+        ctx.call.receivers = &receivers;
+        const result = made.call(ctx, self.t.arena_state.allocator(), name, args_json);
+        return staged.Ended.of(result).completed;
+    }
+
+    /// Runs `body` as the function of a tool, which must return a result.
+    fn check(self: *Probe, comptime body: []const u8) !void {
+        const completed = try self.run("function execute(ctx, args, state)\n" ++ body ++ "\nreturn {}\nend");
+        if (completed.outcome == .failure) {
+            const value = completed.outcome.failure.content orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings("", value.text);
+        }
     }
 
     fn expectFailure(self: *Probe, expected: []const u8, source: []const u8) !void {
@@ -426,4 +772,319 @@ test "tasks of a Lua tool yield whole updates at the same time" {
         };
         try testing.expectEqual(24, count);
     }
+}
+
+test "a captured tool runs through two wrappers that change and forward its updates" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        var probe: Probe = undefined;
+        try probe.init(try sim.io(0));
+        defer probe.deinit();
+        try probe.t.loadClean(
+            \\staged { name = "ns__base", execute = function(ctx, args, state)
+            \\  if state == nil then
+            \\    ctx.yield { content = args.text, details = { step = 1 }, progress = "Working" }
+            \\    return { content = "offer" }, nil, { n = 1 }
+            \\  end
+            \\  ctx.yield { progress = { "99%", { bold = true } } }
+            \\  return { content = "done" .. state.n, details = false }
+            \\end }
+            \\local first = jig.tools.ns.base
+            \\staged { name = "ns__base", execute = function(ctx, args, state)
+            \\  local result, err, nextstate = first.execute({ text = args.text .. "!" }, state, ctx.yield)
+            \\  assert(err == nil and result.content == (nextstate and "offer" or "done1"))
+            \\  return result, err, nextstate
+            \\end }
+            \\local second = jig.tools.ns.base
+            \\staged { name = "ns__base", execute = function(ctx, args, state)
+            \\  return second.execute(args, state, function(update)
+            \\    if update.content then update.content = update.content:upper() end
+            \\    return ctx.yield(update)
+            \\  end)
+            \\end }
+            \\staged { name = "fresh", execute = function() return jig.tools.ns.base({ text = "x" }) end }
+        );
+        const completed = try probe.call("ns__base", "{\"text\":\"hi\"}");
+        const arena = probe.t.arena_state.allocator();
+        try testing.expectEqual(2, probe.received.items.len);
+        try testing.expectEqualStrings(
+            "{\"content\":{\"text\":\"HI!\"},\"details\":{\"step\":1},\"progress\":\"Working\"}",
+            probe.received.items[0],
+        );
+        try testing.expectEqualStrings(
+            "{\"content\":null,\"details\":\"omitted\",\"progress\":\"99%\"}",
+            probe.received.items[1],
+        );
+        try expectJson(
+            arena,
+            "{\"success\":{\"content\":{\"text\":\"done1\"},\"details\":false}}",
+            completed.outcome,
+        );
+        try testing.expectEqualStrings("HI!", completed.yielded.?.text);
+
+        const fresh = try probe.call("fresh", "{}");
+        try testing.expectEqual(0, probe.received.items.len);
+        try testing.expectEqual(null, fresh.yielded);
+        try testing.expectEqualStrings("done1", fresh.outcome.success.content.?.text);
+    }
+}
+
+test "a callback suspends, and its result ends the call" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        var probe: Probe = undefined;
+        try probe.init(try sim.io(0));
+        defer probe.deinit();
+        const FakeModel = struct {
+            fn chat(_: *anyopaque, _: Allocator, _: provider.ChatRequest) provider.ChatOutcome {
+                return .{ .ok = .{ .text = "reply", .thinking = "", .finish = .stop, .model = "m", .usage = .{} } };
+            }
+        };
+        probe.t.host.core.chat = FakeModel.chat;
+        try probe.t.loadClean(
+            \\count = 0
+            \\staged { name = "counter", execute = function(ctx)
+            \\  for i = 1, 100 do count = i ctx.yield { content = { n = i }, details = i } end
+            \\  return { content = "counted" }
+            \\end }
+            \\staged { name = "echo", execute = function(_, args) return { content = args } end }
+        );
+        try probe.check(
+            \\local seen = {}
+            \\local result, err, rest = jig.tools.counter({}, function(update)
+            \\  jig.time.sleep(0.001)
+            \\  local reply = assert(jig.models.text { model = "fake/m", prompt = "hi" })
+            \\  local sent, why = ctx.post { text = "note" }
+            \\  assert(sent == nil and why:find("no agent"), why)
+            \\  seen[#seen + 1] = jig.tools.echo({ n = update.content.n }).content.n
+            \\  ctx.yield(update)
+            \\  if update.details == 3 then return { content = reply.text, details = { #seen } } end
+            \\end)
+            \\assert(err == nil and rest == nil and result.content == "reply")
+            \\assert(result.details[1] == 3 and count == 3)
+        );
+        try testing.expectEqual(3, probe.received.items.len);
+        try probe.check("assert(jig.tools.counter().content == 'counted' and count == 100)");
+        try probe.check(
+            \\local ok, message = pcall(jig.tools.counter, {}, function() error("broken", 0) end)
+            \\assert(not ok and message == "broken")
+            \\ok, message = pcall(jig.tools.counter, {}, function() return "text" end)
+            \\assert(not ok and message:find("the callback's result: a result must be a table"), message)
+            \\ok, message = pcall(jig.tools.counter, {}, function() return { progress = "a" } end)
+            \\assert(not ok and message:find("unknown field progress"), message)
+            \\ok, message = pcall(jig.tools.counter, {}, 7)
+            \\assert(not ok and message:find("callback must be a function"), message)
+            \\ok, message = pcall(table.sort, { 2, 1 }, function() jig.tools.counter() return false end)
+            \\assert(not ok and message:find("cannot wait here"), message)
+        );
+    }
+}
+
+const NativeTool = struct {
+    fn fail(
+        _: *const tools.Tool,
+        run: *staged.Run,
+        _: tools.Context,
+        arena: Allocator,
+        _: []const u8,
+        _: ?[]const u8,
+    ) staged.Run.Error!staged.Stage {
+        try run.yield(arena, .{ .content = .{ .text = "partial" } });
+        return .{ .ended = .{ .failure = .{
+            .content = .{ .text = "line one\nline two" },
+            .details = .{ .text = "{\"code\":2}" },
+        } } };
+    }
+
+    /// Yields, then waits until the call is aborted.
+    fn wait(
+        tool: *const tools.Tool,
+        run: *staged.Run,
+        ctx: tools.Context,
+        arena: Allocator,
+        _: []const u8,
+        _: ?[]const u8,
+    ) staged.Run.Error!staged.Stage {
+        // lint-ignore: J011 -- the test sets the context of the tool
+        const aborted: *std.atomic.Value(u32) = @ptrCast(@alignCast(tool.ctx.?));
+        try run.yield(arena, .{ .content = .{ .text = "waiting" } });
+        var wake: Io.Event = .unset;
+        var listener: Latch.Listener = .{ .event = &wake };
+        ctx.call.abort.listen(ctx.env.io, &listener);
+        defer ctx.call.abort.unlisten(ctx.env.io, &listener);
+        wake.waitUncancelable(ctx.env.io);
+        _ = aborted.fetchAdd(1, .monotonic);
+        return .{ .ended = staged.failure("aborted") };
+    }
+};
+
+test "wrappers keep the error table of a Lua or native tool" {
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    const arena = probe.t.arena_state.allocator();
+    try probe.t.builder.register(.{
+        .name = "native",
+        .description = "",
+        .parameters_json = "{}",
+        .stage = NativeTool.fail,
+    });
+    try probe.t.loadClean(
+        \\staged { name = "scripted", execute = function(ctx)
+        \\  ctx.yield { content = "partial" }
+        \\  return nil, { content = "line one\nline two", details = { code = 2 } }
+        \\end }
+    );
+    inline for (.{ "native", "scripted" }) |name| {
+        try probe.check("local original = jig.tools." ++ name ++ "\n" ++
+            \\for _, call in ipairs { original, original.execute } do
+            \\  local result, err, rest = call({})
+            \\  assert(result == nil and rest == nil and err.details.code == 2)
+            \\  assert(err.content == "line one\nline two" and tostring(err) == err.content)
+            \\  assert("failed: " .. err == "failed: line one\nline two")
+            \\  local ok, raised = pcall(function() return assert(call({})) end)
+            \\  assert(not ok and raised.details.code == 2, raised)
+            \\end
+        );
+        const returned = try probe.run("function execute() return jig.tools." ++ name ++ "() end");
+        try expectJson(
+            arena,
+            "{\"failure\":{\"content\":{\"text\":\"line one\\nline two\"},\"details\":{\"code\":2}}}",
+            returned.outcome,
+        );
+        const raised = try probe.run("function execute() assert(jig.tools." ++ name ++ "()) end");
+        try expectJson(
+            arena,
+            "{\"failure\":{\"content\":{\"text\":\"line one\\nline two\"},\"details\":{\"code\":2}}}",
+            raised.outcome,
+        );
+    }
+}
+
+test "a call format replaces only the fields that it returns" {
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    const arena = probe.t.arena_state.allocator();
+    const schema = "parameters = { properties = { code = { type = 'string', contentMediaType = 'text/x-lua' } } }";
+    try probe.t.loadClean(
+        "staged { name = 'plain', icon = 'gear', " ++ schema ++ ", execute = function() return {} end }",
+    );
+    try probe.t.loadClean(
+        \\staged { name = "none", extends = "plain", format = function() end }
+        \\staged { name = "hidden", extends = "plain", format = function() return false end }
+        \\staged { name = "short", extends = "plain", format = function(_, args) return { summary = args.code } end }
+        \\local short = jig.tools.short
+        \\staged { name = "short", extends = "short", format = function(_, args)
+        \\  local shown = short.format(args)
+        \\  shown.summary = "<" .. shown.summary .. ">"
+        \\  return shown
+        \\end }
+        \\staged { name = "inherits", extends = "short" }
+        \\staged { name = "runs", extends = "plain", format = function() return jig.tools.plain({}) end }
+    );
+    try probe.check(
+        \\local args = { code = "print(1)" }
+        \\local plain = jig.tools.plain.format(args)
+        \\assert(plain.icon == "gear" and plain.summary == "print(1)", plain.summary)
+        \\local function body(shown) return jig.json.encode(shown.body) end
+        \\assert(#plain.body == 1 and body(plain):find("text/x%-lua"), body(plain))
+        \\local none = jig.tools.none.format(args)
+        \\assert(none.summary == plain.summary and body(none) == body(plain))
+        \\assert(jig.tools.hidden.format(args) == false)
+        \\local short = jig.tools.short.format(args)
+        \\assert(short.summary == "<print(1)>" and body(short) == body(plain) and short.icon == "gear")
+        \\assert(jig.tools.inherits.format(args).summary == "<print(1)>")
+        \\assert(jig.tools.plain.format().summary == "{}")
+        \\local ok, message = pcall(jig.tools.runs.format, {})
+        \\assert(not ok and message:find("cannot wait here"), message)
+    );
+    const made = probe.t.builder.registry();
+    const short = made.find("short") orelse return error.TestUnexpectedResult;
+    const shown = try Registry.formatCall(arena, .{}, short, "{\"code\":\"x\"}");
+    try testing.expectEqualStrings("<x>", shown.shown.summary.?.text);
+    try testing.expectEqual(1, shown.shown.body.?.len);
+    const hidden = made.find("hidden") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(.hidden, std.meta.activeTag(try Registry.formatCall(arena, .{}, hidden, "{}")));
+    const runs = made.find("runs") orelse return error.TestUnexpectedResult;
+    const fallback = try Registry.formatCall(arena, .{}, runs, "{\"a\":1}");
+    try testing.expectEqualStrings("{\"a\":1}", fallback.shown.summary.?.text);
+    try testing.expect(std.mem.find(u8, probe.t.lastNotice(), "failed in format") != null);
+}
+
+test "a hook calls a staged tool, and startup code cannot" {
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    try probe.t.loadClean(
+        \\staged { name = "helper", execute = function(ctx, args)
+        \\  ctx.yield { content = args.text }
+        \\  return { content = ctx.cwd }
+        \\end }
+        \\local ok, message = pcall(jig.tools.helper, { text = "a" })
+        \\assert(not ok and message:find("not available here"), message)
+        \\calls = 0
+        \\jig.on("tool_call", function(ctx, call)
+        \\  calls = calls + 1
+        \\  local text
+        \\  local result = jig.tools.helper({ text = call.name }, function(update) text = update.content end)
+        \\  assert(text == "target" and result.content == ctx.cwd)
+        \\end)
+        \\staged { name = "target", execute = function() return { content = tostring(calls) } end }
+    );
+    const made = probe.t.builder.registry();
+    probe.t.host.tool_registry = &made;
+    defer probe.t.host.tool_registry = null;
+    probe.t.dir.metadata.agent_id = "s";
+    const completed = try probe.call("target", "{}");
+    try testing.expectEqualStrings("1", completed.outcome.success.content.?.text);
+}
+
+test "a canceled caller aborts the staged calls that it waits for" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        var probe: Probe = undefined;
+        try probe.init(try sim.io(0));
+        defer probe.deinit();
+        var aborted: std.atomic.Value(u32) = .init(0);
+        try probe.t.builder.register(.{
+            .name = "slow",
+            .description = "",
+            .parameters_json = "{}",
+            .ctx = &aborted,
+            .stage = NativeTool.wait,
+        });
+        try probe.check(
+            \\for _, callback in ipairs { function() end, function() jig.time.sleep(100) end } do
+            \\  local ok, why = ctx.async.timeout(0.05, function() return jig.tools.slow({}, callback) end)
+            \\  assert(ok == false and why == "timeout", why)
+            \\end
+        );
+        try testing.expect(aborted.load(.monotonic) >= 1);
+        const before = aborted.load(.monotonic);
+        probe.abort_at = 0;
+        const completed = try probe.run("function execute(ctx) return jig.tools.slow({}, ctx.yield) end");
+        try testing.expectEqualStrings("interrupted", completed.outcome.failure.content.?.text);
+        try testing.expect(aborted.load(.monotonic) <= before + 1);
+    }
+}
+
+test "a raised error that is not an error table reads as its text" {
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    try probe.expectFailure("one\ntwo", "function execute() error('one\\ntwo', 0) end");
+    try probe.expectFailure("init.lua:1: broken", "function execute() error('broken') end");
+    try probe.expectFailure("42", "function execute() error(42) end");
+    try probe.expectFailure(
+        "custom",
+        "function execute() error(setmetatable({}, { __tostring = function() return 'custom' end })) end",
+    );
+    try probe.expectFailure(
+        "init.lua:1: late",
+        "function execute(ctx) ctx.yield { content = 'a' } error('late') end",
+    );
 }

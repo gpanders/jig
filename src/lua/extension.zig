@@ -43,7 +43,9 @@ const registry = @import("../tools/registry.zig");
 const staged = @import("../tools/staged.zig");
 const tools = @import("../tools/tools.zig");
 const CallOutput = tools.CallOutput;
-const WatchedCall = @import("../tools/WatchedCall.zig");
+const watched_calls = @import("../tools/watched.zig");
+const JsonCall = watched_calls.JsonCall;
+const StagedCall = watched_calls.StagedCall;
 const lua_content = @import("content.zig");
 const library = @import("library.zig");
 const lua = @import("lua.zig");
@@ -51,6 +53,7 @@ const c = lua.c;
 const State = lua.State;
 const LuaActor = @import("LuaActor.zig");
 const lua_parts = @import("parts.zig");
+const stages = @import("stages.zig");
 const lua_store = @import("store.zig");
 const lua_ui = @import("ui.zig");
 
@@ -186,7 +189,15 @@ pub const Host = struct {
         /// Number of `ctx.yield` calls that wait for the run.
         yielding: u32 = 0,
         /// Calls of `ctx.tools` with a callback.
-        watched: WatchedCall.List = .{},
+        watched: JsonCall.List = .{},
+        /// Calls of staged tools.
+        staged_calls: StagedCall.List = .{},
+
+        pub fn deinit(self: *Running, gpa: Allocator) void {
+            self.watched.deinit(gpa);
+            self.staged_calls.deinit(gpa);
+            self.* = undefined;
+        }
     };
 
     const Rendering = struct {
@@ -294,7 +305,7 @@ pub const Host = struct {
             next: ?*Owned = null,
         };
 
-        fn calls(self: *Job, state: State) ?*Running {
+        pub fn calls(self: *Job, state: State) ?*Running {
             if (self.running) |running| return running;
             const agent = self.callback_agent orelse return null;
             if (self.callback == null) {
@@ -356,7 +367,7 @@ pub const Host = struct {
             self.endOwned(self.host.io);
             if (self.callback) |*run| {
                 if (self.request.abort) |flag| flag.unlisten(self.host.io, &self.abort_listener);
-                run.watched.deinit(self.host.gpa);
+                run.deinit(self.host.gpa);
             }
             if (self.request.memory) |*memory| memory.deinit();
             self.scratch.deinit();
@@ -459,7 +470,7 @@ pub const Host = struct {
         self.runBody(&work, T, body, arg) catch return error.OutOfMemory;
     }
 
-    fn renderContext(self: *const Host) tools.RenderContext {
+    pub fn renderContext(self: *const Host) tools.RenderContext {
         if (self.job()) |work| {
             if (work.rendering) |rendering| return rendering.ctx;
             if (work.running) |running| {
@@ -470,7 +481,7 @@ pub const Host = struct {
         return .{ .cwd = self.cwd };
     }
 
-    fn registered(self: *const Host, name: []const u8) ?*const tools.Tool {
+    pub fn registered(self: *const Host, name: []const u8) ?*const tools.Tool {
         if (self.tool_registry) |made| return made.find(name);
         const builder = self.builder orelse return null;
         const made = builder.registry();
@@ -3785,7 +3796,7 @@ fn runStep(
         },
         .shared = ctx.call.written != null,
     };
-    defer run.running.watched.deinit(host.gpa);
+    defer run.running.deinit(host.gpa);
     var work: Host.Job = undefined;
     work.init(host, .task, ctx.call.abort);
     defer work.deinit();
@@ -3840,7 +3851,7 @@ fn renderNative(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, g
     return result;
 }
 
-fn renderBase(ctx: tools.RenderContext) tools.Context.Metadata {
+pub fn renderBase(ctx: tools.RenderContext) tools.Context.Metadata {
     return .{ .cwd = if (ctx.cwd.len > 0) ctx.cwd else null, .session = ctx.session };
 }
 
@@ -5057,23 +5068,8 @@ fn invokeTool(state_or_null: ?State, manual: bool) c_int {
     }
     const work = host.job() orelse lua.raise(state, "tool calls are not available here", .{});
     const running = work.calls(state) orelse lua.raise(state, "tool calls are not available here", .{});
-    const rt = running.ctx.runtime orelse lua.raise(state, "ctx.tools works only while the tool runs", .{});
-    var available = rt.tools orelse lua.raise(state, "ctx.tools works only while the tool runs", .{});
-    if (!replaced) {
-        if (available.depth == max_nesting) lua.raise(state, "ctx.tools.{s}: the calls nest too deep", .{target.name});
-        available.depth += 1;
-    }
-    var ctx = running.ctx;
-    ctx.runtime = rt.withTools(available);
-    ctx.call = ctx.call.nestedCall();
-    ctx.call.script = false;
     const route: Route = if (replaced) .itself else .nested;
-    if (!replaced) {
-        ctx.call.hidden = true;
-        ctx.call.call_summary = "";
-        ctx.call.output = null;
-        ctx.call.nested = null;
-    }
+    const ctx = nestedContext(state, running, target, route);
     if (!manual) switch (c.lua_type(state, 2)) {
         c.LUA_TNONE, c.LUA_TNIL => {},
         c.LUA_TFUNCTION => {
@@ -5106,13 +5102,54 @@ fn invokeTool(state_or_null: ?State, manual: bool) c_int {
 
 const Route = enum { itself, nested };
 
+/// The context of a call of `target` that `running` makes.
+fn nestedContext(state: State, running: *const Host.Running, target: *const tools.Tool, route: Route) tools.Context {
+    const rt = running.ctx.runtime orelse lua.raise(state, "ctx.tools works only while the tool runs", .{});
+    var available = rt.tools orelse lua.raise(state, "ctx.tools works only while the tool runs", .{});
+    if (route == .nested) {
+        if (available.depth == max_nesting) lua.raise(state, "ctx.tools.{s}: the calls nest too deep", .{target.name});
+        available.depth += 1;
+    }
+    var ctx = running.ctx;
+    ctx.runtime = rt.withTools(available);
+    ctx.call = ctx.call.nestedCall();
+    ctx.call.script = false;
+    if (route == .nested) {
+        ctx.call.hidden = true;
+        ctx.call.call_summary = "";
+        ctx.call.output = null;
+        ctx.call.nested = null;
+    }
+    return ctx;
+}
+
+/// Starts a call of a staged tool. The request that runs owns the call.
+pub fn openStaged(
+    state: State,
+    host: *Host,
+    running: *Host.Running,
+    target: *const tools.Tool,
+    request: StagedCall.Request,
+) *StagedCall {
+    var ctx = nestedContext(state, running, target, .nested);
+    const current = host.lua_actor.running orelse lua.raise(state, "tool calls are not available here", .{});
+    const calls: *StagedCall.List = if (current.parent != null) calls: {
+        const task: *ChildTask = @fieldParentPtr("request", current);
+        ctx.call.abort = &current.cancel;
+        task.request.teardown = ChildTask.teardown;
+        break :calls &task.staged_calls;
+    } else &running.staged_calls;
+    return calls.open(host.gpa, ctx, request) catch |err|
+        lua.raise(state, "cannot start the tool call: {t}", .{err});
+}
+
 /// A call of `ctx.tools` with a callback. The stack holds the arguments and
 /// the callback while the call runs.
 const Watching = struct {
     host: *Host,
     running: *Host.Running,
-    watched: *WatchedCall,
-    step: ?WatchedCall.Step = null,
+    watched: *JsonCall,
+    step: ?JsonCall.Step = null,
     wait: LuaActor.Wait,
 
     fn start(state: State, work: *Host.Job, ctx: tools.Context, target: *const tools.Tool, route: Route) c_int {
@@ -5130,7 +5167,7 @@ const Watching = struct {
         else
             encode(state, arena, 1, "ctx.tools");
         var call_ctx = ctx;
-        const watched_list: *WatchedCall.List = if (current.parent != null) blk: {
+        const watched_list: *JsonCall.List = if (current.parent != null) blk: {
             const task: *ChildTask = @fieldParentPtr("request", current);
             call_ctx.call.abort = &current.cancel;
             task.request.teardown = ChildTask.teardown;
@@ -5155,7 +5192,7 @@ const Watching = struct {
     }
 
     fn runItself(
-        request: *const WatchedCall.Request,
+        request: *const JsonCall.Request,
         ctx: tools.Context,
         arena: Allocator,
     ) Allocator.Error!tools.Result {
@@ -5164,7 +5201,7 @@ const Watching = struct {
     }
 
     fn runNested(
-        request: *const WatchedCall.Request,
+        request: *const JsonCall.Request,
         ctx: tools.Context,
         arena: Allocator,
     ) Allocator.Error!tools.Result {
@@ -5463,14 +5500,14 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
             at = lt.base;
         }
     }
+    if (described.stage != null) {
+        pushBound(state, host, described, executeRegistered);
+        c.lua_setfield(state, -2, "execute");
+        pushBound(state, host, described, formatRegistered);
+        c.lua_setfield(state, -2, "format");
+    }
     c.lua_createtable(state, 0, 1);
-    c.lua_pushlightuserdata(state, host);
-    c.lua_pushlightuserdata(state, @constCast(described));
-    c.lua_pushboolean(state, 0);
-    c.lua_pushinteger(state, @backingInt(Method.execute));
-    lua.pushString(state, described.name);
-    c.lua_pushinteger(state, @bitCast(described.generation));
-    c.lua_pushcclosure(state, callRegistered, 6);
+    pushBound(state, host, described, callRegistered);
     c.lua_setfield(state, -2, "__call");
     _ = c.lua_setmetatable(state, -2);
     return 1;
@@ -5479,7 +5516,29 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
 fn callRegistered(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null orelse return 0;
     c.lua_remove(state, 1);
+    if (boundTool(state)) |target| if (target.stage != null) return stages.callTool(state, target);
     return invokeTool(state, false);
+}
+
+/// Pushes `function` with `target` bound for `boundTool`.
+fn pushBound(state: State, host: *Host, target: *const tools.Tool, function: c.lua_CFunction) void {
+    c.lua_pushlightuserdata(state, host);
+    c.lua_pushlightuserdata(state, @constCast(target));
+    c.lua_pushboolean(state, 0);
+    c.lua_pushinteger(state, @backingInt(Method.execute));
+    lua.pushString(state, target.name);
+    c.lua_pushinteger(state, @bitCast(target.generation));
+    c.lua_pushcclosure(state, function, 6);
+}
+
+fn executeRegistered(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    return stages.executeTool(state, boundTool(state));
+}
+
+fn formatRegistered(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    return stages.formatTool(state, boundTool(state));
 }
 
 /// Pushes text as a list of spans, or nil when it is empty.
@@ -9514,7 +9573,8 @@ const ChildTask = struct {
     on_parent_cancel: Latch.Listener = .{},
     on_parent_abort: Latch.Listener = .{},
     owned: ?*Host.Job.Owned = null,
-    watched: WatchedCall.List = .{},
+    watched: JsonCall.List = .{},
+    staged_calls: StagedCall.List = .{},
 
     fn own(self: *ChildTask, work: *Host.Job.Owned) void {
         assert(work.next == null);
@@ -9542,6 +9602,8 @@ const ChildTask = struct {
         }
         self.watched.deinit(self.task.host.gpa);
         self.watched = .{};
+        self.staged_calls.deinit(self.task.host.gpa);
+        self.staged_calls = .{};
     }
 
     fn ended(request: *LuaActor.Request) void {

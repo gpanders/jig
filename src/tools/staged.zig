@@ -113,11 +113,46 @@ pub const Completed = struct {
     }
 };
 
-/// What a run produced.
+/// Why a run stopped.
 pub const Ended = union(enum) {
     completed: Completed,
-    /// The call can move to the background and return the offer.
-    offered: struct { offer: Result, state: []const u8, yielded: ?ResultContent },
+    paused: Paused,
+
+    /// A call that can continue from a state.
+    pub const Paused = struct {
+        state: []const u8,
+        /// The result of the call if it moves to the background here.
+        offer: ?Result = null,
+        yielded: ?ResultContent = null,
+    };
+
+    /// The end of the call that returned `result`. A call that did not reach
+    /// its tool has only text.
+    pub fn of(result: tools.Result) Ended {
+        if (result.ended) |ended| return ended;
+        const value: Result = .{ .content = .{ .text = result.text } };
+        return .{ .completed = .{ .outcome = if (result.is_error) .{ .failure = value } else .{ .success = value } } };
+    }
+
+    /// The call as a tool result with the text and images for the model.
+    pub fn toolResult(self: Ended, arena: Allocator) Allocator.Error!tools.Result {
+        const completed = switch (self) {
+            .completed => |completed| completed,
+            .paused => |paused| return .{ .text = "", .next = paused.state, .ended = self },
+        };
+        var text: std.ArrayList(u8) = .empty;
+        var images: std.ArrayList(tools.Image) = .empty;
+        for (try completed.modelItems(arena)) |item| switch (item) {
+            .text => |part| try text.appendSlice(arena, part),
+            .image => |image| try images.append(arena, image),
+        };
+        return .{
+            .text = text.items,
+            .images = images.items,
+            .is_error = completed.outcome == .failure,
+            .ended = self,
+        };
+    }
 };
 
 /// Which stages a run executes.
@@ -126,7 +161,12 @@ pub const Until = enum {
     completed,
     /// Every stage up to the first one that offers a result.
     offer,
+    /// One stage.
+    stage,
 };
+
+/// Whether a run keeps the content that the call yields.
+pub const Yielded = enum { kept, discarded };
 
 /// A running call. One task runs its stages. A stage can yield from several
 /// tasks, which wait for each other.
@@ -134,6 +174,7 @@ pub const Run = struct {
     io: std.Io,
     abort: *const Latch,
     receivers: []const Receiver,
+    keep: Yielded,
     state: Locked(State),
 
     const State = struct {
@@ -197,11 +238,13 @@ pub const Run = struct {
         io: std.Io,
         abort: *const Latch,
         receivers: []const Receiver,
+        keep: Yielded,
     ) Run {
         return .{
             .io = io,
             .abort = abort,
             .receivers = receivers,
+            .keep = keep,
             .state = .init(.{
                 .arena = arena,
                 .yielded = .{ .arena = arena },
@@ -237,7 +280,7 @@ pub const Run = struct {
                 },
             }
         }
-        if (changed.content) |value| try state.append(value);
+        if (self.keep == .kept) if (changed.content) |value| try state.append(value);
         try state.setProgress(changed.progress);
         if (state.ended != null) return error.Ended;
         if (self.abort.isSet()) return state.interrupt();
@@ -291,8 +334,13 @@ pub const Run = struct {
                 .continued => |next| next,
             };
             if (try stateProblem(arena.allocator(), next.state)) |problem| return state.complete(failure(problem));
-            if (until == .offer) if (next.offer) |offer| return .{ .offered = .{
-                .offer = try owned.dupe(state.arena, offer),
+            const pauses = switch (until) {
+                .completed => false,
+                .offer => next.offer != null,
+                .stage => true,
+            };
+            if (pauses) return .{ .paused = .{
+                .offer = try owned.dupe(state.arena, next.offer),
                 .state = try state.arena.dupe(u8, next.state),
                 .yielded = try state.takeYielded(null),
             } };
@@ -324,13 +372,14 @@ pub const Run = struct {
     }
 };
 
-fn failure(text: []const u8) Outcome {
+/// A failure with `text` as its content.
+pub fn failure(text: []const u8) Outcome {
     return .{ .failure = .{ .content = .{ .text = text } } };
 }
 
 const testing = std.testing;
 
-const image: content.Image = .{ .media_type = "image/png", .data = fixtures.result_png };
+const png: content.Image = .{ .media_type = "image/png", .data = fixtures.result_png };
 
 /// A tool that runs one scripted step for each stage, and records the
 /// updates that it delivers.
@@ -394,7 +443,7 @@ const Script = struct {
     fn drive(self: *Script, arena: Allocator, until: Until) !Ended {
         const tool: tools.Tool = .{ .name = "script", .description = "", .parameters_json = "{}", .ctx = self };
         const receivers = [_]Receiver{.{ .ctx = self, .receive = receive }};
-        var run: Run = .init(testing.allocator, arena, self.io, &self.abort, &receivers);
+        var run: Run = .init(testing.allocator, arena, self.io, &self.abort, &receivers, .kept);
         defer run.deinit();
         const ctx: tools.Context = .{
             .env = .{ .io = self.io, .gpa = testing.allocator, .environ = .empty },
@@ -437,7 +486,7 @@ test "a call keeps yielded content apart from the result of its last stage" {
             .updates = &.{
                 .{ .content = .{ .text = "one " }, .details = .{ .text = "1" } },
                 .{ .content = .{ .text = "two" } },
-                .{ .content = .{ .image = image } },
+                .{ .content = .{ .image = png } },
             },
             .values = .{ .state = "1", .result = .{ .content = .{ .text = "dropped offer" } } },
         },
@@ -473,8 +522,8 @@ test "yielded content and a result join as if they were one list of values" {
         .{ .text = "\nb\n" },
         .{ .json = .{} },
         .{ .json = .{ .text = "false" } },
-        .{ .image = image },
-        .{ .sequence = &.{ .{ .text = "c" }, .{ .image = image }, .{ .text = "d" } } },
+        .{ .image = png },
+        .{ .sequence = &.{ .{ .text = "c" }, .{ .image = png }, .{ .text = "d" } } },
     };
     for (values) |first| for (values) |second| for (values) |last| {
         var script: Script = .{ .io = testing.io, .steps = &.{.{
@@ -591,7 +640,7 @@ test "a run stops at the first stage that offers a result" {
         .{ .values = .{ .result = .{} } },
     } };
     defer script.deinit();
-    const offered = (try script.drive(arena, .offer)).offered;
+    const offered = (try script.drive(arena, .offer)).paused;
     try expectJson(arena, "{\"details\":null}", offered.offer);
     try testing.expectEqualStrings("2", offered.state);
     try testing.expectEqualStrings("a", offered.yielded.?.text);

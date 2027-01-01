@@ -12,8 +12,11 @@ const agents = @import("../prompt/agents.zig");
 const system_prompt = @import("../prompt/prompt.zig");
 const actions = @import("../protocol/actions.zig");
 const attachments = @import("../protocol/attachments.zig");
+const results = @import("../protocol/result.zig");
+const Presentation = results.Presentation;
 const provider = @import("../providers/provider.zig");
 const file_attachment = @import("file_attachment.zig");
+const staged = @import("staged.zig");
 const tools = @import("tools.zig");
 const Tool = tools.Tool;
 
@@ -604,6 +607,12 @@ pub const Registry = struct {
             error.OutOfMemory => tools.fail(arena, "out of memory", .{}),
         };
         const run_args = split.args_json;
+        if (tool.stage) |stage| {
+            if (mode == .launch and split.background) {
+                return tools.fail(arena, "{s} cannot run in the background", .{tool.name});
+            }
+            return runStaged(ctx, arena, tool, stage, run_args, mode) catch tools.fail(arena, "out of memory", .{});
+        }
         if (ctx.call.callback != null) {
             if (split.background and split.chosen) {
                 return tools.fail(arena, "{s}: a call with a callback cannot run in the background", .{tool.name});
@@ -629,6 +638,30 @@ pub const Registry = struct {
         };
         if (result.next == null) return result;
         return launch(ctx, arena, tool, run_args, result);
+    }
+
+    fn runStaged(
+        ctx: tools.Context,
+        arena: Allocator,
+        tool: *const Tool,
+        stage: staged.Execute,
+        args_json: []const u8,
+        mode: Mode,
+    ) Allocator.Error!tools.Result {
+        const for_model = mode == .launch and !ctx.call.script;
+        var staged_run: staged.Run = .init(
+            ctx.env.gpa orelse arena,
+            arena,
+            ctx.env.io,
+            ctx.call.abort,
+            ctx.call.receivers,
+            if (for_model) .kept else .discarded,
+        );
+        defer staged_run.deinit();
+        const state = if (mode == .step) mode.step else null;
+        const until: staged.Until = if (mode == .step) .stage else .completed;
+        const ended = try staged_run.drive(tool, stage, ctx, args_json, state, until);
+        return ended.toolResult(arena);
     }
 
     /// Forwards one call's output to the caller's callback.
@@ -839,6 +872,43 @@ pub const Registry = struct {
         }
         if (ctx.partial) return .{ .summary = &.{} };
         return .{ .summary = try tools.content.text(arena, args_json) };
+    }
+
+    /// How a UI displays a call of `tool`, with defaults in place of the
+    /// fields that the tool omits.
+    pub fn formatCall(
+        arena: Allocator,
+        ctx: tools.RenderContext,
+        tool: *const Tool,
+        args_json: []const u8,
+    ) Allocator.Error!Presentation.Setting {
+        const given = if (tool.format) |format| try format(tool, ctx, arena, args_json) else null;
+        return withCallDefaults(arena, ctx, tool, args_json, given);
+    }
+
+    /// `given` with defaults in place of omitted fields. Null selects every
+    /// default.
+    pub fn withCallDefaults(
+        arena: Allocator,
+        ctx: tools.RenderContext,
+        tool: *const Tool,
+        args_json: []const u8,
+        given: ?Presentation.Setting,
+    ) Allocator.Error!Presentation.Setting {
+        var shown: Presentation = if (given) |setting| switch (setting) {
+            .hidden => return .hidden,
+            .shown => |presentation| presentation,
+        } else .{};
+        if (shown.icon == null) shown.icon = tool.icon;
+        if (shown.summary != null and shown.body != null) return .{ .shown = shown };
+        const default: tools.RenderedCall = if (ctx.partial)
+            .{ .summary = &.{} }
+        else
+            try renderMediaTypeArgs(arena, tool.parameters_json, args_json) orelse
+                .{ .summary = try tools.content.text(arena, args_json) };
+        if (shown.summary == null) shown.summary = try .init(arena, default.summary);
+        if (shown.body == null and default.body.len > 0) shown.body = default.body;
+        return .{ .shown = shown };
     }
 
     pub fn hasRenderProgress(self: *const Registry, name: []const u8) bool {

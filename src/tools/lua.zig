@@ -25,7 +25,9 @@ const mcp = @import("mcp.zig");
 const registry_mod = @import("registry.zig");
 const schema = @import("schema.zig");
 const tools = @import("tools.zig");
-const WatchedCall = @import("WatchedCall.zig");
+const watched_calls = @import("watched.zig");
+const JsonCall = watched_calls.JsonCall;
+const StagedCall = watched_calls.StagedCall;
 
 pub const default_memory_limit: usize = 64 * 1024 * 1024;
 pub const default_hook_instructions: c_int = 1_000;
@@ -911,7 +913,7 @@ const PoolSubmit = struct {
         transcribe: provider.TranscribeRequest,
         classify: provider.ClassifyRequest.Query,
         /// The next step of a call with a callback.
-        watch: *WatchedCall,
+        watch: *JsonCall,
         dialog: u32,
     };
 };
@@ -926,7 +928,7 @@ const PoolReply = struct {
         model: provider.ChatOutcome,
         transcribe: provider.TranscribeOutcome,
         classify: provider.ClassifyOutcome,
-        watch: WatchedCall.Step,
+        watch: JsonCall.Step,
         dialog: struct { id: u32, answer: dialogs.Answer, canceled: bool },
     };
 };
@@ -945,8 +947,8 @@ const PoolSlot = struct {
     transcribe_outcome: provider.TranscribeOutcome = .{ .err = "" },
     classify_query: provider.ClassifyRequest.Query = undefined,
     classify_outcome: provider.ClassifyOutcome = .{ .err = "" },
-    watched: *WatchedCall = undefined,
-    watch_step: WatchedCall.Step = .aborted,
+    watched: *JsonCall = undefined,
+    watch_step: JsonCall.Step = .aborted,
     dialog_id: u32 = 0,
     dialog_answer: dialogs.Answer = .cancel,
     arena: std.heap.ArenaAllocator = undefined,
@@ -1561,7 +1563,7 @@ const Runner = struct {
     model_calls_made: u32 = 0,
     open_dialogs_ref: i32 = lua.c.LUA_NOREF,
     open_dialog_ids: std.ArrayList(u32) = .empty,
-    watched: WatchedCall.List = .{},
+    watched: JsonCall.List = .{},
     pool: ?*ToolPool = null,
     run_root_ref: i32 = lua.c.LUA_NOREF,
     managed_ref: i32 = lua.c.LUA_NOREF,
@@ -3174,7 +3176,7 @@ const Runner = struct {
     }
 
     fn executeWatched(
-        request: *const WatchedCall.Request,
+        request: *const JsonCall.Request,
         ctx: tools.Context,
         arena: Allocator,
     ) Allocator.Error!tools.Result {
@@ -3214,7 +3216,7 @@ const Runner = struct {
         return 0;
     }
 
-    fn watchedAt(self: *const Runner, state: lua.State, index: c_int) ?*WatchedCall {
+    fn watchedAt(self: *const Runner, state: lua.State, index: c_int) ?*JsonCall {
         var is_int: c_int = 0;
         const id = lua.c.lua_tointegerx(state, index, &is_int);
         if (is_int == 0) return null;
@@ -3934,7 +3936,7 @@ fn pushResult(state: lua.State, arena: Allocator, result: tools.Result) void {
 }
 
 /// Pushes the results of `next_step` for `step` and returns how many.
-fn pushWatchStep(state: lua.State, arena: Allocator, step: WatchedCall.Step) c_int {
+fn pushWatchStep(state: lua.State, arena: Allocator, step: JsonCall.Step) c_int {
     switch (step) {
         .value => |json| {
             lua.c.lua_pushboolean(state, 0);
