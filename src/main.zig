@@ -931,6 +931,7 @@ test {
     _ = @import("tools/lua.zig");
     _ = @import("tools/read.zig");
     _ = @import("tools/schema.zig");
+    _ = @import("tools/staged.zig");
     _ = @import("tools/skill.zig");
     _ = @import("tools/write.zig");
     _ = @import("tui/Keymap.zig");

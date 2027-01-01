@@ -1,0 +1,614 @@
+//! Runs tool calls whose stages return shared results and yield updates.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/locked.zig").Locked;
+const owned = @import("../base/owned.zig");
+const content = @import("../protocol/content.zig");
+const protocol = @import("../protocol/protocol.zig");
+const shared_results = @import("../protocol/result.zig");
+const Accumulator = shared_results.Accumulator;
+const Result = shared_results.Result;
+const ResultContent = shared_results.ResultContent;
+const fixtures = @import("../protocol/testing.zig");
+const tools = @import("tools.zig");
+
+/// A value that a call yields while it runs.
+pub const Update = struct {
+    /// Content to append to the content that the call yielded before.
+    content: ?ResultContent = null,
+    /// Ancillary JSON value for receivers. The result of the call does not
+    /// contain it.
+    details: ?protocol.Json = null,
+    progress: Progress = .unchanged,
+
+    /// A change to the one-line progress of the call.
+    pub const Progress = union(enum) {
+        unchanged,
+        cleared,
+        set: content.Block,
+    };
+};
+
+/// How a call ended.
+pub const Outcome = union(enum) {
+    success: Result,
+    failure: Result,
+};
+
+/// How a stage of a call ended.
+pub const Stage = union(enum) {
+    ended: Outcome,
+    continued: Continued,
+
+    pub const Continued = struct {
+        /// The JSON value that the next stage receives.
+        state: []const u8,
+        /// The result of the call if it moves to the background here.
+        offer: ?Result = null,
+    };
+
+    pub const Values = struct {
+        result: ?Result = null,
+        failure: ?Result = null,
+        state: ?[]const u8 = null,
+    };
+
+    pub const Error = error{ ResultWithError, StateWithError, NoResult };
+
+    /// The stage that returned `values`.
+    pub fn of(values: Values) Error!Stage {
+        if (values.failure) |problem| {
+            if (values.result != null) return error.ResultWithError;
+            if (values.state != null) return error.StateWithError;
+            return .{ .ended = .{ .failure = problem } };
+        }
+        if (values.state) |state| return .{ .continued = .{ .state = state, .offer = values.result } };
+        const result = values.result orelse return error.NoResult;
+        return .{ .ended = .{ .success = result } };
+    }
+};
+
+/// Receives the updates of a call in order. It can change an update before
+/// the receivers after it get the update.
+pub const Receiver = struct {
+    ctx: *anyopaque,
+    receive: *const fn (ctx: *anyopaque, arena: Allocator, update: *Update) Allocator.Error!Answer,
+
+    pub const Answer = union(enum) {
+        more,
+        /// Ends the call with this outcome. Receivers after this one do not
+        /// get the update.
+        end: Outcome,
+    };
+};
+
+/// One stage of a tool. `state_json` is null for the first stage.
+pub const Execute = *const fn (
+    tool: *const tools.Tool,
+    run: *Run,
+    ctx: tools.Context,
+    arena: Allocator,
+    args_json: []const u8,
+    state_json: ?[]const u8,
+) Run.Error!Stage;
+
+/// A call that ended.
+pub const Completed = struct {
+    outcome: Outcome,
+    /// The content that the call yielded. The outcome does not contain it.
+    yielded: ?ResultContent = null,
+
+    /// The text and images that the model receives, in order.
+    pub fn modelItems(self: Completed, arena: Allocator) Allocator.Error![]const ResultContent.Item {
+        const result = switch (self.outcome) {
+            .success, .failure => |result| result,
+        };
+        var accumulator: Accumulator = .{ .arena = arena };
+        if (self.yielded) |value| try accumulator.append(value);
+        if (result.content) |value| try accumulator.append(value);
+        return accumulator.finish();
+    }
+};
+
+/// What a run produced.
+pub const Ended = union(enum) {
+    completed: Completed,
+    /// The call can move to the background and return the offer.
+    offered: struct { offer: Result, state: []const u8, yielded: ?ResultContent },
+};
+
+/// Which stages a run executes.
+pub const Until = enum {
+    /// Every stage. Offers are dropped.
+    completed,
+    /// Every stage up to the first one that offers a result.
+    offer,
+};
+
+/// A running call. One task runs its stages. A stage can yield from several
+/// tasks, which wait for each other.
+pub const Run = struct {
+    io: std.Io,
+    abort: *const Latch,
+    receivers: []const Receiver,
+    state: Locked(State),
+
+    const State = struct {
+        /// Holds the results. It must outlive them.
+        arena: Allocator,
+        yielded: Accumulator,
+        progress_arena: std.heap.ArenaAllocator,
+        progress: ?content.Block = null,
+        ended: ?Outcome = null,
+
+        fn append(self: *State, value: ResultContent) Allocator.Error!void {
+            switch (value) {
+                .text, .json => try self.yielded.append(value),
+                .image, .sequence => try self.yielded.append(try owned.dupe(self.arena, value)),
+            }
+        }
+
+        fn setProgress(self: *State, change: Update.Progress) Allocator.Error!void {
+            if (change == .unchanged) return;
+            self.progress = null;
+            _ = self.progress_arena.reset(.retain_capacity);
+            if (change == .set) self.progress = try owned.dupe(self.progress_arena.allocator(), change.set);
+        }
+
+        fn interrupt(self: *State) error{Ended} {
+            self.ended = failure("interrupted");
+            return error.Ended;
+        }
+
+        fn complete(self: *State, outcome: Outcome) Allocator.Error!Ended {
+            self.ended = outcome;
+            self.progress = null;
+            const result = switch (outcome) {
+                .success, .failure => |result| result,
+            };
+            return .{ .completed = .{ .outcome = outcome, .yielded = try self.takeYielded(result.content) } };
+        }
+
+        /// The yielded content, with the newline that separates its last JSON
+        /// value from `next`. The stored text does not show which part was
+        /// JSON.
+        fn takeYielded(self: *State, next: ?ResultContent) Allocator.Error!?ResultContent {
+            const text = self.yielded.text.items;
+            if (self.yielded.after_json and text.len > 0 and text[text.len - 1] != '\n') {
+                const first = firstText(next);
+                if (first.len > 0 and first[0] != '\n') try self.yielded.text.append(self.arena, '\n');
+            }
+            return ResultContent.join(self.arena, try self.yielded.finish());
+        }
+    };
+
+    pub const Error = Allocator.Error || error{
+        /// The call ended while it yielded. The stage must return.
+        Ended,
+    };
+
+    /// `gpa` holds the progress of the call, and `arena` holds its results.
+    pub fn init(
+        gpa: Allocator,
+        arena: Allocator,
+        io: std.Io,
+        abort: *const Latch,
+        receivers: []const Receiver,
+    ) Run {
+        return .{
+            .io = io,
+            .abort = abort,
+            .receivers = receivers,
+            .state = .init(.{
+                .arena = arena,
+                .yielded = .{ .arena = arena },
+                .progress_arena = .init(gpa),
+            }),
+        };
+    }
+
+    pub fn deinit(self: *Run) void {
+        {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            guard.value.progress_arena.deinit();
+        }
+        self.* = undefined;
+    }
+
+    /// Passes `update` to the receivers, and then adds its content to the
+    /// yielded content. `arena` holds changes that receivers make.
+    pub fn yield(self: *Run, arena: Allocator, update: Update) Error!void {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        const state = guard.value;
+        if (state.ended != null) return error.Ended;
+        if (self.abort.isSet()) return state.interrupt();
+        var changed = update;
+        for (self.receivers) |receiver| {
+            switch (try receiver.receive(receiver.ctx, arena, &changed)) {
+                .more => {},
+                .end => |outcome| {
+                    state.ended = try owned.dupe(state.arena, outcome);
+                    break;
+                },
+            }
+        }
+        if (changed.content) |value| try state.append(value);
+        try state.setProgress(changed.progress);
+        if (state.ended != null) return error.Ended;
+        if (self.abort.isSet()) return state.interrupt();
+    }
+
+    /// Copies the progress of the call. Null when it has none.
+    pub fn progress(self: *Run, arena: Allocator) Allocator.Error!?content.Block {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        return owned.dupe(arena, guard.value.progress);
+    }
+
+    /// Runs the stages of a call from `state_json`, or from the first stage
+    /// if it is null. A run is used for one call.
+    pub fn drive(
+        self: *Run,
+        tool: *const tools.Tool,
+        execute: Execute,
+        ctx: tools.Context,
+        args_json: []const u8,
+        state_json: ?[]const u8,
+        until: Until,
+    ) Allocator.Error!Ended {
+        const gpa = ctx.env.gpa orelse std.heap.page_allocator;
+        var scratch: [2]std.heap.ArenaAllocator = .{ .init(gpa), .init(gpa) };
+        defer for (&scratch) |*arena| arena.deinit();
+        var step_ctx = ctx;
+        if (state_json != null) step_ctx.turn = null;
+        var next_json = state_json;
+        for (0..tools.max_foreground_stages + 1) |index| {
+            if (self.abort.isSet()) return self.complete(failure("interrupted"));
+            const arena = &scratch[index % scratch.len];
+            _ = arena.reset(.{ .retain_with_limit = 64 * 1024 });
+            const stage: ?Stage = execute(
+                tool,
+                self,
+                step_ctx,
+                arena.allocator(),
+                args_json,
+                next_json,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => |oom| return oom,
+                error.Ended => null,
+            };
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            const state = guard.value;
+            if (state.ended) |outcome| return state.complete(outcome);
+            const next = switch (stage orelse return state.complete(failure("interrupted"))) {
+                .ended => |outcome| return state.complete(try owned.dupe(state.arena, outcome)),
+                .continued => |next| next,
+            };
+            if (try stateProblem(arena.allocator(), next.state)) |problem| return state.complete(failure(problem));
+            if (until == .offer) if (next.offer) |offer| return .{ .offered = .{
+                .offer = try owned.dupe(state.arena, offer),
+                .state = try state.arena.dupe(u8, next.state),
+                .yielded = try state.takeYielded(null),
+            } };
+            next_json = next.state;
+            step_ctx.turn = null;
+        }
+        return self.complete(failure("tool exceeded maximum continue steps"));
+    }
+
+    fn complete(self: *Run, outcome: Outcome) Allocator.Error!Ended {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        return guard.value.complete(outcome);
+    }
+
+    fn firstText(value: ?ResultContent) []const u8 {
+        return switch (value orelse return "") {
+            .text => |text| text,
+            .json, .image => "",
+            .sequence => |items| if (items.len > 0 and items[0] == .text) items[0].text else "",
+        };
+    }
+
+    fn stateProblem(arena: Allocator, state: []const u8) Allocator.Error!?[]const u8 {
+        if (state.len > tools.max_continue_state_bytes) {
+            return std.fmt.comptimePrint("continue state exceeds {d} bytes", .{tools.max_continue_state_bytes});
+        }
+        return if (try std.json.validate(arena, state)) null else "invalid continue state";
+    }
+};
+
+fn failure(text: []const u8) Outcome {
+    return .{ .failure = .{ .content = .{ .text = text } } };
+}
+
+const testing = std.testing;
+
+const image: content.Image = .{ .media_type = "image/png", .data = fixtures.result_png };
+
+/// A tool that runs one scripted step for each stage, and records the
+/// updates that it delivers.
+const Script = struct {
+    io: std.Io,
+    steps: []const Step,
+    answer_at: usize = std.math.maxInt(usize),
+    answer: Outcome = .{ .success = .{} },
+    edit: ?ResultContent = null,
+    abort_at: usize = std.math.maxInt(usize),
+    abort: Latch = .{},
+    stages: usize = 0,
+    received: usize = 0,
+    refused: usize = 0,
+    details: std.ArrayList(u8) = .empty,
+    progress: std.ArrayList(u8) = .empty,
+
+    const Step = struct {
+        updates: []const Update = &.{},
+        values: Stage.Values,
+    };
+
+    fn execute(
+        tool: *const tools.Tool,
+        run: *Run,
+        ctx: tools.Context,
+        arena: Allocator,
+        _: []const u8,
+        state: ?[]const u8,
+    ) Run.Error!Stage {
+        // lint-ignore: J011 -- drive sets the context of the tool
+        const self: *Script = @ptrCast(@alignCast(tool.ctx.?));
+        const index = if (state) |text| std.fmt.parseInt(usize, text, 10) catch unreachable else 0;
+        std.debug.assert((ctx.turn == null) == (state != null));
+        self.stages += 1;
+        const step = self.steps[index];
+        for (step.updates) |update| {
+            const copy = try owned.dupe(arena, update);
+            run.yield(arena, copy) catch |err| {
+                self.refused += 1;
+                std.debug.assert(run.yield(arena, copy) == error.Ended);
+                return err;
+            };
+            if (try run.progress(arena)) |line| {
+                self.progress.appendSlice(testing.allocator, line.text) catch return error.OutOfMemory;
+            }
+            self.progress.append(testing.allocator, '|') catch return error.OutOfMemory;
+        }
+        return Stage.of(try owned.dupe(arena, step.values)) catch unreachable;
+    }
+
+    fn receive(ctx: *anyopaque, _: Allocator, update: *Update) Allocator.Error!Receiver.Answer {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        defer self.received += 1;
+        if (update.details) |details| try self.details.appendSlice(testing.allocator, details.text);
+        if (self.edit) |value| update.content = value;
+        if (self.received == self.abort_at) self.abort.set(self.io);
+        return if (self.received == self.answer_at) .{ .end = self.answer } else .more;
+    }
+
+    fn drive(self: *Script, arena: Allocator, until: Until) !Ended {
+        const tool: tools.Tool = .{ .name = "script", .description = "", .parameters_json = "{}", .ctx = self };
+        const receivers = [_]Receiver{.{ .ctx = self, .receive = receive }};
+        var run: Run = .init(testing.allocator, arena, self.io, &self.abort, &receivers);
+        defer run.deinit();
+        const ctx: tools.Context = .{
+            .env = .{ .io = self.io, .gpa = testing.allocator, .environ = .empty },
+            .call = .{ .abort = &self.abort },
+            .turn = .{},
+        };
+        const ended = try run.drive(&tool, execute, ctx, "{}", null, until);
+        if (ended == .completed) try testing.expectEqual(null, try run.progress(arena));
+        return ended;
+    }
+
+    fn deinit(self: *Script) void {
+        self.details.deinit(testing.allocator);
+        self.progress.deinit(testing.allocator);
+        self.* = undefined;
+    }
+};
+
+fn expectJson(arena: Allocator, expected: []const u8, value: anytype) !void {
+    try testing.expectEqualStrings(expected, try std.json.Stringify.valueAlloc(arena, value, .{}));
+}
+
+test "a stage returns a result, an error, or a state with an optional result" {
+    const result: Result = .{ .content = .{ .text = "a" } };
+    try testing.expect((try Stage.of(.{ .result = .{} })).ended == .success);
+    try testing.expect((try Stage.of(.{ .failure = result })).ended == .failure);
+    try testing.expectEqual(null, (try Stage.of(.{ .state = "1" })).continued.offer);
+    try testing.expect((try Stage.of(.{ .state = "1", .result = result })).continued.offer != null);
+    try testing.expectError(error.NoResult, Stage.of(.{}));
+    try testing.expectError(error.ResultWithError, Stage.of(.{ .result = .{}, .failure = .{} }));
+    try testing.expectError(error.StateWithError, Stage.of(.{ .failure = .{}, .state = "1" }));
+}
+
+test "a call keeps yielded content apart from the result of its last stage" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var script: Script = .{ .io = testing.io, .steps = &.{
+        .{
+            .updates = &.{
+                .{ .content = .{ .text = "one " }, .details = .{ .text = "1" } },
+                .{ .content = .{ .text = "two" } },
+                .{ .content = .{ .image = image } },
+            },
+            .values = .{ .state = "1", .result = .{ .content = .{ .text = "dropped offer" } } },
+        },
+        .{
+            .updates = &.{.{ .content = .{ .json = .{ .text = "{\"a\":1}" } }, .details = .{ .text = "2" } }},
+            .values = .{ .result = .{ .content = .{ .text = "three" }, .details = .{ .text = "3" } } },
+        },
+    } };
+    defer script.deinit();
+    const completed = (try script.drive(arena, .completed)).completed;
+    try testing.expectEqualStrings("12", script.details.items);
+    const image_json = "{\"image\":{\"media_type\":\"image/png\",\"data\":\"" ++ fixtures.result_png ++ "\"}}";
+    try expectJson(
+        arena,
+        "{\"sequence\":[{\"text\":\"one two\"}," ++ image_json ++ ",{\"text\":\"{\\\"a\\\":1}\\n\"}]}",
+        completed.yielded,
+    );
+    try expectJson(arena, "{\"content\":{\"text\":\"three\"},\"details\":3}", completed.outcome.success);
+    try expectJson(
+        arena,
+        "[{\"text\":\"one two\"}," ++ image_json ++ ",{\"text\":\"{\\\"a\\\":1}\\nthree\"}]",
+        try completed.modelItems(arena),
+    );
+}
+
+test "yielded content and a result join as if they were one list of values" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const values = [_]ResultContent{
+        .{ .text = "" },
+        .{ .text = "a" },
+        .{ .text = "\nb\n" },
+        .{ .json = .{} },
+        .{ .json = .{ .text = "false" } },
+        .{ .image = image },
+        .{ .sequence = &.{ .{ .text = "c" }, .{ .image = image }, .{ .text = "d" } } },
+    };
+    for (values) |first| for (values) |second| for (values) |last| {
+        var script: Script = .{ .io = testing.io, .steps = &.{.{
+            .updates = &.{ .{ .content = first }, .{ .content = second } },
+            .values = .{ .result = .{ .content = last } },
+        }} };
+        defer script.deinit();
+        const completed = (try script.drive(arena, .completed)).completed;
+        var expected: Accumulator = .{ .arena = arena };
+        for ([_]ResultContent{ first, second, last }) |value| try expected.append(value);
+        try testing.expectEqualDeep(try expected.finish(), try completed.modelItems(arena));
+    };
+}
+
+test "progress stays until an update replaces or clears it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var script: Script = .{ .io = testing.io, .steps = &.{
+        .{
+            .updates = &.{
+                .{ .progress = .{ .set = .{ .text = "Searching" } } },
+                .{ .content = .{ .text = "a" } },
+                .{ .content = .{ .text = "b" }, .progress = .{ .set = .{ .text = "99%" } } },
+            },
+            .values = .{ .state = "1" },
+        },
+        .{ .updates = &.{ .{}, .{ .progress = .cleared } }, .values = .{ .result = .{} } },
+    } };
+    defer script.deinit();
+    const completed = (try script.drive(arena_state.allocator(), .completed)).completed;
+    try testing.expectEqualStrings("Searching|Searching|99%|99%||", script.progress.items);
+    try testing.expectEqualStrings("ab", completed.yielded.?.text);
+}
+
+test "a failure keeps the content yielded before it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var script: Script = .{ .io = testing.io, .steps = &.{.{
+        .updates = &.{.{ .content = .{ .text = "partial\n" } }},
+        .values = .{ .failure = .{ .content = .{ .json = .{ .text = "{\"code\":2}" } } } },
+    }} };
+    defer script.deinit();
+    const completed = (try script.drive(arena, .completed)).completed;
+    try expectJson(arena, "{\"content\":{\"json\":{\"code\":2}}}", completed.outcome.failure);
+    try expectJson(arena, "[{\"text\":\"partial\\n{\\\"code\\\":2}\"}]", try completed.modelItems(arena));
+}
+
+test "a receiver ends the call with a result and no later stage runs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var script: Script = .{
+        .io = testing.io,
+        .steps = &.{
+            .{
+                .updates = &.{ .{ .content = .{ .text = "a" } }, .{ .content = .{ .text = "b" } }, .{} },
+                .values = .{ .state = "1" },
+            },
+            .{ .values = .{ .result = .{} } },
+        },
+        .answer_at = 1,
+        .answer = .{ .success = .{ .content = .{ .text = "enough" } } },
+    };
+    defer script.deinit();
+    const completed = (try script.drive(arena, .completed)).completed;
+    try testing.expectEqualStrings("enough", completed.outcome.success.content.?.text);
+    try testing.expectEqualStrings("ab", completed.yielded.?.text);
+    try testing.expectEqual(1, script.stages);
+    try testing.expectEqual(2, script.received);
+}
+
+test "a receiver changes the content that a call keeps" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var script: Script = .{
+        .io = testing.io,
+        .steps = &.{.{ .updates = &.{.{ .content = .{ .text = "secret" } }}, .values = .{ .result = .{} } }},
+        .edit = .{ .text = "redacted" },
+    };
+    defer script.deinit();
+    const completed = (try script.drive(arena_state.allocator(), .completed)).completed;
+    try testing.expectEqualStrings("redacted", completed.yielded.?.text);
+}
+
+test "a call that is aborted while it yields ends as interrupted" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var script: Script = .{
+        .io = testing.io,
+        .steps = &.{.{
+            .updates = &.{ .{ .content = .{ .text = "a" } }, .{ .content = .{ .text = "b" } } },
+            .values = .{ .result = .{} },
+        }},
+        .abort_at = 0,
+    };
+    defer script.deinit();
+    const completed = (try script.drive(arena_state.allocator(), .completed)).completed;
+    try testing.expectEqualStrings("interrupted", completed.outcome.failure.content.?.text);
+    try testing.expectEqualStrings("a", completed.yielded.?.text);
+    try testing.expectEqual(1, script.received);
+}
+
+test "a run stops at the first stage that offers a result" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var script: Script = .{ .io = testing.io, .steps = &.{
+        .{ .values = .{ .state = "1" } },
+        .{
+            .updates = &.{.{ .content = .{ .text = "a" } }},
+            .values = .{ .state = "2", .result = .{ .details = .{} } },
+        },
+        .{ .values = .{ .result = .{} } },
+    } };
+    defer script.deinit();
+    const offered = (try script.drive(arena, .offer)).offered;
+    try expectJson(arena, "{\"details\":null}", offered.offer);
+    try testing.expectEqualStrings("2", offered.state);
+    try testing.expectEqualStrings("a", offered.yielded.?.text);
+    try testing.expectEqual(2, script.stages);
+}
+
+test "a call fails when its state is not JSON or its stages do not end" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "{", "invalid continue state" },
+        .{ "0", "tool exceeded maximum continue steps" },
+    }) |case| {
+        var script: Script = .{ .io = testing.io, .steps = &.{.{ .values = .{ .state = case[0] } }} };
+        defer script.deinit();
+        const completed = (try script.drive(arena, .completed)).completed;
+        try testing.expectEqualStrings(case[1], completed.outcome.failure.content.?.text);
+    }
+}
