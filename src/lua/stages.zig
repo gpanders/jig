@@ -402,7 +402,8 @@ const Calling = struct {
         if (!host.lua_actor.canWait(state)) lua.raise(state, "jig.tools.{s}: cannot wait here", .{target.name});
         const arena = host.jobArena();
         const args_json = argumentsAt(state, arena, 1);
-        const self = arena.create(Calling) catch lua.outOfMemory(state);
+        c.lua_settop(state, 2);
+        const self: *Calling = @ptrCast(@alignCast(c.lua_newuserdatauv(state, @sizeOf(Calling), 0)));
         self.* = .{
             .host = host,
             .call = extension.openStaged(state, host, running, target, .{
@@ -431,7 +432,7 @@ const Calling = struct {
     }
 
     fn waitNext(self: *Calling, state: State) c_int {
-        c.lua_settop(state, 1);
+        c.lua_settop(state, 2);
         return self.host.lua_actor.wait(state, &self.wait, received, @intCast(@intFromPtr(self)));
     }
 

@@ -1070,8 +1070,8 @@ jig.platform.arch = ""
 ---Each lookup returns a fresh callable table. Its __call metamethod invokes
 ---the implementation registered at lookup time.
 ---Look up MCP tools inside the callback once their server connects.
----Actions, attachment completion and resolution, tool hooks and tool bodies may
----call entries inline. Calls return a value and nil, or nil and an error string.
+---Actions, attachment callbacks, tool hooks, tool bodies and agent-owned
+---tasks can call tools inline. Calls return a value and nil, or nil and an error string.
 ---Extension calls bypass agent tool lists and tool hooks. Sandbox rules apply.
 ---@type table<string, jig.ToolInfo|table<string, jig.ToolInfo>>
 jig.tools = {}

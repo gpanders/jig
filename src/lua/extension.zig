@@ -180,7 +180,7 @@ pub const Host = struct {
         run_id: u64 = 0,
         /// The call's output accumulator. Null outside the steps of a tool call.
         written: ?*CallOutput = null,
-        /// Result returned by the last `ctx.tools` call.
+        /// The last nested result if it included images for the wrapper to return.
         last: ?tools.Result = null,
         /// Scratch arena reset on each `ctx.output` call so streaming tools do
         /// not accumulate memory in `work.scratch`.
@@ -193,6 +193,13 @@ pub const Host = struct {
         watched: JsonCall.List = .{},
         /// Calls of staged tools.
         staged_calls: StagedCall.List = .{},
+
+        fn keepImages(self: *Running, result: tools.Result) Allocator.Error!void {
+            self.last = if (self.run_id != 0 and result.images.len > 0)
+                try owned.dupe(self.arena, result)
+            else
+                null;
+        }
 
         pub fn deinit(self: *Running, gpa: Allocator) void {
             self.watched.deinit(gpa);
@@ -364,12 +371,17 @@ pub const Host = struct {
             }
         }
 
-        pub fn deinit(self: *Job) void {
+        fn endCalls(self: *Job) void {
             self.endOwned(self.host.io);
             if (self.callback) |*run| {
                 if (self.request.abort) |flag| flag.unlisten(self.host.io, &self.abort_listener);
                 run.deinit(self.host.gpa);
+                self.callback = null;
             }
+        }
+
+        pub fn deinit(self: *Job) void {
+            self.endCalls();
             if (self.request.memory) |*memory| memory.deinit();
             self.scratch.deinit();
             self.* = undefined;
@@ -5164,7 +5176,7 @@ const Watching = struct {
         const current = work.host.lua_actor.running orelse
             lua.raise(state, "ctx.tools.{s}: cannot wait here", .{target.name});
         const arena = work.host.jobArena();
-        const self = arena.create(Watching) catch outOfMemory(state);
+        const self: *Watching = @ptrCast(@alignCast(c.lua_newuserdatauv(state, @sizeOf(Watching), 0)));
         const args = if (c.lua_type(state, 1) <= c.LUA_TNIL)
             "{}"
         else
@@ -5215,7 +5227,7 @@ const Watching = struct {
     }
 
     fn waitNext(self: *Watching, state: State) c_int {
-        c.lua_settop(state, 2);
+        c.lua_settop(state, 3);
         return self.host.lua_actor.wait(state, &self.wait, received, @intCast(@intFromPtr(self)));
     }
 
@@ -5259,9 +5271,8 @@ const Watching = struct {
                 return answered(state, status, context);
             },
             .ended => |result| {
-                const copy = owned.dupe(self.running.arena, result) catch outOfMemory(state);
-                self.running.last = copy;
-                return pushResult(state, self.host.jobArena(), copy);
+                self.running.keepImages(result) catch outOfMemory(state);
+                return pushResult(state, self.host.jobArena(), result);
             },
             .restarting => {
                 self.watched.cancel();
@@ -5358,11 +5369,10 @@ fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callco
             return lua.raise(state, "restarting", .{});
         };
     }
-    const copy = owned.dupe(nested.running.arena, nested.result) catch outOfMemory(state);
-    nested.running.last = copy;
-    const count = pushResult(state, nested.arena, copy);
+    nested.running.keepImages(nested.result) catch outOfMemory(state);
+    const count = pushResult(state, nested.arena, nested.result);
     if (!nested.manual) return count;
-    if (copy.next) |next| {
+    if (nested.result.next) |next| {
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, nested.arena, next, .{}) catch
             lua.raise(state, "ctx.tools.{s}.advance returned invalid state JSON", .{nested.target.name});
         lua.pushJson(state, parsed);
@@ -9745,10 +9755,10 @@ const TaskRun = struct {
         self.task.keepResults(state, results);
     }
 
-    fn teardown(ctx: *anyopaque, io: Io) void {
+    fn teardown(ctx: *anyopaque, _: Io) void {
         const self: *TaskRun = @ptrCast(@alignCast(ctx));
         const work: *Host.Job = @fieldParentPtr("request", self.task.request);
-        work.endOwned(io);
+        work.endCalls();
     }
 };
 
@@ -9903,6 +9913,8 @@ fn createTask(host: *Host, owner: ?[]const u8, ud_ref: c_int) Allocator.Error!*H
     const task = try host.gpa.create(AsyncTask);
     task.* = .{ .host = host, .request = &posted.work.request, .kind = .owned, .ud_ref = ud_ref };
     posted.work.blocks_agent = false;
+    posted.work.callback_agent = agent_id;
+    posted.work.request.teardown = TaskRun.teardown;
     posted.work.request.is_task = true;
     posted.work.request.memory = .init(host.gpa);
     posted.run = .{ .task = .{ .host = host, .task = task, .agent_id = agent_id, .arena = arena } };
@@ -16352,8 +16364,10 @@ test "trusted callbacks call live MCP tools and builtins inline" {
         \\jig.attachment {
         \\  name = "task", prefix = "#",
         \\  complete = function(ctx, query)
-        \\    local results = ctx.async.all(function() return search(query) end)
-        \\    return {assert(results[1])}
+        \\    local results = ctx.async.all(
+        \\      function() return search(query) end,
+        \\      function() return search(query .. "/child") end)
+        \\    return {assert(results[1]), assert(results[2])}
         \\  end,
         \\  resolve = function(ctx, value)
         \\    if value == "cancel" then
@@ -16399,8 +16413,9 @@ test "trusted callbacks call live MCP tools and builtins inline" {
     env.metadata.cwd = t.dir.root;
     const complete = task.complete orelse return error.TestUnexpectedResult;
     const list = try complete(task.complete_ctx, arena, env, "topics", null, &diag);
-    try testing.expectEqual(1, list.items.len);
+    try testing.expectEqual(2, list.items.len);
     try testing.expectEqualStrings("search found topics", list.items[0].value);
+    try testing.expectEqualStrings("search found topics/child", list.items[1].value);
     const resolve = task.resolve orelse return error.TestUnexpectedResult;
     const item = try resolve(task.resolve_ctx, arena, env, "issue", null, &diag);
     try testing.expectEqualStrings("search found issue:hello", item.content.text);
@@ -22043,18 +22058,40 @@ test "a task from ctx.async.start continues after its callback returns, with a n
         t.host.core = .{ .ctx = &fake, .agent_metadata = TestAgents.metadata };
 
         try t.loadClean(
+            \\jig.tool { name = "count", advance = function(ctx)
+            \\  for n = 1, 5 do ctx.output(n) end
+            \\  return "done"
+            \\end }
             \\order = {}
             \\jig.on("turn_end", function(ctx)
             \\  ctx.async.start(function(tctx)
             \\    order[#order + 1] = "start"
             \\    assert(tctx ~= ctx and tctx.agent.id == ctx.agent.id)
             \\    jig.time.sleep(2)
+            \\    local function count()
+            \\      local total = 0
+            \\      local value = assert(jig.tools.count({}, function(n) total = total + n end))
+            \\      assert(value == "done" and total == 15)
+            \\    end
+            \\    count()
+            \\    local _, errors = tctx.async.all(count, count)
+            \\    assert(not errors[1] and not errors[2])
+            \\    local task
+            \\    task = tctx.async.start(function()
+            \\      jig.tools.count({}, function() task:cancel() end)
+            \\    end)
+            \\    local ok, err = task:wait()
+            \\    assert(not ok and err == "canceled")
+            \\    count()
             \\    order[#order + 1] = "end"
             \\    jig.notify("finished")
             \\  end)
             \\  order[#order + 1] = "hook"
             \\end)
         );
+        const reg = t.builder.registry();
+        t.host.tool_registry = &reg;
+        defer t.host.tool_registry = null;
         try fake.endTurn(&t, "sess-a");
         try t.loadClean("assert(order[1] == 'hook' and order[3] == nil)");
         try waiter.waitInfos(1);

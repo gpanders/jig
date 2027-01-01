@@ -312,7 +312,7 @@ The [changed-files example](../examples/hooks/changed-files.lua) adds a note for
 
 Trusted extensions can call any registered tool through `jig.tools`, even when the current agent cannot. The same applies to `ctx.tools` during tool execution. These calls run inline, skip tool hooks and produce no transcript entries. The calling agent’s sandbox applies. Model calls and scripts run by the `lua` tool still use the agent’s tool list and tool hooks.
 
-Use `local result, err = jig.tools.work.search({ q = query })` in an action handler, an attachment provider’s `complete` or `resolve` function, a tool hook or a tool’s `advance` function. Arguments and optional callbacks work as for `ctx.tools[name].execute`. A successful call returns the structured result or plain text and `nil`. A failed call returns `nil` and an error string. See the [MCP example](../examples/tools/watch_pipeline.lua).
+Use `local result, err = jig.tools.work.search({ q = query })` in an agent-owned `ctx.async.start` task, an action handler, an attachment provider’s `complete` or `resolve` function, a tool hook or a tool’s `advance` function. Arguments and optional callbacks work as for `ctx.tools[name].execute`. A successful call returns the structured result or plain text and `nil`. A failed call returns `nil` and an error string. See the [MCP example](../examples/tools/watch_pipeline.lua).
 
 In extensions, each registered tool is a **callable table**. Lua uses its `__call` metamethod when you call the table. You can inspect the tool and then call the same entry:
 
