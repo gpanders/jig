@@ -649,12 +649,15 @@ pub const Registry = struct {
         mode: Mode,
     ) Allocator.Error!tools.Result {
         const for_model = mode == .launch and !ctx.call.script;
+        var live: staged.Live = .{ .gpa = ctx.env.gpa orelse arena, .call = ctx.call, .tool = tool.name };
+        defer live.deinit();
+        const receivers = try std.mem.concat(arena, staged.Receiver, &.{ ctx.call.receivers, &.{live.receiver()} });
         var staged_run: staged.Run = .init(
             ctx.env.gpa orelse arena,
             arena,
             ctx.env.io,
             ctx.call.abort,
-            ctx.call.receivers,
+            receivers,
             if (for_model) .kept else .discarded,
         );
         defer staged_run.deinit();
@@ -859,6 +862,7 @@ pub const Registry = struct {
         args_json: []const u8,
     ) Allocator.Error!?tools.RenderedCall {
         if (self.find(name)) |tool| {
+            if (tool.stage != null) return rendersAs(arena, try formatCall(arena, ctx, tool, args_json));
             var rendered = if (tool.render_call) |show|
                 try show(tool, ctx, arena, args_json) orelse return null
             else if (ctx.partial)
@@ -872,6 +876,18 @@ pub const Registry = struct {
         }
         if (ctx.partial) return .{ .summary = &.{} };
         return .{ .summary = try tools.content.text(arena, args_json) };
+    }
+
+    fn rendersAs(arena: Allocator, setting: Presentation.Setting) Allocator.Error!?tools.RenderedCall {
+        const shown = switch (setting) {
+            .hidden => return null,
+            .shown => |shown| shown,
+        };
+        return .{
+            .icon = shown.icon,
+            .summary = if (shown.summary) |summary| try summary.spans(arena) else &.{},
+            .body = shown.body orelse &.{},
+        };
     }
 
     /// How a UI displays a call of `tool`, with defaults in place of the

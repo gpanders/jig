@@ -1088,3 +1088,31 @@ test "a raised error that is not an error table reads as its text" {
         "function execute(ctx) ctx.yield { content = 'a' } error('late') end",
     );
 }
+
+test "a call does not show the progress of the staged tools that it calls" {
+    const Shown = struct {
+        fn set(ctx: *anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) void {
+            const count: *std.atomic.Value(u32) = @ptrCast(@alignCast(ctx));
+            _ = count.fetchAdd(1, .monotonic);
+        }
+    };
+    var probe: Probe = undefined;
+    try probe.init(testing.io);
+    defer probe.deinit();
+    var shown: std.atomic.Value(u32) = .init(0);
+    try probe.t.loadClean(
+        \\staged { name = "inner", execute = function(ctx) ctx.yield { progress = "inner" } return {} end }
+        \\staged { name = "outer", execute = function(ctx)
+        \\  jig.tools.inner()
+        \\  jig.tools.inner({}, ctx.yield)
+        \\  return {}
+        \\end }
+    );
+    const made = probe.t.builder.registry();
+    var ctx = probe.t.dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &made } };
+    ctx.call.progress = .{ .ctx = &shown, .set = Shown.set };
+    const result = made.call(ctx, probe.t.arena_state.allocator(), "outer", "{}");
+    try testing.expect(!result.is_error);
+    try testing.expectEqual(1, shown.load(.monotonic));
+}

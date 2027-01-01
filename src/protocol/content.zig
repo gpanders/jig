@@ -205,6 +205,13 @@ pub const Block = struct {
         deep.deinit(gpa, self);
     }
 
+    /// The block as spans that borrow its text.
+    pub fn spans(self: Block, arena: std.mem.Allocator) std.mem.Allocator.Error!Content {
+        const items = try arena.alloc(Span, self.runs.len);
+        for (items, self.runs) |*item, run| item.* = .{ .text = self.slice(run), .style = run.style };
+        return items;
+    }
+
     pub fn slice(self: Block, run: Run) []const u8 {
         std.debug.assert(run.start <= self.text.len);
         std.debug.assert(run.len <= self.text.len - run.start);

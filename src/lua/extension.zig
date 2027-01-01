@@ -5132,6 +5132,7 @@ pub fn openStaged(
     request: StagedCall.Request,
 ) *StagedCall {
     var ctx = nestedContext(state, running, target, .nested);
+    ctx.call.progress = null;
     const current = host.lua_actor.running orelse lua.raise(state, "tool calls are not available here", .{});
     const calls: *StagedCall.List = if (current.parent != null) calls: {
         const task: *ChildTask = @fieldParentPtr("request", current);

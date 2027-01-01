@@ -13,6 +13,7 @@ const Accumulator = shared_results.Accumulator;
 const Result = shared_results.Result;
 const ResultContent = shared_results.ResultContent;
 const fixtures = @import("../protocol/testing.zig");
+const registry_mod = @import("registry.zig");
 const tools = @import("tools.zig");
 
 /// A value that a call yields while it runs.
@@ -83,6 +84,62 @@ pub const Receiver = struct {
         /// get the update.
         end: Outcome,
     };
+};
+
+/// Shows the text and progress that a call yields while it runs.
+pub const Live = struct {
+    gpa: Allocator,
+    call: tools.Call,
+    tool: []const u8,
+    /// The start of a line that did not end yet.
+    line: std.ArrayList(u8) = .empty,
+
+    /// Shows the last line, and frees the receiver.
+    pub fn deinit(self: *Live) void {
+        if (self.line.items.len > 0) self.call.show(self.line.items);
+        self.line.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    pub fn receiver(self: *Live) Receiver {
+        return .{ .ctx = self, .receive = receive };
+    }
+
+    fn receive(ctx: *anyopaque, _: Allocator, update: *Update) Allocator.Error!Receiver.Answer {
+        const self: *Live = @ptrCast(@alignCast(ctx));
+        switch (update.progress) {
+            .unchanged => {},
+            .cleared => self.call.setProgress(self.tool, ""),
+            .set => |block| self.call.setProgress(self.tool, block.text),
+        }
+        if (self.call.output == null) return .more;
+        switch (update.content orelse return .more) {
+            .text => |text| try self.write(text),
+            .json => |json| {
+                try self.endLine();
+                try self.write(json.written());
+                try self.endLine();
+            },
+            .image => {},
+            .sequence => |items| for (items) |item| switch (item) {
+                .text => |text| try self.write(text),
+                .image => {},
+            },
+        }
+        return .more;
+    }
+
+    fn write(self: *Live, text: []const u8) Allocator.Error!void {
+        const last = std.mem.findScalarLast(u8, text, '\n') orelse return self.line.appendSlice(self.gpa, text);
+        try self.line.appendSlice(self.gpa, text[0 .. last + 1]);
+        self.call.show(self.line.items);
+        self.line.clearRetainingCapacity();
+        try self.line.appendSlice(self.gpa, text[last + 1 ..]);
+    }
+
+    fn endLine(self: *Live) Allocator.Error!void {
+        if (self.line.items.len > 0) try self.write("\n");
+    }
 };
 
 /// One stage of a tool. `state_json` is null for the first stage.
@@ -660,4 +717,62 @@ test "a call fails when its state is not JSON or its stages do not end" {
         const completed = (try script.drive(arena, .completed)).completed;
         try testing.expectEqualStrings(case[1], completed.outcome.failure.content.?.text);
     }
+}
+
+test "a launched call shows its text by line, and its progress" {
+    const Shown = struct {
+        arena: Allocator,
+        text: std.ArrayList(u8) = .empty,
+
+        const Self = @This();
+
+        fn send(ctx: *anyopaque, id: []const u8, text: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.text.print(self.arena, "[{s} {s}]", .{ id, text }) catch return;
+        }
+
+        fn set(ctx: *anyopaque, _: []const u8, tool: []const u8, _: []const u8, text: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.text.print(self.arena, "<{s} {s}>", .{ tool, text }) catch return;
+        }
+
+        fn stage(
+            _: *const tools.Tool,
+            run: *Run,
+            _: tools.Context,
+            arena: Allocator,
+            _: []const u8,
+            _: ?[]const u8,
+        ) Run.Error!Stage {
+            try run.yield(arena, .{
+                .content = .{ .text = "on" },
+                .progress = .{ .set = try .init(arena, &.{.{ .text = "half" }}) },
+            });
+            try run.yield(arena, .{ .content = .{ .text = "e\ntwo\nthr" } });
+            try run.yield(arena, .{ .content = .{ .json = .{ .text = "{\"a\":1}" } }, .progress = .cleared });
+            try run.yield(arena, .{ .content = .{ .json = .{} } });
+            try run.yield(arena, .{ .content = .{ .text = "end" } });
+            return .{ .ended = .{ .success = .{ .content = .{ .text = "done" } } } };
+        }
+    };
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+    var builder: registry_mod.Registry.Builder = try .init(arena);
+    try builder.register(.{ .name = "s", .description = "", .parameters_json = "{}", .stage = Shown.stage });
+    const registry = builder.registry();
+    var shown: Shown = .{ .arena = arena };
+    var ctx = dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
+    ctx.call.call_id = "c1";
+    ctx.call.output = .{ .ctx = &shown, .send = Shown.send };
+    ctx.call.progress = .{ .ctx = &shown, .set = Shown.set };
+    const result = registry.call(ctx, arena, "s", "{\"x\":1}");
+    try testing.expectEqualStrings(
+        "<s half>[c1 one\ntwo\n]<s >[c1 thr\n][c1 {\"a\":1}\n][c1 null\n][c1 end]",
+        shown.text.items,
+    );
+    try testing.expectEqualStrings("one\ntwo\nthr\n{\"a\":1}\nnull\nenddone", result.text);
+    const call = (try registry.renderCall(arena, .{}, "s", "{\"x\":1}")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("{\"x\":1}", try content.plain(arena, call.summary));
 }
