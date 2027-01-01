@@ -80,7 +80,7 @@ pub const Content = struct {
 };
 
 /// Any JSON value. `jig.json.null` is an explicit null.
-const Json = struct {
+pub const Json = struct {
     json: protocol.Json,
 
     pub fn fromLua(reader: *lua.Reader, path: *const lua.Path, index: c_int) Json {

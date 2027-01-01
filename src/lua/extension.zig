@@ -40,6 +40,7 @@ const Store = @import("../session/Store.zig");
 const helpers = @import("../testing.zig");
 const mcp = @import("../tools/mcp.zig");
 const registry = @import("../tools/registry.zig");
+const staged = @import("../tools/staged.zig");
 const tools = @import("../tools/tools.zig");
 const CallOutput = tools.CallOutput;
 const WatchedCall = @import("../tools/WatchedCall.zig");
@@ -169,7 +170,7 @@ pub const Host = struct {
     timers: Locked(TimerState) = .init(.{}),
     next_tool_run_id: u64 = 1,
     /// Hash of the last UI option function error, or 0 after all functions succeed.
-    const Running = struct {
+    pub const Running = struct {
         ctx: tools.Context,
         arena: Allocator,
         run_id: u64 = 0,
@@ -180,6 +181,10 @@ pub const Host = struct {
         /// Scratch arena reset on each `ctx.output` call so streaming tools do
         /// not accumulate memory in `work.scratch`.
         output_scratch: ?*std.heap.ArenaAllocator = null,
+        /// The run that receives the values of `ctx.yield`.
+        staged: ?*staged.Run = null,
+        /// Number of `ctx.yield` calls that wait for the run.
+        yielding: u32 = 0,
         /// Calls of `ctx.tools` with a callback.
         watched: WatchedCall.List = .{},
     };
@@ -3908,7 +3913,7 @@ fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
 }
 
 /// Pushes the common hook context to the top of the stack.
-fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: c_int) void {
+pub fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: c_int) void {
     c.lua_createtable(state, 0, 12 + more);
     _ = c.lua_getfield(state, c.LUA_REGISTRYINDEX, ctx_meta);
     _ = c.lua_setmetatable(state, -2);
