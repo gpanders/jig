@@ -700,6 +700,7 @@ pub const Snapshot = struct {
             text: []const u8,
             details: []const u8 = "",
             images: []const Image,
+            result: ?shared_results.Result = null,
         },
         summary: []const u8,
         post: Posted,
@@ -797,6 +798,7 @@ pub fn dupeSnapshot(arena: Allocator, snap: Snapshot) Allocator.Error!Snapshot {
                     .text = try arena.dupe(u8, result.text),
                     .details = if (result.details.len > 0) try arena.dupe(u8, result.details) else "",
                     .images = images,
+                    .result = if (result.result) |value| try value.dupe(arena) else null,
                 } };
             },
             .summary => |text| .{ .summary = try arena.dupe(u8, text) },
@@ -831,6 +833,7 @@ pub fn deinitSnapshot(gpa: Allocator, snap: Snapshot) void {
             if (call.args_json.len > 0) gpa.free(call.args_json);
         },
         .tool_result => |result| {
+            if (result.result) |value| value.deinit(gpa);
             gpa.free(result.call_id);
             if (result.parent_call_id) |p| gpa.free(p);
             gpa.free(result.text);
@@ -1983,6 +1986,7 @@ pub fn branchSnapshots(
                     .is_error = r.is_error,
                     .text = model.text,
                     .details = r.detailsText(),
+                    .result = try hydrateResult(arena, source, &r),
                     .images = images,
                 } },
             });
@@ -1993,6 +1997,7 @@ pub fn branchSnapshots(
             if (body == .tool_result) {
                 body.tool_result.is_error = item.is_error;
                 body.tool_result.details = item.details;
+                body.tool_result.result = try hydrateResult(arena, source, &record.tool_result);
             }
             try entries.append(arena, .{
                 .id = item.id,
@@ -2045,7 +2050,7 @@ pub const HistoryQuery = struct {
     until_ms: ?i64 = null,
     /// Maximum number of entries returned after `[from, to]` slicing.
     limit: ?usize = null,
-    /// Omits user-only and data-only posts, strips `post.data`, and excludes `post.data` from `text` search.
+    /// Omits posts without model content and removes post details.
     script_visible: bool = false,
     from: ?HistoryBound = null,
     to: ?HistoryBound = null,
@@ -2330,7 +2335,7 @@ fn matchesToolNameText(name: []const u8, needle: []const u8) bool {
 }
 
 /// Whether `snap` contains `needle` (ASCII case-insensitive) in any searchable field.
-pub fn matchesHistoryText(snap: Snapshot, needle: []const u8, script_visible: bool) bool {
+pub fn matchesHistoryText(snap: Snapshot, needle: []const u8) bool {
     if (needle.len == 0) return true;
     const has = session_dirs.findIgnoreCase;
     return switch (snap.body) {
@@ -2343,15 +2348,17 @@ pub fn matchesHistoryText(snap: Snapshot, needle: []const u8, script_visible: bo
             break :blk false;
         },
         .tool_call => |call| matchesToolNameText(call.name, needle) or has(call.args_json, needle) != null,
-        .tool_result => |result| has(result.text, needle) != null or has(result.details, needle) != null,
+        .tool_result => |result| has(result.text, needle) != null,
         .summary => |text| has(text, needle) != null,
-        .post => |post| blk: {
-            if (has(post.name, needle) != null or has(post.text, needle) != null) break :blk true;
-            if (!script_visible) {
-                if (post.data) |data| if (has(data, needle) != null) break :blk true;
-            }
-            break :blk false;
-        },
+        .post => |post| if (post.result) |result| blk: {
+            const value = result.content orelse break :blk false;
+            break :blk switch (value) {
+                .sequence => |items| for (items) |item| {
+                    if (item == .text and has(item.text, needle) != null) break true;
+                } else false,
+                else => has(result.modelText(), needle) != null,
+            };
+        } else has(post.text, needle) != null,
     };
 }
 
@@ -2359,7 +2366,7 @@ pub fn matchesHistoryText(snap: Snapshot, needle: []const u8, script_visible: bo
 pub fn matchesSnapshotExtras(snap: Snapshot, query: HistoryQuery) bool {
     if (query.script_visible and snap.body == .post and !isScriptVisiblePost(snap.body.post)) return false;
     if (!matchesHistoryTime(snap.time, query)) return false;
-    if (query.text) |needle| if (!matchesHistoryText(snap, needle, query.script_visible)) return false;
+    if (query.text) |needle| if (!matchesHistoryText(snap, needle)) return false;
     return true;
 }
 
@@ -2833,6 +2840,10 @@ fn parseSnapshotLine(
                     .is_error = raw.is_error,
                     .text = try arena.dupe(u8, model.text),
                     .details = try arena.dupe(u8, raw.detailsText()),
+                    .result = if (try hydrateResult(scratch, source, &raw)) |value|
+                        try value.dupe(arena)
+                    else
+                        null,
                     .images = images,
                 } },
             };
@@ -3119,6 +3130,7 @@ const HistoryToolResult = struct {
     artifacts: []const ToolResult.PartArtifact = &.{},
     content: ToolResult.StoredContent = .{},
     job: ?u32 = null,
+    presentation: ?shared_results.Presentation.Setting = null,
     details: shared_results.Result.Details = .{},
     yielded: ?shared_results.ResultContent = null,
     content_artifacts: []const ToolResult.ContentArtifact = &.{},
@@ -3140,6 +3152,7 @@ const HistoryToolResult = struct {
                 .content = self.content.value,
                 .details = self.details.json,
                 .job = self.job,
+                .presentation = self.presentation,
             } else null,
             .yielded = self.yielded,
             .content_artifacts = self.content_artifacts,
@@ -8387,6 +8400,8 @@ test "history holds a shared result's text, images, and details" {
                 try testing.expectEqualStrings(case.text, entry.body.tool_result.text);
                 try testing.expectEqual(case.images, entry.body.tool_result.images.len);
                 try testing.expectEqualStrings(case.details, entry.body.tool_result.details);
+                const stored = entry.body.tool_result.result orelse return error.TestUnexpectedResult;
+                try testing.expectEqualDeep(try sharedResult(arena, case.line), stored);
             }
         }
     }
@@ -10598,6 +10613,10 @@ test "history filters match text, time bounds, limit, and script visibility iden
     var index: HistoryIndex = .{};
     defer index.deinit(testing.allocator);
 
+    for ([_][]const u8{ "No File", "HiddenVal", "TopSecret", "ci.data" }) |needle| {
+        const matches = try journal.querySnapshots(testing.allocator, arena, &index, .{ .text = needle }, null);
+        try testing.expectEqual(0, matches.total);
+    }
     const queries = [_]HistoryQuery{
         .{ .text = "first prompt" },
         .{ .text = "readme.md" },
@@ -10642,6 +10661,10 @@ test "history filters match text, time bounds, limit, and script visibility iden
     try testing.expectEqualStrings("false", shown.content.?.json.written());
     try testing.expect(shown.details == null);
     try testing.expect(script_all.entries[3].body.post.data == null);
+
+    const matches_json = try journal.querySnapshots(testing.allocator, arena, &index, .{ .text = "false" }, null);
+    try testing.expectEqual(1, matches_json.total);
+    try testing.expectEqualStrings("ci.alert", matches_json.entries[0].body.post.name);
 
     const tracked = try journal.querySnapshots(testing.allocator, arena, &index, .{
         .tool = "read",

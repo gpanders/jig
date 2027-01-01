@@ -148,7 +148,10 @@ function jig.history(opts) end
 ---@field kind jig.HistoryKind
 ---@field agent string Canonical agent ID that owns the entry.
 ---@field time number Entry timestamp in fractional Unix seconds.
----@field text? string Presentation text, when the entry has one.
+---@field text? string User, assistant or summary text.
+---@field content? jig.Content Post or tool result content.
+---@field presentation? jig.Presentation|false Explicit post or tool result presentation.
+---@field job? integer Background job ID on a launch result.
 ---@field attachments? jig.HistoryAttachment[] Present on `user` entries with captured attachments.
 ---@field thinking? string Present on `assistant` entries when non-empty.
 ---@field calls? jig.HistoryCall[] Present on `assistant` entries.
@@ -158,10 +161,9 @@ function jig.history(opts) end
 ---@field parent_call_id? string Present on nested `tool_call` and `tool_result` entries.
 ---@field args? any Decoded JSON arguments on `tool_call` entries, or nil if invalid JSON.
 ---@field is_error? boolean Present on `tool_result` entries.
----@field details? any Decoded JSON details on `tool_result` entries when present.
+---@field details? any Post or tool result details. Scripts cannot read post details.
 ---@field images? jig.HistoryImage[] Present on `tool_result` entries that carry images.
 ---@field name? string Present on `tool_call` and posted entries with a name.
----@field data? any Present on posted entries with data in extensions (omitted in `lua` tool scripts).
 ---@field visibility? "user"|"agent" Present on posted entries whose text is not visible to both audiences.
 
 ---@class jig.AgentView

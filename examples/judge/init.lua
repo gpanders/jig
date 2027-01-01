@@ -150,8 +150,9 @@ local function collect_subagent_prompts(ctx)
   if not sub_u or #sub_u == 0 then return nil end
   local msgs = {}
   for _, e in ipairs(sub_u) do
-    if type(e.text) == "string" then
-      local s = e.text:match("^%s*(.-)%s*$")
+    local text = e.kind == "post" and e.content or e.text
+    if type(text) == "string" then
+      local s = text:match("^%s*(.-)%s*$")
       if s ~= "" then table.insert(msgs, s) end
     end
   end

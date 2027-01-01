@@ -2234,7 +2234,17 @@ pub fn pushHistoryAttachment(state: State, arena: std.mem.Allocator, payload: at
 fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snapshot) void {
     var id_buf: [16]u8 = undefined;
     const id_text = std.mem.print(&id_buf, "{d}", .{entry.id}) catch unreachable;
-    c.lua_createtable(state, 0, 10);
+    switch (entry.body) {
+        .post => |post| lua_result.push(state, arena, post.result orelse .{
+            .content = if (post.text.len > 0) .{ .text = post.text } else null,
+            .details = if (post.data) |data| .{ .text = data } else null,
+        }),
+        .tool_result => |tool| lua_result.push(state, arena, tool.result orelse .{
+            .content = .{ .text = tool.text },
+            .details = if (tool.details.len > 0) .{ .text = tool.details } else null,
+        }),
+        else => c.lua_createtable(state, 0, 10),
+    }
     lua.pushString(state, id_text);
     c.lua_setfield(state, -2, "id");
     lua.pushString(state, @tagName(std.meta.activeTag(entry.body)));
@@ -2297,22 +2307,12 @@ fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snaps
         .tool_result => |result| {
             lua.pushString(state, result.call_id);
             c.lua_setfield(state, -2, "call_id");
-            lua.pushString(state, result.text);
-            c.lua_setfield(state, -2, "text");
             if (result.parent_call_id) |parent_id| if (parent_id.len > 0) {
                 lua.pushString(state, parent_id);
                 c.lua_setfield(state, -2, "parent_call_id");
             };
             c.lua_pushboolean(state, @intFromBool(result.is_error));
             c.lua_setfield(state, -2, "is_error");
-            if (result.details.len > 0) {
-                if (std.json.parseFromSliceLeaky(std.json.Value, arena, result.details, .{})) |value| {
-                    lua.setJson(state, "details", value);
-                } else |err| switch (err) {
-                    error.OutOfMemory => outOfMemory(state),
-                    else => {},
-                }
-            }
             if (result.images.len > 0) {
                 lua.push(state, result.images);
                 c.lua_setfield(state, -2, "images");
@@ -2322,18 +2322,6 @@ fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snaps
             if (post.name.len > 0) {
                 lua.pushString(state, post.name);
                 c.lua_setfield(state, -2, "name");
-            }
-            if (post.text.len > 0) {
-                lua.pushString(state, post.text);
-                c.lua_setfield(state, -2, "text");
-            }
-            if (post.data) |data| {
-                if (std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{})) |value| {
-                    lua.setJson(state, "data", value);
-                } else |err| switch (err) {
-                    error.OutOfMemory => outOfMemory(state),
-                    else => {},
-                }
             }
             lua.pushString(state, @tagName(post.origin));
             c.lua_setfield(state, -2, "origin");

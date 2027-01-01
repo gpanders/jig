@@ -20179,6 +20179,7 @@ test "jig.history filters by kind and tool, slices by position or id, omits imag
             \\  assert(all[2].kind == "assistant" and all[2].thinking == "hmm" and all[2].calls[1].args.path == "a.png")
             \\  assert(all[3].kind == "tool_result" and all[3].call_id == "c1")
             \\  assert(all[3].is_error == true and all[3].details.code == 2)
+            \\  assert(all[3].content == "a.png: image/png" and all[3].text == nil)
             \\  local img = all[3].images[1]
             \\  assert(#all[3].images == 1 and img.media_type == "image/png" and img.bytes == 1234 and img.data == nil)
             \\  assert(all[4].kind == "summary" and all[4].text == "earlier summary")
@@ -20262,7 +20263,7 @@ test "jig.history filters by kind and tool, slices by position or id, omits imag
     }
 }
 
-test "jig.history exposes posted entries with name, text and decoded data" {
+test "jig.history returns post content, details and presentation" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -20297,7 +20298,11 @@ test "jig.history exposes posted entries with name, text and decoded data" {
             } } },
             .{ .id = 2, .body = .{ .post = .{
                 .name = "watch.changed",
-                .text = "changed",
+                .result = .{
+                    .content = .{ .json = .{ .text = "[1,false]" } },
+                    .details = .{ .text = "null" },
+                    .presentation = .hidden,
+                },
                 .visibility = .agent,
             } } },
             .{ .id = 3, .body = .{ .post = .{ .text = "note", .visibility = .user, .origin = .client } } },
@@ -20310,13 +20315,17 @@ test "jig.history exposes posted entries with name, text and decoded data" {
             \\  local all, n = jig.history()
             \\  assert(n == 3 and #all == 3)
             \\  assert(all[1].kind == "post" and all[1].name == "test.sample")
-            \\  assert(all[1].data.n == 1 and all[1].text == nil and all[1].from == nil)
+            \\  assert(all[1].details.n == 1 and all[1].text == nil and all[1].from == nil)
             \\  assert(all[1].origin == "agent" and all[1].from_agent == "s1/1")
             \\  assert(all[1].visibility == nil)
-            \\  assert(all[2].kind == "post" and all[2].name == "watch.changed" and all[2].text == "changed")
+            \\  assert(all[2].kind == "post" and all[2].name == "watch.changed" and all[2].content[2] == false)
+            \\  assert(all[2].details == jig.json.null and all[2].presentation == false)
+            \\  assert(#jig.history({ text = "[1,false]" }) == 1)
+            \\  assert(#jig.history({ text = '"n":1' }) == 0)
             \\  assert(all[2].visibility == "agent")
             \\  assert(all[2].origin == "extension" and all[2].from_agent == nil)
-            \\  assert(all[3].kind == "post" and all[3].text == "note" and all[3].name == nil and all[3].data == nil)
+            \\  assert(all[3].kind == "post" and all[3].content == "note" and all[3].name == nil)
+            \\  assert(all[3].details == nil)
             \\  assert(all[3].visibility == "user" and all[3].origin == "client")
             \\  local named, nn = jig.history({ name = "test.sample" })
             \\  assert(nn == 1 and #named == 1 and named[1].id == "1")
@@ -20515,7 +20524,7 @@ test "jig.history sees the prompt or task in turn_start, pre-compaction entries,
         \\  local kind = ctx.agent.parent and "post" or "user"
         \\  local last, n = jig.history({ agent = ctx.agent.id, kind = kind, from = -1 })
         \\  if ctx.agent.parent then
-        \\    table.insert(seen.sub, { count = n, text = last[1] and last[1].text, id = last[1] and last[1].id })
+        \\    table.insert(seen.sub, { count = n, text = last[1] and last[1].content, id = last[1] and last[1].id })
         \\  else
         \\    table.insert(seen.starts, { count = n, text = last[1] and last[1].text, id = last[1] and last[1].id })
         \\  end
